@@ -884,6 +884,8 @@ def main():
         stop("twinx")
         report = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--sort", "sym",
                                  "--percent-limit", "1"], capture_output=True, text=True)
+        # Debian's perf leaves Rust's v0 symbols mangled.
+        report.stdout = subprocess.run(["c++filt"], input=report.stdout, capture_output=True, text=True).stdout or report.stdout
         open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
                                                      else f"perf record: {recorded}\nperf report: {report.stderr}"))
 
