@@ -35,7 +35,7 @@ A configuration with a directive twinx does not know does not start: twinx stops
 | Question | Records that answer it |
 |---|---|
 | How much can be automated? | The number of nginx-tests files made to pass automatically, and the number of blocked issues the loop opened for a human |
-| Where does a human have to step in? | The intervention log (`docs/interventions.md`) |
+| Where does a human have to step in? | The intervention log, kept until 2026-11-27 (`docs/interventions.md` in the history, removed by #517) |
 | What quality do we get, in how much time and at what cost? | The nginx-tests pass rate over elapsed time, and the time and tokens spent per iteration ("Fixer runs", #44) |
 
 ## Approach
@@ -106,8 +106,6 @@ Only through what the judge enforces: the harness, the judging rules, the stage 
 | Record (label `record`): "Fixer runs" (#44), one comment per run with its time, tokens and results | the human, once | never |
 
 The human includes the Claude Code session the human instructs; the loop is the scheduled Fixer.
-
-Every intervention adds one row to `docs/interventions.md`. Decisions made before the experiment starts are recorded there too, as human decisions.
 
 ## Installing
 
