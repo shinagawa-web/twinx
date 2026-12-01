@@ -35,7 +35,6 @@ A configuration with a directive twinx does not know does not start: twinx stops
 | Question | Records that answer it |
 |---|---|
 | How much can be automated? | The number of nginx-tests files made to pass automatically, and the number of blocked issues the loop opened for a human |
-| Where does a human have to step in? | The issues labelled `blocked` and the pull requests labelled `stalled` |
 | What quality do we get, in how much time and at what cost? | The nginx-tests pass rate over elapsed time, and the time and tokens spent per iteration ("Fixer runs", #44) |
 
 ## Approach
