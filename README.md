@@ -35,7 +35,7 @@ A configuration with a directive twinx does not know does not start: twinx stops
 | Question | Records that answer it |
 |---|---|
 | How much can be automated? | The number of nginx-tests files made to pass automatically, and the number of blocked issues the loop opened for a human |
-| Where does a human have to step in? | The intervention log, kept until 2026-11-27 (`docs/interventions.md` in the history, removed by #517) |
+| Where does a human have to step in? | The issues labelled `blocked` and the pull requests labelled `stalled` |
 | What quality do we get, in how much time and at what cost? | The nginx-tests pass rate over elapsed time, and the time and tokens spent per iteration ("Fixer runs", #44) |
 
 ## Approach
@@ -46,7 +46,7 @@ nginx 1.30.6, pinned by its Docker image digest, is the reference: it passes eve
 
 ## Stages
 
-Each stage is a list of nginx-tests files (`harness/stages.toml`). A stage is done when every file in it passes on main, or when the human cuts it; either way main is tagged and released, and the files that do not pass yet move to the next stage. Time spent, pass rate and the number of interventions are recorded separately for each stage, and the files of earlier stages keep running in later stages.
+Each stage is a list of nginx-tests files (`harness/stages.toml`). A stage is done when every file in it passes on main, or when the human cuts it; either way main is tagged and released, and the files that do not pass yet move to the next stage. Time spent and pass rate are recorded separately for each stage, and the files of earlier stages keep running in later stages.
 
 | Stage | Scope | Files |
 |---|---|---|
