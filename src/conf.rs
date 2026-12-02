@@ -212,6 +212,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("auth_basic", HSL | LMT, 1, 1, false),
     ("auth_basic_user_file", HSL | LMT, 1, 1, false),
     ("auth_delay", HSL, 1, 1, false),
+    ("auth_request", HSL, 1, 1, false),
+    ("auth_request_set", HSL, 2, 2, false),
 ];
 
 const REPEATED: &[&str] = &[
@@ -219,7 +221,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
-    "types",
+    "types", "auth_request_set",
 ];
 
 const COMBINED: &str =
@@ -422,6 +424,8 @@ pub struct Level {
     pub auth_basic: Option<Template>,
     pub auth_basic_user_file: Option<(Template, PathBuf)>,
     pub auth_delay: Duration,
+    pub auth_request: Option<String>,
+    pub auth_request_set: Vec<Op>,
     pub proxy_limit_rate: Template,
     pub if_modified_since: Option<bool>,
     pub ssl_certificate: Vec<PathBuf>,
@@ -767,7 +771,7 @@ impl Builder<'_> {
         fn declare(block: &[Directive]) {
             const REGEXES: &[&str] = &["location", "if", "rewrite", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path", "proxy_cookie_flags"];
             for d in block {
-                if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set") { crate::vars::add_user(name); }
+                if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set" || d.name == "auth_request_set") { crate::vars::add_user(name); }
                 if REGEXES.contains(&d.name.as_str()) { d.args.iter().flat_map(|a| capture_names(a)).for_each(crate::vars::add_user); }
                 declare(d.block.as_deref().unwrap_or_default());
             }
@@ -894,6 +898,7 @@ impl Builder<'_> {
         let mut commands: Option<Vec<(String, String)>> = None;
         let mut ticket_keys: Option<Vec<PathBuf>> = None;
         let mut proxy_headers: Option<Vec<(String, Template)>> = None;
+        let mut auth_sets: Option<Vec<Op>> = None;
         let mut types: Option<HashMap<String, String>> = None;
         let (mut hidden, mut passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
@@ -1196,6 +1201,8 @@ impl Builder<'_> {
                 "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "auth_basic" => level.auth_basic = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
+                "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
+                "auth_request_set" => auth_sets.get_or_insert_default().push(set(&d.args).map_err(at)?),
                 "auth_basic_user_file" => level.auth_basic_user_file = Some((Template::parse(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
                 "proxy_limit_rate" => level.proxy_limit_rate = size_value(&d.args[0]).map_err(at)?,
                 "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
@@ -1213,6 +1220,7 @@ impl Builder<'_> {
         if let Some(c) = commands { level.ssl_conf_command = c; }
         if let Some(k) = ticket_keys { level.ssl_session_ticket_key = k; }
         if let Some(headers) = proxy_headers { level.proxy_set_header = headers; }
+        if let Some(sets) = auth_sets { level.auth_request_set = sets; }
         if let Some(types) = types { level.types = Some(Arc::new(types)); }
         if let Some(hidden) = hidden { level.proxy_hide_header = hidden; }
         if let Some(passed) = passed { level.proxy_pass_header = passed; }
@@ -3160,6 +3168,14 @@ mod tests {
         assert!(built.unwrap().servers[0].level.resolver.is_some());
         assert_eq!(notes, ["t.conf:1: host \"no-such-host.invalid\" not resolved"]);
         assert_eq!(analyzed("http { resolver a.invalid:x; }").0.unwrap_err(), "host not found in resolver \"a.invalid:x\" in t.conf:1");
+    }
+
+    #[test]
+    fn auth_request_set_replaces_the_inherited_list() {
+        let c = build_text("http { auth_request_set $a $uri; auth_request_set $b 1; server { location / { } location /s { auth_request_set $args x; } } }").unwrap();
+        assert_eq!(c.servers[0].locations.iter().map(|l| l.level.auth_request_set.len()).collect::<Vec<_>>(), [2, 1]);
+        assert!(build_text("http { auth_request_set $uri 1; }").is_err());
+        assert!(build_text("http { auth_request_set a 1; }").is_err());
     }
 
     #[test]
