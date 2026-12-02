@@ -218,6 +218,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("charset_types", HSL, 1, usize::MAX, false),
     ("charset_map", HTTP, 2, 2, true),
     ("geo", HTTP, 1, 2, true),
+    ("http2_chunk_size", HSL, 1, 1, false),
+    ("output_buffers", HSL, 2, 2, false),
+    ("http2_max_concurrent_streams", HTTP | SRV, 1, 1, false),
+    ("client_header_timeout", HTTP | SRV, 1, 1, false),
+    ("client_body_timeout", HSL, 1, 1, false),
     ("limit_req_zone", HTTP, 3, 3, false),
     ("limit_req", HSL, 1, 3, false),
     ("limit_req_log_level", HSL, 1, 1, false),
@@ -447,6 +452,10 @@ pub struct Level {
     pub auth_request: Option<String>,
     pub auth_request_set: Vec<Op>,
     pub limit_req: Vec<crate::limit::Limit>,
+    pub http2_chunk_size: usize,
+    pub http2_max_concurrent_streams: usize,
+    pub client_header_timeout: Duration,
+    pub client_body_timeout: Duration,
     pub limit_req_log_level: usize,
     pub limit_req_status: u16,
     pub limit_req_dry_run: bool,
@@ -758,7 +767,7 @@ impl Builder<'_> {
 
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, http2_chunk_size: 8 << 10, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -1245,6 +1254,11 @@ impl Builder<'_> {
                 "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
                 "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
                 "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
+                "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
+                "output_buffers" => { d.args[0].parse::<usize>().ok().filter(|&n| n > 0).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(|| at("invalid value \"output_buffers\" directive".into()))?; }
+                "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                "client_header_timeout" => level.client_header_timeout = seconds(&d.args[0]).map_err(at)?,
+                "client_body_timeout" => level.client_body_timeout = seconds(&d.args[0]).map_err(at)?,
                 "auth_basic_user_file" => level.auth_basic_user_file = Some((Template::parse(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
                 "proxy_limit_rate" => level.proxy_limit_rate = size_value(&d.args[0]).map_err(at)?,
                 "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
@@ -3224,6 +3238,16 @@ mod tests {
         assert_eq!(c.servers[0].locations.iter().map(|l| l.level.auth_request_set.len()).collect::<Vec<_>>(), [2, 1]);
         assert!(build_text("http { auth_request_set $uri 1; }").is_err());
         assert!(build_text("http { auth_request_set a 1; }").is_err());
+    }
+
+    #[test]
+    fn http2_and_client_timeouts() {
+        let c = build_text("http { http2_chunk_size 1; client_body_timeout 2s; server { http2_max_concurrent_streams 1; client_header_timeout 3s; location / { output_buffers 2 1m; http2_chunk_size 64k; } } }").unwrap();
+        let (s, l) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+        assert_eq!((s.http2_chunk_size, s.http2_max_concurrent_streams, s.client_header_timeout, l.client_body_timeout, l.http2_chunk_size), (1, 1, Duration::from_secs(3), Duration::from_secs(2), 64 << 10));
+        assert!(build_text("http { http2_chunk_size 0; }").is_err());
+        assert!(build_text("http { output_buffers 0 1m; }").is_err());
+        assert!(build_text("http { http2_max_concurrent_streams x; }").is_err());
     }
 
     #[test]

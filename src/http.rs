@@ -322,7 +322,7 @@ pub(crate) struct Origin {
     pub number: u64,
     pub made: usize,
     pub length: usize,
-    pub reading: Option<Box<dyn FnOnce(Reading)>>,
+    pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize)>>,
 }
 
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>) {
@@ -364,6 +364,9 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             if first { started = Instant::now(); }
         };
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(b"PRI * HTTP/2.0\r\n") && !matches!(stream, Stream::Pipe(_)) {
+            while buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && stream.read_buf(&mut buf).await.unwrap_or(0) > 0 {}
+        }
+        if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(crate::h2::PREFACE) && !matches!(stream, Stream::Pipe(_)) {
             return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, None), fresh.take())).await;
         }
         let mut r = Request {
@@ -407,7 +410,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
         let reading = if !reads_body(level, &server.level.script) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
-        if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading); } }
+        if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         let parsed = match framing {
             Ok(_) if discarded => Ok(()),

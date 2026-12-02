@@ -12,7 +12,7 @@ use crate::http::{Busy, Origin, Reading};
 use crate::stream::{Pipe, Stream, at_once, buffer, recycle, within, write_all};
 use crate::upstream::{Conn, Upstream};
 
-const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 const DATA: u8 = 0;
 const HEADERS: u8 = 1;
@@ -53,7 +53,7 @@ pub type Addrs = (SocketAddr, SocketAddr, (SocketAddr, u64), Option<Arc<crate::t
 enum Ended { Whole(Fields), Cut }
 #[derive(Debug, Default, PartialEq)]
 struct Part { head: Option<(Vec<u8>, bool)>, data: Vec<u8>, ended: Option<Ended> }
-enum Told { Reading(Reading), Answer(Part) }
+enum Told { Reading(Reading, Duration, usize), Answer(Part) }
 
 static STATIC: [(&str, &str); 61] = [
     (":authority", ""), (":method", "GET"), (":method", "POST"), (":path", "/"),
@@ -363,6 +363,10 @@ struct Open {
     number: u64, exchange: u32, block: usize,
     early: Option<bool>,
     at_once: bool,
+    chunk: usize,
+    body_timeout: Duration,
+    heard: Option<Instant>,
+    stalled: Option<Instant>,
 }
 
 struct Connection {
@@ -386,6 +390,10 @@ struct Connection {
     keepalive: (u64, Duration, Duration),
     priorities: usize,
     refused: usize,
+    concurrent: usize,
+    chunk: usize,
+    dropped: Option<u32>,
+    send_timeout: Option<Duration>,
 }
 
 impl Connection {
@@ -415,6 +423,13 @@ impl Connection {
         self.goaway = true;
     }
 
+    fn expire(&mut self, header: Option<u32>) {
+        if let Some(sid) = header { frame(&mut self.out, RST_STREAM, 0, sid, &PROTOCOL_ERROR.to_be_bytes()); self.dropped = Some(sid); }
+        let stalled = |s: &Open| s.stalled.zip(self.send_timeout).is_some_and(|(at, t)| at.elapsed() >= t);
+        let late: Vec<u32> = self.streams.iter().filter(|(_, s)| s.body.is_some() && s.heard.is_some_and(|h| h.elapsed() >= s.body_timeout) || stalled(s)).map(|(&sid, _)| sid).collect();
+        late.into_iter().for_each(|sid| self.rst(sid, PROTOCOL_ERROR));
+    }
+
     fn rst(&mut self, sid: u32, code: u32) {
         frame(&mut self.out, RST_STREAM, 0, sid, &code.to_be_bytes());
         self.streams.remove(&sid);
@@ -435,6 +450,7 @@ impl Connection {
     }
 
     fn early(&mut self, [kind, flags]: [u8; 2], sid: u32, p: &[u8], len: usize) -> Result<(), u32> {
+        if kind == PUSH_PROMISE { return Err(PROTOCOL_ERROR) }
         let skip = usize::from(flags & PADDED != 0) + if flags & PRIORITY_FLAG != 0 { 5 } else { 0 };
         if kind != HEADERS || self.block.is_some() || p.len() <= skip { return Ok(()) }
         let length = len.saturating_sub(skip + if flags & PADDED != 0 { usize::from(p[0]) } else { 0 });
@@ -489,11 +505,11 @@ impl Connection {
         if sid % 2 == 0 || sid <= self.last_sid || depends.is_some_and(|d| d.0 & 0x7fff_ffff == sid) { return Err(PROTOCOL_ERROR) }
         self.last_sid = sid;
         if depends.is_some() || !self.nodes.contains_key(&sid) { let (on, weight) = depends.unwrap_or((0, 16)); self.depend(sid, on, weight); }
-        let refused = self.streams.len() >= CONCURRENT;
+        let refused = self.streams.len() >= self.concurrent || self.dropped == Some(sid);
         self.refused += usize::from(refused);
         if self.refused > CONCURRENT + 1 { return Err(NO_ERROR) }
         self.requests += u64::from(!refused);
-        if !refused { self.priorities += CONCURRENT; }
+        if !refused { self.priorities += self.concurrent; }
         let (requests, timeout, time) = self.keepalive;
         if !refused && (timeout.is_zero() || self.requests >= requests || self.started.elapsed() > time) { self.goaway(); }
         self.block = Some((sid, flags, Vec::new(), refused));
@@ -505,13 +521,13 @@ impl Connection {
         let mut dropped = false;
         let fields = self.table.block(&block, block.len(), self.limits, Some(&mut dropped));
         let (fields, error) = match fields { Err(code) if dropped && !refused => (Block::default(), Some(code)), fields => (fields?, None) };
-        if refused { self.rst(sid, REFUSED_STREAM); return Ok(()) }
+        if refused { if self.dropped != Some(sid) { self.rst(sid, REFUSED_STREAM); } return Ok(()) }
         let ended = flags & END_STREAM != 0;
         let head = request(fields.fields(), ended);
         let declared = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
         let chunked = head.as_ref().is_some_and(|h| !h.1) && !ended;
         let (body, taker) = (!ended).then(tokio::sync::mpsc::unbounded_channel).unzip();
-        self.streams.insert(sid, Open { send: self.window, recv: PREREAD, at_once: head.is_none(), head, ended, body, taker, declared, chunked, number: self.requests, block: block.len(), ..Open::default() });
+        self.streams.insert(sid, Open { send: self.window, recv: PREREAD, at_once: head.is_none(), head, ended, body, taker, declared, chunked, number: self.requests, block: block.len(), chunk: self.chunk, ..Open::default() });
         self.ready.push(sid);
         error.map_or(Ok(()), Err)
     }
@@ -524,6 +540,7 @@ impl Connection {
         self.recv -= size;
         if self.recv < MAX_WINDOW / 4 { frame(&mut self.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - self.recv) as u32).to_be_bytes()); self.recv = MAX_WINDOW; }
         let Some(s) = self.streams.get_mut(&sid) else { return Ok(()) };
+        s.heard = s.heard.map(|_| Instant::now());
         if size > s.recv { self.rst(sid, FLOW_CONTROL_ERROR); return Ok(()) }
         if s.ended && s.early.is_some() { s.early = Some(true); return Ok(()) }
         if s.ended { self.rst(sid, STREAM_CLOSED); return Ok(()) }
@@ -603,9 +620,22 @@ impl Connection {
         s.end = part.ended;
     }
 
-    fn told(&mut self, (sid, number, told): (u32, u32, Told)) {
+    #[cfg(test)]
+    fn told(&mut self, told: (u32, u32, Told)) {
+        let sid = told.0;
+        self.hold(told);
+        self.send(sid);
+    }
+
+    fn hold(&mut self, (sid, number, told): (u32, u32, Told)) {
         if self.streams.get(&sid).is_none_or(|s| s.exchange != number) { return }
-        match told { Told::Reading(r) => self.reading(sid, r), Told::Answer(part) => { self.answer(sid, part); self.send(sid); } }
+        match told {
+            Told::Reading(r, timeout, chunk) => {
+                if let Some(s) = self.streams.get_mut(&sid) { (s.chunk, s.body_timeout, s.heard) = (chunk, timeout, (!s.ended && r != Reading::Discarded).then(Instant::now)); }
+                self.reading(sid, r)
+            }
+            Told::Answer(part) => self.answer(sid, part),
+        }
     }
 
     fn send_data(&mut self) {
@@ -618,8 +648,9 @@ impl Connection {
     fn send(&mut self, sid: u32) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
         let Some(body) = &mut s.answer else { return };
+        let before = s.sent;
         while s.sent < body.len() {
-            let n = (body.len() - s.sent).min(self.frame_size).min(s.send.min(self.send).max(0) as usize);
+            let n = (body.len() - s.sent).min(self.frame_size).min(s.chunk).min(s.send.min(self.send).max(0) as usize);
             if n == 0 { break }
             s.closed = s.sent + n == body.len() && s.end == Some(Ended::Whole(Vec::new()));
             frame(&mut self.out, DATA, if s.closed { END_STREAM } else { 0 }, sid, &body[s.sent..s.sent + n]);
@@ -627,6 +658,7 @@ impl Connection {
         }
         let held = s.untold > 0 && s.untold + body.len() - s.sent >= WAITING;
         if let Some(taken) = s.taken.as_ref().filter(|_| held) { taken.send_modify(|t| *t += std::mem::take(&mut s.untold)); }
+        s.stalled = (s.sent < body.len()).then(|| s.stalled.filter(|_| s.sent == before).unwrap_or_else(Instant::now));
         if s.sent < body.len() { return }
         (*body, s.sent) = (Vec::new(), 0);
         match s.end.take() {
@@ -650,12 +682,13 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
     let (limits, keepalive) = (level.large_header_buffers, (level.keepalive_requests, level.keepalive_timeout, level.keepalive_time));
     let lingers = level.lingering_close.is_some();
     let send = crate::http::send_timeout(level);
+    let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive, priorities: CONCURRENT.max(100), refused: 0 };
-    frame(&mut c.out, SETTINGS, 0, 0, &[0, 3, 0, 0, 0, CONCURRENT as u8, 0, 4, 0, 1, 0, 0, 0, 5, 0, 0xff, 0xff, 0xff]);
+    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send };
+    frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4, 0, 1, 0, 0, 0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let (mut preface, mut failed) = (false, None);
+    let (mut preface, mut failed, mut partial) = (false, None, None::<(u32, Instant)>);
     if let Some(tcp) = stream.tcp().filter(|_| level.tcp_nodelay) { let _ = tcp.set_nodelay(true); }
     loop {
         if crate::http::shutting() && !c.goaway { c.goaway(); }
@@ -676,13 +709,18 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r| { let _ = told.send((sid, number, Told::Reading(r))); })) };
+            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk))); })) };
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };
             tokio::task::spawn_local(exchange(config, request, taker, addrs, origin, tell, sent));
         }
         c.send_data();
+        let started = c.block.as_ref().map(|b| b.0).or_else(|| buf.get(..9).filter(|h| preface && h[3] == HEADERS).map(|h| u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff));
+        partial = started.filter(|&sid| c.dropped != Some(sid)).map(|sid| partial.filter(|p| p.0 == sid).unwrap_or((sid, Instant::now())));
+        let bodies = c.streams.values().filter(|s| s.body.is_some()).filter_map(|s| Some(s.heard? + s.body_timeout));
+        let stalled = c.streams.values().filter_map(|s| Some(s.stalled? + send?));
+        let wake = partial.map(|p| p.1 + header_timeout).into_iter().chain(bodies).chain(stalled).min();
         failed = failed.or(read.err());
         if let Some(code) = failed.filter(|_| !c.streams.values().any(|s| s.at_once)) {
             frame(&mut c.out, GOAWAY, 0, 0, &[c.last_sid.to_be_bytes(), code.to_be_bytes()].concat());
@@ -698,11 +736,11 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             n = stream.read_buf(&mut buf), if failed.is_none() => if n.unwrap_or(0) == 0 { return },
             Some(told) = rx.recv() => {
                 c.out = buffer();
-                c.told(told);
-                // Up to the size of a TLS record.
-                while c.out.len() < 16384 && let Ok(told) = rx.try_recv() { c.told(told); }
+                c.hold(told);
+                while let Ok(told) = rx.try_recv() { c.hold(told); }
             }
             () = crate::http::SHUTDOWN.notified() => {}
+            () = tokio::time::sleep_until(wake.unwrap_or(c.started).into()), if wake.is_some() => c.expire(partial.take().filter(|p| p.1.elapsed() >= header_timeout).map(|p| p.0)),
             () = tokio::time::sleep(if c.requests == 0 { HEADER_TIMEOUT.saturating_sub(c.started.elapsed()) } else { c.keepalive.1 }), if c.streams.is_empty() && c.block.is_none() && !c.keepalive.1.is_zero() => c.goaway(),
         }
     }
@@ -1824,7 +1862,7 @@ mod tests {
         let kinds = |out: &mut Vec<u8>| frames_in(&std::mem::take(out)).iter().map(|f| (f.0, f.1, f.3.len())).collect::<Vec<_>>();
         let start = |send: i64| {
             let (mut c, (taken, sent)) = (connection(), watch::channel(0));
-            c.streams.insert(1, Open { send, ended: true, taken: Some(taken), ..Open::default() });
+            c.streams.insert(1, Open { send, ended: true, chunk: 16384, taken: Some(taken), ..Open::default() });
             c.answer(1, Part { head: Some((header_block(200, &[], false), false)), data: b"abc".to_vec(), ended: None });
             c.send_data();
             (c, sent)
@@ -2035,9 +2073,25 @@ mod tests {
     }
 
     #[test]
+    fn late_streams_are_reset() {
+        let mut c = connection();
+        c.expire(Some(9));
+        assert_eq!(frames_in(&c.out).iter().map(|f| (f.0, f.2, f.3.clone())).collect::<Vec<_>>(), [(RST_STREAM, 9, PROTOCOL_ERROR.to_be_bytes().to_vec())]);
+        assert_eq!(c.dropped, Some(9));
+        let ago = Instant::now() - Duration::from_secs(2);
+        c.send_timeout = Some(Duration::from_secs(1));
+        c.streams.insert(1, Open { body: Some(tokio::sync::mpsc::unbounded_channel().0), heard: Some(ago), body_timeout: Duration::from_secs(1), ..Open::default() });
+        c.streams.insert(3, Open { stalled: Some(ago), ..Open::default() });
+        c.streams.insert(5, Open { body: Some(tokio::sync::mpsc::unbounded_channel().0), heard: Some(Instant::now()), body_timeout: Duration::from_secs(1), ..Open::default() });
+        c.expire(None);
+        assert_eq!(c.streams.keys().collect::<Vec<_>>(), [&5]);
+        assert_eq!(c.early([PUSH_PROMISE, 0], 1, &[], 4), Err(PROTOCOL_ERROR));
+    }
+
+    #[test]
     fn answers_of_streams_follow_one_another() {
         let mut c = connection();
-        let opened = |exchange| Open { send: 100, ended: true, exchange, ..Open::default() };
+        let opened = |exchange| Open { send: 100, ended: true, exchange, chunk: 8192, ..Open::default() };
         c.streams.extend([(1, opened(0)), (3, opened(1)), (5, opened(0))]);
         let part = |data: &[u8], ended| Told::Answer(Part { head: Some((header_block(200, &[], false), false)), data: data.to_vec(), ended });
         let whole = || Some(Ended::Whole(Vec::new()));
@@ -2376,7 +2430,7 @@ mod tests {
             (b"", None, vec![(HEADERS, END_HEADERS | END_STREAM)]),
         ] {
             let mut c = connection();
-            c.streams.insert(1, Open { send: 65535, ended: true, ..Open::default() });
+            c.streams.insert(1, Open { send: 65535, ended: true, chunk: 8192, ..Open::default() });
             let (chunked, trailers) = (trailers.is_some(), trailers.unwrap_or_default());
             c.answer(1, Part { head: Some((header_block(200, &[], false), chunked)), data: body.to_vec(), ended: Some(Ended::Whole(trailers)) });
             c.send_data();
@@ -2386,7 +2440,7 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0 }
+        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None }
     }
 
     #[test]
