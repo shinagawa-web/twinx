@@ -727,6 +727,13 @@ fn log_level(d: &Directive) -> Result<Option<usize>, String> {
     Ok(level.or(debug.then_some(0)))
 }
 
+/// The blocks that hold entries, not directives, and so are not looked into for what twinx does
+/// not implement. They are the directives that, in nginx 1.30.6, parse their own block by setting
+/// cf->handler: types (ngx_http_core_type), map, geo and split_clients in http and in stream
+/// (ngx_http_map, ngx_stream_map, ngx_http_geo, ngx_stream_geo, ngx_http_split_clients,
+/// ngx_stream_split_clients) and charset_map (ngx_http_charset_map).
+const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
+
 /// Read for checking and explaining, leaves out each directive that twinx does not implement,
 /// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
 /// lua-nginx-module has it, and as unknown otherwise. Serving stops at it as unknown.
@@ -750,8 +757,7 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
             }
             continue;
         }
-        // What a types, map, geo or charset_map block holds are entries, not directives.
-        let inner = d.block.as_deref().filter(|_| !["types", "map", "geo", "charset_map"].contains(&d.name.as_str())).map(skip_unimplemented);
+        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(skip_unimplemented);
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
     out
@@ -3200,6 +3206,19 @@ mod tests {
             "t.conf:4: \"split_clients\" is not implemented by twinx",
             "t.conf:4: the value of $skipped_split (\"split_clients\") is not known",
         ]);
+    }
+
+    #[test]
+    fn analysis_does_not_look_into_the_entries_of_a_data_block() {
+        // Entries named like directives twinx does not implement would each be noted if read as directives.
+        let text = "http {\nsplit_clients $remote_addr $data_split { 50% gzip_proxied; * accept_mutex; }\nmap $uri $data_map { default 0; gzip_proxied 1; accept_mutex 2; }\nserver { listen 127.0.0.1:8080; add_header X $data_map$data_split; }\n}\n";
+        let (built, notes) = analyzed(text);
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, [
+            "t.conf:2: \"split_clients\" is not implemented by twinx",
+            "t.conf:2: the value of $data_split (\"split_clients\") is not known",
+        ]);
+        assert!(DATA_BLOCKS.contains(&"split_clients"));
     }
 
     #[test]
