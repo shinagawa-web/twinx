@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::Directive;
+use crate::nginx_directives::NGINX_DIRECTIVES;
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
 use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
@@ -573,6 +574,8 @@ struct Builder<'a> {
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
+    let skipped;
+    let main = if crate::config::analyzing() { skipped = skip_unimplemented(main); &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new() };
@@ -639,6 +642,27 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     config.temp_paths = b.temp_paths.into_iter().map(|t| t.0).collect();
     config.logs = b.logs.into_iter().collect();
     Ok(config)
+}
+
+/// Read for checking and explaining, leaves out each directive that nginx has and twinx does
+/// not implement, with everything inside it, and notes it. Serving stops at it as unknown.
+fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
+    let mut out = Vec::new();
+    for d in block {
+        if !DIRECTIVES.iter().any(|s| s.0 == d.name) && nginx_has(&d.name) {
+            crate::config::note(&d.at, format!("\"{}\" is not implemented by twinx", d.name));
+            continue;
+        }
+        // What a types block holds are types, not directives.
+        let inner = d.block.as_deref().filter(|_| d.name != "types").map(skip_unimplemented);
+        out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
+    }
+    out
+}
+
+/// Whether nginx has a directive of this name, in any module.
+fn nginx_has(name: &str) -> bool {
+    NGINX_DIRECTIVES.binary_search_by(|d| d.name.cmp(name)).is_ok()
 }
 
 impl Builder<'_> {
@@ -2949,6 +2973,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id())).join(name);
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn analysis_skips_what_twinx_does_not_implement() {
+        let text = "http {\nmap $a $b { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let (built, notes) = analyzed(text);
+        let config = built.unwrap();
+        assert_eq!(config.servers[0].locations.len(), 2);
+        assert_eq!(notes, [
+            "t.conf:2: \"map\" is not implemented by twinx",
+            "t.conf:6: \"gzip_proxied\" is not implemented by twinx",
+            "t.conf:11: \"stream\" is not implemented by twinx",
+            "t.conf:8: host \"late.invalid\" not resolved",
+        ]);
+        // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
+        let (built, notes) = analyzed("events { accept_mutex on; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { gzip_proxied any; } location / { limit_except GET { allow all; } } } }");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["accept_mutex", "hash", "gzip_proxied", "allow"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
+        // Serving still stops at each.
+        assert_eq!(build_text("http { map $a $b { default 1; } }").unwrap_err(), "unknown directive \"map\" in t.conf:1");
+        assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
+        assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), "unknown directive \"stream\" in t.conf:1");
     }
 
     #[test]
