@@ -8,6 +8,7 @@ mod coding;
 mod conf;
 mod expires;
 mod geo;
+mod limit;
 mod config;
 mod h2;
 mod http;

@@ -13,6 +13,10 @@ pub fn seconds() -> i64 {
     read(libc::CLOCK_REALTIME_COARSE).as_secs() as i64
 }
 
+pub fn msec() -> u64 {
+    read(libc::CLOCK_MONOTONIC).as_millis() as u64
+}
+
 pub fn coarse() -> Instant {
     // An Instant can only be made from another, and Instant reads CLOCK_MONOTONIC.
     static BASE: OnceLock<(Duration, Instant)> = OnceLock::new();

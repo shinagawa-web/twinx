@@ -1089,6 +1089,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
+    if let Some(resp) = limit_req(level, &to).await { return (resp, level, owned(to)); }
     let denied = match auth_basic(level, &to) { Some(resp) => Some(resp), None => Box::pin(auth_request(server, level, &mut to)).await };
     if let Some(resp) = denied {
         if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
@@ -1099,6 +1100,26 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         None => serve(&to, level, prefix, None, client).await,
     };
     (resp, level, owned(to))
+}
+
+async fn limit_req(level: &Level, r: &Request) -> Option<Box<Response>> {
+    if r.shared.limit_req.get().is_some() { return None }
+    let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
+    let excess = |e: u64| format!("{}.{:03}", e / 1000, e % 1000);
+    let status = match crate::limit::verdict(&level.limit_req, r)? {
+        crate::limit::Verdict::Pass(0, ..) => "PASSED",
+        crate::limit::Verdict::Pass(ms, e, zone) => {
+            log_at(level, r, crate::conf::LEVELS[severity.saturating_sub(1).max(1)], &format!("delaying request{dry}, excess: {}, by zone \"{zone}\"", excess(e)), "");
+            if !level.limit_req_dry_run { tokio::time::sleep(Duration::from_millis(ms)).await; }
+            if level.limit_req_dry_run { "DELAYED_DRY_RUN" } else { "DELAYED" }
+        }
+        crate::limit::Verdict::Reject(e, zone) => {
+            log_at(level, r, crate::conf::LEVELS[severity], &format!("limiting requests{dry}, excess: {} by zone \"{zone}\"", excess(e)), "");
+            if level.limit_req_dry_run { "REJECTED_DRY_RUN" } else { "REJECTED" }
+        }
+    };
+    let _ = r.shared.limit_req.set(status);
+    (status == "REJECTED").then(|| Box::new(special(level.limit_req_status)))
 }
 
 fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
@@ -1133,7 +1154,7 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), ..Default::default() };
     let sub = Request {
         method: "GET".into(), uri: uri.clone(), target: uri.clone(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
         upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..(**to).clone()
