@@ -49,7 +49,11 @@ rust_image=rust@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e2919
 
 if [ "$(uname -s)" = Darwin ]; then
   vm=${VM:-twinx} vm_dir=${VM_DIR:-perf-run}
-  [[ "$vm_dir" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "not a directory name: $vm_dir" >&2; exit 2; }
+  # A plain name in the VM's home, so that emptying it can never reach outside it.
+  if [[ ! "$vm_dir" =~ ^[A-Za-z0-9._-]+$ || "$vm_dir" == *..* || "$vm_dir" == . ]]; then
+    echo "run.sh: VM_DIR must be a directory name in the VM's home, without / or ..: $vm_dir" >&2
+    exit 2
+  fi
   arch=$(limactl shell "$vm" uname -m)
 else
   arch=$(uname -m)
