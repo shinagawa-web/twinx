@@ -2574,6 +2574,7 @@ async fn connect(peer: &Addr, socket: Option<socket2::Socket>, level: &Level) ->
             (Addr::Unix(path), _) => unix(path).await,
             (Addr::Inet(a), Some(socket)) => { socket.set_nonblocking(true)?; tokio::net::TcpSocket::from_std_stream(socket.into()).connect(*a).await }
             (Addr::Inet(a), None) => TcpStream::connect(a).await,
+            (Addr::Name(..), _) => Err(std::io::Error::other("host not resolved")),
         }
     };
     let connect = async { let s = connect.await?; if level.proxy_socket_keepalive { socket2::SockRef::from(&s).set_keepalive(true)?; } Ok::<_, std::io::Error>(s) };

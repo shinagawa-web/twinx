@@ -11,7 +11,8 @@ use tokio::io::Interest;
 use crate::stream::Stream;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Addr { Inet(SocketAddr), Unix(Arc<std::path::Path>) }
+/// Name is a host name kept as it is, unresolved: only reading a configuration for checking and explaining makes one.
+pub enum Addr { Inet(SocketAddr), Unix(Arc<std::path::Path>), Name(Arc<str>, u16) }
 
 impl From<SocketAddr> for Addr {
     fn from(a: SocketAddr) -> Addr { Addr::Inet(a) }
@@ -19,7 +20,7 @@ impl From<SocketAddr> for Addr {
 
 impl std::fmt::Display for Addr {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self { Addr::Inet(a) => a.fmt(f), Addr::Unix(path) => write!(f, "unix:{}", path.display()) }
+        match self { Addr::Inet(a) => a.fmt(f), Addr::Unix(path) => write!(f, "unix:{}", path.display()), Addr::Name(name, port) => write!(f, "{name}:{port}") }
     }
 }
 
@@ -454,6 +455,7 @@ mod tests {
         drop(held);
         assert_eq!(u.pick(&mut [false; 2]), Some(0));
         assert_eq!(Addr::Unix(std::path::Path::new("/s").into()).to_string(), "unix:/s");
+        assert_eq!(Addr::Name("app".into(), 8080).to_string(), "app:8080");
     }
 
     fn server() -> (TcpListener, SocketAddr) {

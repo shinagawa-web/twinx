@@ -517,6 +517,9 @@ pub struct Server {
     pub named: bool,
 }
 
+/// The directives naming a file that TLS loads, which reading for checking and explaining does not;
+/// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
+const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl"];
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
 const LISTEN_VALUES: &[&str] = &["setfib", "fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
 
@@ -596,6 +599,7 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
+            "user" if crate::config::analyzing() => {}
             "user" => config.user = Some(user(d)?),
             "error_log" => {
                 let file = b.open(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
@@ -618,7 +622,7 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
         }
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
-    if root && config.user.is_none() { config.user = Some(default_user()?) }
+    if root && config.user.is_none() && !crate::config::analyzing() { config.user = Some(default_user()?) }
     let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).collect();
     listening.sort();
     listening.dedup();
@@ -662,7 +666,9 @@ impl Builder<'_> {
     fn open(&mut self, p: &str) -> Result<Arc<File>, String> {
         let path = self.path(p);
         if let Some(f) = self.logs.get(&path) { return Ok(f.clone()); }
-        let file = OpenOptions::new().create(true).append(true).open(&path);
+        // Read for checking and explaining, a log goes nowhere and no file is made.
+        let target = if crate::config::analyzing() { Path::new("/dev/null") } else { path.as_path() };
+        let file = OpenOptions::new().create(true).append(true).open(target);
         let file = Arc::new(file.map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))?);
         self.logs.insert(path, file.clone());
         Ok(file)
@@ -682,7 +688,11 @@ impl Builder<'_> {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
             block.iter().enumerate().try_for_each(|(i, s)| self.check(s, UPS).and_then(|()| once(&block[..i], s)))?;
-            let peers = block.iter().filter(|s| s.name == "server").map(|s| peer(&s.args).map_err(|e| format!("{e} in {}", s.at)));
+            let peers = block.iter().filter(|s| s.name == "server").map(|s| {
+                let p = peer(&s.args).map_err(|e| format!("{e} in {}", s.at))?;
+                if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
+                Ok::<_, String>(p)
+            });
             let peers: Vec<Peer> = peers.collect::<Result<_, _>>()?;
             if peers.is_empty() { return Err(format!("no servers are inside upstream in {}", d.at)); }
             if peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -736,6 +746,9 @@ impl Builder<'_> {
             match d.name.as_str() {
                 "listen" => {
                     let addrs = listen_ports(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
+                    if let Some(name) = listen_name(&d.args[0]).filter(|_| crate::config::analyzing()) {
+                        crate::config::note(&d.at, format!("host \"{name}\" not resolved"));
+                    }
                     let quic = d.args[1..].iter().any(|a| a == "quic");
                     let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
                     if let Some(a) = d.args[1..].iter().find(|a| !LISTEN_WORDS.contains(&a.as_str()) && !valued(a)) { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
@@ -791,7 +804,10 @@ impl Builder<'_> {
         let pairs = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).chain(extra[0].iter().zip(&extra[1]));
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
-        s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options)).transpose()?;
+        // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
+        if !crate::config::analyzing() {
+            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options)).transpose()?;
+        }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
         s.named = s.locations.iter().any(|l| matches!(l.kind, Match::Named));
@@ -838,6 +854,11 @@ impl Builder<'_> {
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
+            if crate::config::analyzing() {
+                let named = |name: &str| ["Certificate", "PrivateKey"].contains(&name);
+                let file = if d.name == "ssl_conf_command" { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str())) };
+                if let Some(file) = file.filter(|f| !f.contains('$')) { crate::config::note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
+            }
             let at = |e: String| format!("{e} in {}", d.at);
             let invalid = || at(format!("\"{}\" directive invalid value", d.name));
             match d.name.as_str() {
@@ -885,7 +906,7 @@ impl Builder<'_> {
                     self.formats.insert(d.args[0].clone(), Arc::new(Format { line, escape: escape.unwrap_or(Escape::Default) }));
                 }
                 "open_log_file_cache" => level.log_cache = log_cache(&d.args).map_err(at)?,
-                "access_log" => logs.get_or_insert_default().extend(self.access_log(&d.args).map_err(at)?),
+                "access_log" => logs.get_or_insert_default().extend(self.access_log(&d.args, &d.at).map_err(at)?),
                 "add_header" => headers.get_or_insert_default().push(add_header(&d.args).map_err(at)?),
                 "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args).map_err(at)?),
                 "add_header_inherit" | "add_trailer_inherit" => {
@@ -896,6 +917,10 @@ impl Builder<'_> {
                 "error_page" => pages.get_or_insert_default().push(error_page(&d.args).map_err(at)?),
                 "proxy_pass" => {
                     let proxy = self.proxy(&d.args[0]).map_err(at)?;
+                    let implicit = !self.upstreams.contains_key(&proxy.host);
+                    if let Some(Addr::Name(name, _)) = proxy.upstream.peers.first().map(|p| &p.addr).filter(|_| implicit) {
+                        crate::config::note(&d.at, format!("host \"{name}\" not resolved"));
+                    }
                     if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
                         return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
                     }
@@ -1069,7 +1094,7 @@ impl Builder<'_> {
                     }
                 }
                 "proxy_set_header" => proxy_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?)),
-                "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args).map_err(at)?)),
+                "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => level.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
                 "proxy_connect_timeout" => level.proxy_connect_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_read_timeout" => level.proxy_read_timeout = millis(&d.args[0]).map_err(at)?,
@@ -1148,9 +1173,11 @@ impl Builder<'_> {
             let names = level.proxy_ssl_certificate.clone().zip(level.proxy_ssl_certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
             let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
             level.proxy_ssl_certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-            let cert = fixed.as_ref().map(|(c, k)| (c.as_path(), k.as_path(), level.proxy_ssl_password_file.as_deref()));
+            // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
+            let analyzing = crate::config::analyzing();
+            let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), level.proxy_ssl_password_file.as_deref()));
             if level.proxy_ssl_verify && level.proxy_ssl_trusted_certificate.is_none() && level.proxy.as_ref().is_some_and(|p| p.ssl) { return Err("no proxy_ssl_trusted_certificate for proxy_ssl_verify".into()) }
-            let verify = level.proxy_ssl_verify.then(|| crate::tls::verify(level.proxy_ssl_trusted_certificate.as_deref(), level.proxy_ssl_crl.as_deref(), level.proxy_ssl_verify_depth)).transpose()?;
+            let verify = (level.proxy_ssl_verify && !analyzing).then(|| crate::tls::verify(level.proxy_ssl_trusted_certificate.as_deref(), level.proxy_ssl_crl.as_deref(), level.proxy_ssl_verify_depth)).transpose()?;
             level.proxy_tls = Some(crate::tls::client((level.proxy_ssl_session_reuse, level.proxy_ssl_server_name, level.proxy_ssl_protocols), cert, verify)?);
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
@@ -1170,10 +1197,18 @@ impl Builder<'_> {
     }
 
     /// Lines are written as soon as requests end, so buffer and flush are only checked.
-    fn access_log(&mut self, args: &[String]) -> Result<Option<Arc<AccessLog>>, String> {
+    fn access_log(&mut self, args: &[String], at: &str) -> Result<Option<Arc<AccessLog>>, String> {
         if args[0] == "off" { return Ok(None); }
         let name = args.get(1).map_or("combined", |n| n.as_str());
-        let format = self.formats.get(name).cloned().ok_or_else(|| format!("unknown log format \"{name}\""))?;
+        let format = match self.formats.get(name) {
+            Some(format) => format.clone(),
+            // Read for checking and explaining, the format may be in a file that includes this one.
+            None if crate::config::analyzing() => {
+                crate::config::note(at, format!("unknown log format \"{name}\", read as \"combined\""));
+                self.formats["combined"].clone()
+            }
+            None => return Err(format!("unknown log format \"{name}\"")),
+        };
         let (mut buffer, mut flush, mut gzip, mut condition) = (false, false, None, None);
         for a in args.iter().skip(2) {
             match a.split_once('=').unwrap_or((a, "")) {
@@ -1215,7 +1250,11 @@ impl Builder<'_> {
             let key = format!("{}:{port}", name.to_ascii_lowercase());
             let mut implicit = self.implicit.lock().unwrap();
             if let Some(up) = implicit.get(&key) { return Ok(up.clone()); }
-            let up = Arc::new(Upstream::new(addresses(name, port).into_iter().map(Peer::new).collect()));
+            let peers = match unresolved(name) {
+                Some(name) => vec![Peer::new(Addr::Name(name.into(), port))],
+                None => addresses(name, port).into_iter().map(Peer::new).collect(),
+            };
+            let up = Arc::new(Upstream::new(peers));
             if up.peers.is_empty() { return Err(()); }
             implicit.insert(key, up.clone());
             Ok(up)
@@ -1400,11 +1439,13 @@ fn location(args: &[String]) -> Result<(Match, String), String> {
 }
 
 fn peer(args: &[String]) -> Result<Peer, String> {
-    let addr = match unix_url(&args[0]) {
-        Some((path, _)) => Addr::Unix(Path::new(path).into()),
-        None => listen(&args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),
+    let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(name)?, port)));
+    let addr = match (unix_url(&args[0]), name) {
+        (Some((path, _)), _) => Addr::Unix(Path::new(path).into()),
+        (None, Some((name, port))) => Addr::Name(name.into(), port),
+        (None, None) => listen(&args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),
     };
-    if matches!(addr, Addr::Inet(a) if a.port() == 0) { return Err(format!("invalid port in upstream \"{}\"", args[0])); }
+    if matches!(addr, Addr::Inet(a) if a.port() == 0) || matches!(addr, Addr::Name(_, 0)) { return Err(format!("invalid port in upstream \"{}\"", args[0])); }
     let (mut values, mut backup, mut down) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false);
     for a in &args[1..] {
         if a == "backup" { backup = true; continue; }
@@ -1642,12 +1683,17 @@ fn page_size() -> u64 {
 }
 
 fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
+    let mut noted = std::collections::HashSet::new();
     let has = |s: &Server| !s.level.ssl_certificate.is_empty();
     for addr in servers.iter().flat_map(|s| &s.ssl) {
         let on: Vec<usize> = (0..servers.len()).filter(|&i| servers[i].listen.contains(addr)).collect();
         let default = on.iter().copied().find(|&i| servers[i].defaults.contains(addr)).unwrap_or(on[0]);
         let missing = if has(&servers[default]) { None } else if !servers[default].level.ssl_reject_handshake { Some(default) } else { on.into_iter().find(|&i| !has(&servers[i]) && !servers[i].level.ssl_reject_handshake) };
-        if let Some(i) = missing { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", at[i])) }
+        let Some(i) = missing else { continue };
+        let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
+        // Read for checking and explaining, the certificate may be in a file that includes this one.
+        if !crate::config::analyzing() { return Err(format!("{what} in {}", at[i])) }
+        if noted.insert(i) { crate::config::note(at[i], what.into()) }
     }
     Ok(())
 }
@@ -1719,14 +1765,41 @@ fn ret(args: &[String]) -> Result<(u16, Template), String> {
 fn listen_ports(arg: &str) -> Result<Vec<SocketAddr>, String> {
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
     let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
-        let addr = listen(arg)?;
+        let addr = listen_addr(arg)?;
         return if addr.port() == 0 { Err(format!("invalid port in \"{arg}\" of the \"listen\" directive")) } else { Ok(vec![addr]) };
     };
     let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
     let (from, to) = port(from).zip(port(to)).ok_or_else(|| format!("invalid port in \"{arg}\" of the \"listen\" directive"))?;
     let host = arg[..at].strip_suffix(':').unwrap_or(&arg[..at]);
     (from <= to).then_some(()).ok_or_else(|| format!("invalid port range in \"{arg}\" of the \"listen\" directive"))?;
-    (from..=to).map(|p| listen(&if host.is_empty() { p.to_string() } else { format!("{host}:{p}") })).collect()
+    (from..=to).map(|p| listen_addr(&if host.is_empty() { p.to_string() } else { format!("{host}:{p}") })).collect()
+}
+
+/// The address of a listen directive. "*" is any address, as in nginx. Read for checking and
+/// explaining, a host name is not resolved: it is taken as any address on its port.
+fn listen_addr(arg: &str) -> Result<SocketAddr, String> {
+    let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
+    let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
+    if let Some((_, port)) = host_port(&addr, 80).filter(|_| crate::config::analyzing() && listen_name(&addr).is_some()) {
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    listen(&addr).map_err(|_| format!("host not found in \"{arg}\" of the \"listen\" directive"))
+}
+
+/// The host name in the address of a listen directive, when it is neither an address, nor "*", nor only a port.
+fn listen_name(arg: &str) -> Option<&str> {
+    let host = match arg.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') => host,
+        _ if arg.bytes().all(|b| b.is_ascii_digit() || b == b'-') => return None,
+        _ => arg,
+    };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    (!host.is_empty() && host != "*" && host.parse::<IpAddr>().is_err()).then_some(host)
+}
+
+/// A host name that reading for checking and explaining keeps as it is, instead of resolving it.
+fn unresolved(name: &str) -> Option<&str> {
+    (crate::config::analyzing() && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
 }
 
 fn listen(arg: &str) -> Result<SocketAddr, String> {
@@ -2793,5 +2866,164 @@ mod tests {
         let level = &c.servers[0].level;
         assert_eq!(level.ssl_conf_command.len(), 1);
         assert!(level.ssl_conf_command[0].1.ends_with("/c.crt") && level.ssl_conf_command[0].1.len() > "/c.crt".len());
+    }
+
+    fn analyzed(text: &str) -> (Result<Config, String>, Vec<String>) {
+        let (built, notes) = crate::config::analysis(|| build_text(text));
+        (built, notes.iter().map(|n| n.to_string()).collect())
+    }
+
+    fn analysis_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id())).join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn analysis_opens_logs_as_dev_null() {
+        let dir = analysis_dir("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display();
+        let text = format!("error_log {d}/main.log; http {{ access_log {d}/access.log; error_log {d}/none/http.log; server {{ access_log {d}/none/server.log combined; }} }}");
+        let (built, notes) = analyzed(&text);
+        let config = built.unwrap();
+        assert_eq!(notes, Vec::<String>::new());
+        assert_eq!(config.logs.len(), 4);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no log is made");
+        assert!(build_text(&text).unwrap_err().starts_with(&format!("open() \"{d}/none/http.log\" failed")));
+        assert!(dir.join("main.log").exists() && dir.join("access.log").exists());
+    }
+
+    #[test]
+    fn analysis_looks_up_no_user() {
+        let (built, _) = analyzed("user no-such-user no-such-group; http { }");
+        assert!(built.unwrap().user.is_none());
+        // Only the super-user looks users up, and takes "nobody" when none is given.
+        // SAFETY: geteuid() always succeeds.
+        if unsafe { libc::geteuid() } == 0 {
+            assert!(build_text("user no-such-user; http { }").unwrap_err().starts_with("getpwnam(\"no-such-user\") failed"));
+            assert!(build_text("http { }").unwrap().user.is_some());
+            assert!(analyzed("http { }").0.unwrap().user.is_none());
+        }
+    }
+
+    #[test]
+    fn analysis_loads_no_certificate() {
+        let text = "http { ssl_certificate no.crt; server { listen 127.0.0.1:8443 ssl; ssl_certificate_key no.key; ssl_verify_client on; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_trusted_certificate t.crt;\nssl_password_file p; ssl_session_ticket_key k; ssl_stapling on; ssl_stapling_file s.der; ssl_conf_command Certificate c.crt; ssl_conf_command PrivateKey c.key; ssl_conf_command Options -SessionTicket; } }";
+        assert!(build_text(text).is_err());
+        let (built, notes) = analyzed(text);
+        assert!(built.unwrap().servers[0].tls.is_none());
+        assert_eq!(notes, [
+            "t.conf:1: ssl_certificate \"no.crt\" not loaded", "t.conf:1: ssl_certificate_key \"no.key\" not loaded",
+            "t.conf:1: ssl_client_certificate \"ca.crt\" not loaded", "t.conf:1: ssl_crl \"crl.pem\" not loaded", "t.conf:1: ssl_trusted_certificate \"t.crt\" not loaded",
+            "t.conf:2: ssl_password_file \"p\" not loaded", "t.conf:2: ssl_session_ticket_key \"k\" not loaded", "t.conf:2: ssl_stapling_file \"s.der\" not loaded",
+            "t.conf:2: ssl_conf_command \"c.crt\" not loaded", "t.conf:2: ssl_conf_command \"c.key\" not loaded",
+        ]);
+        // A certificate named by variables is loaded only by a handshake.
+        let (built, notes) = analyzed("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; } }");
+        assert!(built.is_ok() && notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn analysis_loads_no_proxy_certificate() {
+        let text = "http { server { location / { proxy_pass https://127.0.0.1:8443; proxy_ssl_certificate no.crt; proxy_ssl_certificate_key no.key;\nproxy_ssl_password_file p; proxy_ssl_verify on; proxy_ssl_trusted_certificate ca.crt; proxy_ssl_crl crl.pem; } } }";
+        assert!(build_text(text).is_err());
+        let (built, notes) = analyzed(text);
+        assert!(built.unwrap().servers[0].locations[0].level.proxy_tls.is_some());
+        assert_eq!(notes, [
+            "t.conf:1: proxy_ssl_certificate \"no.crt\" not loaded", "t.conf:1: proxy_ssl_certificate_key \"no.key\" not loaded",
+            "t.conf:2: proxy_ssl_password_file \"p\" not loaded", "t.conf:2: proxy_ssl_trusted_certificate \"ca.crt\" not loaded", "t.conf:2: proxy_ssl_crl \"crl.pem\" not loaded",
+        ]);
+        let (built, notes) = analyzed("http { server { location / { proxy_pass https://127.0.0.1:8443; proxy_ssl_certificate $arg_c; proxy_ssl_certificate_key $arg_k; } } }");
+        assert!(built.unwrap().servers[0].locations[0].level.proxy_ssl_certificate_vars.is_some() && notes.is_empty());
+    }
+
+    #[test]
+    fn analysis_resolves_no_host() {
+        let text = "http { upstream u { server no-such-host.invalid:8081; server 127.0.0.1:8082; }\nserver { listen no-such-host.invalid:8080; listen 127.0.0.1:8090; listen [::1]:8091; listen 8092; listen *:8093;\nlocation /u { proxy_pass http://u; } location /n { proxy_pass https://other.invalid/n; } location /a { proxy_pass http://127.0.0.1:8083; } } }";
+        let (built, notes) = analyzed(text);
+        let config = built.unwrap();
+        let s = &config.servers[0];
+        assert_eq!(s.listen.iter().map(|a| a.to_string()).collect::<Vec<_>>(), ["0.0.0.0:8080", "127.0.0.1:8090", "[::1]:8091", "0.0.0.0:8092", "0.0.0.0:8093"]);
+        let peers = |i: usize| s.locations[i].level.proxy.as_ref().unwrap().upstream.peers.iter().map(|p| p.addr.clone()).collect::<Vec<_>>();
+        assert_eq!(peers(0), [Addr::Name("no-such-host.invalid".into(), 8081), Addr::Inet("127.0.0.1:8082".parse().unwrap())]);
+        assert_eq!(peers(1), [Addr::Name("other.invalid".into(), 443)]);
+        assert_eq!(peers(2), [Addr::Inet("127.0.0.1:8083".parse().unwrap())]);
+        assert_eq!(notes, ["t.conf:1: host \"no-such-host.invalid\" not resolved", "t.conf:2: host \"no-such-host.invalid\" not resolved", "t.conf:3: host \"other.invalid\" not resolved"]);
+        assert_eq!(build_text(text).unwrap_err(), "host not found in upstream \"no-such-host.invalid:8081\" in t.conf:1");
+        assert_eq!(analyzed("http { upstream u { server a.invalid:0; } }").0.unwrap_err(), "invalid port in upstream \"a.invalid:0\" in t.conf:1");
+        assert_eq!(analyzed("http { server { listen a.invalid:0; } }").0.unwrap_err(), "invalid port in \"a.invalid:0\" of the \"listen\" directive in t.conf:1");
+        // A name of a listen is any address on its port, so two of them are the same.
+        assert_eq!(analyzed("http { server { listen a.invalid:80; listen b.invalid:80; } }").0.unwrap_err(), "a duplicate listen 0.0.0.0:80 in t.conf:1");
+    }
+
+    #[test]
+    fn listen_star_is_any_address() {
+        let addrs = |a: &str| listen_ports(a).map(|v| v.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert_eq!(addrs("*:8080").unwrap(), ["0.0.0.0:8080"]);
+        assert_eq!(addrs("*").unwrap(), ["0.0.0.0:80"]);
+        assert_eq!(addrs("*:81-82").unwrap(), ["0.0.0.0:81", "0.0.0.0:82"]);
+        assert_eq!(addrs("*:0").unwrap_err(), "invalid port in \"*:0\" of the \"listen\" directive");
+        assert_eq!(addrs("*:x").unwrap_err(), "host not found in \"*:x\" of the \"listen\" directive");
+        assert_eq!(addrs("*x:80").unwrap_err(), "host not found in \"*x:80\" of the \"listen\" directive");
+        let c = build_text("http { server { listen *:8080; } server { listen 8080; server_name b; } }").unwrap();
+        assert_eq!(c.servers[0].listen, c.servers[1].listen);
+        assert_eq!(listen_name("*:80"), None);
+        assert_eq!(listen_name("8000-8010"), None);
+        assert_eq!(listen_name("[::1]"), None);
+        assert_eq!(listen_name("localhost"), Some("localhost"));
+        assert_eq!(listen_name("localhost:8000-8010"), Some("localhost"));
+    }
+
+    #[test]
+    fn analysis_notes_an_unknown_log_format() {
+        let text = "http { server { access_log a.log main; } }";
+        assert_eq!(build_text(text).unwrap_err(), "unknown log format \"main\" in t.conf:1");
+        let (built, notes) = analyzed(text);
+        assert_eq!(built.unwrap().servers[0].level.access_log.len(), 1);
+        assert_eq!(notes, ["t.conf:1: unknown log format \"main\", read as \"combined\""]);
+    }
+
+    #[test]
+    fn analysis_notes_a_listen_ssl_without_certificate() {
+        let text = "http { server { listen 127.0.0.1:8443 ssl; }\nserver { listen 127.0.0.1:8443 ssl; server_name b; } }";
+        assert_eq!(build_text(text).unwrap_err(), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+        let (built, notes) = analyzed(text);
+        assert!(built.is_ok());
+        assert_eq!(notes, ["t.conf:1: no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive"]);
+    }
+
+    #[test]
+    fn analysis_notes_a_host_name_in_resolver() {
+        let text = "http { resolver 127.0.0.1 no-such-host.invalid [::1]:5353 valid=5s; server { } }";
+        assert_eq!(build_text(text).unwrap_err(), "host not found in resolver \"no-such-host.invalid\" in t.conf:1");
+        let (built, notes) = analyzed(text);
+        assert!(built.unwrap().servers[0].level.resolver.is_some());
+        assert_eq!(notes, ["t.conf:1: host \"no-such-host.invalid\" not resolved"]);
+        assert_eq!(analyzed("http { resolver a.invalid:x; }").0.unwrap_err(), "host not found in resolver \"a.invalid:x\" in t.conf:1");
+    }
+
+    #[test]
+    fn analysis_reads_to_the_end_and_creates_nothing() {
+        let dir = analysis_dir("nothing");
+        let d = dir.display();
+        let text = format!("user nobody;\nerror_log {d}/logs/error.log;\nhttp {{\ninclude {d}/conf.d/*.conf;\ninclude {d}/mime.types;\nresolver resolver.invalid;\nupstream app {{ server app.invalid:8080; }}\nserver {{\nlisten site.invalid:443 ssl;\nssl_certificate {d}/tls/site.crt;\nssl_certificate_key {d}/tls/site.key;\naccess_log {d}/logs/access.log main;\nlocation / {{ proxy_pass http://app; }}\nlocation /api {{ proxy_pass https://api.invalid:8443; proxy_ssl_verify on; proxy_ssl_trusted_certificate {d}/tls/ca.crt; }}\n}}\n}}\n");
+        assert!(parse(&text, Path::new("t.conf")).unwrap_err().contains("mime.types\" failed"));
+        let (built, notes) = crate::config::analysis(|| build(&parse(&format!("events {{ }} {text}"), Path::new("t.conf"))?, &dir));
+        let config = built.unwrap();
+        assert_eq!(config.servers[0].listen, [SocketAddr::from(([0, 0, 0, 0], 443))]);
+        assert!(!dir.exists(), "nothing is created");
+        let notes: Vec<String> = notes.iter().map(|n| n.to_string()).collect();
+        assert_eq!(notes, [
+            format!("t.conf:5: include \"{d}/mime.types\" not read: open() \"{d}/mime.types\" failed (2: No such file or directory)"),
+            "t.conf:7: host \"app.invalid\" not resolved".into(),
+            "t.conf:6: host \"resolver.invalid\" not resolved".into(),
+            format!("t.conf:10: ssl_certificate \"{d}/tls/site.crt\" not loaded"),
+            format!("t.conf:11: ssl_certificate_key \"{d}/tls/site.key\" not loaded"),
+            "t.conf:12: unknown log format \"main\", read as \"combined\"".into(),
+            "t.conf:9: host \"site.invalid\" not resolved".into(),
+            "t.conf:14: host \"api.invalid\" not resolved".into(),
+            format!("t.conf:14: proxy_ssl_trusted_certificate \"{d}/tls/ca.crt\" not loaded"),
+        ]);
     }
 }
