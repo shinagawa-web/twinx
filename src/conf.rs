@@ -228,6 +228,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("limit_req_log_level", HSL, 1, 1, false),
     ("limit_req_status", HSL, 1, 1, false),
     ("limit_req_dry_run", HSL, 1, 1, false),
+    ("limit_conn_zone", HTTP, 2, 2, false),
+    ("limit_conn", HSL, 2, 2, false),
+    ("limit_conn_log_level", HSL, 1, 1, false),
+    ("limit_conn_status", HSL, 1, 1, false),
+    ("limit_conn_dry_run", HSL, 1, 1, false),
     ("auth_basic_user_file", HSL | LMT, 1, 1, false),
     ("auth_delay", HSL, 1, 1, false),
     ("auth_request", HSL, 1, 1, false),
@@ -239,7 +244,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
-    "types", "auth_request_set", "geo", "charset_map", "limit_req_zone", "limit_req",
+    "types", "auth_request_set", "geo", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn",
 ];
 
 const COMBINED: &str =
@@ -459,6 +464,10 @@ pub struct Level {
     pub limit_req_log_level: usize,
     pub limit_req_status: u16,
     pub limit_req_dry_run: bool,
+    pub limit_conn: Vec<crate::limit::ConnLimit>,
+    pub limit_conn_log_level: usize,
+    pub limit_conn_status: u16,
+    pub limit_conn_dry_run: bool,
     pub proxy_limit_rate: Template,
     pub if_modified_since: Option<bool>,
     pub ssl_certificate: Vec<PathBuf>,
@@ -615,6 +624,7 @@ struct Builder<'a> {
     listens: HashMap<(SocketAddr, bool), (bool, bool)>,
     ssl_zones: HashMap<String, u64>,
     limit_zones: Vec<Arc<crate::limit::Zone>>,
+    conn_zones: Vec<Arc<crate::limit::ConnZone>>,
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
@@ -622,7 +632,7 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main); &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new() };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
@@ -767,7 +777,7 @@ impl Builder<'_> {
 
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, http2_chunk_size: 8 << 10, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, http2_chunk_size: 8 << 10, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -816,6 +826,7 @@ impl Builder<'_> {
         }
         declare(block);
         self.limit_zones = crate::limit::declare(block, 8 * page_size())?;
+        self.conn_zones = crate::limit::declare_conn(block, 8 * page_size())?;
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
         let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level)).collect::<Result<_, _>>()?;
@@ -939,6 +950,7 @@ impl Builder<'_> {
         let mut proxy_headers: Option<Vec<(String, Template)>> = None;
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut limits: Option<Vec<crate::limit::Limit>> = None;
+        let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
         let mut types: Option<HashMap<String, String>> = None;
         let (mut hidden, mut passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
@@ -1254,6 +1266,10 @@ impl Builder<'_> {
                 "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
                 "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
                 "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
+                "limit_conn" => { let l = conns.get_or_insert_default(); l.push(crate::limit::conn_limit(&d.args, l, &self.conn_zones).map_err(at)?) }
+                "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
+                "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
+                "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
                 "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
                 "output_buffers" => { d.args[0].parse::<usize>().ok().filter(|&n| n > 0).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(|| at("invalid value \"output_buffers\" directive".into()))?; }
                 "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
@@ -1278,6 +1294,7 @@ impl Builder<'_> {
         if let Some(headers) = proxy_headers { level.proxy_set_header = headers; }
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
         if let Some(limits) = limits { level.limit_req = limits; }
+        if let Some(conns) = conns { level.limit_conn = conns; }
         if let Some(types) = types { level.types = Some(Arc::new(types)); }
         if let Some(hidden) = hidden { level.proxy_hide_header = hidden; }
         if let Some(passed) = passed { level.proxy_pass_header = passed; }
@@ -3259,6 +3276,10 @@ mod tests {
         assert!(build_text("http { limit_req_status 600; }").is_err());
         assert!(build_text("http { limit_req_log_level debug; }").is_err());
         assert!(build_text("http { limit_req zone=missing; }").is_err());
+        let c = build_text("http { limit_conn_zone $uri zone=conf_conn:1m; limit_conn conf_conn 2; limit_conn_status 429; server { location / { limit_conn_log_level notice; limit_conn_dry_run on; } } }").unwrap();
+        let l = &c.servers[0].locations[0].level;
+        assert_eq!((l.limit_conn.len(), l.limit_conn_status, l.limit_conn_log_level, l.limit_conn_dry_run), (1, 429, 2, true));
+        assert!(build_text("http { limit_conn missing 1; }").is_err());
     }
 
     #[test]

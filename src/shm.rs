@@ -128,6 +128,27 @@ impl Zone {
         if n > self.slots || key.len() > usize::from(u16::MAX) || value.len() > usize::from(u16::MAX) { return false }
         self.locked(|state, marks, data| {
             if let Some(i) = Self::find(marks, data, key) { marks[i] = 0 }
+            Self::store(state, marks, data, key, value, expire);
+            true
+        })
+    }
+
+    pub fn count(&self, key: &[u8], up: bool, max: u32) -> bool {
+        if 16 + key.len() > SLOT * self.slots { return true }
+        self.locked(|state, marks, data| {
+            let found = Self::find(marks, data, key);
+            let n = found.map_or(0, |i| u32::from_le_bytes(data[i * SLOT + 12 + key.len()..][..4].try_into().unwrap()));
+            if up && n >= max { return false }
+            found.into_iter().for_each(|i| marks[i] = 0);
+            let n = if up { n + 1 } else { n.saturating_sub(1) };
+            if n > 0 { Self::store(state, marks, data, key, &n.to_le_bytes(), u64::MAX); }
+            true
+        })
+    }
+
+    fn store(state: &mut State, marks: &mut [u32], data: &mut [u8], key: &[u8], value: &[u8], expire: u64) {
+        let n = (12 + key.len() + value.len()).div_ceil(SLOT);
+        {
             if state.next + n > marks.len() {
                 marks[state.next..].fill(0);
                 state.next = 0;
@@ -142,8 +163,7 @@ impl Zone {
             e[12..12 + key.len()].copy_from_slice(key);
             e[12 + key.len()..12 + key.len() + value.len()].copy_from_slice(value);
             state.next = at + n;
-            true
-        })
+        }
     }
 
     pub fn get(&self, key: &[u8], now: u64) -> Option<Vec<u8>> {

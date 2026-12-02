@@ -18,6 +18,31 @@ pub struct Limit {
     delay: u64,
 }
 
+#[derive(Debug)]
+pub struct ConnZone {
+    name: String,
+    key: Template,
+    shm: &'static crate::shm::Zone,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnLimit {
+    zone: Arc<ConnZone>,
+    max: u32,
+}
+
+#[derive(Debug)]
+pub struct Held {
+    zone: Arc<ConnZone>,
+    key: Vec<u8>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.zone.shm.count(&self.key, false, 0);
+    }
+}
+
 pub enum Verdict<'a> {
     Pass(u64, u64, &'a str),
     Reject(u64, &'a str),
@@ -30,9 +55,7 @@ pub fn declare(block: &[Directive], min_size: u64) -> Result<Vec<Arc<Zone>>, Str
         for a in &d.args[1..] {
             let Some((key, value)) = a.split_once('=').filter(|(k, _)| ["zone", "rate"].contains(k)) else { return Err(at(format!("invalid parameter \"{a}\""))) };
             if key == "zone" {
-                let (name, size) = value.split_once(':').unwrap_or((value, ""));
-                let size = crate::conf::size(size).ok().filter(|_| !name.is_empty()).ok_or_else(|| at(format!("invalid zone size \"{a}\"")))?;
-                zone = Some(Some((name.to_string(), size)).filter(|_| size >= min_size).ok_or_else(|| at(format!("zone \"{a}\" is too small")))?);
+                zone = Some(sized(a, value, min_size).map_err(at)?);
             } else {
                 let (n, scale) = value.strip_suffix("r/s").map(|n| (n, 1)).or_else(|| value.strip_suffix("r/m").map(|n| (n, 60))).unwrap_or((value, 1));
                 rate = Some(n.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| at(format!("invalid rate \"{a}\"")))? * 1000 / scale);
@@ -44,6 +67,43 @@ pub fn declare(block: &[Directive], min_size: u64) -> Result<Vec<Arc<Zone>>, Str
         zones.push(Arc::new(Zone { name, key: Template::parse(&d.args[0]).map_err(at)?, rate: rate.unwrap_or(1000), shm }));
     }
     Ok(zones)
+}
+
+pub fn declare_conn(block: &[Directive], min_size: u64) -> Result<Vec<Arc<ConnZone>>, String> {
+    let mut zones: Vec<Arc<ConnZone>> = Vec::new();
+    for d in block.iter().filter(|d| d.name == "limit_conn_zone") {
+        let (at, value) = (|e: String| format!("{e} in {}", d.at), &d.args[1]);
+        let (name, size) = value.strip_prefix("zone=").ok_or_else(|| format!("invalid parameter \"{value}\"")).and_then(|z| sized(value, z, min_size)).map_err(at)?;
+        if zones.iter().any(|z| z.name == name) { return Err(at(format!("duplicate zone \"{name}\""))) }
+        let shm = crate::shm::zone(&format!("limit_conn {name}"), size).map_err(at)?;
+        zones.push(Arc::new(ConnZone { name, key: Template::parse(&d.args[0]).map_err(at)?, shm }));
+    }
+    Ok(zones)
+}
+
+fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
+    let (name, size) = zone.split_once(':').unwrap_or((zone, ""));
+    let size = crate::conf::size(size).ok().filter(|_| !name.is_empty()).ok_or_else(|| format!("invalid zone size \"{a}\""))?;
+    Some((name.to_string(), size)).filter(|_| size >= min_size).ok_or_else(|| format!("zone \"{a}\" is too small"))
+}
+
+pub fn conn_limit(args: &[String], limits: &[ConnLimit], zones: &[Arc<ConnZone>]) -> Result<ConnLimit, String> {
+    let zone = zones.iter().find(|z| z.name == args[0]).cloned().ok_or_else(|| format!("zero size shared memory zone \"{}\"", args[0]))?;
+    let max = args[1].parse::<u32>().ok().filter(|n| (1..65536).contains(n)).ok_or_else(|| format!("invalid number of connections \"{}\"", args[1]))?;
+    if limits.iter().any(|l| Arc::ptr_eq(&l.zone, &zone)) { return Err("\"limit_conn\" directive is duplicate".into()) }
+    Ok(ConnLimit { zone, max })
+}
+
+pub fn hold<'a>(limits: &'a [ConnLimit], r: &Request) -> Option<Result<Vec<Held>, &'a str>> {
+    let (mut held, mut any) = (Vec::new(), false);
+    for limit in limits {
+        let key = crate::vars::bytes(&limit.zone.key.render(r, &Sent::default()));
+        if key.is_empty() || key.len() > 255 { continue }
+        any = true;
+        if !limit.zone.shm.count(&key, true, limit.max) { return Some(Err(&limit.zone.name)) }
+        held.push(Held { zone: limit.zone.clone(), key });
+    }
+    any.then_some(Ok(held))
 }
 
 pub fn limit(args: &[String], limits: &[Limit], zones: &[Arc<Zone>]) -> Result<Limit, String> {
@@ -118,6 +178,27 @@ mod tests {
         assert_eq!(bad(&["$uri", "zone=x:1m", "x"]), "invalid parameter \"x\" in t.conf:1");
         assert_eq!(bad(&["$uri", "rate=1r/s"]), "\"limit_req_zone\" must have \"zone\" parameter in t.conf:1");
         assert_eq!(declare(&[directive(&["$uri", "zone=x:1m"]), directive(&["$uri", "zone=x:1m"])], 0).unwrap_err(), "duplicate zone \"x\" in t.conf:1");
+    }
+
+    #[test]
+    fn connections_are_counted_while_held() {
+        let zones = declare_conn(&[Directive { name: "limit_conn_zone".into(), args: vec!["$remote_addr".into(), "zone=conn_test:64k".into()], block: None, at: "t.conf:1".into() }], 32 << 10).unwrap();
+        let limit = conn_limit(&["conn_test".into(), "2".into()], &[], &zones).unwrap();
+        assert_eq!(conn_limit(&["conn_test".into(), "1".into()], std::slice::from_ref(&limit), &zones).unwrap_err(), "\"limit_conn\" directive is duplicate");
+        assert_eq!(conn_limit(&["conn_test".into(), "0".into()], &[], &zones).unwrap_err(), "invalid number of connections \"0\"");
+        assert_eq!(conn_limit(&["none".into(), "1".into()], &[], &zones).unwrap_err(), "zero size shared memory zone \"none\"");
+        let bad = |arg: &str| declare_conn(&[Directive { name: "limit_conn_zone".into(), args: vec!["$uri".into(), arg.into()], block: None, at: "t.conf:2".into() }], 32 << 10).unwrap_err();
+        assert_eq!(bad("x=1"), "invalid parameter \"x=1\" in t.conf:2");
+        assert_eq!(bad("zone=a:1k"), "zone \"zone=a:1k\" is too small in t.conf:2");
+        let r = crate::vars::tests::request();
+        let limits = [limit];
+        let first = hold(&limits, &r).unwrap().unwrap();
+        let second = hold(&limits, &r).unwrap().unwrap();
+        assert_eq!(hold(&limits, &r).unwrap().unwrap_err(), "conn_test");
+        drop(first);
+        let third = hold(&limits, &r).unwrap().unwrap();
+        drop((second, third));
+        assert_eq!(hold(&limits, &r).unwrap().unwrap().len(), 1);
     }
 
     #[test]
