@@ -245,6 +245,12 @@ fn watch(epoll: &std::os::fd::OwnedFd, listener: &TcpListener, i: usize, op: i32
     Ok(())
 }
 
+fn broken(config: &Config, addr: SocketAddr, (peer, number): (SocketAddr, u64), line: &str) {
+    let line = format!("{} [error] {}#0: *{number} broken header: \"{line}\" while reading PROXY protocol, client: {}, server: {addr}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id(), peer.ip());
+    let error = crate::conf::LEVELS.iter().position(|l| *l == "error");
+    default_server(config, addr).level.error_log.iter().filter(|l| error >= Some(l.1)).for_each(|l| { let _ = (&*l.0).write_all(line.as_bytes()); });
+}
+
 fn refused(config: &Config, addr: SocketAddr, n: usize) {
     let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
     let line = format!("{} [alert] {}#0: {n} worker_connections are not enough\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
@@ -255,6 +261,15 @@ fn refused(config: &Config, addr: SocketAddr, n: usize) {
 /// Kept small, as it is copied when made, spawned and done: what few connections use is boxed where it is awaited.
 fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), fresh: Busy) -> impl Future<Output = ()> {
     async move {
+        let mut stream = stream;
+        let proxied = if config.servers.iter().any(|s| s.proxy_protocol.contains(&addr)) {
+            let read = tokio::time::timeout(default_server(&config, addr).level.client_header_timeout, crate::proxy_protocol::read(&mut stream)).await.map_err(|_| String::new()).and_then(|r| r);
+            match read {
+                Ok(p) => Some(crate::proxy_protocol::keep(peer.1, p)),
+                Err(line) => { if !line.is_empty() { broken(&config, addr, peer, &line) } return }
+            }
+        } else { None };
+        let _proxied = proxied;
         let Some(plain) = (if tls { Box::pin(crate::tls::plain(&stream)).await } else { Some(true) }) else { return };
         let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr)).await.map(|(s, ssl)| (s, Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), None)) };
         let Some((stream, ssl)) = accepted else { return };
@@ -1087,6 +1102,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         *r.shared.files.lock().unwrap() = Some(files);
     }
     let mut to = Cow::Borrowed(r);
+    realip(level, &mut to);
     let mut s = Script { level, changed: false, moved: false, proxied: level.proxy.is_some() };
     let stop = script(&mut to, &level.script, &mut s);
     let (level, moved) = (s.level, s.moved);
@@ -1104,6 +1120,20 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         None => serve(&to, level, prefix, None, client).await,
     };
     (resp, level, owned(to))
+}
+
+fn realip(level: &Level, to: &mut Cow<'_, Request>) {
+    if level.real_ip_from.is_empty() && to.shared.realip.get().is_none() { return }
+    let peer = to.shared.realip.get().map_or(to.peer, |a| a.0);
+    let trusted = level.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(peer.ip())));
+    let found = match to.shared.realip.get() {
+        Some(a) => Some(a.1),
+        None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|_| trusted),
+        None => crate::vars::header(to, &level.real_ip_header).map(|xff| std::net::Ipv6Addr::from(crate::geo::forwarded(crate::geo::mapped(peer.ip()), &xff, &level.real_ip_from, level.real_ip_recursive))).map(|ip| SocketAddr::new(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4), 0)).filter(|a| a.ip() != peer.ip()),
+    };
+    let Some(addr) = found else { return };
+    let _ = to.shared.realip.set((peer, addr));
+    if to.peer != addr { to.to_mut().peer = addr; }
 }
 
 fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
@@ -2023,6 +2053,7 @@ fn browser(ua: &str) -> (bool, bool) {
 
 async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u16>, found: Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
     let mut to = Cow::Borrowed(r);
+    realip(&server.level, &mut to);
     let rewrite = !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
     let (mut resp, mut level, moved) = match parsed {
         Ok(()) if rewrite => match Box::pin(server_rewrite(server, &mut to, found, client.as_deref_mut())).await {
@@ -3310,6 +3341,24 @@ pub(crate) mod tests {
     use std::thread;
 
     static SERVING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    #[test]
+    fn realip_takes_the_address_given_by_trusted_proxies() {
+        let level = Level { real_ip_from: vec![crate::geo::net("127.0.0.1/32").unwrap(), crate::geo::net("10.0.0.0/8").unwrap()], real_ip_header: "X-Forwarded-For".into(), real_ip_recursive: true, ..Level::default() };
+        let mut r = crate::vars::tests::request();
+        r.headers = vec![("X-Forwarded-For".into(), "192.0.2.1, 10.0.0.1".into()), ("X-Forwarded-For".into(), "127.0.0.1".into())];
+        let mut to = Cow::Borrowed(&r);
+        realip(&level, &mut to);
+        assert_eq!((to.peer.to_string(), to.shared.realip.get().unwrap().0.to_string()), ("192.0.2.1:0".into(), "127.0.0.1:1234".into()));
+        let mut again = Cow::Borrowed(&r);
+        realip(&Level::default(), &mut again);
+        assert_eq!(again.peer.to_string(), "192.0.2.1:0");
+        let untrusted = Level { real_ip_from: vec![crate::geo::net("10.0.0.0/8").unwrap()], ..Level::default() };
+        let r = crate::vars::tests::request();
+        let mut to = Cow::Borrowed(&r);
+        realip(&untrusted, &mut to);
+        assert!(matches!(to, Cow::Borrowed(_)) && to.shared.realip.get().is_none());
+    }
 
     /// What tests run under that count in BUSY: meanwhile nothing is shutting down.
     pub(crate) fn serving_on() -> std::sync::RwLockReadGuard<'static, ()> {

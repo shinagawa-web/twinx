@@ -29,6 +29,7 @@ pub struct Shared {
     pub internal: std::sync::atomic::AtomicBool,
     pub limit_req: std::sync::OnceLock<&'static str>,
     pub limit_conn: std::sync::OnceLock<&'static str>,
+    pub realip: std::sync::OnceLock<(SocketAddr, SocketAddr)>,
     pub held: std::sync::Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
 }
 
@@ -315,6 +316,8 @@ pub enum Var {
     GzipRatio,
     LimitReq,
     LimitConn,
+    ProxyProtocol(bool, bool),
+    RealipRemote(bool),
     Geo(std::sync::Arc<crate::geo::Geo>),
 }
 
@@ -347,8 +350,8 @@ impl Var {
             ("document_root", Var::DocumentRoot), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
             ("request_id", Var::RequestId), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
-            ("proxy_protocol_addr", Var::NotFound), ("proxy_protocol_port", Var::NotFound), ("proxy_protocol_server_addr", Var::NotFound),
-            ("proxy_protocol_server_port", Var::NotFound), ("proxy_protocol_tlv_alpn", Var::NotFound),
+            ("proxy_protocol_addr", Var::ProxyProtocol(false, false)), ("proxy_protocol_port", Var::ProxyProtocol(false, true)), ("proxy_protocol_server_addr", Var::ProxyProtocol(true, false)),
+            ("proxy_protocol_server_port", Var::ProxyProtocol(true, true)), ("realip_remote_addr", Var::RealipRemote(false)), ("realip_remote_port", Var::RealipRemote(true)), ("proxy_protocol_tlv_alpn", Var::NotFound),
             ("content_length", Var::Http("content-length".into())), ("content_type", Var::Http("content-type".into())),
         ];
         let prefixed: [(&str, fn(String) -> Var, bool); 8] = [
@@ -379,7 +382,7 @@ impl Var {
             Var::TimeIso8601 => return Some(now.text(true)),
             Var::TimeLocal => return Some(now.text(false)),
             Var::RemoteAddr => r.peer.ip().to_string(),
-            Var::RemotePort => r.peer.port().to_string(),
+            Var::RemotePort => if r.peer.port() == 0 { String::new() } else { r.peer.port().to_string() },
             Var::BinaryRemoteAddr => return Some(match r.peer.ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
             Var::ServerAddr => r.local.ip().to_string(),
             Var::ServerPort => r.local.port().to_string(),
@@ -423,6 +426,8 @@ impl Var {
             Var::RequestCompletion => (if *r.shared.completion.get_or_init(|| s.complete) { "OK" } else { "" }).to_string(),
             Var::LimitReq => r.shared.limit_req.get()?.to_string(),
             Var::LimitConn => r.shared.limit_conn.get()?.to_string(),
+            Var::ProxyProtocol(server, port) => { let p = crate::proxy_protocol::of(r.shared.number)?; let a = if *server { p.dst } else { p.src }?; if *port { a.port().to_string() } else { a.ip().to_string() } }
+            Var::RealipRemote(port) => { let a = r.shared.realip.get().map_or(r.peer, |a| a.0); if *port { a.port().to_string() } else { a.ip().to_string() } }
             Var::GzipRatio => ratio((*r.shared.gzip.lock().unwrap())?)?,
             Var::NotFound => return None,
             Var::SslClient(var) => r.ssl.as_ref()?.client_var(var),

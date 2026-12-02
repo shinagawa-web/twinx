@@ -5,13 +5,13 @@ use crate::config::Directive;
 use crate::vars::{Request, Sent, Template};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Net {
+pub struct Net {
     addr: u128,
     len: u32,
 }
 
 impl Net {
-    fn holds(&self, addr: u128) -> bool {
+    pub fn holds(&self, addr: u128) -> bool {
         self.len == 0 || (self.addr ^ addr) >> (128 - self.len) == 0
     }
 }
@@ -38,7 +38,7 @@ pub fn find(name: &str) -> Option<Arc<Geo>> {
     GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone())
 }
 
-fn mapped(ip: IpAddr) -> u128 {
+pub fn mapped(ip: IpAddr) -> u128 {
     match ip { IpAddr::V4(a) => u128::from(a.to_ipv6_mapped()), IpAddr::V6(a) => u128::from(a) }
 }
 
@@ -46,7 +46,7 @@ fn ip(s: &str) -> Option<u128> {
     s.parse::<IpAddr>().or_else(|_| s.parse::<std::net::SocketAddr>().map(|a| a.ip())).ok().map(mapped)
 }
 
-fn net(s: &str) -> Option<Net> {
+pub fn net(s: &str) -> Option<Net> {
     let (addr, len) = s.split_once('/').map_or((s, None), |(a, l)| (a, Some(l)));
     let ip = addr.parse::<IpAddr>().ok()?;
     let (max, extra) = if ip.is_ipv4() { (32, 96) } else { (128, 0) };
@@ -94,7 +94,7 @@ pub fn declare(name: String, geo: Geo) {
     geos.push((name, Arc::new(geo)));
 }
 
-fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool) -> u128 {
+pub fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool) -> u128 {
     while proxies.iter().any(|p| p.holds(addr)) {
         let list = xff.trim_end_matches([' ', ',']);
         let (head, last) = list.rfind([' ', ',']).map_or(("", list), |i| (&list[..i], &list[i + 1..]));
