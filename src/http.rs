@@ -1089,11 +1089,8 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
-    if let Some(resp) = auth_basic(level, &to) {
-        if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
-        return (resp, level, owned(to));
-    }
-    if let Some(resp) = Box::pin(auth_request(server, level, &mut to)).await {
+    let denied = match auth_basic(level, &to) { Some(resp) => Some(resp), None => Box::pin(auth_request(server, level, &mut to)).await };
+    if let Some(resp) = denied {
         if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
         return (resp, level, owned(to));
     }
@@ -1150,9 +1147,9 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
     for op in &level.auth_request_set {
         if let Op::Set(name, value) = op { assign(to, name, value.render(&done, &Sent::default())); }
     }
-    let deny = |status: u16| Box::new(Response { headers: resp.headers.iter().filter(|h| status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect(), ..special(status) });
-    let unexpected = |status| { error_log(level, to, &format!("auth request unexpected status: {status}")); deny(500) };
-    match resp.status { 200..300 => None, 401 | 403 => Some(deny(resp.status)), status => Some(unexpected(status)) }
+    let status = match resp.status { 200..300 => None, 401 | 403 => Some(resp.status), status => { error_log(level, to, &format!("auth request unexpected status: {status}")); Some(500) } };
+    let headers = resp.headers.iter().filter(|h| resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect();
+    status.map(|status| Box::new(Response { headers, ..special(status) }))
 }
 
 fn owned(to: Cow<'_, Request>) -> Option<Request> {
