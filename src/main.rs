@@ -1,3 +1,4 @@
+mod auth;
 mod body;
 mod cache;
 mod clock;

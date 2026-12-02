@@ -1084,11 +1084,42 @@ async fn respond<'a>(r: &Request, parsed: Result<(), u16>, (prefix, level, auto)
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
+    if let Some(resp) = auth_basic(level, &to) { return (resp, level, owned(to)); }
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
         Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, level, &to, prefix, client).await }).await),
         None => serve(&to, level, prefix, None, client).await,
     };
     (resp, level, owned(to))
+}
+
+fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
+    let realm = level.auth_basic.as_ref()?.render(r, &Sent::default());
+    let (file, prefix) = level.auth_basic_user_file.as_ref()?;
+    if realm == "off" { return None }
+    let challenge = || {
+        let mut resp = special(401);
+        resp.headers.push(("WWW-Authenticate".into(), format!("Basic realm=\"{realm}\"")));
+        Some(Box::new(resp))
+    };
+    let Some((user, key)) = crate::vars::basic_credentials(r) else {
+        log_at(level, r, "info", "no user/password was provided for basic authentication", "");
+        return challenge();
+    };
+    let path = prefix.join(file.render(r, &Sent::default()));
+    let text = match std::fs::read(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            let missing = e.kind() == std::io::ErrorKind::NotFound;
+            log_at(level, r, if missing { "error" } else { "crit" }, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), "");
+            return Some(Box::new(special(if missing { 403 } else { 500 })));
+        }
+    };
+    let user_text = String::from_utf8_lossy(&user);
+    match crate::auth::password(&text, &user) {
+        Some(stored) if crate::auth::verify(&key, stored) => None,
+        Some(_) => { error_log(level, r, &format!("user \"{user_text}\": password mismatch")); challenge() }
+        None => { error_log(level, r, &format!("user \"{user_text}\" was not found in \"{}\"", path.display())); challenge() }
+    }
 }
 
 fn owned(to: Cow<'_, Request>) -> Option<Request> {

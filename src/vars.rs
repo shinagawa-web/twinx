@@ -524,14 +524,20 @@ fn request_port(r: &Request) -> &str {
 }
 
 fn basic_user(r: &Request) -> Option<String> {
-    let auth = r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("authorization"))?.1.as_str();
-    let credentials = auth.get(..6).filter(|s| s.eq_ignore_ascii_case("basic ")).and(auth.get(6..))?.trim_start_matches(' ');
-    let decoded = decode_base64(credentials).filter(|_| !credentials.is_empty())?;
-    let user = &decoded[..decoded.iter().position(|&c| c == b':')?];
-    (!user.is_empty()).then(|| String::from_utf8_lossy(user).into_owned())
+    basic_credentials(r).map(|(user, _)| String::from_utf8_lossy(&user).into_owned())
 }
 
-fn decode_base64(s: &str) -> Option<Vec<u8>> {
+pub fn basic_credentials(r: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
+    let auth = r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("authorization"))?.1.as_str();
+    let credentials = auth.get(..6).filter(|s| s.eq_ignore_ascii_case("basic ")).and(auth.get(6..))?.trim_start_matches(' ');
+    let mut decoded = decode_base64(credentials).filter(|_| !credentials.is_empty())?;
+    let colon = decoded.iter().position(|&c| c == b':').filter(|&i| i > 0)?;
+    let password = decoded.split_off(colon + 1);
+    decoded.pop();
+    Some((decoded, password))
+}
+
+pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let digits: Option<Vec<u32>> = s.bytes().take_while(|&c| c != b'=').map(|c| ALPHABET.iter().position(|&a| a == c).map(|p| p as u32)).collect();
     let digits = digits.filter(|d| d.len() % 4 != 1)?;
