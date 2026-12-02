@@ -660,6 +660,11 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
                 format!("unknown directive \"{name}\", perhaps from a third-party module")
             };
             crate::config::note(&d.at, note);
+            // A variable it defines is known, with its value unknown, as in nginx it is defined.
+            if let Some(var) = defined_variable(d) {
+                crate::vars::add_user(var);
+                crate::config::note(&d.at, format!("the value of ${var} (\"{name}\" at {}) is not known", d.at));
+            }
             continue;
         }
         // What a types block holds are types, not directives.
@@ -667,6 +672,20 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
     out
+}
+
+/// The variable a directive defines, for one that twinx leaves out: map, geo, split_clients,
+/// perl_set, js_set and set_by_lua.
+fn defined_variable(d: &Directive) -> Option<&str> {
+    let arg = match d.name.as_str() {
+        "map" | "split_clients" => d.args.get(1),
+        "geo" => d.args.get(if d.args.len() == 1 { 0 } else { 1 }),
+        "perl_set" | "js_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
+        _ => None,
+    }?;
+    let name = arg.strip_prefix('$')?;
+    let name = name.strip_prefix('{').and_then(|n| n.strip_suffix('}')).unwrap_or(name);
+    (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(name)
 }
 
 /// Whether nginx has a directive of this name, in any module.
@@ -2985,6 +3004,37 @@ mod tests {
     }
 
     #[test]
+    fn analysis_knows_a_variable_from_a_skipped_directive() {
+        let text = "http {\nmap $http_upgrade $skipped_map_upgrade { default upgrade; '' close; }\ngeo $skipped_geo_inner { default 0; 10.0.0.0/8 1; }\nsplit_clients $remote_addr $skipped_split { 50% a; * b; }\nserver {\nlisten 127.0.0.1:8080;\nif ($skipped_geo_inner) { return 403; }\nlocation / {\nproxy_set_header Connection $skipped_map_upgrade;\nadd_header X-Variant $skipped_split;\nproxy_pass http://127.0.0.1:8081;\n}\n}\n}\n";
+        let (built, notes) = analyzed(text);
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, [
+            "t.conf:2: \"map\" is not implemented by twinx",
+            "t.conf:2: the value of $skipped_map_upgrade (\"map\" at t.conf:2) is not known",
+            "t.conf:3: \"geo\" is not implemented by twinx",
+            "t.conf:3: the value of $skipped_geo_inner (\"geo\" at t.conf:3) is not known",
+            "t.conf:4: \"split_clients\" is not implemented by twinx",
+            "t.conf:4: the value of $skipped_split (\"split_clients\" at t.conf:4) is not known",
+        ]);
+    }
+
+    #[test]
+    fn analysis_still_stops_at_an_undefined_variable() {
+        let text = "http { map $http_upgrade $skipped_defined { default 1; } server { listen 127.0.0.1:8080; location / { add_header X $skipped_undefined; } } }";
+        let (built, _) = analyzed(text);
+        let err = built.unwrap_err();
+        assert!(err.starts_with("unknown \"skipped_undefined\" variable"), "{err}");
+    }
+
+    #[test]
+    fn analysis_reads_the_variable_each_skipped_directive_defines() {
+        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "gzip_proxied any;"];
+        let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
+        let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
+        assert_eq!(vars, [Some("v1"), Some("v2"), Some("v3"), Some("v4"), Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
+    }
+
+    #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
         let text = "http {\nmap $a $b { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
@@ -2992,6 +3042,7 @@ mod tests {
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: \"map\" is not implemented by twinx",
+            "t.conf:2: the value of $b (\"map\" at t.conf:2) is not known",
             "t.conf:6: \"gzip_proxied\" is not implemented by twinx",
             "t.conf:11: \"stream\" is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
