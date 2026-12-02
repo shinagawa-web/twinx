@@ -658,7 +658,8 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
         if d.name == "user" && !root {
-            config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at));
+            // Whether it applies depends on how the server is started, not on the configuration.
+            if !crate::config::analyzing() { config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at)) }
             continue;
         }
         once(&main[..i], d)?;
@@ -2358,6 +2359,14 @@ mod tests {
         assert_eq!(c.warnings, [format!("{warning}1"), format!("{warning}2")]);
         assert!(c.user.is_none());
         assert!(build_text("http { }").unwrap().user.is_none());
+    }
+
+    #[test]
+    fn user_when_analyzing() {
+        // Checking does not know how the server will be started, so it does not warn.
+        let c = crate::config::analysis(|| build_text("user nobody; http { }").unwrap()).0;
+        assert!(c.warnings.is_empty());
+        assert!(c.user.is_none());
     }
 
     #[test]
