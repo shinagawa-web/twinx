@@ -1,4 +1,5 @@
 mod auth;
+mod autoindex;
 mod body;
 mod cache;
 mod clock;

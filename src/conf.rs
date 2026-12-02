@@ -210,6 +210,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("limit_rate_after", HSL | LIF, 1, 1, false),
     ("if_modified_since", HSL, 1, 1, false),
     ("auth_basic", HSL | LMT, 1, 1, false),
+    ("autoindex", HSL, 1, 1, false),
+    ("autoindex_format", HSL, 1, 1, false),
+    ("charset", HSL | LIF, 1, 1, false),
     ("auth_basic_user_file", HSL | LMT, 1, 1, false),
     ("auth_delay", HSL, 1, 1, false),
     ("auth_request", HSL, 1, 1, false),
@@ -422,6 +425,9 @@ pub struct Level {
     pub early_hints: Vec<Template>,
     pub proxy_set_body: Option<Template>,
     pub auth_basic: Option<Template>,
+    pub autoindex: bool,
+    pub autoindex_format: crate::autoindex::Format,
+    pub charset: Option<Template>,
     pub auth_basic_user_file: Option<(Template, PathBuf)>,
     pub auth_delay: Duration,
     pub auth_request: Option<String>,
@@ -1199,6 +1205,9 @@ impl Builder<'_> {
                 "proxy_method" => level.proxy_method = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "early_hints" => level.early_hints = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
                 "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
+                "autoindex" => level.autoindex = flag(d).map_err(at)?,
+                "autoindex_format" => level.autoindex_format = crate::autoindex::Format::parse(&d.args[0]).map_err(at)?,
+                "charset" => level.charset = (d.args[0] != "off").then(|| Template::parse(&d.args[0])).transpose().map_err(at)?,
                 "auth_basic" => level.auth_basic = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
                 "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
@@ -2714,6 +2723,11 @@ mod tests {
         let c = build_text("http { if_modified_since before; server { location / { if_modified_since off; } } }").unwrap();
         assert_eq!((c.servers[0].level.if_modified_since, c.servers[0].locations[0].level.if_modified_since), (Some(true), None));
         assert!(build_text("http { if_modified_since x; }").unwrap_err().starts_with("invalid value \"x\""));
+        let c = build_text("http { autoindex on; charset koi8-r; server { autoindex_format xml; location / { autoindex off; charset off; } } }").unwrap();
+        let (server, location) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+        assert_eq!((server.autoindex, server.autoindex_format, server.charset.is_some()), (true, crate::autoindex::Format::Xml, true));
+        assert_eq!((location.autoindex, location.autoindex_format, location.charset.is_some()), (false, crate::autoindex::Format::Xml, false));
+        assert!(build_text("http { autoindex_format yaml; }").unwrap_err().starts_with("invalid value \"yaml\""));
     }
 
     #[test]
