@@ -24,9 +24,10 @@ Of a reverse proxy, it does not have yet:
 - auth_request
 - map, geo and split_clients
 - grpc_pass
+- Proxying to servers over protocols other than HTTP: fastcgi, uwsgi, scgi and memcached. FastCGI comes first, for checking and explaining configurations (#520)
 - HTTP/3
 
-It does not have what is not a reverse proxy: mail, stream (TCP and UDP), fastcgi, uwsgi, scgi and memcached, SSI, WebDAV.
+It does not have what is not a reverse proxy: mail, stream (TCP and UDP), SSI, WebDAV.
 
 A configuration with a directive twinx does not know does not start: twinx stops with "unknown directive".
 
