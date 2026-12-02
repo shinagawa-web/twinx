@@ -8,6 +8,7 @@ mod coding;
 mod conf;
 mod expires;
 mod geo;
+mod map;
 mod limit;
 mod proxy_protocol;
 mod config;

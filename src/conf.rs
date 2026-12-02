@@ -218,6 +218,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("charset_types", HSL, 1, usize::MAX, false),
     ("charset_map", HTTP, 2, 2, true),
     ("geo", HTTP, 1, 2, true),
+    ("map", HTTP, 2, 2, true),
     ("http2_chunk_size", HSL, 1, 1, false),
     ("http2_body_preread_size", HTTP | SRV, 1, 1, false),
     ("output_buffers", HSL, 2, 2, false),
@@ -248,7 +249,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
-    "types", "auth_request_set", "geo", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from",
+    "types", "auth_request_set", "geo", "map", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from",
 ];
 
 const COMBINED: &str =
@@ -834,6 +835,7 @@ impl Builder<'_> {
             crate::geo::declare(name, geo);
         }
         declare(block);
+        crate::map::declare(block)?;
         self.limit_zones = crate::limit::declare(block, 8 * page_size())?;
         self.conn_zones = crate::limit::declare_conn(block, 8 * page_size())?;
         self.level(block, HTTP, &mut level)?;
@@ -1723,7 +1725,7 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<regex::bytes::Regex, regex
     regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" }))
 }
 
-fn pcre(p: &str) -> String {
+pub(crate) fn pcre(p: &str) -> String {
     let (mut out, mut rest) = (String::new(), p);
     while let Some(i) = rest.find("\\Q") {
         let (quoted, next) = rest[i + 2..].split_once("\\E").unwrap_or((&rest[i + 2..], ""));
@@ -3098,12 +3100,12 @@ mod tests {
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nmap $a $b { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nsplit_clients $a $b { * 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
-            "t.conf:2: \"map\" is not implemented by twinx",
+            "t.conf:2: \"split_clients\" is not implemented by twinx",
             "t.conf:6: \"gzip_proxied\" is not implemented by twinx",
             "t.conf:11: \"stream\" is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
@@ -3113,7 +3115,7 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["accept_mutex", "hash", "gzip_proxied", "allow"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
         // Serving still stops at each.
-        assert_eq!(build_text("http { map $a $b { default 1; } }").unwrap_err(), "unknown directive \"map\" in t.conf:1");
+        assert_eq!(build_text("http { split_clients $a $b { * 1; } }").unwrap_err(), "unknown directive \"split_clients\" in t.conf:1");
         assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), "unknown directive \"stream\" in t.conf:1");
     }
