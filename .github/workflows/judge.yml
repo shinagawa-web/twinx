@@ -1,8 +1,9 @@
 name: judge
 
 # The required check for every pull request into main. main's ruleset only
-# accepts a merge when this check passes on a branch that is up to date with
-# main, so whoever merges, the judge decides.
+# accepts a merge when this check passes, so whoever merges, the judge decides.
+# It does not ask for a branch that is up to date with main: the check is of
+# the pull request merged into main as main is when this run starts.
 #
 # pull_request_target runs this file as it is on main, never the copy in the
 # pull request, so a pull request cannot change how it is judged. The job
