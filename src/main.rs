@@ -9,6 +9,8 @@ mod h2;
 mod http;
 mod log;
 #[allow(dead_code)]
+mod nginx_directives;
+#[allow(dead_code)]
 mod nginx_variables;
 mod ocsp;
 mod resolver;
