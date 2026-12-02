@@ -2596,6 +2596,9 @@ mod tests {
     #[test]
     fn errors() {
         assert_eq!(build_text("nope;").unwrap_err(), "unknown directive \"nope\" in t.conf:1");
+        // Lua is read to its end, and serving still refuses it.
+        let e = build_text("http { server { location / {\ncontent_by_lua_block { ngx.say('}') } } } }").unwrap_err();
+        assert_eq!(e, "unknown directive \"content_by_lua_block\" in t.conf:2");
         assert_eq!(build_text("listen 80;").unwrap_err(), "\"listen\" directive is not allowed here in t.conf:1");
         assert_eq!(build_text("http;").unwrap_err(), "directive \"http\" has no opening \"{\" in t.conf:1");
         assert_eq!(build_text("pid;").unwrap_err(), "invalid number of arguments in \"pid\" directive in t.conf:1");
