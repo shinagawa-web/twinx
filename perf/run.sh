@@ -140,9 +140,10 @@ rm -rf "$work/out" && mkdir -p "$work/out" "$work/kept"
 image=ghcr.io/shinagawa-web/twinx/perf:$(bash lib/image-tag.sh)
 docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null 2>&1 ||
   docker build -q -t "$image" lib >/dev/null
+caps=(); for a in "$@"; do [ "$a" != --profile ] || caps=(--cap-add PERFMON); done
 # Loopback only. 1000 clients and their proxied connections need file
 # descriptors, local ports and, up to v0.3.0, a thread per connection.
-exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+exec docker run --rm --network none --user "$(id -u):$(id -g)" --cap-drop ALL "${caps[@]}" --security-opt no-new-privileges \
   --memory 4g --pids-limit 32768 --ulimit nofile=65536:65536 \
   --sysctl net.ipv4.ip_local_port_range="1024 65535" --sysctl net.ipv4.tcp_tw_reuse=1 \
   --tmpfs /work:rw,exec,size=2g \

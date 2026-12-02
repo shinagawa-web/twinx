@@ -1,7 +1,7 @@
 """Measures nginx and twinx under the same load, in one container.
 
     python3 /perf/bench.py --twinx /twinx/twinx --tag v0.4.0 --out /results/v0.4.0.json [--group tls] [--scenario <name>]... [--quick]
-        [--kept-nginx /kept/nginx.json]
+        [--kept-nginx /kept/nginx.json] [--profile]
 
 The servers run the same configuration, pinned to the machine's first CPU;
 wrk, the slow clients and the upstreams run on the others.
@@ -15,6 +15,8 @@ With --kept-nginx, nginx is measured only in the scenarios that file does not ha
 in the others twinx is checked against the answer kept, and measured alone.
 Every measurement records latency percentiles, errors, CPU time and its kernel
 share, memory, threads, socket queues and TCP counters.
+With --profile, twinx runs one more round of each scenario under perf record, not
+measured, and the symbols it spent its CPU in are written to profile/ beside --out.
 """
 
 import argparse
@@ -701,6 +703,8 @@ def main():
     parser.add_argument("--quick", action="store_true", help="one short round, to try things out")
     parser.add_argument("--kept-nginx", help="nginx's measurements kept from a tag (perf/lib/keep.py): nginx is "
                         "measured only in the scenarios not there")
+    parser.add_argument("--profile", action="store_true", help="a round of twinx alone in each scenario under perf record, "
+                        "not measured, its symbols written to profile/ beside --out")
     args = parser.parse_args()
     unknown = sorted(set(args.scenario or []) - {q["name"] for q in SCENARIOS})
     if unknown:
@@ -859,6 +863,33 @@ def main():
             r["died"] = True
         return r
 
+    def profile(q, kept, run):
+        """Writes where twinx spends its CPU in a round of q, by symbol."""
+        os.makedirs(profiles, exist_ok=True)
+        path = f"{profiles}/{re.sub(r'[^A-Za-z0-9_]+', '-', q['name']).strip('-')}.txt"
+        if "not_measured" in prepare(q, ["twinx"], kept)["twinx"]:
+            open(path, "w").write(f"# {q['name']}\nnot profiled: twinx did not answer as it should\n")
+            return
+        s = servers["twinx"]
+        if q["kind"] in ("load", "slow", "beside"):
+            load(s.port, q, warmup, load_cpu)
+        data = f"{WORK}/perf.data"
+        record = subprocess.Popen(["perf", "record", "-N", "-F", "999", "-o", data,
+                                   "-p", ",".join(str(p) for p in s.pids())],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        run(s)
+        record.send_signal(signal.SIGINT)
+        recorded = record.communicate()[1]
+        stop("twinx")
+        report = subprocess.run(["perf", "report", "-i", data, "--stdio", "--no-children", "--sort", "sym",
+                                 "--percent-limit", "1"], capture_output=True, text=True)
+        # Debian's perf leaves Rust's v0 symbols mangled.
+        report.stdout = subprocess.run(["c++filt"], input=report.stdout, capture_output=True, text=True).stdout or report.stdout
+        open(path, "w").write(f"# {q['name']}\n" + (report.stdout if report.returncode == 0 and report.stdout.strip()
+                                                     else f"perf record: {recorded}\nperf report: {report.stderr}"))
+
+    profiles = f"{os.path.dirname(os.path.abspath(args.out))}/profile"
     scenarios = []
     for q in wanted:
         sc = {k: v for k, v in q.items() if k != "files"}
@@ -873,6 +904,26 @@ def main():
         runs, state, measuring = {n: [] for n in here_names}, {}, here_names
         scenario_rounds = 1 if args.quick else q.get("rounds", rounds)
         wanted_seconds = seconds if args.quick else q.get("seconds", seconds)
+
+        def run(s):
+            if q.get("reload"):
+                return reloading(s, q, wanted_seconds, load_cpu)
+            if q["kind"] == "load":
+                return load(s.port, q, wanted_seconds, load_cpu)
+            if q["kind"] == "memory":
+                return held(s.port, q, 1 if q["client"] == "idle" else wanted_seconds, load_cpu)
+            if q["kind"] == "first":
+                return first_bytes(s.port, q, load_cpu, 5 if args.quick else 40)
+            if q["kind"] == "beside":
+                return beside(s.port, q, wanted_seconds, load_cpu)
+            clients = SlowClients(s.port, "headers", SLOW)
+            time.sleep(1.5)
+            res = load(s.port, q, wanted_seconds, load_cpu)
+            res["slow_connected"] = len(clients.socks)
+            res["slow_kept_open"] = clients.still_open()
+            clients.close()
+            return res
+
         for r in range(scenario_rounds):
             # Started again for each round: what a process is like (where its memory lies,
             # say) holds for all of its rounds, and is not what the scenario is about.
@@ -889,27 +940,6 @@ def main():
             # A different order each round, so no server is always measured first.
             first = r % len(here) if here else 0
             for name in here[first:] + here[:first]:
-                port = PORTS[name]
-
-                def run(s):
-                    if q.get("reload"):
-                        return reloading(s, q, wanted_seconds, load_cpu)
-                    if q["kind"] == "load":
-                        return load(port, q, wanted_seconds, load_cpu)
-                    if q["kind"] == "memory":
-                        return held(port, q, 1 if q["client"] == "idle" else wanted_seconds, load_cpu)
-                    if q["kind"] == "first":
-                        return first_bytes(port, q, load_cpu, 5 if args.quick else 40)
-                    if q["kind"] == "beside":
-                        return beside(port, q, wanted_seconds, load_cpu)
-                    clients = SlowClients(port, "headers", SLOW)
-                    time.sleep(1.5)
-                    res = load(port, q, wanted_seconds, load_cpu)
-                    res["slow_connected"] = len(clients.socks)
-                    res["slow_kept_open"] = clients.still_open()
-                    clients.close()
-                    return res
-
                 runs[name].append(measured(name, run, q.get("accepts"), q["kind"] == "load"))
                 if q.get("log"):
                     os.truncate(log_of(name, q), 0)
@@ -920,6 +950,8 @@ def main():
                 stop(name)
             if not measuring:
                 break
+        if args.profile and "not_measured" not in state["twinx"]:
+            profile(q, kept or {"nginx": state["nginx"]}, run)
         sc["rounds"] = scenario_rounds
         sc["servers"] = {n: {**state[n], "median": median_of(runs[n]), "runs": runs[n]} for n in here_names}
         scenarios.append(sc)

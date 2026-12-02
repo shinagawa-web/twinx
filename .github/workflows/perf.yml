@@ -42,6 +42,10 @@ on:
       scenarios:
         description: Names of scenarios of perf/lib/scenarios.py, separated by commas, or all (a tag only, and the default for one)
         required: false
+      profile:
+        description: Profile twinx's CPU in each scenario named, in a round of its own after the measurements
+        type: boolean
+        default: false
 
   pull_request:
     paths:
@@ -67,6 +71,7 @@ jobs:
       only: ${{ steps.what.outputs.only }}
       names: ${{ steps.what.outputs.names }}
       all: ${{ steps.what.outputs.all }}
+      profile: ${{ steps.what.outputs.profile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,6 +85,7 @@ jobs:
           PR: ${{ inputs.pr }}
           REF: ${{ inputs.ref }}
           SCENARIOS: ${{ inputs.scenarios }}
+          PROFILE: ${{ inputs.profile }}
         run: |
           if [ "${{ github.event_name }}" = pull_request ]; then
             TAG=$(gh release view -R shinagawa-web/twinx --json tagName -q .tagName)
@@ -129,6 +135,10 @@ jobs:
             echo "names=$names" >> "$GITHUB_OUTPUT"
             echo 'groups=["scenarios"]' >> "$GITHUB_OUTPUT"
           fi
+          if [ "$PROFILE" = true ]; then
+            grep -qx 'groups=\["scenarios"\]' "$GITHUB_OUTPUT" || { echo "profile is taken only with the scenarios named, not all"; exit 2; }
+            echo 'profile=true' >> "$GITHUB_OUTPUT"
+          fi
 
   measure:
     needs: what
@@ -146,10 +156,15 @@ jobs:
       ONLY: ${{ needs.what.outputs.only }}
       NAMES: ${{ needs.what.outputs.names }}
       ALL: ${{ needs.what.outputs.all }}
+      PROFILE: ${{ needs.what.outputs.profile }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Let perf in the measuring container read twinx's CPU events and the kernel's symbols
+        if: env.PROFILE != ''
+        run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
 
       # The registry and target/ of the last build of a pull request or a commit (perf/run.sh,
       # perf/work/build): only twinx itself is compiled. A tag's binary is fetched, not built.
@@ -176,8 +191,9 @@ jobs:
           if [ -n "$NAMES" ]; then
             pick=(); while IFS= read -r n; do pick+=(--scenario "$n"); done < <(jq -r '.[]' <<<"$NAMES")
           fi
-          perf/run.sh "${what[@]}" "${pick[@]}" ${ONLY:+--only "$ONLY" --quick} ${ALL:+--measure-nginx}
+          perf/run.sh "${what[@]}" "${pick[@]}" ${ONLY:+--only "$ONLY" --quick} ${ALL:+--measure-nginx} ${PROFILE:+--profile}
           mkdir -p part && cp perf/work/*/aarch64/"$GROUP".json part/
+          [ -z "$PROFILE" ] || cp -r perf/work/*/aarch64/out/profile part/
 
       - uses: actions/cache/save@v4
         if: >-
@@ -218,6 +234,14 @@ jobs:
           python3 perf/lib/merge.py "merged/aarch64/$name.json" parts/*.json
           [ -z "$ALL" ] || python3 perf/lib/keep.py "merged/aarch64/$name.json" merged/aarch64/nginx.json
           python3 perf/lib/compare.py "merged/aarch64/$name.json" --nginx perf/results/aarch64/nginx.json >> "$GITHUB_STEP_SUMMARY"
+          if [ -d parts/profile ]; then
+            cp -r parts/profile merged/aarch64/
+            for f in parts/profile/*.txt; do
+              printf '\n### Where twinx spent its CPU: %s\n\nThe first 10 symbols; all of them over 1%% are in the artifact.\n\n```\n' "$(head -1 "$f" | cut -c3-)"
+              grep -v -e '^#' -e '^[[:space:]]*$' "$f" | head -10
+              printf '```\n'
+            done >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
