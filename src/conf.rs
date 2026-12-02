@@ -514,6 +514,8 @@ pub struct Server {
     pub backlogs: Vec<(SocketAddr, i32)>,
     pub ipv6only_off: Vec<SocketAddr>,
     pub http2: Vec<SocketAddr>,
+    /// Each address listened on, and whether it is QUIC, which is UDP and so apart from TCP.
+    pub sockets: Vec<(SocketAddr, bool)>,
     pub named: bool,
 }
 
@@ -746,7 +748,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), named: false };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), sockets: Vec::new(), named: false };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -796,6 +798,7 @@ impl Builder<'_> {
             }
         }
         if s.listen.is_empty() { s.listen.push(SocketAddr::from(([0, 0, 0, 0], 80))); }
+        s.sockets = if listens.is_empty() { vec![(s.listen[0], false)] } else { listens };
         let l = &s.level;
         if let Some(cert) = l.ssl_certificate.get(l.ssl_certificate_key.len()) {
             return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()));
@@ -1504,7 +1507,8 @@ fn seconds(s: &str) -> Result<Duration, String> {
 
 /// Finds each server name that an earlier server has on the same address, as nginx does when it
 /// builds the server names of an address: a server without `server_name` has the name "", a name
-/// such as ".example.com" also takes "example.com", and regular expressions never conflict.
+/// such as ".example.com" also takes "example.com", and regular expressions never conflict. A QUIC
+/// address is apart from the TCP one on the same port.
 fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, String)> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
@@ -1518,12 +1522,12 @@ fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, St
         else if n.ends_with(".*") { vec![(2, n.to_string())] }
         else { vec![(0, n.to_string())] }
     };
-    let mut addrs: Vec<SocketAddr> = Vec::new();
-    for a in servers.iter().flat_map(|s| &s.listen) { if !addrs.contains(a) { addrs.push(*a) } }
+    let mut sockets: Vec<(SocketAddr, bool)> = Vec::new();
+    for a in servers.iter().flat_map(|s| &s.sockets) { if !sockets.contains(a) { sockets.push(*a) } }
     let mut conflicts = Vec::new();
-    for addr in addrs {
-        let mut taken: HashMap<(u8, String), usize> = HashMap::new();
-        for (i, _) in servers.iter().enumerate().filter(|(_, s)| s.listen.contains(&addr)) {
+    for socket in sockets {
+        let (addr, mut taken) = (socket.0, HashMap::<(u8, String), usize>::new());
+        for (i, _) in servers.iter().enumerate().filter(|(_, s)| s.sockets.contains(&socket)) {
             for n in &names[i] {
                 let keys = keys(n);
                 if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
@@ -2120,6 +2124,12 @@ mod tests {
         assert!(conflicts("server { listen 8080; server_name a; }\nserver { listen 8080; server_name b; }").is_empty());
         assert!(conflicts("server { listen 8080; server_name ~^a; }\nserver { listen 8080; server_name ~^a; }").is_empty());
         assert!(conflicts("server { listen 8080; server_name a a; }").is_empty());
+        let tls = "ssl_certificate t.crt; ssl_certificate_key t.key;";
+        let quic = |servers: &str| crate::config::analysis(|| build_text(&format!("http {{ {tls}\n{servers}\n}}")).unwrap().conflicts).0;
+        assert!(quic("server { listen 443 ssl; server_name a; }\nserver { listen 443 quic; server_name a; }").is_empty());
+        assert_eq!(quic("server { listen 443 quic; server_name a; }\nserver { listen 443 quic; server_name a; }"), [warning("3", "a", "0.0.0.0:443")]);
+        assert_eq!(quic("server { listen 443 quic; }\nserver { listen 443 quic; }"), [warning("3", "", "0.0.0.0:443")]);
+        assert_eq!(quic("server { listen 443 ssl; listen 443 quic; server_name a; }\nserver { listen 443 ssl; listen 443 quic; server_name a; }"), vec![warning("3", "a", "0.0.0.0:443"); 2]);
         assert!(conflicts("server { listen 127.0.0.1:8080; }\nserver { listen 0.0.0.0:8080; }\nserver { listen 8081; }").is_empty());
     }
 
