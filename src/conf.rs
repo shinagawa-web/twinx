@@ -233,6 +233,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("limit_conn_log_level", HSL, 1, 1, false),
     ("limit_conn_status", HSL, 1, 1, false),
     ("limit_conn_dry_run", HSL, 1, 1, false),
+    ("set_real_ip_from", HSL, 1, 1, false),
+    ("real_ip_header", HSL, 1, 1, false),
+    ("real_ip_recursive", HSL, 1, 1, false),
     ("auth_basic_user_file", HSL | LMT, 1, 1, false),
     ("auth_delay", HSL, 1, 1, false),
     ("auth_request", HSL, 1, 1, false),
@@ -244,7 +247,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
-    "types", "auth_request_set", "geo", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn",
+    "types", "auth_request_set", "geo", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from",
 ];
 
 const COMBINED: &str =
@@ -468,6 +471,9 @@ pub struct Level {
     pub limit_conn_log_level: usize,
     pub limit_conn_status: u16,
     pub limit_conn_dry_run: bool,
+    pub real_ip_from: Vec<crate::geo::Net>,
+    pub real_ip_header: String,
+    pub real_ip_recursive: bool,
     pub proxy_limit_rate: Template,
     pub if_modified_since: Option<bool>,
     pub ssl_certificate: Vec<PathBuf>,
@@ -567,6 +573,7 @@ pub struct Server {
     pub backlogs: Vec<(SocketAddr, i32)>,
     pub ipv6only_off: Vec<SocketAddr>,
     pub http2: Vec<SocketAddr>,
+    pub proxy_protocol: Vec<SocketAddr>,
     /// Each address listened on, and whether it is QUIC, which is UDP and so apart from TCP.
     pub sockets: Vec<(SocketAddr, bool)>,
     pub named: bool,
@@ -777,7 +784,7 @@ impl Builder<'_> {
 
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, http2_chunk_size: 8 << 10, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -841,7 +848,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), sockets: Vec::new(), named: false };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -866,6 +873,7 @@ impl Builder<'_> {
                     }
                     if d.args[1..].iter().any(|a| a == "ssl") { s.ssl.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "http2") { s.http2.extend(&addrs); }
+                    if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend(&addrs); }
                     if default { s.defaults.extend(&addrs); }
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("backlog=")) {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
@@ -951,6 +959,7 @@ impl Builder<'_> {
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut limits: Option<Vec<crate::limit::Limit>> = None;
         let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
+        let mut real_from: Option<Vec<crate::geo::Net>> = None;
         let mut types: Option<HashMap<String, String>> = None;
         let (mut hidden, mut passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
@@ -1270,6 +1279,9 @@ impl Builder<'_> {
                 "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
                 "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
                 "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
+                "set_real_ip_from" => real_from.get_or_insert_default().extend(Some(crate::geo::net(&d.args[0]).ok_or_else(|| at(format!("invalid parameter \"{}\"", d.args[0])))?)),
+                "real_ip_header" => level.real_ip_header = d.args[0].clone(),
+                "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
                 "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
                 "output_buffers" => { d.args[0].parse::<usize>().ok().filter(|&n| n > 0).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(|| at("invalid value \"output_buffers\" directive".into()))?; }
                 "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
@@ -1295,6 +1307,7 @@ impl Builder<'_> {
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
         if let Some(limits) = limits { level.limit_req = limits; }
         if let Some(conns) = conns { level.limit_conn = conns; }
+        if let Some(from) = real_from { level.real_ip_from = from; }
         if let Some(types) = types { level.types = Some(Arc::new(types)); }
         if let Some(hidden) = hidden { level.proxy_hide_header = hidden; }
         if let Some(passed) = passed { level.proxy_pass_header = passed; }
@@ -3255,6 +3268,15 @@ mod tests {
         assert_eq!(c.servers[0].locations.iter().map(|l| l.level.auth_request_set.len()).collect::<Vec<_>>(), [2, 1]);
         assert!(build_text("http { auth_request_set $uri 1; }").is_err());
         assert!(build_text("http { auth_request_set a 1; }").is_err());
+    }
+
+    #[test]
+    fn real_ip_settings() {
+        let c = build_text("http { set_real_ip_from 10.0.0.0/8; set_real_ip_from ::1; server { listen 127.0.0.1:8080 proxy_protocol; location / { real_ip_header proxy_protocol; real_ip_recursive on; } } }").unwrap();
+        let l = &c.servers[0].locations[0].level;
+        assert_eq!((l.real_ip_from.len(), l.real_ip_header.as_str(), l.real_ip_recursive, c.servers[0].level.real_ip_header.as_str()), (2, "proxy_protocol", true, "X-Real-IP"));
+        assert_eq!(c.servers[0].proxy_protocol, ["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]);
+        assert!(build_text("http { set_real_ip_from x; }").is_err());
     }
 
     #[test]
