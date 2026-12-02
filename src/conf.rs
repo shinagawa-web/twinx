@@ -750,8 +750,8 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
             }
             continue;
         }
-        // What a types block holds are types, not directives.
-        let inner = d.block.as_deref().filter(|_| d.name != "types").map(skip_unimplemented);
+        // What a types, map, geo or charset_map block holds are entries, not directives.
+        let inner = d.block.as_deref().filter(|_| !["types", "map", "geo", "charset_map"].contains(&d.name.as_str())).map(skip_unimplemented);
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
     out
