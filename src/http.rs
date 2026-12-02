@@ -1291,6 +1291,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
         resp.headers.extend([("Expires".to_string(), e), ("Cache-Control".to_string(), cc)]);
     }
+    if let Some(cs) = resp.ctype.as_deref().and_then(|t| charset(level, r, t, resp.status)) { resp.ctype = resp.ctype.take().map(|t| format!("{t}; charset={cs}").into()); }
     let so_far = |resp: Response, trailers: Vec<(String, String)>| {
         let mut headers = resp.headers;
         if let Some(ctype) = resp.ctype { headers.insert(0, ("Content-Type".to_string(), ctype.into_owned())); }
@@ -2101,8 +2102,27 @@ fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
         if !skipped { return if err.kind() == NotFound { index_error(level, r, &file, &err) } else { special(500) }; }
         dir_tested = true;
     }
+    if level.autoindex && r.method != "POST" { return autoindex(level, r, dir); }
     error_log(level, r, &format!("directory index of \"{}/\" is forbidden", dir.display().to_string().trim_end_matches('/')));
     special(403)
+}
+
+fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
+    use crate::autoindex::Format;
+    let callback = Template::parse("$arg_callback").map(|t| t.render(r, &Sent::default())).unwrap_or_default();
+    let callback = if level.autoindex_format == Format::Jsonp { callback } else { String::new() };
+    if !crate::autoindex::valid_callback(&callback) { log_at(level, r, "info", &format!("client sent invalid callback name: \"{callback}\""), ""); return special(400); }
+    let ctype = match level.autoindex_format { Format::Html => "text/html", Format::Xml => "text/xml; charset=utf-8", Format::Jsonp if !callback.is_empty() => "application/javascript", _ => "application/json" };
+    let utf8 = charset(level, r, ctype, 200).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
+    let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, utf8, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
+    listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
+}
+
+fn charset(level: &Level, r: &Request, ctype: &str, status: u16) -> Option<String> {
+    const TYPES: &[&str] = &["text/html", "text/xml", "text/plain", "text/vnd.wap.wml", "application/javascript", "application/rss+xml"];
+    let mime = ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let set = !ctype.contains("charset=") && TYPES.contains(&mime.as_str()) && status != 301 && status != 302;
+    level.charset.as_ref().filter(|_| set).map(|t| t.render(r, &Sent::default()))
 }
 
 fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io::Error) -> Response {
@@ -7094,6 +7114,37 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(status("/a/?x"), (200, "i/a/index.html".to_string()));
         assert_eq!(status("/a/empty/").0, 403);
         assert_eq!(status("/a/none/").0, 404);
+    }
+
+    #[test]
+    fn autoindex_and_charset() {
+        let dir = std::env::temp_dir().join(format!("twinx-autoindex-http-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("\u{444}"), "").unwrap();
+        let text = format!("http {{ server {{ root {d}; error_log {d}/e.log info; autoindex on; location /u/ {{ alias {d}/; charset utf-8; }} \
+                            location /j/ {{ alias {d}/; autoindex_format jsonp; }} location /n/ {{ autoindex off; }} }} }}", d = dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let answer = |target: &str, method: &str| {
+            let (_, r) = request(&format!("{method} {target} HTTP/1.0\n\n"));
+            let (resp, level, _) = block_on(answer(s, &r, Ok(()), location(s, &r.uri), None));
+            let utf8 = charset(level, &r, resp.ctype.as_deref().unwrap_or_default(), resp.status);
+            (resp.status, resp.ctype.unwrap_or_default().into_owned(), String::from_utf8_lossy(&resp.body).into_owned(), utf8)
+        };
+        let (status, ctype, body, utf8) = answer("/u/", "GET");
+        assert_eq!((status, ctype.as_str(), utf8.as_deref()), (200, "text/html", Some("utf-8")));
+        assert!(body.contains("<a href=\"d/\">d/</a>") && body.contains("<a href=\"%D1%84\">\u{444}</a>"));
+        assert_eq!(answer("/j/?callback=f", "GET").1, "application/javascript");
+        assert!(answer("/j/?callback=f", "GET").2.starts_with("/* callback */\r\nf(["));
+        assert_eq!(answer("/j/", "GET").1, "application/json");
+        assert_eq!(answer("/j/?callback=a-b", "GET").0, 400);
+        assert_eq!(answer("/j/nope/", "GET").0, 404);
+        assert_eq!(answer("/n/", "GET").0, 404);
+        assert_eq!(answer("/", "POST").0, 403);
+        assert_eq!(answer("/", "GET").3, None);
+        let log = std::fs::read_to_string(dir.join("e.log")).unwrap();
+        assert!(log.contains("client sent invalid callback name: \"a-b\""));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
