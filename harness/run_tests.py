@@ -10,6 +10,13 @@ standard output, which the server under test cannot write to (tap.pl).
   run_tests.py --nginx --out results/nginx.json
   run_tests.py --twinx target/release/twinx rewrite.t index.t
   run_tests.py --twinx target/release/twinx --reference results/nginx.json
+  run_tests.py --twinx target/release/twinx --check-configs map.t
+
+With --check-configs, TEST_NGINX_BINARY is harness/check-configs.sh, which runs
+"twinx check" on each configuration the test starts twinx with, before it
+starts twinx. Each file's results then have a "checks" list: for each start,
+the check's notes, with the test directory written as %%TESTDIR%%, and its
+exit status.
 
 With --reference, each file is also reported as passing or failing: it fails
 when a subtest that passes on nginx does not pass on twinx.
@@ -24,8 +31,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -43,6 +52,8 @@ REGISTRY = "ghcr.io/shinagawa-web"
 
 NGINX_BINARY = "/usr/sbin/nginx"
 TWINX_BINARY = "/usr/local/bin/twinx"
+CHECK_WRAPPER = HARNESS / "check-configs.sh"
+CHECK_BINARY = "/usr/local/bin/twinx-check-configs"
 TIMEOUT = 300
 
 PLAN = re.compile(r"^1\.\.(\d+)(?:\s*#\s*skip\S*\s*(.*))?$", re.IGNORECASE)
@@ -114,7 +125,21 @@ def parse_tap(text):
     return tests, planned, skip_all
 
 
-def run_file(tag, name, binary, profiles):
+def read_checks(directory):
+    """The checks check-configs.sh left in directory, in the order the servers started."""
+    checks = []
+    for entry in sorted((p for p in directory.iterdir() if p.name.isdigit()), key=lambda p: int(p.name)):
+        prefix = (entry / "prefix").read_text(errors="replace") if (entry / "prefix").exists() else ""
+        notes = (entry / "notes").read_text(errors="replace") if (entry / "notes").exists() else ""
+        status = (entry / "status").read_text().strip() if (entry / "status").exists() else ""
+        testdir = prefix.rstrip("/")
+        if testdir:
+            notes = notes.replace(testdir, "%%TESTDIR%%")
+        checks.append({"notes": notes.splitlines(), "exit": int(status) if status.isdigit() else None})
+    return checks
+
+
+def run_file(tag, name, binary, profiles, check_configs=False):
     container = f"twinx-test-{uuid.uuid4().hex[:12]}"
     command = [
         "docker", "run", "--rm", "--name", container, "--network", "none",
@@ -124,6 +149,11 @@ def run_file(tag, name, binary, profiles):
     ]
     if binary is None:
         command += ["-e", f"TEST_NGINX_BINARY={NGINX_BINARY}"]
+    elif check_configs:
+        checks_dir = Path(tempfile.mkdtemp(prefix="twinx-checks-"))
+        os.chmod(checks_dir, 0o777)
+        command += ["-v", f"{binary}:{TWINX_BINARY}:ro", "-v", f"{CHECK_WRAPPER}:{CHECK_BINARY}:ro",
+                    "-v", f"{checks_dir}:/checks", "-e", f"TEST_NGINX_BINARY={CHECK_BINARY}"]
     else:
         command += ["-v", f"{binary}:{TWINX_BINARY}:ro", "-e", f"TEST_NGINX_BINARY={TWINX_BINARY}"]
     if profiles:
@@ -140,7 +170,7 @@ def run_file(tag, name, binary, profiles):
         stdout = stdout if isinstance(stdout, str) else stdout.decode(errors="replace")
         stderr = stderr if isinstance(stderr, str) else stderr.decode(errors="replace")
     tests, planned, skip_all = parse_tap(stdout)
-    return {
+    result = {
         "file": name,
         "planned": planned,
         "skip_all": skip_all,
@@ -149,6 +179,10 @@ def run_file(tag, name, binary, profiles):
         "seconds": round(time.monotonic() - started, 1),
         "stderr": stderr[-4000:],
     }
+    if binary is not None and check_configs:
+        result["checks"] = read_checks(checks_dir)
+        shutil.rmtree(checks_dir, ignore_errors=True)
+    return result
 
 
 def main():
@@ -161,8 +195,12 @@ def main():
     parser.add_argument("--out", help="write the results as JSON to this file")
     parser.add_argument("--profiles", help="a directory twinx writes coverage profiles to")
     parser.add_argument("--reference", help="results for nginx to compare with (from --nginx --out)")
+    parser.add_argument("--check-configs", action="store_true",
+                        help="run twinx check on each configuration a test starts twinx with (twinx only)")
     parser.add_argument("--jobs", type=int, default=8)
     args = parser.parse_args()
+    if args.check_configs and not args.twinx:
+        parser.error("--check-configs needs --twinx")
 
     if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
         print("harness: cannot reach the Docker daemon", file=sys.stderr)
@@ -186,7 +224,7 @@ def main():
                     "seconds": 0, "stderr": f"twinx binary not found at {binary}"} for f in files]
     else:
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            results = list(pool.map(lambda f: run_file(tag, f, binary, profiles), files))
+            results = list(pool.map(lambda f: run_file(tag, f, binary, profiles, args.check_configs), files))
 
     reference = json.loads(Path(args.reference).read_text())["files"] if args.reference else None
     for r in results:
