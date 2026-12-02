@@ -155,3 +155,24 @@ files = [
   "twinx_reopen.t",
   "twinx_log_not_found.t",
 ]
+
+# Stage 7: configurations people write (#520). Files that need, besides the
+# modules and test client features of stages 1 to 5, only map, geo,
+# split_clients, charset, auth_basic, autoindex, limit_req, limit_conn, realip
+# and auth_request; files that also need fastcgi, uwsgi, scgi, memcached, grpc,
+# HTTP/3, stream, access, unix sockets or other modules wait.
+[stage7]
+files = [
+  "auth_basic.t", "auth_delay.t", "auth_request_set.t", "autoindex.t",
+  "autoindex_format.t", "autoindex_win32.t", "charset.t", "charset_gzip_static.t",
+  "config_dump.t", "error_log.t", "geo.t", "geo_binary.t", "geo_include.t",
+  "geo_ipv6.t", "geo_volatile.t", "h2.t", "h2_auth_request.t", "h2_limit_conn.t",
+  "h2_limit_req.t", "h2_proxy_protocol.t", "h2_request_body_preread.t",
+  "h2_ssl_proxy_protocol.t", "http_keepalive_shutdown.t",
+  "http_location_predicate_extra.t", "limit_conn.t", "limit_conn_complex.t",
+  "limit_conn_dry_run.t", "limit_req.t", "limit_req2.t", "limit_req_delay.t",
+  "limit_req_dry_run.t", "map.t", "map_complex.t", "map_volatile.t",
+  "proxy_connection_headers.t", "proxy_protocol2_tlv.t", "range.t", "range_charset.t",
+  "realip.t", "realip_remote_addr.t", "realip_remote_port.t", "split_clients.t",
+  "ssl_certificate.t", "ssl_store_keys.t", "syslog.t",
+]
