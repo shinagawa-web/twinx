@@ -1291,7 +1291,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
         resp.headers.extend([("Expires".to_string(), e), ("Cache-Control".to_string(), cc)]);
     }
-    if let Some(cs) = resp.ctype.as_deref().and_then(|t| charset(level, r, t, resp.status)) { resp.ctype = resp.ctype.take().map(|t| format!("{t}; charset={cs}").into()); }
+    if let Some(to) = resp.ctype.as_deref().and_then(|t| destination(level, r, t)) { set_charset(level, r, &mut resp, to); }
     let so_far = |resp: Response, trailers: Vec<(String, String)>| {
         let mut headers = resp.headers;
         if let Some(ctype) = resp.ctype { headers.insert(0, ("Content-Type".to_string(), ctype.into_owned())); }
@@ -2113,16 +2113,30 @@ fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     let callback = if level.autoindex_format == Format::Jsonp { callback } else { String::new() };
     if !crate::autoindex::valid_callback(&callback) { log_at(level, r, "info", &format!("client sent invalid callback name: \"{callback}\""), ""); return special(400); }
     let ctype = match level.autoindex_format { Format::Html => "text/html", Format::Xml => "text/xml; charset=utf-8", Format::Jsonp if !callback.is_empty() => "application/javascript", _ => "application/json" };
-    let utf8 = charset(level, r, ctype, 200).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
+    let utf8 = destination(level, r, ctype).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
     let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, utf8, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
     listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
 }
 
-fn charset(level: &Level, r: &Request, ctype: &str, status: u16) -> Option<String> {
-    const TYPES: &[&str] = &["text/html", "text/xml", "text/plain", "text/vnd.wap.wml", "application/javascript", "application/rss+xml"];
-    let mime = ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    let set = !ctype.contains("charset=") && TYPES.contains(&mime.as_str()) && status != 301 && status != 302;
+fn destination(level: &Level, r: &Request, ctype: &str) -> Option<String> {
+    let mime = crate::charset::mime(ctype);
+    let typed = level.charset_types.as_ref().map_or_else(|| crate::charset::TYPES.contains(&mime.as_str()), |t| t.iter().any(|t| t == "*" || *t == mime));
+    let set = if crate::charset::param(ctype).is_some() { level.override_charset } else { typed };
     level.charset.as_ref().filter(|_| set).map(|t| t.render(r, &Sent::default()))
+}
+
+fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
+    let ctype = resp.ctype.as_deref().unwrap_or_default();
+    let from = crate::charset::param(ctype).map(str::to_string).or_else(|| level.source_charset.as_ref().map(|t| t.render(r, &Sent::default()))).filter(|from| !from.eq_ignore_ascii_case(&to));
+    let table = from.as_ref().map(|from| crate::charset::table(&level.charset_maps, from, &to).ok_or(from));
+    if let Some(Err(from)) = table { return error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")) }
+    let coded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
+    if coded && table.is_some() { return }
+    let mime = crate::charset::mime(ctype);
+    resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
+    let Some(Ok(table)) = table else { return };
+    let coder = Some(Box::new(Coder::recode(table)));
+    match (&mut resp.rest, &mut resp.file) { (Some(rest), _) => rest.coder = coder, (_, Some(file)) => file.coder = coder, _ => (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None) }
 }
 
 fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io::Error) -> Response {
@@ -7117,6 +7131,33 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn charset_recodes() {
+        let dir = std::env::temp_dir().join(format!("twinx-charset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("http {{ charset_map B A {{ 58 59; }} server {{ error_log {d}/e.log; location /r {{ charset A; source_charset B; }} \
+                            location /o {{ charset B; override_charset on; }} location /t {{ charset A; charset_types text/foo; }} location /n {{ charset C; source_charset B; }} }} }}", d = dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let run = |target: &str, ctype: &str, status: u16, headers: Vec<(String, String)>| {
+            let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
+            let level = location(s, &r.uri).1;
+            let mut resp = Response { status, ctype: Some(ctype.to_string().into()), body: b"XYZ".to_vec(), headers, ..Response::default() };
+            if let Some(to) = destination(level, &r, ctype) { set_charset(level, &r, &mut resp, to); }
+            (resp.ctype.unwrap_or_default().into_owned(), String::from_utf8(resp.body).unwrap())
+        };
+        assert_eq!(run("/r", "text/html", 200, vec![]), ("text/html; charset=A".into(), "YYZ".into()));
+        assert_eq!(run("/r", "text/html", 302, vec![]), ("text/html".into(), "YYZ".into()));
+        assert_eq!(run("/r", "text/html", 200, vec![("Content-Encoding".into(), "gzip".into())]), ("text/html".into(), "XYZ".into()));
+        assert_eq!(run("/r", "image/gif", 200, vec![]), ("image/gif".into(), "XYZ".into()));
+        assert_eq!(run("/r", "text/html; charset=A", 200, vec![]), ("text/html; charset=A".into(), "XYZ".into()));
+        assert_eq!(run("/o", "text/html; charset=\"A\"", 200, vec![]), ("text/html; charset=B".into(), "XXZ".into()));
+        assert_eq!(run("/t", "text/foo", 200, vec![]), ("text/foo; charset=A".into(), "XYZ".into()));
+        assert_eq!(run("/n", "text/html", 200, vec![]), ("text/html".into(), "XYZ".into()));
+        assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("no \"charset_map\" between the charsets \"B\" and \"C\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn autoindex_and_charset() {
         let dir = std::env::temp_dir().join(format!("twinx-autoindex-http-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("d")).unwrap();
@@ -7128,7 +7169,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let answer = |target: &str, method: &str| {
             let (_, r) = request(&format!("{method} {target} HTTP/1.0\n\n"));
             let (resp, level, _) = block_on(answer(s, &r, Ok(()), location(s, &r.uri), None));
-            let utf8 = charset(level, &r, resp.ctype.as_deref().unwrap_or_default(), resp.status);
+            let utf8 = destination(level, &r, resp.ctype.as_deref().unwrap_or_default());
             (resp.status, resp.ctype.unwrap_or_default().into_owned(), String::from_utf8_lossy(&resp.body).into_owned(), utf8)
         };
         let (status, ctype, body, utf8) = answer("/u/", "GET");
