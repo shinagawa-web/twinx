@@ -8,6 +8,7 @@ mod config;
 mod h2;
 mod http;
 mod log;
+// Only the names are read so far, not the contexts and arguments.
 #[allow(dead_code)]
 mod nginx_directives;
 #[allow(dead_code)]
