@@ -186,6 +186,351 @@ LEFT_OUT = {
     "proxy_ssl_conf_command": "valid commands depend on the OpenSSL build",
 }
 
+# (directive, context) left out of the accepted cases, and why; "*" for every context.
+# NO_SAMPLE: nginx 1.30.6 refuses the arguments the table's kind gives (or the
+# skeleton lacks a prerequisite), and no hand-written sample is there yet.
+NO_SAMPLE = "no valid sample yet"
+LEFT_OUT_CASES = {
+    ("add_header_inherit", "Http"): NO_SAMPLE,
+    ("add_header_inherit", "HttpLocation"): NO_SAMPLE,
+    ("add_header_inherit", "HttpLocationIf"): NO_SAMPLE,
+    ("add_header_inherit", "HttpServer"): NO_SAMPLE,
+    ("add_trailer_inherit", "Http"): NO_SAMPLE,
+    ("add_trailer_inherit", "HttpLocation"): NO_SAMPLE,
+    ("add_trailer_inherit", "HttpLocationIf"): NO_SAMPLE,
+    ("add_trailer_inherit", "HttpServer"): NO_SAMPLE,
+    ("allow", "Http"): NO_SAMPLE,
+    ("allow", "HttpLimitExcept"): NO_SAMPLE,
+    ("allow", "HttpLocation"): NO_SAMPLE,
+    ("allow", "HttpServer"): NO_SAMPLE,
+    ("allow", "Stream"): NO_SAMPLE,
+    ("allow", "StreamServer"): NO_SAMPLE,
+    ("auth_request_set", "Http"): NO_SAMPLE,
+    ("auth_request_set", "HttpLocation"): NO_SAMPLE,
+    ("auth_request_set", "HttpServer"): NO_SAMPLE,
+    ("autoindex_format", "Http"): NO_SAMPLE,
+    ("autoindex_format", "HttpLocation"): NO_SAMPLE,
+    ("autoindex_format", "HttpServer"): NO_SAMPLE,
+    ("charset_map", "Http"): NO_SAMPLE,
+    ("client_body_temp_path", "Http"): NO_SAMPLE,
+    ("daemon", "Main"): NO_SAMPLE,
+    ("dav_access", "Http"): NO_SAMPLE,
+    ("dav_access", "HttpLocation"): NO_SAMPLE,
+    ("dav_access", "HttpServer"): NO_SAMPLE,
+    ("dav_methods", "Http"): NO_SAMPLE,
+    ("dav_methods", "HttpLocation"): NO_SAMPLE,
+    ("dav_methods", "HttpServer"): NO_SAMPLE,
+    ("debug_points", "Main"): NO_SAMPLE,
+    ("deny", "Http"): NO_SAMPLE,
+    ("deny", "HttpLimitExcept"): NO_SAMPLE,
+    ("deny", "HttpLocation"): NO_SAMPLE,
+    ("deny", "HttpServer"): NO_SAMPLE,
+    ("deny", "Stream"): NO_SAMPLE,
+    ("deny", "StreamServer"): NO_SAMPLE,
+    ("events", "Main"): NO_SAMPLE,
+    ("fastcgi_bind", "Http"): NO_SAMPLE,
+    ("fastcgi_bind", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_bind", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_buffers", "Http"): NO_SAMPLE,
+    ("fastcgi_buffers", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_buffers", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_busy_buffers_size", "Http"): NO_SAMPLE,
+    ("fastcgi_busy_buffers_size", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_busy_buffers_size", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_cache", "Http"): NO_SAMPLE,
+    ("fastcgi_cache", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_cache", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_cache_methods", "Http"): NO_SAMPLE,
+    ("fastcgi_cache_methods", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_cache_methods", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_cache_path", "Http"): NO_SAMPLE,
+    ("fastcgi_cache_use_stale", "Http"): NO_SAMPLE,
+    ("fastcgi_cache_use_stale", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_cache_use_stale", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_ignore_headers", "Http"): NO_SAMPLE,
+    ("fastcgi_ignore_headers", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_ignore_headers", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_max_temp_file_size", "Http"): NO_SAMPLE,
+    ("fastcgi_max_temp_file_size", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_max_temp_file_size", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_next_upstream", "Http"): NO_SAMPLE,
+    ("fastcgi_next_upstream", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_next_upstream", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_pass", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_pass", "HttpLocationIf"): NO_SAMPLE,
+    ("fastcgi_split_path_info", "Http"): NO_SAMPLE,
+    ("fastcgi_split_path_info", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_split_path_info", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_store_access", "Http"): NO_SAMPLE,
+    ("fastcgi_store_access", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_store_access", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_temp_file_write_size", "Http"): NO_SAMPLE,
+    ("fastcgi_temp_file_write_size", "HttpLocation"): NO_SAMPLE,
+    ("fastcgi_temp_file_write_size", "HttpServer"): NO_SAMPLE,
+    ("fastcgi_temp_path", "Http"): NO_SAMPLE,
+    ("geo", "Http"): NO_SAMPLE,
+    ("geo", "Stream"): NO_SAMPLE,
+    ("geoip_city", "Http"): NO_SAMPLE,
+    ("geoip_city", "Stream"): NO_SAMPLE,
+    ("geoip_country", "Http"): NO_SAMPLE,
+    ("geoip_country", "Stream"): NO_SAMPLE,
+    ("geoip_org", "Http"): NO_SAMPLE,
+    ("geoip_org", "Stream"): NO_SAMPLE,
+    ("geoip_proxy", "Http"): NO_SAMPLE,
+    ("grpc_bind", "Http"): NO_SAMPLE,
+    ("grpc_bind", "HttpLocation"): NO_SAMPLE,
+    ("grpc_bind", "HttpServer"): NO_SAMPLE,
+    ("grpc_ignore_headers", "Http"): NO_SAMPLE,
+    ("grpc_ignore_headers", "HttpLocation"): NO_SAMPLE,
+    ("grpc_ignore_headers", "HttpServer"): NO_SAMPLE,
+    ("grpc_next_upstream", "Http"): NO_SAMPLE,
+    ("grpc_next_upstream", "HttpLocation"): NO_SAMPLE,
+    ("grpc_next_upstream", "HttpServer"): NO_SAMPLE,
+    ("grpc_pass", "HttpLocation"): NO_SAMPLE,
+    ("grpc_pass", "HttpLocationIf"): NO_SAMPLE,
+    ("grpc_ssl_certificate_cache", "Http"): NO_SAMPLE,
+    ("grpc_ssl_certificate_cache", "HttpLocation"): NO_SAMPLE,
+    ("grpc_ssl_certificate_cache", "HttpServer"): NO_SAMPLE,
+    ("grpc_ssl_password_file", "Http"): NO_SAMPLE,
+    ("grpc_ssl_password_file", "HttpLocation"): NO_SAMPLE,
+    ("grpc_ssl_password_file", "HttpServer"): NO_SAMPLE,
+    ("grpc_ssl_protocols", "Http"): NO_SAMPLE,
+    ("grpc_ssl_protocols", "HttpLocation"): NO_SAMPLE,
+    ("grpc_ssl_protocols", "HttpServer"): NO_SAMPLE,
+    ("gzip_hash", "Http"): NO_SAMPLE,
+    ("gzip_hash", "HttpLocation"): NO_SAMPLE,
+    ("gzip_hash", "HttpServer"): NO_SAMPLE,
+    ("gzip_static", "Http"): NO_SAMPLE,
+    ("gzip_static", "HttpLocation"): NO_SAMPLE,
+    ("gzip_static", "HttpServer"): NO_SAMPLE,
+    ("gzip_window", "Http"): NO_SAMPLE,
+    ("gzip_window", "HttpLocation"): NO_SAMPLE,
+    ("gzip_window", "HttpServer"): NO_SAMPLE,
+    ("http2_pool_size", "Http"): NO_SAMPLE,
+    ("http2_pool_size", "HttpServer"): NO_SAMPLE,
+    ("http2_recv_buffer_size", "Http"): NO_SAMPLE,
+    ("if", "HttpLocation"): NO_SAMPLE,
+    ("if", "HttpServer"): NO_SAMPLE,
+    ("image_filter", "HttpLocation"): NO_SAMPLE,
+    ("imap_auth", "Mail"): NO_SAMPLE,
+    ("imap_auth", "MailServer"): NO_SAMPLE,
+    ("limit_conn", "Http"): NO_SAMPLE,
+    ("limit_conn", "HttpLocation"): NO_SAMPLE,
+    ("limit_conn", "HttpServer"): NO_SAMPLE,
+    ("limit_conn", "Stream"): NO_SAMPLE,
+    ("limit_conn", "StreamServer"): NO_SAMPLE,
+    ("limit_conn_log_level", "Http"): NO_SAMPLE,
+    ("limit_conn_log_level", "HttpLocation"): NO_SAMPLE,
+    ("limit_conn_log_level", "HttpServer"): NO_SAMPLE,
+    ("limit_conn_log_level", "Stream"): NO_SAMPLE,
+    ("limit_conn_log_level", "StreamServer"): NO_SAMPLE,
+    ("limit_conn_status", "Http"): NO_SAMPLE,
+    ("limit_conn_status", "HttpLocation"): NO_SAMPLE,
+    ("limit_conn_status", "HttpServer"): NO_SAMPLE,
+    ("limit_conn_zone", "Http"): NO_SAMPLE,
+    ("limit_conn_zone", "Stream"): NO_SAMPLE,
+    ("limit_req", "Http"): NO_SAMPLE,
+    ("limit_req", "HttpLocation"): NO_SAMPLE,
+    ("limit_req", "HttpServer"): NO_SAMPLE,
+    ("limit_req_log_level", "Http"): NO_SAMPLE,
+    ("limit_req_log_level", "HttpLocation"): NO_SAMPLE,
+    ("limit_req_log_level", "HttpServer"): NO_SAMPLE,
+    ("limit_req_status", "Http"): NO_SAMPLE,
+    ("limit_req_status", "HttpLocation"): NO_SAMPLE,
+    ("limit_req_status", "HttpServer"): NO_SAMPLE,
+    ("limit_req_zone", "Http"): NO_SAMPLE,
+    ("load_module", "Main"): NO_SAMPLE,
+    ("log_format", "Stream"): NO_SAMPLE,
+    ("map", "Http"): NO_SAMPLE,
+    ("map", "Stream"): NO_SAMPLE,
+    ("memcached_bind", "Http"): NO_SAMPLE,
+    ("memcached_bind", "HttpLocation"): NO_SAMPLE,
+    ("memcached_bind", "HttpServer"): NO_SAMPLE,
+    ("memcached_next_upstream", "Http"): NO_SAMPLE,
+    ("memcached_next_upstream", "HttpLocation"): NO_SAMPLE,
+    ("memcached_next_upstream", "HttpServer"): NO_SAMPLE,
+    ("memcached_pass", "HttpLocation"): NO_SAMPLE,
+    ("memcached_pass", "HttpLocationIf"): NO_SAMPLE,
+    ("modern_browser", "Http"): NO_SAMPLE,
+    ("modern_browser", "HttpLocation"): NO_SAMPLE,
+    ("modern_browser", "HttpServer"): NO_SAMPLE,
+    ("pass", "StreamServer"): NO_SAMPLE,
+    ("pid", "Main"): NO_SAMPLE,
+    ("pop3_auth", "Mail"): NO_SAMPLE,
+    ("pop3_auth", "MailServer"): NO_SAMPLE,
+    ("protocol", "MailServer"): NO_SAMPLE,
+    ("proxy_next_upstream", "Stream"): NO_SAMPLE,
+    ("proxy_next_upstream", "StreamServer"): NO_SAMPLE,
+    ("proxy_pass", "StreamServer"): NO_SAMPLE,
+    ("proxy_ssl_name", "Stream"): NO_SAMPLE,
+    ("proxy_ssl_name", "StreamServer"): NO_SAMPLE,
+    ("proxy_temp_path", "Http"): NO_SAMPLE,
+    ("quic_host_key", "Http"): NO_SAMPLE,
+    ("quic_host_key", "HttpServer"): NO_SAMPLE,
+    ("random", "HttpUpstream"): NO_SAMPLE,
+    ("random", "StreamUpstream"): NO_SAMPLE,
+    ("root", "Http"): NO_SAMPLE,
+    ("scgi_bind", "Http"): NO_SAMPLE,
+    ("scgi_bind", "HttpLocation"): NO_SAMPLE,
+    ("scgi_bind", "HttpServer"): NO_SAMPLE,
+    ("scgi_buffers", "Http"): NO_SAMPLE,
+    ("scgi_buffers", "HttpLocation"): NO_SAMPLE,
+    ("scgi_buffers", "HttpServer"): NO_SAMPLE,
+    ("scgi_busy_buffers_size", "Http"): NO_SAMPLE,
+    ("scgi_busy_buffers_size", "HttpLocation"): NO_SAMPLE,
+    ("scgi_busy_buffers_size", "HttpServer"): NO_SAMPLE,
+    ("scgi_cache", "Http"): NO_SAMPLE,
+    ("scgi_cache", "HttpLocation"): NO_SAMPLE,
+    ("scgi_cache", "HttpServer"): NO_SAMPLE,
+    ("scgi_cache_methods", "Http"): NO_SAMPLE,
+    ("scgi_cache_methods", "HttpLocation"): NO_SAMPLE,
+    ("scgi_cache_methods", "HttpServer"): NO_SAMPLE,
+    ("scgi_cache_path", "Http"): NO_SAMPLE,
+    ("scgi_cache_use_stale", "Http"): NO_SAMPLE,
+    ("scgi_cache_use_stale", "HttpLocation"): NO_SAMPLE,
+    ("scgi_cache_use_stale", "HttpServer"): NO_SAMPLE,
+    ("scgi_ignore_headers", "Http"): NO_SAMPLE,
+    ("scgi_ignore_headers", "HttpLocation"): NO_SAMPLE,
+    ("scgi_ignore_headers", "HttpServer"): NO_SAMPLE,
+    ("scgi_max_temp_file_size", "Http"): NO_SAMPLE,
+    ("scgi_max_temp_file_size", "HttpLocation"): NO_SAMPLE,
+    ("scgi_max_temp_file_size", "HttpServer"): NO_SAMPLE,
+    ("scgi_next_upstream", "Http"): NO_SAMPLE,
+    ("scgi_next_upstream", "HttpLocation"): NO_SAMPLE,
+    ("scgi_next_upstream", "HttpServer"): NO_SAMPLE,
+    ("scgi_pass", "HttpLocation"): NO_SAMPLE,
+    ("scgi_pass", "HttpLocationIf"): NO_SAMPLE,
+    ("scgi_store_access", "Http"): NO_SAMPLE,
+    ("scgi_store_access", "HttpLocation"): NO_SAMPLE,
+    ("scgi_store_access", "HttpServer"): NO_SAMPLE,
+    ("scgi_temp_file_write_size", "Http"): NO_SAMPLE,
+    ("scgi_temp_file_write_size", "HttpLocation"): NO_SAMPLE,
+    ("scgi_temp_file_write_size", "HttpServer"): NO_SAMPLE,
+    ("scgi_temp_path", "Http"): NO_SAMPLE,
+    ("server", "Http"): NO_SAMPLE,
+    ("server", "Mail"): NO_SAMPLE,
+    ("server", "Stream"): NO_SAMPLE,
+    ("smtp_auth", "Mail"): NO_SAMPLE,
+    ("smtp_auth", "MailServer"): NO_SAMPLE,
+    ("split_clients", "Http"): NO_SAMPLE,
+    ("split_clients", "Stream"): NO_SAMPLE,
+    ("ssl_certificate", "Http"): NO_SAMPLE,
+    ("ssl_certificate", "HttpServer"): NO_SAMPLE,
+    ("ssl_certificate", "Stream"): NO_SAMPLE,
+    ("ssl_certificate", "StreamServer"): NO_SAMPLE,
+    ("ssl_certificate_cache", "Http"): NO_SAMPLE,
+    ("ssl_certificate_cache", "HttpServer"): NO_SAMPLE,
+    ("ssl_certificate_cache", "Stream"): NO_SAMPLE,
+    ("ssl_certificate_cache", "StreamServer"): NO_SAMPLE,
+    ("ssl_engine", "Main"): NO_SAMPLE,
+    ("ssl_ocsp", "Http"): NO_SAMPLE,
+    ("ssl_ocsp", "HttpServer"): NO_SAMPLE,
+    ("ssl_ocsp", "Stream"): NO_SAMPLE,
+    ("ssl_ocsp", "StreamServer"): NO_SAMPLE,
+    ("ssl_ocsp_cache", "Http"): NO_SAMPLE,
+    ("ssl_ocsp_cache", "HttpServer"): NO_SAMPLE,
+    ("ssl_ocsp_cache", "Stream"): NO_SAMPLE,
+    ("ssl_ocsp_cache", "StreamServer"): NO_SAMPLE,
+    ("ssl_password_file", "Http"): NO_SAMPLE,
+    ("ssl_password_file", "HttpServer"): NO_SAMPLE,
+    ("ssl_password_file", "Mail"): NO_SAMPLE,
+    ("ssl_password_file", "MailServer"): NO_SAMPLE,
+    ("ssl_password_file", "Stream"): NO_SAMPLE,
+    ("ssl_password_file", "StreamServer"): NO_SAMPLE,
+    ("ssl_protocols", "Http"): NO_SAMPLE,
+    ("ssl_protocols", "HttpServer"): NO_SAMPLE,
+    ("ssl_protocols", "Mail"): NO_SAMPLE,
+    ("ssl_protocols", "MailServer"): NO_SAMPLE,
+    ("ssl_protocols", "Stream"): NO_SAMPLE,
+    ("ssl_protocols", "StreamServer"): NO_SAMPLE,
+    ("ssl_session_cache", "Http"): NO_SAMPLE,
+    ("ssl_session_cache", "HttpServer"): NO_SAMPLE,
+    ("ssl_session_cache", "Mail"): NO_SAMPLE,
+    ("ssl_session_cache", "MailServer"): NO_SAMPLE,
+    ("ssl_session_cache", "Stream"): NO_SAMPLE,
+    ("ssl_session_cache", "StreamServer"): NO_SAMPLE,
+    ("ssl_verify_client", "Http"): NO_SAMPLE,
+    ("ssl_verify_client", "HttpServer"): NO_SAMPLE,
+    ("ssl_verify_client", "Mail"): NO_SAMPLE,
+    ("ssl_verify_client", "MailServer"): NO_SAMPLE,
+    ("ssl_verify_client", "Stream"): NO_SAMPLE,
+    ("ssl_verify_client", "StreamServer"): NO_SAMPLE,
+    ("starttls", "Mail"): NO_SAMPLE,
+    ("starttls", "MailServer"): NO_SAMPLE,
+    ("sticky", "HttpUpstream"): NO_SAMPLE,
+    ("thread_pool", "Main"): NO_SAMPLE,
+    ("use", "Events"): NO_SAMPLE,
+    ("userid", "Http"): NO_SAMPLE,
+    ("userid", "HttpLocation"): NO_SAMPLE,
+    ("userid", "HttpServer"): NO_SAMPLE,
+    ("userid_flags", "Http"): NO_SAMPLE,
+    ("userid_flags", "HttpLocation"): NO_SAMPLE,
+    ("userid_flags", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_bind", "Http"): NO_SAMPLE,
+    ("uwsgi_bind", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_bind", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_buffers", "Http"): NO_SAMPLE,
+    ("uwsgi_buffers", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_buffers", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_busy_buffers_size", "Http"): NO_SAMPLE,
+    ("uwsgi_busy_buffers_size", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_busy_buffers_size", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_cache", "Http"): NO_SAMPLE,
+    ("uwsgi_cache", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_cache", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_cache_background_update", "Http"): NO_SAMPLE,
+    ("uwsgi_cache_background_update", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_cache_background_update", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_cache_methods", "Http"): NO_SAMPLE,
+    ("uwsgi_cache_methods", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_cache_methods", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_cache_path", "Http"): NO_SAMPLE,
+    ("uwsgi_cache_use_stale", "Http"): NO_SAMPLE,
+    ("uwsgi_cache_use_stale", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_cache_use_stale", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_ignore_headers", "Http"): NO_SAMPLE,
+    ("uwsgi_ignore_headers", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_ignore_headers", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_max_temp_file_size", "Http"): NO_SAMPLE,
+    ("uwsgi_max_temp_file_size", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_max_temp_file_size", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_next_upstream", "Http"): NO_SAMPLE,
+    ("uwsgi_next_upstream", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_next_upstream", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_pass", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_pass", "HttpLocationIf"): NO_SAMPLE,
+    ("uwsgi_ssl_certificate_cache", "Http"): NO_SAMPLE,
+    ("uwsgi_ssl_certificate_cache", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_ssl_certificate_cache", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_ssl_password_file", "Http"): NO_SAMPLE,
+    ("uwsgi_ssl_password_file", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_ssl_password_file", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_ssl_protocols", "Http"): NO_SAMPLE,
+    ("uwsgi_ssl_protocols", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_ssl_protocols", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_store_access", "Http"): NO_SAMPLE,
+    ("uwsgi_store_access", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_store_access", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_temp_file_write_size", "Http"): NO_SAMPLE,
+    ("uwsgi_temp_file_write_size", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_temp_file_write_size", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_temp_path", "Http"): NO_SAMPLE,
+    ("xml_entities", "Http"): NO_SAMPLE,
+    ("xml_entities", "HttpLocation"): NO_SAMPLE,
+    ("xml_entities", "HttpServer"): NO_SAMPLE,
+    ("xslt_stylesheet", "HttpLocation"): NO_SAMPLE,
+    ("zone", "HttpUpstream"): NO_SAMPLE,
+    ("zone", "StreamUpstream"): NO_SAMPLE,
+}
+
+# Arguments for a directive in one context: (arguments, block body).
+CONTEXT_SAMPLES = {
+}
+
+# Lines a directive needs first: directive -> {(context or "*", the text they follow): lines}.
+PREREQS = {
+}
+
 # Where a directive is put: each context's configuration, with X for it.
 WRAP = {
     "Main": "X events { }",
@@ -202,6 +547,33 @@ WRAP = {
     " server { listen 127.0.0.1:8080; location / { if ($uri) { X } } } }",
     "HttpLimitExcept": "events { } http { %%TEST_GLOBALS_HTTP%%"
     " server { listen 127.0.0.1:8080; location / { limit_except GET { X } } } }",
+    "Stream": "events { } stream { X server { listen 127.0.0.1:8090; return x; } }",
+    "StreamServer": "events { } stream { server { listen 127.0.0.1:8090; return x; X } }",
+    "StreamUpstream": "events { } stream { upstream us { server 127.0.0.1:8091; X }"
+    " server { listen 127.0.0.1:8090; proxy_pass us; } }",
+    "Mail": "events { } mail { X server { listen 127.0.0.1:8025; protocol imap;"
+    " auth_http 127.0.0.1:8081; } }",
+    "MailServer": "events { } mail { server { listen 127.0.0.1:8025; protocol imap;"
+    " auth_http 127.0.0.1:8081; X } }",
+}
+
+# A line of a skeleton that the directive under test replaces: a stream server
+# has one handler, a mail server one protocol.
+REPLACES = {
+    "return": "return x; ", "proxy_pass": "return x; ", "pass": "return x; ",
+    "protocol": "protocol imap; ", "events": "events { } ",
+}
+
+# Modules the reference image has as dynamic modules, loaded first.
+DYNAMIC = {
+    "ngx_http_geoip_module", "ngx_http_image_filter_module",
+    "ngx_http_xslt_filter_module", "ngx_stream_geoip_module",
+}
+
+# Modules the reference nginx is not built with: their directives are unknown to it.
+NOT_BUILT = {
+    "ngx_devpoll_module", "ngx_eventport_module", "ngx_iocp_module", "ngx_kqueue_module",
+    "ngx_http_perl_module", "ngx_http_degradation_module",
 }
 
 # The context a directive is tried in where it is allowed: the innermost first,
@@ -254,7 +626,7 @@ def cases(name, entries):
         return []
 
     where = next(c for c in ALLOWED_ORDER if c in contexts)
-    out = [(f"{name} in {where}", WRAP[where].replace("X", directive(name, args, body)), "accepted")]
+    out = []
 
     wrong = next((c for c in REFUSED_ORDER if c not in allowed), None)
     if wrong:
@@ -362,25 +734,95 @@ def perl_string(s):
     return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+def default_args(kind, counts):
+    """Arguments from the table's kind alone: "on" for a flag, else n words."""
+    if kind == "Flag":
+        return ["on"]
+    n = {"OneOrMore": 1, "TwoOrMore": 2, "Any": 0}.get(kind)
+    if n is None:
+        n = min(c for c in counts if c > 0) if any(counts) else 0
+    return ["1"] * n
+
+
+def wrap(context, text, name, module):
+    conf = WRAP[context]
+    if name in REPLACES and context in ("StreamServer", "Main"):
+        conf = conf.replace(REPLACES[name], "", 1)
+    if name == "protocol" and context == "MailServer":
+        conf = conf.replace(REPLACES[name], "", 1)
+    conf = conf.replace("X", text)
+    for (ctx, outer), before in PREREQS.get(name, {}).items():
+        if ctx in (context, "*"):
+            conf = conf.replace(outer, outer + before, 1)
+    if module in DYNAMIC:
+        conf = f"load_module /usr/lib/nginx/modules/{module}.so; " + conf
+    return conf
+
+
+def accepted(name, entries):
+    """(description, configuration, "accepted") in each context the table allows,
+    and (context, reason) of those left out."""
+    out, left = [], []
+    seen = set()
+    for module, contexts, kind, counts, block in entries:
+        for context in contexts:
+            if context in seen:
+                continue
+            seen.add(context)
+            if context not in WRAP:
+                left.append((context, f"no skeleton for context {context}"))
+                continue
+            if module in NOT_BUILT:
+                left.append((context, f"{module} is not built into the reference nginx"))
+                continue
+            reason = LEFT_OUT_CASES.get((name, context)) or LEFT_OUT_CASES.get((name, "*")) \
+                or LEFT_OUT.get(name)
+            if reason:
+                left.append((context, reason))
+                continue
+            if (name, context) in CONTEXT_SAMPLES:
+                sample, body = CONTEXT_SAMPLES[(name, context)]
+                args = sample.split()
+            elif name in SAMPLES:
+                sample, body = SAMPLES[name]
+                args = sample.split()
+            else:
+                args = default_args(kind, counts)
+                body = "{ }" if block else None
+            text = directive(name, args, body)
+            out.append((f"{name} in {context}", wrap(context, text, name, module), "accepted"))
+    return out, left
+
+
 def main():
     entries = table()
+    accepted_cases, left = [], []
+    for name in sorted(entries):
+        c, l = accepted(name, entries[name])
+        accepted_cases += c
+        left += [(name, ctx, why) for ctx, why in l]
+
     names = sorted(n for n, es in entries.items() if any(e[0] in MODULES for e in es))
     names += sorted(n for n in set(SAMPLES) | OTHER_FLAGS if n in entries and n not in names)
-    all_cases, covered, left = [], [], []
+    refused_cases = []
     for name in names:
         if name in LEFT_OUT:
-            left.append(name)
             continue
-        c = cases(name, entries[name])
-        if c:
-            covered.append(name)
-            all_cases += c
-        else:
-            left.append(name)
+        refused_cases += cases(name, entries[name])
+    all_cases = accepted_cases + refused_cases
     body = "".join(f"\t{perl_string(n)},\n\t\t{perl_string(c)},\n\t\t'{v}',\n" for n, c, v in all_cases)
     OUT.write_text(HEAD % len(all_cases) + body + TAIL % ())
-    print(f"{OUT.relative_to(REPO)}: {len(covered)} directives, {len(all_cases)} cases;"
-          f" left out: {', '.join(left) or 'none'}", file=sys.stderr)
+    reasons = {}
+    for _, _, why in left:
+        reasons[why] = reasons.get(why, 0) + 1
+    print(f"{OUT.relative_to(REPO)}: {len(accepted_cases)} accepted cases,"
+          f" {len(refused_cases)} refused cases; {len(left)} (directive, context) left out:",
+          file=sys.stderr)
+    for why, n in sorted(reasons.items(), key=lambda x: -x[1]):
+        print(f"  {n:4} {why}", file=sys.stderr)
+    if "-v" in sys.argv:
+        for name, ctx, why in left:
+            print(f"  {name} in {ctx}: {why}", file=sys.stderr)
 
 
 if __name__ == "__main__":
