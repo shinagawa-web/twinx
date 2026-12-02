@@ -52,7 +52,7 @@ When a pull request still fails the judge at the end of the iteration you spent 
 
 ## A Fixer run
 
-When a run starts, another may still be working. If a Fixer pull request (`claude/fix-*`) is open, is neither blocked nor labelled `stalled`, and had a commit, a comment or a judge run in the last 30 minutes, another run is on it: start nothing and end the run (below).
+When a run starts, another may still be working. If a Fixer pull request (`claude/fix-*`) is open, is neither blocked nor labelled `stalled`, and had a commit, a comment or a judge run in the last 30 minutes, another run is on it: start nothing and end the run.
 
 As many iterations as fit before the next run, which starts at minute 30 of the hour: start one only while the minute (`date +%M`) is 30 or more, or less than 15. Each one:
 
@@ -60,20 +60,6 @@ As many iterations as fit before the next run, which starts at minute 30 of the 
 2. If one of your open pull requests says `Blocked by #<issue>` and that issue is closed, update its branch with main, remove the line, and wait for the judge as above. Otherwise:
 3. If one of your open pull requests failed the judge and is not labelled `stalled`, fix it as the judge's comment says. If you cannot make it pass in this run, it is stalled (below). Otherwise:
 4. If there is no open failing file, stop. Otherwise fix one as `docs/fixer.md` says, open the pull request and wait for it as above.
-
-## At the end of a run
-
-Before you end, however the run ends (merged, blocked, nothing to do), add one comment to the issue "Fixer runs" (#44):
-
-```
-started: <when the run fired>
-ended: <now>
-tokens: input <n>, output <n>, cache written <n>, cache read <n>, model calls <n>
-pull requests: opened <#…>, merged <#…>
-passing on main: <files> of <files> files, <subtests> of <subtests> subtests
-```
-
-The tokens come from `python3 harness/usage.py`, which reads this session's own transcript. The passing counts are always those of the judge's comment on the most recently merged pull request, never your own results.
 
 ## What you never do
 

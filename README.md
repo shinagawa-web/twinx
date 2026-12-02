@@ -30,13 +30,6 @@ It does not have what is not a reverse proxy: mail, stream (TCP and UDP), fastcg
 
 A configuration with a directive twinx does not know does not start: twinx stops with "unknown directive".
 
-## Questions
-
-| Question | Records that answer it |
-|---|---|
-| How much can be automated? | The number of nginx-tests files made to pass automatically, and the number of blocked issues the loop opened for a human |
-| What quality do we get, in how much time and at what cost? | The nginx-tests pass rate over elapsed time, and the time and tokens spent per iteration ("Fixer runs", #44) |
-
 ## Approach
 
 twinx is judged by nginx's own test suite, nginx-tests (https://github.com/nginx/nginx-tests), pinned to one commit. nginx-tests starts the server under test from the binary it is given, writes each test's configuration, sends requests and checks the answers.
@@ -45,7 +38,7 @@ nginx 1.30.6, pinned by its Docker image digest, is the reference: it passes eve
 
 ## Stages
 
-Each stage is a list of nginx-tests files (`harness/stages.toml`). A stage is done when every file in it passes on main, or when the human cuts it; either way main is tagged and released, and the files that do not pass yet move to the next stage. Time spent and pass rate are recorded separately for each stage, and the files of earlier stages keep running in later stages.
+Each stage is a list of nginx-tests files (`harness/stages.toml`). A stage is done when every file in it passes on main, or when the human cuts it; either way main is tagged and released, and the files that do not pass yet move to the next stage. The files of earlier stages keep running in later stages.
 
 | Stage | Scope | Files |
 |---|---|---|
@@ -102,7 +95,6 @@ Only through what the judge enforces: the harness, the judging rules, the stage 
 | Plan (label `plan`): what the human follows, such as finishing a stage | the human | the human |
 | Harness work: a change to the harness, the judging rules, the stage lists or the documents | the human | the pull request that makes the change, when it merges |
 | Blocked (label `blocked`): something the loop cannot fix within its role | the Fixer | the human, after fixing it |
-| Record (label `record`): "Fixer runs" (#44), one comment per run with its time, tokens and results | the human, once | never |
 
 The human includes the Claude Code session the human instructs; the loop is the scheduled Fixer.
 
