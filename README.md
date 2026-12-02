@@ -1,6 +1,6 @@
 # twinx
 
-An experiment to find out how far an agent loop can take an HTTP server that behaves like nginx.
+A reverse proxy that behaves like nginx, built by an agent loop and judged by nginx's own tests. The aim now is to get it used, starting with a tool that checks and explains nginx configurations beside the nginx people already run (#520).
 
 ## What twinx is
 
