@@ -2494,6 +2494,37 @@ mod tests {
         assert!(REPEATED.iter().all(|r| DIRECTIVES.iter().any(|d| d.0 == *r)));
     }
 
+    /// docs/directives.md, written by scripts/directives-doc.py, has the counts the two tables give.
+    #[test]
+    fn directives_doc_is_current() {
+        use crate::nginx_directives::Context::*;
+        let doc = include_str!("../docs/directives.md");
+        let mut modules: Vec<(&str, usize, usize)> = Vec::new();
+        let mut names = std::collections::BTreeMap::new();
+        for d in NGINX_DIRECTIVES {
+            let mask = d.contexts.iter().fold(0, |m, c| m | match c {
+                Main => MAIN, Any => u16::MAX, Events => EVENTS, Http => HTTP, HttpServer => SRV,
+                HttpLocation => LOC, HttpUpstream => UPS, HttpServerIf => SIF, HttpLocationIf => LIF,
+                HttpLimitExcept => LMT, _ => 0,
+            });
+            let ok = d.name == "include" || DIRECTIVES.iter().any(|s| s.0 == d.name && s.1 & mask != 0);
+            *names.entry(d.name).or_insert(false) |= ok;
+            match modules.iter_mut().find(|m| m.0 == d.module) {
+                Some(m) => if ok { m.1 += 1 } else { m.2 += 1 },
+                None => modules.push((d.module, ok as usize, !ok as usize)),
+            }
+        }
+        let accepted = names.values().filter(|ok| **ok).count();
+        let totals = format!("Of the {} directive names nginx has, twinx accepts {accepted} and does not accept {}.", names.len(), names.len() - accepted);
+        assert!(doc.contains(&totals), "{totals}");
+        for (m, ok, not) in &modules {
+            let line = if *ok > 0 { format!("| `{m}` | {ok} | {not} |") } else { format!("- `{m}` ({not})") };
+            assert!(doc.lines().any(|l| l == line), "docs/directives.md lacks {line}; run scripts/directives-doc.py");
+        }
+        let lines = doc.lines().filter(|l| l.starts_with("| `") || l.starts_with("- `")).count();
+        assert_eq!(lines, modules.len(), "docs/directives.md has other modules; run scripts/directives-doc.py");
+    }
+
     #[test]
     fn checks_merged_proxy_buffers() {
         const TWO: &str = "there must be at least 2 \"proxy_buffers\"";

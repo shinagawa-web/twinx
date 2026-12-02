@@ -29,7 +29,7 @@ Of a reverse proxy, it does not have yet:
 
 It does not have what is not a reverse proxy: mail, stream (TCP and UDP), SSI, WebDAV.
 
-A configuration with a directive twinx does not know does not start: twinx stops with "unknown directive".
+A configuration with a directive twinx does not know does not start: twinx stops with "unknown directive". `docs/directives.md` lists, per nginx module, the directives twinx accepts when serving and those it does not.
 
 ## Approach
 
