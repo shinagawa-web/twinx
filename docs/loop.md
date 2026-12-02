@@ -69,4 +69,4 @@ As many iterations as fit before the next run, which starts at minute 30 of the 
 
 ## Running commands
 
-Run every build and test through `scripts/run.sh`: in place on Linux, inside the Lima VM on macOS. `results/*.json` holds, for each nginx-tests file, every subtest's result (`ok`, `not ok` or `skip`), the plan, and the end of its error output.
+Run every build and test through `scripts/run.sh`: in place on Linux, inside the Lima VM on macOS. To run several worktrees at once in the same VM, give each its own `VM_DIR` (a directory name in the VM's home, default `twinx`), so none empties another's copy. `results/*.json` holds, for each nginx-tests file, every subtest's result (`ok`, `not ok` or `skip`), the plan, and the end of its error output.

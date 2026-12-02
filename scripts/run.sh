@@ -2,9 +2,12 @@
 # Run a command from the repository root on a Linux machine with Docker.
 #
 # On Linux (a cloud session, a CI runner) the command runs in place.
-# On macOS the repository is copied into the Lima VM named by $VM (default
-# twinx), the command runs there, and results/ is copied back. The VM keeps
-# target/ between runs so builds stay incremental.
+# On macOS the repository is copied into the directory $VM_DIR (default twinx)
+# of the home of the Lima VM named by $VM (default twinx), the command runs
+# there, and results/ is copied back. Everything in that directory but target/
+# is replaced on each run; target/ stays so builds stay incremental. Worktrees
+# run at once in the same VM, each with its own VM_DIR, do not touch each
+# other's copy; a new VM_DIR's first build is a full one.
 #
 #   scripts/run.sh python3 harness/run_tests.py --nginx --out results/nginx.json
 set -euo pipefail
@@ -25,15 +28,21 @@ if [ "$(uname -s)" = Linux ]; then
   exec "$@"
 fi
 
-vm=${VM:-twinx}
+vm=${VM:-twinx} dir=${VM_DIR:-twinx}
+# A plain name in the VM's home, so that emptying it can never reach outside it.
+if [[ ! "$dir" =~ ^[A-Za-z0-9._-]+$ || "$dir" == *..* || "$dir" == . ]]; then
+  echo "run.sh: VM_DIR must be a directory name in the VM's home, without / or ..: $dir" >&2
+  exit 2
+fi
 set +e
 (cd "$root" && git ls-files -z -co --exclude-standard | COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -cf -) |
   limactl shell "$vm" -- bash -lc '
-    mkdir -p ~/twinx
-    find ~/twinx -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
-    tar -C ~/twinx -xf - && cd ~/twinx && mkdir -p results && "$@"' bash "$@"
+    d=~/"$1"; shift
+    mkdir -p "$d"
+    find "$d" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+    tar -C "$d" -xf - && cd "$d" && mkdir -p results && "$@"' bash "$dir" "$@"
 rc=${PIPESTATUS[1]}
 set -e
 mkdir -p "$root/results"
-limactl shell "$vm" -- sh -c 'tar -C ~/twinx/results -cf - .' | tar -C "$root/results" -xf -
+limactl shell "$vm" -- sh -c 'tar -C ~/"$1"/results -cf - .' sh "$dir" | tar -C "$root/results" -xf -
 exit "$rc"
