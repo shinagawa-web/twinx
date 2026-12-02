@@ -395,6 +395,8 @@ struct Connection {
     chunk: usize,
     dropped: Option<u32>,
     send_timeout: Option<Duration>,
+    preread: i64,
+    acked: bool,
 }
 
 impl Connection {
@@ -506,7 +508,8 @@ impl Connection {
         if sid % 2 == 0 || sid <= self.last_sid || depends.is_some_and(|d| d.0 & 0x7fff_ffff == sid) { return Err(PROTOCOL_ERROR) }
         self.last_sid = sid;
         if depends.is_some() || !self.nodes.contains_key(&sid) { let (on, weight) = depends.unwrap_or((0, 16)); self.depend(sid, on, weight); }
-        let refused = self.streams.len() >= self.concurrent || self.dropped == Some(sid);
+        let early = !self.acked && flags & END_STREAM == 0 && self.preread < 65535;
+        let refused = self.streams.len() >= self.concurrent || self.dropped == Some(sid) || early;
         self.refused += usize::from(refused);
         if self.refused > CONCURRENT + 1 { return Err(NO_ERROR) }
         self.requests += u64::from(!refused);
@@ -528,7 +531,7 @@ impl Connection {
         let declared = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
         let chunked = head.as_ref().is_some_and(|h| !h.1) && !ended;
         let (body, taker) = (!ended).then(tokio::sync::mpsc::unbounded_channel).unzip();
-        self.streams.insert(sid, Open { send: self.window, recv: PREREAD, at_once: head.is_none(), head, ended, body, taker, declared, chunked, number: self.requests, block: block.len(), chunk: self.chunk, ..Open::default() });
+        self.streams.insert(sid, Open { send: self.window, recv: self.preread, at_once: head.is_none(), head, ended, body, taker, declared, chunked, number: self.requests, block: block.len(), chunk: self.chunk, ..Open::default() });
         self.ready.push(sid);
         error.map_or(Ok(()), Err)
     }
@@ -575,7 +578,7 @@ impl Connection {
 
     fn settings(&mut self, flags: u8, sid: u32, p: &[u8]) -> Result<(), u32> {
         if sid != 0 { return Err(PROTOCOL_ERROR) }
-        if flags == ACK { return if p.is_empty() { Ok(()) } else { Err(FRAME_SIZE_ERROR) } }
+        if flags == ACK { self.acked = true; return if p.is_empty() { Ok(()) } else { Err(FRAME_SIZE_ERROR) } }
         if p.len() % 6 != 0 { return Err(FRAME_SIZE_ERROR) }
         let mut delta = 0;
         for s in p.chunks(6) {
@@ -685,8 +688,8 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send };
-    frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4, 0, 1, 0, 0, 0, 5, 0, 0xff, 0xff, 0xff]].concat());
+    let mut c = Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits, send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive, priorities: concurrent.max(100), refused: 0, concurrent, chunk: level.http2_chunk_size, dropped: None, send_timeout: send, preread: level.http2_body_preread_size, acked: false };
+    frame(&mut c.out, SETTINGS, 0, 0, &[&[0, 3][..], &(concurrent as u32).to_be_bytes(), &[0, 4], &(c.preread as u32).to_be_bytes(), &[0, 5, 0, 0xff, 0xff, 0xff]].concat());
     frame(&mut c.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - 65535) as u32).to_be_bytes());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (mut preface, mut failed, mut partial) = (false, None, None::<(u32, Instant)>);
@@ -2441,7 +2444,7 @@ mod tests {
 
     fn connection() -> Connection {
         let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };
-        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None }
+        Connection { out: Vec::new(), streams: BTreeMap::new(), ready: Vec::new(), bad: Vec::new(), block: None, last_sid: 0, table, nodes: HashMap::new(), limits: (4, 8192), send: 65535, window: 65535, frame_size: 16384, recv: MAX_WINDOW, table_update: false, started: Instant::now(), requests: 0, goaway: false, keepalive: (2, Duration::from_secs(75), Duration::from_secs(3600)), priorities: CONCURRENT.max(100), refused: 0, concurrent: CONCURRENT, chunk: 8192, dropped: None, send_timeout: None, preread: PREREAD, acked: true }
     }
 
     #[test]
@@ -2517,6 +2520,27 @@ mod tests {
         frame(&mut buf, HEADERS, END_HEADERS | END_STREAM, 1, &[plain(b":method", b""), plain(b":path", b"/")].concat());
         assert_eq!(c.read(&mut buf), Err(PROTOCOL_ERROR));
         assert_eq!((c.ready.clone(), c.streams[&1].at_once, c.streams[&1].head.is_none()), (vec![1], true, true));
+    }
+
+    #[test]
+    fn bodies_beyond_the_preread_size() {
+        let post = [0x83, 0x86, 0x84, 0x41, 0x01, b'h'];
+        let mut c = Connection { preread: 4, acked: false, ..connection() };
+        let mut buf = Vec::new();
+        frame(&mut buf, HEADERS, END_HEADERS | END_STREAM, 1, &post);
+        frame(&mut buf, HEADERS, END_HEADERS, 3, &post);
+        assert_eq!(c.read(&mut buf), Ok(()));
+        assert_eq!((c.ready.clone(), c.out.ends_with(&[&3u32.to_be_bytes()[..], &REFUSED_STREAM.to_be_bytes()].concat())), (vec![1], true));
+        assert_eq!(c.settings(ACK, 0, &[]), Ok(()));
+        c.out.clear();
+        frame(&mut buf, HEADERS, END_HEADERS, 5, &post);
+        frame(&mut buf, DATA, 0, 5, b"abc");
+        frame(&mut buf, DATA, 0, 5, b"de");
+        assert_eq!(c.read(&mut buf), Ok(()));
+        assert_eq!((c.ready.clone(), c.out.ends_with(&[&5u32.to_be_bytes()[..], &FLOW_CONTROL_ERROR.to_be_bytes()].concat())), (vec![1, 5], true));
+        let mut c = Connection { preread: 65535, acked: false, ..connection() };
+        frame(&mut buf, HEADERS, END_HEADERS, 1, &post);
+        assert_eq!((c.read(&mut buf), c.streams[&1].recv), (Ok(()), 65535));
     }
 
     #[test]
