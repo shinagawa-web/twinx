@@ -27,6 +27,7 @@ pub struct Geo {
     source: Option<Template>,
     proxies: Vec<Net>,
     recursive: bool,
+    volatile: bool,
     default: Option<String>,
     kind: Kind,
 }
@@ -62,10 +63,10 @@ pub fn parse(args: &[String], block: &[Directive], at: &str) -> Result<(String, 
     let name = args.last().and_then(|a| a.strip_prefix('$')).ok_or_else(|| format!("invalid variable name \"{}\" in {at}", args.last().map_or("", |a| a.as_str())))?;
     let source = args.get(..args.len() - 1).and_then(|a| a.first()).map(|a| Template::parse(a)).transpose().map_err(|e| format!("{e} in {at}"))?;
     let ranges = block.iter().any(|d| d.name == "ranges" && d.args.is_empty());
-    let mut geo = Geo { source, proxies: Vec::new(), recursive: false, default: None, kind: if ranges { Kind::Ranges(Vec::new()) } else { Kind::Nets(Vec::new()) } };
+    let mut geo = Geo { source, proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: if ranges { Kind::Ranges(Vec::new()) } else { Kind::Nets(Vec::new()) } };
     for d in block {
         let at = &d.at;
-        if d.args.is_empty() && matches!(d.name.as_str(), "ranges" | "proxy_recursive") { geo.recursive |= d.name == "proxy_recursive"; continue }
+        if d.args.is_empty() && matches!(d.name.as_str(), "ranges" | "proxy_recursive" | "volatile") { geo.recursive |= d.name == "proxy_recursive"; geo.volatile |= d.name == "volatile"; continue }
         if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the geo parameters in {at}")) }
         let (key, value) = (d.name.as_str(), &d.args[0]);
         if key == "default" { geo.default = Some(value.clone()); continue }
@@ -106,6 +107,14 @@ fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool) ->
 }
 
 impl Geo {
+    pub fn cached(&self, r: &Request, s: &Sent) -> String {
+        let key = std::ptr::from_ref(self) as usize;
+        if let Some(v) = r.shared.geo.lock().unwrap().iter().find(|v| v.0 == key && !self.volatile) { return v.1.clone() }
+        let value = self.value(r, s);
+        if !self.volatile { r.shared.geo.lock().unwrap().push((key, value.clone())) }
+        value
+    }
+
     pub fn value(&self, r: &Request, s: &Sent) -> String {
         let addr = match &self.source {
             Some(t) => ip(&t.render(r, s)).unwrap_or(mapped(IpAddr::V4(std::net::Ipv4Addr::BROADCAST))),
@@ -143,6 +152,16 @@ mod tests {
         assert_eq!(geo(&["$g"], "1.2.3.4/33 x;").unwrap_err(), "invalid network \"1.2.3.4/33\" in t:1");
         assert_eq!(geo(&["$g"], "a b c;").unwrap_err(), "invalid number of the geo parameters in t:1");
         assert_eq!(geo(&["g"], "").unwrap_err(), "invalid variable name \"g\" in t:0");
+    }
+
+    #[test]
+    fn cached_unless_volatile() {
+        let (cached, volatile) = (geo(&["$arg_ip", "$g"], "1.1.1.1 a;").unwrap(), geo(&["$arg_ip", "$g"], "volatile; 1.1.1.1 a;").unwrap());
+        let mut r = crate::vars::tests::request();
+        r.target = "/?ip=1.1.1.1".into();
+        assert_eq!((cached.cached(&r, &Sent::default()), volatile.cached(&r, &Sent::default())), ("a".into(), "a".into()));
+        r.target = "/?ip=2.2.2.2".into();
+        assert_eq!((cached.cached(&r, &Sent::default()), volatile.cached(&r, &Sent::default())), ("a".into(), "".into()));
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub struct Shared {
     pub unread: std::sync::Mutex<Option<crate::http::Unread>>,
     pub limit_rate: Rate,
     pub vars: std::sync::Mutex<Vec<(String, String)>>,
+    pub geo: std::sync::Mutex<Vec<(usize, String)>>,
     pub unparsed: std::sync::OnceLock<String>,
     pub trailers: std::sync::Mutex<Vec<(String, String)>>,
     pub cache_status: std::sync::Mutex<Option<&'static str>>,
@@ -446,7 +447,7 @@ impl Var {
             Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
             Var::UpstreamTrailer(name) => joined(&r.shared.trailers.lock().unwrap(), name, ", ")?,
-            Var::Geo(geo) => geo.value(r, s),
+            Var::Geo(geo) => geo.cached(r, s),
         }.as_str()))
     }
 }
