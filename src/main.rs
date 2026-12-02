@@ -8,6 +8,8 @@ mod config;
 mod h2;
 mod http;
 mod log;
+#[allow(dead_code)]
+mod nginx_variables;
 mod ocsp;
 mod resolver;
 mod shm;
@@ -382,6 +384,23 @@ fn report(level: &str, msg: &str, log: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nginx_variables() {
+        let find = |name: &str, protocol: &str| {
+            let v = nginx_variables::NGINX_VARIABLES.iter().find(|v| v.name == name && v.protocol == protocol).unwrap();
+            (v.module, v.prefix)
+        };
+        assert_eq!(find("remote_addr", "http"), ("core", false));
+        assert_eq!(find("upstream_addr", "http"), ("upstream", false));
+        assert_eq!(find("realip_remote_addr", "http"), ("realip", false));
+        assert_eq!(find("geoip_country_code", "http"), ("geoip", false));
+        assert_eq!(find("http_", "http"), ("core", true));
+        assert_eq!(find("upstream_http_", "http"), ("upstream", true));
+        assert_eq!(find("remote_addr", "stream"), ("core", false));
+        let names: Vec<_> = nginx_variables::NGINX_VARIABLES.iter().map(|v| (v.name, v.protocol)).collect();
+        assert!(names.windows(2).all(|w| w[0] < w[1]));
+    }
 
     fn strings(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
