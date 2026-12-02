@@ -123,17 +123,62 @@ pub fn parse_in(text: &str, file: &Path, dir: &Path) -> Result<Vec<Directive>, S
 
 thread_local! {
     pub static DUMP: std::cell::RefCell<Option<Vec<(PathBuf, String)>>> = const { std::cell::RefCell::new(None) };
+    static NOTES: std::cell::RefCell<Option<Vec<Note>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What reading a configuration for checking and explaining left out, and where.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub at: String,
+    pub what: String,
+}
+
+impl std::fmt::Display for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}: {}", self.at, self.what)
+    }
+}
+
+/// Runs `f` reading the configuration for checking and explaining, not for serving it:
+/// nothing outside is created, resolved or loaded, and what is left out is noted instead.
+pub fn analysis<T>(f: impl FnOnce() -> T) -> (T, Vec<Note>) {
+    let old = NOTES.replace(Some(Vec::new()));
+    let out = f();
+    let notes = NOTES.replace(old).unwrap_or_default();
+    (out, notes)
+}
+
+/// Whether the configuration is being read for checking and explaining.
+pub fn analyzing() -> bool {
+    NOTES.with_borrow(Option::is_some)
+}
+
+/// Notes what was left out at `at`, when the configuration is read for checking and explaining.
+pub fn note(at: &str, what: String) {
+    NOTES.with_borrow_mut(|n| if let Some(n) = n { n.push(Note { at: at.to_string(), what }) });
 }
 
 fn include(name: &str, dir: &Path, at: &str) -> Result<Vec<Directive>, String> {
     let path = dir.join(name);
-    let files = if path.to_string_lossy().contains(['*', '?', '[']) { glob(&path).ok_or_else(|| format!("glob() \"{}\" failed in {at}", path.display()))? } else { vec![path] };
+    let files = if path.to_string_lossy().contains(['*', '?', '[']) {
+        match glob(&path) {
+            Some(files) => files,
+            None if analyzing() => { note(at, format!("include \"{}\" not read: glob() failed", path.display())); Vec::new() }
+            None => return Err(format!("glob() \"{}\" failed in {at}", path.display())),
+        }
+    } else { vec![path] };
     let mut out = Vec::new();
     for file in files {
         // Kept open while its own includes are read, so that a loop of includes ends when descriptors run out.
-        let mut f = File::open(&file).map_err(|e| format!("{} in {at}", crate::spool::failed("open()", &file, &e)))?;
-        let mut text = String::new();
-        f.read_to_string(&mut text).map_err(|e| format!("{} in {at}", crate::spool::failed("read()", &file, &e)))?;
+        let read = File::open(&file).map_err(|e| crate::spool::failed("open()", &file, &e)).and_then(|mut f| {
+            let mut text = String::new();
+            f.read_to_string(&mut text).map(|_| (f, text)).map_err(|e| crate::spool::failed("read()", &file, &e))
+        });
+        let (_f, text) = match read {
+            Ok(read) => read,
+            Err(e) if analyzing() => { note(at, format!("include \"{}\" not read: {e}", file.display())); continue }
+            Err(e) => return Err(format!("{e} in {at}")),
+        };
         DUMP.with_borrow_mut(|d| if let Some(d) = d { d.push((file.clone(), text.clone())) });
         out.extend(parse_in(&text, &file, dir)?);
     }
