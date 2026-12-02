@@ -367,6 +367,7 @@ struct Open {
     body_timeout: Duration,
     heard: Option<Instant>,
     stalled: Option<Instant>,
+    held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
 }
 
 struct Connection {
@@ -709,7 +710,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk))); })) };
+            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk))); })), held: s.held.clone() };
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };

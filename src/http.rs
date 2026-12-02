@@ -323,6 +323,7 @@ pub(crate) struct Origin {
     pub made: usize,
     pub length: usize,
     pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize)>>,
+    pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
 }
 
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>) {
@@ -390,7 +391,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             upstream_status: None,
             upstream: Vec::new(),
             captures: Vec::new(),
-            shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), ..Default::default() })),
+            shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
         };
         let parsed = parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_)));
@@ -1092,7 +1093,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
-    if let Some(resp) = limit_req(level, &to).await { return (resp, level, owned(to)); }
+    if let Some(resp) = limit_req(level, &to).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
     let denied = match auth_basic(level, &to) { Some(resp) => Some(resp), None => Box::pin(auth_request(server, level, &mut to)).await };
     if let Some(resp) = denied {
         if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
@@ -1103,6 +1104,20 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         None => serve(&to, level, prefix, None, client).await,
     };
     (resp, level, owned(to))
+}
+
+fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
+    if r.shared.limit_conn.get().is_some() { return None }
+    let dry = level.limit_conn_dry_run;
+    let status = match crate::limit::hold(&level.limit_conn, r)? {
+        Ok(held) => { *r.shared.held.lock().unwrap() = held; "PASSED" }
+        Err(zone) => {
+            log_at(level, r, crate::conf::LEVELS[level.limit_conn_log_level], &format!("limiting connections{} by zone \"{zone}\"", if dry { ", dry run" } else { "" }), "");
+            if dry { "REJECTED_DRY_RUN" } else { "REJECTED" }
+        }
+    };
+    let _ = r.shared.limit_conn.set(status);
+    (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
 async fn limit_req(level: &Level, r: &Request) -> Option<Box<Response>> {
@@ -1157,7 +1172,7 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), ..Default::default() };
     let sub = Request {
         method: "GET".into(), uri: uri.clone(), target: uri.clone(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
         upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..(**to).clone()
