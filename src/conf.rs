@@ -211,6 +211,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("if_modified_since", HSL, 1, 1, false),
     ("auth_basic", HSL | LMT, 1, 1, false),
     ("auth_basic_user_file", HSL | LMT, 1, 1, false),
+    ("auth_delay", HSL, 1, 1, false),
 ];
 
 const REPEATED: &[&str] = &[
@@ -420,6 +421,7 @@ pub struct Level {
     pub proxy_set_body: Option<Template>,
     pub auth_basic: Option<Template>,
     pub auth_basic_user_file: Option<(Template, PathBuf)>,
+    pub auth_delay: Duration,
     pub proxy_limit_rate: Template,
     pub if_modified_since: Option<bool>,
     pub ssl_certificate: Vec<PathBuf>,
@@ -1193,6 +1195,7 @@ impl Builder<'_> {
                 "early_hints" => level.early_hints = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
                 "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "auth_basic" => level.auth_basic = Some(Template::parse(&d.args[0]).map_err(at)?),
+                "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
                 "auth_basic_user_file" => level.auth_basic_user_file = Some((Template::parse(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
                 "proxy_limit_rate" => level.proxy_limit_rate = size_value(&d.args[0]).map_err(at)?,
                 "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
@@ -3157,6 +3160,14 @@ mod tests {
         assert!(built.unwrap().servers[0].level.resolver.is_some());
         assert_eq!(notes, ["t.conf:1: host \"no-such-host.invalid\" not resolved"]);
         assert_eq!(analyzed("http { resolver a.invalid:x; }").0.unwrap_err(), "host not found in resolver \"a.invalid:x\" in t.conf:1");
+    }
+
+    #[test]
+    fn auth_delay() {
+        let c = build_text("http { auth_delay 2s; server { listen 127.0.0.1:8080; location / { } location /s { auth_delay 300ms; } } }").unwrap();
+        assert_eq!(c.servers[0].locations.iter().map(|l| l.level.auth_delay).collect::<Vec<_>>(), [Duration::from_secs(2), Duration::from_millis(300)]);
+        assert_eq!(build_text("http { server { listen 127.0.0.1:8080; } }").unwrap().servers[0].level.auth_delay, Duration::ZERO);
+        assert!(build_text("http { auth_delay x; }").is_err());
     }
 
     #[test]
