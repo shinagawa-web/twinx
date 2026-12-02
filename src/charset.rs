@@ -40,6 +40,10 @@ pub fn table<'a>(maps: &'a [Map], from: &str, to: &str) -> Option<&'a [u8; 256]>
     maps.iter().find_map(|m| if m.between(from, to) { Some(&*m.forward) } else if m.between(to, from) { Some(&*m.back) } else { None })
 }
 
+pub fn known(maps: &[Map], name: &str) -> bool {
+    maps.iter().any(|m| m.from.eq_ignore_ascii_case(name) || m.to.eq_ignore_ascii_case(name))
+}
+
 pub fn mime(ctype: &str) -> String {
     ctype.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
 }
@@ -69,6 +73,7 @@ mod tests {
         assert_eq!((forward[0x58], forward[0xe0], forward[0xe1], forward[0x20]), (0x59, 0x41, b'?', 0x20));
         assert_eq!((back[0x59], back[0x41], back[0x80]), (0x58, 0xe0, b'?'));
         assert!(table(&maps, "A", "C").is_none());
+        assert!(known(&maps, "a") && known(&maps, "B") && !known(&maps, "C"));
         assert_eq!(map(&args("A", "B"), &[], &maps).unwrap_err(), "duplicate \"charset_map\" between \"A\" and \"B\"");
     }
 
