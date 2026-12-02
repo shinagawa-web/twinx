@@ -17,10 +17,11 @@ on:
     branches: [main]
 
 # A newer push makes the older commit's results useless: the judge measures
-# pull requests only against main as it is when the judge starts, and main's
-# ruleset wants every branch up to date with main. Cancelling the older run
-# starts the newer one at once instead of after it. A judge run that started
-# on the older commit and did not find its results is measuring it by itself.
+# pull requests only against main as it is when the judge starts, so judge runs
+# that start from now on look only for the newer commit's results. Cancelling
+# the older run starts the newer one at once instead of after it, and saves the
+# runner's time. A judge run that started on the older commit and did not find
+# its results is measuring it by itself.
 concurrency:
   group: baseline
   cancel-in-progress: true
