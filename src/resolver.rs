@@ -30,7 +30,8 @@ enum Reply {
 }
 
 impl Resolver {
-    pub fn parse(args: &[String]) -> Result<Resolver, String> {
+    /// Reads the arguments of a resolver directive at `at`.
+    pub fn parse(args: &[String], at: &str) -> Result<Resolver, String> {
         let (mut servers, mut valid, mut types) = (Vec::new(), None, vec![A, AAAA]);
         for a in args {
             if let Some((qtype, on)) = a.strip_prefix("ipv4=").map(|v| (A, v)).or_else(|| a.strip_prefix("ipv6=").map(|v| (AAAA, v))) {
@@ -44,7 +45,15 @@ impl Resolver {
                 valid = Some(Duration::from_secs(secs as u64));
                 continue;
             }
-            let addr = a.parse().or_else(|_| format!("{a}:53").parse()).map_err(|_| format!("host not found in resolver \"{a}\""))?;
+            let addr = match a.parse().or_else(|_| format!("{a}:53").parse()) {
+                Ok(addr) => addr,
+                // Read for checking and explaining, a host name is left out, not resolved.
+                Err(_) if crate::config::analyzing() && crate::conf::host_port(a, 53).is_some() => {
+                    crate::config::note(at, format!("host \"{a}\" not resolved"));
+                    continue;
+                }
+                Err(_) => return Err(format!("host not found in resolver \"{a}\"")),
+            };
             servers.push(addr);
         }
         if types.is_empty() { return Err("\"ipv4\" and \"ipv6\" cannot both be \"off\"".into()); }
@@ -240,12 +249,12 @@ mod tests {
 
     #[test]
     fn parses_the_directive() {
-        let r = Resolver::parse(&["127.0.0.1:5353".into(), "127.0.0.2".into(), "valid=5s".into()]).unwrap();
+        let r = Resolver::parse(&["127.0.0.1:5353".into(), "127.0.0.2".into(), "valid=5s".into()], "").unwrap();
         assert_eq!((r.servers[1].port(), r.valid), (53, Some(Duration::from_secs(5))));
-        assert_eq!(Resolver::parse(&["valid=x".into()]).unwrap_err(), "invalid parameter: valid=x");
-        assert_eq!(Resolver::parse(&["a b".into()]).unwrap_err(), "host not found in resolver \"a b\"");
+        assert_eq!(Resolver::parse(&["valid=x".into()], "").unwrap_err(), "invalid parameter: valid=x");
+        assert_eq!(Resolver::parse(&["a b".into()], "").unwrap_err(), "host not found in resolver \"a b\"");
         assert_eq!(r.types, vec![A, AAAA]);
-        let parse = |a: &[&str]| Resolver::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|r| r.types);
+        let parse = |a: &[&str]| Resolver::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "").map(|r| r.types);
         assert_eq!(parse(&["ipv4=off"]), Ok(vec![AAAA]));
         assert_eq!(parse(&["ipv6=off"]), Ok(vec![A]));
         assert_eq!(parse(&["ipv6=on", "ipv4=on"]), Ok(vec![A, AAAA]));
@@ -272,7 +281,7 @@ mod tests {
         let addr = server.local_addr().unwrap();
         let mut args = vec![addr.to_string()];
         args.extend(params.iter().map(|p| p.to_string()));
-        let r = Resolver::parse(&args).unwrap();
+        let r = Resolver::parse(&args, "").unwrap();
         std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             while let Ok((n @ 1.., from)) = server.recv_from(&mut buf) {

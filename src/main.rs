@@ -10,6 +10,8 @@ mod http;
 mod log;
 #[allow(dead_code)]
 mod nginx_directives;
+#[allow(dead_code)]
+mod nginx_variables;
 mod ocsp;
 mod resolver;
 mod shm;
@@ -296,6 +298,7 @@ async fn next_signal(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> c_i
 
 fn main() {
     let list: Vec<String> = std::env::args().skip(1).collect();
+    if list.first().is_some_and(|c| c == "check") { std::process::exit(check(&list[1..])) }
     let a = args(&list).unwrap_or_else(|e| { eprintln!("twinx: {e}"); std::process::exit(1) });
     if a.version {
         eprintln!("twinx version: {}\n{TLS_LIBRARY}\nconfigure arguments: {CONFIGURE}", http::NAME);
@@ -304,6 +307,39 @@ fn main() {
     if a.test { std::process::exit(test(&a)) }
     if let Some(sig) = a.signal { std::process::exit(signal(&a, sig)) }
     if let Err(e) = run(&a) { fail(&e, Some(&a.prefix.join(&a.error_log))) }
+}
+
+/// `twinx check <file>`: reads a configuration for checking and explaining, without creating,
+/// resolving or loading anything it names, and says what it read and what it left out.
+fn check(list: &[String]) -> i32 {
+    let [file] = list else { eprintln!("usage: twinx check <file>"); return 2 };
+    let file = PathBuf::from(file);
+    let (read, notes) = config::analysis(|| analyze(&file));
+    if let Ok((files, wrapped)) = &read {
+        let included = files - 1;
+        println!("read {} and {included} included file{}", file.display(), if included == 1 { "" } else { "s" });
+        if *wrapped { println!("read as what an http block holds: it has no http or events block") }
+    }
+    notes.iter().for_each(|n| println!("{n}"));
+    read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| 0)
+}
+
+/// Reads and builds `file`, returning how many files were read and whether the file was taken as
+/// what an http block holds, as a site file of conf.d is.
+fn analyze(file: &Path) -> Result<(usize, bool), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| spool::failed("open()", file, &e))?;
+    config::DUMP.set(Some(Vec::new()));
+    let parsed = config::parse(&text, file);
+    let files = 1 + config::DUMP.take().map_or(0, |d| d.len());
+    let mut main = parsed?;
+    let wrapped = !main.iter().any(|d| d.name == "http" || d.name == "events");
+    if wrapped {
+        let at = format!("{}:1", file.display());
+        let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone() };
+        main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at }, http];
+    }
+    conf::build(&main, file.parent().unwrap_or(Path::new("")))?;
+    Ok((files, wrapped))
 }
 
 fn test(a: &Args) -> i32 {
@@ -384,6 +420,23 @@ fn report(level: &str, msg: &str, log: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nginx_variables() {
+        let find = |name: &str, protocol: &str| {
+            let v = nginx_variables::NGINX_VARIABLES.iter().find(|v| v.name == name && v.protocol == protocol).unwrap();
+            (v.module, v.prefix)
+        };
+        assert_eq!(find("remote_addr", "http"), ("core", false));
+        assert_eq!(find("upstream_addr", "http"), ("upstream", false));
+        assert_eq!(find("realip_remote_addr", "http"), ("realip", false));
+        assert_eq!(find("geoip_country_code", "http"), ("geoip", false));
+        assert_eq!(find("http_", "http"), ("core", true));
+        assert_eq!(find("upstream_http_", "http"), ("upstream", true));
+        assert_eq!(find("remote_addr", "stream"), ("core", false));
+        let names: Vec<_> = nginx_variables::NGINX_VARIABLES.iter().map(|v| (v.name, v.protocol)).collect();
+        assert!(names.windows(2).all(|w| w[0] < w[1]));
+    }
 
     fn strings(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
