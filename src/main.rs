@@ -9,6 +9,7 @@ mod conf;
 mod expires;
 mod geo;
 mod map;
+mod split;
 mod limit;
 mod proxy_protocol;
 mod config;

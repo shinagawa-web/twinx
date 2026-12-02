@@ -219,6 +219,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("charset_map", HTTP, 2, 2, true),
     ("geo", HTTP, 1, 2, true),
     ("map", HTTP, 2, 2, true),
+    ("split_clients", HTTP, 2, 2, true),
     ("http2_chunk_size", HSL, 1, 1, false),
     ("http2_body_preread_size", HTTP | SRV, 1, 1, false),
     ("output_buffers", HSL, 2, 2, false),
@@ -249,7 +250,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
-    "types", "auth_request_set", "geo", "map", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from",
+    "types", "auth_request_set", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from",
 ];
 
 const COMBINED: &str =
@@ -764,11 +765,10 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
     out
 }
 
-/// The variable a directive defines, for one that twinx leaves out: split_clients, perl_set,
-/// js_set and set_by_lua.
+/// The variable a directive defines, for one that twinx leaves out: perl_set, js_set and
+/// set_by_lua.
 fn defined_variable(d: &Directive) -> Option<&str> {
     let arg = match d.name.as_str() {
-        "split_clients" => d.args.get(1),
         "perl_set" | "js_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
         _ => None,
     }?;
@@ -903,7 +903,9 @@ impl Builder<'_> {
             crate::geo::declare(name, geo);
         }
         declare(block);
+        let splits = crate::split::declare(block)?;
         crate::map::declare(block)?;
+        crate::split::define(splits)?;
         self.limit_zones = crate::limit::declare(block, 8 * page_size())?;
         self.conn_zones = crate::limit::declare_conn(block, 8 * page_size())?;
         self.level(block, HTTP, &mut level)?;
@@ -3207,13 +3209,13 @@ mod tests {
 
     #[test]
     fn analysis_knows_a_variable_from_a_skipped_directive() {
-        let text = "http {\nmap $http_upgrade $skipped_map_upgrade { default upgrade; '' close; }\ngeo $skipped_geo_inner { default 0; 10.0.0.0/8 1; }\nsplit_clients $remote_addr $skipped_split { 50% a; * b; }\nserver {\nlisten 127.0.0.1:8080;\nif ($skipped_geo_inner) { return 403; }\nlocation / {\nproxy_set_header Connection $skipped_map_upgrade;\nadd_header X-Variant $skipped_split;\nproxy_pass http://127.0.0.1:8081;\n}\n}\n}\n";
+        let text = "http {\nmap $http_upgrade $skipped_map_upgrade { default upgrade; '' close; }\ngeo $skipped_geo_inner { default 0; 10.0.0.0/8 1; }\nperl_set $skipped_split 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nif ($skipped_geo_inner) { return 403; }\nlocation / {\nproxy_set_header Connection $skipped_map_upgrade;\nadd_header X-Variant $skipped_split;\nproxy_pass http://127.0.0.1:8081;\n}\n}\n}\n";
         let (built, notes) = analyzed(text);
         assert!(built.is_ok(), "{built:?}");
         // map and geo are implemented, so they define their variables without a note.
         assert_eq!(notes, [
-            "t.conf:4: \"split_clients\" is not implemented by twinx",
-            "t.conf:4: the value of $skipped_split (\"split_clients\") is not known",
+            "t.conf:4: \"perl_set\" is not implemented by twinx",
+            "t.conf:4: the value of $skipped_split (\"perl_set\") is not known",
         ]);
     }
 
@@ -3223,16 +3225,12 @@ mod tests {
         let text = "http {\nsplit_clients $remote_addr $data_split { 50% gzip_proxied; * accept_mutex; }\nmap $uri $data_map { default 0; gzip_proxied 1; accept_mutex 2; }\nserver { listen 127.0.0.1:8080; add_header X $data_map$data_split; }\n}\n";
         let (built, notes) = analyzed(text);
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, [
-            "t.conf:2: \"split_clients\" is not implemented by twinx",
-            "t.conf:2: the value of $data_split (\"split_clients\") is not known",
-        ]);
-        assert!(DATA_BLOCKS.contains(&"split_clients"));
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
     fn analysis_still_stops_at_an_undefined_variable() {
-        let text = "http { split_clients $remote_addr $skipped_defined { * 1; } server { listen 127.0.0.1:8080; location / { add_header X $skipped_undefined; } } }";
+        let text = "http { perl_set $skipped_defined 'sub { }'; server { listen 127.0.0.1:8080; location / { add_header X $skipped_undefined; } } }";
         let (built, _) = analyzed(text);
         let err = built.unwrap_err();
         assert!(err.starts_with("unknown \"skipped_undefined\" variable"), "{err}");
@@ -3243,18 +3241,18 @@ mod tests {
         let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "gzip_proxied any;"];
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
-        assert_eq!(vars, [None, None, None, Some("v4"), Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
+        assert_eq!(vars, [None, None, None, None, Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
     }
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nsplit_clients $a $b { * 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
-            "t.conf:2: \"split_clients\" is not implemented by twinx",
-            "t.conf:2: the value of $b (\"split_clients\") is not known",
+            "t.conf:2: \"perl_set\" is not implemented by twinx",
+            "t.conf:2: the value of $b (\"perl_set\") is not known",
             "t.conf:6: \"gzip_proxied\" is not implemented by twinx",
             "t.conf:11: \"stream\" is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
@@ -3264,7 +3262,7 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["accept_mutex", "hash", "gzip_proxied", "allow"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
         // Serving still stops at each.
-        assert_eq!(build_text("http { split_clients $a $b { * 1; } }").unwrap_err(), "unknown directive \"split_clients\" in t.conf:1");
+        assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), "unknown directive \"perl_set\" in t.conf:1");
         assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), "unknown directive \"stream\" in t.conf:1");
     }
