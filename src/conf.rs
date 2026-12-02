@@ -674,12 +674,13 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "user" if crate::config::analyzing() => {}
             "user" => config.user = Some(user(d)?),
             "error_log" => {
-                let file = b.open(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
-                let level = d.args.get(1).map(|l| LEVELS.iter().position(|v| v == l));
+                // Opened above, in the same order.
+                let level = log_level(d)?;
+                let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
                 config.emerg_logs.push(file.clone());
-                if level.is_none_or(|l| l <= Some(6)) { config.alert_logs.push(file.clone()) }
-                if level.is_some_and(|l| l <= Some(3)) { config.warn_logs.push(file.clone()) }
-                if level.is_none_or(|l| l <= Some(2)) { config.notice_logs.push(file) }
+                if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
+                if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
+                if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file) }
             }
             "events" => for (j, e) in d.block.iter().flatten().enumerate() {
                 b.check(e, EVENTS)?;
@@ -706,6 +707,24 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     config.temp_paths = b.temp_paths.into_iter().map(|t| t.0).collect();
     config.logs = b.logs.into_iter().collect();
     Ok(config)
+}
+
+/// The level an error_log directive names, if any. A debug_* word, which only a build with
+/// debug support writes for, reads as debug.
+fn log_level(d: &Directive) -> Result<Option<usize>, String> {
+    const DEBUG: &[&str] = &["debug_core", "debug_alloc", "debug_mutex", "debug_event", "debug_http", "debug_mail", "debug_stream"];
+    let (mut level, mut debug) = (None, false);
+    for a in &d.args[1..] {
+        if let Some(l) = LEVELS.iter().position(|v| v == a) {
+            if level.is_some() || debug { return Err(format!("duplicate log level \"{a}\" in {}", d.at)); }
+            level = Some(l);
+        } else if DEBUG.contains(&a.as_str()) && level.is_none() {
+            debug = true;
+        } else {
+            return Err(format!("invalid log level \"{a}\" in {}", d.at));
+        }
+    }
+    Ok(level.or(debug.then_some(0)))
 }
 
 /// Read for checking and explaining, leaves out each directive that twinx does not implement,
@@ -780,9 +799,33 @@ impl Builder<'_> {
         Ok(file)
     }
 
+    /// Where an error log goes: standard error, or a file under the prefix. A syslog server
+    /// is not implemented: serving stops at it, checking notes it and writes nowhere.
+    fn error_log_file(&mut self, d: &Directive) -> Result<Arc<File>, String> {
+        let p = &d.args[0];
+        if p == "stderr" {
+            use std::os::fd::AsFd;
+            let fd = std::io::stderr().as_fd().try_clone_to_owned().map_err(|e| format!("dup() failed ({e}) in {}", d.at))?;
+            return Ok(Arc::new(File::from(fd)));
+        }
+        // nginx 1.30.6 as built for the reference has no debug support.
+        if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {}", d.at)); }
+        if p.starts_with("syslog:") { return self.syslog("error_log", &d.at).map_err(|e| format!("{e} in {}", d.at)); }
+        self.open(p).map_err(|e| format!("{e} in {}", d.at))
+    }
+
+    /// Fails without saying where, as the other errors of `access_log` do.
+    fn syslog(&mut self, name: &str, at: &str) -> Result<Arc<File>, String> {
+        let what = format!("\"{name}\" to syslog is not implemented by twinx");
+        if !crate::config::analyzing() { return Err(what); }
+        crate::config::note(at, what);
+        self.open("/dev/null")
+    }
+
     fn error_log(&mut self, d: &Directive) -> Result<(Arc<File>, usize), String> {
-        let file = self.open(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
-        Ok((file, d.args.get(1).and_then(|l| LEVELS.iter().position(|v| v == l)).unwrap_or(4)))
+        let level = log_level(d)?;
+        let file = self.error_log_file(d)?;
+        Ok((file, level.unwrap_or(4)))
     }
 
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
@@ -1374,7 +1417,7 @@ impl Builder<'_> {
         if flush && !buffer && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
         let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
-        let target = if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
+        let target = if args[0].starts_with("syslog:") { Target::File(self.syslog("access_log", at)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
         Ok(Some(Arc::new(AccessLog { target, format, condition, gzip })))
     }
 
@@ -2243,6 +2286,37 @@ mod tests {
         let logs = |l: usize| c.servers[0].locations[l].level.error_log.iter().map(|e| e.1).collect::<Vec<_>>();
         assert_eq!((logs(0), logs(1)), (vec![4, 1], vec![4, 3]));
         assert!(build_text("http { } error_log;").is_err());
+    }
+
+    // The error texts are those of nginx 1.30.6.
+    #[test]
+    fn error_log_levels() {
+        for text in ["error_log a.log bogus;", "http { error_log a.log bogus; }", "http { server { location / { error_log stderr bogus; } } }", "error_log a.log warn debug_http;"] {
+            let word = if text.contains("bogus") { "bogus" } else { "debug_http" };
+            assert_eq!(build_text(text).unwrap_err(), format!("invalid log level \"{word}\" in t.conf:1"), "{text}");
+        }
+        assert_eq!(build_text("error_log a.log warn error;").unwrap_err(), "duplicate log level \"error\" in t.conf:1");
+        assert_eq!(build_text("http { error_log a.log debug_http warn; }").unwrap_err(), "duplicate log level \"warn\" in t.conf:1");
+        let c = build_text("error_log a.log debug_http debug_core; http { server { error_log b.log debug_http; } }").unwrap();
+        assert_eq!((c.notice_logs.len(), c.warn_logs.len(), c.servers[0].level.error_log[0].1), (1, 1, 0));
+    }
+
+    #[test]
+    fn error_log_targets() {
+        let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+        let c = build_text("error_log stderr warn; http { error_log stderr; }").unwrap();
+        assert!(!dir.join("stderr").exists() && c.logs.is_empty());
+        assert_eq!((c.warn_logs.len(), c.servers.len()), (1, 0));
+        assert_eq!(build_text("error_log memory:1m;").unwrap_err(), "nginx was built without debug support in t.conf:1");
+        assert_eq!(build_text("http { server { error_log memory:1m; } }").unwrap_err(), "nginx was built without debug support in t.conf:1");
+        for (text, name) in [("error_log syslog:server=127.0.0.1 warn;", "error_log"), ("http {\nerror_log syslog:server=127.0.0.1; }", "error_log"), ("http {\n\nserver { access_log syslog:server=127.0.0.1; } }", "access_log")] {
+            let line = text.matches('\n').count() + 1;
+            let what = format!("\"{name}\" to syslog is not implemented by twinx");
+            assert_eq!(build_text(text).unwrap_err(), format!("{what} in t.conf:{line}"));
+            let (built, notes) = analyzed(text);
+            assert!(built.is_ok() && !dir.join(text.split_whitespace().find(|w| w.starts_with("syslog:")).unwrap()).exists(), "{text}");
+            assert!(notes.contains(&format!("t.conf:{line}: {what}")), "{notes:?}");
+        }
     }
 
     #[test]
