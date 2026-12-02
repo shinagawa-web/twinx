@@ -644,13 +644,22 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     Ok(config)
 }
 
-/// Read for checking and explaining, leaves out each directive that nginx has and twinx does
-/// not implement, with everything inside it, and notes it. Serving stops at it as unknown.
+/// Read for checking and explaining, leaves out each directive that twinx does not implement,
+/// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
+/// lua-nginx-module has it, and as unknown otherwise. Serving stops at it as unknown.
 fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
     let mut out = Vec::new();
     for d in block {
-        if !DIRECTIVES.iter().any(|s| s.0 == d.name) && nginx_has(&d.name) {
-            crate::config::note(&d.at, format!("\"{}\" is not implemented by twinx", d.name));
+        if !DIRECTIVES.iter().any(|s| s.0 == d.name) {
+            let name = &d.name;
+            let note = if nginx_has(name) {
+                format!("\"{name}\" is not implemented by twinx")
+            } else if ["_by_lua_block", "_by_lua", "_by_lua_file"].iter().any(|s| name.ends_with(s)) {
+                format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
+            } else {
+                format!("unknown directive \"{name}\", perhaps from a third-party module")
+            };
+            crate::config::note(&d.at, note);
             continue;
         }
         // What a types block holds are types, not directives.
@@ -2995,6 +3004,29 @@ mod tests {
         assert_eq!(build_text("http { map $a $b { default 1; } }").unwrap_err(), "unknown directive \"map\" in t.conf:1");
         assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), "unknown directive \"stream\" in t.conf:1");
+    }
+
+    #[test]
+    fn analysis_skips_what_nginx_does_not_have_either() {
+        let text = "http {\nmore_set_headers \"X: y\";\nserver {\nlisten 127.0.0.1:8080;\nmodsecurity on;\nlocation / {\ncontent_by_lua_block { ngx.say(\"}\") }\naccess_by_lua_file x.lua;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\n";
+        let (built, notes) = analyzed(text);
+        let config = built.unwrap();
+        assert_eq!(config.servers[0].locations.len(), 2);
+        assert_eq!(notes, [
+            "t.conf:2: unknown directive \"more_set_headers\", perhaps from a third-party module",
+            "t.conf:5: unknown directive \"modsecurity\", perhaps from a third-party module",
+            "t.conf:7: \"content_by_lua_block\" is Lua (lua-nginx-module), which twinx does not run",
+            "t.conf:8: \"access_by_lua_file\" is Lua (lua-nginx-module), which twinx does not run",
+            "t.conf:10: host \"late.invalid\" not resolved",
+        ]);
+        // A block of an unknown directive goes with it, and a types block is not looked into.
+        let (built, notes) = analyzed("http { types { text/html html; } server { listen 127.0.0.1:8080; geoip2 /x.mmdb { $c country; } } }");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["t.conf:1: unknown directive \"geoip2\", perhaps from a third-party module"]);
+        // Serving still stops at each.
+        assert_eq!(build_text("http { more_set_headers \"X: y\"; }").unwrap_err(), "unknown directive \"more_set_headers\" in t.conf:1");
+        assert_eq!(build_text("http { server { modsecurity on; } }").unwrap_err(), "unknown directive \"modsecurity\" in t.conf:1");
+        assert_eq!(build_text("http { server { location / { access_by_lua_file x.lua; } } }").unwrap_err(), "unknown directive \"access_by_lua_file\" in t.conf:1");
     }
 
     #[test]
