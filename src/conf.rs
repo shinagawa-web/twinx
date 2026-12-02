@@ -217,6 +217,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("override_charset", HSL | LIF, 1, 1, false),
     ("charset_types", HSL, 1, usize::MAX, false),
     ("charset_map", HTTP, 2, 2, true),
+    ("geo", HTTP, 1, 2, true),
     ("auth_basic_user_file", HSL | LMT, 1, 1, false),
     ("auth_delay", HSL, 1, 1, false),
     ("auth_request", HSL, 1, 1, false),
@@ -228,7 +229,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
-    "types", "auth_request_set",
+    "types", "auth_request_set", "geo", "charset_map",
 ];
 
 const COMBINED: &str =
@@ -789,6 +790,10 @@ impl Builder<'_> {
                 if REGEXES.contains(&d.name.as_str()) { d.args.iter().flat_map(|a| capture_names(a)).for_each(crate::vars::add_user); }
                 declare(d.block.as_deref().unwrap_or_default());
             }
+        }
+        for d in block.iter().filter(|d| d.name == "geo") {
+            let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at)?;
+            crate::geo::declare(name, geo);
         }
         declare(block);
         self.level(block, HTTP, &mut level)?;
