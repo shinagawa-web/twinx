@@ -1360,7 +1360,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
         resp.headers.extend([("Expires".to_string(), e), ("Cache-Control".to_string(), cc)]);
     }
-    if let Some(to) = resp.ctype.as_deref().and_then(|t| destination(level, r, t)) { set_charset(level, r, &mut resp, to); }
+    if let Some(to) = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))) { set_charset(level, r, &mut resp, to); }
     let so_far = |resp: Response, trailers: Vec<(String, String)>| {
         let mut headers = resp.headers;
         if let Some(ctype) = resp.ctype { headers.insert(0, ("Content-Type".to_string(), ctype.into_owned())); }
@@ -2193,6 +2193,13 @@ fn destination(level: &Level, r: &Request, ctype: &str) -> Option<String> {
     let typed = level.charset_types.as_ref().map_or_else(|| crate::charset::TYPES.contains(&mime.as_str()), |t| t.iter().any(|t| t == "*" || *t == mime));
     let set = if crate::charset::param(ctype).is_some() { level.override_charset } else { typed };
     level.charset.as_ref().filter(|_| set).map(|t| t.render(r, &Sent::default()))
+}
+
+fn overriding(level: &Level, r: &Request, upstream: &[(String, String)]) -> Option<Option<String>> {
+    if level.proxy_ignore_headers.iter().any(|i| i == "x-accel-charset") { return None }
+    let to = upstream.iter().rev().find(|h| h.0.eq_ignore_ascii_case("x-accel-charset") && !h.1.is_empty())?.1.clone();
+    if !crate::charset::known(&level.charset_maps, &to) { error_log(level, r, &format!("unknown charset \"{to}\" to override")); return Some(None) }
+    Some(Some(to))
 }
 
 fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
@@ -7242,6 +7249,12 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(run("/t", "text/foo", 200, vec![]), ("text/foo; charset=A".into(), "XYZ".into()));
         assert_eq!(run("/n", "text/html", 200, vec![]), ("text/html".into(), "XYZ".into()));
         assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("no \"charset_map\" between the charsets \"B\" and \"C\""));
+        let (_, r) = request("GET /x HTTP/1.0\n\n");
+        let accel = |v: &str| vec![("X-Accel-Charset".to_string(), v.to_string())];
+        assert_eq!([overriding(&s.level, &r, &accel("A")), overriding(&s.level, &r, &accel("")), overriding(&s.level, &r, &accel("D"))], [Some(Some("A".into())), None, Some(None)]);
+        assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("unknown charset \"D\" to override"));
+        let ignoring = crate::conf::build(&crate::config::parse("events { } http { charset_map B A { } proxy_ignore_headers X-Accel-Charset; server { } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        assert_eq!(overriding(&ignoring.servers[0].level, &r, &accel("A")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
