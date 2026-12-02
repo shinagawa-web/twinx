@@ -7,6 +7,7 @@ mod clock;
 mod coding;
 mod conf;
 mod expires;
+mod geo;
 mod config;
 mod h2;
 mod http;

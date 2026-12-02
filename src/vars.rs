@@ -309,6 +309,7 @@ pub enum Var {
     UpstreamCookie(String),
     UpstreamTrailer(String),
     GzipRatio,
+    Geo(std::sync::Arc<crate::geo::Geo>),
 }
 
 impl Var {
@@ -352,7 +353,7 @@ impl Var {
         let found = prefixed.into_iter().find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
         let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(capture).or_else(user);
+        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(capture).or_else(user);
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
     }
@@ -445,6 +446,7 @@ impl Var {
             Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
             Var::UpstreamTrailer(name) => joined(&r.shared.trailers.lock().unwrap(), name, ", ")?,
+            Var::Geo(geo) => geo.value(r, s),
         }.as_str()))
     }
 }
@@ -476,6 +478,10 @@ pub fn bytes(s: &str) -> Vec<u8> {
 /// The characters that stand for a byte all begin with the byte 0xf4 in UTF-8.
 pub fn plain(utf8: &[u8]) -> bool {
     !utf8.contains(&0xf4)
+}
+
+pub fn header(r: &Request, name: &str) -> Option<String> {
+    joined(&r.headers, name, ", ")
 }
 
 fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String> {
@@ -631,10 +637,10 @@ pub(crate) fn escape_json(b: u8, out: &mut Vec<u8>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn request() -> Request {
+    pub(crate) fn request() -> Request {
         Request {
             method: "GET".into(),
             uri: "/a".into(),
