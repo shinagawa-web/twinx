@@ -209,6 +209,39 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_limit_rate", HSL, 1, 1, false),
     ("limit_rate_after", HSL | LIF, 1, 1, false),
     ("if_modified_since", HSL, 1, 1, false),
+    ("auth_basic", HSL | LMT, 1, 1, false),
+    ("autoindex", HSL, 1, 1, false),
+    ("autoindex_format", HSL, 1, 1, false),
+    ("charset", HSL | LIF, 1, 1, false),
+    ("source_charset", HSL | LIF, 1, 1, false),
+    ("override_charset", HSL | LIF, 1, 1, false),
+    ("charset_types", HSL, 1, usize::MAX, false),
+    ("charset_map", HTTP, 2, 2, true),
+    ("geo", HTTP, 1, 2, true),
+    ("map", HTTP, 2, 2, true),
+    ("http2_chunk_size", HSL, 1, 1, false),
+    ("http2_body_preread_size", HTTP | SRV, 1, 1, false),
+    ("output_buffers", HSL, 2, 2, false),
+    ("http2_max_concurrent_streams", HTTP | SRV, 1, 1, false),
+    ("client_header_timeout", HTTP | SRV, 1, 1, false),
+    ("client_body_timeout", HSL, 1, 1, false),
+    ("limit_req_zone", HTTP, 3, 3, false),
+    ("limit_req", HSL, 1, 3, false),
+    ("limit_req_log_level", HSL, 1, 1, false),
+    ("limit_req_status", HSL, 1, 1, false),
+    ("limit_req_dry_run", HSL, 1, 1, false),
+    ("limit_conn_zone", HTTP, 2, 2, false),
+    ("limit_conn", HSL, 2, 2, false),
+    ("limit_conn_log_level", HSL, 1, 1, false),
+    ("limit_conn_status", HSL, 1, 1, false),
+    ("limit_conn_dry_run", HSL, 1, 1, false),
+    ("set_real_ip_from", HSL, 1, 1, false),
+    ("real_ip_header", HSL, 1, 1, false),
+    ("real_ip_recursive", HSL, 1, 1, false),
+    ("auth_basic_user_file", HSL | LMT, 1, 1, false),
+    ("auth_delay", HSL, 1, 1, false),
+    ("auth_request", HSL, 1, 1, false),
+    ("auth_request_set", HSL, 2, 2, false),
 ];
 
 const REPEATED: &[&str] = &[
@@ -216,7 +249,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
-    "types",
+    "types", "auth_request_set", "geo", "map", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from",
 ];
 
 const COMBINED: &str =
@@ -416,6 +449,34 @@ pub struct Level {
     pub proxy_method: Option<Template>,
     pub early_hints: Vec<Template>,
     pub proxy_set_body: Option<Template>,
+    pub auth_basic: Option<Template>,
+    pub autoindex: bool,
+    pub autoindex_format: crate::autoindex::Format,
+    pub charset: Option<Template>,
+    pub source_charset: Option<Template>,
+    pub override_charset: bool,
+    pub charset_types: Option<Vec<String>>,
+    pub charset_maps: Arc<Vec<crate::charset::Map>>,
+    pub auth_basic_user_file: Option<(Template, PathBuf)>,
+    pub auth_delay: Duration,
+    pub auth_request: Option<String>,
+    pub auth_request_set: Vec<Op>,
+    pub limit_req: Vec<crate::limit::Limit>,
+    pub http2_chunk_size: usize,
+    pub http2_body_preread_size: i64,
+    pub http2_max_concurrent_streams: usize,
+    pub client_header_timeout: Duration,
+    pub client_body_timeout: Duration,
+    pub limit_req_log_level: usize,
+    pub limit_req_status: u16,
+    pub limit_req_dry_run: bool,
+    pub limit_conn: Vec<crate::limit::ConnLimit>,
+    pub limit_conn_log_level: usize,
+    pub limit_conn_status: u16,
+    pub limit_conn_dry_run: bool,
+    pub real_ip_from: Vec<crate::geo::Net>,
+    pub real_ip_header: String,
+    pub real_ip_recursive: bool,
     pub proxy_limit_rate: Template,
     pub if_modified_since: Option<bool>,
     pub ssl_certificate: Vec<PathBuf>,
@@ -515,6 +576,7 @@ pub struct Server {
     pub backlogs: Vec<(SocketAddr, i32)>,
     pub ipv6only_off: Vec<SocketAddr>,
     pub http2: Vec<SocketAddr>,
+    pub proxy_protocol: Vec<SocketAddr>,
     /// Each address listened on, and whether it is QUIC, which is UDP and so apart from TCP.
     pub sockets: Vec<(SocketAddr, bool)>,
     pub named: bool,
@@ -571,6 +633,8 @@ struct Builder<'a> {
     location_no_uri: bool,
     listens: HashMap<(SocketAddr, bool), (bool, bool)>,
     ssl_zones: HashMap<String, u64>,
+    limit_zones: Vec<Arc<crate::limit::Zone>>,
+    conn_zones: Vec<Arc<crate::limit::ConnZone>>,
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
@@ -578,7 +642,7 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main); &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new() };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
@@ -610,12 +674,13 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "user" if crate::config::analyzing() => {}
             "user" => config.user = Some(user(d)?),
             "error_log" => {
-                let file = b.open(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
-                let level = d.args.get(1).map(|l| LEVELS.iter().position(|v| v == l));
+                // Opened above, in the same order.
+                let level = log_level(d)?;
+                let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
                 config.emerg_logs.push(file.clone());
-                if level.is_none_or(|l| l <= Some(6)) { config.alert_logs.push(file.clone()) }
-                if level.is_some_and(|l| l <= Some(3)) { config.warn_logs.push(file.clone()) }
-                if level.is_none_or(|l| l <= Some(2)) { config.notice_logs.push(file) }
+                if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
+                if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
+                if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file) }
             }
             "events" => for (j, e) in d.block.iter().flatten().enumerate() {
                 b.check(e, EVENTS)?;
@@ -644,6 +709,24 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     Ok(config)
 }
 
+/// The level an error_log directive names, if any. A debug_* word, which only a build with
+/// debug support writes for, reads as debug.
+fn log_level(d: &Directive) -> Result<Option<usize>, String> {
+    const DEBUG: &[&str] = &["debug_core", "debug_alloc", "debug_mutex", "debug_event", "debug_http", "debug_mail", "debug_stream"];
+    let (mut level, mut debug) = (None, false);
+    for a in &d.args[1..] {
+        if let Some(l) = LEVELS.iter().position(|v| v == a) {
+            if level.is_some() || debug { return Err(format!("duplicate log level \"{a}\" in {}", d.at)); }
+            level = Some(l);
+        } else if DEBUG.contains(&a.as_str()) && level.is_none() {
+            debug = true;
+        } else {
+            return Err(format!("invalid log level \"{a}\" in {}", d.at));
+        }
+    }
+    Ok(level.or(debug.then_some(0)))
+}
+
 /// Read for checking and explaining, leaves out each directive that twinx does not implement,
 /// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
 /// lua-nginx-module has it, and as unknown otherwise. Serving stops at it as unknown.
@@ -663,7 +746,7 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
             // A variable it defines is known, with its value unknown, as in nginx it is defined.
             if let Some(var) = defined_variable(d) {
                 crate::vars::add_user(var);
-                crate::config::note(&d.at, format!("the value of ${var} (\"{name}\" at {}) is not known", d.at));
+                crate::config::note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
             }
             continue;
         }
@@ -674,12 +757,11 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
     out
 }
 
-/// The variable a directive defines, for one that twinx leaves out: map, geo, split_clients,
-/// perl_set, js_set and set_by_lua.
+/// The variable a directive defines, for one that twinx leaves out: split_clients, perl_set,
+/// js_set and set_by_lua.
 fn defined_variable(d: &Directive) -> Option<&str> {
     let arg = match d.name.as_str() {
-        "map" | "split_clients" => d.args.get(1),
-        "geo" => d.args.get(if d.args.len() == 1 { 0 } else { 1 }),
+        "split_clients" => d.args.get(1),
         "perl_set" | "js_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
         _ => None,
     }?;
@@ -735,14 +817,38 @@ impl Builder<'_> {
         Ok(file)
     }
 
+    /// Where an error log goes: standard error, or a file under the prefix. A syslog server
+    /// is not implemented: serving stops at it, checking notes it and writes nowhere.
+    fn error_log_file(&mut self, d: &Directive) -> Result<Arc<File>, String> {
+        let p = &d.args[0];
+        if p == "stderr" {
+            use std::os::fd::AsFd;
+            let fd = std::io::stderr().as_fd().try_clone_to_owned().map_err(|e| format!("dup() failed ({e}) in {}", d.at))?;
+            return Ok(Arc::new(File::from(fd)));
+        }
+        // nginx 1.30.6 as built for the reference has no debug support.
+        if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {}", d.at)); }
+        if p.starts_with("syslog:") { return self.syslog("error_log", &d.at).map_err(|e| format!("{e} in {}", d.at)); }
+        self.open(p).map_err(|e| format!("{e} in {}", d.at))
+    }
+
+    /// Fails without saying where, as the other errors of `access_log` do.
+    fn syslog(&mut self, name: &str, at: &str) -> Result<Arc<File>, String> {
+        let what = format!("\"{name}\" to syslog is not implemented by twinx");
+        if !crate::config::analyzing() { return Err(what); }
+        crate::config::note(at, what);
+        self.open("/dev/null")
+    }
+
     fn error_log(&mut self, d: &Directive) -> Result<(Arc<File>, usize), String> {
-        let file = self.open(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
-        Ok((file, d.args.get(1).and_then(|l| LEVELS.iter().position(|v| v == l)).unwrap_or(4)))
+        let level = log_level(d)?;
+        let file = self.error_log_file(d)?;
+        Ok((file, level.unwrap_or(4)))
     }
 
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
-        let mut level = Level { error_log: self.errors.clone(), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -780,12 +886,19 @@ impl Builder<'_> {
         fn declare(block: &[Directive]) {
             const REGEXES: &[&str] = &["location", "if", "rewrite", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path", "proxy_cookie_flags"];
             for d in block {
-                if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set") { crate::vars::add_user(name); }
+                if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set" || d.name == "auth_request_set") { crate::vars::add_user(name); }
                 if REGEXES.contains(&d.name.as_str()) { d.args.iter().flat_map(|a| capture_names(a)).for_each(crate::vars::add_user); }
                 declare(d.block.as_deref().unwrap_or_default());
             }
         }
+        for d in block.iter().filter(|d| d.name == "geo") {
+            let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at)?;
+            crate::geo::declare(name, geo);
+        }
         declare(block);
+        crate::map::declare(block)?;
+        self.limit_zones = crate::limit::declare(block, 8 * page_size())?;
+        self.conn_zones = crate::limit::declare_conn(block, 8 * page_size())?;
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
         let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level)).collect::<Result<_, _>>()?;
@@ -800,7 +913,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), sockets: Vec::new(), named: false };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -825,6 +938,7 @@ impl Builder<'_> {
                     }
                     if d.args[1..].iter().any(|a| a == "ssl") { s.ssl.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "http2") { s.http2.extend(&addrs); }
+                    if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend(&addrs); }
                     if default { s.defaults.extend(&addrs); }
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("backlog=")) {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
@@ -907,6 +1021,10 @@ impl Builder<'_> {
         let mut commands: Option<Vec<(String, String)>> = None;
         let mut ticket_keys: Option<Vec<PathBuf>> = None;
         let mut proxy_headers: Option<Vec<(String, Template)>> = None;
+        let mut auth_sets: Option<Vec<Op>> = None;
+        let mut limits: Option<Vec<crate::limit::Limit>> = None;
+        let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
+        let mut real_from: Option<Vec<crate::geo::Net>> = None;
         let mut types: Option<HashMap<String, String>> = None;
         let (mut hidden, mut passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
@@ -1207,6 +1325,35 @@ impl Builder<'_> {
                 "proxy_method" => level.proxy_method = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "early_hints" => level.early_hints = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
                 "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
+                "autoindex" => level.autoindex = flag(d).map_err(at)?,
+                "autoindex_format" => level.autoindex_format = crate::autoindex::Format::parse(&d.args[0]).map_err(at)?,
+                "charset" => level.charset = (d.args[0] != "off").then(|| Template::parse(&d.args[0])).transpose().map_err(at)?,
+                "source_charset" => level.source_charset = Some(Template::parse(&d.args[0]).map_err(at)?),
+                "override_charset" => level.override_charset = flag(d).map_err(at)?,
+                "charset_types" => level.charset_types = Some(d.args.iter().map(|t| t.to_ascii_lowercase()).collect()),
+                "charset_map" => { let map = crate::charset::map(&d.args, d.block.as_deref().unwrap_or_default(), &level.charset_maps).map_err(at)?; Arc::make_mut(&mut level.charset_maps).push(map); }
+                "auth_basic" => level.auth_basic = Some(Template::parse(&d.args[0]).map_err(at)?),
+                "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
+                "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
+                "auth_request_set" => auth_sets.get_or_insert_default().push(set(&d.args).map_err(at)?),
+                "limit_req" => { let l = limits.get_or_insert_default(); l.push(crate::limit::limit(&d.args, l, &self.limit_zones).map_err(at)?) }
+                "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
+                "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
+                "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
+                "limit_conn" => { let l = conns.get_or_insert_default(); l.push(crate::limit::conn_limit(&d.args, l, &self.conn_zones).map_err(at)?) }
+                "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
+                "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
+                "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
+                "set_real_ip_from" => real_from.get_or_insert_default().extend(Some(crate::geo::net(&d.args[0]).ok_or_else(|| at(format!("invalid parameter \"{}\"", d.args[0])))?)),
+                "real_ip_header" => level.real_ip_header = d.args[0].clone(),
+                "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
+                "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
+                "http2_body_preread_size" => level.http2_body_preread_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n < 1 << 31).ok_or_else(|| at("value is too large".into()))?,
+                "output_buffers" => { d.args[0].parse::<usize>().ok().filter(|&n| n > 0).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(|| at("invalid value \"output_buffers\" directive".into()))?; }
+                "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                "client_header_timeout" => level.client_header_timeout = seconds(&d.args[0]).map_err(at)?,
+                "client_body_timeout" => level.client_body_timeout = seconds(&d.args[0]).map_err(at)?,
+                "auth_basic_user_file" => level.auth_basic_user_file = Some((Template::parse(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
                 "proxy_limit_rate" => level.proxy_limit_rate = size_value(&d.args[0]).map_err(at)?,
                 "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
                 _ => {}
@@ -1223,6 +1370,10 @@ impl Builder<'_> {
         if let Some(c) = commands { level.ssl_conf_command = c; }
         if let Some(k) = ticket_keys { level.ssl_session_ticket_key = k; }
         if let Some(headers) = proxy_headers { level.proxy_set_header = headers; }
+        if let Some(sets) = auth_sets { level.auth_request_set = sets; }
+        if let Some(limits) = limits { level.limit_req = limits; }
+        if let Some(conns) = conns { level.limit_conn = conns; }
+        if let Some(from) = real_from { level.real_ip_from = from; }
         if let Some(types) = types { level.types = Some(Arc::new(types)); }
         if let Some(hidden) = hidden { level.proxy_hide_header = hidden; }
         if let Some(passed) = passed { level.proxy_pass_header = passed; }
@@ -1284,7 +1435,7 @@ impl Builder<'_> {
         if flush && !buffer && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
         let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
-        let target = if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
+        let target = if args[0].starts_with("syslog:") { Target::File(self.syslog("access_log", at)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
         Ok(Some(Arc::new(AccessLog { target, format, condition, gzip })))
     }
 
@@ -1635,7 +1786,7 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<regex::bytes::Regex, regex
     regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" }))
 }
 
-fn pcre(p: &str) -> String {
+pub(crate) fn pcre(p: &str) -> String {
     let (mut out, mut rest) = (String::new(), p);
     while let Some(i) = rest.find("\\Q") {
         let (quoted, next) = rest[i + 2..].split_once("\\E").unwrap_or((&rest[i + 2..], ""));
@@ -2153,6 +2304,37 @@ mod tests {
         let logs = |l: usize| c.servers[0].locations[l].level.error_log.iter().map(|e| e.1).collect::<Vec<_>>();
         assert_eq!((logs(0), logs(1)), (vec![4, 1], vec![4, 3]));
         assert!(build_text("http { } error_log;").is_err());
+    }
+
+    // The error texts are those of nginx 1.30.6.
+    #[test]
+    fn error_log_levels() {
+        for text in ["error_log a.log bogus;", "http { error_log a.log bogus; }", "http { server { location / { error_log stderr bogus; } } }", "error_log a.log warn debug_http;"] {
+            let word = if text.contains("bogus") { "bogus" } else { "debug_http" };
+            assert_eq!(build_text(text).unwrap_err(), format!("invalid log level \"{word}\" in t.conf:1"), "{text}");
+        }
+        assert_eq!(build_text("error_log a.log warn error;").unwrap_err(), "duplicate log level \"error\" in t.conf:1");
+        assert_eq!(build_text("http { error_log a.log debug_http warn; }").unwrap_err(), "duplicate log level \"warn\" in t.conf:1");
+        let c = build_text("error_log a.log debug_http debug_core; http { server { error_log b.log debug_http; } }").unwrap();
+        assert_eq!((c.notice_logs.len(), c.warn_logs.len(), c.servers[0].level.error_log[0].1), (1, 1, 0));
+    }
+
+    #[test]
+    fn error_log_targets() {
+        let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+        let c = build_text("error_log stderr warn; http { error_log stderr; }").unwrap();
+        assert!(!dir.join("stderr").exists() && c.logs.is_empty());
+        assert_eq!((c.warn_logs.len(), c.servers.len()), (1, 0));
+        assert_eq!(build_text("error_log memory:1m;").unwrap_err(), "nginx was built without debug support in t.conf:1");
+        assert_eq!(build_text("http { server { error_log memory:1m; } }").unwrap_err(), "nginx was built without debug support in t.conf:1");
+        for (text, name) in [("error_log syslog:server=127.0.0.1 warn;", "error_log"), ("http {\nerror_log syslog:server=127.0.0.1; }", "error_log"), ("http {\n\nserver { access_log syslog:server=127.0.0.1; } }", "access_log")] {
+            let line = text.matches('\n').count() + 1;
+            let what = format!("\"{name}\" to syslog is not implemented by twinx");
+            assert_eq!(build_text(text).unwrap_err(), format!("{what} in t.conf:{line}"));
+            let (built, notes) = analyzed(text);
+            assert!(built.is_ok() && !dir.join(text.split_whitespace().find(|w| w.starts_with("syslog:")).unwrap()).exists(), "{text}");
+            assert!(notes.contains(&format!("t.conf:{line}: {what}")), "{notes:?}");
+        }
     }
 
     #[test]
@@ -2716,6 +2898,11 @@ mod tests {
         let c = build_text("http { if_modified_since before; server { location / { if_modified_since off; } } }").unwrap();
         assert_eq!((c.servers[0].level.if_modified_since, c.servers[0].locations[0].level.if_modified_since), (Some(true), None));
         assert!(build_text("http { if_modified_since x; }").unwrap_err().starts_with("invalid value \"x\""));
+        let c = build_text("http { autoindex on; charset koi8-r; server { autoindex_format xml; location / { autoindex off; charset off; } } }").unwrap();
+        let (server, location) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+        assert_eq!((server.autoindex, server.autoindex_format, server.charset.is_some()), (true, crate::autoindex::Format::Xml, true));
+        assert_eq!((location.autoindex, location.autoindex_format, location.charset.is_some()), (false, crate::autoindex::Format::Xml, false));
+        assert!(build_text("http { autoindex_format yaml; }").unwrap_err().starts_with("invalid value \"yaml\""));
     }
 
     #[test]
@@ -3008,19 +3195,16 @@ mod tests {
         let text = "http {\nmap $http_upgrade $skipped_map_upgrade { default upgrade; '' close; }\ngeo $skipped_geo_inner { default 0; 10.0.0.0/8 1; }\nsplit_clients $remote_addr $skipped_split { 50% a; * b; }\nserver {\nlisten 127.0.0.1:8080;\nif ($skipped_geo_inner) { return 403; }\nlocation / {\nproxy_set_header Connection $skipped_map_upgrade;\nadd_header X-Variant $skipped_split;\nproxy_pass http://127.0.0.1:8081;\n}\n}\n}\n";
         let (built, notes) = analyzed(text);
         assert!(built.is_ok(), "{built:?}");
+        // map and geo are implemented, so they define their variables without a note.
         assert_eq!(notes, [
-            "t.conf:2: \"map\" is not implemented by twinx",
-            "t.conf:2: the value of $skipped_map_upgrade (\"map\" at t.conf:2) is not known",
-            "t.conf:3: \"geo\" is not implemented by twinx",
-            "t.conf:3: the value of $skipped_geo_inner (\"geo\" at t.conf:3) is not known",
             "t.conf:4: \"split_clients\" is not implemented by twinx",
-            "t.conf:4: the value of $skipped_split (\"split_clients\" at t.conf:4) is not known",
+            "t.conf:4: the value of $skipped_split (\"split_clients\") is not known",
         ]);
     }
 
     #[test]
     fn analysis_still_stops_at_an_undefined_variable() {
-        let text = "http { map $http_upgrade $skipped_defined { default 1; } server { listen 127.0.0.1:8080; location / { add_header X $skipped_undefined; } } }";
+        let text = "http { split_clients $remote_addr $skipped_defined { * 1; } server { listen 127.0.0.1:8080; location / { add_header X $skipped_undefined; } } }";
         let (built, _) = analyzed(text);
         let err = built.unwrap_err();
         assert!(err.starts_with("unknown \"skipped_undefined\" variable"), "{err}");
@@ -3031,18 +3215,18 @@ mod tests {
         let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "gzip_proxied any;"];
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
-        assert_eq!(vars, [Some("v1"), Some("v2"), Some("v3"), Some("v4"), Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
+        assert_eq!(vars, [None, None, None, Some("v4"), Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
     }
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nmap $a $b { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nsplit_clients $a $b { * 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
-            "t.conf:2: \"map\" is not implemented by twinx",
-            "t.conf:2: the value of $b (\"map\" at t.conf:2) is not known",
+            "t.conf:2: \"split_clients\" is not implemented by twinx",
+            "t.conf:2: the value of $b (\"split_clients\") is not known",
             "t.conf:6: \"gzip_proxied\" is not implemented by twinx",
             "t.conf:11: \"stream\" is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
@@ -3052,7 +3236,7 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["accept_mutex", "hash", "gzip_proxied", "allow"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
         // Serving still stops at each.
-        assert_eq!(build_text("http { map $a $b { default 1; } }").unwrap_err(), "unknown directive \"map\" in t.conf:1");
+        assert_eq!(build_text("http { split_clients $a $b { * 1; } }").unwrap_err(), "unknown directive \"split_clients\" in t.conf:1");
         assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), "unknown directive \"stream\" in t.conf:1");
     }
@@ -3202,6 +3386,60 @@ mod tests {
         assert!(built.unwrap().servers[0].level.resolver.is_some());
         assert_eq!(notes, ["t.conf:1: host \"no-such-host.invalid\" not resolved"]);
         assert_eq!(analyzed("http { resolver a.invalid:x; }").0.unwrap_err(), "host not found in resolver \"a.invalid:x\" in t.conf:1");
+    }
+
+    #[test]
+    fn auth_request_set_replaces_the_inherited_list() {
+        let c = build_text("http { auth_request_set $a $uri; auth_request_set $b 1; server { location / { } location /s { auth_request_set $args x; } } }").unwrap();
+        assert_eq!(c.servers[0].locations.iter().map(|l| l.level.auth_request_set.len()).collect::<Vec<_>>(), [2, 1]);
+        assert!(build_text("http { auth_request_set $uri 1; }").is_err());
+        assert!(build_text("http { auth_request_set a 1; }").is_err());
+    }
+
+    #[test]
+    fn real_ip_settings() {
+        let c = build_text("http { set_real_ip_from 10.0.0.0/8; set_real_ip_from ::1; server { listen 127.0.0.1:8080 proxy_protocol; location / { real_ip_header proxy_protocol; real_ip_recursive on; } } }").unwrap();
+        let l = &c.servers[0].locations[0].level;
+        assert_eq!((l.real_ip_from.len(), l.real_ip_header.as_str(), l.real_ip_recursive, c.servers[0].level.real_ip_header.as_str()), (2, "proxy_protocol", true, "X-Real-IP"));
+        assert_eq!(c.servers[0].proxy_protocol, ["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]);
+        assert!(build_text("http { set_real_ip_from x; }").is_err());
+    }
+
+    #[test]
+    fn http2_and_client_timeouts() {
+        let c = build_text("http { http2_chunk_size 1; client_body_timeout 2s; server { http2_max_concurrent_streams 1; client_header_timeout 3s; location / { output_buffers 2 1m; http2_chunk_size 64k; } } }").unwrap();
+        let (s, l) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+        assert_eq!((s.http2_chunk_size, s.http2_max_concurrent_streams, s.client_header_timeout, l.client_body_timeout, l.http2_chunk_size), (1, 1, Duration::from_secs(3), Duration::from_secs(2), 64 << 10));
+        assert!(build_text("http { http2_chunk_size 0; }").is_err());
+        let c = build_text("http { http2_body_preread_size 2147483647; server { http2_body_preread_size 0; } server { } }").unwrap();
+        assert_eq!((c.servers[0].level.http2_body_preread_size, c.servers[1].level.http2_body_preread_size), (0, (1 << 31) - 1));
+        assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.http2_body_preread_size, 1 << 16);
+        assert!(build_text("http { http2_body_preread_size 2147483648; }").is_err());
+        assert!(build_text("http { output_buffers 0 1m; }").is_err());
+        assert!(build_text("http { http2_max_concurrent_streams x; }").is_err());
+    }
+
+    #[test]
+    fn limit_req_settings_are_inherited() {
+        let c = build_text("http { limit_req_zone $uri zone=conf_test:1m rate=1r/s; limit_req zone=conf_test; limit_req_log_level warn; limit_req_status 429; server { location / { } location /s { limit_req_dry_run on; limit_req_log_level info; } } }").unwrap();
+        let at = |i: usize| &c.servers[0].locations[i].level;
+        assert_eq!((at(0).limit_req.len(), at(0).limit_req_log_level, at(0).limit_req_status, at(0).limit_req_dry_run), (1, 3, 429, false));
+        assert_eq!((at(1).limit_req_log_level, at(1).limit_req_dry_run), (1, true));
+        assert!(build_text("http { limit_req_status 600; }").is_err());
+        assert!(build_text("http { limit_req_log_level debug; }").is_err());
+        assert!(build_text("http { limit_req zone=missing; }").is_err());
+        let c = build_text("http { limit_conn_zone $uri zone=conf_conn:1m; limit_conn conf_conn 2; limit_conn_status 429; server { location / { limit_conn_log_level notice; limit_conn_dry_run on; } } }").unwrap();
+        let l = &c.servers[0].locations[0].level;
+        assert_eq!((l.limit_conn.len(), l.limit_conn_status, l.limit_conn_log_level, l.limit_conn_dry_run), (1, 429, 2, true));
+        assert!(build_text("http { limit_conn missing 1; }").is_err());
+    }
+
+    #[test]
+    fn auth_delay() {
+        let c = build_text("http { auth_delay 2s; server { listen 127.0.0.1:8080; location / { } location /s { auth_delay 300ms; } } }").unwrap();
+        assert_eq!(c.servers[0].locations.iter().map(|l| l.level.auth_delay).collect::<Vec<_>>(), [Duration::from_secs(2), Duration::from_millis(300)]);
+        assert_eq!(build_text("http { server { listen 127.0.0.1:8080; } }").unwrap().servers[0].level.auth_delay, Duration::ZERO);
+        assert!(build_text("http { auth_delay x; }").is_err());
     }
 
     #[test]

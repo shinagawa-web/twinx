@@ -245,6 +245,12 @@ fn watch(epoll: &std::os::fd::OwnedFd, listener: &TcpListener, i: usize, op: i32
     Ok(())
 }
 
+fn broken(config: &Config, addr: SocketAddr, (peer, number): (SocketAddr, u64), line: &str) {
+    let line = format!("{} [error] {}#0: *{number} broken header: \"{line}\" while reading PROXY protocol, client: {}, server: {addr}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id(), peer.ip());
+    let error = crate::conf::LEVELS.iter().position(|l| *l == "error");
+    default_server(config, addr).level.error_log.iter().filter(|l| error >= Some(l.1)).for_each(|l| { let _ = (&*l.0).write_all(line.as_bytes()); });
+}
+
 fn refused(config: &Config, addr: SocketAddr, n: usize) {
     let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
     let line = format!("{} [alert] {}#0: {n} worker_connections are not enough\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
@@ -255,6 +261,15 @@ fn refused(config: &Config, addr: SocketAddr, n: usize) {
 /// Kept small, as it is copied when made, spawned and done: what few connections use is boxed where it is awaited.
 fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), fresh: Busy) -> impl Future<Output = ()> {
     async move {
+        let mut stream = stream;
+        let proxied = if config.servers.iter().any(|s| s.proxy_protocol.contains(&addr)) {
+            let read = tokio::time::timeout(default_server(&config, addr).level.client_header_timeout, crate::proxy_protocol::read(&mut stream)).await.map_err(|_| String::new()).and_then(|r| r);
+            match read {
+                Ok(p) => Some(crate::proxy_protocol::keep(peer.1, p)),
+                Err(line) => { if !line.is_empty() { broken(&config, addr, peer, &line) } return }
+            }
+        } else { None };
+        let _proxied = proxied;
         let Some(plain) = (if tls { Box::pin(crate::tls::plain(&stream)).await } else { Some(true) }) else { return };
         let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr)).await.map(|(s, ssl)| (s, Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), None)) };
         let Some((stream, ssl)) = accepted else { return };
@@ -322,7 +337,8 @@ pub(crate) struct Origin {
     pub number: u64,
     pub made: usize,
     pub length: usize,
-    pub reading: Option<Box<dyn FnOnce(Reading)>>,
+    pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize)>>,
+    pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
 }
 
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>) {
@@ -364,6 +380,9 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             if first { started = Instant::now(); }
         };
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(b"PRI * HTTP/2.0\r\n") && !matches!(stream, Stream::Pipe(_)) {
+            while buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && stream.read_buf(&mut buf).await.unwrap_or(0) > 0 {}
+        }
+        if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(crate::h2::PREFACE) && !matches!(stream, Stream::Pipe(_)) {
             return Box::pin(crate::h2::serve(config.clone(), stream, buf, (listen, local, peer, None), fresh.take())).await;
         }
         let mut r = Request {
@@ -387,7 +406,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             upstream_status: None,
             upstream: Vec::new(),
             captures: Vec::new(),
-            shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), ..Default::default() })),
+            shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
         };
         let parsed = parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_)));
@@ -407,7 +426,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
         let reading = if !reads_body(level, &server.level.script) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
-        if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading); } }
+        if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         let parsed = match framing {
             Ok(_) if discarded => Ok(()),
@@ -1017,17 +1036,22 @@ enum Stop<'a> {
     Answer(Box<Response>),
 }
 
+fn assign(to: &mut Cow<'_, Request>, name: &str, value: String) {
+    match name {
+        "limit_rate" => if let Ok(rate) = crate::conf::size(&value) { to.shared.limit_rate.set(rate); },
+        "args" => {
+            let uri = to.uri.clone();
+            let target = if value.is_empty() { uri.clone() } else { format!("{uri}?{value}") };
+            to.to_mut().redirect(uri, target);
+        }
+        _ => to.set_var(name, value),
+    }
+}
+
 fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> Stop<'a> {
     for op in ops {
         let rw = match op {
-            Op::Set(name, value) if name == "limit_rate" => { if let Ok(rate) = crate::conf::size(&value.render(to, &Sent::default())) { to.shared.limit_rate.set(rate); } continue }
-            Op::Set(name, value) if name == "args" => {
-                let (args, uri) = (value.render(to, &Sent::default()), to.uri.clone());
-                let target = if args.is_empty() { uri.clone() } else { format!("{uri}?{args}") };
-                to.to_mut().redirect(uri, target);
-                continue
-            }
-            Op::Set(name, value) => { to.set_var(name, value.render(to, &Sent::default())); continue }
+            Op::Set(name, value) => { let value = value.render(to, &Sent::default()); assign(to, name, value); continue }
             Op::If(cond, body, level) => {
                 if !holds(to, cond) { continue }
                 s.level = level;
@@ -1062,7 +1086,7 @@ fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> S
     Stop::No
 }
 
-async fn respond<'a>(r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
+async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
     match parsed {
         Err(status) => return (Box::new(special(status)), level, None),
         Ok(()) if level.internal && !r.internal() => return (Box::new(special(404)), level, None),
@@ -1078,17 +1102,123 @@ async fn respond<'a>(r: &Request, parsed: Result<(), u16>, (prefix, level, auto)
         *r.shared.files.lock().unwrap() = Some(files);
     }
     let mut to = Cow::Borrowed(r);
+    realip(level, &mut to);
     let mut s = Script { level, changed: false, moved: false, proxied: level.proxy.is_some() };
     let stop = script(&mut to, &level.script, &mut s);
     let (level, moved) = (s.level, s.moved);
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
+    if let Some(resp) = limit_req(level, &to).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
+    let denied = match auth_basic(level, &to) { Some(resp) => Some(resp), None => Box::pin(auth_request(server, level, &mut to)).await };
+    if let Some(resp) = denied {
+        if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
+        return (resp, level, owned(to));
+    }
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
         Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, level, &to, prefix, client).await }).await),
         None => serve(&to, level, prefix, None, client).await,
     };
     (resp, level, owned(to))
+}
+
+fn realip(level: &Level, to: &mut Cow<'_, Request>) {
+    if level.real_ip_from.is_empty() && to.shared.realip.get().is_none() { return }
+    let peer = to.shared.realip.get().map_or(to.peer, |a| a.0);
+    let trusted = level.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(peer.ip())));
+    let found = match to.shared.realip.get() {
+        Some(a) => Some(a.1),
+        None if level.real_ip_header.eq_ignore_ascii_case("proxy_protocol") => crate::proxy_protocol::of(to.shared.number).and_then(|p| p.src).filter(|_| trusted),
+        None => crate::vars::header(to, &level.real_ip_header).map(|xff| std::net::Ipv6Addr::from(crate::geo::forwarded(crate::geo::mapped(peer.ip()), &xff, &level.real_ip_from, level.real_ip_recursive))).map(|ip| SocketAddr::new(ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4), 0)).filter(|a| a.ip() != peer.ip()),
+    };
+    let Some(addr) = found else { return };
+    let _ = to.shared.realip.set((peer, addr));
+    if to.peer != addr { to.to_mut().peer = addr; }
+}
+
+fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
+    if r.shared.limit_conn.get().is_some() { return None }
+    let dry = level.limit_conn_dry_run;
+    let status = match crate::limit::hold(&level.limit_conn, r)? {
+        Ok(held) => { *r.shared.held.lock().unwrap() = held; "PASSED" }
+        Err(zone) => {
+            log_at(level, r, crate::conf::LEVELS[level.limit_conn_log_level], &format!("limiting connections{} by zone \"{zone}\"", if dry { ", dry run" } else { "" }), "");
+            if dry { "REJECTED_DRY_RUN" } else { "REJECTED" }
+        }
+    };
+    let _ = r.shared.limit_conn.set(status);
+    (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
+}
+
+async fn limit_req(level: &Level, r: &Request) -> Option<Box<Response>> {
+    if r.shared.limit_req.get().is_some() { return None }
+    let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
+    let excess = |e: u64| format!("{}.{:03}", e / 1000, e % 1000);
+    let status = match crate::limit::verdict(&level.limit_req, r)? {
+        crate::limit::Verdict::Pass(0, ..) => "PASSED",
+        crate::limit::Verdict::Pass(ms, e, zone) => {
+            log_at(level, r, crate::conf::LEVELS[severity.saturating_sub(1).max(1)], &format!("delaying request{dry}, excess: {}, by zone \"{zone}\"", excess(e)), "");
+            if !level.limit_req_dry_run { tokio::time::sleep(Duration::from_millis(ms)).await; }
+            if level.limit_req_dry_run { "DELAYED_DRY_RUN" } else { "DELAYED" }
+        }
+        crate::limit::Verdict::Reject(e, zone) => {
+            log_at(level, r, crate::conf::LEVELS[severity], &format!("limiting requests{dry}, excess: {} by zone \"{zone}\"", excess(e)), "");
+            if level.limit_req_dry_run { "REJECTED_DRY_RUN" } else { "REJECTED" }
+        }
+    };
+    let _ = r.shared.limit_req.set(status);
+    (status == "REJECTED").then(|| Box::new(special(level.limit_req_status)))
+}
+
+fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
+    let realm = level.auth_basic.as_ref()?.render(r, &Sent::default());
+    let (file, prefix) = level.auth_basic_user_file.as_ref()?;
+    if realm == "off" { return None }
+    let challenge = || {
+        let mut resp = special(401);
+        resp.headers.push(("WWW-Authenticate".into(), format!("Basic realm=\"{realm}\"")));
+        Some(Box::new(resp))
+    };
+    let Some((user, key)) = crate::vars::basic_credentials(r) else {
+        log_at(level, r, "info", "no user/password was provided for basic authentication", "");
+        return challenge();
+    };
+    let path = prefix.join(file.render(r, &Sent::default()));
+    let text = match std::fs::read(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            let missing = e.kind() == std::io::ErrorKind::NotFound;
+            log_at(level, r, if missing { "error" } else { "crit" }, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), "");
+            return Some(Box::new(special(if missing { 403 } else { 500 })));
+        }
+    };
+    let user_text = String::from_utf8_lossy(&user);
+    match crate::auth::password(&text, &user) {
+        Some(stored) if crate::auth::verify(&key, stored) => None,
+        Some(_) => { error_log(level, r, &format!("user \"{user_text}\": password mismatch")); challenge() }
+        None => { error_log(level, r, &format!("user \"{user_text}\" was not found in \"{}\"", path.display())); challenge() }
+    }
+}
+
+async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
+    let uri = level.auth_request.as_ref()?;
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), ..Default::default() };
+    let sub = Request {
+        method: "GET".into(), uri: uri.clone(), target: uri.clone(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
+        upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..(**to).clone()
+    };
+    sub.set_internal();
+    let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && &l.path == uri);
+    let found = named.map_or_else(|| located(server, &sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
+    let (resp, _, moved) = answer(server, &sub, Ok(()), found, None).await;
+    let mut done = moved.map_or(sub, |m| *m);
+    done.upstream = resp.upstream.clone();
+    for op in &level.auth_request_set {
+        if let Op::Set(name, value) = op { assign(to, name, value.render(&done, &Sent::default())); }
+    }
+    let status = match resp.status { 200..300 => None, 401 | 403 => Some(resp.status), status => { error_log(level, to, &format!("auth request unexpected status: {status}")); Some(500) } };
+    let headers = resp.headers.iter().filter(|h| resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect();
+    status.map(|status| Box::new(Response { headers, ..special(status) }))
 }
 
 fn owned(to: Cow<'_, Request>) -> Option<Request> {
@@ -1230,6 +1360,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("expires") && !h.0.eq_ignore_ascii_case("cache-control"));
         resp.headers.extend([("Expires".to_string(), e), ("Cache-Control".to_string(), cc)]);
     }
+    if let Some(to) = resp.ctype.as_deref().and_then(|t| destination(level, r, t)) { set_charset(level, r, &mut resp, to); }
     let so_far = |resp: Response, trailers: Vec<(String, String)>| {
         let mut headers = resp.headers;
         if let Some(ctype) = resp.ctype { headers.insert(0, ("Content-Type".to_string(), ctype.into_owned())); }
@@ -1295,7 +1426,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let passed = resp.proxied && (!r.shared.trailers.lock().unwrap().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
     let h2 = (unknown || trailing || passed) && !upgraded && r.line.ends_with("HTTP/2.0");
     let chunked = (unknown || trailing) && http11(&r.line) && level.chunked && !upgraded && !resp.http09 && status >= 200 || h2;
-    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
+    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
     let mut out = buffer();
     if !silent && !http09(r.line.as_bytes()) && !resp.http09 {
         match resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(format!("{status:03}").as_bytes())) {
@@ -1922,13 +2053,14 @@ fn browser(ua: &str) -> (bool, bool) {
 
 async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u16>, found: Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Box<Request>>) {
     let mut to = Cow::Borrowed(r);
+    realip(&server.level, &mut to);
     let rewrite = !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
     let (mut resp, mut level, moved) = match parsed {
         Ok(()) if rewrite => match Box::pin(server_rewrite(server, &mut to, found, client.as_deref_mut())).await {
-            Ok(found) => Box::pin(respond(&to, parsed, found, client.as_deref_mut())).await,
+            Ok(found) => Box::pin(respond(server, &to, parsed, found, client.as_deref_mut())).await,
             Err((resp, level)) => (resp, level, None),
         },
-        _ => Box::pin(respond(&to, parsed, found, client.as_deref_mut())).await,
+        _ => Box::pin(respond(server, &to, parsed, found, client.as_deref_mut())).await,
     };
     if let Some(moved) = moved { to = Cow::Owned(moved); }
     let mut redirects = 0;
@@ -1951,7 +2083,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
         let moved;
         (resp, level, moved) = match found {
             _ if redirects > 10 || (target.starts_with('@') && named.is_none()) => (Box::new(special(500)), level, None),
-            Ok(found) => Box::pin(respond(&to, Ok(()), found, client.as_deref_mut())).await,
+            Ok(found) => Box::pin(respond(server, &to, Ok(()), found, client.as_deref_mut())).await,
             Err((resp, level)) => (resp, level, None),
         };
         if let Some(moved) = moved { to = Cow::Owned(moved); }
@@ -2040,8 +2172,41 @@ fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
         if !skipped { return if err.kind() == NotFound { index_error(level, r, &file, &err) } else { special(500) }; }
         dir_tested = true;
     }
+    if level.autoindex && r.method != "POST" { return autoindex(level, r, dir); }
     error_log(level, r, &format!("directory index of \"{}/\" is forbidden", dir.display().to_string().trim_end_matches('/')));
     special(403)
+}
+
+fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
+    use crate::autoindex::Format;
+    let callback = Template::parse("$arg_callback").map(|t| t.render(r, &Sent::default())).unwrap_or_default();
+    let callback = if level.autoindex_format == Format::Jsonp { callback } else { String::new() };
+    if !crate::autoindex::valid_callback(&callback) { log_at(level, r, "info", &format!("client sent invalid callback name: \"{callback}\""), ""); return special(400); }
+    let ctype = match level.autoindex_format { Format::Html => "text/html", Format::Xml => "text/xml; charset=utf-8", Format::Jsonp if !callback.is_empty() => "application/javascript", _ => "application/json" };
+    let utf8 = destination(level, r, ctype).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
+    let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, utf8, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
+    listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
+}
+
+fn destination(level: &Level, r: &Request, ctype: &str) -> Option<String> {
+    let mime = crate::charset::mime(ctype);
+    let typed = level.charset_types.as_ref().map_or_else(|| crate::charset::TYPES.contains(&mime.as_str()), |t| t.iter().any(|t| t == "*" || *t == mime));
+    let set = if crate::charset::param(ctype).is_some() { level.override_charset } else { typed };
+    level.charset.as_ref().filter(|_| set).map(|t| t.render(r, &Sent::default()))
+}
+
+fn set_charset(level: &Level, r: &Request, resp: &mut Response, to: String) {
+    let ctype = resp.ctype.as_deref().unwrap_or_default();
+    let from = crate::charset::param(ctype).map(str::to_string).or_else(|| level.source_charset.as_ref().map(|t| t.render(r, &Sent::default()))).filter(|from| !from.eq_ignore_ascii_case(&to));
+    let table = from.as_ref().map(|from| crate::charset::table(&level.charset_maps, from, &to).ok_or(from));
+    if let Some(Err(from)) = table { return error_log(level, r, &format!("no \"charset_map\" between the charsets \"{from}\" and \"{to}\"")) }
+    let coded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
+    if coded && table.is_some() { return }
+    let mime = crate::charset::mime(ctype);
+    resp.ctype = Some(if [301, 302].contains(&resp.status) { mime } else { format!("{mime}; charset={to}") }.into());
+    let Some(Ok(table)) = table else { return };
+    let coder = Some(Box::new(Coder::recode(table)));
+    match (&mut resp.rest, &mut resp.file) { (Some(rest), _) => rest.coder = coder, (_, Some(file)) => file.coder = coder, _ => (resp.body, resp.cached) = (resp.bytes().iter().map(|&c| table[usize::from(c)]).collect(), None) }
 }
 
 fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io::Error) -> Response {
@@ -3177,6 +3342,24 @@ pub(crate) mod tests {
 
     static SERVING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+    #[test]
+    fn realip_takes_the_address_given_by_trusted_proxies() {
+        let level = Level { real_ip_from: vec![crate::geo::net("127.0.0.1/32").unwrap(), crate::geo::net("10.0.0.0/8").unwrap()], real_ip_header: "X-Forwarded-For".into(), real_ip_recursive: true, ..Level::default() };
+        let mut r = crate::vars::tests::request();
+        r.headers = vec![("X-Forwarded-For".into(), "192.0.2.1, 10.0.0.1".into()), ("X-Forwarded-For".into(), "127.0.0.1".into())];
+        let mut to = Cow::Borrowed(&r);
+        realip(&level, &mut to);
+        assert_eq!((to.peer.to_string(), to.shared.realip.get().unwrap().0.to_string()), ("192.0.2.1:0".into(), "127.0.0.1:1234".into()));
+        let mut again = Cow::Borrowed(&r);
+        realip(&Level::default(), &mut again);
+        assert_eq!(again.peer.to_string(), "192.0.2.1:0");
+        let untrusted = Level { real_ip_from: vec![crate::geo::net("10.0.0.0/8").unwrap()], ..Level::default() };
+        let r = crate::vars::tests::request();
+        let mut to = Cow::Borrowed(&r);
+        realip(&untrusted, &mut to);
+        assert!(matches!(to, Cow::Borrowed(_)) && to.shared.realip.get().is_none());
+    }
+
     /// What tests run under that count in BUSY: meanwhile nothing is shutting down.
     pub(crate) fn serving_on() -> std::sync::RwLockReadGuard<'static, ()> {
         SERVING.read().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3544,7 +3727,7 @@ pub(crate) mod tests {
         let mut client = TcpStream::connect(addr).unwrap();
         let writer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(300));
-            client.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+            client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
             let mut text = String::new();
             client.read_to_string(&mut text).unwrap();
             text
@@ -3557,7 +3740,7 @@ pub(crate) mod tests {
             assert!(started.elapsed() >= Duration::from_millis(200));
         });
         let text = writer.join().unwrap();
-        assert!(text.starts_with("HTTP/1.1 200 ") && text.ends_with("done"), "{text}");
+        assert!(text.starts_with("HTTP/1.1 200 ") && text.contains("\r\nConnection: close\r\n") && text.ends_with("done"), "{text}");
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", format!("http {{ server {{ listen {addr}; }} }}")), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
@@ -6598,7 +6781,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let s = &config.servers[0];
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
-            let resp = block_on(respond(&r, Ok(()), location(s, &r.uri), None)).0;
+            let resp = block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0;
             (resp.status, resp.headers[0].1.clone())
         };
         assert_eq!(answer("/a?x=1"), (302, "http://e/1?x=1".to_string()));
@@ -6703,15 +6886,34 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn auth_request_lets_through_or_denies() {
+        let text = "http { server { location /a { auth_request /x/a; auth_request_set $who $uri; } location /b { auth_request @n; } \
+                    location /c { auth_request /missing; } location /d { auth_request off; } location = /x/a { return 204; } location @n { return 401; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let answer = |target: &str| {
+            let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
+            let status = block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status;
+            (status, r.shared.vars.lock().unwrap().clone())
+        };
+        assert_eq!(answer("/a").1, [("who".to_string(), "/x/a".to_string())]);
+        assert_eq!(answer("/b").0, 401);
+        assert_eq!(answer("/c").0, 500);
+        assert_eq!(answer("/d").0, 404);
+        assert_eq!(s.locations[1].level.auth_request.as_deref(), Some("@n"));
+        assert!(s.locations[3].level.auth_request.is_none());
+    }
+
+    #[test]
     fn rewrites_with_break_and_named_locations() {
         let text = "http { server { location /a { rewrite ^/a(.*) /b break; return 403; } location @n { return 200 n$uri; } } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         assert!(location(s, "@n").0.is_empty());
         let (_, r) = request("GET /a?x=1 HTTP/1.0\n\n");
-        assert_eq!(block_on(respond(&r, Ok(()), location(s, &r.uri), None)).0.status, 404);
+        assert_eq!(block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status, 404);
         let named = (s.locations[1].path.as_str(), &s.locations[1].level, false);
-        assert_eq!(block_on(respond(&r, Ok(()), named, None)).0.body, b"n/a");
+        assert_eq!(block_on(respond(s, &r, Ok(()), named, None)).0.body, b"n/a");
     }
 
     #[test]
@@ -7014,6 +7216,64 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(status("/a/?x"), (200, "i/a/index.html".to_string()));
         assert_eq!(status("/a/empty/").0, 403);
         assert_eq!(status("/a/none/").0, 404);
+    }
+
+    #[test]
+    fn charset_recodes() {
+        let dir = std::env::temp_dir().join(format!("twinx-charset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("http {{ charset_map B A {{ 58 59; }} server {{ error_log {d}/e.log; location /r {{ charset A; source_charset B; }} \
+                            location /o {{ charset B; override_charset on; }} location /t {{ charset A; charset_types text/foo; }} location /n {{ charset C; source_charset B; }} }} }}", d = dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let run = |target: &str, ctype: &str, status: u16, headers: Vec<(String, String)>| {
+            let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
+            let level = location(s, &r.uri).1;
+            let mut resp = Response { status, ctype: Some(ctype.to_string().into()), body: b"XYZ".to_vec(), headers, ..Response::default() };
+            if let Some(to) = destination(level, &r, ctype) { set_charset(level, &r, &mut resp, to); }
+            (resp.ctype.unwrap_or_default().into_owned(), String::from_utf8(resp.body).unwrap())
+        };
+        assert_eq!(run("/r", "text/html", 200, vec![]), ("text/html; charset=A".into(), "YYZ".into()));
+        assert_eq!(run("/r", "text/html", 302, vec![]), ("text/html".into(), "YYZ".into()));
+        assert_eq!(run("/r", "text/html", 200, vec![("Content-Encoding".into(), "gzip".into())]), ("text/html".into(), "XYZ".into()));
+        assert_eq!(run("/r", "image/gif", 200, vec![]), ("image/gif".into(), "XYZ".into()));
+        assert_eq!(run("/r", "text/html; charset=A", 200, vec![]), ("text/html; charset=A".into(), "XYZ".into()));
+        assert_eq!(run("/o", "text/html; charset=\"A\"", 200, vec![]), ("text/html; charset=B".into(), "XXZ".into()));
+        assert_eq!(run("/t", "text/foo", 200, vec![]), ("text/foo; charset=A".into(), "XYZ".into()));
+        assert_eq!(run("/n", "text/html", 200, vec![]), ("text/html".into(), "XYZ".into()));
+        assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("no \"charset_map\" between the charsets \"B\" and \"C\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn autoindex_and_charset() {
+        let dir = std::env::temp_dir().join(format!("twinx-autoindex-http-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("\u{444}"), "").unwrap();
+        let text = format!("http {{ server {{ root {d}; error_log {d}/e.log info; autoindex on; location /u/ {{ alias {d}/; charset utf-8; }} \
+                            location /j/ {{ alias {d}/; autoindex_format jsonp; }} location /n/ {{ autoindex off; }} }} }}", d = dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let answer = |target: &str, method: &str| {
+            let (_, r) = request(&format!("{method} {target} HTTP/1.0\n\n"));
+            let (resp, level, _) = block_on(answer(s, &r, Ok(()), location(s, &r.uri), None));
+            let utf8 = destination(level, &r, resp.ctype.as_deref().unwrap_or_default());
+            (resp.status, resp.ctype.unwrap_or_default().into_owned(), String::from_utf8_lossy(&resp.body).into_owned(), utf8)
+        };
+        let (status, ctype, body, utf8) = answer("/u/", "GET");
+        assert_eq!((status, ctype.as_str(), utf8.as_deref()), (200, "text/html", Some("utf-8")));
+        assert!(body.contains("<a href=\"d/\">d/</a>") && body.contains("<a href=\"%D1%84\">\u{444}</a>"));
+        assert_eq!(answer("/j/?callback=f", "GET").1, "application/javascript");
+        assert!(answer("/j/?callback=f", "GET").2.starts_with("/* callback */\r\nf(["));
+        assert_eq!(answer("/j/", "GET").1, "application/json");
+        assert_eq!(answer("/j/?callback=a-b", "GET").0, 400);
+        assert_eq!(answer("/j/nope/", "GET").0, 404);
+        assert_eq!(answer("/n/", "GET").0, 404);
+        assert_eq!(answer("/", "POST").0, 403);
+        assert_eq!(answer("/", "GET").3, None);
+        let log = std::fs::read_to_string(dir.join("e.log")).unwrap();
+        assert!(log.contains("client sent invalid callback name: \"a-b\""));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

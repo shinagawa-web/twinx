@@ -7,7 +7,7 @@ const ALL: usize = 32 * BUFFER;
 pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, begun: bool, flush: bool, to: Option<std::sync::Arc<crate::vars::Shared>> }
 
 #[derive(Debug)]
-enum Coding { Gzip(Gzip), Gunzip(Gunzip) }
+enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>) }
 
 #[derive(Debug)]
 struct Gzip { deflate: Compress, crc: Crc, held: bool, filled: bool }
@@ -29,6 +29,10 @@ impl Coder {
         Coder::new(Coding::Gunzip(gunzip), Vec::new())
     }
 
+    pub fn recode(table: &[u8; 256]) -> Coder {
+        Coder::new(Coding::Recode(Box::new(*table)), Vec::new())
+    }
+
     fn new(coding: Coding, out: Vec<u8>) -> Coder {
         Coder { coding, out, ready: 0, taken: 0, begun: false, flush: false, to: None }
     }
@@ -48,6 +52,11 @@ impl Coder {
                 self.ready = self.out.len();
                 all
             }
+            Coding::Recode(table) => {
+                self.out.extend(data.iter().map(|&c| table[usize::from(c)]));
+                self.ready = self.out.len();
+                true
+            }
         };
         if all { (self.taken, self.begun) = (0, false); }
         Ok(all)
@@ -62,6 +71,7 @@ impl Coder {
                 if let Some(to) = &self.to { *to.gzip.lock().unwrap() = Some((gzip.deflate.total_in(), 10 + gzip.deflate.total_out() + 8)); }
             }
             Coding::Gunzip(gunzip) => if gunzip.at != At::End { return Err("inflate() returned -5 on response end".to_string()) },
+            Coding::Recode(_) => {}
         }
         self.ready = self.out.len();
         Ok(())

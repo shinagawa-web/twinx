@@ -12,6 +12,7 @@ pub struct Shared {
     pub unread: std::sync::Mutex<Option<crate::http::Unread>>,
     pub limit_rate: Rate,
     pub vars: std::sync::Mutex<Vec<(String, String)>>,
+    pub geo: std::sync::Mutex<Vec<(usize, String)>>,
     pub unparsed: std::sync::OnceLock<String>,
     pub trailers: std::sync::Mutex<Vec<(String, String)>>,
     pub cache_status: std::sync::Mutex<Option<&'static str>>,
@@ -26,6 +27,10 @@ pub struct Shared {
     pub nodelay: std::sync::atomic::AtomicBool,
     pub rewritten: std::sync::atomic::AtomicBool,
     pub internal: std::sync::atomic::AtomicBool,
+    pub limit_req: std::sync::OnceLock<&'static str>,
+    pub limit_conn: std::sync::OnceLock<&'static str>,
+    pub realip: std::sync::OnceLock<(SocketAddr, SocketAddr)>,
+    pub held: std::sync::Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -294,7 +299,7 @@ pub enum Var {
     Hostname,
     TcpInfo(u8),
     RequestCompletion,
-    NotFound,
+    ProxyProtocolTlv(String),
     SslNone,
     SslClient(&'static str),
     LimitRate,
@@ -309,6 +314,12 @@ pub enum Var {
     UpstreamCookie(String),
     UpstreamTrailer(String),
     GzipRatio,
+    LimitReq,
+    LimitConn,
+    ProxyProtocol(bool, bool),
+    RealipRemote(bool),
+    Geo(std::sync::Arc<crate::geo::Geo>),
+    Map(crate::map::Slot),
 }
 
 impl Var {
@@ -338,21 +349,21 @@ impl Var {
             ("ssl_client_raw_cert", Var::SslClient("raw_cert")), ("ssl_client_cert", Var::SslClient("cert")), ("ssl_client_escaped_cert", Var::SslClient("escaped_cert")),
             ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
             ("document_root", Var::DocumentRoot), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
-            ("request_id", Var::RequestId), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio),
+            ("request_id", Var::RequestId), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
-            ("proxy_protocol_addr", Var::NotFound), ("proxy_protocol_port", Var::NotFound), ("proxy_protocol_server_addr", Var::NotFound),
-            ("proxy_protocol_server_port", Var::NotFound), ("proxy_protocol_tlv_alpn", Var::NotFound),
+            ("proxy_protocol_addr", Var::ProxyProtocol(false, false)), ("proxy_protocol_port", Var::ProxyProtocol(false, true)), ("proxy_protocol_server_addr", Var::ProxyProtocol(true, false)),
+            ("proxy_protocol_server_port", Var::ProxyProtocol(true, true)), ("realip_remote_addr", Var::RealipRemote(false)), ("realip_remote_port", Var::RealipRemote(true)),
             ("content_length", Var::Http("content-length".into())), ("content_type", Var::Http("content-type".into())),
         ];
-        let prefixed: [(&str, fn(String) -> Var, bool); 8] = [
+        let prefixed: [(&str, fn(String) -> Var, bool); 9] = [
             ("http_", Var::Http, true), ("sent_http_", Var::SentHttp, true), ("sent_trailer_", Var::SentTrailer, true),
             ("upstream_http_", Var::UpstreamHttp, true), ("arg_", Var::Arg, false), ("cookie_", Var::Cookie, false),
-            ("upstream_cookie_", Var::UpstreamCookie, false), ("upstream_trailer_", Var::UpstreamTrailer, true),
+            ("upstream_cookie_", Var::UpstreamCookie, false), ("upstream_trailer_", Var::UpstreamTrailer, true), ("proxy_protocol_tlv_", Var::ProxyProtocolTlv, false),
         ];
         let found = prefixed.into_iter().find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
         let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(capture).or_else(user);
+        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(capture).or_else(user);
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
     }
@@ -372,7 +383,7 @@ impl Var {
             Var::TimeIso8601 => return Some(now.text(true)),
             Var::TimeLocal => return Some(now.text(false)),
             Var::RemoteAddr => r.peer.ip().to_string(),
-            Var::RemotePort => r.peer.port().to_string(),
+            Var::RemotePort => if r.peer.port() == 0 { String::new() } else { r.peer.port().to_string() },
             Var::BinaryRemoteAddr => return Some(match r.peer.ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
             Var::ServerAddr => r.local.ip().to_string(),
             Var::ServerPort => r.local.port().to_string(),
@@ -414,8 +425,12 @@ impl Var {
             Var::Hostname => hostname().to_string(),
             Var::TcpInfo(which) => tcpinfo(r.shared.fd?, *which)?.to_string(),
             Var::RequestCompletion => (if *r.shared.completion.get_or_init(|| s.complete) { "OK" } else { "" }).to_string(),
+            Var::LimitReq => r.shared.limit_req.get()?.to_string(),
+            Var::LimitConn => r.shared.limit_conn.get()?.to_string(),
+            Var::ProxyProtocol(server, port) => { let p = crate::proxy_protocol::of(r.shared.number)?; let a = if *server { p.dst } else { p.src }?; if *port { a.port().to_string() } else { a.ip().to_string() } }
+            Var::RealipRemote(port) => { let a = r.shared.realip.get().map_or(r.peer, |a| a.0); if *port { a.port().to_string() } else { a.ip().to_string() } }
             Var::GzipRatio => ratio((*r.shared.gzip.lock().unwrap())?)?,
-            Var::NotFound => return None,
+            Var::ProxyProtocolTlv(name) => return crate::proxy_protocol::of(r.shared.number)?.tlv(name),
             Var::SslClient(var) => r.ssl.as_ref()?.client_var(var),
             Var::LimitRate => r.shared.limit_rate.get().unwrap_or(0).to_string(),
             Var::Capture(name) => r.captures.iter().find(|c| c.0 == *name)?.1.clone(),
@@ -445,6 +460,8 @@ impl Var {
             Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
             Var::UpstreamTrailer(name) => joined(&r.shared.trailers.lock().unwrap(), name, ", ")?,
+            Var::Geo(geo) => geo.cached(r, s),
+            Var::Map(map) => map.value(r, s)?,
         }.as_str()))
     }
 }
@@ -476,6 +493,10 @@ pub fn bytes(s: &str) -> Vec<u8> {
 /// The characters that stand for a byte all begin with the byte 0xf4 in UTF-8.
 pub fn plain(utf8: &[u8]) -> bool {
     !utf8.contains(&0xf4)
+}
+
+pub fn header(r: &Request, name: &str) -> Option<String> {
+    joined(&r.headers, name, ", ")
 }
 
 fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String> {
@@ -524,14 +545,20 @@ fn request_port(r: &Request) -> &str {
 }
 
 fn basic_user(r: &Request) -> Option<String> {
-    let auth = r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("authorization"))?.1.as_str();
-    let credentials = auth.get(..6).filter(|s| s.eq_ignore_ascii_case("basic ")).and(auth.get(6..))?.trim_start_matches(' ');
-    let decoded = decode_base64(credentials).filter(|_| !credentials.is_empty())?;
-    let user = &decoded[..decoded.iter().position(|&c| c == b':')?];
-    (!user.is_empty()).then(|| String::from_utf8_lossy(user).into_owned())
+    basic_credentials(r).map(|(user, _)| String::from_utf8_lossy(&user).into_owned())
 }
 
-fn decode_base64(s: &str) -> Option<Vec<u8>> {
+pub fn basic_credentials(r: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
+    let auth = r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("authorization"))?.1.as_str();
+    let credentials = auth.get(..6).filter(|s| s.eq_ignore_ascii_case("basic ")).and(auth.get(6..))?.trim_start_matches(' ');
+    let mut decoded = decode_base64(credentials).filter(|_| !credentials.is_empty())?;
+    let colon = decoded.iter().position(|&c| c == b':').filter(|&i| i > 0)?;
+    let password = decoded.split_off(colon + 1);
+    decoded.pop();
+    Some((decoded, password))
+}
+
+pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let digits: Option<Vec<u32>> = s.bytes().take_while(|&c| c != b'=').map(|c| ALPHABET.iter().position(|&a| a == c).map(|p| p as u32)).collect();
     let digits = digits.filter(|d| d.len() % 4 != 1)?;
@@ -615,7 +642,7 @@ fn escape_default(b: u8, out: &mut Vec<u8>) {
     if plain { out.push(b) } else { out.extend(format!("\\x{b:02X}").bytes()) }
 }
 
-fn escape_json(b: u8, out: &mut Vec<u8>) {
+pub(crate) fn escape_json(b: u8, out: &mut Vec<u8>) {
     const NAMED: &[(u8, u8)] = &[(b'"', b'"'), (b'\\', b'\\'), (b'\n', b'n'), (b'\r', b'r'), (b'\t', b't'), (8, b'b'), (12, b'f')];
     match NAMED.iter().find(|e| e.0 == b) {
         Some(&(_, c)) => out.extend([b'\\', c]),
@@ -625,10 +652,10 @@ fn escape_json(b: u8, out: &mut Vec<u8>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn request() -> Request {
+    pub(crate) fn request() -> Request {
         Request {
             method: "GET".into(),
             uri: "/a".into(),
