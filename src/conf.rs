@@ -658,7 +658,8 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
         if d.name == "user" && !root {
-            config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at));
+            // Whether it applies depends on how the server is started, not on the configuration.
+            if !crate::config::analyzing() { config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at)) }
             continue;
         }
         once(&main[..i], d)?;
@@ -674,12 +675,13 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "user" if crate::config::analyzing() => {}
             "user" => config.user = Some(user(d)?),
             "error_log" => {
-                let file = b.open(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
-                let level = d.args.get(1).map(|l| LEVELS.iter().position(|v| v == l));
+                // Opened above, in the same order.
+                let level = log_level(d)?;
+                let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
                 config.emerg_logs.push(file.clone());
-                if level.is_none_or(|l| l <= Some(6)) { config.alert_logs.push(file.clone()) }
-                if level.is_some_and(|l| l <= Some(3)) { config.warn_logs.push(file.clone()) }
-                if level.is_none_or(|l| l <= Some(2)) { config.notice_logs.push(file) }
+                if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
+                if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
+                if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file) }
             }
             "events" => for (j, e) in d.block.iter().flatten().enumerate() {
                 b.check(e, EVENTS)?;
@@ -708,6 +710,31 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     Ok(config)
 }
 
+/// The level an error_log directive names, if any. A debug_* word, which only a build with
+/// debug support writes for, reads as debug.
+fn log_level(d: &Directive) -> Result<Option<usize>, String> {
+    const DEBUG: &[&str] = &["debug_core", "debug_alloc", "debug_mutex", "debug_event", "debug_http", "debug_mail", "debug_stream"];
+    let (mut level, mut debug) = (None, false);
+    for a in &d.args[1..] {
+        if let Some(l) = LEVELS.iter().position(|v| v == a) {
+            if level.is_some() || debug { return Err(format!("duplicate log level \"{a}\" in {}", d.at)); }
+            level = Some(l);
+        } else if DEBUG.contains(&a.as_str()) && level.is_none() {
+            debug = true;
+        } else {
+            return Err(format!("invalid log level \"{a}\" in {}", d.at));
+        }
+    }
+    Ok(level.or(debug.then_some(0)))
+}
+
+/// The blocks that hold entries, not directives, and so are not looked into for what twinx does
+/// not implement. They are the directives that, in nginx 1.30.6, parse their own block by setting
+/// cf->handler: types (ngx_http_core_type), map, geo and split_clients in http and in stream
+/// (ngx_http_map, ngx_stream_map, ngx_http_geo, ngx_stream_geo, ngx_http_split_clients,
+/// ngx_stream_split_clients) and charset_map (ngx_http_charset_map).
+const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
+
 /// Read for checking and explaining, leaves out each directive that twinx does not implement,
 /// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
 /// lua-nginx-module has it, and as unknown otherwise. Serving stops at it as unknown.
@@ -724,13 +751,30 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
                 format!("unknown directive \"{name}\", perhaps from a third-party module")
             };
             crate::config::note(&d.at, note);
+            // A variable it defines is known, with its value unknown, as in nginx it is defined.
+            if let Some(var) = defined_variable(d) {
+                crate::vars::add_user(var);
+                crate::config::note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
+            }
             continue;
         }
-        // What a types block holds are types, not directives.
-        let inner = d.block.as_deref().filter(|_| d.name != "types").map(skip_unimplemented);
+        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(skip_unimplemented);
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
     out
+}
+
+/// The variable a directive defines, for one that twinx leaves out: split_clients, perl_set,
+/// js_set and set_by_lua.
+fn defined_variable(d: &Directive) -> Option<&str> {
+    let arg = match d.name.as_str() {
+        "split_clients" => d.args.get(1),
+        "perl_set" | "js_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
+        _ => None,
+    }?;
+    let name = arg.strip_prefix('$')?;
+    let name = name.strip_prefix('{').and_then(|n| n.strip_suffix('}')).unwrap_or(name);
+    (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(name)
 }
 
 /// Whether nginx has a directive of this name, in any module.
@@ -780,9 +824,33 @@ impl Builder<'_> {
         Ok(file)
     }
 
+    /// Where an error log goes: standard error, or a file under the prefix. A syslog server
+    /// is not implemented: serving stops at it, checking notes it and writes nowhere.
+    fn error_log_file(&mut self, d: &Directive) -> Result<Arc<File>, String> {
+        let p = &d.args[0];
+        if p == "stderr" {
+            use std::os::fd::AsFd;
+            let fd = std::io::stderr().as_fd().try_clone_to_owned().map_err(|e| format!("dup() failed ({e}) in {}", d.at))?;
+            return Ok(Arc::new(File::from(fd)));
+        }
+        // nginx 1.30.6 as built for the reference has no debug support.
+        if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {}", d.at)); }
+        if p.starts_with("syslog:") { return self.syslog("error_log", &d.at).map_err(|e| format!("{e} in {}", d.at)); }
+        self.open(p).map_err(|e| format!("{e} in {}", d.at))
+    }
+
+    /// Fails without saying where, as the other errors of `access_log` do.
+    fn syslog(&mut self, name: &str, at: &str) -> Result<Arc<File>, String> {
+        let what = format!("\"{name}\" to syslog is not implemented by twinx");
+        if !crate::config::analyzing() { return Err(what); }
+        crate::config::note(at, what);
+        self.open("/dev/null")
+    }
+
     fn error_log(&mut self, d: &Directive) -> Result<(Arc<File>, usize), String> {
-        let file = self.open(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
-        Ok((file, d.args.get(1).and_then(|l| LEVELS.iter().position(|v| v == l)).unwrap_or(4)))
+        let level = log_level(d)?;
+        let file = self.error_log_file(d)?;
+        Ok((file, level.unwrap_or(4)))
     }
 
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
@@ -1374,7 +1442,7 @@ impl Builder<'_> {
         if flush && !buffer && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
         let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
-        let target = if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
+        let target = if args[0].starts_with("syslog:") { Target::File(self.syslog("access_log", at)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
         Ok(Some(Arc::new(AccessLog { target, format, condition, gzip })))
     }
 
@@ -2245,6 +2313,37 @@ mod tests {
         assert!(build_text("http { } error_log;").is_err());
     }
 
+    // The error texts are those of nginx 1.30.6.
+    #[test]
+    fn error_log_levels() {
+        for text in ["error_log a.log bogus;", "http { error_log a.log bogus; }", "http { server { location / { error_log stderr bogus; } } }", "error_log a.log warn debug_http;"] {
+            let word = if text.contains("bogus") { "bogus" } else { "debug_http" };
+            assert_eq!(build_text(text).unwrap_err(), format!("invalid log level \"{word}\" in t.conf:1"), "{text}");
+        }
+        assert_eq!(build_text("error_log a.log warn error;").unwrap_err(), "duplicate log level \"error\" in t.conf:1");
+        assert_eq!(build_text("http { error_log a.log debug_http warn; }").unwrap_err(), "duplicate log level \"warn\" in t.conf:1");
+        let c = build_text("error_log a.log debug_http debug_core; http { server { error_log b.log debug_http; } }").unwrap();
+        assert_eq!((c.notice_logs.len(), c.warn_logs.len(), c.servers[0].level.error_log[0].1), (1, 1, 0));
+    }
+
+    #[test]
+    fn error_log_targets() {
+        let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+        let c = build_text("error_log stderr warn; http { error_log stderr; }").unwrap();
+        assert!(!dir.join("stderr").exists() && c.logs.is_empty());
+        assert_eq!((c.warn_logs.len(), c.servers.len()), (1, 0));
+        assert_eq!(build_text("error_log memory:1m;").unwrap_err(), "nginx was built without debug support in t.conf:1");
+        assert_eq!(build_text("http { server { error_log memory:1m; } }").unwrap_err(), "nginx was built without debug support in t.conf:1");
+        for (text, name) in [("error_log syslog:server=127.0.0.1 warn;", "error_log"), ("http {\nerror_log syslog:server=127.0.0.1; }", "error_log"), ("http {\n\nserver { access_log syslog:server=127.0.0.1; } }", "access_log")] {
+            let line = text.matches('\n').count() + 1;
+            let what = format!("\"{name}\" to syslog is not implemented by twinx");
+            assert_eq!(build_text(text).unwrap_err(), format!("{what} in t.conf:{line}"));
+            let (built, notes) = analyzed(text);
+            assert!(built.is_ok() && !dir.join(text.split_whitespace().find(|w| w.starts_with("syslog:")).unwrap()).exists(), "{text}");
+            assert!(notes.contains(&format!("t.conf:{line}: {what}")), "{notes:?}");
+        }
+    }
+
     #[test]
     fn worker_rlimit_nofile() {
         assert_eq!(build_text("worker_rlimit_nofile 32; http { }").unwrap().rlimit_nofile, Some(32));
@@ -2284,6 +2383,14 @@ mod tests {
         assert_eq!(c.warnings, [format!("{warning}1"), format!("{warning}2")]);
         assert!(c.user.is_none());
         assert!(build_text("http { }").unwrap().user.is_none());
+    }
+
+    #[test]
+    fn user_when_analyzing() {
+        // Checking does not know how the server will be started, so it does not warn.
+        let c = crate::config::analysis(|| build_text("user nobody; http { }").unwrap()).0;
+        assert!(c.warnings.is_empty());
+        assert!(c.user.is_none());
     }
 
     #[test]
@@ -3099,6 +3206,47 @@ mod tests {
     }
 
     #[test]
+    fn analysis_knows_a_variable_from_a_skipped_directive() {
+        let text = "http {\nmap $http_upgrade $skipped_map_upgrade { default upgrade; '' close; }\ngeo $skipped_geo_inner { default 0; 10.0.0.0/8 1; }\nsplit_clients $remote_addr $skipped_split { 50% a; * b; }\nserver {\nlisten 127.0.0.1:8080;\nif ($skipped_geo_inner) { return 403; }\nlocation / {\nproxy_set_header Connection $skipped_map_upgrade;\nadd_header X-Variant $skipped_split;\nproxy_pass http://127.0.0.1:8081;\n}\n}\n}\n";
+        let (built, notes) = analyzed(text);
+        assert!(built.is_ok(), "{built:?}");
+        // map and geo are implemented, so they define their variables without a note.
+        assert_eq!(notes, [
+            "t.conf:4: \"split_clients\" is not implemented by twinx",
+            "t.conf:4: the value of $skipped_split (\"split_clients\") is not known",
+        ]);
+    }
+
+    #[test]
+    fn analysis_does_not_look_into_the_entries_of_a_data_block() {
+        // Entries named like directives twinx does not implement would each be noted if read as directives.
+        let text = "http {\nsplit_clients $remote_addr $data_split { 50% gzip_proxied; * accept_mutex; }\nmap $uri $data_map { default 0; gzip_proxied 1; accept_mutex 2; }\nserver { listen 127.0.0.1:8080; add_header X $data_map$data_split; }\n}\n";
+        let (built, notes) = analyzed(text);
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, [
+            "t.conf:2: \"split_clients\" is not implemented by twinx",
+            "t.conf:2: the value of $data_split (\"split_clients\") is not known",
+        ]);
+        assert!(DATA_BLOCKS.contains(&"split_clients"));
+    }
+
+    #[test]
+    fn analysis_still_stops_at_an_undefined_variable() {
+        let text = "http { split_clients $remote_addr $skipped_defined { * 1; } server { listen 127.0.0.1:8080; location / { add_header X $skipped_undefined; } } }";
+        let (built, _) = analyzed(text);
+        let err = built.unwrap_err();
+        assert!(err.starts_with("unknown \"skipped_undefined\" variable"), "{err}");
+    }
+
+    #[test]
+    fn analysis_reads_the_variable_each_skipped_directive_defines() {
+        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "gzip_proxied any;"];
+        let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
+        let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
+        assert_eq!(vars, [None, None, None, Some("v4"), Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
+    }
+
+    #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
         let text = "http {\nsplit_clients $a $b { * 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
@@ -3106,6 +3254,7 @@ mod tests {
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: \"split_clients\" is not implemented by twinx",
+            "t.conf:2: the value of $b (\"split_clients\") is not known",
             "t.conf:6: \"gzip_proxied\" is not implemented by twinx",
             "t.conf:11: \"stream\" is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
