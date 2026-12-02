@@ -1084,7 +1084,10 @@ async fn respond<'a>(r: &Request, parsed: Result<(), u16>, (prefix, level, auto)
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
-    if let Some(resp) = auth_basic(level, &to) { return (resp, level, owned(to)); }
+    if let Some(resp) = auth_basic(level, &to) {
+        if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
+        return (resp, level, owned(to));
+    }
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
         Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, level, &to, prefix, client).await }).await),
         None => serve(&to, level, prefix, None, client).await,
