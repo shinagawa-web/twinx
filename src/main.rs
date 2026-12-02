@@ -79,7 +79,8 @@ fn load(a: &Args) -> Result<conf::Config, String> {
     main.extend(config::parse(&text, &file)?);
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file)?); }
     let config = conf::build(&main, &a.prefix)?;
-    config.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
+    let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
+    warnings.for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
     spool::make_dirs(&config.temp_paths, config.user.as_ref().map(|u| u.uid))?;
     Ok(config)
 }
@@ -313,18 +314,22 @@ fn check(list: &[String]) -> i32 {
     let [file] = list else { eprintln!("usage: twinx check <file>"); return 2 };
     let file = PathBuf::from(file);
     let (read, notes) = config::analysis(|| analyze(&file));
-    if let Ok((files, wrapped)) = &read {
+    if let Ok((files, wrapped, _)) = &read {
         let included = files - 1;
         println!("read {} and {included} included file{}", file.display(), if included == 1 { "" } else { "s" });
         if *wrapped { println!("read as what an http block holds: it has no http or events block") }
     }
     notes.iter().for_each(|n| println!("{n}"));
+    if let Ok((_, _, config)) = &read {
+        config.warnings.iter().for_each(|w| println!("warning: {w}"));
+        config.conflicts.iter().for_each(|(at, w)| println!("warning: {w} in {at}"));
+    }
     read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| 0)
 }
 
 /// Reads and builds `file`, returning how many files were read and whether the file was taken as
-/// what an http block holds, as a site file of conf.d is.
-fn analyze(file: &Path) -> Result<(usize, bool), String> {
+/// what an http block holds, as a site file of conf.d is, and what was built.
+fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), String> {
     let text = std::fs::read_to_string(file).map_err(|e| spool::failed("open()", file, &e))?;
     config::DUMP.set(Some(Vec::new()));
     let parsed = config::parse(&text, file);
@@ -336,8 +341,8 @@ fn analyze(file: &Path) -> Result<(usize, bool), String> {
         let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone() };
         main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at }, http];
     }
-    conf::build(&main, file.parent().unwrap_or(Path::new("")))?;
-    Ok((files, wrapped))
+    let config = conf::build(&main, file.parent().unwrap_or(Path::new("")))?;
+    Ok((files, wrapped, config))
 }
 
 fn test(a: &Args) -> i32 {

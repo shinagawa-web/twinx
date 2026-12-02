@@ -534,6 +534,9 @@ pub struct Config {
     pub working_directory: Option<PathBuf>,
     pub user: Option<User>,
     pub warnings: Vec<String>,
+    /// Server names that an earlier server has on the same address: the place of the server whose
+    /// name is ignored, and nginx's warning for it.
+    pub conflicts: Vec<(String, String)>,
     pub emerg_logs: Vec<Arc<File>>,
     pub alert_logs: Vec<Arc<File>>,
     pub notice_logs: Vec<Arc<File>>,
@@ -571,7 +574,7 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new() };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -617,7 +620,11 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                     config.connections = n.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
                 }
             },
-            "http" => config.servers = b.http(d.block.as_deref().unwrap_or_default())?,
+            "http" => {
+                let block = d.block.as_deref().unwrap_or_default();
+                config.servers = b.http(block)?;
+                config.conflicts = conflicting_names(block, &config.servers);
+            }
             _ => {}
         }
     }
@@ -1495,6 +1502,41 @@ fn seconds(s: &str) -> Result<Duration, String> {
     crate::expires::parse_time(s).filter(|t| *t >= 0).map(|t| Duration::from_secs(t as u64)).ok_or_else(|| "invalid value".to_string())
 }
 
+/// Finds each server name that an earlier server has on the same address, as nginx does when it
+/// builds the server names of an address: a server without `server_name` has the name "", a name
+/// such as ".example.com" also takes "example.com", and regular expressions never conflict.
+fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, String)> {
+    let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
+    let names: Vec<Vec<String>> = blocks.iter().map(|d| {
+        let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
+        if given.is_empty() { return vec![String::new()] }
+        given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_lowercase()).collect()
+    }).collect();
+    let keys = |n: &str| -> Vec<(u8, String)> {
+        if let Some(rest) = n.strip_prefix('.') { vec![(0, rest.to_string()), (1, n.to_string())] }
+        else if let Some(rest) = n.strip_prefix('*') { vec![(1, rest.to_string())] }
+        else if n.ends_with(".*") { vec![(2, n.to_string())] }
+        else { vec![(0, n.to_string())] }
+    };
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for a in servers.iter().flat_map(|s| &s.listen) { if !addrs.contains(a) { addrs.push(*a) } }
+    let mut conflicts = Vec::new();
+    for addr in addrs {
+        let mut taken: HashMap<(u8, String), usize> = HashMap::new();
+        for (i, _) in servers.iter().enumerate().filter(|(_, s)| s.listen.contains(&addr)) {
+            for n in &names[i] {
+                let keys = keys(n);
+                if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
+                    conflicts.push((blocks[i].at.clone(), format!("conflicting server name \"{n}\" on {addr}, ignored")));
+                    continue;
+                }
+                keys.into_iter().for_each(|k| { taken.entry(k).or_insert(i); });
+            }
+        }
+    }
+    conflicts
+}
+
 fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -2062,6 +2104,23 @@ mod tests {
         assert_eq!(build_text("worker_rlimit_nofile 32; http { }").unwrap().rlimit_nofile, Some(32));
         assert_eq!(build_text("http { }").unwrap().rlimit_nofile, None);
         assert_eq!(build_text("worker_rlimit_nofile x;").unwrap_err(), "invalid number in t.conf:1");
+    }
+
+    #[test]
+    fn conflicting_server_names() {
+        let conflicts = |servers: &str| build_text(&format!("http {{\n{servers}\n}}")).unwrap().conflicts;
+        let warning = |at: &str, name: &str, addr: &str| (format!("t.conf:{at}"), format!("conflicting server name \"{name}\" on {addr}, ignored"));
+        assert_eq!(conflicts("server { listen *:8080; }\nserver { listen 0.0.0.0:8080; }"), [warning("3", "", "0.0.0.0:8080")]);
+        assert_eq!(conflicts("server { listen 8080; }\nserver { listen 8080; }\nserver { listen 8081; listen 8080; }"), [warning("3", "", "0.0.0.0:8080"), warning("4", "", "0.0.0.0:8080")]);
+        assert_eq!(conflicts("server { listen 8080; server_name A.example.com; }\nserver { listen 8080; server_name a.example.com b; }"), [warning("3", "a.example.com", "0.0.0.0:8080")]);
+        assert_eq!(conflicts("server { listen [::]:8080; }\nserver { listen [::]:8080; }"), [warning("3", "", "[::]:8080")]);
+        assert_eq!(conflicts("server { listen 8080; server_name example.com; }\nserver { listen 8080; server_name .example.com; }"), [warning("3", ".example.com", "0.0.0.0:8080")]);
+        assert_eq!(conflicts("server { listen 8080; server_name *.example.com; }\nserver { listen 8080; server_name .example.com; }"), [warning("3", ".example.com", "0.0.0.0:8080")]);
+        assert_eq!(conflicts("server { listen 8080; server_name www.*; }\nserver { listen 8080; server_name www.*; }"), [warning("3", "www.*", "0.0.0.0:8080")]);
+        assert!(conflicts("server { listen 8080; server_name a; }\nserver { listen 8080; server_name b; }").is_empty());
+        assert!(conflicts("server { listen 8080; server_name ~^a; }\nserver { listen 8080; server_name ~^a; }").is_empty());
+        assert!(conflicts("server { listen 8080; server_name a a; }").is_empty());
+        assert!(conflicts("server { listen 127.0.0.1:8080; }\nserver { listen 0.0.0.0:8080; }\nserver { listen 8081; }").is_empty());
     }
 
     #[test]
