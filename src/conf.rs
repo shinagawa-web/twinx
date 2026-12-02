@@ -209,6 +209,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_limit_rate", HSL, 1, 1, false),
     ("limit_rate_after", HSL | LIF, 1, 1, false),
     ("if_modified_since", HSL, 1, 1, false),
+    ("auth_basic", HSL | LMT, 1, 1, false),
+    ("auth_basic_user_file", HSL | LMT, 1, 1, false),
 ];
 
 const REPEATED: &[&str] = &[
@@ -416,6 +418,8 @@ pub struct Level {
     pub proxy_method: Option<Template>,
     pub early_hints: Vec<Template>,
     pub proxy_set_body: Option<Template>,
+    pub auth_basic: Option<Template>,
+    pub auth_basic_user_file: Option<(Template, PathBuf)>,
     pub proxy_limit_rate: Template,
     pub if_modified_since: Option<bool>,
     pub ssl_certificate: Vec<PathBuf>,
@@ -1188,6 +1192,8 @@ impl Builder<'_> {
                 "proxy_method" => level.proxy_method = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "early_hints" => level.early_hints = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
                 "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
+                "auth_basic" => level.auth_basic = Some(Template::parse(&d.args[0]).map_err(at)?),
+                "auth_basic_user_file" => level.auth_basic_user_file = Some((Template::parse(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
                 "proxy_limit_rate" => level.proxy_limit_rate = size_value(&d.args[0]).map_err(at)?,
                 "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
                 _ => {}

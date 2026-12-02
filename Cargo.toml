@@ -17,6 +17,7 @@ socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 x509-parser = { version = "0.18.1", features = ["verify"] }
+pwhash = "1"
 
 [profile.release]
 # One unit: the functions a request goes through are inlined across modules.
