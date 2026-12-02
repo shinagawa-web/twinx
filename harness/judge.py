@@ -40,6 +40,11 @@ COVERAGE_THRESHOLD = 99.0
 
 FIXER_MAY_TOUCH = ("src/", "tests/", "benches/", "Cargo.toml", "Cargo.lock")
 
+# Notes of "twinx check" that mean it dropped something a configuration that passes uses (#572).
+CHECK_NOTES = re.compile(r"is not implemented by twinx|unknown directive|is Lua")
+# The line "twinx check" ends with when it read the configuration; not a note.
+CHECK_READ = re.compile(r"^read .* included files?$")
+
 
 def changed_files(base, head):
     out = subprocess.run(
@@ -67,6 +72,29 @@ def load(path):
 def passing(results, name):
     file = (results or {}).get(name)
     return {n for n, s in file["tests"].items() if s == "ok"} if file else set()
+
+
+def check_findings(baseline, results, names):
+    """What "twinx check" gave on the configurations of the files in names, which pass on main
+    and on the merged tree: a note that it dropped something, or a non-zero exit where main's
+    check of the same start exited 0. Files without "checks" (older results) are left out."""
+    findings = []
+    for name in sorted(names):
+        checks = (results or {}).get(name, {}).get("checks")
+        if not checks:
+            continue
+        main_checks = (baseline or {}).get(name, {}).get("checks") or []
+        for i, check in enumerate(checks):
+            notes = [n for n in check.get("notes", []) if not CHECK_READ.match(n)]
+            dropped = next((n for n in notes if CHECK_NOTES.search(n)), None)
+            if dropped is not None:
+                findings.append(f"{name}: {dropped}")
+                break
+            main_exit = main_checks[i].get("exit") if i < len(main_checks) else None
+            if check.get("exit") not in (0, None) and main_exit == 0:
+                findings.append(f"{name}: exit {check['exit']}" + (f", {notes[0]}" if notes else ""))
+                break
+    return findings
 
 
 def load_json(path):
@@ -105,6 +133,10 @@ def markdown(verdict):
         main_part = f"; main: {unit_main['percent']}%{unit_time(unit_main)}" if unit_main and unit_main.get("percent") is not None else ""
         lines.append(f"- src/ lines run by the unit tests (recorded, not judged): {unit['covered']} of "
                      f"{unit['lines']} ({unit['percent']}%){unit_time(unit)}{main_part}")
+    if verdict.get("checks"):
+        # Recorded, not judged yet (#572): failing the pull request on it is the next step.
+        lines.append("- `twinx check` on configurations of files that pass (recorded, not judged): "
+                     + "; ".join(f"`{f}`" for f in verdict["checks"]))
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
 
@@ -178,6 +210,8 @@ def main():
                 f"this pull request adds, below {COVERAGE_THRESHOLD}%; not run: {missed}"
             )
 
+    checks = check_findings(baseline, results, set(passing_before) & set(passing_after))
+
     verdict = {
         "branch": args.branch,
         "role": role,
@@ -196,6 +230,7 @@ def main():
         "coverage": coverage,
         "unit": load_json(args.unit),
         "unit_main": load_json(args.unit_main),
+        "checks": checks,
     }
     Path(args.verdict).write_text(json.dumps(verdict, indent=2))
     Path(args.comment).write_text(markdown(verdict))
