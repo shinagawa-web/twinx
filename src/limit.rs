@@ -26,17 +26,16 @@ pub enum Verdict<'a> {
 pub fn declare(block: &[Directive], min_size: u64) -> Result<Vec<Arc<Zone>>, String> {
     let mut zones = Vec::new();
     for d in block.iter().filter(|d| d.name == "limit_req_zone") {
-        let at = |e: String| format!("{e} in {}", d.at);
-        let (mut zone, mut rate) = (None, None);
+        let (at, mut zone, mut rate) = (|e: String| format!("{e} in {}", d.at), None, None);
         for a in &d.args[1..] {
-            if let Some((name, size)) = a.strip_prefix("zone=").and_then(|z| z.split_once(':')) {
+            let Some((key, value)) = a.split_once('=').filter(|(k, _)| ["zone", "rate"].contains(k)) else { return Err(at(format!("invalid parameter \"{a}\""))) };
+            if key == "zone" {
+                let (name, size) = value.split_once(':').unwrap_or((value, ""));
                 let size = crate::conf::size(size).ok().filter(|_| !name.is_empty()).ok_or_else(|| at(format!("invalid zone size \"{a}\"")))?;
                 zone = Some(Some((name.to_string(), size)).filter(|_| size >= min_size).ok_or_else(|| at(format!("zone \"{a}\" is too small")))?);
-            } else if let Some(r) = a.strip_prefix("rate=") {
-                let (n, scale) = r.strip_suffix("r/s").map(|n| (n, 1)).or_else(|| r.strip_suffix("r/m").map(|n| (n, 60))).unwrap_or((r, 1));
-                rate = Some(n.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| at(format!("invalid rate \"{a}\"")))? * 1000 / scale);
             } else {
-                return Err(at(format!("invalid parameter \"{a}\"")));
+                let (n, scale) = value.strip_suffix("r/s").map(|n| (n, 1)).or_else(|| value.strip_suffix("r/m").map(|n| (n, 60))).unwrap_or((value, 1));
+                rate = Some(n.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| at(format!("invalid rate \"{a}\"")))? * 1000 / scale);
             }
         }
         let (name, size) = zone.ok_or_else(|| at("\"limit_req_zone\" must have \"zone\" parameter".into()))?;
@@ -51,16 +50,12 @@ pub fn limit(args: &[String], limits: &[Limit], zones: &[Arc<Zone>]) -> Result<L
     let (mut zone, mut burst, mut delay) = (None, 0, 0);
     let number = |a: &str, v: &str, what: &str| v.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| format!("invalid {what} \"{a}\""));
     for a in args {
-        if let Some(name) = a.strip_prefix("zone=") {
-            zone = Some(zones.iter().find(|z| z.name == name).cloned().ok_or_else(|| format!("zero size shared memory zone \"{name}\""))?);
-        } else if let Some(n) = a.strip_prefix("burst=") {
-            burst = number(a, n, "burst value")? * 1000;
-        } else if let Some(n) = a.strip_prefix("delay=") {
-            delay = number(a, n, "delay")? * 1000;
-        } else if a == "nodelay" {
-            delay = u64::MAX;
-        } else {
-            return Err(format!("invalid parameter \"{a}\""));
+        let Some((key, value)) = a.split_once('=').filter(|(k, _)| ["zone", "burst", "delay"].contains(k)).or((a == "nodelay").then_some(("nodelay", ""))) else { return Err(format!("invalid parameter \"{a}\"")) };
+        match key {
+            "zone" => zone = Some(zones.iter().find(|z| z.name == value).cloned().ok_or_else(|| format!("zero size shared memory zone \"{value}\""))?),
+            "burst" => burst = number(a, value, "burst value")? * 1000,
+            "delay" => delay = number(a, value, "delay")? * 1000,
+            _ => delay = u64::MAX,
         }
     }
     let zone = zone.ok_or("\"limit_req\" must have \"zone\" parameter")?;
