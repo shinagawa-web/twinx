@@ -1017,17 +1017,22 @@ enum Stop<'a> {
     Answer(Box<Response>),
 }
 
+fn assign(to: &mut Cow<'_, Request>, name: &str, value: String) {
+    match name {
+        "limit_rate" => if let Ok(rate) = crate::conf::size(&value) { to.shared.limit_rate.set(rate); },
+        "args" => {
+            let uri = to.uri.clone();
+            let target = if value.is_empty() { uri.clone() } else { format!("{uri}?{value}") };
+            to.to_mut().redirect(uri, target);
+        }
+        _ => to.set_var(name, value),
+    }
+}
+
 fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> Stop<'a> {
     for op in ops {
         let rw = match op {
-            Op::Set(name, value) if name == "limit_rate" => { if let Ok(rate) = crate::conf::size(&value.render(to, &Sent::default())) { to.shared.limit_rate.set(rate); } continue }
-            Op::Set(name, value) if name == "args" => {
-                let (args, uri) = (value.render(to, &Sent::default()), to.uri.clone());
-                let target = if args.is_empty() { uri.clone() } else { format!("{uri}?{args}") };
-                to.to_mut().redirect(uri, target);
-                continue
-            }
-            Op::Set(name, value) => { to.set_var(name, value.render(to, &Sent::default())); continue }
+            Op::Set(name, value) => { let value = value.render(to, &Sent::default()); assign(to, name, value); continue }
             Op::If(cond, body, level) => {
                 if !holds(to, cond) { continue }
                 s.level = level;
@@ -1062,7 +1067,7 @@ fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> S
     Stop::No
 }
 
-async fn respond<'a>(r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
+async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
     match parsed {
         Err(status) => return (Box::new(special(status)), level, None),
         Ok(()) if level.internal && !r.internal() => return (Box::new(special(404)), level, None),
@@ -1085,6 +1090,10 @@ async fn respond<'a>(r: &Request, parsed: Result<(), u16>, (prefix, level, auto)
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
     if let Some(resp) = auth_basic(level, &to) {
+        if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
+        return (resp, level, owned(to));
+    }
+    if let Some(resp) = Box::pin(auth_request(server, level, &mut to)).await {
         if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
         return (resp, level, owned(to));
     }
@@ -1123,6 +1132,27 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
         Some(_) => { error_log(level, r, &format!("user \"{user_text}\": password mismatch")); challenge() }
         None => { error_log(level, r, &format!("user \"{user_text}\" was not found in \"{}\"", path.display())); challenge() }
     }
+}
+
+async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
+    let uri = level.auth_request.as_ref()?;
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, ..Default::default() };
+    let sub = Request {
+        method: "GET".into(), uri: uri.clone(), target: uri.clone(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
+        upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..(**to).clone()
+    };
+    sub.set_internal();
+    let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && &l.path == uri);
+    let found = named.map_or_else(|| located(server, &sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
+    let (resp, _, moved) = answer(server, &sub, Ok(()), found, None).await;
+    let mut done = moved.map_or(sub, |m| *m);
+    done.upstream = resp.upstream.clone();
+    for op in &level.auth_request_set {
+        if let Op::Set(name, value) = op { assign(to, name, value.render(&done, &Sent::default())); }
+    }
+    let deny = |status: u16| Box::new(Response { headers: resp.headers.iter().filter(|h| status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect(), ..special(status) });
+    let unexpected = |status| { error_log(level, to, &format!("auth request unexpected status: {status}")); deny(500) };
+    match resp.status { 200..300 => None, 401 | 403 => Some(deny(resp.status)), status => Some(unexpected(status)) }
 }
 
 fn owned(to: Cow<'_, Request>) -> Option<Request> {
@@ -1959,10 +1989,10 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
     let rewrite = !server.level.script.is_empty() && !(server.named && server.locations.iter().any(|l| matches!(l.kind, Match::Named) && std::ptr::eq(&l.level, found.1)));
     let (mut resp, mut level, moved) = match parsed {
         Ok(()) if rewrite => match Box::pin(server_rewrite(server, &mut to, found, client.as_deref_mut())).await {
-            Ok(found) => Box::pin(respond(&to, parsed, found, client.as_deref_mut())).await,
+            Ok(found) => Box::pin(respond(server, &to, parsed, found, client.as_deref_mut())).await,
             Err((resp, level)) => (resp, level, None),
         },
-        _ => Box::pin(respond(&to, parsed, found, client.as_deref_mut())).await,
+        _ => Box::pin(respond(server, &to, parsed, found, client.as_deref_mut())).await,
     };
     if let Some(moved) = moved { to = Cow::Owned(moved); }
     let mut redirects = 0;
@@ -1985,7 +2015,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
         let moved;
         (resp, level, moved) = match found {
             _ if redirects > 10 || (target.starts_with('@') && named.is_none()) => (Box::new(special(500)), level, None),
-            Ok(found) => Box::pin(respond(&to, Ok(()), found, client.as_deref_mut())).await,
+            Ok(found) => Box::pin(respond(server, &to, Ok(()), found, client.as_deref_mut())).await,
             Err((resp, level)) => (resp, level, None),
         };
         if let Some(moved) = moved { to = Cow::Owned(moved); }
@@ -6632,7 +6662,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let s = &config.servers[0];
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
-            let resp = block_on(respond(&r, Ok(()), location(s, &r.uri), None)).0;
+            let resp = block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0;
             (resp.status, resp.headers[0].1.clone())
         };
         assert_eq!(answer("/a?x=1"), (302, "http://e/1?x=1".to_string()));
@@ -6737,15 +6767,34 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn auth_request_lets_through_or_denies() {
+        let text = "http { server { location /a { auth_request /x/a; auth_request_set $who $uri; } location /b { auth_request @n; } \
+                    location /c { auth_request /missing; } location /d { auth_request off; } location = /x/a { return 204; } location @n { return 401; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let answer = |target: &str| {
+            let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
+            let status = block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status;
+            (status, r.shared.vars.lock().unwrap().clone())
+        };
+        assert_eq!(answer("/a").1, [("who".to_string(), "/x/a".to_string())]);
+        assert_eq!(answer("/b").0, 401);
+        assert_eq!(answer("/c").0, 500);
+        assert_eq!(answer("/d").0, 404);
+        assert_eq!(s.locations[1].level.auth_request.as_deref(), Some("@n"));
+        assert!(s.locations[3].level.auth_request.is_none());
+    }
+
+    #[test]
     fn rewrites_with_break_and_named_locations() {
         let text = "http { server { location /a { rewrite ^/a(.*) /b break; return 403; } location @n { return 200 n$uri; } } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         assert!(location(s, "@n").0.is_empty());
         let (_, r) = request("GET /a?x=1 HTTP/1.0\n\n");
-        assert_eq!(block_on(respond(&r, Ok(()), location(s, &r.uri), None)).0.status, 404);
+        assert_eq!(block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status, 404);
         let named = (s.locations[1].path.as_str(), &s.locations[1].level, false);
-        assert_eq!(block_on(respond(&r, Ok(()), named, None)).0.body, b"n/a");
+        assert_eq!(block_on(respond(s, &r, Ok(()), named, None)).0.body, b"n/a");
     }
 
     #[test]
