@@ -3241,6 +3241,16 @@ mod tests {
     }
 
     #[test]
+    fn http2_and_client_timeouts() {
+        let c = build_text("http { http2_chunk_size 1; client_body_timeout 2s; server { http2_max_concurrent_streams 1; client_header_timeout 3s; location / { output_buffers 2 1m; http2_chunk_size 64k; } } }").unwrap();
+        let (s, l) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+        assert_eq!((s.http2_chunk_size, s.http2_max_concurrent_streams, s.client_header_timeout, l.client_body_timeout, l.http2_chunk_size), (1, 1, Duration::from_secs(3), Duration::from_secs(2), 64 << 10));
+        assert!(build_text("http { http2_chunk_size 0; }").is_err());
+        assert!(build_text("http { output_buffers 0 1m; }").is_err());
+        assert!(build_text("http { http2_max_concurrent_streams x; }").is_err());
+    }
+
+    #[test]
     fn limit_req_settings_are_inherited() {
         let c = build_text("http { limit_req_zone $uri zone=conf_test:1m rate=1r/s; limit_req zone=conf_test; limit_req_log_level warn; limit_req_status 429; server { location / { } location /s { limit_req_dry_run on; limit_req_log_level info; } } }").unwrap();
         let at = |i: usize| &c.servers[0].locations[i].level;
