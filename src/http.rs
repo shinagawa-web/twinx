@@ -1426,7 +1426,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let passed = resp.proxied && (!r.shared.trailers.lock().unwrap().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
     let h2 = (unknown || trailing || passed) && !upgraded && r.line.ends_with("HTTP/2.0");
     let chunked = (unknown || trailing) && http11(&r.line) && level.chunked && !upgraded && !resp.http09 && status >= 200 || h2;
-    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
+    let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
     let mut out = buffer();
     if !silent && !http09(r.line.as_bytes()) && !resp.http09 {
         match resp.status_line.as_deref().map(|l| &**l).filter(|line| line.starts_with(format!("{status:03}").as_bytes())) {
@@ -3727,7 +3727,7 @@ pub(crate) mod tests {
         let mut client = TcpStream::connect(addr).unwrap();
         let writer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(300));
-            client.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+            client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
             let mut text = String::new();
             client.read_to_string(&mut text).unwrap();
             text
@@ -3740,7 +3740,7 @@ pub(crate) mod tests {
             assert!(started.elapsed() >= Duration::from_millis(200));
         });
         let text = writer.join().unwrap();
-        assert!(text.starts_with("HTTP/1.1 200 ") && text.ends_with("done"), "{text}");
+        assert!(text.starts_with("HTTP/1.1 200 ") && text.contains("\r\nConnection: close\r\n") && text.ends_with("done"), "{text}");
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", format!("http {{ server {{ listen {addr}; }} }}")), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
