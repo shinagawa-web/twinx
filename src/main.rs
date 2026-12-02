@@ -8,6 +8,8 @@ mod config;
 mod h2;
 mod http;
 mod log;
+#[allow(dead_code)]
+mod nginx_directives;
 mod ocsp;
 mod resolver;
 mod shm;
