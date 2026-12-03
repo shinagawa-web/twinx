@@ -201,12 +201,30 @@ fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set
     }
 }
 
+/// Passes `sig` on to the workers and waits for them to exit. A TERM or INT that arrives during a
+/// graceful shutdown is passed on too, so that it cuts the shutdown short, as in nginx.
 fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int) {
-    // SAFETY: plain system calls on the workers' process ids: pass the signal on to all, then wait for each.
-    workers.iter().for_each(|&w| unsafe { libc::kill(w, sig); });
-    for &w in workers {
-        let mut status = 0;
-        if unsafe { libc::waitpid(w, &mut status, 0) } == w { exited(config, w, status) }
+    // SAFETY: a plain system call on the workers' process ids.
+    let send = |left: &[pid_t], sig| left.iter().for_each(|&w| unsafe { libc::kill(w, sig); });
+    send(workers, sig);
+    let mut waiting = signal_set();
+    // SAFETY: the set is initialised; it and SIGCHLD are blocked in the master from its start.
+    unsafe { libc::sigaddset(&mut waiting, SIGCHLD) };
+    let mut left = workers.to_vec();
+    loop {
+        // Checked before each wait: a worker that exits after this leaves a SIGCHLD pending.
+        left.retain(|&w| {
+            let mut status = 0;
+            // SAFETY: waitpid() only writes the status it is given a place for.
+            let done = unsafe { libc::waitpid(w, &mut status, libc::WNOHANG) };
+            if done == w { exited(config, w, status) }
+            done == 0
+        });
+        if left.is_empty() { break }
+        match wait_signal(&waiting) {
+            s @ (SIGTERM | SIGINT) if sig == SIGQUIT => send(&left, s),
+            _ => {}
+        }
     }
 }
 
@@ -247,10 +265,26 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         }
         if sig == SIGQUIT {
             log(&config.notice_logs, "notice", "gracefully shutting down");
-            http::shut_down(accepting, config.shutdown_timeout).await
+            quit(config, &signals, http::shut_down(accepting, config.shutdown_timeout)).await
         }
     });
     std::process::exit(0)
+}
+
+/// Runs a graceful shutdown, unless a TERM or INT comes first, whether it is pending already or
+/// arrives later: nginx's worker checks for terminating before quitting on each pass, so TERM wins
+/// over QUIT even when the kernel hands the lower-numbered QUIT over first.
+async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, shutting: impl Future<Output = ()>) {
+    let terminate = async {
+        loop {
+            match next_signal(signals).await {
+                SIGTERM | SIGINT => break,
+                SIGUSR1 => reopen(config, None),
+                _ => {}
+            }
+        }
+    };
+    tokio::select! { biased; () = terminate => {}, () = shutting => {} }
 }
 
 fn reopen(config: &conf::Config, owner: Option<libc::uid_t>) {
@@ -518,6 +552,31 @@ mod tests {
             assert!(tokio::time::timeout(std::time::Duration::from_millis(50), next_signal(&fd)).await.is_err());
             unsafe { libc::raise(SIGQUIT) };
             assert_eq!(next_signal(&fd).await, SIGQUIT);
+        });
+    }
+
+    #[test]
+    fn term_wins_over_quit_while_shutting_down() {
+        let set = signal_set();
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+        let config = conf::build(&config::parse("events { }", Path::new("t.conf")).unwrap(), &std::env::temp_dir()).unwrap();
+        let limit = std::time::Duration::from_secs(1);
+        stream::block_on(async {
+            let fd = signal_fd(&set).unwrap();
+            // A request kept busy: the graceful shutdown never ends by itself.
+            let busy = std::future::pending::<()>;
+            // Both pending at once: the kernel hands over QUIT first.
+            unsafe { libc::raise(SIGTERM); libc::raise(SIGQUIT) };
+            assert_eq!(next_signal(&fd).await, SIGQUIT);
+            assert!(tokio::time::timeout(limit, quit(&config, &fd, busy())).await.is_ok());
+            // TERM arriving later, while the shutdown waits.
+            unsafe { libc::raise(SIGQUIT) };
+            assert_eq!(next_signal(&fd).await, SIGQUIT);
+            let later = async { tokio::time::sleep(std::time::Duration::from_millis(50)).await; unsafe { libc::raise(SIGTERM) }; std::future::pending::<()>().await };
+            let quitting = async { tokio::select! { () = quit(&config, &fd, busy()) => {}, () = later => {} } };
+            assert!(tokio::time::timeout(limit, quitting).await.is_ok());
+            // Without TERM, the shutdown waits for the request.
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), quit(&config, &fd, busy())).await.is_err());
         });
     }
 }
