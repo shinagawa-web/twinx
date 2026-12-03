@@ -1451,13 +1451,6 @@ impl Builder<'_> {
                     let quic = d.args[1..].iter().any(|a| a == "quic");
                     let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
                     if let Some(a) = d.args[1..].iter().find(|a| !LISTEN_WORDS.contains(&a.as_str()) && !valued(a)) { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                    // twinx opens no UDP socket for HTTP/3, and a TCP one would answer in its place.
-                    // Serving stops at it; checking notes it and reads on.
-                    if quic {
-                        let what = "\"listen ... quic\" is not implemented by twinx".to_string();
-                        if !crate::config::analyzing() { return Err(format!("{what} in {}", d.at)); }
-                        crate::config::note(&d.at, what);
-                    }
                     // nginx on Linux says so at the level "emerg", and goes on.
                     if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {
                         self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", d.at));
@@ -4741,12 +4734,11 @@ mod tests {
     }
 
     #[test]
-    fn listen_quic_is_refused_when_serving_and_noted_when_checking() {
-        // Checking reads on past it.
+    fn listen_quic_is_a_socket_of_its_own() {
         let (built, notes) = analyzed("http {\nserver {\nlisten 8443;\nlisten 8443 quic;\nserver_name a;\n}\n}\n");
-        assert_eq!(built.unwrap().servers[0].names.len(), 1);
-        assert_eq!(notes, ["t.conf:4: \"listen ... quic\" is not implemented by twinx"]);
-        assert_eq!(build_text("http { server { listen 8443 quic; } }").unwrap_err(), "\"listen ... quic\" is not implemented by twinx in t.conf:1");
+        assert!(notes.is_empty());
+        assert_eq!(built.unwrap().servers[0].sockets, [("0.0.0.0:8443".parse().unwrap(), false), ("0.0.0.0:8443".parse().unwrap(), true)]);
+        assert_eq!(build_text("http { server { listen 8443 quic; } }").unwrap().servers[0].sockets, [("0.0.0.0:8443".parse().unwrap(), true)]);
     }
 
     #[test]

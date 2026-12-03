@@ -47,12 +47,13 @@ const WAITING: usize = 65536;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const TABLE_SIZE: usize = 4096;
 
-type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+pub(crate) type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 pub type Addrs = (SocketAddr, SocketAddr, (SocketAddr, u64), Option<Arc<crate::tls::Session>>);
 #[derive(Debug, PartialEq)]
-enum Ended { Whole(Fields), Cut }
+pub(crate) enum Ended { Whole(Fields), Cut }
 #[derive(Debug, Default, PartialEq)]
-struct Part { head: Option<(Vec<u8>, bool)>, data: Vec<u8>, ended: Option<Ended> }
+pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub ended: Option<Ended> }
+pub(crate) type Encode = fn(u16, &[(&[u8], &[u8])]) -> Vec<u8>;
 enum Told { Reading(Reading, Duration, usize), Answer(Part) }
 
 static STATIC: [(&str, &str); 61] = [
@@ -135,7 +136,7 @@ fn write_string(out: &mut Vec<u8>, s: &[u8], lower: bool) {
     if bits > 0 { out.push((acc << (8 - bits)) as u8 | 0xff >> bits); }
 }
 
-fn unhuffman(src: &[u8], out: &mut Vec<u8>) -> bool {
+pub(crate) fn unhuffman(src: &[u8], out: &mut Vec<u8>) -> bool {
     let (mut src, mut acc, mut bits) = (src.iter(), 0u64, 0u32);
     loop {
         while bits < 32 && let Some(&b) = src.next() { (acc, bits) = (acc << 8 | u64::from(b), bits + 8); }
@@ -147,7 +148,7 @@ fn unhuffman(src: &[u8], out: &mut Vec<u8>) -> bool {
     }
 }
 
-fn integer(block: &[u8], at: &mut usize, bits: u8, length: usize) -> Result<usize, u32> {
+pub(crate) fn integer(block: &[u8], at: &mut usize, bits: u8, length: usize) -> Result<usize, u32> {
     let (rest, prefix, length) = (&block[*at..], (1 << bits) - 1, length - *at);
     let mut value = usize::from(rest[0]) & prefix;
     if value < prefix { *at += 1; return Ok(value) }
@@ -159,7 +160,7 @@ fn integer(block: &[u8], at: &mut usize, bits: u8, length: usize) -> Result<usiz
     Err(if end >= length { FRAME_SIZE_ERROR } else if end == 4 { COMPRESSION_ERROR } else { AGAIN })
 }
 
-fn write_integer(out: &mut Vec<u8>, first: u8, bits: u8, mut value: usize) {
+pub(crate) fn write_integer(out: &mut Vec<u8>, first: u8, bits: u8, mut value: usize) {
     let prefix = (1 << bits) - 1;
     if value < prefix { out.push(first | value as u8); return }
     out.push(first | prefix as u8);
@@ -271,7 +272,7 @@ fn status(fields: &[(Vec<u8>, Vec<u8>)]) -> Option<u16> {
     status
 }
 
-fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool) -> Option<(Vec<u8>, bool, usize)> {
+pub(crate) fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool, version: &[u8]) -> Option<(Vec<u8>, bool, usize)> {
     let mut pseudo: [Option<&[u8]>; 4] = [None; 4];
     let (mut lines, mut cookies, mut host, mut length) = (Vec::new(), Vec::new(), None, None);
     for (name, value) in fields {
@@ -292,7 +293,7 @@ fn request<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool) ->
     if !valid || missing || host.or(authority).is_none() || authority.zip(host).is_some_and(|(a, h)| a != h) { return None }
     let mut head = Vec::with_capacity(512);
     let mut write = |parts: &[&[u8]]| parts.iter().for_each(|part| head.extend_from_slice(part));
-    write(&[method, b" ", path, b" HTTP/2.0\r\n"]);
+    write(&[method, b" ", path, b" ", version, b"\r\n"]);
     lines.iter().for_each(|(n, v)| write(&[n, b": ", v, b"\r\n"]));
     if !cookies.is_empty() { write(&[b"cookie: ", &cookies.join(&b"; "[..]), b"\r\n"]); }
     if let (Some(a), None) = (authority, host) { write(&[b"host: ", a, b"\r\n"]); }
@@ -527,7 +528,7 @@ impl Connection {
         let (fields, error) = match fields { Err(code) if dropped && !refused => (Block::default(), Some(code)), fields => (fields?, None) };
         if refused { if self.dropped != Some(sid) { self.rst(sid, REFUSED_STREAM); } return Ok(()) }
         let ended = flags & END_STREAM != 0;
-        let head = request(fields.fields(), ended);
+        let head = request(fields.fields(), ended, b"HTTP/2.0");
         let declared = fields.fields().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(f.1).ok()?.parse().ok());
         let chunked = head.as_ref().is_some_and(|h| !h.1) && !ended;
         let (body, taker) = (!ended).then(tokio::sync::mpsc::unbounded_channel).unzip();
@@ -615,6 +616,8 @@ impl Connection {
 
     fn answer(&mut self, sid: u32, part: Part) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
+        for hint in &part.hints { header_frames(&mut self.out, sid, hint, self.frame_size, false); }
+        if part.head.is_none() && s.answer.is_none() && part.data.is_empty() && part.ended.is_none() { return }
         if let Some((mut block, chunked)) = part.head {
             if std::mem::take(&mut self.table_update) { block.insert(0, 0x20); }
             s.closed = !chunked && part.data.is_empty() && part.ended == Some(Ended::Whole(Vec::new()));
@@ -722,7 +725,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };
-            tokio::task::spawn_local(exchange(config, request, taker, addrs, origin, tell, sent));
+            tokio::task::spawn_local(exchange(config, (request, header_block), taker, addrs, origin, tell, sent));
         }
         c.send_data();
         let started = c.block.as_ref().map(|b| b.0).or_else(|| buf.get(..9).filter(|h| preface && h[3] == HEADERS).map(|h| u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff));
@@ -1020,28 +1023,32 @@ impl Body {
     }
 }
 
-struct Reply { buf: Vec<u8>, bodiless: bool, comes: Option<Comes> }
+struct Reply { buf: Vec<u8>, bodiless: bool, comes: Option<Comes>, encode: Encode }
 
 enum Comes { Nothing, Body(Body), Trailers, Unframed }
 
 impl Reply {
     fn take(&mut self, part: &mut Part, closed: bool) {
-        if self.comes.is_none() {
-            if let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let Some((status, mut headers)) = answer_head(&self.buf[..end]) else { return part.ended = Some(Ended::Cut) };
-                headers.retain(|h| status != 204 || !h.0.eq_ignore_ascii_case(b"content-type") && !h.0.eq_ignore_ascii_case(b"content-length"));
-                const CHUNKED: &[u8] = b"\r\ntransfer-encoding: chunked";
-                let chunked = self.buf[..end].windows(CHUNKED.len()).any(|w| w.eq_ignore_ascii_case(CHUNKED));
-                let length = headers.iter().find(|h| h.0.eq_ignore_ascii_case(b"content-length")).and_then(|h| std::str::from_utf8(h.1).ok()?.parse().ok());
-                self.comes = Some(match length {
-                    _ if self.bodiless || [204, 304].contains(&status) => Comes::Nothing,
-                    _ if chunked => Comes::Body(Body::Chunked(0, false)),
-                    Some(n) => Comes::Body(Body::Length(n)),
-                    None => Comes::Unframed,
-                });
-                part.head = Some((header_block(status, &headers), chunked));
+        while self.comes.is_none() {
+            let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else { break };
+            let Some((status, mut headers)) = answer_head(&self.buf[..end]) else { return part.ended = Some(Ended::Cut) };
+            if status == 103 {
+                part.hints.push((self.encode)(status, &headers));
                 self.buf.drain(..end + 4);
+                continue;
             }
+            headers.retain(|h| status != 204 || !h.0.eq_ignore_ascii_case(b"content-type") && !h.0.eq_ignore_ascii_case(b"content-length"));
+            const CHUNKED: &[u8] = b"\r\ntransfer-encoding: chunked";
+            let chunked = self.buf[..end].windows(CHUNKED.len()).any(|w| w.eq_ignore_ascii_case(CHUNKED));
+            let length = headers.iter().find(|h| h.0.eq_ignore_ascii_case(b"content-length")).and_then(|h| std::str::from_utf8(h.1).ok()?.parse().ok());
+            self.comes = Some(match length {
+                _ if self.bodiless || [204, 304].contains(&status) => Comes::Nothing,
+                _ if chunked => Comes::Body(Body::Chunked(0, false)),
+                Some(n) => Comes::Body(Body::Length(n)),
+                None => Comes::Unframed,
+            });
+            part.head = Some(((self.encode)(status, &headers), chunked));
+            self.buf.drain(..end + 4);
         }
         if let Some(Comes::Body(body)) = &mut self.comes {
             if body.take(&mut self.buf, &mut part.data) { self.comes = Some(if *body == Body::Length(0) { Comes::Nothing } else { Comes::Trailers }); }
@@ -1063,12 +1070,12 @@ impl Reply {
     }
 }
 
-async fn exchange(config: Arc<Config>, request: Vec<u8>, body: Option<UnboundedReceiver<Vec<u8>>>, (listen, local, peer, ssl): Addrs, origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
+pub(crate) async fn exchange(config: Arc<Config>, (request, encode): (Vec<u8>, Encode), body: Option<UnboundedReceiver<Vec<u8>>>, (listen, local, peer, ssl): Addrs, origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
     // Room for a 16 KB head besides the body that may wait, so an answer that waits for nothing comes whole at once.
     let ((ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
     let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(reader)) });
     let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
-    let (mut reply, mut part, mut told) = (Reply { buf: buffer(), bodiless: request.starts_with(b"HEAD "), comes: None }, Part::default(), 0);
+    let (mut reply, mut part, mut told) = (Reply { buf: buffer(), bodiless: request.starts_with(b"HEAD "), comes: None, encode }, Part::default(), 0);
     let (mut ours, mut to) = tokio::io::split(ours);
     let passes = async move {
         let _ = to.write_all(&request).await;
@@ -1209,7 +1216,7 @@ mod tests {
 
     #[test]
     fn requests() {
-        let request = |list: &[(&str, &str)], end| request(list.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())), end);
+        let request = |list: &[(&str, &str)], end| request(list.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())), end, b"HTTP/2.0");
         let base = [(":method", "GET"), (":scheme", "http"), (":path", "/a?b"), (":authority", "h")];
         let (head, length, made) = request(&[&base[..], &[("cookie", "a=b"), ("x-a", "1"), ("cookie", "c=d")]].concat(), true).unwrap();
         assert_eq!((String::from_utf8(head).unwrap().as_str(), length, made), ("GET /a?b HTTP/2.0\r\nx-a: 1\r\ncookie: a=b; c=d\r\nhost: h\r\n", false, 2));
@@ -1817,13 +1824,14 @@ mod tests {
     }
 
     fn told(pieces: &[&[u8]], bodiless: bool, closes: bool) -> Part {
-        let (mut reply, mut all) = (Reply { buf: Vec::new(), bodiless, comes: None }, Part::default());
+        let (mut reply, mut all) = (Reply { buf: Vec::new(), bodiless, comes: None, encode: super::header_block }, Part::default());
         for piece in pieces.iter().chain([&&b""[..]].into_iter().filter(|_| closes)) {
             let mut part = Part::default();
             reply.buf.extend_from_slice(piece);
             reply.take(&mut part, piece.is_empty());
             assert!(part.head.is_none() || all.head.is_none());
             all.head = part.head.or(all.head);
+            all.hints.extend(part.hints);
             all.data.extend(part.data);
             all.ended = part.ended;
             if all.ended.is_some() { break }
@@ -1866,17 +1874,34 @@ mod tests {
         }
         assert_eq!(told(&[length.as_bytes()], true, false).head, Some((header_block(200, &[(b"Content-Length".to_vec(), b"5".to_vec())], false), false)));
         assert_eq!(told(&[chunks.as_bytes()], false, false).head, Some((header_block(200, &[(b"Content-Length".to_vec(), b"5".to_vec())], false), true)));
+        let hinted = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 103 \r\nLink: </b>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".as_bytes();
+        let link = |to: &str| header_block(103, &[(b"Link".to_vec(), to.as_bytes().to_vec())], false);
+        for pieces in [vec![hinted], hinted.chunks(7).collect()] {
+            let all = told(&pieces, false, false);
+            assert_eq!((all.hints, all.head, all.ended), (vec![link("</a>"), link("</b>")], Some((header_block(200, &[(b"Content-Length".to_vec(), b"0".to_vec())], false), false)), Some(Ended::Whole(Vec::new()))));
+        }
+    }
+
+    #[test]
+    fn early_hints_come_before_the_answer() {
+        let kinds = |out: &[u8]| frames_in(out).iter().map(|f| (f.0, f.1)).collect::<Vec<_>>();
+        let mut c = connection();
+        c.streams.insert(1, Open { send: 100, ended: true, chunk: 16384, ..Open::default() });
+        c.answer(1, Part { hints: vec![header_block(103, &[], false)], ..Part::default() });
+        assert_eq!((kinds(&std::mem::take(&mut c.out)), c.streams.len()), (vec![(HEADERS, END_HEADERS)], 1));
+        c.answer(1, Part { hints: vec![header_block(103, &[], false)], head: Some((header_block(200, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())) });
+        assert_eq!(kinds(&c.out), [(HEADERS, END_HEADERS), (HEADERS, END_HEADERS | END_STREAM)]);
     }
 
     #[test]
     fn parts_are_sent_as_the_windows_let() {
-        let part = |data: &[u8], ended| Part { head: None, data: data.to_vec(), ended };
+        let part = |data: &[u8], ended| Part { hints: Vec::new(), head: None, data: data.to_vec(), ended };
         let whole = || Some(Ended::Whole(Vec::new()));
         let kinds = |out: &mut Vec<u8>| frames_in(&std::mem::take(out)).iter().map(|f| (f.0, f.1, f.3.len())).collect::<Vec<_>>();
         let start = |send: i64| {
             let (mut c, (taken, sent)) = (connection(), watch::channel(0));
             c.streams.insert(1, Open { send, ended: true, chunk: 16384, taken: Some(taken), ..Open::default() });
-            c.answer(1, Part { head: Some((header_block(200, &[], false), false)), data: b"abc".to_vec(), ended: None });
+            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: b"abc".to_vec(), ended: None });
             c.send_data();
             (c, sent)
         };
@@ -2106,7 +2131,7 @@ mod tests {
         let mut c = connection();
         let opened = |exchange| Open { send: 100, ended: true, exchange, chunk: 8192, ..Open::default() };
         c.streams.extend([(1, opened(0)), (3, opened(1)), (5, opened(0))]);
-        let part = |data: &[u8], ended| Told::Answer(Part { head: Some((header_block(200, &[], false), false)), data: data.to_vec(), ended });
+        let part = |data: &[u8], ended| Told::Answer(Part { hints: Vec::new(), head: Some((header_block(200, &[], false), false)), data: data.to_vec(), ended });
         let whole = || Some(Ended::Whole(Vec::new()));
         c.told((5, 0, part(b"e", whole())));
         c.told((3, 0, part(b"old", whole())));
@@ -2445,7 +2470,7 @@ mod tests {
             let mut c = connection();
             c.streams.insert(1, Open { send: 65535, ended: true, chunk: 8192, ..Open::default() });
             let (chunked, trailers) = (trailers.is_some(), trailers.unwrap_or_default());
-            c.answer(1, Part { head: Some((header_block(200, &[], false), chunked)), data: body.to_vec(), ended: Some(Ended::Whole(trailers)) });
+            c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[], false), chunked)), data: body.to_vec(), ended: Some(Ended::Whole(trailers)) });
             c.send_data();
             assert_eq!((sent(&c.out), c.streams.is_empty()), (want, true), "{body:?}");
         }
@@ -2638,7 +2663,7 @@ mod tests {
         c.reading(1, Reading::Discarded);
         assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
         assert!(c.out.is_empty());
-        c.answer(1, Part { head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())) });
+        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())) });
         c.send_data();
         assert!(c.out.ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, 0]) && c.streams.is_empty());
     }
@@ -2662,7 +2687,7 @@ mod tests {
         let mut taker = s.taker.take().unwrap();
         let parts: Vec<_> = std::iter::from_fn(|| taker.try_recv().ok()).collect();
         assert_eq!((parts.concat(), s.body.is_none(), s.chunked, s.send), (b"1\r\na\r\n1\r\nb\r\n0\r\n\r\n".to_vec(), true, true, 65535 - 65525 + 5));
-        c.answer(1, Part { head: Some((header_block(200, &[(b"x".to_vec(), vec![b'y'; 20000])], false), false)), data: vec![b'z'; 20], ended: Some(Ended::Whole(Vec::new())) });
+        c.answer(1, Part { hints: Vec::new(), head: Some((header_block(200, &[(b"x".to_vec(), vec![b'y'; 20000])], false), false)), data: vec![b'z'; 20], ended: Some(Ended::Whole(Vec::new())) });
         c.send_data();
         assert_eq!(c.streams[&1].sent, 15);
         assert!(c.window_update(1, 10).is_ok());
