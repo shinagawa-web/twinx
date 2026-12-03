@@ -248,14 +248,14 @@ fn watch(epoll: &std::os::fd::OwnedFd, listener: &TcpListener, i: usize, op: i32
 fn broken(config: &Config, addr: SocketAddr, (peer, number): (SocketAddr, u64), line: &str) {
     let line = format!("{} [error] {}#0: *{number} broken header: \"{line}\" while reading PROXY protocol, client: {}, server: {addr}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id(), peer.ip());
     let error = crate::conf::LEVELS.iter().position(|l| *l == "error");
-    default_server(config, addr).level.error_log.iter().filter(|l| error >= Some(l.1)).for_each(|l| { let _ = (&*l.0).write_all(line.as_bytes()); });
+    default_server(config, addr).level.error_log.iter().filter(|l| error >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
 fn refused(config: &Config, addr: SocketAddr, n: usize) {
     let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
     let line = format!("{} [alert] {}#0: {n} worker_connections are not enough\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
     let alert = crate::conf::LEVELS.iter().position(|l| *l == "alert");
-    server.level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = (&*l.0).write_all(line.as_bytes()); });
+    server.level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
 /// Kept small, as it is copied when made, spawned and done: what few connections use is boxed where it is awaited.
@@ -2291,7 +2291,7 @@ fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str)
     let upstream = if upstream.is_empty() { String::new() } else { format!(", upstream: \"{upstream}\"") };
     let number = if r.shared.number > 0 { format!("*{} ", r.shared.number) } else { String::new() };
     let line = format!("{time} [{severity}] {}#0: {number}{msg}, client: {}, server: {}, request: \"{}\"{upstream}{host}\n", std::process::id(), r.peer.ip(), r.server_name, r.line);
-    logs.for_each(|l| { let _ = (&*l.0).write_all(line.as_bytes()); });
+    logs.for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
 fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {

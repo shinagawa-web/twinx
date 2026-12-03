@@ -48,16 +48,13 @@ impl Syslog {
     }
 }
 
-impl Write for &Log {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+impl Log {
+    /// Writes a whole line: to a syslog server as one datagram, to a file as it is.
+    pub fn write_all(&self, line: &[u8]) -> std::io::Result<()> {
         match &self.syslog {
-            Some(s) => (&self.file).write(&s.message(buf)).map(|_| buf.len()),
-            None => (&self.file).write(buf),
+            Some(s) => (&self.file).write(&s.message(line)).map(drop),
+            None => (&self.file).write_all(line),
         }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        (&self.file).flush()
     }
 }
 
@@ -86,7 +83,7 @@ impl AccessLog {
             line = gz.write_all(&line).and_then(|_| gz.finish()).unwrap_or_default();
         }
         match &self.target {
-            Target::File(file) => drop((&**file).write_all(&line)),
+            Target::File(file) => drop(file.write_all(&line)),
             // As nginx does, nothing is written when the root directory of the request does not exist.
             Target::Path(_) if !level.alias.as_deref().unwrap_or(&level.root).is_dir() => {}
             Target::Path(path) => {
@@ -157,7 +154,7 @@ mod tests {
         let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())), syslog: Some(syslog(None, Some("h"))) };
         let mut buf = [0u8; 512];
         for (line, pri) in [("2026/12/03 01:00:00 [warn] 1#0: x\n", "<12>"), ("2026/12/03 01:00:00 [bogus] 1#0: x\n", "<11>"), ("short", "<11>")] {
-            (&log).write_all(line.as_bytes()).unwrap();
+            log.write_all(line.as_bytes()).unwrap();
             let n = socket.recv(&mut buf).unwrap();
             let got = String::from_utf8(buf[..n].to_vec()).unwrap();
             assert!(got.starts_with(pri) && got.ends_with(&format!(" h t: {}", line.trim_end())), "{got}");
@@ -166,8 +163,7 @@ mod tests {
         let bare = String::from_utf8(syslog(Some(6), None).message(b"a\n")).unwrap();
         assert!(bare.ends_with(" t: a") && bare.len() == "<14>Dec  3 01:00:00 t: a".len(), "{bare}");
         let file = Log::file(OpenOptions::new().write(true).open("/dev/null").unwrap());
-        (&file).write_all(b"line\n").unwrap();
-        (&file).flush().unwrap();
+        file.write_all(b"line\n").unwrap();
     }
 
     #[test]
