@@ -83,7 +83,7 @@ my @rows = (
 		qr/could not build optimal referer_hash, you should increase either referer_hash_max_size: 1 or referer_hash_bucket_size: \d+; ignoring referer_hash_bucket_size/ ],
 	[ 'map_hash_max_size', "map \$uri \$m { $map }", 1, undef ],
 	[ 'map_hash_max_size', "map_hash_max_size 1; map \$uri \$m { $map }", 1,
-		qr/could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size/ ],
+		qr/could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: \d+; ignoring map_hash_bucket_size/ ],
 	[ 'proxy_send_lowat', 'server { location / { proxy_pass '
 		. 'http://127.0.0.1:8081; proxy_send_lowat 1k; } }', 1,
 		qr/"proxy_send_lowat" is not supported, ignored/ ],
