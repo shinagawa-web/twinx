@@ -2381,13 +2381,20 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
         log_at(level, r, "alert", &format!("\"alias\" cannot be used in location \"{prefix}\" where URI was rewritten"), "");
         return special(500);
     }
-    let path = match &level.alias {
+    let path = file_path(level, r, prefix);
+    if r.uri.ends_with('/') { return index(level, r, &path); }
+    file_at(level, r, path)
+}
+
+/// The path of the file `r` maps to at `level`, in a location that matched `prefix`: root and
+/// the URI, or alias in place of the matched prefix, or the alias of a regex location with its
+/// captures. `twinx explain` says it with this same code.
+pub(crate) fn file_path(level: &Level, r: &Request, prefix: &str) -> PathBuf {
+    match &level.alias {
         Some(_) if let (Some(t), None) = (&level.alias_vars, level.alias_len) => os_path(&t.render(r, &Sent::default())),
         Some(alias) => os_path(&format!("{}{}", alias.display(), r.uri.get(prefix.len()..).unwrap_or_default())),
         None => os_path(&format!("{}{}", root(level, r).display(), r.uri)),
-    };
-    if r.uri.ends_with('/') { return index(level, r, &path); }
-    file_at(level, r, path)
+    }
 }
 
 /// The URI `index` sends `r` to when the first of the level's index files is an absolute URI or

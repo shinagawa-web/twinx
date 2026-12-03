@@ -446,6 +446,11 @@ pub struct Level {
     pub log_cache: Option<Arc<Cache>>,
     pub root: PathBuf,
     pub root_vars: Option<Template>,
+    /// The root or alias directive in effect, its name and where it is, as `twinx explain` says it;
+    /// none for nginx's default root.
+    pub root_written: Option<(&'static str, Written)>,
+    /// The index directive in effect, as `twinx explain` says it; none for nginx's default index.html.
+    pub index_written: Option<Written>,
     pub add_header: Vec<(String, Template, bool, Written)>,
     pub add_trailer: Vec<(String, Template, bool, Written)>,
     pub add_inherit: [Inherit; 2],
@@ -1568,11 +1573,13 @@ impl Builder<'_> {
                     let path = self.path(&d.args[0]);
                     let vars = Template::parse(&path.to_string_lossy()).map_err(at)?;
                     (level.root, level.root_vars, level.alias, level.alias_vars) = (path, vars.0.iter().any(|p| matches!(p, Part::Var(_))).then_some(vars), None, None);
+                    level.root_written = Some(("root", Written { value: d.args[0].clone(), at: d.at.clone() }));
                 }
                 "alias" => {
                     let path = self.path(&d.args[0]);
                     level.alias_vars = d.args[0].contains('$').then(|| Template::parse(&path.to_string_lossy())).transpose().map_err(at)?;
                     level.alias = Some(path);
+                    level.root_written = Some(("alias", Written { value: d.args[0].clone(), at: d.at.clone() }));
                 }
                 "try_files" => level.try_files = Some(Arc::new(TryFiles { at: d.at.clone(), written: d.args.join(" "), ..try_files(&d.args).map_err(at)? })),
                 "absolute_redirect" => level.absolute_redirect = flag(d).map_err(at)?,
@@ -1708,7 +1715,10 @@ impl Builder<'_> {
                     }
                 }
                 "max_headers" => level.max_headers = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "index" => level.index = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
+                "index" => {
+                    level.index = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?;
+                    level.index_written = Some(Written { value: d.args.join(" "), at: d.at.clone() });
+                }
                 "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
                 "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
                 "ignore_invalid_headers" => level.ignore_invalid_headers = flag(d).map_err(at)?,
