@@ -775,7 +775,7 @@ fn log_level(d: &Directive) -> Result<Option<usize>, String> {
 /// cf->handler: types (ngx_http_core_type), map, geo and split_clients in http and in stream
 /// (ngx_http_map, ngx_stream_map, ngx_http_geo, ngx_stream_geo, ngx_http_split_clients,
 /// ngx_stream_split_clients) and charset_map (ngx_http_charset_map).
-const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
+const DATA_BLOCKS: [&str; 4] = ["types", "geo", "split_clients", "charset_map"];
 
 /// Read for checking and explaining, leaves out each directive that twinx does not implement,
 /// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
