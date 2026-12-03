@@ -1556,7 +1556,7 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
             Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
         }
         (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
-        (None, _, None) => upstream(level, r, prefix, client, || dav(level, r, prefix).unwrap_or_else(|| file(level, r, prefix))).await,
+        (None, _, None) => upstream(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
     })
 }
 
@@ -2925,6 +2925,64 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
     let path = file_path(level, r, prefix);
     if r.uri.ends_with('/') { return index(level, r, &path); }
     file_at(level, r, path)
+}
+
+fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
+    if !level.mp4 { return None }
+    if r.method != "GET" && r.method != "HEAD" { return Some(special(405)) }
+    if r.uri.ends_with('/') { return None }
+    let path = file_path(level, r, prefix);
+    let (file, meta) = match opened(level, r, &path) {
+        Ok(opened) => opened,
+        Err(e) => {
+            let (code, severity) = match e.raw_os_error().unwrap_or(0) {
+                libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG => (404, "error"),
+                libc::EACCES | libc::EMLINK | libc::ELOOP => (403, "error"),
+                _ => (500, "crit"),
+            };
+            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), ""); }
+            return Some(special(code));
+        }
+    };
+    if !meta.is_file() { return None }
+    let arg = |name: &str| Template::parse(&format!("$arg_{name}")).map(|t| t.render(r, &Sent::default())).ok().and_then(|v| crate::mp4::atofp(&v, 3));
+    let mut start = if args(r).is_empty() { None } else { arg("start") };
+    let mut length = 0;
+    if let Some(end) = arg("end").filter(|e| *e > 0 && !args(r).is_empty()) {
+        let from = *start.get_or_insert(0);
+        if end > from { length = end - from }
+    }
+    start = start.filter(|s| *s >= 0);
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let mut len = meta.len();
+    let (mut body, mut whole) = (Vec::new(), true);
+    if let Some(start) = start {
+        let asked = crate::mp4::Asked { start: start as u64, length: length as u64, buffer_size: level.mp4_buffer_size, max_buffer_size: level.mp4_max_buffer_size, start_key_frame: level.mp4_start_key_frame };
+        match crate::mp4::cut(&file, meta.len(), &path.display().to_string(), &asked) {
+            Ok(None) => {}
+            Ok(Some(cut)) => {
+                let (from, to) = cut.data;
+                body = cut.head;
+                let at = body.len();
+                body.resize(at + (to - from) as usize, 0);
+                if let Err(e) = file.read_exact_at(&mut body[at..], from) {
+                    log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path.display(), os_error(&e)), "");
+                    return Some(special(500));
+                }
+                (len, whole) = (body.len() as u64, false);
+            }
+            Err(msg) => {
+                error_log(level, r, &msg);
+                return Some(special(500));
+            }
+        }
+    }
+    let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
+    let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
+    if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
+    headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None }));
+    Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
 /// The path of the file `r` maps to at `level`, in a location that matched `prefix`: root and
