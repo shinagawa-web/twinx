@@ -6939,6 +6939,29 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn set_of_changeable_variables() {
+        // As in nginx 1.30.6: "set" may assign the variables of "map" and "geo", and once it has,
+        // the value it gave is read back, while what was read before keeps the variable's own.
+        let text = "http { map $uri $cm { default from-map; } geo $cg { default from-geo; } server {
+            location /before { return 200 \"$cm $cg\"; }
+            location /after { set $cm from-set; set $cg set-geo; return 200 \"$cm $cg\"; }
+            location /both { set $cx $cm; set $cm from-set; return 200 \"$cx $cm\"; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let body = |target: &str| {
+            let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
+            String::from_utf8(block_on(super::answer(s, &r, Ok(()), location(s, &r.uri), None)).0.body).unwrap()
+        };
+        assert_eq!(body("/before"), "from-map from-geo");
+        assert_eq!(body("/after"), "from-set set-geo");
+        assert_eq!(body("/both"), "from-map from-set");
+        // "$proxy_host" and "$proxy_port" are accepted when checking, as nginx accepts them.
+        let text = "events { } http { server { set $proxy_host h; set $proxy_port 1; } }";
+        let (built, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).map(drop));
+        assert_eq!(built, Ok(()));
+    }
+
+    #[test]
     fn set_and_if() {
         let text = "http { server { set $s srv; if ($s) { set $t x; } location / { if ($arg_a) { set $v \"[$arg_a]\"; add_header X-If $s; } set $w $v$t; return 200 $v$w; } } }";
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
@@ -6961,6 +6984,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!((body("/?r=1"), body("/")), ("r".to_string(), "l".to_string()));
         let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err();
         assert_eq!(refused("http { server { set $uri x; } }"), "the duplicate \"uri\" variable in t:1");
+        assert_eq!(refused("http { server { set $proxy_host x; } }"), "\"set\" of the \"$proxy_host\" variable is not implemented by twinx in t:1");
         assert_eq!(refused("http { server { if $a { } } }"), "invalid condition \"$a\" in t:1");
         assert_eq!(refused("http { server { if ($arg_a <> b) { } } }"), "invalid condition \"($arg_a\" in t:1");
         assert_eq!(refused("http { server { if ($arg_a ~ a( ) { } } }").split(':').next().unwrap(), "invalid regular expression \"a(\"");
