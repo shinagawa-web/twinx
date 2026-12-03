@@ -534,20 +534,81 @@ pub struct Options {
     pub client_ca: Option<PathBuf>,
 }
 
+/// The TLS 1.2 suites rustls has, in the order OpenSSL keeps them before the rules of a cipher
+/// list: by strength, then ECDSA before RSA and AES-GCM before CHACHA20.
 const CIPHER_NAMES: &[(rustls::CipherSuite, &str)] = &[
     (rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, "ECDHE-ECDSA-AES256-GCM-SHA384"),
-    (rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, "ECDHE-ECDSA-AES128-GCM-SHA256"),
-    (rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, "ECDHE-ECDSA-CHACHA20-POLY1305"),
     (rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, "ECDHE-RSA-AES256-GCM-SHA384"),
-    (rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, "ECDHE-RSA-AES128-GCM-SHA256"),
+    (rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, "ECDHE-ECDSA-CHACHA20-POLY1305"),
     (rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, "ECDHE-RSA-CHACHA20-POLY1305"),
+    (rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, "ECDHE-ECDSA-AES128-GCM-SHA256"),
+    (rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, "ECDHE-RSA-AES128-GCM-SHA256"),
 ];
 
-fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
+/// OpenSSL aliases by the CIPHER_NAMES suites they take (bit i for suite i), as OpenSSL 3.5 takes
+/// them. An alias of 0 takes only suites rustls does not have, so it changes nothing here. Words
+/// that take no suite at all in OpenSSL 3.5 (RC4, DES, LOW, EXPORT, AEAD, ...) are left out: OpenSSL
+/// skips them as it skips a word it does not know.
+const CIPHER_ALIASES: &[(&str, u8)] = &[
+    ("ALL", 0x3f), ("HIGH", 0x3f), ("ECDH", 0x3f), ("ECDHE", 0x3f), ("EECDH", 0x3f), ("kECDHE", 0x3f), ("kEECDH", 0x3f), ("TLSv1.2", 0x3f),
+    ("aRSA", 0x2a), ("aECDSA", 0x15), ("ECDSA", 0x15), ("AES", 0x33), ("AESGCM", 0x33), ("AES256", 0x03), ("AES128", 0x30), ("CHACHA20", 0x0c), ("FIPS", 0x33),
+    ("aNULL", 0), ("eNULL", 0), ("NULL", 0), ("COMPLEMENTOFALL", 0), ("COMPLEMENTOFDEFAULT", 0), ("ADH", 0), ("AECDH", 0),
+    ("MD5", 0), ("SHA1", 0), ("SHA", 0), ("SHA256", 0), ("SHA384", 0),
+    ("CAMELLIA", 0), ("CAMELLIA128", 0), ("CAMELLIA256", 0), ("ARIA", 0), ("ARIAGCM", 0), ("ARIA128", 0), ("ARIA256", 0), ("AESCCM", 0), ("AESCCM8", 0),
+    ("MEDIUM", 0), ("SSLv3", 0), ("TLSv1", 0), ("TLSv1.0", 0),
+    ("RSA", 0), ("kRSA", 0), ("DH", 0), ("DHE", 0), ("EDH", 0), ("kDHE", 0), ("kEDH", 0), ("DSS", 0), ("aDSS", 0),
+    ("PSK", 0), ("kPSK", 0), ("aPSK", 0), ("kRSAPSK", 0), ("kECDHEPSK", 0), ("kDHEPSK", 0), ("SRP", 0), ("kSRP", 0), ("aSRP", 0),
+];
+
+/// The suites of an OpenSSL cipher list, carried out as OpenSSL does over the TLS 1.2 suites
+/// rustls has: names and aliases, "A+B" for the suites in both, "!" to remove for good, "-" to
+/// remove, "+" to move to the end, "@STRENGTH", and "DEFAULT" at the start. A word OpenSSL does not
+/// know is skipped as OpenSSL skips it; the rest of the syntax is refused as not implemented. The
+/// TLS 1.3 suites are always all on: ssl_ciphers does not touch them.
+pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
+    let refuse = || format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
+    // OpenSSL's list of (suite, active), in order; a suite removed for good is taken out.
+    let mut order: Vec<(usize, bool)> = (0..CIPHER_NAMES.len()).map(|i| (i, false)).collect();
+    let (rest, mut known) = match list.strip_prefix("DEFAULT") {
+        Some(rest) => { order.iter_mut().for_each(|e| e.1 = true); (rest.strip_prefix(':').unwrap_or(rest), true) }
+        None => (list, false),
+    };
+    for word in rest.split([':', ' ', ';', ',']).filter(|w| !w.is_empty()) {
+        let (op, body) = match word.as_bytes()[0] { b @ (b'!' | b'-' | b'+') => (b, &word[1..]), _ => (b'=', word) };
+        let set = if word == "@STRENGTH" {
+            Some(0x3f)
+        } else if body.starts_with('@') || body == "DEFAULT" || body.starts_with("SUITEB") {
+            return Err(refuse());
+        } else {
+            body.split('+').map(|part| match CIPHER_NAMES.iter().position(|n| n.1 == part) {
+                Some(i) => Some(1u8 << i),
+                None => CIPHER_ALIASES.iter().find(|a| a.0 == part).map(|a| a.1),
+            }).try_fold(0x3fu8, |set, part| Some(set & part?))
+        };
+        // OpenSSL skips a word with a part it does not know.
+        let Some(set) = set else { continue };
+        let has = |e: &(usize, bool)| set & (1 << e.0) != 0;
+        let (picked, others): (Vec<(usize, bool)>, Vec<_>) = match (word, op) {
+            // Active suites move to the end by strength, highest first; the sort is stable.
+            ("@STRENGTH", _) => order.iter().copied().partition(|e| e.1),
+            (_, b'!') => { order.retain(|e| !has(e)); continue }
+            (_, b'=') => order.iter().copied().partition(|e| has(e) && !e.1),
+            _ => order.iter().copied().partition(|e| has(e) && e.1),
+        };
+        known |= op == b'=' && word != "@STRENGTH";
+        order = match (word, op) {
+            ("@STRENGTH", _) => { let mut picked = picked; picked.sort_by_key(|e| std::cmp::Reverse(!CIPHER_NAMES[e.0].1.contains("AES128"))); others.into_iter().chain(picked).collect() }
+            // Removed suites go first, where a later word that adds them takes them from.
+            (_, b'-') => picked.into_iter().map(|e| (e.0, false)).chain(others).collect(),
+            (_, b'+') => others.into_iter().chain(picked).collect(),
+            _ => others.into_iter().chain(picked.into_iter().map(|e| (e.0, true))).collect(),
+        };
+    }
     let all = rustls::crypto::ring::DEFAULT_CIPHER_SUITES;
-    let named = |s: &rustls::SupportedCipherSuite, e: &str| ["DEFAULT", "ALL", "HIGH"].contains(&e) || CIPHER_NAMES.iter().any(|n| n.0 == s.suite() && n.1 == e);
-    let tls12: Vec<_> = all.iter().filter(|s| s.tls13().is_none() && list.split([':', ' ', ',']).any(|e| named(s, e))).copied().collect();
-    if tls12.is_empty() { return Err(format!("SSL_CTX_set_cipher_list(\"{list}\") failed")) }
+    let suite = |i: usize| all.iter().find(|s| s.suite() == CIPHER_NAMES[i].0).copied();
+    let tls12: Vec<_> = order.iter().filter(|e| e.1).filter_map(|e| suite(e.0)).collect();
+    // nginx takes a list of only suites rustls does not have.
+    if tls12.is_empty() { return Err(if known { refuse() } else { format!("SSL_CTX_set_cipher_list(\"{list}\") failed") }) }
     Ok(all.iter().filter(|s| s.tls13().is_some()).copied().chain(tls12).collect())
 }
 
@@ -1388,6 +1449,42 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(one.iter().filter(|n| !n.starts_with("TLS13")).collect::<Vec<_>>(), ["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]);
         assert!(one.iter().any(|n| n.starts_with("TLS13")));
         assert_eq!(names("ECCdraft").unwrap_err(), "SSL_CTX_set_cipher_list(\"ECCdraft\") failed");
+    }
+
+    #[test]
+    fn carries_out_the_openssl_cipher_list() {
+        let tls12 = |list: &str| ciphers(list).map(|s| s.iter().filter(|s| s.tls13().is_none()).map(|s| CIPHER_NAMES.iter().find(|n| n.0 == s.suite()).unwrap().1.replace("ECDHE-", "")).collect::<Vec<_>>().join(":"));
+        let all = "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256";
+        for list in ["HIGH:!aNULL:!MD5", "DEFAULT", "DEFAULT:ECCdraft", "ALL", "EECDH+AESGCM:EECDH+CHACHA20:EECDH"] {
+            assert_eq!(tls12(list).unwrap().split(':').count(), 6, "{list}");
+        }
+        assert_eq!(tls12("HIGH:!aNULL:!MD5").unwrap(), all);
+        assert_eq!(tls12("HIGH:!ECDHE-RSA-AES128-GCM-SHA256").unwrap(), all.replace(":RSA-AES128-GCM-SHA256", ""));
+        assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384").unwrap(), "RSA-AES128-GCM-SHA256:RSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:@STRENGTH").unwrap(), "RSA-AES256-GCM-SHA384:RSA-AES128-GCM-SHA256");
+        assert_eq!(tls12("aRSA:+AES256").unwrap(), "RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:RSA-AES256-GCM-SHA384");
+        // A suite removed with "-" may be added again, at the place it was removed to.
+        assert_eq!(tls12("aRSA:-AES128:AES128").unwrap(), "RSA-AES256-GCM-SHA384:RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:ECDSA-AES128-GCM-SHA256");
+        assert_eq!(tls12("aRSA:!AES128:AES128").unwrap(), "RSA-AES256-GCM-SHA384:RSA-CHACHA20-POLY1305");
+        assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES128-GCM-SHA256:AES128-SHA").unwrap(), "RSA-AES128-GCM-SHA256");
+        let refused = |list: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
+        for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL"] {
+            assert_eq!(tls12(list).unwrap_err(), refused(list));
+        }
+        // Checked against "openssl ciphers -s -tls1_2" of OpenSSL 3.5.
+        assert_eq!(tls12("EECDH+AESGCM:EECDH+CHACHA20:EECDH").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
+        assert_eq!(tls12("AES128:AES256").unwrap(), "ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("CHACHA20:AES:@STRENGTH").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
+        assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:HIGH").unwrap(), "RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305:ECDSA-AES128-GCM-SHA256");
+        assert_eq!(tls12("DEFAULT:+AES256:-ECDSA").unwrap(), "RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:RSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("AES128+aRSA:ECDHE-ECDSA-AES256-GCM-SHA384").unwrap(), "RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384");
+        assert_eq!(tls12("ECDH:!AES").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
+        assert_eq!(tls12("FIPS").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
+        for list in ["RC4", "AEAD"] {
+            assert_eq!(tls12(list).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
+        }
+        assert_eq!(tls12("1").unwrap_err(), "SSL_CTX_set_cipher_list(\"1\") failed");
+        assert_eq!(tls12("@STRENGTH").unwrap_err(), "SSL_CTX_set_cipher_list(\"@STRENGTH\") failed");
     }
 
     #[test]

@@ -116,7 +116,7 @@ files = [
   "twinx_proxy_xar.t", "twinx_ranges.t", "twinx_ranges_malformed.t",
   "twinx_request_fields.t", "twinx_return_codes.t", "twinx_rewrite_escape.t",
   "twinx_rewrite_order.t", "twinx_rewrite_regex.t", "twinx_ssl.t", "twinx_ssl_client.t",
-  "twinx_ssl_config.t", "twinx_ssl_session.t", "twinx_ssl_sigalgs.t",
+  "twinx_ssl_ciphers.t", "twinx_ssl_config.t", "twinx_ssl_session.t", "twinx_ssl_sigalgs.t",
   "twinx_ssl_variables.t", "twinx_uri.t", "twinx_variables.t",
 ]
 
