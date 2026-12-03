@@ -191,8 +191,11 @@ files = [
 # fastcgi and stub_status. Then the files that use directives twinx did not
 # accept yet (#724, group A) that the image can really run, grouped by module,
 # HTTP first, then stream, then mail. All directive-coverage files go into this
-# stage (decided 2026-12-03, #736). Files that need CryptX, softhsm2-util, an
-# nginx built --with-debug, or perl, xslt, image_filter or geoip are left out.
+# stage (decided 2026-12-03, #736). Files that need softhsm2-util, an nginx
+# built --with-debug, or perl, xslt, image_filter or geoip are left out, and so
+# are h3_bpf.t (needs root), h3_bpf_upgrade.t (needs TEST_NGINX_UNSAFE) and
+# h3_server_tokens.t (checks the name nginx; it waits for a rename like
+# h2_server_tokens.t's).
 [stage8]
 files = [
   "auth_request.t", "auth_request_satisfy.t", "fastcgi.t", "fastcgi_body.t",
@@ -251,6 +254,15 @@ files = [
   "http_disable_symlinks.t", "random_index.t", "range_flv.t", "referer.t",
   # mp4, which the image runs with ffmpeg since #734 (4)
   "mp4.t", "mp4_ssi.t", "mp4_start_key_frame.t", "range_mp4.t",
+  # http3 (23)
+  "h3_absolute_redirect.t", "h3_congestion_ack.t", "h3_headers.t",
+  "h3_keepalive.t", "h3_limit_conn.t", "h3_limit_req.t", "h3_max_headers.t",
+  "h3_proxy.t", "h3_proxy_max_temp_file_size.t", "h3_request_body.t",
+  "h3_request_body_extra.t", "h3_reusable.t", "h3_server_name.t",
+  "h3_ssl_early_data.t", "h3_ssl_reject_handshake.t",
+  "h3_ssl_session_reuse.t", "h3_ssl_sni.t", "h3_trailers.t", "quic_ciphers.t",
+  "quic_final_size.t", "quic_key_update.t", "quic_migration.t",
+  "quic_retry.t",
   # group B extra tests (#736) (30)
   "twinx_browser_autoindex_mp4.t", "twinx_core_answers.t",
   "twinx_core_files.t", "twinx_events.t", "twinx_fastcgi_buffering.t",
