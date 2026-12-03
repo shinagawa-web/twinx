@@ -1874,7 +1874,9 @@ fn flag(d: &Directive) -> Result<bool, String> {
 
 fn set(args: &[String]) -> Result<Op, String> {
     let name = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
-    if name != "limit_rate" && name != "args" && crate::vars::builtin(name) { return Err(format!("the duplicate \"{name}\" variable")); }
+    if crate::vars::builtin(name) && !crate::vars::changeable(name) { return Err(format!("the duplicate \"{name}\" variable")); }
+    // nginx accepts these, but rereads them when it proxies instead of keeping what "set" gave them.
+    if matches!(name, "proxy_host" | "proxy_port") && !crate::config::analyzing() { return Err(format!("\"set\" of the \"${name}\" variable is not implemented by twinx")); }
     Ok(Op::Set(name.to_string(), Template::parse(&args[1])?))
 }
 
