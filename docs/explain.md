@@ -1,6 +1,6 @@
 # twinx explain
 
-`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is on main and not yet in a release; built from main (on Linux), it is `target/release/twinx explain ...`, and `twinx explain -h` prints the formats below.
+`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is in twinx since v0.7.0 ([installing](../README.md#installing)), and `twinx explain -h` prints the formats below.
 
 ## Choosing the server
 

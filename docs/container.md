@@ -51,6 +51,27 @@ docker exec web twinx -s reload
 
 `docker stop` sends SIGQUIT, and twinx finishes the requests in progress before it exits, as nginx does.
 
+## Checking and explaining a configuration
+
+Since v0.7.0 the image has `twinx check` and `twinx explain` ([check.md](check.md), [explain.md](explain.md)), so they can be run on a configuration on your machine without installing twinx:
+
+```
+docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shinagawa-web/twinx:v0.7.0 check /site.conf
+docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shinagawa-web/twinx:v0.7.0 explain /site.conf GET http://example.com/
+```
+
+`--entrypoint twinx` runs twinx without `/docker-entrypoint.sh`. The entrypoint runs its scripts for any command that starts with `twinx`, so without it the output would begin with the entrypoint's setup lines, and it would edit `default.conf` first.
+
+File names in the output are the paths inside the container, such as `/site.conf:9`. To have them as on your machine, mount the directory and run from it with `-w`:
+
+```
+docker run --rm --entrypoint twinx -v "$PWD:/work:ro" -w /work ghcr.io/shinagawa-web/twinx:v0.7.0 check site.conf
+```
+
+which prints `site.conf:9`.
+
+In a running container, `docker exec web twinx check /etc/nginx/nginx.conf` checks the configuration it serves.
+
 ## What differs from the nginx image
 
 - The command is `twinx`. There is no `nginx` and no `nginx-debug` in the image, so a `CMD` or `docker exec` that names them has to name `twinx` instead (`CMD ["twinx", "-g", "daemon off;"]`).
