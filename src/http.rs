@@ -17,6 +17,7 @@ use crate::coding::Coder;
 use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, Match, Op, Proxy, Rewrite, Server, ServerName, TryFiles};
 use crate::vars::{Part, Template};
 use crate::expires;
+use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Held, Peer, Upstream};
 use crate::vars::{Request, Sent};
 use crate::spool::{Spool, open_new};
@@ -179,12 +180,14 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
         loop {
             let (i, accepted) = listening.next().await;
             let (addr, tls) = addrs[i];
+            if accepted.is_ok() { crate::shm::count(Stat::Accepted) }
             // Out of descriptors, say: accept() is tried again a little later.
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| s.set_nonblocking(true).and_then(|()| TcpStream::from_std(s)).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
             let seat = match seat() {
                 Ok(seat) => seat,
                 Err(n) => { drop(stream); refused(&config, addr, n); continue }
             };
+            crate::shm::count(Stat::Handled);
             let (config, fresh) = (config.clone(), Busy::new());
             let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
             tokio::task::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
@@ -261,6 +264,7 @@ fn refused(config: &Config, addr: SocketAddr, n: usize) {
 /// Kept small, as it is copied when made, spawned and done: what few connections use is boxed where it is awaited.
 fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), fresh: Busy) -> impl Future<Output = ()> {
     async move {
+        let _active = Counted::new(Stat::Active);
         let mut stream = stream;
         let proxied = if config.servers.iter().any(|s| s.proxy_protocol.contains(&addr)) {
             let read = tokio::time::timeout(default_server(&config, addr).level.client_header_timeout, crate::proxy_protocol::read(&mut stream)).await.map_err(|_| String::new()).and_then(|r| r);
@@ -357,10 +361,12 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let mut started = if pipelined { Instant::now() } else { connected };
         piped |= pipelined;
         requests += 1;
+        let mut phase = Phase::default();
         let default = config.servers.iter().find(|s| s.listen.contains(&listen)).unwrap_or(&config.servers[0]);
         let buffers = |host: Option<&str>| server(config, listen, host).0.level.large_header_buffers;
         // The room is one u32, so that the future of the connection stays small.
         let (end, overflowed, mut room) = loop {
+            if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
             buf.drain(..empty);
             let end = head_end(&buf);
@@ -374,9 +380,11 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             let wait = idle.filter(|_| first);
             let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
             place.iter().for_each(|p| Seat::waiting(p, true));
+            let waiting = (first && !matches!(stream, Stream::Pipe(_))).then(|| Counted::new(Stat::Waiting));
             let read = read_until(&mut stream, &mut buf, &mut timer, || wait.and_then(|t| crate::clock::coarse().checked_add(t)));
             let got = match &place { Some(p) => tokio::select! { n = read => n, () = p.close.notified() => 0 }, None => read.await };
             place.iter().for_each(|p| Seat::waiting(p, false));
+            drop(waiting);
             if got == 0 { return; }
             if first { started = Instant::now(); }
         };
@@ -411,6 +419,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             ssl: ssl.clone(),
         };
         let parsed = parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_)));
+        phase.writing();
         buf.drain(..end);
         let parsed = overflowed.map_or(parsed, Err);
         let (server, captures) = server(config, listen, r.host.as_deref());
@@ -1380,8 +1389,14 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
     match (&level.proxy, &level.fastcgi) {
         (Some(p), _) => Box::pin(proxy(p, level, r, prefix, client)).await,
         (None, Some(f)) => Box::pin(fastcgi(f, level, r, client)).await,
+        (None, None) if level.stub_status => stub_status(r),
         (None, None) => otherwise(),
     }
+}
+
+fn stub_status(r: &Request) -> Response {
+    if r.method != "GET" && r.method != "HEAD" { return special(405) }
+    Response { status: 200, ctype: Some("text/plain".into()), body: crate::shm::status_page().into_bytes(), ..Response::default() }
 }
 
 const CACHE_HIDDEN: [&str; 6] = ["HTTP_IF_MODIFIED_SINCE", "HTTP_IF_UNMODIFIED_SINCE", "HTTP_IF_NONE_MATCH", "HTTP_IF_MATCH", "HTTP_RANGE", "HTTP_IF_RANGE"];
@@ -1728,7 +1743,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if chunked && body_len > 0 { tail.extend_from_slice(b"\r\n"); }
         trailers = if chunked && !cut { ending(&resp, &mut tail) } else { Vec::new() };
         (bytes, body) = (out.len() + body_len + tail.len(), body_len + if cut { out.len() - head_len + tail.len() } else { 0 });
-        written = send(stream, &[&out, &resp.bytes()[..body_len], &tail], &mut { pace }, send_timeout(level)).await;
+        written = send_watched(stream, &[&out, &resp.bytes()[..body_len], &tail], &mut { pace }, send_timeout(level)).await;
         data = body_len;
     }
     if h2 { (bytes, body) = (bytes.min(head_len).saturating_sub("Transfer-Encoding: chunked\r\n".len()) + data + trailers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>(), data); }
@@ -4210,6 +4225,17 @@ pub(crate) mod tests {
         let logged = std::fs::read_to_string(&log).unwrap();
         let _ = std::fs::remove_file(&log);
         assert_eq!(logged, "404 PASSED\n499 DELAYED\n");
+    }
+
+    #[test]
+    fn stub_status_answers_get_and_head() {
+        let mut r = crate::vars::tests::request();
+        for (method, status) in [("GET", 200), ("HEAD", 200), ("POST", 405)] {
+            r.method = method.into();
+            let resp = stub_status(&r);
+            assert_eq!(resp.status, status);
+            if status == 200 { assert!(resp.body.starts_with(b"Active connections: ") && resp.ctype.as_deref() == Some("text/plain")); }
+        }
     }
 
     fn request(head: &str) -> (Result<(), u16>, Request) {
