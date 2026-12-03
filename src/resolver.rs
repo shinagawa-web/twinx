@@ -12,6 +12,7 @@ const RESEND: Duration = Duration::from_secs(5);
 
 const A: u16 = 1;
 const AAAA: u16 = 28;
+const PTR: u16 = 12;
 
 #[derive(Debug)]
 pub struct Resolver {
@@ -20,6 +21,7 @@ pub struct Resolver {
     types: Vec<u16>,
     next: AtomicUsize,
     cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    names: Mutex<HashMap<IpAddr, (String, Instant)>>,
     // As nginx's rn->waiting: a name being asked for is asked once, the others wait for its answer.
     asking: Mutex<HashMap<String, watch::Receiver<Option<Step>>>>,
 }
@@ -46,7 +48,9 @@ enum Reply {
     Ignore,
     Truncated,
     Failed,
+    NotFound,
     Found(Vec<IpAddr>, Option<String>, u32),
+    Named(String, u32),
 }
 
 impl Resolver {
@@ -77,13 +81,28 @@ impl Resolver {
             servers.push(addr);
         }
         if types.is_empty() { return Err("\"ipv4\" and \"ipv6\" cannot both be \"off\"".into()); }
-        Ok(Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()) })
+        Ok(Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()), names: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()) })
     }
 
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         if !queried(&name) { return None; }
         self.lookup(&name, Instant::now() + timeout, 0).await.map(|(addrs, _)| addrs)
+    }
+
+    /// The name an address points to; the error tells whether the server said there is none.
+    pub async fn reverse(&self, ip: IpAddr, timeout: Duration) -> Result<String, bool> {
+        if let Some((name, _)) = self.names.lock().unwrap().get(&ip).filter(|(_, until)| *until > Instant::now()) { return Ok(name.clone()) }
+        let first = self.next.fetch_add(1, Ordering::Relaxed);
+        match self.query(&arpa(ip), &[PTR], first, Instant::now() + timeout).await.pop() {
+            Some(Reply::Named(name, ttl)) => {
+                let until = Instant::now() + self.valid.unwrap_or(Duration::from_secs(ttl as u64));
+                self.names.lock().unwrap().insert(ip, (name.clone(), until));
+                Ok(name)
+            }
+            Some(Reply::NotFound) => Err(true),
+            _ => Err(false),
+        }
     }
 
     async fn lookup(&self, name: &str, deadline: Instant, depth: usize) -> Option<(Vec<IpAddr>, Instant)> {
@@ -134,7 +153,7 @@ impl Resolver {
     async fn ask(&self, name: &str, deadline: Instant) -> Step {
         // As in nginx: only the CNAME of the answer that came last is followed.
         let first = self.next.fetch_add(1, Ordering::Relaxed);
-        let replies = self.query(name, first, deadline).await;
+        let replies = self.query(name, &self.types, first, deadline).await;
         let (mut addrs, mut cname, mut ttl) = (Vec::new(), None, u32::MAX);
         for reply in replies {
             let Reply::Found(found, alias, t) = reply else { return None };
@@ -145,9 +164,9 @@ impl Resolver {
         Some((addrs, cname, Instant::now() + self.valid.unwrap_or(Duration::from_secs(ttl as u64))))
     }
 
-    async fn query(&self, name: &str, first: usize, deadline: Instant) -> Vec<Reply> {
+    async fn query(&self, name: &str, types: &[u16], first: usize, deadline: Instant) -> Vec<Reply> {
         let id = (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) ^ (first as u32) << 5) as u16 & !1;
-        let queries: Vec<_> = self.types.iter().map(|&qtype| (qtype, id | (qtype == AAAA) as u16, encode(id | (qtype == AAAA) as u16, name, qtype))).collect();
+        let queries: Vec<_> = types.iter().map(|&qtype| (qtype, id | (qtype == AAAA) as u16, encode(id | (qtype == AAAA) as u16, name, qtype))).collect();
         let (mut replies, mut waiting) = (Vec::new(), (0..queries.len()).collect::<Vec<_>>());
         let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else { return replies };
         let mut buf = [0u8; 4096];
@@ -181,6 +200,13 @@ async fn tcp(server: &SocketAddr, query: &[u8], deadline: Instant) -> Option<Vec
         Some(answer)
     };
     tokio::time::timeout_at(deadline.into(), exchange).await.ok()?
+}
+
+fn arpa(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => { let [a, b, c, d] = v4.octets(); format!("{d}.{c}.{b}.{a}.in-addr.arpa") }
+        IpAddr::V6(v6) => v6.octets().iter().rev().map(|b| format!("{:x}.{:x}.", b & 0xf, b >> 4)).collect::<String>() + "ip6.arpa",
+    }
 }
 
 fn queried(name: &str) -> bool {
@@ -225,8 +251,10 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
     let (question, at) = name(msg, 12)?;
     let rcode = flags & 0xf;
     if question != asked || rcode == 1 { return Some(Reply::Ignore); }
+    if rcode == 3 { return Some(Reply::NotFound); }
     if rcode != 0 { return Some(Reply::Failed); }
     if flags & 0x0200 != 0 { return Some(Reply::Truncated); }
+    if qtype == PTR { return Some(pointer(msg, at + 4, word(6)?)) }
     let (mut at, mut addrs, mut cname, mut ttl) = (at + 4, Vec::new(), None, u32::MAX);
     for _ in 0..word(6)? {
         let (_, next) = name(msg, at)?;
@@ -243,6 +271,20 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
         at = next + 10 + len;
     }
     Some(Reply::Found(addrs, cname, ttl))
+}
+
+fn pointer(msg: &[u8], mut at: usize, count: u16) -> Reply {
+    let word = |at: usize| msg.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    for _ in 0..count {
+        let Some((_, next)) = name(msg, at) else { return Reply::Failed };
+        let (Some(kind), Some(len), Some(ttl)) = (word(next), word(next + 8), msg.get(next + 4..next + 8)) else { return Reply::Failed };
+        if kind == PTR {
+            let found = (len > 0).then(|| name(msg, next + 10)).flatten();
+            return found.map_or(Reply::Failed, |(host, _)| Reply::Named(host, u32::from_be_bytes([ttl[0], ttl[1], ttl[2], ttl[3]])));
+        }
+        at = next + 10 + usize::from(len);
+    }
+    Reply::Failed
 }
 
 #[cfg(test)]
@@ -293,6 +335,12 @@ mod tests {
         assert_eq!(decode(&reply(0x8182, &[]), 7, "a.b", A), Reply::Failed);
         assert_eq!(decode(&reply(0x8380, &[]), 7, "a.b", A), Reply::Truncated);
         assert_eq!(decode(&reply(0x8180, &[(1, 1, &[1, 2])]), 7, "a.b", A), Reply::Ignore);
+        assert_eq!(decode(&reply(0x8183, &[]), 7, "a.b", PTR), Reply::NotFound);
+        assert_eq!(decode(&reply(0x8180, &[(5, 1, &[1, b'c', 0xc0, 14]), (12, 60, &[1, b'h', 0])]), 7, "a.b", PTR), Reply::Named("h".into(), 60));
+        assert_eq!(decode(&reply(0x8180, &[(12, 60, &[])]), 7, "a.b", PTR), Reply::Failed);
+        assert_eq!(decode(&reply(0x8180, &[(39, 60, &[1, b'h', 0])]), 7, "a.b", PTR), Reply::Failed);
+        assert_eq!(arpa("127.0.0.1".parse().unwrap()), "1.0.0.127.in-addr.arpa");
+        assert!(arpa("::1".parse().unwrap()).starts_with("1.0.0.0.") && arpa("::1".parse().unwrap()).ends_with(".0.ip6.arpa"));
     }
 
     #[test]

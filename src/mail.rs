@@ -83,6 +83,7 @@ pub struct Server {
     pub smtp_auth: bool,
     pub xclient: bool,
     pub auth_http_headers: String,
+    pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
     auth: u8,
     replies: Replies,
 }
@@ -100,7 +101,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), auth, replies }
+        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, auth, replies }
     }
 }
 
@@ -452,6 +453,7 @@ struct Client {
     peer: SocketAddr,
     local: SocketAddr,
     proxied: Option<crate::proxy_protocol::Proxied>,
+    host: String,
 }
 
 #[derive(Debug, Default)]
@@ -463,6 +465,26 @@ struct Smtp {
 }
 
 const UNAVAILABLE: &str = "[UNAVAILABLE]";
+const TEMPUNAVAIL: &str = "[TEMPUNAVAIL]";
+
+fn valid_host(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
+}
+
+async fn client_host(server: &Server, ip: std::net::IpAddr) -> String {
+    let Some((resolver, timeout)) = &server.resolver else { return UNAVAILABLE.into() };
+    let unresolved = |none: bool| if none { UNAVAILABLE } else { TEMPUNAVAIL }.to_string();
+    let host = match resolver.reverse(ip, *timeout).await {
+        Ok(host) if valid_host(&host) => host,
+        Ok(_) => return TEMPUNAVAIL.into(),
+        Err(none) => return unresolved(none),
+    };
+    match resolver.resolve(&host, *timeout).await {
+        Some(addrs) if addrs.contains(&ip) => host,
+        Some(_) => UNAVAILABLE.into(),
+        None => TEMPUNAVAIL.into(),
+    }
+}
 
 fn escape(value: &[u8]) -> String {
     value.iter().map(|&b| if b <= b' ' || b == b'%' || b >= 0x7f { format!("%{b:02X}") } else { (b as char).to_string() }).collect()
@@ -495,7 +517,7 @@ fn cert_reply(protocol: Protocol, no_cert: bool) -> &'static [u8] {
 fn auth_request(server: &Server, a: &AuthHttp, c: &Credentials, (salt, attempt, client): (&str, u32, &Client), ssl: Option<&crate::tls::Session>, smtp: Option<&Smtp>) -> Vec<u8> {
     let protocol = match server.protocol { Protocol::Imap => "imap", Protocol::Pop3 => "pop3", Protocol::Smtp => "smtp" };
     let salt = if ["cram-md5", "apop"].contains(&c.method) { format!("Auth-Salt: {salt}\r\n") } else { String::new() };
-    let host = if server.protocol == Protocol::Smtp { format!("Client-Host: {UNAVAILABLE}\r\n") } else { String::new() };
+    let host = if server.protocol == Protocol::Smtp { format!("Client-Host: {}\r\n", client.host) } else { String::new() };
     let proxied = client.proxied.as_ref().and_then(|p| p.src.zip(p.dst)).map_or_else(String::new, |(src, dst)| format!(
         "Proxy-Protocol-Addr: {}\r\nProxy-Protocol-Port: {}\r\nProxy-Protocol-Server-Addr: {}\r\nProxy-Protocol-Server-Port: {}\r\n", src.ip(), src.port(), dst.ip(), dst.port()));
     let envelope = smtp.filter(|_| c.method == "none").map_or_else(String::new, |m| format!(
@@ -839,7 +861,7 @@ fn hello(esmtp: bool, name: &[u8]) -> Vec<u8> {
 fn xclient(server: &Server, client: &Client, login: &[u8]) -> Vec<u8> {
     let v6 = if client.peer.is_ipv6() { "IPV6:" } else { "" };
     let login = if login.is_empty() || server.smtp_auth { String::new() } else { format!(" LOGIN={}", xtext(login)) };
-    format!("XCLIENT ADDR={v6}{}{login} NAME={UNAVAILABLE}\r\n", client.peer.ip()).into_bytes()
+    format!("XCLIENT ADDR={v6}{}{login} NAME={}\r\n", client.peer.ip(), client.host).into_bytes()
 }
 
 async fn smtp_login(server: &Server, client: &Client, addr: SocketAddr, state: &Smtp, (login, passwd, none): (&[u8], Option<&[u8]>, bool)) -> Result<(Io, Vec<u8>), Option<Vec<u8>>> {
@@ -874,7 +896,7 @@ pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number)
     } else { None };
     let trusted = server.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(peer.ip())));
     let peer = proxied.as_ref().and_then(|p| p.src).filter(|_| trusted).unwrap_or(peer);
-    let client = Client { peer, local, proxied };
+    let mut client = Client { peer, local, proxied, host: String::new() };
     let state = |what: &str| info(&server, &format!("*{number} {what} while in auth state, client: {}, server: {addr}", peer.ip()));
     let salt = salt(&server);
     let mut io = Io::new(Stream::Tcp(tcp), server.timeout);
@@ -882,6 +904,7 @@ pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number)
         let Ok(secured) = io.secure(&server).await else { return };
         io = secured;
     }
+    if server.protocol == Protocol::Smtp { client.host = client_host(&server, peer.ip()).await }
     if io.send(&greeting(&server, &salt)).await.is_err() { return }
     let done = match server.protocol {
         Protocol::Imap => imap(&server, io, &salt, &client, &state).await,
@@ -907,7 +930,7 @@ mod tests {
     }
 
     fn client(proxied: Option<crate::proxy_protocol::Proxied>) -> Client {
-        Client { peer: "127.0.0.2:5000".parse().unwrap(), local: "127.0.0.1:8025".parse().unwrap(), proxied }
+        Client { peer: "127.0.0.2:5000".parse().unwrap(), local: "127.0.0.1:8025".parse().unwrap(), proxied, host: UNAVAILABLE.into() }
     }
 
     fn reply(s: &Server, line: &str) -> String {
@@ -1094,6 +1117,13 @@ mod tests {
         let fail = auth_response(b"HTTP/1.0 200 OK\r\nAuth-Status: No\r\nAuth-Error-Code: 550 5.7.1\r\n\r\n", &none, true);
         assert_eq!(fail, Auth::Fail { message: b"No".to_vec(), wait: 0, code: b"550 5.7.1".to_vec() });
         assert!(matches!(auth_response(b"HTTP/1.0 200 OK\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 1\r\n\r\n", &none, true), Auth::Ok { .. }));
+    }
+
+    #[test]
+    fn client_host_names_are_checked() {
+        assert!(valid_host("a-b.example.net") && !valid_host("") && !valid_host("a_b") && !valid_host("a b"));
+        let s = server(Protocol::Smtp, &[], PLAIN, Starttls::Off);
+        assert_eq!(crate::stream::block_on(client_host(&s, "127.0.0.1".parse().unwrap())), UNAVAILABLE);
     }
 
     #[test]
