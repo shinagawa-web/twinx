@@ -8,7 +8,10 @@
 # every answer must be nginx's: the status, the headers in @compared (each
 # present with the value expected, or absent) and the body. The same file
 # runs on nginx and on twinx; passing on nginx shows the expected values are
-# right.
+# right. For each request, "twinx explain" on twinx, or nginx's answer on
+# nginx, must also give what nginx did, per item where it applies: the server,
+# the location, the URI the upstream got, the headers the location sets that
+# it got, and the FastCGI params the responder got (see "explain_expected").
 #
 # To add a setup, push one more entry onto @setups: its name, its conf.d
 # server (listening on 127.0.0.1:%%PORT_8080%%, and for TLS on
@@ -44,6 +47,13 @@ my $t = Test::Nginx->new()
 	->has(qw/http rewrite proxy map fastcgi gzip auth_basic http_ssl http_v2/)
 	->has_daemon('openssl');
 my $d = $t->testdir();
+
+# twinx explain runs on twinx only; on nginx the same items are read from
+# nginx's answers, which shows the expected values are right
+my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
+
+# the items of explain compared, each where it applies
+my @items = qw/server location upstream_uri proxy_headers fastcgi_params/;
 
 # the headers compared on every answer
 my @compared = qw/Content-Type Content-Length Location Last-Modified ETag
@@ -532,6 +542,146 @@ sub fpm {
 
 ###############################################################################
 
+# The explain items that apply to REQUEST of SETUP, with what nginx did: the
+# server's listen address; the location the URI search takes, by its
+# arguments as written ("none" for none), found in the conf as nginx finds
+# it; and, when the request reached the upstream, the request line URI and
+# the headers the location sets (proxy_set_header, and Host) as the recording
+# upstream got them, or the params the FastCGI responder got but HTTP_*. When
+# try_files passes the request on to another location, which explain does not
+# follow as it asks the filesystem, the upstream items are not counted and are
+# named in "-runtime".
+sub explain_expected {
+	my ($setup, $request) = @_;
+	return $setup->{expected}{$request} //= do {
+		my ($method, $uri, $extra, $status, $headers, $body, $how) = @$request;
+		my ($port, $l) = location_of($setup, $request);
+		my %e = (server => '127.0.0.1:' . port($port),
+			location => $l ? $l->[0] : 'none');
+		my %seen = seen_items($setup, $how, $body, $l ? $l->[1] : '');
+		my @runtime = grep { $seen{$_} eq 'runtime' } keys %seen;
+		%e = (%e, map { $_ => $seen{$_} } grep { $seen{$_} ne 'runtime' } keys %seen);
+		$e{-runtime} = [sort @runtime] if @runtime;
+		\%e;
+	};
+}
+
+# The port REQUEST goes to, and the location of SETUP's server there that
+# the URI search takes: [its arguments, its block]
+sub location_of {
+	my ($setup, $request) = @_;
+	my ($uri, $how) = @$request[1, 6];
+	$how //= {};
+	my $port = $how->{tls} || $how->{h2} ? 8443 : 8080;
+	my @servers = $setup->{conf} =~ /^(server \{\n.*?\n\})$/msg;
+	my ($server) = grep { /listen\s+127\.0\.0\.1:%%PORT_$port%%/ } @servers;
+	my @l;
+	push @l, [$1, $2] while $server =~ /^    location ([^{]*?) \{\n(.*?)^    \}$/msg;
+	(my $path = $uri) =~ s/\?.*//;
+	my ($prefix, $plen);
+	for (@l) {
+		my $m = $_->[0];
+		if ($m =~ /^= (.*)$/) {
+			return ($port, $_) if $path eq $1;
+			next;
+		}
+		next if $m =~ /^~/;
+		my $p = $m =~ s/^\^~ //r;
+		($prefix, $plen) = ($_, length $p)
+			if substr($path, 0, length $p) eq $p && (!defined $plen || length $p > $plen);
+	}
+	return ($port, $prefix) if $prefix && $prefix->[0] =~ /^\^~/;
+	for (@l) {
+		my ($op, $re) = $_->[0] =~ /^(~\*?) (.*)$/ or next;
+		return ($port, $_) if $op eq '~' ? $path =~ /$re/ : $path =~ /$re/i;
+	}
+	return ($port, $prefix);
+}
+
+# The upstream items in BODY, an answer of SETUP's daemon to a request HOW
+# sent, for the location BLOCK: "runtime" for one the location does not pass
+# to, as try_files passed it on
+sub seen_items {
+	my ($setup, $how, $body, $block) = @_;
+	my $daemon = $setup->{daemon} // 0;
+	$body = $body =~ s/^\Q$how->{websocket}\E\n//r if defined $how->{websocket};
+	my %seen;
+	if ($daemon == \&app_daemon && $body =~ m!^[A-Z]+ (\S+) HTTP/1\.1\x0d\x0a!) {
+		my $uri = $1;
+		return (upstream_uri => 'runtime', proxy_headers => 'runtime')
+			unless $block =~ /proxy_pass/;
+		my %names = map { lc $_ => 1 } 'Host', $block =~ /proxy_set_header\s+(\S+)/g;
+		my ($head) = split /\x0d\x0a\x0d\x0a/, $body, 2;
+		my @lines = split /\x0d\x0a/, $head;
+		%seen = (upstream_uri => $uri, proxy_headers => join('; ', sort
+			grep { $names{lc((split /: /)[0])} } @lines[1 .. $#lines]));
+	}
+	if ($daemon == \&fpm_daemon && $body =~ /^\w+=[^\n]*\n/) {
+		return (fastcgi_params => 'runtime') unless $block =~ /fastcgi_pass/;
+		my ($params) = split /\n\n/, $body, 2;
+		%seen = (fastcgi_params => join('|', sort grep { !/^http_/ }
+			split /\n/, $params));
+	}
+	return %seen;
+}
+
+# On nginx, the explain items as nginx's answer GOT to REQUEST shows them:
+# the server and the location from the port and the URI search, as nginx's
+# answer does not name them (the checks of the answer above pin what they
+# did), and the upstream items from what the upstream got
+sub nginx_did {
+	my ($setup, $request, $got) = @_;
+	my ($port, $l) = location_of($setup, $request);
+	return (server => '127.0.0.1:' . port($port),
+		location => $l ? $l->[0] : 'none',
+		seen_items($setup, $request->[6] // {}, $got, $l ? $l->[1] : ''));
+}
+
+# On twinx, the explain items of "twinx explain" for REQUEST
+sub twinx_explain {
+	my ($setup, $request) = @_;
+	my ($method, $uri, $extra, undef, undef, undef, $how) = @$request;
+	$how //= {};
+	my $tls = $how->{tls} || $how->{h2};
+	my $url = ($tls ? 'https' : 'http') . '://127.0.0.1:'
+		. port($tls ? 8443 : 8080) . $uri;
+	my %h = (Host => 'localhost', %$extra);
+	$h{'Content-Length'} = length $how->{body} if defined $how->{body};
+	%h = (%h, Upgrade => 'websocket', Connection => 'Upgrade',
+		'Sec-WebSocket-Key' => 'dGhlIHNhbXBsZSBub25jZQ==',
+		'Sec-WebSocket-Version' => 13) if defined $how->{websocket};
+	my $cmd = "$Test::Nginx::NGINX explain $d/nginx.conf $method '$url'"
+		. join('', map { " -H '$_: $h{$_}'" } sort keys %h) . ' 2>&1';
+	my $out = `$cmd`;
+	my @servers = $out =~ /^server \S+ listen (\S+)/mg;
+	my @locations = $out =~ /^location (?:\S+ )?(.*)$/mg;
+	my @uris = $out =~ /^uri \S+ (.*)$/mg;
+	my (@sent, @params, @unevaluated, @punevaluated);
+	while ($out =~ /^proxy_header \S+ (unevaluated )?([^:\s]+): (.*)$/mg) {
+		my ($u, $n, $v) = ($1, $2, $3);
+		next if $n eq '*';
+		if ($u) { push @unevaluated, "$n: $v" } elsif (length $v) { push @sent, "$n: $v" }
+	}
+	while ($out =~ /^fastcgi_param \S+ (unevaluated )?(\S+): ?(.*)$/mg) {
+		my ($u, $n, $v) = ($1, $2, $3);
+		# the responder leaves these out
+		next if $n =~ /^(REMOTE_PORT|SERVER_SOFTWARE)$/;
+		if ($u) { push @punevaluated, "$n: $v" } else { push @params, lc($n) . "=$v" }
+	}
+	return (
+		server => $servers[-1] // "explain: $out",
+		location => @locations ? $locations[-1]
+			: "explain: $out",
+		upstream_uri => $uris[-1] // 'none',
+		proxy_headers => @unevaluated
+			? 'unevaluated ' . join('; ', @unevaluated) : join('; ', sort @sent),
+		fastcgi_params => @punevaluated
+			? 'unevaluated ' . join('; ', @punevaluated) : join('|', sort @params),
+	);
+}
+
+###############################################################################
+
 # Content-Length, Last-Modified, ETag and Accept-Ranges of a file nginx sends
 sub file {
 	my ($path) = @_;
@@ -924,6 +1074,8 @@ for my $setup (@setups) {
 	$t->write_file_expand("$name/conf.d/default.conf", $setup->{conf});
 	$setup->{list} = [ $setup->{requests}->() ];
 	$planned += @{$setup->{list}} * (2 + @compared);
+	$planned += grep { !/^-/ } keys %{explain_expected($setup, $_)}
+		for @{$setup->{list}};
 }
 
 $t->plan($planned);
@@ -932,6 +1084,7 @@ $t->plan($planned);
 
 my ($passed, $total) = (0, 0);
 my @counts;
+my %explained = map { $_ => { right => 0, all => 0, unevaluated => 0 } } @items;
 
 for my $setup (@setups) {
 	my $name = $setup->{name};
@@ -978,6 +1131,24 @@ for my $setup (@setups) {
 		}
 		$all &= is($got, $body =~ s/NAME/$server/r, "$what, body");
 		$ok++ if $all;
+
+		# what explain says of the request, on twinx, or what nginx's answer
+		# shows of the same items, on nginx
+		my $expected = explain_expected($setup, $request);
+		next unless %$expected;
+		my %said = $twinx ? twinx_explain($setup, $request)
+			: nginx_did($setup, $request, $got);
+		for my $item (grep { exists $expected->{$_} } @items) {
+			$explained{$item}{all}++;
+			if (($said{$item} // '') =~ /unevaluated/) {
+				$explained{$item}{unevaluated}++;
+				diag("explain $item unevaluated: $what: $said{$item}");
+			}
+			$explained{$item}{right}++
+				if is($said{$item}, $expected->{$item}, "$what, explain $item");
+		}
+		diag("explain $_ not counted: $what: try_files passes it on")
+			for @{$expected->{-runtime} // []};
 	}
 
 	$t->stop();
@@ -993,5 +1164,8 @@ my $setups_passed = grep { /: (\d+) of \1 / } @counts;
 diag($_) for @counts;
 diag("setups: $passed of $total requests, over $setups_passed of "
 	. scalar(@setups) . " setups");
+diag("explain $_: $explained{$_}{right} of $explained{$_}{all}"
+	. ($explained{$_}{unevaluated} ? " ($explained{$_}{unevaluated} unevaluated)" : ''))
+	for @items;
 
 ###############################################################################
