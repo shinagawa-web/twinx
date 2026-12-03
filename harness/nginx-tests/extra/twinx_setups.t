@@ -37,12 +37,13 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http rewrite proxy map fastcgi/);
+my $t = Test::Nginx->new()->has(qw/http rewrite proxy map fastcgi gzip/);
 my $d = $t->testdir();
 
 # the headers compared on every answer
 my @compared = qw/Content-Type Content-Length Location Last-Modified ETag
-	Accept-Ranges Connection Upgrade Sec-WebSocket-Accept/;
+	Accept-Ranges Connection Upgrade Sec-WebSocket-Accept Expires Cache-Control
+	Content-Encoding Vary/;
 
 # the official image's index.html and 50x.html
 my $welcome = <<'END';
@@ -71,13 +72,30 @@ END
 # each setup: its name, its conf.d server, its files under %%TESTDIR%%/<name>/,
 # and a sub that gives its requests once the files are written. Each request:
 # its method, URI, extra request headers, and what nginx answers: the status
-# line, the value of each compared header (undef or left out for absent),
-# and the body ("page" gives the body nginx generates for a status, with the
-# server's own name in it); and, if needed, how to send it: { body => the
-# request body } or { websocket => a message sent after the upgrade }. A
+# line, the value of each compared header (undef or left out for absent, or
+# a sub that gives it from the answer's head, for a value that depends on
+# the time), and the body ("page" gives the body nginx generates for a
+# status, with the server's own name in it); and, if needed, how to send it
+# and read it: { body => the request body }, { websocket => a message sent
+# after the upgrade } or { gunzip => 1 } to compare the body unchunked and
+# uncompressed. A
 # setup with "daemon" set runs that daemon on port 8081: the recording
 # upstream or the FastCGI responder; what it received is in its answers'
 # bodies, so they compare it too.
+
+# the single-page app's index.html and stylesheet, long enough for gzip
+my $spa = <<'END';
+<!DOCTYPE html>
+<html>
+<head><title>App</title><link rel="stylesheet" href="/assets/app.css"></head>
+<body><div id="root"></div><script src="/assets/app.js"></script></body>
+</html>
+END
+my $css = <<'END';
+body { margin: 0; font-family: sans-serif; }
+#root { display: flex; flex-direction: column; }
+#root > div { padding: 1em; }
+END
 
 my @setups = (
 	{
@@ -203,6 +221,82 @@ END
 				['GET', '/style.css', {}, '200 OK',
 					{ 'Content-Type' => 'text/css', file('php/html/style.css') },
 					"body { margin: 0; }\n"],
+				);
+		},
+	},
+	# a single-page app: static files with a fallback to index.html for the
+	# app's own routes, long-lived caching of the assets, gzip, and the API
+	# proxied under /api/, the URI's /api/ replaced by the upstream's /; the
+	# recording upstream on port 8081 stands for the API
+	{
+		name => 'spa',
+		daemon => \&app_daemon,
+		conf => <<'END',
+server {
+    listen       127.0.0.1:%%PORT_8080%%;
+    root         %%TESTDIR%%/spa/html;
+    index        index.html;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:%%PORT_8081%%/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location ~* \.(js|css|png|svg|ico)$ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    gzip on;
+    gzip_types text/css application/javascript application/json;
+}
+END
+		files => {
+			'html/index.html' => $spa,
+			'html/assets/app.js' => "document.body.textContent = 'app';\n",
+			'html/assets/app.css' => $css,
+		},
+		requests => sub {
+			my %index = file('spa/html/index.html');
+			my %css = file('spa/html/assets/app.css');
+			my %cached = ('Expires' => sub { date_after($_[0], 31536000) },
+				'Cache-Control' => 'max-age=31536000, public, immutable');
+			my $set = "Host: localhost\x0d\x0aX-Forwarded-For: 127.0.0.1\x0d\x0a";
+			return (
+				['GET', '/', {}, '200 OK', { 'Content-Type' => 'text/html', %index },
+					$spa],
+				['GET', '/index.html', {}, '200 OK',
+					{ 'Content-Type' => 'text/html', %index }, $spa],
+				# an app route: the fallback
+				['GET', '/users/42', {}, '200 OK',
+					{ 'Content-Type' => 'text/html', %index }, $spa],
+				['GET', '/assets/app.js', {}, '200 OK',
+					{ 'Content-Type' => 'application/javascript',
+						file('spa/html/assets/app.js'), %cached },
+					"document.body.textContent = 'app';\n"],
+				['GET', '/assets/x.js', {}, '404 Not Found',
+					{ 'Content-Type' => 'text/html' }, page('404 Not Found')],
+				app('GET', '/api/users?x=1', {}, "GET /users?x=1 HTTP/1.1\x0d\x0a"
+					. "$set\x0d\x0a"),
+				app('POST', '/api/items', { 'Content-Type' => 'application/json' },
+					"POST /items HTTP/1.1\x0d\x0a$set"
+					. "Content-Length: 7\x0d\x0a"
+					. "Content-Type: application/json\x0d\x0a\x0d\x0a"
+					. '{"a":1}', '{"a":1}'),
+				['GET', '/assets/app.css', {}, '200 OK',
+					{ 'Content-Type' => 'text/css', %css, %cached }, $css],
+				# compressed: no length, a weak ETag, no ranges
+				['GET', '/assets/app.css', { 'Accept-Encoding' => 'gzip' }, '200 OK',
+					{ 'Content-Type' => 'text/css',
+						'Last-Modified' => $css{'Last-Modified'},
+						'ETag' => "W/$css{'ETag'}", 'Content-Encoding' => 'gzip',
+						%cached }, $css, { gunzip => 1 }],
 			);
 		},
 	},
@@ -332,6 +426,42 @@ sub file {
 	return ('Content-Length' => $st[7], 'Last-Modified' => $lm,
 		'ETag' => sprintf('"%x-%x"', $st[9], $st[7]),
 		'Accept-Ranges' => 'bytes');
+}
+
+# the HTTP date SECONDS after the Date header of HEAD
+sub date_after {
+	my ($head, $seconds) = @_;
+	my ($day, $mon, $year, $h, $m, $s) = $head =~
+		/\x0d\x0aDate: \w+, (\d+) (\w+) (\d+) (\d+):(\d+):(\d+) GMT/i
+		or return 'no Date';
+	my %months;
+	@months{qw/Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec/} = 0 .. 11;
+	require Time::Local;
+	my $time = Time::Local::timegm($s, $m, $h, $day, $months{$mon}, $year);
+	my $old = POSIX::setlocale(POSIX::LC_TIME(), 'C');
+	my $date = POSIX::strftime('%a, %d %b %Y %H:%M:%S GMT',
+		gmtime($time + $seconds));
+	POSIX::setlocale(POSIX::LC_TIME(), $old);
+	return $date;
+}
+
+# BODY unchunked if HEAD says it is chunked, and then uncompressed
+sub gunzip {
+	my ($head, $body) = @_;
+	if ($head =~ /\x0d\x0aTransfer-Encoding: chunked\x0d\x0a/i) {
+		my $plain = '';
+		while ($body =~ s/^([0-9a-f]+)[^\x0d]*\x0d\x0a//i) {
+			my $n = hex $1;
+			last if $n == 0;
+			$plain .= substr($body, 0, $n, '');
+			$body =~ s/^\x0d\x0a//;
+		}
+		$body = $plain;
+	}
+	require IO::Uncompress::Gunzip;
+	my $out;
+	IO::Uncompress::Gunzip::gunzip(\$body => \$out) or return "not gzip: $body";
+	return $out;
 }
 
 # the page nginx generates for a status; NAME is the server's name
@@ -677,6 +807,7 @@ for my $setup (@setups) {
 		my ($head, $got) = split /\x0d\x0a\x0d\x0a/, $r // '', 2;
 		$head //= '';
 		$got //= '';
+		$got = gunzip($head, $got) if $how->{gunzip};
 		my ($server) = $head =~ /\x0d\x0aServer: ([^\x0d]*)\x0d\x0a/i;
 		$server //= '';
 
@@ -685,6 +816,7 @@ for my $setup (@setups) {
 		for my $field (@compared) {
 			my @values = $head =~ /\x0d\x0a\Q$field\E: ([^\x0d]*)(?=\x0d\x0a|\z)/gi;
 			my $want = $expected{$field};
+			$want = $want->($head) if ref $want eq 'CODE';
 			# a generated page's length depends on the server's name in it
 			$want = length($body =~ s/NAME/$server/r)
 				if $field eq 'Content-Length' && $body =~ /NAME/;
