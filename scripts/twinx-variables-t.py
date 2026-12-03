@@ -127,6 +127,11 @@ while (my ($name, $conf) = splice @cases, 0, 2) {
 
 note("$read of $total read to the end");
 
+# Test::Nginx's own checks at exit (no alerts) read the log of a server it
+# started: on twinx, start it once on the last case's configuration
+
+eval { $t->run(); } if $twinx;
+
 ###############################################################################
 
 # whether -t, or for twinx "twinx check", reads a configuration to the end:

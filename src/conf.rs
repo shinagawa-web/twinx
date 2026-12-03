@@ -337,6 +337,14 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
+/// An add_header or add_trailer directive's value as written and where it is, FILE:LINE, as
+/// `twinx explain` says them.
+#[derive(Debug, Clone)]
+pub struct Written {
+    pub value: String,
+    pub at: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Level {
     pub script: Vec<Op>,
@@ -348,8 +356,8 @@ pub struct Level {
     pub log_cache: Option<Arc<Cache>>,
     pub root: PathBuf,
     pub root_vars: Option<Template>,
-    pub add_header: Vec<(String, Template, bool)>,
-    pub add_trailer: Vec<(String, Template, bool)>,
+    pub add_header: Vec<(String, Template, bool, Written)>,
+    pub add_trailer: Vec<(String, Template, bool, Written)>,
     pub add_inherit: [Inherit; 2],
     pub error_page: Vec<ErrorPage>,
     pub index: Vec<Template>,
@@ -723,6 +731,10 @@ fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.servers = b.http(block)?;
                 config.conflicts = conflicting_names(block, &config.servers);
                 config.conflicts.extend(dropped_arrays(block));
+                config.conflicts.extend(proxy_pass_slashes(block));
+                // Not an error or a warning of nginx: only "twinx check" says it.
+                if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
+                config.conflicts.extend(skipped_try_files(block));
             }
             _ => {}
         }
@@ -826,6 +838,9 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
             // Only a block nginx reads directives in: one from a third-party module may hold data.
             if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
                 check_unread(inner, Some(inner_ctx))?;
+                if inner_ctx == Context::Stream {
+                    check_stream_variables(inner)?;
+                }
             }
             continue;
         }
@@ -868,6 +883,125 @@ fn check_unread(block: &[Directive], ctx: Option<Context>) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Refuses a variable that a stream block uses and nginx 1.30.6 does not know there, as
+/// ngx_stream_variables_init_vars refuses it once the block is read: one is known if nginx has it
+/// in stream (crate::vars::nginx_has) or if the block defines it, anywhere in it, with set, map,
+/// geo, split_clients or a named capture of a regex, as these are registered while the block is
+/// parsed. Only the arguments nginx compiles for variables are looked at; one a directive takes as
+/// a plain string is left alone.
+fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
+    let mut defined = Vec::new();
+    stream_defined(block, &mut defined);
+    let mut used = Vec::new();
+    stream_used(block, &mut used);
+    for (name, at) in used {
+        let lower = name.to_ascii_lowercase();
+        if !crate::vars::nginx_has(&lower, "stream") && !defined.contains(&lower) {
+            return Err(format!("unknown \"{name}\" variable in {at}"));
+        }
+    }
+    Ok(())
+}
+
+/// The variables a stream block defines: with set, map, geo and split_clients, and by the named
+/// captures of a regex in a map entry or in server_name.
+fn stream_defined(block: &[Directive], out: &mut Vec<String>) {
+    for d in block {
+        let var = match (d.name.as_str(), d.args.len()) {
+            ("set", 2) | ("geo", 1) => d.args.first(),
+            ("map" | "split_clients" | "geo", 2) => d.args.get(1),
+            _ => None,
+        };
+        if let Some(v) = var.and_then(|v| v.strip_prefix('$')) {
+            out.push(v.to_ascii_lowercase());
+        }
+        let regexes: Vec<&str> = match d.name.as_str() {
+            "map" => d.block.iter().flatten().map(|e| e.name.as_str()).collect(),
+            "server_name" => d.args.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for r in regexes.into_iter().filter_map(|r| r.strip_prefix('~')) {
+            named_captures(r, out);
+        }
+        if !DATA_BLOCKS.contains(&d.name.as_str()) {
+            if let Some(inner) = &d.block { stream_defined(inner, out); }
+        }
+    }
+}
+
+/// The names of the named captures of a PCRE regex: (?<name>...), (?'name'...) and (?P<name>...).
+fn named_captures(regex: &str, out: &mut Vec<String>) {
+    let b = regex.as_bytes();
+    for i in 0..b.len() {
+        if b[i] != b'(' || b.get(i + 1) != Some(&b'?') { continue; }
+        let mut j = i + 2;
+        if b.get(j) == Some(&b'P') { j += 1; }
+        let close = match b.get(j) { Some(b'<') => b'>', Some(b'\'') => b'\'', _ => continue };
+        let start = j + 1;
+        let len = b[start..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+        if len > 0 && b.get(start + len) == Some(&close) {
+            out.push(regex[start..start + len].to_ascii_lowercase());
+        }
+    }
+}
+
+/// The variables a stream block uses, with where, in the arguments that nginx 1.30.6 compiles
+/// for variables: the complex values of set, map (its source and the values of its entries),
+/// split_clients, return, pass, limit_conn_zone, hash, proxy_pass, proxy_bind, the proxy_ and
+/// ssl_ certificates, proxy_ssl_name and the proxy rates; the source of geo; the path and the
+/// if= condition of access_log; and the format of log_format.
+fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
+    for d in block {
+        let a = &d.args;
+        let args: Vec<&str> = match d.name.as_str() {
+            "set" => a.get(1).into_iter().map(String::as_str).collect(),
+            "map" | "split_clients" | "return" | "pass" | "limit_conn_zone" | "hash" | "proxy_pass" | "ssl_certificate"
+            | "ssl_certificate_key" | "proxy_ssl_certificate" | "proxy_ssl_certificate_key" | "proxy_ssl_name"
+            | "proxy_upload_rate" | "proxy_download_rate" => a.first().into_iter().map(String::as_str).collect(),
+            "proxy_bind" => a.first().filter(|v| *v != "off").into_iter().map(String::as_str).collect(),
+            "geo" if a.len() == 2 => {
+                // The source is a variable name after "$", as ngx_stream_geo_block takes it.
+                if let Some(name) = a[0].strip_prefix('$') { out.push((name, &d.at)); }
+                Vec::new()
+            }
+            "access_log" if a.first().is_some_and(|p| p != "off") => {
+                let cond = a.iter().skip(2).filter_map(|v| v.strip_prefix("if="));
+                std::iter::once(a[0].as_str()).chain(cond).collect()
+            }
+            "log_format" => a.iter().skip(1).filter(|v| !v.starts_with("escape=")).map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for arg in args { script_variables(arg, &d.at, out); }
+        match (d.name.as_str(), &d.block) {
+            ("map", Some(entries)) => {
+                for e in entries.iter().filter(|e| !matches!(e.name.as_str(), "hostnames" | "volatile" | "include")) {
+                    if let Some(v) = e.args.first() { script_variables(v, &e.at, out); }
+                }
+            }
+            (name, Some(inner)) if !DATA_BLOCKS.contains(&name) => stream_used(inner, out),
+            _ => {}
+        }
+    }
+}
+
+/// The variable names in a value, as ngx_stream_script_compile reads them: "$" and then a name of
+/// letters, digits and "_", or one in braces; "$1" to "$9" are captures, not variables.
+fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a str)>) {
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'$' { i += 1; continue; }
+        i += 1;
+        if b.get(i).is_some_and(|c| (b'1'..=b'9').contains(c)) { i += 1; continue; }
+        let bracket = b.get(i) == Some(&b'{');
+        if bracket { i += 1; }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+        if i > start { out.push((&value[start..i], at)); }
+        if bracket && b.get(i) == Some(&b'}') { i += 1; }
+    }
 }
 
 /// Where the directives in the block of `name` are, for a block at `ctx`, as nginx 1.30.6 sets
@@ -1171,7 +1305,7 @@ impl Builder<'_> {
     fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
         let mut logs: Option<Vec<Arc<AccessLog>>> = None;
         let mut errors: Option<Vec<(Arc<crate::log::Log>, usize)>> = None;
-        let (mut headers, mut trailers): (Option<Vec<(String, Template, bool)>>, Option<Vec<_>>) = (None, None);
+        let (mut headers, mut trailers): (Option<Vec<(String, Template, bool, Written)>>, Option<Vec<_>>) = (None, None);
         let mut pages: Option<Vec<ErrorPage>> = None;
         let mut certs: [Option<Vec<PathBuf>>; 2] = [None, None];
         let mut commands: Option<Vec<(String, String)>> = None;
@@ -1243,8 +1377,8 @@ impl Builder<'_> {
                 }
                 "open_log_file_cache" => level.log_cache = log_cache(&d.args).map_err(at)?,
                 "access_log" => logs.get_or_insert_default().extend(self.access_log(&d.args, &d.at).map_err(at)?),
-                "add_header" => headers.get_or_insert_default().push(add_header(&d.args).map_err(at)?),
-                "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args).map_err(at)?),
+                "add_header" => headers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
+                "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
                 "add_header_inherit" | "add_trailer_inherit" => {
                     const VALUES: [(&str, Inherit); 3] = [("on", Inherit::On), ("off", Inherit::Off), ("merge", Inherit::Merge)];
                     let value = VALUES.iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"{}\" directive, it must be \"on\", \"off\" or \"merge\"", d.args[0], d.name)))?.1;
@@ -1948,6 +2082,168 @@ fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
+/// Finds each prefix location whose `proxy_pass` has a URI part that disagrees with it about the
+/// trailing slash. nginx replaces the part of the request URI that matched the location with
+/// that URI, so `location /a/ { proxy_pass http://b/c; }` sends `/a/x` as `/cx`, and
+/// `location /a { proxy_pass http://b/c/; }` sends `/a/x` as `/c//x`. Exact, regex and named
+/// locations, `if` and `limit_except` are left out: there nginx does not replace, or refuses a
+/// URI part. So are a `proxy_pass` with variables and a location that rewrites the URI.
+fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
+    fn uri(pass: &str) -> Option<&str> {
+        let lower = pass.to_ascii_lowercase();
+        let rest = &pass[["http://", "https://"].iter().find(|s| lower.starts_with(*s))?.len()..];
+        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("unix:") { return rest[5..].find(':').map(|i| &rest[5 + i + 1..]) }
+        rest.find('/').map(|i| &rest[i..])
+    }
+    fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            walk(inner, out);
+            if d.name != "location" || inner.iter().any(|e| e.name == "rewrite") { continue }
+            let loc = match d.args.as_slice() {
+                [m, l] if m == "^~" => l.as_str(),
+                [l] if l.starts_with("^~") => &l[2..],
+                [l] if !l.starts_with(['=', '~', '@']) => l.as_str(),
+                _ => continue,
+            };
+            let Some(pass) = inner.iter().find(|e| e.name == "proxy_pass" && e.args.len() == 1 && !e.args[0].contains('$')) else { continue };
+            let Some(to) = uri(&pass.args[0]).filter(|u| !u.is_empty()) else { continue };
+            let (request, sent) = match (loc.ends_with('/'), to.ends_with('/')) {
+                (true, false) => (format!("{loc}x"), format!("{to}x")),
+                (false, true) => (format!("{loc}/x"), format!("{to}/x")),
+                _ => continue,
+            };
+            out.push((pass.at.clone(), format!("\"proxy_pass {}\" in location \"{loc}\" of {} sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash", pass.args[0], d.at)));
+        }
+    }
+    let mut out = Vec::new();
+    walk(block, &mut out);
+    out
+}
+
+/// The regexes that always match a URI, as each one starts with "/".
+const CATCH_ALL: [&str; 13] = ["", ".", "/", "^", "^/", ".*", "^.*", ".*$", "^.*$", "(.*)", "^(.*)$", "^/.*", "^/(.*)"];
+
+/// Finds where nginx's order of picking a location surprises: a regex location that answers a
+/// URI under a prefix location without `^~` (the first regex that matches wins over the longest
+/// prefix), and a regex location that an earlier one always answers before it. Only the locations
+/// at a server's own level are compared, and a prefix with nested locations or `location /` is
+/// left out. Each warning on a prefix names a URI checked against the real regexes.
+fn location_order(block: &[Directive]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for server in block.iter().filter(|d| d.name == "server") {
+        let locations: Vec<(&Directive, Match, String)> = server.block.iter().flatten().filter(|d| d.name == "location")
+            .filter_map(|d| location(&d.args).ok().map(|(kind, path)| (d, kind, path))).collect();
+        let regexes: Vec<(&Directive, &regex::bytes::Regex, &String)> = locations.iter()
+            .filter_map(|(d, kind, path)| if let Match::Regex(re) = kind { Some((*d, re, path)) } else { None }).collect();
+        let name = |d: &Directive| d.args.join(" ");
+        for (i, (b, _, path)) in regexes.iter().enumerate() {
+            let caseless = b.args[0] == "~*";
+            let earlier = regexes[..i].iter().find(|(a, _, p)| CATCH_ALL.contains(&p.as_str()) || *p == *path && (a.args[0] == "~*" || !caseless));
+            if let Some((a, _, p)) = earlier {
+                let what = if CATCH_ALL.contains(&p.as_str()) { "every URI" } else { "every URI it matches" };
+                out.push((b.at.clone(), format!("location \"{}\" is never used: location \"{}\" of {} before it matches {what}", name(b), name(a), a.at)));
+            }
+        }
+        for (d, kind, path) in &locations {
+            if !matches!(kind, Match::Prefix) || path == "/" || d.block.iter().flatten().any(|d| d.name == "location") { continue }
+            let longest = |uri: &str| locations.iter().filter(|(_, k, p)| matches!(k, Match::Prefix | Match::NoRegex) && uri.starts_with(p.as_str())).map(|(_, _, p)| p.len()).max();
+            let exact = |uri: &str| locations.iter().any(|(_, k, p)| matches!(k, Match::Exact) && p == uri);
+            let found = regexes.iter().find_map(|(_, _, p)| {
+                let s = regex_sample(p);
+                [format!("{path}a{s}"), format!("{path}{s}"), s.clone(), path.clone()].into_iter().find(|u| {
+                    u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c))
+                        && longest(u) == Some(path.len()) && !exact(u) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes()))
+                })
+            });
+            if let Some(uri) = found {
+                let (r, _, _) = regexes.iter().find(|(_, re, _)| re.is_match(uri.as_bytes())).unwrap();
+                out.push((d.at.clone(), format!("location \"{}\" of {} answers \"{uri}\" instead of location \"{path}\": nginx tries the regexes before a prefix without \"^~\"", name(r), r.at)));
+            }
+        }
+    }
+    out
+}
+
+/// A string that a regex is likely to match, taking the first branch of each alternation and
+/// each repeated item once. It is a guess: the caller checks it against the regex.
+fn regex_sample(p: &str) -> String {
+    let (mut out, mut chars, mut skip, mut depth) = (String::new(), p.chars().peekable(), 0usize, 0usize);
+    while let Some(c) = chars.next() {
+        if skip > 0 {
+            match c {
+                '\\' => { chars.next(); }
+                '(' => skip += 1,
+                ')' => { skip -= 1; if skip == 0 { depth -= 1 } }
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '^' | '$' | '*' | '+' | '?' => {}
+            '{' => { for c in chars.by_ref() { if c == '}' { break } } }
+            '(' => {
+                depth += 1;
+                if chars.peek() == Some(&'?') {
+                    chars.next();
+                    if let Some('<' | 'P' | '\'') = chars.next() { for c in chars.by_ref() { if c == '>' || c == '\'' { break } } }
+                }
+            }
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth > 0 => skip = 1,
+            '|' => break,
+            '.' => out.push('a'),
+            '[' => {
+                let mut first = None;
+                if chars.peek() == Some(&'^') { chars.next(); first = Some('a') }
+                let mut start = true;
+                while let Some(c) = chars.next() {
+                    if c == ']' && !start { break }
+                    start = false;
+                    let c = if c == '\\' { chars.next().unwrap_or('a') } else { c };
+                    first.get_or_insert(c);
+                }
+                out.push(first.unwrap_or('a'));
+            }
+            '\\' => match chars.next() {
+                Some('d') => out.push('0'),
+                Some('w') => out.push('a'),
+                Some('s' | 'b' | 'B' | 'A' | 'z' | 'Z') | None => {}
+                Some(c) => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Finds each `if` in a location with `try_files` that can let the request go on in the `if`'s
+/// own configuration: nginx's try_files module has no merge, so when the `if` matches, the
+/// request is served without the location's `try_files`. An `if` with a `return`, or a `rewrite`
+/// that ends with `last`, `redirect` or `permanent` or redirects to a URL, is left alone.
+fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
+    fn leaves(d: &Directive) -> bool {
+        d.name == "return" || d.name == "rewrite" && d.args.len() >= 2
+            && (matches!(d.args.last().map(String::as_str), Some("last" | "redirect" | "permanent"))
+                || ["http://", "https://", "$scheme"].iter().any(|p| d.args[1].starts_with(p)))
+    }
+    fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            let try_files = inner.iter().find(|d| d.name == "try_files").filter(|_| d.name == "location");
+            if let Some(t) = try_files {
+                for i in inner.iter().filter(|d| d.name == "if" && !d.block.iter().flatten().any(leaves)) {
+                    out.push((i.at.clone(), format!("\"try_files\" of {} is not run when the \"if\" matches", t.at)));
+                }
+            }
+            walk(inner, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(block, &mut out);
+    out
+}
+
 fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -2195,10 +2491,10 @@ fn inherited<T>(how: Inherit, around: Vec<T>, own: Option<Vec<T>>) -> Vec<T> {
     }
 }
 
-fn add_header(args: &[String]) -> Result<(String, Template, bool), String> {
+fn add_header(args: &[String], at: &str) -> Result<(String, Template, bool, Written), String> {
     if let Some(a) = args.get(2).filter(|a| *a != "always") { return Err(format!("invalid parameter \"{a}\"")); }
     let always = args.len() > 2;
-    Ok((args[0].clone(), Template::parse(&args[1])?, always))
+    Ok((args[0].clone(), Template::parse(&args[1])?, always, Written { value: args[1].clone(), at: at.to_string() }))
 }
 
 fn error_page(args: &[String]) -> Result<ErrorPage, String> {
@@ -2602,6 +2898,66 @@ mod tests {
         assert!(dropped("http { add_header X-A a; server { add_header_inherit off; add_header X-B b; } }").is_empty());
         assert_eq!(dropped("http { add_header_inherit merge;\nadd_header X-A a; server { location / {\nadd_header_inherit on; add_header X-B b; } } }"), [warning("add_header", "X-A", "2", "3")]);
         assert!(dropped("http { add_header X-A a; server { add_trailer_inherit merge; add_header X-B b; } }").len() == 1);
+    }
+
+    #[test]
+    fn proxy_pass_slash_mismatches() {
+        let found = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+        let warning = |pass: &str, loc: &str, request: &str, sent: &str| (String::from("t.conf:3"), format!("\"proxy_pass {pass}\" in location \"{loc}\" of t.conf:2 sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash"));
+        assert_eq!(found("location /api/ {\nproxy_pass http://127.0.0.1:8081/v1;\n}"), [warning("http://127.0.0.1:8081/v1", "/api/", "/api/x", "/v1x")]);
+        assert_eq!(found("location /api {\nproxy_pass http://127.0.0.1:8081/;\n}"), [warning("http://127.0.0.1:8081/", "/api", "/api/x", "//x")]);
+        assert_eq!(found("location ^~ /api {\nproxy_pass http://127.0.0.1:8081/v1/;\n}"), [warning("http://127.0.0.1:8081/v1/", "/api", "/api/x", "/v1//x")]);
+        assert_eq!(found("location / {\nproxy_pass http://unix:/tmp/s.sock:/v1;\n}"), [warning("http://unix:/tmp/s.sock:/v1", "/", "/x", "/v1x")]);
+        assert_eq!(found("location / { location /api/ {\nproxy_pass https://b/v1;\n} }").len(), 1);
+        // no URI part, slashes that agree, exact and regex locations, variables and rewrites
+        for text in ["location /api/ { proxy_pass http://b; }", "location /api/ { proxy_pass http://b/; }", "location /api { proxy_pass http://b/v1; }",
+            "location = /api { proxy_pass http://b/v1/; }", "location ~ ^/api { proxy_pass http://b; }", "location /api { proxy_pass http://unix:/tmp/s.sock; }",
+            "location /api/ { proxy_pass http://b/v1$request_uri; }", "location /api/ { rewrite ^ /x break; proxy_pass http://b/v1; }"] {
+            assert!(found(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn location_order_traps() {
+        let warned = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+        let at = |line: u32| format!("t.conf:{line}");
+        assert_eq!(warned("location /static/ { }\nlocation ~ \\.(js|css)$ { }"),
+            [(at(2), "location \"~ \\.(js|css)$\" of t.conf:3 answers \"/static/a.js\" instead of location \"/static/\": nginx tries the regexes before a prefix without \"^~\"".to_string())]);
+        assert!(warned("location ~ ^/api/v2 { }\nlocation /api/ { }")[0].1.contains(" answers \"/api/v2\" "));
+        assert_eq!(warned("location ~* \\.png$ { }\nlocation /images/ { }").len(), 1);
+        assert_eq!(warned("location ~ \\.php$ { }\nlocation ~ \\.php$ { }"),
+            [(at(3), "location \"~ \\.php$\" is never used: location \"~ \\.php$\" of t.conf:2 before it matches every URI it matches".to_string())]);
+        assert_eq!(warned("location ~ . { }\nlocation ~ \\.js$ { }"),
+            [(at(3), "location \"~ \\.js$\" is never used: location \"~ .\" of t.conf:2 before it matches every URI".to_string())]);
+        assert_eq!(warned("location ~* \\.JPG$ { }\nlocation ~ \\.JPG$ { }").len(), 1);
+        // ^~, an unrelated regex, a longer ^~ prefix, location /, nested locations, ~ before ~*
+        assert!(warned("location ^~ /static/ { }\nlocation ~ \\.js$ { }").is_empty());
+        assert!(warned("location /static/ { }\nlocation ~ ^/api/ { }").is_empty());
+        assert!(warned("location /static/ { }\nlocation ^~ /static/a { }\nlocation ~ ^/static/a { }").is_empty());
+        assert!(warned("location / { }\nlocation ~ \\.php$ { }").is_empty());
+        assert!(warned("location /a/ { location ~ \\.js$ { } }\nlocation ~ \\.css$ { }").is_empty());
+        assert!(warned("location ~ \\.JPG$ { }\nlocation ~* \\.JPG$ { }").is_empty());
+        assert!(warned("location ~ \\.js$ { }\nlocation ~ \\.css$ { }").is_empty());
+        assert_eq!(regex_sample("^/(?<x>a|b)[0-9]+\\.(js|css)$"), "/a0.js");
+        // only "twinx check" says it
+        assert!(build_text("http { server { location /s/ { } location ~ \\.js$ { } } }").unwrap().conflicts.is_empty());
+    }
+
+    #[test]
+    fn try_files_skipped_by_if() {
+        let warned = |text: &str| crate::config::analysis(|| build_text(text).unwrap().conflicts).0;
+        let warning = |tf: &str, at: &str| (format!("t.conf:{at}"), format!("\"try_files\" of t.conf:{tf} is not run when the \"if\" matches"));
+        assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) {\nset $x 1;\n} } } }"), [warning("2", "3")]);
+        assert_eq!(warned("http { server { location / {\nif ($arg_a) { add_header X-A a; }\ntry_files $uri /f;\n}\nlocation /b { location /b/c {\ntry_files $uri /f;\nif ($arg_b) { rewrite ^ /x break; } } } } }"),
+            [warning("3", "2"), warning("6", "7")]);
+        assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) { rewrite ^/a /x; } } } }"), [warning("2", "3")]);
+        // the if leaves, there is no try_files, or the try_files is in another level
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { return 404; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ /x last; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ /x redirect; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ http://a/; } } } }").is_empty());
+        assert!(warned("http { server { location / { if ($arg_a) { set $x 1; } } } }").is_empty());
+        assert!(warned("http { server { try_files $uri /f; if ($arg_a) { set $x 1; } location / { if ($arg_a) { set $x 1; } } } }").is_empty());
     }
 
     #[test]
@@ -3615,6 +3971,22 @@ mod tests {
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn analysis_checks_the_variables_stream_uses() {
+        let read = |text: &str| analyzed(text).0.map(|_| ());
+        // Those nginx has in stream, and those stream defines anywhere in it, are known.
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn \"$remote_addr ${ssl_preread_server_name}\";\n}\n}"), Ok(()));
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_pass $m;\n}\nmap $remote_addr $m { default 127.0.0.1:1; }\n}"), Ok(()));
+        assert_eq!(read("events { }\nstream {\nmap $remote_addr $n { ~(?<oct>\\d+) $oct; }\nserver {\nlisten 1;\nset $s $n;\nreturn \"$s$1\";\n}\n}"), Ok(()));
+        // An http-only variable and an unknown one are refused, as nginx refuses them.
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn $request_uri;\n}\n}"), Err("unknown \"request_uri\" variable in t.conf:5".into()));
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn ${nope}x;\n}\n}"), Err("unknown \"nope\" variable in t.conf:5".into()));
+        assert_eq!(read("events { }\nstream {\nmap $nope $m { default 1; }\n}"), Err("unknown \"nope\" variable in t.conf:3".into()));
+        // A directive that takes a plain string is left alone, and mail has no variables.
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_ssl_ciphers $nope;\n}\n}"), Ok(()));
+        assert_eq!(read("events { }\nmail {\nserver {\nlisten 1;\nprotocol smtp;\nauth_http_header X-V $nope;\n}\n}"), Ok(()));
     }
 
     #[test]

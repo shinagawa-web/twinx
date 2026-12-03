@@ -1,0 +1,888 @@
+#!/usr/bin/perl
+
+# An extra test for twinx, not part of nginx-tests: "twinx explain" against
+# nginx. Written by scripts/twinx-explain-t.py; do not edit by hand.
+# Each case is a configuration and a request. Every server adds the header
+# "X-S: sN" and every location returns "lN", so on nginx the answer to the
+# request shows which server and location took it. On twinx each case runs
+# "twinx explain" and maps the FILE:LINE it names to the tag on that line.
+# Both are compared with the tags the case expects, column by column.
+# Checked against nginx 1.30.6.
+
+###############################################################################
+
+use warnings;
+use strict;
+
+use Test::More;
+
+BEGIN { use FindBin; chdir($FindBin::Bin); }
+
+use lib 'lib';
+use Test::Nginx;
+
+###############################################################################
+
+select STDERR; $| = 1;
+select STDOUT; $| = 1;
+
+my @columns = qw/server location/;
+
+# each: a name, the port, the Host header, the URI, the expected value of
+# each column, and the http block's contents
+
+my @cases = (
+	['server: exact name', '8080', 'a.example', '/', {server => 's1', location => 'l1'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: exact name, other case', '8080', 'A.Example', '/', {server => 's1', location => 'l1'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: exact name, trailing dot', '8080', 'a.example.', '/', {server => 's1', location => 'l1'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: wildcard in front', '8080', 'x.w.example', '/', {server => 's2', location => 'l2'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: wildcard at the back', '8080', 'www.b.org', '/', {server => 's3', location => 'l3'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: exact before wildcard', '8080', 'a.w.example', '/', {server => 's3', location => 'l3'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: front wildcard before back', '8080', 'www.b.w.example', '/', {server => 's2', location => 'l2'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: regex', '8080', 'r12.example', '/', {server => 's4', location => 'l4'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: no match, first is default', '8080', 'none.example', '/', {server => 's1', location => 'l1'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: port', '8081', 'a.example', '/', {server => 's5', location => 'l5'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['server: no match, default_server', '8081', 'r12.example', '/', {server => 's6', location => 'l6'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+    }
+    server { add_header X-S s2 always; # s2
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name *.w.example;
+        location / { return 200 "l2"; # l2
+        }
+    }
+    server { add_header X-S s3 always; # s3
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name www.b.* a.w.example;
+        location / { return 200 "l3"; # l3
+        }
+    }
+    server { add_header X-S s4 always; # s4
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name ~^r\d+\.example$;
+        location / { return 200 "l4"; # l4
+        }
+    }
+    server { add_header X-S s5 always; # s5
+        listen 127.0.0.1:%%PORT_8081%%;
+        server_name a.example;
+        location / { return 200 "l5"; # l5
+        }
+    }
+    server { add_header X-S s6 always; # s6
+        listen 127.0.0.1:%%PORT_8081%% default_server;
+        server_name other.example;
+        location / { return 200 "l6"; # l6
+        }
+    }
+END
+	['location: prefix /', '8080', 'a.example', '/a', {server => 's1', location => 'l1'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: exact', '8080', 'a.example', '/x', {server => 's1', location => 'l2'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: exact, not longer', '8080', 'a.example', '/x/', {server => 's1', location => 'l1'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: longest prefix', '8080', 'a.example', '/p/a', {server => 's1', location => 'l3'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: longest prefix, deeper', '8080', 'a.example', '/p/q/a', {server => 's1', location => 'l4'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: ^~ stops regexes', '8080', 'a.example', '/n/a.txt', {server => 's1', location => 'l5'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: regex before prefix', '8080', 'a.example', '/p/a.txt', {server => 's1', location => 'l6'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: first matching regex', '8080', 'a.example', '/p/a.TXT', {server => 's1', location => 'l7'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: nested regex', '8080', 'a.example', '/o/a.php', {server => 's1', location => 'l9'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: nested, outer prefix', '8080', 'a.example', '/o/a', {server => 's1', location => 'l8'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: nested regex, outside', '8080', 'a.example', '/y/a.php', {server => 's1', location => 'l1'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: normalized URI', '8080', 'a.example', '/%70/./q//a', {server => 's1', location => 'l4'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: normalized dot-dot', '8080', 'a.example', '/p/../x', {server => 's1', location => 'l2'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / { return 200 "l1"; # l1
+        }
+        location = /x { return 200 "l2"; # l2
+        }
+        location /p/ { return 200 "l3"; # l3
+        }
+        location /p/q/ { return 200 "l4"; # l4
+        }
+        location ^~ /n/ { return 200 "l5"; # l5
+        }
+        location ~ \.txt$ { return 200 "l6"; # l6
+        }
+        location ~* \.TXT$ { return 200 "l7"; # l7
+        }
+        location /o/ { return 200 "l8"; # l8
+            location ~ \.php$ { return 200 "l9"; # l9
+            }
+        }
+    }
+END
+	['location: none', '8080', 'a.example', '/y', {server => 's1', location => 'none'},
+		<<'END'],
+    server { add_header X-S s1 always; # s1
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location = /x { return 200 "l1"; # l1
+        }
+    }
+END
+);
+
+my $t = Test::Nginx->new()->has(qw/http rewrite/)->plan(@cases * @columns);
+
+my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
+
+my %right = map { $_ => 0 } @columns;
+
+for my $case (@cases) {
+	my ($name, $port, $host, $uri, $expected, $conf) = @$case;
+	$t->stop() unless $twinx;
+	$t->write_file_expand('nginx.conf', conf($conf));
+	my %got;
+	if ($twinx) {
+		%got = twinx_explain($t, $port, $host, $uri);
+	} else {
+		eval { $t->run(); };
+		%got = nginx_answer($port, $host, $uri);
+	}
+	for my $c (@columns) {
+		$right{$c}++ if is($got{$c}, $expected->{$c}, "$c, $name");
+	}
+}
+
+note("$_: $right{$_} of " . scalar(@cases)) for @columns;
+
+# Test::Nginx's own checks at exit (no alerts) read the log of a server it
+# started: on twinx, start it once on the last case's configuration
+
+eval { $t->run(); } if $twinx;
+
+###############################################################################
+
+sub conf {
+	my ($conf) = @_;
+	return <<'END' . $conf . "}\n";
+
+%%TEST_GLOBALS%%
+
+daemon off;
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+END
+}
+
+# READERS: each column's value on nginx, from the answer to the request
+
+sub nginx_answer {
+	my ($port, $host, $uri) = @_;
+	my $r = http(<<"EOF", PeerAddr => '127.0.0.1:' . port($port));
+GET $uri HTTP/1.0
+Host: $host
+
+EOF
+	return (server => 'no answer', location => 'no answer')
+		unless defined $r && $r =~ /^(.*?)\x0d\x0a\x0d\x0a(.*)$/s;
+	my ($head, $body) = ($1, $2);
+	my ($server) = $head =~ /^X-S: (\S+)/mi;
+	return (
+		server => $server // 'none',
+		location => $body =~ /^(l\d+)$/ ? $1 : 'none',
+	);
+}
+
+# READERS: each column's value on twinx, from "twinx explain": the tag on the
+# line each of its lines names
+
+sub twinx_explain {
+	my ($t, $port, $host, $uri) = @_;
+	my $d = $t->testdir();
+	my $url = 'http://127.0.0.1:' . port($port) . $uri;
+	my $out = `cd $d && $Test::Nginx::NGINX explain $d/nginx.conf GET '$url' -H 'Host: $host' 2>&1`;
+	my @lines = split /\n/, $t->read_file('nginx.conf');
+	my %got = (server => "explain: $out", location => "explain: $out");
+	for my $c (qw/server location/) {
+		if ($out =~ /^$c none$/m) {
+			$got{$c} = 'none';
+		} elsif ($out =~ /^$c \S*:(\d+)\b/m) {
+			my $line = $lines[$1 - 1] // '';
+			$got{$c} = $line =~ /# (\w+)$/ ? $1 : "line $1 has no tag";
+		}
+	}
+	return %got;
+}
+
+###############################################################################

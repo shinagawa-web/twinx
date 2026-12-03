@@ -26,7 +26,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http proxy rewrite gzip upstream_keepalive/)
-	->plan(3538);
+	->plan(3573);
 
 # the files the directives under test read
 $t->write_file('empty.conf', '');
@@ -62,6 +62,9 @@ SM49BAMCA0cAMEQCIHNd5bG/RIUtihqdZ3Qe5OAL2T0L2j4HU5y0upFf0DRlAiBh
 OlbSjxDzIDvcooHV7j0oO/AUrpIYd2pqCX0Wt+C9CA==
 -----END X509 CRL-----
 ');
+$t->write_file('country.dat', pack('H*', '01000000ffff02000000ffff03000020000004000000ffff05000000ffff06000000ffff07000000ffff08000000ffff09000000ffff0a000000ffff0b000000ffff0c000000ffff0d000000ffff0e000000ffff0f000000ffff10000000ffff11000000ffff12000000ffff13000000ffff14000000ffff15000000ffff16000000ffff17000000ffff18000000ffff19000000ffff1a000000ffff1b000000ffff1c000000ffff1d000000ffff1e000000ffff1f000000ffffb9ffff00ffff21000000ffff22000000ffff23000000ffff24000000ffff25000000ffff26000000ffff27000000ffff28000000ffff29000000ffff2a000000ffff2b000000ffff2c000000ffff00ffff2d00002e000000ffff2f000000ffff30000000ffff31000000ffff00ffff32000000ffff33000034000000ffff00ffff35000000ffff36000037000000ffff00ffff38000000ffff39000000ffff3a00003b000000ffff3c000000ffff3d000000ffff3e000000ffff3f000000ffff40000000ffff41000000ffff42000000ffff43000000ffff44000000ffff45000000ffff46000000ffff47000000ffff48000000ffff49000000ffff4a000000ffff4b000000ffff4c000000ffff4d000000ffff4e000000ffff4f000000ffff50000000ffff51000000ffff52000000ffff53000000ffff54000000ffff55000000ffff56000000ffff57000000ffff58000000ffff59000000ffff5a000000ffff5b000000ffff5c000000ffff5d000000ffff5e000000ffff5f000000ffff60000000ffff61000000ffff62000000ffff63000000ffff64000000ffff65000000ffff66000000ffff67000000ffff68000000ffff69000000ffff6a000000ffff6b000000ffff6c000000ffff6d000000ffff6e000000ffff6f000000ffff70000000ffff71000000ffff72000000ffff73000000ffff74000000ffff75000000ffff76000000ffff77000000ffff78000000ffff79000000ffff7a000000ffff7b000000ffff7c000000ffff7d000000ffff7e000000ffff7f000000ffff80000000ffff81000000ffff82000000ffff83000000ffff84000000ffff85000000ffff86000000ffff87000000ffff88000000ffff89000000ffff8a000000ffff8b000000ffff8c000000ffff8d000000ffff8e000000ffff8f000000ffff90000000ffff91000000ffff92000000ffff93000000ffff94000000ffff95000000ffff96000000ffff97000000ffff98000000ffff99000000ffff9a000000ffff9b000000ffff9c000000ffffe1ffff00ffff000000ffffff0c'));
+$t->write_file('city.dat', pack('H*', '0100002000000200002000000300002000000400002000002000000500000600002000002000000700000800002000000900002000000a00002000000b00002000000c00002000000d00002000000e00002000000f00002000001000002000001100002000001200002000001300002000001400002000001500002000001600002000001700002000001800002000001900002000001a00002000001b00002000001c00002000001d00002000001e00002000001f00002000002000002100002ab93438004d6f73636f7709393033340027f923ca3421000000ffffff02200000'));
+$t->write_file('org.dat', pack('H*', '0100000020000000020000002000000003000000200000000400000020000000200000000500000006000000200000002000000007000000080000002000000009000000200000000a000000200000000b000000200000000c000000200000000d000000200000000e000000200000000f0000002000000010000000200000001100000020000000120000002000000013000000200000001400000020000000150000002000000016000000200000001700000020000000180000002000000019000000200000001a000000200000001b000000200000001c000000200000001d000000200000001e000000200000001f0000002000000020000000210000002a4e67696e7800ffffff05200000'));
 
 ###############################################################################
 
@@ -419,6 +422,9 @@ my @cases = (
 		'accepted', '',
 	'client_body_in_single_buffer in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { client_body_in_single_buffer on; } } }',
+		'accepted', '',
+	'client_body_temp_path in Http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% client_body_temp_path client_temp2 1 2; server { listen 127.0.0.1:8080; } }',
 		'accepted', '',
 	'client_body_temp_path in HttpServer',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; client_body_temp_path client_temp2 1 2; } }',
@@ -1053,6 +1059,9 @@ my @cases = (
 	'fastcgi_temp_file_write_size in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { fastcgi_temp_file_write_size 16k; } } }',
 		'accepted', '',
+	'fastcgi_temp_path in Http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% fastcgi_temp_path 1; server { listen 127.0.0.1:8080; } }',
+		'accepted', '',
 	'fastcgi_temp_path in HttpServer',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; fastcgi_temp_path 1; } }',
 		'accepted', '',
@@ -1067,6 +1076,27 @@ my @cases = (
 		'accepted', '',
 	'geo in Stream',
 		'events { } stream { geo $g { default 0; } server { listen 127.0.0.1:8090; return x; } }',
+		'accepted', '',
+	'geoip_city in Http',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_city city.dat; server { listen 127.0.0.1:8080; } }',
+		'accepted', '',
+	'geoip_city in Stream',
+		'load_module /usr/lib/nginx/modules/ngx_stream_geoip_module.so; events { } stream { geoip_city city.dat; server { listen 127.0.0.1:8090; return x; } }',
+		'accepted', '',
+	'geoip_country in Http',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_country country.dat; server { listen 127.0.0.1:8080; } }',
+		'accepted', '',
+	'geoip_country in Stream',
+		'load_module /usr/lib/nginx/modules/ngx_stream_geoip_module.so; events { } stream { geoip_country country.dat; server { listen 127.0.0.1:8090; return x; } }',
+		'accepted', '',
+	'geoip_org in Http',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_org org.dat; server { listen 127.0.0.1:8080; } }',
+		'accepted', '',
+	'geoip_org in Stream',
+		'load_module /usr/lib/nginx/modules/ngx_stream_geoip_module.so; events { } stream { geoip_org org.dat; server { listen 127.0.0.1:8090; return x; } }',
+		'accepted', '',
+	'geoip_proxy in Http',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_proxy 127.0.0.1; server { listen 127.0.0.1:8080; } }',
 		'accepted', '',
 	'geoip_proxy_recursive in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_proxy_recursive on; server { listen 127.0.0.1:8080; } }',
@@ -1955,6 +1985,9 @@ my @cases = (
 		'accepted', '',
 	'log_format in Http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% log_format f $uri; server { listen 127.0.0.1:8080; } }',
+		'accepted', '',
+	'log_format in Stream',
+		'events { } stream { log_format f $remote_addr; server { listen 127.0.0.1:8090; return x; } }',
 		'accepted', '',
 	'log_not_found in Http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% log_not_found on; server { listen 127.0.0.1:8080; } }',
@@ -3057,6 +3090,12 @@ my @cases = (
 	'proxy_ssl_name in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { proxy_ssl_name $host; } } }',
 		'accepted', '',
+	'proxy_ssl_name in Stream',
+		'events { } stream { proxy_ssl_name localhost; server { listen 127.0.0.1:8090; return x; } }',
+		'accepted', '',
+	'proxy_ssl_name in StreamServer',
+		'events { } stream { server { listen 127.0.0.1:8090; return x; proxy_ssl_name localhost; } }',
+		'accepted', '',
 	'proxy_ssl_password_file in Http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% proxy_ssl_password_file password; server { listen 127.0.0.1:8080; } }',
 		'accepted', '',
@@ -3188,6 +3227,9 @@ my @cases = (
 		'accepted', '',
 	'proxy_temp_file_write_size in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { proxy_temp_file_write_size 16k; } } }',
+		'accepted', '',
+	'proxy_temp_path in Http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% proxy_temp_path proxy_temp2 1 2; server { listen 127.0.0.1:8080; } }',
 		'accepted', '',
 	'proxy_temp_path in HttpServer',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; proxy_temp_path proxy_temp2 1 2; } }',
@@ -3413,6 +3455,9 @@ my @cases = (
 		'accepted', '',
 	'rewrite_log in HttpLocationIf',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { if ($uri) { rewrite_log on; } } } }',
+		'accepted', '',
+	'root in Http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% root html; server { listen 127.0.0.1:8080; } }',
 		'accepted', '',
 	'root in HttpServer',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; root html; } }',
@@ -3810,6 +3855,9 @@ my @cases = (
 	'scgi_temp_file_write_size in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { scgi_temp_file_write_size 16k; } } }',
 		'accepted', '',
+	'scgi_temp_path in Http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% scgi_temp_path 1; server { listen 127.0.0.1:8080; } }',
+		'accepted', '',
 	'scgi_temp_path in HttpServer',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; scgi_temp_path 1; } }',
 		'accepted', '',
@@ -3882,8 +3930,17 @@ my @cases = (
 	'sendfile_max_chunk in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { sendfile_max_chunk 2m; } } }',
 		'accepted', '',
+	'server in Http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8082; } server { listen 127.0.0.1:8080; } }',
+		'accepted', '',
 	'server in HttpUpstream',
 		'events { } http { %%TEST_GLOBALS_HTTP%% upstream u { server 127.0.0.1:8081; server 127.0.0.1:8082; } server { listen 127.0.0.1:8080; } }',
+		'accepted', '',
+	'server in Mail',
+		'events { } mail { server { listen 127.0.0.1:8026; protocol imap; auth_http 127.0.0.1:8081; } server { listen 127.0.0.1:8025; protocol imap; auth_http 127.0.0.1:8081; } }',
+		'accepted', '',
+	'server in Stream',
+		'events { } stream { server { listen 127.0.0.1:8092; return x; } server { listen 127.0.0.1:8090; return x; } }',
 		'accepted', '',
 	'server in StreamUpstream',
 		'events { } stream { upstream us { server 127.0.0.1:8091; server 127.0.0.1:8082; } server { listen 127.0.0.1:8090; proxy_pass us; } }',
@@ -4286,6 +4343,9 @@ my @cases = (
 		'accepted', '',
 	'ssl_ech_file in StreamServer',
 		'events { } stream { server { listen 127.0.0.1:8090; return x; ssl_ech_file 1; } }',
+		'accepted', '',
+	'ssl_engine in Main',
+		'ssl_engine dynamic; events { }',
 		'accepted', '',
 	'ssl_handshake_timeout in Stream',
 		'events { } stream { ssl_handshake_timeout 1; server { listen 127.0.0.1:8090; return x; } }',
@@ -5354,6 +5414,9 @@ my @cases = (
 		'accepted', '',
 	'uwsgi_temp_file_write_size in HttpLocation',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { uwsgi_temp_file_write_size 16k; } } }',
+		'accepted', '',
+	'uwsgi_temp_path in Http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% uwsgi_temp_path 1; server { listen 127.0.0.1:8080; } }',
 		'accepted', '',
 	'uwsgi_temp_path in HttpServer',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; uwsgi_temp_path 1; } }',
@@ -6441,6 +6504,42 @@ my @cases = (
 	'geo with too many arguments',
 		'events { } http { %%TEST_GLOBALS_HTTP%% geo $g $g $g { default 0; } server { listen 127.0.0.1:8080; } }',
 		'refused', 'invalid number of arguments in "geo" directive',
+	'geoip_city in HttpServer',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; geoip_city city.dat; } }',
+		'refused', '"geoip_city" directive is not allowed here',
+	'geoip_city with too few arguments',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_city; server { listen 127.0.0.1:8080; } }',
+		'refused', 'invalid number of arguments in "geoip_city" directive',
+	'geoip_city with too many arguments',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_city city.dat city.dat city.dat; server { listen 127.0.0.1:8080; } }',
+		'refused', 'invalid number of arguments in "geoip_city" directive',
+	'geoip_country in HttpServer',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; geoip_country country.dat; } }',
+		'refused', '"geoip_country" directive is not allowed here',
+	'geoip_country with too few arguments',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_country; server { listen 127.0.0.1:8080; } }',
+		'refused', 'invalid number of arguments in "geoip_country" directive',
+	'geoip_country with too many arguments',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_country country.dat country.dat country.dat; server { listen 127.0.0.1:8080; } }',
+		'refused', 'invalid number of arguments in "geoip_country" directive',
+	'geoip_org in HttpServer',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; geoip_org org.dat; } }',
+		'refused', '"geoip_org" directive is not allowed here',
+	'geoip_org with too few arguments',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_org; server { listen 127.0.0.1:8080; } }',
+		'refused', 'invalid number of arguments in "geoip_org" directive',
+	'geoip_org with too many arguments',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_org org.dat org.dat org.dat; server { listen 127.0.0.1:8080; } }',
+		'refused', 'invalid number of arguments in "geoip_org" directive',
+	'geoip_proxy in HttpServer',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; geoip_proxy 127.0.0.1; } }',
+		'refused', '"geoip_proxy" directive is not allowed here',
+	'geoip_proxy with too few arguments',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_proxy; server { listen 127.0.0.1:8080; } }',
+		'refused', 'invalid number of arguments in "geoip_proxy" directive',
+	'geoip_proxy with too many arguments',
+		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% geoip_proxy 127.0.0.1 127.0.0.1; server { listen 127.0.0.1:8080; } }',
+		'refused', 'invalid number of arguments in "geoip_proxy" directive',
 	'geoip_proxy_recursive in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_geoip_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; geoip_proxy_recursive on; } }',
 		'refused', '"geoip_proxy_recursive" directive is not allowed here',
@@ -9537,6 +9636,15 @@ my @cases = (
 	'ssl_ech_file with too many arguments',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; ssl_ech_file 1 1; } }',
 		'refused', 'invalid number of arguments in "ssl_ech_file" directive',
+	'ssl_engine in Http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% ssl_engine dynamic; server { listen 127.0.0.1:8080; } }',
+		'refused', '"ssl_engine" directive is not allowed here',
+	'ssl_engine with too few arguments',
+		'ssl_engine; events { }',
+		'refused', 'invalid number of arguments in "ssl_engine" directive',
+	'ssl_engine with too many arguments',
+		'ssl_engine dynamic dynamic; events { }',
+		'refused', 'invalid number of arguments in "ssl_engine" directive',
 	'ssl_handshake_timeout in Http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% ssl_handshake_timeout 1; server { listen 127.0.0.1:8080; } }',
 		'refused', '"ssl_handshake_timeout" directive is not allowed here',
@@ -10716,9 +10824,14 @@ sub check {
 	my $d = $t->testdir();
 	$said = undef;
 
-	# the case of pid sets it instead of TEST_GLOBALS; a daemon is never started
+	# the case of pid sets it instead of TEST_GLOBALS, and a case setting a
+	# directive of TEST_GLOBALS_HTTP in http instead of it; a daemon is never
+	# started
 	my $globals = $t->test_globals();
 	$globals =~ s/^pid .*\n//m if $conf =~ /^pid /;
+	my $http = $t->test_globals_http();
+	$http =~ s/^\Q$1\E .*\n//mg if $conf =~ /%%TEST_GLOBALS_HTTP%% (\w+) /;
+	$conf =~ s/%%TEST_GLOBALS_HTTP%%/$http/;
 	$t->write_file_expand('nginx.conf', "$globals\n$conf\n");
 
 	my $pid = fork();
