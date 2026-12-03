@@ -650,7 +650,9 @@ pub struct Server {
 /// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl"];
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
-const LISTEN_VALUES: &[&str] = &["setfib", "fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
+// setfib= is left out: nginx has it only where SO_SETFIB exists, and on Linux it says
+// "invalid parameter".
+const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
 
 pub const LISTEN_BACKLOG: i32 = 511;
 
@@ -1285,6 +1287,13 @@ impl Builder<'_> {
                     let quic = d.args[1..].iter().any(|a| a == "quic");
                     let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
                     if let Some(a) = d.args[1..].iter().find(|a| !LISTEN_WORDS.contains(&a.as_str()) && !valued(a)) { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
+                    // twinx opens no UDP socket for HTTP/3, and a TCP one would answer in its place.
+                    // Serving stops at it; checking notes it and reads on.
+                    if quic {
+                        let what = "\"listen ... quic\" is not implemented by twinx".to_string();
+                        if !crate::config::analyzing() { return Err(format!("{what} in {}", d.at)); }
+                        crate::config::note(&d.at, what);
+                    }
                     let options = d.args[1..].iter().any(|a| valued(a) || ["deferred", "bind", "reuseport"].contains(&a.as_str()));
                     let default = d.args[1..].iter().any(|a| a == "default_server" || a == "default");
                     for a in &addrs {
@@ -3483,11 +3492,14 @@ mod tests {
         }
         for conf in [
             "http { gzip on; root /a; server { gzip on; root /a; location / { gzip on; root /a; if ($uri) { gzip on; root /a; } if ($uri) { gzip on; } } } server { gzip on; } }",
-            "http { index a; index a; server { listen 8080; listen 8081; listen 8080 quic; location / { } location = / { } location ~ a { } location ~ a { } location @a { } location @a { } } }",
+            "http { index a; index a; server { listen 8080; listen 8081; location / { } location = / { } location ~ a { } location ~ a { } location @a { } location @a { } } }",
             "http { server { listen 8080; location /a { location /a { } } } server { listen 8080; location /a { } } }",
         ] {
             assert!(build_text(conf).is_ok(), "{conf}");
         }
+        // A quic listen is a socket of its own, so it is no duplicate of a TCP one on the same port.
+        let conf = "http { server { listen 8080; listen 8080 quic; } }";
+        assert!(crate::config::analysis(|| build_text(conf)).0.is_ok(), "{conf}");
         assert!(REPEATED.iter().all(|r| DIRECTIVES.iter().any(|d| d.0 == *r)));
     }
 
@@ -4081,6 +4093,25 @@ mod tests {
         // Serving still stops at each.
         assert_eq!(build_text("http { charset_map koi8-r utf-8 { C0 D18E; } }").unwrap_err(), "\"charset_map\" to \"utf-8\" is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { server { set $proxy_port 1; } }").unwrap_err(), "\"set\" of the \"$proxy_port\" variable is not implemented by twinx in t.conf:1");
+    }
+
+    #[test]
+    fn listen_quic_is_refused_when_serving_and_noted_when_checking() {
+        // Checking reads on past it.
+        let (built, notes) = analyzed("http {\nserver {\nlisten 8443;\nlisten 8443 quic;\nserver_name a;\n}\n}\n");
+        assert_eq!(built.unwrap().servers[0].names.len(), 1);
+        assert_eq!(notes, ["t.conf:4: \"listen ... quic\" is not implemented by twinx"]);
+        assert_eq!(build_text("http { server { listen 8443 quic; } }").unwrap_err(), "\"listen ... quic\" is not implemented by twinx in t.conf:1");
+    }
+
+    #[test]
+    fn listen_setfib_is_refused_as_nginx_on_linux_does() {
+        // nginx 1.30.6 on Linux: invalid parameter "setfib=1". Checking refuses it too.
+        let want = "invalid parameter \"setfib=1\" in t.conf:1";
+        assert_eq!(build_text("http { server { listen 8080 setfib=1; } }").unwrap_err(), want);
+        assert_eq!(analyzed("http { server { listen 8080 setfib=1; } }").0.unwrap_err(), want);
+        // nginx on Linux accepts accept_filter=, only saying it is ignored.
+        assert!(build_text("http { server { listen 8080 accept_filter=dataready; } }").is_ok());
     }
 
     #[test]
