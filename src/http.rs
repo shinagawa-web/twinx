@@ -1350,33 +1350,36 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
         None => f.upstream.clone(),
         Some(_) => match async { let (host, uri) = upstream_uri(f, r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
     };
-    let mut answer = None;
-    for peer in &up.peers {
-        if answer.is_some() { break }
-        let url = format!("fastcgi://{}", peer.addr);
-        match connect(&peer.addr, None, level).await { Ok(s) => answer = Some((s, url)), Err(NoAnswer::Closed(m)) => log_at(level, r, "error", &m, &url), Err(_) => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &url) }
-    }
-    let Some((mut s, url)) = answer else { return special(502) };
-    let (mut buf, mut out, mut chunk, mut caught) = (Vec::new(), Vec::new(), vec![0; 16384], false);
-    let read = async {
-        tokio::io::AsyncWriteExt::write_all(&mut s, &req).await?;
-        loop {
-            while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
-                if kind == crate::fastcgi::STDOUT { out.extend_from_slice(&buf[content.clone()]); }
-                if kind == crate::fastcgi::STDERR { log_at(level, r, "error", &format!("FastCGI sent in stderr: \"{}\" while reading response header from upstream", String::from_utf8_lossy(&buf[content.clone()]).trim_end()), &url); }
-                caught = kind == crate::fastcgi::STDERR && level.fastcgi_catch_stderr.iter().any(|c| buf[content.clone()].windows(c.len()).any(|w| w == c.as_bytes()));
-                if caught { return Ok(false) }
-                buf.drain(..total);
-                if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
+    let (mut tried, mut tries, mut timed) = (vec![false; up.peers.len()], up.tries(), false);
+    let (mut out, headers, at, url) = loop {
+        let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
+        let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr), up.held(i));
+        tries -= 1;
+        let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
+        let mut s = match connect(&up.peers[i].addr, None, level).await { Ok(s) => s, Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); continue } };
+        let (mut buf, mut out, mut chunk, mut caught) = (Vec::new(), Vec::new(), vec![0; 16384], false);
+        let read = async {
+            tokio::io::AsyncWriteExt::write_all(&mut s, &req).await?;
+            loop {
+                while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
+                    if kind == crate::fastcgi::STDOUT { out.extend_from_slice(&buf[content.clone()]); }
+                    if kind == crate::fastcgi::STDERR { log_at(level, r, "error", &format!("FastCGI sent in stderr: \"{}\" while reading response header from upstream", String::from_utf8_lossy(&buf[content.clone()]).trim_end()), &url); }
+                    caught = kind == crate::fastcgi::STDERR && level.fastcgi_catch_stderr.iter().any(|c| buf[content.clone()].windows(c.len()).any(|w| w == c.as_bytes()));
+                    if caught { return Ok(false) }
+                    buf.drain(..total);
+                    if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
+                }
+                let n = s.read(&mut chunk).await?;
+                if n == 0 { return Ok(false) }
+                buf.extend_from_slice(&chunk[..n]);
             }
-            let n = s.read(&mut chunk).await?;
-            if n == 0 { return Ok(false) }
-            buf.extend_from_slice(&chunk[..n]);
-        }
+        };
+        let Ok(ended): Result<std::io::Result<bool>, _> = tokio::time::timeout(level.fastcgi_read_timeout, read).await else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); continue };
+        disabled(false);
+        if caught { return special(502) }
+        let Some((headers, at)) = crate::fastcgi::head(&out).filter(|_| ended.is_ok()) else { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url); return special(502) };
+        break (out, headers, at, url);
     };
-    let ended: std::io::Result<bool> = tokio::time::timeout(level.proxy_read_timeout, read).await.unwrap_or(Ok(false));
-    if caught { return special(502) }
-    let Some((headers, at)) = crate::fastcgi::head(&out).filter(|_| ended.is_ok()) else { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url); return special(502) };
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone().into());
     let kept: Vec<_> = headers.iter().filter(|h| !h.0.eq_ignore_ascii_case("status") && !h.0.eq_ignore_ascii_case("content-type")).cloned().collect();
     Response { status: crate::fastcgi::status(&headers), ctype, headers: kept, upstream: headers, body: out.split_off(at), upstream_addr: Some(url.trim_start_matches("fastcgi://").to_string()), ..Response::default() }
@@ -4311,6 +4314,28 @@ pub(crate) mod tests {
         assert_eq!(s.locations[2].level.fastcgi_param.len(), 1);
         let refused = crate::conf::build(&crate::config::parse("events { } http { server { fastcgi_param A b if_empty; } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir());
         assert_eq!(refused.err().as_deref(), Some("invalid parameter \"if_empty\" in t:1"));
+    }
+
+    #[test]
+    fn fastcgi_read_timeout_passes_to_the_next_server() {
+        let (silent, _held) = listening(|_, s, kept: &Arc<Mutex<Vec<TcpStream>>>| kept.lock().unwrap().push(s));
+        let (answering, _answering) = listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 { return }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            s.write_all(&[1, 6, 0, 1, 0, 4, 0, 0, b'\n', b'o', b'k', b'\n', 1, 3, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+        let text = format!("http {{ upstream u {{ server {silent}; server {answering} backup; }} upstream all {{ server {silent}; }} server {{ fastcgi_read_timeout 200ms; \
+            location /u {{ fastcgi_pass u; }} location /all {{ fastcgi_pass all; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        assert_eq!(s.level.fastcgi_read_timeout, Duration::from_millis(200));
+        let u = exchanged(s, "/u");
+        assert!(u.starts_with("HTTP/1.1 200 ") && u.ends_with("ok\n"), "{u}");
+        assert!(exchanged(s, "/all").starts_with("HTTP/1.1 504 "));
     }
 
     #[test]
