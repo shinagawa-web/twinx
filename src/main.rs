@@ -93,6 +93,7 @@ fn load(a: &Args) -> Result<conf::Config, String> {
     main.extend(config::parse(&text, &file)?);
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file)?); }
     let config = conf::build(&main, &a.prefix)?;
+    config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
     let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
     warnings.for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
     spool::make_dirs(&config.temp_paths, config.user.as_ref().map(|u| u.uid))?;
@@ -370,7 +371,7 @@ fn check(list: &[String]) -> i32 {
     }
     notes.iter().for_each(|n| println!("{n}"));
     if let Ok((_, _, config)) = &read {
-        config.warnings.iter().for_each(|w| println!("warning: {w}"));
+        config.ignored.iter().chain(&config.warnings).for_each(|w| println!("warning: {w}"));
         config.conflicts.iter().for_each(|(at, w)| println!("warning: {w} in {at}"));
     }
     read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| 0)

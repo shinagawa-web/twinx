@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::conf::{Config, Level, Location, Server, ServerName};
+use crate::conf::{Condition, Config, Level, Location, Op, Server, ServerName};
 use crate::vars::{Part, Sent, Var};
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
@@ -13,6 +13,11 @@ a request goes to, one line each:
 
   server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...
   location FILE:LINE MATCH
+
+then one line for each if block of the location whose condition holds, or
+that explain cannot evaluate:
+
+  if FILE:LINE[ unevaluated] (CONDITION)
 
 then, when the location has proxy_pass, where it sends the request and the
 request line URI it sends there:
@@ -35,6 +40,15 @@ ADDR is each address the server listens on, with default_server when it is the
 default server there. NAME is each server name; \"\" is the empty name. MATCH is
 the location's arguments as written, such as \"= /a\", \"^~ /b/\", \"~* \\.php$\" or
 \"/c/\". When no location takes the request, the line is \"location none\".
+
+The if conditions are run in order, as serving runs them, and the request
+takes the level of the last one that holds: the lines below say that level's
+proxy_pass, fastcgi_pass and add_header, inherited from the location as nginx
+inherits them. FILE:LINE is the if directive and CONDITION its arguments as
+written. A return or break ends the conditions run, as it ends serving's.
+-f, -d, -e and -x, which ask the filesystem, and a condition with a variable
+known only later or after set or rewrite, which explain does not run, are
+\"unevaluated\"; the level is then the one of the conditions before.
 
 The server is chosen by the port of <URL> and by its host, or by a Host header
 given with -H. The address is the host of <URL> when it is an IP address a
@@ -150,19 +164,56 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
         server_line(server),
         location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" "))),
     ];
-    lines.extend(location.map_or_else(Vec::new, |l| proxy_lines(server, l, &r)));
-    lines.extend(location.map_or_else(Vec::new, |l| fastcgi_lines(&l.level, &r)));
-    lines.extend(header_lines(location.map_or(&server.level, |l| &l.level), &r));
+    let level = location.map(|l| {
+        let mut taken = &l.level;
+        if_lines(&l.level.script, &r, &mut taken, &mut lines);
+        taken
+    });
+    lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(server, l, level, &r)));
+    lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(level, &r)));
+    lines.extend(header_lines(level.unwrap_or(&server.level), &r));
     Ok(lines)
+}
+
+/// Runs the `if` conditions of a location's script `ops` in order, as serving does with
+/// `http::holds`, adding a line for each that holds or that explain cannot evaluate; `taken` is
+/// left at the level of the last that holds. It stops at return and break, as serving does; after
+/// set or rewrite, which explain does not run, and for -f, -d, -e and -x, which ask the filesystem,
+/// a condition is unevaluated.
+fn if_lines<'a>(ops: &'a [Op], r: &crate::vars::Request, taken: &mut &'a Level, lines: &mut Vec<String>) -> bool {
+    for (i, op) in ops.iter().enumerate() {
+        let (cond, body, level, written) = match op {
+            Op::If(cond, body, level, written) => (cond, body, level, written),
+            Op::Return(..) | Op::Break => return false,
+            Op::Set(..) | Op::Rewrite(_) => {
+                ops[i..].iter().for_each(|o| if let Op::If(_, _, _, w) = o { lines.push(format!("if {} unevaluated {}", w.at, w.value)) });
+                return false;
+            }
+        };
+        let vars = match cond {
+            Condition::Var(t) | Condition::Match(t, ..) => vec![t],
+            Condition::Equal(t, to, _) => vec![t, to],
+            Condition::File(..) => { lines.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
+        };
+        if vars.iter().any(|t| t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
+            lines.push(format!("if {} unevaluated {}", written.at, written.value));
+            continue;
+        }
+        if !crate::http::holds(r, cond) { continue }
+        lines.push(format!("if {} {}", written.at, written.value));
+        *taken = level;
+        if !if_lines(body, r, taken, lines) { return false }
+    }
+    true
 }
 
 /// The lines of where the location's proxy_pass sends `r` and the URI it sends, as serving builds
 /// them with `http::upstream_uri`.
-fn proxy_lines(server: &Server, l: &Location, r: &crate::vars::Request) -> Vec<String> {
-    let (Some(p), Some(w)) = (&l.level.proxy, &l.level.proxy_pass) else { return Vec::new() };
+fn proxy_lines(server: &Server, l: &Location, level: &Level, r: &crate::vars::Request) -> Vec<String> {
+    let (Some(p), Some(w)) = (&level.proxy, &level.proxy_pass) else { return Vec::new() };
     if p.url.as_ref().is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
         let mut lines = vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
-        lines.extend(proxy_header_lines(&l.level, r, None));
+        lines.extend(proxy_header_lines(level, r, None));
         return lines;
     }
     let (host, uri) = match crate::http::upstream_uri(p, r, &l.path) {
@@ -174,10 +225,11 @@ fn proxy_lines(server: &Server, l: &Location, r: &crate::vars::Request) -> Vec<S
         Some(_) => format!("http://{host}"),
     };
     // Serving runs rewrite, set and try_files first, which can change the URI.
-    let ran = !server.level.script.is_empty() || !l.level.script.is_empty() || l.level.try_files.is_some();
+    // An if block with no script of its own changes the level, not the URI.
+    let ran = !server.level.script.is_empty() || l.level.script.iter().any(|o| !matches!(o, Op::If(_, body, ..) if body.is_empty())) || level.try_files.is_some();
     let uri = if ran { "unevaluated".to_string() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
-    lines.extend(proxy_header_lines(&l.level, r, Some(host)));
+    lines.extend(proxy_header_lines(level, r, Some(host)));
     lines
 }
 
@@ -512,6 +564,29 @@ mod tests {
         let conf = "location / {\nfastcgi_param CONTENT_TYPE $content_type if_not_empty;\nfastcgi_param CONTENT_LENGTH $content_length;\nfastcgi_pass 127.0.0.1:9000;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/", &[]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:6 CONTENT_LENGTH: "]);
         assert_eq!(fastcgi_of(conf, "http://a:8080/", &["Content-Type: text/plain"]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:5 CONTENT_TYPE: text/plain", "fastcgi_param t:6 CONTENT_LENGTH: "]);
+    }
+
+    fn ifs_of(conf: &str, url: &str, headers: &[&str]) -> Vec<String> {
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, headers).into_iter().filter(|l| l.starts_with("if ") || l.starts_with("upstream ") || l.starts_with("header ")).collect()
+    }
+
+    #[test]
+    fn takes_the_level_of_the_if_that_holds() {
+        let conf = "location / {\nproxy_pass http://127.0.0.1:9000;\nif ($arg_x = 1) {\nproxy_pass http://127.0.0.1:9001;\n}\nif ($http_x_y ~* ^a\\d+$) {\nadd_header X-I i;\n}\n}";
+        assert_eq!(ifs_of(conf, "http://a:8080/?x=1", &[]), ["if t:6 ($arg_x = 1)", "upstream t:7 http://127.0.0.1:9001"]);
+        assert_eq!(ifs_of(conf, "http://a:8080/?x=2", &[]), ["upstream t:5 http://127.0.0.1:9000"]);
+        // The last that holds gives the level.
+        assert_eq!(ifs_of(conf, "http://a:8080/?x=1", &["X-Y: A12"]), [
+            "if t:6 ($arg_x = 1)".to_string(), "if t:9 ($http_x_y ~* ^a\\d+$)".into(), "upstream t:5 http://127.0.0.1:9000".into(), format!("header t:10 {ADDED_FOR} X-I: i"),
+        ]);
+        // Not an if that a return comes before.
+        assert_eq!(ifs_of("location / {\nif ($request_method = GET) {\nreturn 204;\n}\nif ($request_method = GET) { }\n}", "http://a:8080/", &[]), ["if t:5 ($request_method = GET)"]);
+    }
+
+    #[test]
+    fn leaves_a_condition_on_files_or_after_set_unevaluated() {
+        let conf = "location / {\nif (!-f $request_filename) {\nadd_header X-F f;\n}\nif ($uri) { }\nset $a 1;\nif ($a) { }\n}";
+        assert_eq!(ifs_of(conf, "http://a:8080/", &[]), ["if t:5 unevaluated (!-f $request_filename)", "if t:8 ($uri)", "if t:10 unevaluated ($a)"]);
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {

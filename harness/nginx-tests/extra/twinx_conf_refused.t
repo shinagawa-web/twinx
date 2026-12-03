@@ -23,7 +23,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(49);
+my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(51);
 
 ###############################################################################
 
@@ -77,6 +77,11 @@ my @http = (
 	'aio sendfile' => 'aio sendfile;',
 	'aio in a thread pool not defined' => 'aio threads=nosuch;',
 	'aio_write not on or off' => 'aio_write yes;',
+	'server name too long for server_names_hash_bucket_size'
+		=> 'server { listen 127.0.0.1:8080; server_name ' . ('a' x 200) . '; }',
+	'server_names_hash_max_size 0'
+		=> 'server_names_hash_max_size 0;'
+		. ' server { listen 127.0.0.1:8080; server_name a; }',
 );
 
 my @server = (
