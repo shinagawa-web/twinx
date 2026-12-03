@@ -47,7 +47,7 @@ my @columns = qw/server location headers uri proxy_headers fastcgi if limit_exce
 # each: a name, the port, the Host header, the URI, the expected value of
 # each column, and the http block's contents
 
-my @files = ('h.txt', 's/inh/a.txt', 's/inh/a b.txt', 'o/own/a.txt', 'o/own/n/a.txt', 'a/b.txt', 'a/f.txt', 'c/x/y.txt', 's/ix/i2.html', 's/dx/index.html');
+my @files = ('h.txt', 's/inh/a.txt', 's/inh/a b.txt', 'o/own/a.txt', 'o/own/n/a.txt', 'a/b.txt', 'a/f.txt', 'c/x/y.txt', 's/ix/i2.html', 's/dx/index.html', 'd/n/b.txt');
 
 my @cases = (
 	['server: exact name', '8080', 'a.example', '/', 'GET', {server => 's1', location => 'l1'},
@@ -4933,6 +4933,14 @@ END
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
         }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
+        }
         location /ix/ {
             index none.html i2.html;
         }
@@ -4967,6 +4975,14 @@ END
         }
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
+        }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
         }
         location /ix/ {
             index none.html i2.html;
@@ -5003,6 +5019,14 @@ END
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
         }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
+        }
         location /ix/ {
             index none.html i2.html;
         }
@@ -5037,6 +5061,14 @@ END
         }
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
+        }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
         }
         location /ix/ {
             index none.html i2.html;
@@ -5073,6 +5105,14 @@ END
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
         }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
+        }
         location /ix/ {
             index none.html i2.html;
         }
@@ -5107,6 +5147,14 @@ END
         }
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
+        }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
         }
         location /ix/ {
             index none.html i2.html;
@@ -5143,6 +5191,14 @@ END
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
         }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
+        }
         location /ix/ {
             index none.html i2.html;
         }
@@ -5177,6 +5233,100 @@ END
         }
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
+        }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: alias for a regex, no variables, a file', '8080', 'a.example', '/rf/x/y.txt', 'GET', {file => 'a/f.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: alias from the outer prefix location', '8080', 'a.example', '/i/n/b.txt', 'GET', {file => 'd/n/b.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
         }
         location /ix/ {
             index none.html i2.html;
@@ -5213,6 +5363,14 @@ END
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
         }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
+        }
         location /ix/ {
             index none.html i2.html;
         }
@@ -5247,6 +5405,14 @@ END
         }
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
+        }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
         }
         location /ix/ {
             index none.html i2.html;
