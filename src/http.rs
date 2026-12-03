@@ -1421,7 +1421,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         sent
     };
     resp.content_ranges = resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-range")).count() as u32;
-    for (name, value, _) in level.add_header.iter().filter(|h| h.2 || added) {
+    for (name, value, ..) in level.add_header.iter().filter(|h| h.2 || added) {
         let value = value.render(r, &at_head(&resp));
         if ["etag", "last-modified"].contains(&name.to_ascii_lowercase().as_str()) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
         if !value.is_empty() { resp.headers.push((name.clone(), value)); }
@@ -1454,7 +1454,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let ranged = resp.status;
     range(r, level, &mut resp);
     if ranged != 416 && resp.status == 416 {
-        for (name, value, _) in level.add_header.iter().filter(|h| h.2) {
+        for (name, value, ..) in level.add_header.iter().filter(|h| h.2) {
             let value = value.render(r, &at_head(&resp));
             if !value.is_empty() { resp.headers.push((name.clone(), value)); }
         }
@@ -1502,7 +1502,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let ending = |resp: &Response, to: &mut Vec<u8>| {
         let mut trailers = r.shared.trailers.lock().unwrap().clone();
         trailers.retain(|_| resp.proxied);
-        for (name, value, _) in level.add_trailer.iter().filter(|t| t.2 || added) {
+        for (name, value, ..) in level.add_trailer.iter().filter(|t| t.2 || added) {
             let value = value.render(r, &so_far(copy(resp), trailers.clone()));
             if !value.is_empty() { trailers.push((name.clone(), value)); }
         }
@@ -3283,8 +3283,10 @@ pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) ->
 /// does: the head is read with the default server's settings, the server is chosen by the host,
 /// and the location by the URI, with its percent-encoding, double slashes and dot segments
 /// resolved. Gives the index of the location in the server's locations, or None when the request
-/// is answered at server level; an error is the status serving answers the head with.
-pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(&'a Server, Option<usize>), u16> {
+/// is answered at server level, and the request as serving has it then, with the server's name
+/// and the captures of the server name and of a regex location. An error is the status serving
+/// answers the head with.
+pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(&'a Server, Option<usize>, Request), u16> {
     let default = default_server(config, listen);
     let mut r = Request {
         method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
@@ -3293,10 +3295,15 @@ pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(
         upstream_addr: None, upstream_status: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     };
     parse(&mut r, head.as_bytes(), &default.level, false)?;
-    let (server, _) = server(config, listen, r.host.as_deref());
+    let (server, captures) = server(config, listen, r.host.as_deref());
+    name_captures(&mut r, captures);
+    r.server_name = server.name.clone();
     let mut search = Search { found: None, regex: None };
     search.level(&server.locations, &server.children, &r.uri);
-    Ok((server, search.found))
+    if let Some(Match::Regex(re)) = search.regex.map(|i| &server.locations[i].kind) {
+        if let Some(caps) = re.captures(&crate::vars::bytes(&r.uri)) { r.set_byte_captures(re, &caps); }
+    }
+    Ok((server, search.found, r))
 }
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
