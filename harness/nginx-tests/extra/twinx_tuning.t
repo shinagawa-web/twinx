@@ -153,7 +153,12 @@ $locations .= "        location /ofc/ { open_file_cache max=10 inactive=60s;"
 	. " open_file_cache_valid 60s; open_file_cache_min_uses 1;"
 	. " open_file_cache_errors on; }\n"
 	. "        location /ofs/ { open_file_cache max=10;"
-	. " open_file_cache_valid 1s; open_file_cache_errors on; }\n";
+	. " open_file_cache_valid 1s; open_file_cache_errors on; }\n"
+	. "        location /oft/ { open_file_cache max=10 inactive=60s;"
+	. " open_file_cache_valid 60s; open_file_cache_errors on;"
+	. " try_files \$uri /oft/fallback.html; }\n"
+	. "        location /ofi/ { open_file_cache max=10 inactive=60s;"
+	. " open_file_cache_valid 60s; }\n";
 my @changes = qw/ append rename delete create /;
 
 $t->write_file_expand('nginx.conf', <<"END");
@@ -219,15 +224,20 @@ for my $dir (qw/ ofc ofs /) {
 	mkdir "$d/$dir";
 	$t->write_file("$dir/$_.html", "old $_") for qw/ append rename delete /;
 }
+mkdir "$d/oft";
+$t->write_file("oft/$_.html", $_) for qw/ fallback delete /;
+mkdir "$d/ofi";
+mkdir "$d/ofi/dir";
+$t->write_file('ofi/dir/index.html', 'index');
 
 # per file, and per TLS version for a tls row: plain (status, Content-Type,
 # Content-Length, ETag, body) and with Accept-Encoding: gzip (status,
 # Content-Type, Content-Encoding, Vary, body); per answer case: status,
 # Content-Encoding, ETag, body; for open_file_cache, each of @changes: the
 # first answer in both locations, the answer within valid and the answer
-# after it
+# after it; and the try_files and index cases, first and within valid
 $t->plan(keys(%files) * 10 * (map { $_->[3] ? (1, 1) : 1 } @cases)
-	+ 4 * @answers + 4 * @changes);
+	+ 4 * @answers + 4 * @changes + 6);
 
 $t->run();
 
@@ -357,6 +367,25 @@ for my $change (@changes) {
 	$ofc &= like(answer("/ofs/$change.html"), defined $body
 		? qr/^200 ${\ length $body} \S.* "[0-9a-f]+-[0-9a-f]+" \Q$body\E$/
 		: qr/^404 /, "open_file_cache, $change, after valid");
+}
+
+# try_files and index look their files up through the cache too: within valid
+# a file deleted since is still found and served, and with
+# open_file_cache_errors on a file created since is still not found
+
+my %looked = ('/oft/delete.html' => 'delete', '/oft/create.html' => 'fallback',
+	'/ofi/dir/' => 'index');
+my @looked = sort keys %looked;
+for my $uri (@looked) {
+	$ofc &= like(answer($uri), qr/^200 .* \Q$looked{$uri}\E$/,
+		"open_file_cache, $uri, first");
+}
+unlink "$d/oft/delete.html" or die "Can't delete: $!\n";
+$t->write_file('oft/create.html', 'created');
+unlink "$d/ofi/dir/index.html" or die "Can't delete: $!\n";
+for my $uri (@looked) {
+	$ofc &= like(answer($uri), qr/^200 .* \Q$looked{$uri}\E$/,
+		"open_file_cache, $uri, within valid");
 }
 $passed{open_file_cache} &&= $ofc;
 
