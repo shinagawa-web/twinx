@@ -17,7 +17,7 @@ fn length(n: usize, out: &mut Vec<u8>) {
     if n < 128 { out.push(n as u8) } else { out.extend_from_slice(&(n as u32 | 0x8000_0000).to_be_bytes()) }
 }
 
-pub fn request(params: &[(String, Vec<u8>)], body: &[u8], keep: bool) -> Vec<u8> {
+pub fn request(params: &[(String, Vec<u8>)], body: &[u8], (keep, ended): (bool, bool)) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 256);
     record(BEGIN_REQUEST, &[0, RESPONDER, u8::from(keep), 0, 0, 0, 0, 0], &mut out);
     let mut pairs = Vec::new();
@@ -29,9 +29,13 @@ pub fn request(params: &[(String, Vec<u8>)], body: &[u8], keep: bool) -> Vec<u8>
     }
     pairs.chunks(32768).for_each(|c| record(PARAMS, c, &mut out));
     record(PARAMS, &[], &mut out);
-    body.chunks(32768).for_each(|c| record(STDIN, c, &mut out));
-    record(STDIN, &[], &mut out);
+    stdin(body, ended, &mut out);
     out
+}
+
+pub fn stdin(body: &[u8], ended: bool, out: &mut Vec<u8>) {
+    body.chunks(32768).for_each(|c| record(STDIN, c, out));
+    if ended { record(STDIN, &[], out) }
 }
 
 pub fn next(buf: &[u8]) -> Option<(u8, std::ops::Range<usize>, usize)> {
@@ -65,7 +69,7 @@ mod tests {
 
     #[test]
     fn records_are_padded_to_eight() {
-        let req = request(&[("HTTP_HOST".into(), b"localhost".to_vec())], b"abc", false);
+        let req = request(&[("HTTP_HOST".into(), b"localhost".to_vec())], b"abc", (false, true));
         let (kind, content, total) = next(&req).unwrap();
         assert_eq!((kind, &req[content], total), (BEGIN_REQUEST, &[0, 1, 0, 0, 0, 0, 0, 0][..], 16));
         let (kind, content, total) = next(&req[16..]).unwrap();
@@ -79,8 +83,9 @@ mod tests {
 
     #[test]
     fn keep_conn_sets_the_flag() {
-        let req = request(&[], b"", true);
+        let req = request(&[], b"", (true, true));
         assert_eq!(&req[8..16], &[0, RESPONDER, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(request(&[], b"ab", (false, false)).len(), 16 + 8 + 16);
     }
 
     #[test]
