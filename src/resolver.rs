@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::watch;
 
 const RESEND: Duration = Duration::from_secs(5);
 
@@ -19,6 +20,25 @@ pub struct Resolver {
     types: Vec<u16>,
     next: AtomicUsize,
     cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    // As nginx's rn->waiting: a name being asked for is asked once, the others wait for its answer.
+    asking: Mutex<HashMap<String, watch::Receiver<Option<Step>>>>,
+}
+
+/// What one name's queries answered: its addresses, the CNAME to follow, and until when it is valid.
+type Step = Option<(Vec<IpAddr>, Option<String>, Instant)>;
+
+/// The lookup in flight for a name: taken out of the map when it ends, answered or dropped.
+struct InFlight<'a> {
+    resolver: &'a Resolver,
+    name: &'a str,
+    answer: watch::Sender<Option<Step>>,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut asking = self.resolver.asking.lock().unwrap();
+        if asking.get(self.name).is_some_and(|rx| rx.same_channel(&self.answer.subscribe())) { asking.remove(self.name); }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -57,7 +77,7 @@ impl Resolver {
             servers.push(addr);
         }
         if types.is_empty() { return Err("\"ipv4\" and \"ipv6\" cannot both be \"off\"".into()); }
-        Ok(Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()) })
+        Ok(Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()) })
     }
 
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
@@ -71,6 +91,47 @@ impl Resolver {
         if let Some((addrs, until)) = self.cache.lock().unwrap().get(name).filter(|(_, until)| *until > Instant::now()) {
             return Some((addrs.clone(), *until));
         }
+        let (addrs, cname, until) = self.shared(name, deadline).await?;
+        let (addrs, until) = match cname.filter(|_| addrs.is_empty()) {
+            Some(alias) => Box::pin(self.lookup(&alias, deadline, depth + 1)).await.map(|(a, u)| (a, u.min(until)))?,
+            None if addrs.is_empty() => return None,
+            None => (addrs, until),
+        };
+        self.cache.lock().unwrap().insert(name.to_string(), (addrs.clone(), until));
+        Some((addrs, until))
+    }
+
+    /// Asks for `name` unless it is being asked for already; then waits for that answer, until `deadline`.
+    /// A waiter whose asker went away (its request dropped) asks itself.
+    async fn shared(&self, name: &str, deadline: Instant) -> Step {
+        loop {
+            let waiting = {
+                let mut asking = self.asking.lock().unwrap();
+                match asking.get(name).filter(|rx| rx.has_changed().is_ok()) {
+                    Some(rx) => Err(rx.clone()),
+                    None => {
+                        let (tx, rx) = watch::channel(None);
+                        asking.insert(name.to_string(), rx);
+                        Ok(InFlight { resolver: self, name, answer: tx })
+                    }
+                }
+            };
+            match waiting {
+                Ok(inflight) => {
+                    let step = self.ask(name, deadline).await;
+                    inflight.answer.send_replace(Some(step.clone()));
+                    return step;
+                }
+                Err(mut rx) => match tokio::time::timeout_at(deadline.into(), rx.wait_for(Option::is_some)).await {
+                    Err(_) => return None,
+                    Ok(Ok(step)) => return step.clone().flatten(),
+                    Ok(Err(_)) => continue,
+                },
+            }
+        }
+    }
+
+    async fn ask(&self, name: &str, deadline: Instant) -> Step {
         // As in nginx: only the CNAME of the answer that came last is followed.
         let first = self.next.fetch_add(1, Ordering::Relaxed);
         let replies = self.query(name, first, deadline).await;
@@ -81,14 +142,7 @@ impl Resolver {
             ttl = if found.is_empty() && cname.is_none() { ttl } else { ttl.min(t) };
             addrs.extend(found);
         }
-        let until = Instant::now() + self.valid.unwrap_or(Duration::from_secs(ttl as u64));
-        let (addrs, until) = match cname.filter(|_| addrs.is_empty()) {
-            Some(alias) => Box::pin(self.lookup(&alias, deadline, depth + 1)).await.map(|(a, u)| (a, u.min(until)))?,
-            None if addrs.is_empty() => return None,
-            None => (addrs, until),
-        };
-        self.cache.lock().unwrap().insert(name.to_string(), (addrs.clone(), until));
-        Some((addrs, until))
+        Some((addrs, cname, Instant::now() + self.valid.unwrap_or(Duration::from_secs(ttl as u64))))
     }
 
     async fn query(&self, name: &str, first: usize, deadline: Instant) -> Vec<Reply> {
@@ -322,5 +376,58 @@ mod tests {
         assert_eq!(block_on(server_with(answer, &["ipv4=off"]).resolve("a.b", Duration::from_secs(5))), Some(vec!["::1".parse().unwrap()]));
         let error = server_with(|t| if t == A { reply(0x8182, &[]) } else { reply(0x8180, &[(28, 60, &[0; 16])]) }, &["ipv6=off"]);
         assert_eq!(block_on(error.resolve("a.b", Duration::from_secs(5))), None);
+    }
+
+    /// A server that answers one query at a time, each after `delay`, and counts the queries.
+    fn counting(delay: Duration) -> (Asking, std::sync::Arc<AtomicUsize>) {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let r = Resolver::parse(&[addr.to_string()], "").unwrap();
+        let counter = count.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n @ 1.., from)) = server.recv_from(&mut buf) {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(delay);
+                let qtype = u16::from_be_bytes([buf[n - 4], buf[n - 3]]);
+                let mut reply = if qtype == A { reply(0x8180, &[(1, 60, &[127, 0, 0, 9])]) } else { reply(0x8180, &[]) };
+                reply[..2].copy_from_slice(&buf[..2]);
+                reply[17..19].copy_from_slice(&buf[n - 4..n - 2]);
+                let _ = server.send_to(&reply[..], from);
+            }
+        });
+        (Asking(r, addr), count)
+    }
+
+    #[test]
+    fn a_name_being_asked_for_is_asked_once() {
+        let (r, count) = counting(Duration::from_millis(200));
+        let (one, two) = block_on(async { tokio::join!(r.resolve("a.b", Duration::from_secs(5)), r.resolve("a.b", Duration::from_secs(5))) });
+        assert_eq!((one.clone(), two), (Some(vec!["127.0.0.9".parse().unwrap()]), one));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(r.asking.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_waiter_asks_itself_when_the_asker_goes_away() {
+        let (r, count) = counting(Duration::from_millis(300));
+        let (first, second) = block_on(async {
+            let first = tokio::time::timeout(Duration::from_millis(100), r.resolve("a.b", Duration::from_secs(5)));
+            let second = async { tokio::time::sleep(Duration::from_millis(20)).await; r.resolve("a.b", Duration::from_secs(5)).await };
+            tokio::join!(first, second)
+        });
+        assert!(first.is_err());
+        assert_eq!(second, Some(vec!["127.0.0.9".parse().unwrap()]));
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert!(r.asking.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_waiter_gets_the_same_failure() {
+        let r = server(|_| reply(0x8182, &[]));
+        let (one, two) = block_on(async { tokio::join!(r.resolve("a.b", Duration::from_secs(5)), r.resolve("a.b", Duration::from_secs(5))) });
+        assert_eq!((one, two), (None, None));
+        assert!(r.asking.lock().unwrap().is_empty());
     }
 }
