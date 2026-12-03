@@ -22,6 +22,7 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT :gzip http_content /;
+use Socket qw/ CRLF /;
 
 ###############################################################################
 
@@ -31,18 +32,21 @@ select STDOUT; $| = 1;
 eval { require IO::Uncompress::Gunzip; };
 plan(skip_all => "IO::Uncompress::Gunzip not found") if $@;
 
-my $t = Test::Nginx->new()->has(qw/http gzip/);
+my $t = Test::Nginx->new()->has(qw/http gzip http_ssl socket_ssl/)
+	->has_daemon('openssl');
 
 my %files = (
 	'small.html' => 'small',
 	'large.html' => join('', map { sprintf "%06d\n", $_ } 1 .. 20000),
 );
 
-# each row: the directive, where it is set (main, events, http or location),
-# what is set there, and whether its location gzips; the location is /<n>/
-# for the row's index n, and every file is in each location's directory and
-# requested from it with and without Accept-Encoding: gzip; #652 lists 30
-# directives, and "tuning: N of N" below counts the rows done so far
+# each row: the directive, where it is set (main, events, http, location or
+# tls), what is set there, and whether its location gzips; the location is
+# /<n>/ for the row's index n, and every file is in each location's directory
+# and requested from it with and without Accept-Encoding: gzip; a tls row is
+# set in a TLS server of its own, on port 8443 + n, and is requested over TLS
+# 1.2 and over TLS 1.3; #652 lists 30 directives, and "tuning: N of N" below
+# counts the rows done so far
 #
 # to add a row, add it here; a directive of main, events or http goes in the
 # block of that name, so the rows of one block must agree with each other
@@ -57,17 +61,26 @@ my @rows = (
 	'reset_timedout_connection', 'location', 'reset_timedout_connection on;', 0,
 	'aio', 'location', 'aio threads;', 0,
 	'aio_write', 'location', 'aio_write on;', 0,
+	'ssl_buffer_size', 'tls', 'ssl_buffer_size 4k;', 0,
+	'ssl_dhparam', 'tls', 'ssl_dhparam dhparam.pem;', 0,
+	'ssl_early_data', 'tls', 'ssl_early_data on;', 0,
 );
 
 my %block = (main => '', events => '', http => '');
-my ($locations, @cases) = ('');
+my ($locations, $servers, @cases) = ('', '');
 for (my $n = 0; $n < @rows / 4; $n++) {
 	my ($name, $where, $conf, $gzip) = @rows[4 * $n .. 4 * $n + 3];
 	my $own = $where eq 'location' ? "$conf " : '';
-	$block{$where} .= "    $conf\n" unless $where eq 'location';
+	$block{$where} .= "    $conf\n" unless $where eq 'location' || $where eq 'tls';
 	$own .= 'gzip on; gzip_vary on;' if $gzip;
-	$locations .= "        location /$n/ { $own }\n";
-	push @cases, [ $name, $n, $gzip ];
+	if ($where eq 'tls') {
+		my $port = 8443 + $n;
+		$servers .= "    server { listen 127.0.0.1:$port ssl; root %%TESTDIR%%; $conf"
+			. " location /$n/ { $own } }\n";
+	} else {
+		$locations .= "        location /$n/ { $own }\n";
+	}
+	push @cases, [ $name, $n, $gzip, $where eq 'tls' ];
 }
 
 $t->write_file_expand('nginx.conf', <<"END");
@@ -84,6 +97,9 @@ http {
     %%TEST_GLOBALS_HTTP%%
 
 $block{http}
+    ssl_certificate localhost.crt;
+    ssl_certificate_key localhost.key;
+
     server {
         listen       127.0.0.1:8080;
         server_name  localhost;
@@ -91,11 +107,31 @@ $block{http}
         root %%TESTDIR%%;
 
 $locations    }
-}
+
+$servers}
 
 END
 
 my $d = $t->testdir();
+
+$t->write_file('openssl.conf', <<EOF);
+[ req ]
+default_bits = 2048
+encrypt_key = no
+distinguished_name = req_distinguished_name
+[ req_distinguished_name ]
+EOF
+
+system('openssl req -x509 -new '
+	. "-config $d/openssl.conf -subj /CN=localhost/ "
+	. "-out $d/localhost.crt -keyout $d/localhost.key "
+	. ">>$d/openssl.out 2>&1") == 0
+	or die "Can't create certificate for localhost: $!\n";
+
+# DH parameters, used by nginx only for DHE suites, which these clients do
+# not offer when ECDHE is there
+system("openssl dhparam -dsaparam -out $d/dhparam.pem 2048 >>$d/openssl.out 2>&1") == 0
+	or die "Can't create DH parameters: $!\n";
 
 for my $case (@cases) {
 	my $n = $case->[1];
@@ -103,9 +139,10 @@ for my $case (@cases) {
 	$t->write_file("$n/$_", $files{$_}) for keys %files;
 }
 
-# per file: plain (status, Content-Type, Content-Length, ETag, body) and with
-# Accept-Encoding: gzip (status, Content-Type, Content-Encoding, Vary, body)
-$t->plan(@cases * keys(%files) * 10);
+# per file, and per TLS version for a tls row: plain (status, Content-Type,
+# Content-Length, ETag, body) and with Accept-Encoding: gzip (status,
+# Content-Type, Content-Encoding, Vary, body)
+$t->plan(keys(%files) * 10 * (map { $_->[3] ? (1, 1) : 1 } @cases));
 
 $t->run();
 
@@ -114,50 +151,71 @@ $t->run();
 my %passed;
 
 for my $case (@cases) {
-	my ($name, $n, $gzip) = @$case;
+	my ($name, $n, $gzip, $tls) = @$case;
 	my $ok = 1;
 	for my $file (sort keys %files) {
+	for my $version ($tls ? qw/ TLSv1_2 TLSv1_3 / : '') {
 		my $uri = "/$n/$file";
 		my $size = length $files{$file};
+		my $what = join ', ', $name, $uri, $version || ();
 
-		my ($head, $body) = split /\x0d\x0a\x0d\x0a/, http_get($uri), 2;
+		my ($head, $body) = split /\x0d\x0a\x0d\x0a/,
+			$tls ? get($uri, 8443 + $n, $version) : http_get($uri), 2;
 		$head = ($head // '') . "\x0d\x0a";
-		$ok &= like($head, qr/^HTTP\/1\.1 200 OK\x0d\x0a/, "$name, $uri, status");
+		$ok &= like($head, qr/^HTTP\/1\.1 200 OK\x0d\x0a/, "$what, status");
 		$ok &= like($head, qr/\x0d\x0aContent-Type: text\/html\x0d\x0a/,
-			"$name, $uri, Content-Type");
+			"$what, Content-Type");
 		$ok &= like($head, qr/\x0d\x0aContent-Length: $size\x0d\x0a/,
-			"$name, $uri, Content-Length");
+			"$what, Content-Length");
 		$ok &= like($head, qr/\x0d\x0aETag: "[0-9a-f]+-[0-9a-f]+"\x0d\x0a/,
-			"$name, $uri, ETag");
-		$ok &= is($body, $files{$file}, "$name, $uri, body");
+			"$what, ETag");
+		$ok &= is($body, $files{$file}, "$what, body");
 
-		my $r = http_gzip_request($uri) // '';
+		my $r = ($tls ? get($uri, 8443 + $n, $version, 'Accept-Encoding: gzip')
+			: http_gzip_request($uri)) // '';
 		($head) = split /\x0d\x0a\x0d\x0a/, $r, 2;
 		$head = ($head // '') . "\x0d\x0a";
 		$body = http_content($r);
-		$ok &= like($head, qr/^HTTP\/1\.1 200 OK\x0d\x0a/, "$name, $uri, gzip, status");
+		$ok &= like($head, qr/^HTTP\/1\.1 200 OK\x0d\x0a/, "$what, gzip, status");
 		$ok &= like($head, qr/\x0d\x0aContent-Type: text\/html\x0d\x0a/,
-			"$name, $uri, gzip, Content-Type");
+			"$what, gzip, Content-Type");
 		# gzip_min_length is 20 by default
 		if ($gzip && $size >= 20) {
 			$ok &= like($head, qr/\x0d\x0aContent-Encoding: gzip\x0d\x0a/,
-				"$name, $uri, gzip, Content-Encoding");
+				"$what, gzip, Content-Encoding");
 			$ok &= like($head, qr/\x0d\x0aVary: Accept-Encoding\x0d\x0a/,
-				"$name, $uri, gzip, Vary");
+				"$what, gzip, Vary");
 			my $plain;
 			IO::Uncompress::Gunzip::gunzip(\$body => \$plain);
 			$body = $plain;
 		} else {
 			$ok &= unlike($head, qr/\x0d\x0aContent-Encoding:/i,
-				"$name, $uri, gzip, no Content-Encoding");
-			$ok &= unlike($head, qr/\x0d\x0aVary:/i, "$name, $uri, gzip, no Vary");
+				"$what, gzip, no Content-Encoding");
+			$ok &= unlike($head, qr/\x0d\x0aVary:/i, "$what, gzip, no Vary");
 		}
-		$ok &= is($body, $files{$file}, "$name, $uri, gzip, body");
+		$ok &= is($body, $files{$file}, "$what, gzip, body");
+	}
 	}
 	$passed{$name} = $ok;
 }
 
 diag("$_: " . ($passed{$_} ? 'done' : 'not done')) for map { $_->[0] } @cases;
 diag("tuning: " . (grep { $_ } values %passed) . " of " . @cases);
+
+###############################################################################
+
+# a request over TLS of the version given, with the header given
+
+sub get {
+	my ($uri, $port, $version, $header) = @_;
+	my $s = IO::Socket::SSL->new(
+		PeerAddr => '127.0.0.1:' . port($port),
+		SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_NONE(),
+		SSL_version => $version,
+	) or return "connect failed: $IO::Socket::SSL::SSL_ERROR";
+	return http("GET $uri HTTP/1.1" . CRLF . 'Host: localhost' . CRLF
+		. 'Connection: close' . CRLF . ($header ? $header . CRLF : '') . CRLF,
+		socket => $s);
+}
 
 ###############################################################################
