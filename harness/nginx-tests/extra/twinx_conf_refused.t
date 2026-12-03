@@ -23,7 +23,8 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)->plan(62);
+my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
+	->has_daemon('openssl')->plan(65);
 
 ###############################################################################
 
@@ -92,6 +93,15 @@ my @http = (
 	'ssl_dhparam of a missing file, in a server that does TLS'
 		=> 'server { listen 127.0.0.1:8081 ssl; ssl_reject_handshake on;'
 		. ' ssl_dhparam nosuch.pem; }',
+	'ssl_dhparam of 1024 bits, which OpenSSL finds too small'
+		=> 'server { listen 127.0.0.1:8081 ssl; ssl_reject_handshake on;'
+		. ' ssl_dhparam dh1024.pem; }',
+	'ssl_dhparam of a certificate'
+		=> 'server { listen 127.0.0.1:8081 ssl; ssl_reject_handshake on;'
+		. ' ssl_dhparam cert.pem; }',
+	'ssl_dhparam of an empty file'
+		=> 'server { listen 127.0.0.1:8081 ssl; ssl_reject_handshake on;'
+		. ' ssl_dhparam empty.pem; }',
 	'server name too long for server_names_hash_bucket_size'
 		=> 'server { listen 127.0.0.1:8080; server_name ' . ('a' x 200) . '; }',
 	'server_names_hash_max_size 0'
@@ -116,6 +126,29 @@ my @server = (
 		=> 'location / { if ($uri) { proxy_pass http://127.0.0.1:8081/a; } }',
 	'ssl_buffer_size in a location' => 'location / { ssl_buffer_size 4k; }',
 );
+
+# files for ssl_dhparam: DH parameters of 1024 bits, which nginx refuses at
+# OpenSSL's default security level 2, a certificate and an empty file, which
+# hold no DH parameters; nginx reads them only in a server that does TLS
+
+my $d = $t->testdir();
+
+$t->write_file('openssl.conf', <<EOF);
+[ req ]
+default_bits = 2048
+encrypt_key = no
+distinguished_name = req_distinguished_name
+[ req_distinguished_name ]
+EOF
+
+system('openssl req -x509 -new '
+	. "-config $d/openssl.conf -subj /CN=localhost/ "
+	. "-out $d/cert.pem -keyout $d/cert.key "
+	. ">>$d/openssl.out 2>&1") == 0
+	or die "Can't create certificate: $!\n";
+system("openssl dhparam -dsaparam -out $d/dh1024.pem 1024 >>$d/openssl.out 2>&1") == 0
+	or die "Can't create DH parameters: $!\n";
+$t->write_file('empty.pem', '');
 
 # each on a port of its own, for what starts may not have closed the last yet
 
@@ -165,6 +198,9 @@ http {
     server {
         listen       127.0.0.1:8080;
         server_name  localhost;
+
+        # not read, for this server does not do TLS
+        ssl_dhparam dh1024.pem;
     }
 }
 

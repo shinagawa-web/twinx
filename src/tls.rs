@@ -818,6 +818,63 @@ fn name(name: &x509_parser::x509::X509Name, legacy: bool) -> String {
     attrs.iter().rev().enumerate().map(|(n, (i, a))| if n == 0 { a.clone() } else { format!("{}{a}", if attrs[attrs.len() - n].0 == *i { "+" } else { "," }) }).collect()
 }
 
+/// Checks the DH parameters of "ssl_dhparam" as nginx's OpenSSL does when a server that does TLS
+/// starts: the first PEM block of "DH PARAMETERS" (PKCS #3) or "X9.42 DH PARAMETERS" (from
+/// `openssl dhparam -dsaparam`) must hold them, and they must give the 112 bits of security
+/// OpenSSL's default security level 2 asks for.
+pub fn dhparam(file: &Path) -> Result<(), String> {
+    let text = std::fs::read(file).map_err(|_| format!("BIO_new_file(\"{}\") failed", file.display()))?;
+    let text = String::from_utf8_lossy(&text);
+    let read = |e: &str| format!("PEM_read_bio_DHparams(\"{}\") failed (SSL: {e})", file.display());
+    let block = text.split("-----BEGIN ").skip(1).find_map(|b| {
+        let (label, rest) = b.split_once("-----")?;
+        let x942 = match label { "DH PARAMETERS" => false, "X9.42 DH PARAMETERS" => true, _ => return None };
+        Some((x942, rest.split_once(&format!("-----END {label}-----")).map(|(body, _)| body)))
+    });
+    let Some((x942, body)) = block else { return Err(read("error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS")) };
+    let der = body.and_then(|b| crate::vars::decode_base64(&b.split_whitespace().collect::<String>()));
+    let ints = der.as_deref().and_then(der_integers).filter(|i| i.len() >= 2);
+    let Some(ints) = ints else { return Err(read("error:0488000D:PEM routines::ASN1 lib")) };
+    // PKCS #3 is p, g and an optional private value length; X9.42 is p, g, q and more.
+    let l = bits(ints[0]);
+    let n = if x942 { ints.get(2).map(|q| bits(q)) } else { ints.get(2).map(|v| v.iter().fold(0usize, |n, b| n << 8 | usize::from(*b))).filter(|&v| v > 0) };
+    if dh_security_bits(l, n) < 112 {
+        return Err(format!("SSL_CTX_set_tmp_dh(\"{}\") failed (SSL: error:0A00018A:SSL routines::dh key too small)", file.display()));
+    }
+    Ok(())
+}
+
+/// OpenSSL's BN_security_bits: the security of a group of `l` bits with a subgroup or private
+/// value of `n` bits.
+fn dh_security_bits(l: usize, n: Option<usize>) -> usize {
+    let secbits = match l { 15360.. => 256, 7680.. => 192, 3072.. => 128, 2048.. => 112, 1024.. => 80, _ => return 0 };
+    match n { None => secbits, Some(n) if n / 2 < 80 => 0, Some(n) => secbits.min(n / 2) }
+}
+
+fn bits(int: &[u8]) -> usize {
+    let int = &int[int.iter().take_while(|&&b| b == 0).count()..];
+    int.first().map_or(0, |b| 8 * int.len() - b.leading_zeros() as usize)
+}
+
+/// The INTEGERs at the top of a DER SEQUENCE, up to the first element that is not one.
+fn der_integers(der: &[u8]) -> Option<Vec<&[u8]>> {
+    fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (&tag, rest) = der.split_first()?;
+        let (&first, rest) = rest.split_first()?;
+        let (len, rest) = if first < 0x80 { (usize::from(first), rest) } else {
+            let n = usize::from(first & 0x7f);
+            if n == 0 || n > 4 || rest.len() < n { return None }
+            (rest[..n].iter().fold(0usize, |l, b| l << 8 | usize::from(*b)), &rest[n..])
+        };
+        (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
+    }
+    let (tag, mut body, _) = element(der)?;
+    if tag != 0x30 { return None }
+    let mut ints = Vec::new();
+    while let Some((0x02, int, rest)) = element(body) { ints.push(int); body = rest; }
+    Some(ints)
+}
+
 pub fn base64(data: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let quad = |c: &[u8]| { let (n, len) = (c.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - c.len())), c.len()); (0..4).map(move |i| if i <= len { DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' }) };
@@ -1843,5 +1900,41 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(client_cert(&base, (&cert, &key, None), None).is_ok());
         assert!(client_cert(&base, (&cert, &other, None), Some(&cache)).unwrap_err().starts_with("SSL_use_PrivateKey("));
         assert!(client_cert(&base, (&dir.join("none"), &key, None), None).is_err());
+    }
+
+    #[test]
+    fn dhparam_refused_as_openssl_refuses() {
+        // a DER SEQUENCE of INTEGERs of the bit lengths given, each with its top bit set
+        let der = |lens: &[usize]| {
+            let len = |n: usize| if n < 0x80 { vec![n as u8] } else if n < 0x100 { vec![0x81, n as u8] } else { vec![0x82, (n >> 8) as u8, n as u8] };
+            let body: Vec<u8> = lens.iter().flat_map(|&bits| {
+                let mut int = vec![0u8; bits.div_ceil(8)];
+                int[0] = 1 << ((bits - 1) % 8);
+                if int[0] & 0x80 != 0 { int.insert(0, 0); }
+                [vec![2], len(int.len()), int].concat()
+            }).collect();
+            [vec![0x30], len(body.len()), body].concat()
+        };
+        let pem = |label: &str, der: &[u8]| format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", base64(der));
+        let dir = std::env::temp_dir().join(format!("twinx-dh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = |name: &str, text: &str| { let f = dir.join(name); std::fs::write(&f, text).unwrap(); dhparam(&f).map_err(|e| e.replace(&f.display().to_string(), "F")) };
+        let small = "SSL_CTX_set_tmp_dh(\"F\") failed (SSL: error:0A00018A:SSL routines::dh key too small)";
+        let none = "PEM_read_bio_DHparams(\"F\") failed (SSL: error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS)";
+        assert_eq!(check("a", &pem("DH PARAMETERS", &der(&[2048, 2]))), Ok(()));
+        assert_eq!(check("b", &pem("DH PARAMETERS", &der(&[1024, 2]))).unwrap_err(), small);
+        assert_eq!(check("c", &pem("DH PARAMETERS", &der(&[2047, 2]))).unwrap_err(), small);
+        assert_eq!(check("d", &pem("X9.42 DH PARAMETERS", &der(&[2048, 2048, 224]))), Ok(()));
+        assert_eq!(check("e", &pem("X9.42 DH PARAMETERS", &der(&[1024, 1024, 160]))).unwrap_err(), small);
+        // a subgroup of 200 bits gives only 100 bits of security
+        assert_eq!(check("f", &pem("X9.42 DH PARAMETERS", &der(&[2048, 2048, 200]))).unwrap_err(), small);
+        // a private value length of 128 bits gives 64
+        assert_eq!(check("g", &pem("DH PARAMETERS", &der(&[2048, 2, 8]))).unwrap_err(), small);
+        assert_eq!(check("h", &format!("{}{}", pem("CERTIFICATE", &der(&[8])), pem("DH PARAMETERS", &der(&[3072, 2])))), Ok(()));
+        assert_eq!(check("i", &pem("CERTIFICATE", &der(&[2048, 2]))).unwrap_err(), none);
+        assert_eq!(check("j", "").unwrap_err(), none);
+        assert!(check("k", &pem("DH PARAMETERS", &[0x30, 0])).unwrap_err().starts_with("PEM_read_bio_DHparams(\"F\") failed (SSL: "));
+        assert_eq!(dhparam(&dir.join("nosuch")).unwrap_err(), format!("BIO_new_file(\"{}\") failed", dir.join("nosuch").display()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
