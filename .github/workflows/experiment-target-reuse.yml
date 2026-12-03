@@ -1,0 +1,45 @@
+# Experiment for #648, not to be merged: does main's target directory spare the
+# pull request's build? Times the judge's builds cold and with main's in place.
+name: experiment-target-reuse
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/experiment/**', '.github/workflows/experiment-target-reuse.yml']
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: cold, change: src }
+          - { variant: reuse, change: src }
+          - { variant: reuse, change: docs }
+          - { variant: reuse-incr, change: src }
+          - { variant: reuse-incr-samepath, change: src }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Name main's dependencies, as judge.yml does
+        id: deps
+        shell: bash
+        run: |
+          git checkout -q ${{ github.event.pull_request.base.sha }} -- Cargo.lock Cargo.toml rust-toolchain.toml harness
+          hash=$({ cat Cargo.lock Cargo.toml rust-toolchain.toml \
+            && PYTHONPATH=harness python3 -c 'import run_tests; print(run_tests.RUST_IMAGE)' \
+            && grep '^RUSTFLAGS_COVERAGE=' harness/judge.sh; } | sha256sum | cut -d ' ' -f 1)
+          echo "key=deps-$hash" >> "$GITHUB_OUTPUT"
+      - name: Restore main's dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/deps
+          key: ${{ steps.deps.outputs.key }}
+      - name: Measure
+        run: .github/experiment/target-reuse.sh ${{ matrix.variant }} ${{ matrix.change }} ${{ github.event.pull_request.base.sha }}
