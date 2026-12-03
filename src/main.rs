@@ -35,6 +35,7 @@ mod resolver;
 mod shm;
 mod spool;
 mod stream;
+mod symlinks;
 mod tls;
 mod upstream;
 mod vars;
