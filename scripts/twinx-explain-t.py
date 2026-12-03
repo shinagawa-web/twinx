@@ -23,7 +23,12 @@ cases proxy to one that answers with the X-A, X-B and Host headers it got, as
 "X-A=...|X-B=...|Host=...", against the "proxy_header" lines. The FastCGI
 cases pass to a FastCGI responder on port 8083, written in the test's Perl,
 that answers with the params it got but the HTTP_* ones, sorted, as
-"NAME=VALUE|...", against the "fastcgi_param" lines. A value twinx marks
+"NAME=VALUE|...", against the "fastcgi_param" lines. In the if cases each if
+block, tagged "iN" by a comment on its line, proxies to the recording server
+through the upstream named iN, and the location itself through the one named
+"none"; the recording server answers with the Host header it got, which is
+the upstream's name, against the tag on the line of the last "if" line of
+"twinx explain", or "none" when there is none. A value twinx marks
 "unevaluated" is a miss.
 
 COLUMNS lists the columns. Adding one means naming it there, giving cases its
@@ -39,7 +44,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_explain.t"
 
-COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi"]
+COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi", "if"]
 
 # Lines that open a server or a location; each gets the next tag.
 OPENS = re.compile(r"^\s*(server|location)\b.*\{\s*$")
@@ -307,6 +312,81 @@ FASTCGI = r"""
     }
 """
 
+# Port 8082 answers with the Host header it got: the name of the upstream the
+# request was proxied through. Each if block is tagged by hand.
+IFS = r"""
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+"""
+
 
 def sl(name, conf, port, host, uri, server, location):
     return (name, conf, port, host, uri, {"server": server, "location": location})
@@ -322,6 +402,10 @@ def up(name, uri, upstream_uri):
 
 def ph(name, uri, host, sent):
     return (name, PROXY_HEADERS, 8080, host, uri, {"proxy_headers": sent})
+
+
+def fi(name, uri, host, taken):
+    return (name, IFS, 8080, host, uri, {"if": taken})
 
 
 def fc(name, uri, params):
@@ -396,6 +480,17 @@ CASES = [sl(*c) for c in [
     ph("proxy_headers: upstream name as Host", "/name/", "a.example", "X-A=http|X-B=|Host=u"),
     ph("proxy_headers: $proxy_host", "/proxy_host/", "a.example", "X-A=|X-B=u|Host=u"),
     ph("proxy_headers: server's own drop http's", "/", "b.example", "X-A=|X-B=server|Host=127.0.0.1:%%PORT_8082%%"),
+] + [
+    fi("if: $arg_x equal", "/eq/?x=1", "a.example", "i1"),
+    fi("if: $arg_x not equal", "/eq/?x=2", "a.example", "none"),
+    fi("if: $arg_x regex", "/re/?x=a12", "a.example", "i2"),
+    fi("if: $arg_x regex, no match", "/re/?x=b", "a.example", "none"),
+    fi("if: $http_host regex, case-insensitive", "/host/", "B.example", "i3"),
+    fi("if: $http_host regex, no match", "/host/", "a.example", "none"),
+    fi("if: $request_method, second of two", "/method/", "a.example", "i5"),
+    fi("if: first of two", "/two/?a=1", "a.example", "i6"),
+    fi("if: both of two, the last", "/two/?a=1&b=1", "a.example", "i7"),
+    fi("if: none of two", "/two/?a=0", "a.example", "none"),
 ]
 
 
@@ -444,7 +539,8 @@ HEAD = r"""#!/usr/bin/perl
 # of the answer with explain's "header" lines; the uri cases compare the URI a
 # recording server on port 8082 got with explain's "uri" line; the fastcgi
 # cases compare the params a FastCGI responder on port 8083 got with explain's
-# "fastcgi_param" lines. Both are
+# "fastcgi_param" lines; the if cases compare the upstream an if block proxies
+# through with explain's last "if" line. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -564,6 +660,7 @@ EOF
 		uri => $body =~ m!^(/.*)$!s ? $1 : 'none',
 		proxy_headers => $body =~ /^(X-A=.*)$/s ? $1 : 'none',
 		fastcgi => $body =~ /^F:(.*)$/s ? $1 : 'none',
+		if => $body =~ /^H:(.*)$/s ? $1 : 'no answer',
 	);
 }
 
@@ -643,6 +740,7 @@ sub twinx_explain {
 			? ($1 =~ /^unevaluated\b/ ? 'unevaluated' : $1) : 'none';
 		$got{proxy_headers} = proxy_headers($out);
 		$got{fastcgi} = fastcgi_params($out);
+		$got{if} = if_taken($out, @lines);
 	}
 	return %got;
 }
@@ -656,6 +754,24 @@ sub fastcgi_params {
 	my @params = $out =~ /^fastcgi_param \S+ (.*)$/mg;
 	return 'unevaluated' if grep { /^unevaluated / } @params;
 	return join('|', sort map { s/: /=/r } @params);
+}
+
+# The tag on the line of the last "if" line, the level the request takes, or
+# "none"; the "upstream" line must name the upstream of that tag
+
+sub if_taken {
+	my ($out, @lines) = @_;
+	my @ifs = $out =~ /^if \S*:(\d+) (.*)$/mg;
+	return 'unevaluated' if grep { /^unevaluated / } @ifs;
+	my $taken = 'none';
+	if (@ifs) {
+		my $line = $lines[$ifs[-2] - 1] // '';
+		$taken = $line =~ /# (\w+)$/ ? $1 : "line $ifs[-2] has no tag";
+	}
+	my ($upstream) = $out =~ m!^upstream \S+ http://(\S+)$!m;
+	return "if $taken, upstream " . ($upstream // 'none')
+		unless ($upstream // '') eq $taken;
+	return $taken;
 }
 
 # The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the

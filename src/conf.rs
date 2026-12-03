@@ -314,7 +314,8 @@ pub enum Op {
     Return(u16, Template),
     Break,
     Set(String, Template),
-    If(Condition, Vec<Op>, Arc<Level>),
+    /// The condition, the block's script and level, and the directive's arguments as written.
+    If(Condition, Vec<Op>, Arc<Level>, Written),
 }
 
 #[derive(Debug, Clone)]
@@ -351,7 +352,7 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
-/// An add_header, add_trailer, proxy_set_header or proxy_pass directive's value as written and where it is, FILE:LINE, as
+/// An add_header, add_trailer, proxy_set_header, proxy_pass or if directive's value as written and where it is, FILE:LINE, as
 /// `twinx explain` says them.
 #[derive(Debug, Clone)]
 pub struct Written {
@@ -1495,7 +1496,7 @@ impl Builder<'_> {
                 "set" => level.script.push(set(&d.args, &d.at).map_err(at)?),
                 "if" => {
                     ifs.push((level.script.len(), d));
-                    level.script.push(condition(&d.args).map(|c| Op::If(c, Vec::new(), Arc::default())).map_err(at)?);
+                    level.script.push(condition(&d.args).map(|c| Op::If(c, Vec::new(), Arc::default(), Written { value: d.args.join(" "), at: d.at.clone() })).map_err(at)?);
                 }
                 "proxy_cookie_domain" | "proxy_cookie_path" => {
                     let (i, rewrite) = (d.name.ends_with("path") as usize, cookie_rewrite(&d.args, d.name.ends_with("domain")).map_err(at)?);
@@ -1895,7 +1896,7 @@ impl Builder<'_> {
         for (i, d) in ifs {
             let mut inner = Level { script: Vec::new(), ..level.clone() };
             self.level(d.block.as_deref().unwrap_or_default(), if ctx == SRV { SIF } else { LIF }, &mut inner)?;
-            if let Op::If(_, body, to) = &mut level.script[i] { (*body, *to) = (std::mem::take(&mut inner.script), Arc::new(inner)); }
+            if let Op::If(_, body, to, _) = &mut level.script[i] { (*body, *to) = (std::mem::take(&mut inner.script), Arc::new(inner)); }
         }
         if let Some((methods, d)) = limit {
             let mut inner = Level { script: Vec::new(), ..level.clone() };
@@ -3125,7 +3126,7 @@ mod tests {
         let c = build_text("http { server { listen 127.0.0.1:8080; location / { limit_except GET { access_log /dev/null; } if ($uri) { post_action /x; } } } }").unwrap();
         let level = &c.servers[0].locations[0].level;
         assert!(level.limit_except.as_ref().is_some_and(|(_, l)| l.access_log.len() == 1));
-        let Some(Op::If(_, _, inner)) = level.script.first() else { panic!("no if") };
+        let Some(Op::If(_, _, inner, _)) = level.script.first() else { panic!("no if") };
         assert_eq!(inner.post_action.as_deref(), Some("/x"));
         assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver 127.0.0.1; resolver_timeout 5s; } }").is_ok());
         assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver_timeout x; } }").is_err());
@@ -3825,7 +3826,7 @@ mod tests {
         let c = build_text("http { server { rewrite ^/s http://s/; set $a 1; location / { rewrite ^/l http://l/; if ($a) { set $a 2; } break; return 204; } } }").unwrap();
         assert!(matches!(c.servers[0].level.script[..], [Op::Rewrite(_), Op::Set(..)]));
         let ops = &c.servers[0].locations[0].level.script;
-        assert!(matches!(&ops[..], [Op::Rewrite(_), Op::If(_, body, _), Op::Break, Op::Return(204, _)] if matches!(body[..], [Op::Set(..)])));
+        assert!(matches!(&ops[..], [Op::Rewrite(_), Op::If(_, body, ..), Op::Break, Op::Return(204, _)] if matches!(body[..], [Op::Set(..)])));
         assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), "invalid number of arguments in \"break\" directive in t.conf:1");
     }
 
@@ -4400,7 +4401,7 @@ mod tests {
         let http = analyzed("http { fastcgi_param A 1; server { } }").0.unwrap();
         assert_eq!(at(&http.servers[0].level, "fastcgi_param", true), ["fastcgi_param A 1 t.conf:1 http"]);
         // Inside if.
-        let Some(Op::If(_, _, inner)) = a.script.first() else { panic!("{:?}", a.script) };
+        let Some(Op::If(_, _, inner, _)) = a.script.first() else { panic!("{:?}", a.script) };
         assert_eq!(at(inner, "ssi", false), ["ssi on t.conf:9 if"]);
         assert_eq!(at(inner, "fastcgi_param", true), ["fastcgi_param D 4 t.conf:8 location"]);
         // Nothing is kept when serving.

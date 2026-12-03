@@ -1086,7 +1086,7 @@ fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> S
     for op in ops {
         let rw = match op {
             Op::Set(name, value) => { let value = value.render(to, &Sent::default()); assign(to, name, value); continue }
-            Op::If(cond, body, level) => {
+            Op::If(cond, body, level, _) => {
                 if !holds(to, cond) { continue }
                 s.level = level;
                 s.proxied |= level.proxy.is_some();
@@ -2233,7 +2233,8 @@ async fn ended(to: &Request, level: &Level, prefix: &str, stop: Stop<'_>, client
     }
 }
 
-fn holds(r: &Request, cond: &Condition) -> bool {
+/// Whether `cond` of an `if` holds for `r`; a regex sets the captures, as nginx's does.
+pub fn holds(r: &Request, cond: &Condition) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let value = |t: &Template| t.render(r, &Sent::default());
     match cond {
