@@ -1535,7 +1535,8 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
     Cow::Owned(Level {
         proxy_h2: true, proxy_http_11: true, proxy_set_header: headers, proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
         proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
-        proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: Vec::new(), proxy_pass_header: Vec::new(), proxy_intercept_errors: false,
+        proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: Vec::new(), proxy_pass_header: Vec::new(), proxy_intercept_errors: level.grpc_intercept_errors,
+        proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2,
         ..level.clone()
     })
 }
@@ -1778,7 +1779,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let mut base = r;
     let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
     if precondition_fails(r, &resp) { *resp = special(412); }
-    let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || level.proxy_intercept_errors };
+    let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else { level.proxy_intercept_errors } };
     if let Some(ep) = level.error_page.iter().find(|e| e.codes.contains(&resp.status)).filter(|_| intercepted) {
         let auth = |h: &&(String, String)| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
