@@ -1399,7 +1399,7 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
     (resp, at, done)
 }
 
-async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &mut crate::ssi::Vars) -> Vec<u8> {
+async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
     if at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) {
         finish(&mut resp, (at, &done)).await;
@@ -1425,28 +1425,60 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     if r.method == "HEAD" { return; }
     finish(resp, (level, r)).await;
     load(r, level, resp);
-    let body = ssi_body(server, level, r, resp.bytes().to_vec(), &mut crate::ssi::Vars::new()).await;
+    let body = ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await;
     (resp.body, resp.cached) = (body, None);
 }
 
-async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &mut crate::ssi::Vars) -> Vec<u8> {
-    let mut out = Vec::new();
+type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + 'a>>;
+
+struct Include<'a> { body: Included<'a>, set: Option<String>, wait: bool }
+
+async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
+    let (mut out, mut pending) = (Vec::new(), Vec::new());
     for piece in crate::ssi::parse(&body) {
         let done = match piece {
             crate::ssi::Piece::Text(t) => { out.extend(t); Ok(()) }
             crate::ssi::Piece::Invalid => Err(()),
-            crate::ssi::Piece::Command(name, params) => Box::pin(ssi_command(server, r, (&name, &params), vars, &mut out)).await,
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, r, (&name, &params), vars, &mut out) {
+                Ok(Some(Include { body, set: None, wait: false })) => { pending.push((out.len(), body)); Ok(()) }
+                Ok(Some(Include { body, set, .. })) => {
+                    pending.push((usize::MAX, body));
+                    let got = settle(&mut out, std::mem::take(&mut pending)).await;
+                    match set { Some(v) => { vars.borrow_mut().insert(v, got); } None => out.extend(got) }
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(()) => Err(()),
+            },
         };
         if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(crate::ssi::ERROR) }
     }
+    settle(&mut out, pending).await;
     out
 }
 
-fn ssi_variable(r: &Request, vars: &crate::ssi::Vars, name: &str) -> Option<Vec<u8>> {
-    vars.get(name).cloned().or_else(|| crate::vars::Var::named(name)?.value(r, &Sent::default(), &crate::vars::Now::default()))
+async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Vec<u8> {
+    use std::task::Poll;
+    let (at, mut subs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+    let mut bodies: Vec<Option<Vec<u8>>> = subs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut ready = true;
+        for (sub, body) in subs.iter_mut().zip(bodies.iter_mut()).filter(|(_, b)| b.is_none()) {
+            match sub.as_mut().poll(cx) { Poll::Ready(got) => *body = Some(got), Poll::Pending => ready = false }
+        }
+        if ready { Poll::Ready(()) } else { Poll::Pending }
+    }).await;
+    let mut bodies: Vec<Vec<u8>> = bodies.into_iter().map(Option::unwrap_or_default).collect();
+    let last = if at.last() == Some(&usize::MAX) { bodies.pop().unwrap_or_default() } else { Vec::new() };
+    for (&at, body) in at.iter().zip(bodies).rev() { out.splice(at..at, body); }
+    last
 }
 
-async fn ssi_command(server: &Server, r: &Request, (name, params): (&str, &[(String, String)]), vars: &mut crate::ssi::Vars, out: &mut Vec<u8>) -> Result<(), ()> {
+fn ssi_variable(r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str) -> Option<Vec<u8>> {
+    vars.borrow().get(name).cloned().or_else(|| crate::vars::Var::named(name)?.value(r, &Sent::default(), &crate::vars::Now::default()))
+}
+
+fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[(String, String)]), vars: &'a RefCell<crate::ssi::Vars>, out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
@@ -1457,17 +1489,18 @@ async fn ssi_command(server: &Server, r: &Request, (name, params): (&str, &[(Str
         }
         "set" => {
             let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(r, vars, n))?;
-            vars.insert(param("var").ok_or(())?.to_string(), value);
+            vars.borrow_mut().insert(param("var").ok_or(())?.to_string(), value);
         }
         _ => {
             let (given, file) = match (param("virtual"), param("file")) { (Some(v), None) => (v, false), (None, Some(f)) => (f, true), _ => return Err(()) };
             let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(r, vars, n))?).into_owned();
             if file && !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
-            let body = Box::pin(sub_body(server, r, (target.split('?').next().unwrap_or_default(), &target), vars)).await;
-            match param("set") { Some(v) => { vars.insert(v.to_string(), body); } None => out.extend(body) }
+            let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
+            let body = Box::pin(async move { sub_body(server, r, (target.split('?').next().unwrap_or_default(), &target), vars).await });
+            return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn typed(types: &[String], resp: &Response) -> bool {
@@ -1509,12 +1542,12 @@ async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Respon
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
-    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &mut crate::ssi::Vars::new()).await };
+    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
     finish(resp, (level, r)).await;
     load(r, level, resp);
     let mut body = before;
     body.extend_from_slice(resp.bytes());
-    if !level.addition[1].is_empty() && resp.cut.is_none() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &mut crate::ssi::Vars::new()).await); }
+    if !level.addition[1].is_empty() && resp.cut.is_none() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await); }
     (resp.body, resp.cached) = (body, None);
 }
 
@@ -4995,6 +5028,16 @@ pub(crate) mod tests {
             assert_eq!(resp.status, status);
             if status == 200 { assert!(resp.body.starts_with(b"Active connections: ") && resp.ctype.as_deref() == Some("text/plain")); }
         }
+    }
+
+    #[test]
+    fn included_bodies_run_at_once_and_land_where_their_includes_were() {
+        let started = &std::cell::Cell::new(0);
+        let wait = |text: &'static [u8], ms: u64| -> Included<'_> { Box::pin(async move { started.set(started.get() + 1); tokio::time::sleep(Duration::from_millis(ms)).await; text.to_vec() }) };
+        let (mut out, now) = (b"ab".to_vec(), std::time::Instant::now());
+        let last = crate::stream::block_on(settle(&mut out, vec![(0, wait(b"1", 200)), (1, wait(b"2", 200)), (usize::MAX, wait(b"3", 200))]));
+        assert!(now.elapsed() < Duration::from_millis(500) && started.get() == 3);
+        assert_eq!((out, last), (b"1a2b".to_vec(), b"3".to_vec()));
     }
 
     #[test]
