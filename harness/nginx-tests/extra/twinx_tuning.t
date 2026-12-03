@@ -63,6 +63,8 @@ my @rows = (
 	'aio_write', 'location', 'aio_write on;', 0,
 	'ssl_buffer_size', 'tls', 'ssl_buffer_size 4k;', 0,
 	'ssl_dhparam', 'tls', 'ssl_dhparam dhparam.pem;', 0,
+	'ssl_early_data', 'tls',
+		'ssl_early_data on; add_header X-Early "[$ssl_early_data]";', 0,
 	'open_file_cache', 'location', 'open_file_cache max=10 inactive=60s;', 0,
 	'open_file_cache_valid', 'location',
 		'open_file_cache max=10; open_file_cache_valid 60s;', 0,
@@ -225,9 +227,10 @@ for my $dir (qw/ ofc ofs /) {
 # Content-Type, Content-Encoding, Vary, body); per answer case: status,
 # Content-Encoding, ETag, body; for open_file_cache, each of @changes: the
 # first answer in both locations, the answer within valid and the answer
-# after it
+# after it; and for ssl_early_data, a TLS 1.3 session resumed with 0-RTT:
+# early data accepted, status, $ssl_early_data, body
 $t->plan(keys(%files) * 10 * (map { $_->[3] ? (1, 1) : 1 } @cases)
-	+ 4 * @answers + 4 * @changes);
+	+ 4 * @answers + 4 * @changes + 4);
 
 $t->run();
 
@@ -282,6 +285,23 @@ for my $case (@cases) {
 	}
 	}
 	$passed{$name} = $ok;
+}
+
+# ssl_early_data: the request sent as early data on a resumed TLS 1.3 session
+
+{
+	my ($n) = map { $_->[1] } grep { $_->[0] eq 'ssl_early_data' } @cases;
+	my $port = port(8443 + $n);
+	$t->write_file('early.txt', "GET /$n/small.html HTTP/1.1" . CRLF
+		. 'Host: localhost' . CRLF . 'Connection: close' . CRLF . CRLF);
+	my $client = "openssl s_client -connect 127.0.0.1:$port -tls1_3 -ign_eof";
+	`$client -sess_out $d/early.sess < $d/early.txt 2>&1`;
+	my $r = `$client -sess_in $d/early.sess -early_data $d/early.txt < /dev/null 2>&1`;
+	my $ok = like($r, qr/Early data was accepted/, 'ssl_early_data, accepted');
+	$ok &= like($r, qr/^HTTP\/1\.1 200 OK\x0d$/m, 'ssl_early_data, status');
+	$ok &= like($r, qr/^X-Early: \[1\]\x0d$/m, 'ssl_early_data, variable');
+	$ok &= like($r, qr/\x0d\x0a\x0d\x0asmall/, 'ssl_early_data, body');
+	$passed{ssl_early_data} &&= $ok;
 }
 
 my @names = map { $_->[0] } @cases;

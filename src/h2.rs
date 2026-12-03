@@ -1063,7 +1063,7 @@ async fn exchange(config: Arc<Config>, request: Vec<u8>, body: Option<UnboundedR
     // Room for a 16 KB head besides the body that may wait, so an answer that waits for nothing comes whole at once.
     let ((ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
     let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(reader)) });
-    let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin))));
+    let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
     let (mut reply, mut part, mut told) = (Reply { buf: buffer(), bodiless: request.starts_with(b"HEAD "), comes: None }, Part::default(), 0);
     let (mut ours, mut to) = tokio::io::split(ours);
     let passes = async move {

@@ -271,9 +271,9 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         } else { None };
         let _proxied = proxied;
         let Some(plain) = (if tls { Box::pin(crate::tls::plain(&stream)).await } else { Some(true) }) else { return };
-        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr)).await.map(|(s, ssl)| (s, Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), None)) };
-        let Some((stream, ssl)) = accepted else { return };
-        connection(&config, stream, (addr, local, peer, ssl), fresh, None).await
+        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), Vec::new(), None)) };
+        let Some((stream, early, ssl)) = accepted else { return };
+        connection(&config, stream, (addr, local, peer, ssl), fresh, None, early).await
     }
 }
 
@@ -341,9 +341,10 @@ pub(crate) struct Origin {
     pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
 }
 
-pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>) {
+pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
     let mut fresh = Some(fresh);
-    let mut buf = Vec::new();
+    // Early data, if the client sent any, is the start of the first request.
+    let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((Instant::now(), 0), |o| (o.connected, o.number - 1)), None);
     let (mut piped, mut nodelay, mut spare) = (false, false, None);
     let mut timer = None;

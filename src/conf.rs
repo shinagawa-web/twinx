@@ -1685,13 +1685,7 @@ impl Builder<'_> {
                 "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
                 // Only checked: the TLS record size does not change what a client gets.
                 "ssl_buffer_size" => { size(&d.args[0]).map_err(|_| invalid())?; }
-                // rustls takes 0-RTT only with stateful resumption, and nginx takes it with session
-                // tickets too, so twinx does not do it: "on" stops serving, and checking notes it.
-                "ssl_early_data" => if flag(d).map_err(at)? {
-                    let what = "\"ssl_early_data on\" is not implemented by twinx".to_string();
-                    if !crate::config::analyzing() { return Err(format!("{what} in {}", d.at)); }
-                    crate::config::note(&d.at, what);
-                }
+                "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
                 "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
                 "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
@@ -3692,7 +3686,6 @@ mod tests {
             ("events { } http { ssl_buffer_size 1g; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_buffer_size -1; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_early_data yes; }", "invalid value \"yes\" in \"ssl_early_data\" directive, it must be \"on\" or \"off\" in t.conf:1"),
-            ("events { } http { ssl_early_data on; }", "\"ssl_early_data on\" is not implemented by twinx in t.conf:1"),
             ("events { } http { open_file_cache max=0; }", "invalid \"open_file_cache\" parameter \"max=0\" in t.conf:1"),
             ("events { } http { open_file_cache max=+5; }", "invalid \"open_file_cache\" parameter \"max=+5\" in t.conf:1"),
             ("events { } http { open_file_cache inactive=10s; }", "\"open_file_cache\" must have the \"max\" parameter in t.conf:1"),
