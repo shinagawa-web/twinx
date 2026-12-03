@@ -15,7 +15,9 @@ request is for:
 Every pull request must build, pass cargo test and keep every expected
 subtest that passes on main passing. A Fixer pull request may only touch
 twinx's code, must make the file it names pass, and nginx-tests must run
-at least 99% of the executable lines it adds. Files that fail on main are
+at least 99% of the executable lines it adds. On the files that pass on
+main and with the pull request, "twinx check" may not give a skip note or a
+non-zero exit that main's check of the same file did not give. Files that fail on main are
 allowed: they are the Fixer's work queue, so a green check means main did
 not get worse, not that every file passes.
 
@@ -74,27 +76,44 @@ def passing(results, name):
     return {n for n, s in file["tests"].items() if s == "ok"} if file else set()
 
 
+def note_key(note):
+    """A note without the line number "twinx check" puts after the file name, so that a line
+    added above it does not make it new."""
+    return re.sub(r"^(\S+?):\d+: ", r"\1: ", note)
+
+
 def check_findings(baseline, results, names):
     """What "twinx check" gave on the configurations of the files in names, which pass on main
     and on the merged tree: a note that it dropped something, or a non-zero exit where main's
-    check of the same start exited 0. Files without "checks" (older results) are left out."""
-    findings = []
+    check of the same start exited 0. Starts are matched by order and notes by text without
+    line numbers. Returns (judged, recorded): judged are the findings main's check of the same
+    file did not have, recorded the ones it had. Where main's results have no "checks" (a
+    baseline cached before they were recorded), nothing is judged. Files without "checks" in
+    the merged tree's results are left out."""
+    judged, recorded = [], []
     for name in sorted(names):
         checks = (results or {}).get(name, {}).get("checks")
         if not checks:
             continue
-        main_checks = (baseline or {}).get(name, {}).get("checks") or []
+        main_checks = (baseline or {}).get(name, {}).get("checks")
+        comparable = main_checks is not None
+        main_checks = main_checks or []
         for i, check in enumerate(checks):
+            main_check = main_checks[i] if i < len(main_checks) else {}
+            main_notes = {note_key(n) for n in main_check.get("notes", [])}
             notes = [n for n in check.get("notes", []) if not CHECK_READ.match(n)]
-            dropped = next((n for n in notes if CHECK_NOTES.search(n)), None)
-            if dropped is not None:
-                findings.append(f"{name}: {dropped}")
-                break
-            main_exit = main_checks[i].get("exit") if i < len(main_checks) else None
-            if check.get("exit") not in (0, None) and main_exit == 0:
-                findings.append(f"{name}: exit {check['exit']}" + (f", {notes[0]}" if notes else ""))
-                break
-    return findings
+            for note in notes:
+                if not CHECK_NOTES.search(note):
+                    continue
+                finding = f"{name}: {note}"
+                into = judged if comparable and note_key(note) not in main_notes else recorded
+                if finding not in judged and finding not in recorded:
+                    into.append(finding)
+            if check.get("exit") not in (0, None) and main_check.get("exit") == 0:
+                finding = f"{name}: exit {check['exit']}" + (f", {notes[0]}" if notes else "")
+                if finding not in judged:
+                    judged.append(finding)
+    return judged, recorded
 
 
 def load_json(path):
@@ -134,8 +153,9 @@ def markdown(verdict):
         lines.append(f"- src/ lines run by the unit tests (recorded, not judged): {unit['covered']} of "
                      f"{unit['lines']} ({unit['percent']}%){unit_time(unit)}{main_part}")
     if verdict.get("checks"):
-        # Recorded, not judged yet (#572): failing the pull request on it is the next step.
-        lines.append("- `twinx check` on configurations of files that pass (recorded, not judged): "
+        # Findings main's check also has, such as configurations written that way on purpose (#572).
+        why = "as on main" if verdict.get("checks_compared") else "main's results have no checks to compare with"
+        lines.append(f"- `twinx check` on configurations of files that pass ({why}; recorded, not judged): "
                      + "; ".join(f"`{f}`" for f in verdict["checks"]))
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
@@ -210,7 +230,10 @@ def main():
                 f"this pull request adds, below {COVERAGE_THRESHOLD}%; not run: {missed}"
             )
 
-    checks = check_findings(baseline, results, set(passing_before) & set(passing_after))
+    checks_judged, checks = check_findings(baseline, results, set(passing_before) & set(passing_after))
+    if checks_judged:
+        problems.append("`twinx check` gives on configurations of files that pass what main's check of the same "
+                        "file does not (a skip note or a refusal): " + "; ".join(f"`{f}`" for f in checks_judged))
 
     verdict = {
         "branch": args.branch,
@@ -231,6 +254,8 @@ def main():
         "unit": load_json(args.unit),
         "unit_main": load_json(args.unit_main),
         "checks": checks,
+        "checks_judged": checks_judged,
+        "checks_compared": any("checks" in f for f in (baseline or {}).values()),
     }
     Path(args.verdict).write_text(json.dumps(verdict, indent=2))
     Path(args.comment).write_text(markdown(verdict))

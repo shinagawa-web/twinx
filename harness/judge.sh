@@ -22,7 +22,9 @@ set -euo pipefail
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
-RUSTFLAGS_COVERAGE="-C instrument-coverage -C llvm-args=-runtime-counter-relocation"
+# codegen-units=16 overrides the release profile's 1 (later -C wins), so twinx builds
+# on every core; on this line, since the dependencies' cache key hashes it.
+RUSTFLAGS_COVERAGE="-C instrument-coverage -C llvm-args=-runtime-counter-relocation -C codegen-units=16"
 OUT="$JUDGE_DIR/out"
 mkdir -p "$OUT" "$JUDGE_DIR/cargo"
 cd "$TWINX_REPO"
@@ -112,8 +114,9 @@ baseline() {
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   start_unit_tests "$tree" "$OUT/unit-main.json"
   # --check-configs: "twinx check" on each configuration, which judge.py compares with the pull request's.
+  # --durations: longest first, by nginx's seconds, the only earlier ones here.
   python3 "$HARNESS/run_tests.py" --profiles "$profiles" --twinx "$binary" --check-configs \
-    --out "$OUT/baseline.json" || status=$?
+    --durations "$OUT/reference.json" --out "$OUT/baseline.json" || status=$?
   finish_unit_tests || true
   return "$status"
 }
@@ -157,8 +160,9 @@ pr() {
   local profiles="$JUDGE_DIR/profiles"
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   [ "$build" != success ] || start_unit_tests "$tree" "$OUT/unit.json"
+  # --durations: longest first, by the seconds each file took against main.
   python3 "$HARNESS/run_tests.py" --profiles "$profiles" \
-    --twinx "$binary" --check-configs --out "$OUT/results.json" || true
+    --twinx "$binary" --check-configs --durations "$OUT/baseline.json" --out "$OUT/results.json" || true
   if [ "$build" = success ]; then
     finish_unit_tests && test=success || test=failure
   fi

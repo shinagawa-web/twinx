@@ -16,15 +16,17 @@ on:
   push:
     branches: [main]
 
-# A newer push makes the older commit's results useless: the judge measures
-# pull requests only against main as it is when the judge starts, so judge runs
-# that start from now on look only for the newer commit's results. Cancelling
-# the older run starts the newer one at once instead of after it, and saves the
-# runner's time. A judge run that started on the older commit and did not find
-# its results is measuring it by itself.
+# One group per commit, never cancelled: every main commit gets its results,
+# even when several pull requests are merged within the run's 5-6 minutes. A
+# judge run that starts on a commit whose run is cancelled finds no results and
+# measures main itself, which adds 5.5-6 minutes; in a burst of merges, cancelling
+# left no finished run at all. A run started again on the same commit waits for
+# the first one and then finds its results in the cache. Runs on different
+# commits save under different keys; where they share the dependencies' key,
+# the later save finds the key taken and leaves it, without failing.
 concurrency:
-  group: baseline
-  cancel-in-progress: true
+  group: baseline-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   baseline:
