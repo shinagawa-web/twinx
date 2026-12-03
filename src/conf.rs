@@ -61,7 +61,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("if", SRV | LOC, 1, usize::MAX, true),
     ("root", HSL | LIF, 1, 1, false),
     ("log_format", HTTP, 2, usize::MAX, false),
-    ("access_log", HSL | LIF, 1, usize::MAX, false),
+    ("access_log", HSL | LIF | LMT, 1, usize::MAX, false),
     ("open_log_file_cache", HSL, 1, 4, false),
     ("client_body_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("proxy_temp_path", HTTP | SRV | LOC, 1, 4, false),
@@ -135,7 +135,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("early_hints", HSL, 1, usize::MAX, false),
     ("proxy_set_body", HSL, 1, 1, false),
     ("expires", HSL | LIF, 1, 2, false),
-    ("post_action", HSL, 1, 1, false),
+    ("post_action", HSL | LIF, 1, 1, false),
     ("alias", LOC, 1, 1, false),
     ("absolute_redirect", HSL, 1, 1, false),
     ("server_tokens", HSL, 1, 1, false),
@@ -191,8 +191,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_cookie_path", HSL, 1, 2, false),
     ("proxy_redirect", HSL, 1, 2, false),
     ("proxy_cookie_flags", HSL, 1, 4, false),
-    ("resolver", HSL, 1, usize::MAX, false),
-    ("resolver_timeout", HSL, 1, 1, false),
+    ("resolver", HSL | UPS, 1, usize::MAX, false),
+    ("resolver_timeout", HSL | UPS, 1, 1, false),
     ("gzip", HSL | LIF, 1, 1, false),
     ("gzip_static", HSL, 1, 1, false),
     ("gunzip", HSL, 1, 1, false),
@@ -897,6 +897,10 @@ impl Builder<'_> {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
             block.iter().enumerate().try_for_each(|(i, s)| self.check(s, UPS).and_then(|()| once(&block[..i], s)))?;
+            // Only servers marked "resolve" use them, and twinx refuses that parameter, so they are checked and kept nowhere.
+            for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
+                if s.name == "resolver" { Resolver::parse(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { seconds(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
+            }
             let peers = block.iter().filter(|s| s.name == "server").map(|s| {
                 let p = peer(&s.args).map_err(|e| format!("{e} in {}", s.at))?;
                 if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
@@ -1014,11 +1018,16 @@ impl Builder<'_> {
         if !l.ssl_certificate.is_empty() || l.ssl_reject_handshake {
             if [1, 2].contains(&l.ssl_verify_client) && l.ssl_client_certificate.is_none() && l.ssl_trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
+            if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
         let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.clone(), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
-        let extra = conf_commands(&l.ssl_conf_command, &mut options)?;
+        // nginx applies "ssl_conf_command" only to a server that does TLS, so a bad one elsewhere is never seen.
+        let extra = match conf_commands(&l.ssl_conf_command, &mut options) {
+            Err(_) if l.ssl_certificate.is_empty() && !l.ssl_reject_handshake => [Vec::new(), Vec::new()],
+            r => r?,
+        };
         let pairs = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).chain(extra[0].iter().zip(&extra[1]));
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
@@ -1184,8 +1193,9 @@ impl Builder<'_> {
                 "ssl_verify_client" => level.ssl_verify_client = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\"", d.args[0])))? as u8,
                 "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
                 "ssl_ocsp_responder" | "ssl_stapling_responder" => {
-                    let url = Some(d.args[0].clone()).filter(|u| u.starts_with("http://") || d.name == "ssl_stapling_responder").ok_or_else(|| at(format!("invalid URL prefix in OCSP responder \"{}\" in resolver", d.args[0])))?;
-                    if d.name == "ssl_ocsp_responder" { level.ssl_ocsp_responder = Some(url) } else { level.ssl_stapling_responder = Some(url) }
+                    // nginx reads the URL of "ssl_ocsp_responder" only for a server that does TLS with "ssl_ocsp" on.
+                    let url = Some(d.args[0].clone());
+                    if d.name == "ssl_ocsp_responder" { level.ssl_ocsp_responder = url } else { level.ssl_stapling_responder = url }
                 }
                 "ssl_stapling" => level.ssl_stapling = flag(d).map_err(at)?,
                 "ssl_stapling_verify" => level.ssl_stapling_verify = flag(d).map_err(at)?,
@@ -1386,7 +1396,7 @@ impl Builder<'_> {
                 "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
                 "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
                 "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
-                "set_real_ip_from" => real_from.get_or_insert_default().extend(Some(crate::geo::net(&d.args[0]).ok_or_else(|| at(format!("invalid parameter \"{}\"", d.args[0])))?)),
+                "set_real_ip_from" => real_from.get_or_insert_default().extend(real_ip_from(&d.args[0]).map_err(at)?),
                 "real_ip_header" => level.real_ip_header = d.args[0].clone(),
                 "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
                 "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
@@ -1844,6 +1854,17 @@ fn protocols(args: &[String]) -> Result<[bool; 2], String> {
 }
 
 /// KTLS changes nothing: twinx keeps TLS in user space.
+/// Like nginx, what is not an address or a network is a host name, resolved once when reading:
+/// so "1" is 0.0.0.1, as inet_aton() reads it.
+fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
+    if let Some(net) = crate::geo::net(arg) { return Ok(vec![net]) }
+    let not_found = || format!("host not found in set_real_ip_from \"{arg}\"");
+    if arg.contains('/') { return Err(not_found()) }
+    let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(arg, 0)).map_err(|_| not_found())?;
+    let nets: Vec<_> = addrs.filter_map(|a| crate::geo::net(&a.ip().to_string())).collect();
+    if nets.is_empty() { Err(not_found()) } else { Ok(nets) }
+}
+
 fn conf_commands(commands: &[(String, String)], options: &mut crate::tls::Options) -> Result<[Vec<PathBuf>; 2], String> {
     let mut files = [Vec::new(), Vec::new()];
     for (name, value) in commands {
@@ -2298,6 +2319,18 @@ mod tests {
         let ret: Vec<_> = c.servers[0].locations.iter().map(|l| return_code(&l.level)).collect();
         assert_eq!(ret, [302, 302]);
         assert!(build_text("http { server { location /a { return http://; } } }").unwrap_err().starts_with("invalid return code \"http://\""));
+    }
+
+    #[test]
+    fn directives_nginx_allows_in_more_places() {
+        let c = build_text("http { server { listen 127.0.0.1:8080; location / { limit_except GET { access_log /dev/null; } if ($uri) { post_action /x; } } } }").unwrap();
+        let level = &c.servers[0].locations[0].level;
+        assert!(level.limit_except.as_ref().is_some_and(|(_, l)| l.access_log.len() == 1));
+        let Some(Op::If(_, _, inner)) = level.script.first() else { panic!("no if") };
+        assert_eq!(inner.post_action.as_deref(), Some("/x"));
+        assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver 127.0.0.1; resolver_timeout 5s; } }").is_ok());
+        assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver_timeout x; } }").is_err());
+        assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver no-such-host.invalid; } }").is_err());
     }
 
     #[test]
@@ -3202,7 +3235,10 @@ mod tests {
         assert_eq!(ocsp_cache("shared:OCSP:1m"), Ok(Some("OCSP".to_string())));
         assert_eq!(ocsp_cache("shared::1m"), Err("invalid value \"shared::1m\"".to_string()));
         assert!(build_text("http { ssl_ocsp yes; }").unwrap_err().starts_with("invalid value \"yes\" in \"ssl_ocsp\" directive"));
-        assert!(build_text("http { ssl_ocsp_responder https://a; }").unwrap_err().starts_with("invalid URL prefix in OCSP responder \"https://a\""));
+        // Like nginx, the URL is read only for a server that does TLS with "ssl_ocsp" on.
+        for text in ["http { ssl_ocsp_responder 1; }", "http { server { listen 127.0.0.1:8080; ssl_ocsp_responder 1; } }", "http { ssl_ocsp on; ssl_ocsp_responder 1; server { listen 127.0.0.1:8080; } }"] { assert!(build_text(text).is_ok(), "{text}") }
+        let text = "http { ssl_ocsp on; ssl_ocsp_responder https://a; server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; } }";
+        assert!(build_text(text).unwrap_err().starts_with("invalid URL prefix in OCSP responder \"https://a\""));
     }
 
     #[test]
@@ -3214,6 +3250,10 @@ mod tests {
 
     #[test]
     fn ssl_conf_commands() {
+        // nginx applies them only to a server that does TLS.
+        for text in ["http { ssl_conf_command 1 1; }", "http { server { listen 127.0.0.1:8080; ssl_conf_command 1 1; } }"] { assert!(build_text(text).is_ok(), "{text}") }
+        let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command 1 1; } }";
+        assert!(build_text(text).unwrap_err().starts_with("SSL_CONF_cmd(\"1\", \"1\") failed"));
         let mut options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: true, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
         let commands = |c: &[(&str, &str)]| c.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
         let files = conf_commands(&commands(&[("Options", "-SessionTicket, -ServerPreference"), ("Certificate", "/c.crt"), ("PrivateKey", "/c.key")]), &mut options).unwrap();
@@ -3488,7 +3528,15 @@ mod tests {
         let l = &c.servers[0].locations[0].level;
         assert_eq!((l.real_ip_from.len(), l.real_ip_header.as_str(), l.real_ip_recursive, c.servers[0].level.real_ip_header.as_str()), (2, "proxy_protocol", true, "X-Real-IP"));
         assert_eq!(c.servers[0].proxy_protocol, ["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]);
-        assert!(build_text("http { set_real_ip_from x; }").is_err());
+        assert_eq!(build_text("http { set_real_ip_from no-such-host.invalid; }").unwrap_err(), "host not found in set_real_ip_from \"no-such-host.invalid\" in t.conf:1");
+        assert_eq!(build_text("http { set_real_ip_from 1/8; }").unwrap_err(), "host not found in set_real_ip_from \"1/8\" in t.conf:1");
+        // nginx resolves what is not an address as a host name, and "1" is 0.0.0.1 then.
+        for text in ["http { set_real_ip_from 1; server { } }", "http { server { set_real_ip_from 1; } }", "http { server { location / { set_real_ip_from 1; } } }"] {
+            let c = build_text(text).unwrap();
+            let s = &c.servers[0];
+            assert_eq!(s.locations.first().map_or(&s.level, |l| &l.level).real_ip_from.len(), 1, "{text}");
+        }
+        assert_eq!(real_ip_from("1"), Ok(vec![crate::geo::net("0.0.0.1").unwrap()]));
     }
 
     #[test]
