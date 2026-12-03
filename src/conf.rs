@@ -723,6 +723,7 @@ fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.servers = b.http(block)?;
                 config.conflicts = conflicting_names(block, &config.servers);
                 config.conflicts.extend(dropped_arrays(block));
+                config.conflicts.extend(proxy_pass_slashes(block));
             }
             _ => {}
         }
@@ -1914,6 +1915,45 @@ fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
+/// Finds each prefix location whose `proxy_pass` has a URI part that disagrees with it about the
+/// trailing slash. nginx replaces the part of the request URI that matched the location with
+/// that URI, so `location /a/ { proxy_pass http://b/c; }` sends `/a/x` as `/cx`, and
+/// `location /a { proxy_pass http://b/c/; }` sends `/a/x` as `/c//x`. Exact, regex and named
+/// locations, `if` and `limit_except` are left out: there nginx does not replace, or refuses a
+/// URI part. So are a `proxy_pass` with variables and a location that rewrites the URI.
+fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
+    fn uri(pass: &str) -> Option<&str> {
+        let lower = pass.to_ascii_lowercase();
+        let rest = &pass[["http://", "https://"].iter().find(|s| lower.starts_with(*s))?.len()..];
+        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("unix:") { return rest[5..].find(':').map(|i| &rest[5 + i + 1..]) }
+        rest.find('/').map(|i| &rest[i..])
+    }
+    fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            walk(inner, out);
+            if d.name != "location" || inner.iter().any(|e| e.name == "rewrite") { continue }
+            let loc = match d.args.as_slice() {
+                [m, l] if m == "^~" => l.as_str(),
+                [l] if l.starts_with("^~") => &l[2..],
+                [l] if !l.starts_with(['=', '~', '@']) => l.as_str(),
+                _ => continue,
+            };
+            let Some(pass) = inner.iter().find(|e| e.name == "proxy_pass" && e.args.len() == 1 && !e.args[0].contains('$')) else { continue };
+            let Some(to) = uri(&pass.args[0]).filter(|u| !u.is_empty()) else { continue };
+            let (request, sent) = match (loc.ends_with('/'), to.ends_with('/')) {
+                (true, false) => (format!("{loc}x"), format!("{to}x")),
+                (false, true) => (format!("{loc}/x"), format!("{to}/x")),
+                _ => continue,
+            };
+            out.push((pass.at.clone(), format!("\"proxy_pass {}\" in location \"{loc}\" of {} sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash", pass.args[0], d.at)));
+        }
+    }
+    let mut out = Vec::new();
+    walk(block, &mut out);
+    out
+}
+
 fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -2560,6 +2600,23 @@ mod tests {
         assert!(dropped("http { add_header X-A a; server { add_header_inherit off; add_header X-B b; } }").is_empty());
         assert_eq!(dropped("http { add_header_inherit merge;\nadd_header X-A a; server { location / {\nadd_header_inherit on; add_header X-B b; } } }"), [warning("add_header", "X-A", "2", "3")]);
         assert!(dropped("http { add_header X-A a; server { add_trailer_inherit merge; add_header X-B b; } }").len() == 1);
+    }
+
+    #[test]
+    fn proxy_pass_slash_mismatches() {
+        let found = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+        let warning = |pass: &str, loc: &str, request: &str, sent: &str| (String::from("t.conf:3"), format!("\"proxy_pass {pass}\" in location \"{loc}\" of t.conf:2 sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash"));
+        assert_eq!(found("location /api/ {\nproxy_pass http://127.0.0.1:8081/v1;\n}"), [warning("http://127.0.0.1:8081/v1", "/api/", "/api/x", "/v1x")]);
+        assert_eq!(found("location /api {\nproxy_pass http://127.0.0.1:8081/;\n}"), [warning("http://127.0.0.1:8081/", "/api", "/api/x", "//x")]);
+        assert_eq!(found("location ^~ /api {\nproxy_pass http://127.0.0.1:8081/v1/;\n}"), [warning("http://127.0.0.1:8081/v1/", "/api", "/api/x", "/v1//x")]);
+        assert_eq!(found("location / {\nproxy_pass http://unix:/tmp/s.sock:/v1;\n}"), [warning("http://unix:/tmp/s.sock:/v1", "/", "/x", "/v1x")]);
+        assert_eq!(found("location / { location /api/ {\nproxy_pass https://b/v1;\n} }").len(), 1);
+        // no URI part, slashes that agree, exact and regex locations, variables and rewrites
+        for text in ["location /api/ { proxy_pass http://b; }", "location /api/ { proxy_pass http://b/; }", "location /api { proxy_pass http://b/v1; }",
+            "location = /api { proxy_pass http://b/v1/; }", "location ~ ^/api { proxy_pass http://b; }", "location /api { proxy_pass http://unix:/tmp/s.sock; }",
+            "location /api/ { proxy_pass http://b/v1$request_uri; }", "location /api/ { rewrite ^ /x break; proxy_pass http://b/v1; }"] {
+            assert!(found(text).is_empty(), "{text}");
+        }
     }
 
     #[test]
