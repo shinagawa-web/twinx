@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Write harness/nginx-tests/extra/twinx_directives.t from src/nginx_directives.rs.
 
-For each directive given sample arguments below, the test checks the verdict
-of the server under test's -t on small configurations: the directive in a
-context it is allowed in (accepted), in one where it is not (refused), with one
-argument too few and with one too many (refused). The verdicts come from the
-table, which scripts/nginx-directives.py generates from nginx's source.
+The test checks the verdict of the server under test's -t on small
+configurations. Every directive of the table is tried in each context the table
+allows it in (accepted). The directives of MODULES, SAMPLES and OTHER_FLAGS are
+also tried in a context where they are not allowed, with one argument too few
+and with one too many (refused). The verdicts come from the table, which
+scripts/nginx-directives.py generates from nginx's source.
 
-Arguments must be valid for the directive, so only the directives in SAMPLES
-are covered; LEFT_OUT lists those of the covered modules left out, and why.
+The arguments of an accepted case come from CONTEXT_SAMPLES, else SAMPLES, else
+the table's kind ("on" for a flag, "1" for each argument). PREREQS adds the
+lines a directive needs first, such as the zone it names. LEFT_OUT and
+LEFT_OUT_CASES list the (directive, context) pairs left out, and why; the
+generator prints them with -v.
 
   scripts/twinx-directives-t.py
 """
@@ -170,6 +174,97 @@ SAMPLES = {
     "worker_processes": ("1", None),
     "worker_rlimit_nofile": ("1024", None),
     "worker_shutdown_timeout": ("10s", None),
+    # values of a type the kind's default "1" is not
+    "add_header_inherit": ("off", None),
+    "add_trailer_inherit": ("off", None),
+    "allow": ("127.0.0.1", None),
+    "auth_request_set": ("$a $uri", None),
+    "autoindex_format": ("html", None),
+    "charset_map": ("koi8-r utf-8", "{ }"),
+    "dav_access": ("user:rw", None),
+    "dav_methods": ("off", None),
+    "debug_points": ("abort", None),
+    "deny": ("127.0.0.1", None),
+    "fastcgi_bind": ("127.0.0.1", None),
+    "fastcgi_buffers": ("8 4k", None),
+    "fastcgi_busy_buffers_size": ("8k", None),
+    "fastcgi_cache": ("fz", None),
+    "fastcgi_cache_methods": ("GET HEAD", None),
+    "fastcgi_cache_path": ("fcache keys_zone=fz2:1m", None),
+    "fastcgi_cache_use_stale": ("off", None),
+    "fastcgi_ignore_headers": ("X-Accel-Expires", None),
+    "fastcgi_max_temp_file_size": ("1024m", None),
+    "fastcgi_next_upstream": ("error", None),
+    "fastcgi_pass": ("127.0.0.1:9000", None),
+    "fastcgi_split_path_info": (r"^(.+\.php)(.*)$", None),
+    "fastcgi_store_access": ("user:rw", None),
+    "fastcgi_temp_file_write_size": ("16k", None),
+    "geo": ("$g", "{ default 0; }"),
+    "grpc_bind": ("127.0.0.1", None),
+    "grpc_ignore_headers": ("X-Accel-Expires", None),
+    "grpc_next_upstream": ("error", None),
+    "grpc_pass": ("127.0.0.1:9000", None),
+    "grpc_ssl_certificate_cache": ("off", None),
+    "grpc_ssl_protocols": ("TLSv1.2", None),
+    "gzip_hash": ("8k", None),
+    "gzip_static": ("on", None),
+    "gzip_window": ("8k", None),
+    "http2_pool_size": ("4k", None),
+    "http2_recv_buffer_size": ("256k", None),
+    "if": ("($uri)", "{ }"),
+    "image_filter": ("off", None),
+    "limit_conn": ("cz 1", None),
+    "limit_conn_log_level": ("error", None),
+    "limit_conn_status": ("503", None),
+    "limit_conn_zone": ("$remote_addr zone=cz2:1m", None),
+    "limit_req_log_level": ("error", None),
+    "limit_req_status": ("503", None),
+    "limit_req_zone": ("$remote_addr zone=rz2:1m rate=1r/s", None),
+    "map": ("$uri $m", "{ default 0; }"),
+    "memcached_bind": ("127.0.0.1", None),
+    "memcached_next_upstream": ("error", None),
+    "memcached_pass": ("127.0.0.1:11211", None),
+    "random": ("two", None),
+    "scgi_bind": ("127.0.0.1", None),
+    "scgi_buffers": ("8 4k", None),
+    "scgi_busy_buffers_size": ("8k", None),
+    "scgi_cache": ("sz", None),
+    "scgi_cache_methods": ("GET HEAD", None),
+    "scgi_cache_path": ("scache keys_zone=sz2:1m", None),
+    "scgi_cache_use_stale": ("off", None),
+    "scgi_ignore_headers": ("X-Accel-Expires", None),
+    "scgi_max_temp_file_size": ("1024m", None),
+    "scgi_next_upstream": ("error", None),
+    "scgi_pass": ("127.0.0.1:9000", None),
+    "scgi_store_access": ("user:rw", None),
+    "scgi_temp_file_write_size": ("16k", None),
+    "split_clients": ("$uri $s", "{ * a; }"),
+    "ssl_certificate_cache": ("off", None),
+    "ssl_ocsp": ("off", None),
+    "ssl_ocsp_cache": ("off", None),
+    "ssl_protocols": ("TLSv1.2", None),
+    "ssl_session_cache": ("off", None),
+    "ssl_verify_client": ("off", None),
+    "use": ("epoll", None),
+    "userid": ("off", None),
+    "userid_flags": ("off", None),
+    "uwsgi_bind": ("127.0.0.1", None),
+    "uwsgi_buffers": ("8 4k", None),
+    "uwsgi_busy_buffers_size": ("8k", None),
+    "uwsgi_cache": ("uz", None),
+    "uwsgi_cache_background_update": ("off", None),
+    "uwsgi_cache_methods": ("GET HEAD", None),
+    "uwsgi_cache_path": ("ucache keys_zone=uz2:1m", None),
+    "uwsgi_cache_use_stale": ("off", None),
+    "uwsgi_ignore_headers": ("X-Accel-Expires", None),
+    "uwsgi_max_temp_file_size": ("1024m", None),
+    "uwsgi_next_upstream": ("error", None),
+    "uwsgi_pass": ("127.0.0.1:9000", None),
+    "uwsgi_ssl_certificate_cache": ("off", None),
+    "uwsgi_ssl_protocols": ("TLSv1.2", None),
+    "uwsgi_store_access": ("user:rw", None),
+    "uwsgi_temp_file_write_size": ("16k", None),
+    "zone": ("z 64k", None),
 }
 
 # Flag directives of the sample of other modules that are covered.
@@ -184,6 +279,98 @@ LEFT_OUT = {
     "proxy_ssl_trusted_certificate": "needs a certificate file",
     "proxy_ssl_password_file": "reads a password file while parsing",
     "proxy_ssl_conf_command": "valid commands depend on the OpenSSL build",
+}
+
+# (directive, context) left out of the accepted cases, and why; "*" for every context.
+# NO_SAMPLE: nginx 1.30.6 refuses the arguments the table's kind gives (or the
+# skeleton lacks a prerequisite), and no hand-written sample is there yet.
+NO_SAMPLE = "no valid sample yet"
+LEFT_OUT_CASES = {
+    ("client_body_temp_path", "Http"): NO_SAMPLE,
+    ("daemon", "Main"): NO_SAMPLE,
+    ("events", "Main"): NO_SAMPLE,
+    ("fastcgi_temp_path", "Http"): NO_SAMPLE,
+    ("geoip_city", "Http"): NO_SAMPLE,
+    ("geoip_city", "Stream"): NO_SAMPLE,
+    ("geoip_country", "Http"): NO_SAMPLE,
+    ("geoip_country", "Stream"): NO_SAMPLE,
+    ("geoip_org", "Http"): NO_SAMPLE,
+    ("geoip_org", "Stream"): NO_SAMPLE,
+    ("geoip_proxy", "Http"): NO_SAMPLE,
+    ("grpc_ssl_password_file", "Http"): NO_SAMPLE,
+    ("grpc_ssl_password_file", "HttpLocation"): NO_SAMPLE,
+    ("grpc_ssl_password_file", "HttpServer"): NO_SAMPLE,
+    ("limit_req", "Http"): NO_SAMPLE,
+    ("limit_req", "HttpLocation"): NO_SAMPLE,
+    ("limit_req", "HttpServer"): NO_SAMPLE,
+    ("load_module", "Main"): NO_SAMPLE,
+    ("log_format", "Stream"): NO_SAMPLE,
+    ("modern_browser", "Http"): NO_SAMPLE,
+    ("modern_browser", "HttpLocation"): NO_SAMPLE,
+    ("modern_browser", "HttpServer"): NO_SAMPLE,
+    ("pass", "StreamServer"): NO_SAMPLE,
+    ("pid", "Main"): NO_SAMPLE,
+    ("proxy_ssl_name", "Stream"): NO_SAMPLE,
+    ("proxy_ssl_name", "StreamServer"): NO_SAMPLE,
+    ("proxy_temp_path", "Http"): NO_SAMPLE,
+    ("quic_host_key", "Http"): NO_SAMPLE,
+    ("quic_host_key", "HttpServer"): NO_SAMPLE,
+    ("root", "Http"): NO_SAMPLE,
+    ("scgi_temp_path", "Http"): NO_SAMPLE,
+    ("server", "Http"): NO_SAMPLE,
+    ("server", "Mail"): NO_SAMPLE,
+    ("server", "Stream"): NO_SAMPLE,
+    ("ssl_certificate", "Http"): NO_SAMPLE,
+    ("ssl_certificate", "HttpServer"): NO_SAMPLE,
+    ("ssl_certificate", "Stream"): NO_SAMPLE,
+    ("ssl_certificate", "StreamServer"): NO_SAMPLE,
+    ("ssl_engine", "Main"): NO_SAMPLE,
+    ("ssl_password_file", "Http"): NO_SAMPLE,
+    ("ssl_password_file", "HttpServer"): NO_SAMPLE,
+    ("ssl_password_file", "Mail"): NO_SAMPLE,
+    ("ssl_password_file", "MailServer"): NO_SAMPLE,
+    ("ssl_password_file", "Stream"): NO_SAMPLE,
+    ("ssl_password_file", "StreamServer"): NO_SAMPLE,
+    ("sticky", "HttpUpstream"): NO_SAMPLE,
+    ("thread_pool", "Main"): NO_SAMPLE,
+    ("uwsgi_ssl_password_file", "Http"): NO_SAMPLE,
+    ("uwsgi_ssl_password_file", "HttpLocation"): NO_SAMPLE,
+    ("uwsgi_ssl_password_file", "HttpServer"): NO_SAMPLE,
+    ("uwsgi_temp_path", "Http"): NO_SAMPLE,
+    ("xml_entities", "Http"): NO_SAMPLE,
+    ("xml_entities", "HttpLocation"): NO_SAMPLE,
+    ("xml_entities", "HttpServer"): NO_SAMPLE,
+    ("xslt_stylesheet", "HttpLocation"): NO_SAMPLE,
+}
+
+# Arguments for a directive in one context: (arguments, block body).
+CONTEXT_SAMPLES = {
+    ("imap_auth", "Mail"): ("plain", None),
+    ("imap_auth", "MailServer"): ("plain", None),
+    ("map", "Stream"): ("$remote_addr $m", "{ default 0; }"),
+    ("pop3_auth", "Mail"): ("plain", None),
+    ("pop3_auth", "MailServer"): ("plain", None),
+    ("protocol", "MailServer"): ("imap", None),
+    ("proxy_next_upstream", "Stream"): ("on", None),
+    ("proxy_next_upstream", "StreamServer"): ("on", None),
+    ("proxy_pass", "StreamServer"): ("127.0.0.1:8091", None),
+    ("smtp_auth", "Mail"): ("login", None),
+    ("smtp_auth", "MailServer"): ("login", None),
+    ("split_clients", "Stream"): ("$remote_addr $s", "{ * a; }"),
+    ("starttls", "Mail"): ("off", None),
+    ("starttls", "MailServer"): ("off", None),
+}
+
+HTTP = "http { %%TEST_GLOBALS_HTTP%% "
+
+# Lines a directive needs first: directive -> {(context or "*", the text they follow): lines}.
+PREREQS = {
+    "limit_conn": {("*", HTTP): "limit_conn_zone $remote_addr zone=cz:1m; ",
+                   ("*", "stream { "): "limit_conn_zone $remote_addr zone=cz:1m; "},
+    "fastcgi_cache": {("*", HTTP): "fastcgi_cache_path fcache keys_zone=fz:1m; "},
+    "scgi_cache": {("*", HTTP): "scgi_cache_path scache keys_zone=sz:1m; "},
+    "uwsgi_cache": {("*", HTTP): "uwsgi_cache_path ucache keys_zone=uz:1m; "},
+    "memcached_pass": {("*", "location / { "): "set $memcached_key $uri; "},
 }
 
 # Where a directive is put: each context's configuration, with X for it.
@@ -202,6 +389,33 @@ WRAP = {
     " server { listen 127.0.0.1:8080; location / { if ($uri) { X } } } }",
     "HttpLimitExcept": "events { } http { %%TEST_GLOBALS_HTTP%%"
     " server { listen 127.0.0.1:8080; location / { limit_except GET { X } } } }",
+    "Stream": "events { } stream { X server { listen 127.0.0.1:8090; return x; } }",
+    "StreamServer": "events { } stream { server { listen 127.0.0.1:8090; return x; X } }",
+    "StreamUpstream": "events { } stream { upstream us { server 127.0.0.1:8091; X }"
+    " server { listen 127.0.0.1:8090; proxy_pass us; } }",
+    "Mail": "events { } mail { X server { listen 127.0.0.1:8025; protocol imap;"
+    " auth_http 127.0.0.1:8081; } }",
+    "MailServer": "events { } mail { server { listen 127.0.0.1:8025; protocol imap;"
+    " auth_http 127.0.0.1:8081; X } }",
+}
+
+# A line of a skeleton that the directive under test replaces: a stream server
+# has one handler, a mail server one protocol.
+REPLACES = {
+    "return": "return x; ", "proxy_pass": "return x; ", "pass": "return x; ",
+    "protocol": "protocol imap; ", "events": "events { } ",
+}
+
+# Modules the reference image has as dynamic modules, loaded first.
+DYNAMIC = {
+    "ngx_http_geoip_module", "ngx_http_image_filter_module",
+    "ngx_http_xslt_filter_module", "ngx_stream_geoip_module",
+}
+
+# Modules the reference nginx is not built with: their directives are unknown to it.
+NOT_BUILT = {
+    "ngx_devpoll_module", "ngx_eventport_module", "ngx_iocp_module", "ngx_kqueue_module",
+    "ngx_http_perl_module", "ngx_http_degradation_module",
 }
 
 # The context a directive is tried in where it is allowed: the innermost first,
@@ -254,7 +468,7 @@ def cases(name, entries):
         return []
 
     where = next(c for c in ALLOWED_ORDER if c in contexts)
-    out = [(f"{name} in {where}", WRAP[where].replace("X", directive(name, args, body)), "accepted")]
+    out = []
 
     wrong = next((c for c in REFUSED_ORDER if c not in allowed), None)
     if wrong:
@@ -362,25 +576,95 @@ def perl_string(s):
     return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+def default_args(kind, counts):
+    """Arguments from the table's kind alone: "on" for a flag, else n words."""
+    if kind == "Flag":
+        return ["on"]
+    n = {"OneOrMore": 1, "TwoOrMore": 2, "Any": 0}.get(kind)
+    if n is None:
+        n = min(c for c in counts if c > 0) if any(counts) else 0
+    return ["1"] * n
+
+
+def wrap(context, text, name, module):
+    conf = WRAP[context]
+    if name in REPLACES and context in ("StreamServer", "Main"):
+        conf = conf.replace(REPLACES[name], "", 1)
+    if name == "protocol" and context == "MailServer":
+        conf = conf.replace(REPLACES[name], "", 1)
+    conf = conf.replace("X", text)
+    for (ctx, outer), before in PREREQS.get(name, {}).items():
+        if ctx in (context, "*"):
+            conf = conf.replace(outer, outer + before, 1)
+    if module in DYNAMIC:
+        conf = f"load_module /usr/lib/nginx/modules/{module}.so; " + conf
+    return conf
+
+
+def accepted(name, entries):
+    """(description, configuration, "accepted") in each context the table allows,
+    and (context, reason) of those left out."""
+    out, left = [], []
+    seen = set()
+    for module, contexts, kind, counts, block in entries:
+        for context in contexts:
+            if context in seen:
+                continue
+            seen.add(context)
+            if context not in WRAP:
+                left.append((context, f"no skeleton for context {context}"))
+                continue
+            if module in NOT_BUILT:
+                left.append((context, f"{module} is not built into the reference nginx"))
+                continue
+            reason = LEFT_OUT_CASES.get((name, context)) or LEFT_OUT_CASES.get((name, "*")) \
+                or LEFT_OUT.get(name)
+            if reason:
+                left.append((context, reason))
+                continue
+            if (name, context) in CONTEXT_SAMPLES:
+                sample, body = CONTEXT_SAMPLES[(name, context)]
+                args = sample.split()
+            elif name in SAMPLES:
+                sample, body = SAMPLES[name]
+                args = sample.split()
+            else:
+                args = default_args(kind, counts)
+                body = "{ }" if block else None
+            text = directive(name, args, body)
+            out.append((f"{name} in {context}", wrap(context, text, name, module), "accepted"))
+    return out, left
+
+
 def main():
     entries = table()
+    accepted_cases, left = [], []
+    for name in sorted(entries):
+        c, l = accepted(name, entries[name])
+        accepted_cases += c
+        left += [(name, ctx, why) for ctx, why in l]
+
     names = sorted(n for n, es in entries.items() if any(e[0] in MODULES for e in es))
     names += sorted(n for n in set(SAMPLES) | OTHER_FLAGS if n in entries and n not in names)
-    all_cases, covered, left = [], [], []
+    refused_cases = []
     for name in names:
         if name in LEFT_OUT:
-            left.append(name)
             continue
-        c = cases(name, entries[name])
-        if c:
-            covered.append(name)
-            all_cases += c
-        else:
-            left.append(name)
+        refused_cases += cases(name, entries[name])
+    all_cases = accepted_cases + refused_cases
     body = "".join(f"\t{perl_string(n)},\n\t\t{perl_string(c)},\n\t\t'{v}',\n" for n, c, v in all_cases)
     OUT.write_text(HEAD % len(all_cases) + body + TAIL % ())
-    print(f"{OUT.relative_to(REPO)}: {len(covered)} directives, {len(all_cases)} cases;"
-          f" left out: {', '.join(left) or 'none'}", file=sys.stderr)
+    reasons = {}
+    for _, _, why in left:
+        reasons[why] = reasons.get(why, 0) + 1
+    print(f"{OUT.relative_to(REPO)}: {len(accepted_cases)} accepted cases,"
+          f" {len(refused_cases)} refused cases; {len(left)} (directive, context) left out:",
+          file=sys.stderr)
+    for why, n in sorted(reasons.items(), key=lambda x: -x[1]):
+        print(f"  {n:4} {why}", file=sys.stderr)
+    if "-v" in sys.argv:
+        for name, ctx, why in left:
+            print(f"  {name} in {ctx}: {why}", file=sys.stderr)
 
 
 if __name__ == "__main__":

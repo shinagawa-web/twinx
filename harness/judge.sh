@@ -111,8 +111,9 @@ baseline() {
   local profiles="$JUDGE_DIR/main-profiles" status=0
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   start_unit_tests "$tree" "$OUT/unit-main.json"
-  python3 "$HARNESS/run_tests.py" --profiles "$profiles" --twinx "$binary" --out "$OUT/baseline.json" \
-    || status=$?
+  # --check-configs: "twinx check" on each configuration, which judge.py compares with the pull request's.
+  python3 "$HARNESS/run_tests.py" --profiles "$profiles" --twinx "$binary" --check-configs \
+    --out "$OUT/baseline.json" || status=$?
   finish_unit_tests || true
   return "$status"
 }
@@ -157,7 +158,7 @@ pr() {
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   [ "$build" != success ] || start_unit_tests "$tree" "$OUT/unit.json"
   python3 "$HARNESS/run_tests.py" --profiles "$profiles" \
-    --twinx "$binary" --out "$OUT/results.json" || true
+    --twinx "$binary" --check-configs --out "$OUT/results.json" || true
   if [ "$build" = success ]; then
     finish_unit_tests && test=success || test=failure
   fi

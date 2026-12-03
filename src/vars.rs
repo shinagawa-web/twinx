@@ -198,6 +198,20 @@ pub fn builtin(name: &str) -> bool {
     !matches!(Var::named(name), None | Some(Var::User(_)))
 }
 
+/// Whether nginx 1.30.6 defines the variable with NGX_HTTP_VAR_CHANGEABLE, so that "set" may assign it:
+/// "args", "limit_rate", "proxy_host", "proxy_port", the "ssl_" variables and those of "map" and "geo".
+pub fn changeable(name: &str) -> bool {
+    Var::named(name).is_some_and(|v| matches!(v, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::Set(..)) || kept(&v))
+}
+
+/// Whether nginx keeps the value "set" gives the variable for the rest of the request: it is
+/// cacheable, so the value stored for the request is read back instead of the variable's own.
+fn kept(var: &Var) -> bool {
+    matches!(var, Var::Geo(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
+        | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslClientSigalg
+        | Var::SslAlpnProtocol | Var::SslNone | Var::SslClient(_))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Sent {
     pub status: u16,
@@ -321,6 +335,8 @@ pub enum Var {
     Geo(std::sync::Arc<crate::geo::Geo>),
     Map(crate::map::Slot),
     Split(crate::split::Slot),
+    /// A changeable variable that "set" assigns: the value "set" gave it, else the variable's own.
+    Set(String, Box<Var>),
 }
 
 impl Var {
@@ -365,6 +381,8 @@ impl Var {
         let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
         let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user);
+        // A changeable variable that "set" assigns somewhere has the value "set" gave it, once set.
+        let var = var.map(|v| if kept(&v) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
     }
@@ -464,6 +482,7 @@ impl Var {
             Var::Geo(geo) => geo.cached(r, s),
             Var::Map(map) => map.value(r, s)?,
             Var::Split(split) => split.value(r, s)?,
+            Var::Set(name, var) => match r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name) { Some(v) => v.1.clone(), None => return var.value(r, s, now) },
         }.as_str()))
     }
 }

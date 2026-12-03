@@ -112,7 +112,7 @@ is("$r{server} $r{body}", 'open abcd', 'chunked, whole body, server connection')
 is($r{answer}, '404 SEEN', 'error, part of the body, answer');
 is($r{server}, 'closed', 'error, part of the body, server connection');
 
-%r = ask('/on/', $length . 'abcd');
+%r = ask('/on/', $length . 'abcd', undef, 'none');
 is($r{answer}, '', 'buffering, part of the body, no answer');
 is($r{server}, 'none', 'buffering, part of the body, no server connection');
 
@@ -126,8 +126,11 @@ is("$r{server} $r{body}", 'open abcdef', 'buffering, chunked, server connection'
 
 ###############################################################################
 
+# The server writes the state file after it has closed the connection.  Wait
+# long for it, except when no server connection is expected at all.
+
 sub ask {
-	my ($uri, $first, $rest) = @_;
+	my ($uri, $first, $rest, $expect) = @_;
 	my $n = ++$count;
 
 	local $SIG{PIPE} = 'IGNORE';
@@ -149,7 +152,9 @@ sub ask {
 		read_some($s, \$got, \$client, 0.4);
 	}
 
-	for (1 .. 40) {
+	my $tries = defined $expect && $expect eq 'none' ? 40 : 500;
+
+	for (1 .. $tries) {
 		last if -s "$d/state$n";
 		select undef, undef, undef, 0.02;
 	}
@@ -220,6 +225,11 @@ sub answer {
 		$client->sysread(my $buf, 4096) or $state = 'closed';
 		$body .= $buf if defined $buf;
 	}
+
+	# Close before the state file appears, so that the next request does not
+	# go out on this connection while it is still in twinx's keepalive pool.
+
+	close $client;
 
 	open my $fh, '>', "$d/state$n.new";
 	print $fh "$state $body";
