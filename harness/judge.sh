@@ -253,7 +253,7 @@ pr() {
 verdict() {
   local build test
   if [ ! -f "$OUT/reference.json" ] || [ ! -f "$OUT/baseline.json" ]; then
-    local message="main's results for \`${BASELINE_COMMIT:-$BASE}\` are not ready; re-run the judge."
+    local message="main's results for \`$(printf %.7s "${BASELINE_COMMIT:-$BASE}")\` are not ready; re-run the judge."
     printf '## judge: fail\n\n%s\n' "$message" > "$OUT/comment.md"
     python3 -I -c 'import json, sys; print(json.dumps({"passed": False, "problems": [sys.argv[1]]}))' \
       "$message" > "$OUT/verdict.json"

@@ -82,12 +82,14 @@ jobs:
           out="$JUDGE_DIR/out" older="$RUNNER_TEMP/older"
           if [ "$HIT" = true ]; then
             echo "path=$out/baseline.json" >> "$GITHUB_OUTPUT"
-          elif [ -f "$out/baseline.json" ]; then
+          else
+            # Whatever an older commit's restore brought, so that none of it is taken
+            # for BASE's; its baseline.json, if any, orders the files.
             mkdir -p "$older"
             for f in reference baseline unit-main; do
               [ ! -f "$out/$f.json" ] || mv "$out/$f.json" "$older/"
             done
-            echo "path=$older/baseline.json" >> "$GITHUB_OUTPUT"
+            [ ! -f "$older/baseline.json" ] || echo "path=$older/baseline.json" >> "$GITHUB_OUTPUT"
           fi
 
       # As baseline.yml names and saves them (both the key and the path have to match),
@@ -117,7 +119,8 @@ jobs:
 
       # baseline.yml started on BASE when it was pushed, before this run; it takes
       # 5-6 minutes, much of which the pull request's measurement has used. Where it
-      # failed on BASE, an older main commit's results stand in (named in the comment).
+      # finished on BASE without saving them, an older main commit's results stand in
+      # (named in the comment).
       - name: Wait for main's results
         id: wait
         if: steps.baseline-cache.outputs.cache-hit != 'true'
