@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::Directive;
-use crate::nginx_directives::{Context, NGINX_DIRECTIVES};
+use crate::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
 use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
@@ -748,6 +748,9 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
             if ctx.is_some_and(|c| !nginx_allows(name, c)) {
                 return Err(format!("\"{name}\" directive is not allowed here in {}", d.at));
             }
+            if !nginx_takes(name, d.args.len()) {
+                return Err(format!("invalid number of arguments in \"{name}\" directive in {}", d.at));
+            }
             let note = if nginx_has(name) {
                 format!("\"{name}\" is not implemented by twinx")
             } else if ["_by_lua_block", "_by_lua", "_by_lua_file"].iter().any(|s| name.ends_with(s)) {
@@ -799,6 +802,19 @@ fn nginx_allows(name: &str, ctx: Context) -> bool {
     named.peek().is_none() || named.any(|d| d.contexts.iter().any(|&c| c == ctx || c == Context::Any))
 }
 
+/// Whether nginx takes this number of arguments for a directive, in any module that has it, as
+/// ngx_conf_handler checks it. One nginx does not have takes any number.
+fn nginx_takes(name: &str, n: usize) -> bool {
+    let mut named = NGINX_DIRECTIVES.iter().filter(|d| d.name == name).peekable();
+    named.peek().is_none() || named.any(|d| match d.args {
+        Args::Counts(counts) => counts.iter().any(|&c| usize::from(c) == n),
+        Args::Flag => n == 1,
+        Args::OneOrMore => n >= 1,
+        Args::TwoOrMore => n >= 2,
+        Args::Any => true,
+    })
+}
+
 /// The variable a directive defines, for one that twinx leaves out: split_clients, perl_set,
 /// js_set and set_by_lua.
 fn defined_variable(d: &Directive) -> Option<&str> {
@@ -825,7 +841,7 @@ impl Builder<'_> {
         let (_, where_, min, max, block) = spec.ok_or_else(|| format!("unknown directive \"{}\" in {at}", d.name))?;
         if where_ & ctx == 0 { return Err(format!("\"{}\" directive is not allowed here in {at}", d.name)); }
         if d.block.is_some() != *block { return Err(format!("directive \"{}\" has no opening \"{{\" in {at}", d.name)); }
-        if d.args.len() < *min || d.args.len() > *max { return Err(format!("invalid number of arguments in \"{}\" directive in {at}", d.name)); }
+        if d.args.len() < *min || d.args.len() > *max || !nginx_takes(&d.name, d.args.len()) { return Err(format!("invalid number of arguments in \"{}\" directive in {at}", d.name)); }
         Ok(())
     }
 
@@ -3327,6 +3343,35 @@ mod tests {
         assert_eq!(notes, ["t.conf:1: \"stream\" is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive as unknown.
         assert_eq!(build_text("gzip_proxied any;").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
+    }
+
+    #[test]
+    fn a_wrong_argument_count_is_refused_as_nginx_refuses_it() {
+        // As nginx 1.30.6 refuses each, whether twinx implements the directive or skips it.
+        let refused = |text: &str| analyzed(text).0.unwrap_err();
+        let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
+        assert_eq!(refused("events { }\nhttp {\naio;\n}"), invalid("aio", 3));
+        assert_eq!(refused("events { }\nhttp {\naio on off;\n}"), invalid("aio", 3));
+        assert_eq!(refused("events { accept_mutex; }"), invalid("accept_mutex", 1));
+        assert_eq!(refused("events { accept_mutex on off; }"), invalid("accept_mutex", 1));
+        assert_eq!(refused("env;\nevents { }"), invalid("env", 1));
+        assert_eq!(refused("env A B;\nevents { }"), invalid("env", 1));
+        assert_eq!(refused("events { } http { gzip_buffers 4; }"), invalid("gzip_buffers", 1));
+        assert_eq!(refused("events { } http { gzip_buffers 4 8k 1; }"), invalid("gzip_buffers", 1));
+        assert_eq!(refused("events { } http { open_file_cache max=1 inactive=1s 1; }"), invalid("open_file_cache", 1));
+        assert_eq!(refused("events { } http { server { location / { satisfy; } } }"), invalid("satisfy", 1));
+        assert_eq!(refused("events { } http { server { location / { satisfy any all; } } }"), invalid("satisfy", 1));
+        assert_eq!(refused("events { } http { types_hash_max_size; }"), invalid("types_hash_max_size", 1));
+        assert_eq!(refused("events { } http { gzip_proxied; }"), invalid("gzip_proxied", 1));
+        assert_eq!(refused("events { } http { keepalive_disable msie6 safari none; }"), invalid("keepalive_disable", 1));
+        // Serving refuses them too, as unknown or by their count.
+        assert_eq!(build_text("http { server { location / { satisfy; } } }").unwrap_err(), "unknown directive \"satisfy\" in t.conf:1");
+        assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), invalid("break", 1));
+        // A valid count is accepted: a block, NGX_CONF_1MORE and NGX_CONF_2MORE, and skipped ones.
+        let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\ngzip_proxied expired no-cache;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");
+        assert!(built.is_ok(), "{built:?}");
+        let (built, _) = analyzed("events { } http { log_format f '$uri' '$host' '$status'; server { listen 127.0.0.1:8080; location / { proxy_set_header A b; } } }");
+        assert!(built.is_ok(), "{built:?}");
     }
 
     #[test]
