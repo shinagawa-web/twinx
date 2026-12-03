@@ -1,0 +1,69 @@
+# twinx explain
+
+`twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]` says where a request would go: which server and location take it, where `proxy_pass` sends it, with which URI and request headers, and which response headers `add_header` adds. It reads the configuration the way `twinx check` does, with no side effects, and picks the server and location with the same code twinx serves with, so it gives no second answer of its own. Like `twinx check`, it is on main and not yet in a release; built from main (on Linux), it is `target/release/twinx explain ...`, and `twinx explain -h` prints the formats below.
+
+## Choosing the server
+
+The server is chosen by the port of `<URL>` and by its host, or by a `Host` header given with `-H`. The address is the host of `<URL>` when it is an IP address a server listens on, else the wildcard address on that port, else the first address on that port.
+
+## Output format
+
+It prints one line for each of these, in this order, with `FILE:LINE` the directive the line comes from:
+
+- `server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...`: the server, each address it listens on (with `default_server` where it is the default server) and each of its names (`""` is the empty name).
+- `location FILE:LINE MATCH`: the location, with its arguments as written, such as `= /a`, `^~ /b/`, `~* \.php$` or `/c/`; `location none` when no location takes the request.
+- `upstream FILE:LINE URL`, when the location has `proxy_pass`: the scheme and host it sends the request to, with the name of an `upstream` block or the address as written, or as its variables give them. When the URL is invalid, the line says `status=500` and why.
+- `uri FILE:LINE URI`: the path and query string of the request line sent upstream, as serving sends them: the URI as received when `proxy_pass` has no URI part, else its URI part in place of the part the location matched.
+- `proxy_header FILE:LINE[ unevaluated] NAME: VALUE`: the request headers sent upstream, in order. One for each `proxy_set_header` of the location, or the ones it inherits when it has none; an empty VALUE means the header is not sent, nor the request's own of that name. Then, unless `proxy_set_header` sets `Host`, `proxy_header default Host: ` and the value of `$proxy_host`. Then, when `proxy_pass_request_headers` is on, `proxy_header default *:` and the request's headers that are not passed on. `Content-Length`, `Transfer-Encoding` and the conditions of cache revalidation, which depend on the body and the cache, are not said.
+- `fastcgi FILE:LINE ADDRESS`, when the location has `fastcgi_pass`: the `fastcgi_pass` directive and its address as written. twinx does not speak FastCGI; explain says what nginx sends.
+- `fastcgi_param FILE:LINE[ unevaluated] NAME: VALUE`: one for each `fastcgi_param` of the location, or the ones it inherits when it has none, those of included files such as `fastcgi.conf` too. `$document_root` is the root or the alias; `$fastcgi_script_name` and `$fastcgi_path_info` come from the URI as `fastcgi_split_path_info` splits it, with `fastcgi_index` added to a script name that ends in `/`; `$request_method`, `$query_string`, `$args`, `$uri`, `$document_uri`, `$request_uri`, `$host`, `$content_type`, `$content_length` and `$server_*` are the request's. A value that uses another variable is `unevaluated`. A parameter with `if_not_empty` whose value is empty is not sent and has no line. The request's headers, which nginx also sends as `HTTP_*` parameters, are not said.
+- `header FILE:LINE WHEN[ unevaluated] NAME: VALUE`: one for each response header `add_header` adds, those of the location, or of the server when no location takes the request, as `add_header` and `add_header_inherit` give them, in the order they are added. WHEN is `always` for `add_header ... always`, else `status=200,201,204,206,301,302,303,304,307,308`: the header is added only when the response has one of these statuses, which explain does not know. A header with an empty value is not added.
+
+A value is the one for this request. `unevaluated` marks one explain cannot know: a variable known only once the response is made, such as `$status`, `$upstream_*` or `$sent_http_*`, or one that `set`, `rewrite` or other request processing gives. Such a line gives the value as written instead. When `proxy_pass` itself uses such a variable, the `upstream` line says `unevaluated` with the URL as written, and so does the `uri` line; when `rewrite`, `set` or `try_files` would run before proxying, the URI is `unevaluated`.
+
+## Exit status
+
+The exit status is 0 when it says where the request goes, 1 when nginx would refuse the configuration, the file cannot be read, the URL is invalid, no server listens on its port or the request would be refused before a server takes it, and 2 when the arguments are wrong.
+
+## A FastCGI example
+
+For a PHP site, this `site.conf`:
+
+```
+server {
+    listen 80;
+    server_name example.com;
+    root /var/www/html;
+    location ~ \.php$ {
+        fastcgi_pass 127.0.0.1:9000;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param QUERY_STRING $query_string;
+        fastcgi_param REQUEST_METHOD $request_method;
+        fastcgi_param HTTPS $https if_not_empty;
+    }
+}
+```
+
+prints:
+
+```
+$ twinx explain site.conf GET 'http://example.com/index.php?page=2'
+server site.conf:1 listen 0.0.0.0:80 server_name example.com
+location site.conf:5 ~ \.php$
+fastcgi site.conf:6 127.0.0.1:9000
+fastcgi_param site.conf:7 SCRIPT_FILENAME: /var/www/html/index.php
+fastcgi_param site.conf:8 QUERY_STRING: page=2
+fastcgi_param site.conf:9 REQUEST_METHOD: GET
+fastcgi_param site.conf:10 unevaluated HTTPS: $https
+```
+
+`$https` is not one explain evaluates, so the last line gives it as written.
+
+## How it is tested
+
+`twinx explain` is held to nginx 1.30.6. `harness/nginx-tests/extra/twinx_explain.t`, generated by `scripts/twinx-explain-t.py`, gives each case a configuration and a request. It sends the request to nginx and reads off the answer which server and location took it, the `X-*` headers added, through a recording upstream the URI and the headers proxying sent, and through a FastCGI responder written in the test's Perl the parameters `fastcgi_pass` sent, but the `HTTP_*` ones. It runs `twinx explain` on the same configuration and request, and compares both with what the case expects, item by item. It ends with one line per item, `server`, `location`, `headers`, `uri`, `proxy_headers` and `fastcgi`, each `N of N`; an `unevaluated` answer counts as a miss.
+
+## What it does not do yet
+
+- It does not show the `if` and `limit_except` levels, nor the headers `add_header` adds inside them.
+- It does not run `set` or `rewrite`: values that depend on them are `unevaluated`, and so is the URI when they would run.

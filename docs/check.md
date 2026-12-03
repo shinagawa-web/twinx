@@ -1,0 +1,23 @@
+# twinx check
+
+`twinx check <file>` reads an nginx configuration the way nginx 1.30.6 does, and says what twinx would leave out of it. It has no side effects: it creates, resolves and loads nothing the configuration names, such as log files, temporary directories, host names or certificates. A file with no `http` or `events` block, such as a site file of `conf.d`, is read as what an `http` block holds. `twinx check` is on main and not yet in a release: v0.6.0 does not have it. Built from main (on Linux), it is `target/release/twinx check <file>`.
+
+## What it reports
+
+It stops only where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out:
+
+- directives nginx has that twinx does not implement (`"ssi" is not implemented by twinx`)
+- Lua (`"content_by_lua_block" is Lua (lua-nginx-module), which twinx does not run`)
+- directives nginx does not have, such as those of third-party modules (`unknown directive "geoip2", perhaps from a third-party module`)
+- variables whose value is not known (`the value of $date_gmt is not known: twinx does not provide it`)
+- files it did not load (`ssl_certificate "/etc/ssl/site.crt" not loaded`) and host names it did not resolve
+
+It also prints nginx's warnings, such as a server name that two servers have on the same address.
+
+## Exit status
+
+The exit status is 0 when it reads to the end, notes and warnings or not, 1 when nginx would refuse the configuration or the file cannot be read, and 2 when it is not given one file.
+
+## How it is tested
+
+`twinx check` is held to nginx's `-t`. `harness/nginx-tests/extra/twinx_directives.t` gives each directive nginx has in a context it is allowed in and in one it is not, and with too few and too many arguments, and expects `twinx check` to accept or refuse each as `-t` does, with nginx's message. `twinx_variable_names.t` expects a reference to each variable nginx has not to stop the reading. Both are generated from tables of nginx 1.30.6 (`scripts/twinx-directives-t.py`, `scripts/twinx-variables-t.py`) and run in the judge with the other nginx-tests files. The judge also runs `twinx check` on every configuration the nginx-tests files start the server with (see [The automated loop](experiment.md#the-automated-loop)).

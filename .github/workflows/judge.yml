@@ -131,7 +131,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           WAIT_CAP: '600'
-          WAIT_INTERVAL: '25'
+          WAIT_INTERVAL: '5'
         run: '"$RUNNER_TEMP/harness/wait-for-main.sh"'
 
       - name: Restore main's results
