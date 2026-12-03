@@ -41,6 +41,17 @@ NOOPS = [
     ("output_buffers",
      "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the"
      " response is the same."),
+    ("proxy_cache_path ... use_temp_path=",
+     "only decides where a response is written before it moves into the cache; the answers, from the"
+     " upstream and from the cache, are the same."),
+    ("client_body_in_single_buffer",
+     "only decides how nginx holds a request body in memory; `$request_body` and the answers are the same."),
+    ("connection_pool_size",
+     "only sizes a connection's memory pool; the response is the same."),
+    ("server_names_hash_bucket_size` / `server_names_hash_max_size",
+     "only size the hash nginx finds a server name in; servers are found by the same names. nginx refuses"
+     " to start when the names do not fit (two or more servers on one address, a name longer than the"
+     " bucket), and twinx does not refuse that yet."),
 ]
 
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.
