@@ -801,7 +801,8 @@ async fn login(server: &Server, mut io: Io, c: Credentials, (salt, attempt, clie
         }
         Auth::Error => { let _ = io.send(SMTP_INTERNAL).await; Ok(None) }
         Auth::Ok { addr, login, passwd } => {
-            match smtp_login(server, client, addr, state, (&login, &passwd, c.method == "none")).await {
+            let passwd = Some(passwd).filter(|p| c.method != "external" || !p.is_empty());
+            match smtp_login(server, client, addr, state, (&login, passwd.as_deref(), c.method == "none")).await {
                 Ok((up, reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
                 Err(Some(reply)) if server.pass_error_message => { let _ = io.send(&reply).await; }
                 Err(_) => { let _ = io.send(SMTP_INTERNAL).await; }
@@ -841,7 +842,7 @@ fn xclient(server: &Server, client: &Client, login: &[u8]) -> Vec<u8> {
     format!("XCLIENT ADDR={v6}{}{login} NAME={UNAVAILABLE}\r\n", client.peer.ip()).into_bytes()
 }
 
-async fn smtp_login(server: &Server, client: &Client, addr: SocketAddr, state: &Smtp, (login, passwd, none): (&[u8], &[u8], bool)) -> Result<(Io, Vec<u8>), Option<Vec<u8>>> {
+async fn smtp_login(server: &Server, client: &Client, addr: SocketAddr, state: &Smtp, (login, passwd, none): (&[u8], Option<&[u8]>, bool)) -> Result<(Io, Vec<u8>), Option<Vec<u8>>> {
     let mut up = upstream(server, client, addr).await.ok_or(None)?;
     exchange(&mut up, b"", &["220"]).await?;
     exchange(&mut up, &hello(state.esmtp || server.xclient, server.name.as_bytes()), &["250"]).await?;
@@ -855,6 +856,7 @@ async fn smtp_login(server: &Server, client: &Client, addr: SocketAddr, state: &
         return Ok((up, reply))
     }
     if server.smtp_auth {
+        let passwd = passwd.ok_or(None)?;
         let plain = crate::tls::base64(&[b"\0", login, b"\0", passwd].concat());
         exchange(&mut up, format!("AUTH PLAIN {plain}\r\n").as_bytes(), &["235"]).await?;
     }
@@ -1130,7 +1132,7 @@ mod tests {
         (s.smtp_auth, s.send_proxy_protocol) = (true, true);
         let (addr, seen) = smtp_backend(&["220 ready\r\n", "", "250-hi\r\n250 ok\r\n", "220 xclient ok\r\n", "250 hello\r\n", "235 auth ok\r\n"]).await;
         let state = Smtp { helo: b"example.com".to_vec(), esmtp: true, ..Smtp::default() };
-        let (_, reply) = smtp_login(&s, &client(None), addr, &state, (b"u", b"p", false)).await.unwrap();
+        let (_, reply) = smtp_login(&s, &client(None), addr, &state, (b"u", Some(b"p"), false)).await.unwrap();
         assert_eq!(reply, b"235 2.0.0 OK\r\n");
         assert_eq!(String::from_utf8(seen.await.unwrap()).unwrap(),
             "PROXY TCP4 127.0.0.2 127.0.0.1 5000 8025|EHLO mx.example|XCLIENT ADDR=127.0.0.2 NAME=[UNAVAILABLE]|EHLO example.com|AUTH PLAIN AHUAcA==|");
@@ -1142,10 +1144,15 @@ mod tests {
         s.xclient = false;
         let (addr, seen) = smtp_backend(&["220 ready\r\n", "250 hi\r\n", "250 from ok\r\n", "550 no\r\n"]).await;
         let state = Smtp { from: b"MAIL FROM:<a@b>".to_vec(), to: b"RCPT TO:<c@d>".to_vec(), ..Smtp::default() };
-        let (_, reply) = smtp_login(&s, &client(None), addr, &state, (b"", b"", true)).await.unwrap();
+        let (_, reply) = smtp_login(&s, &client(None), addr, &state, (b"", Some(b""), true)).await.unwrap();
         assert_eq!(reply, b"550 no\r\n");
         assert_eq!(seen.await.unwrap(), b"HELO mx.example|MAIL FROM:<a@b>|RCPT TO:<c@d>|");
+        let mut auth = server(Protocol::Smtp, &[], EXTERNAL, Starttls::Off);
+        (auth.xclient, auth.smtp_auth) = (false, true);
+        let (addr, seen) = smtp_backend(&["220 ready\r\n", "250 hi\r\n"]).await;
+        assert_eq!(smtp_login(&auth, &client(None), addr, &Smtp::default(), (b"u", None, false)).await.err(), Some(None));
+        assert_eq!(seen.await.unwrap(), b"HELO mx.example|");
         let (addr, _) = smtp_backend(&["220 ready\r\n", "500 who\r\n"]).await;
-        assert_eq!(smtp_login(&s, &client(None), addr, &state, (b"", b"", true)).await.err(), Some(Some(b"500 who\r\n".to_vec())));
+        assert_eq!(smtp_login(&s, &client(None), addr, &state, (b"", Some(b""), true)).await.err(), Some(Some(b"500 who\r\n".to_vec())));
     }
 }
