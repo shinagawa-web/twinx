@@ -466,7 +466,7 @@ fn alert(config: &conf::Config, msg: &str) {
 fn log(logs: &[Arc<crate::log::Log>], level: &str, msg: &str) {
     let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
     let line = format!("{time} [{level}] {}#0: {msg}\n", std::process::id());
-    logs.iter().for_each(|f| { let _ = (&**f).write_all(line.as_bytes()); });
+    logs.iter().for_each(|f| { let _ = f.write_all(line.as_bytes()); });
 }
 
 fn emerg(msg: &str, log: Option<&Path>) {
