@@ -1454,6 +1454,7 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
         (Some(p), _) => Box::pin(proxy(p, level, r, prefix, client)).await,
         (None, Some(f)) => Box::pin(fastcgi(f, level, r, client)).await,
         (None, None) if level.stub_status => stub_status(r),
+        (None, None) if level.empty_gif => empty_gif(r),
         (None, None) => otherwise(),
     }
 }
@@ -1461,6 +1462,14 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 fn stub_status(r: &Request) -> Response {
     if r.method != "GET" && r.method != "HEAD" { return special(405) }
     Response { status: 200, ctype: Some("text/plain".into()), body: crate::shm::status_page().into_bytes(), ..Response::default() }
+}
+
+const GIF: [u8; 43] = *b"GIF89a\x01\x00\x01\x00\x80\x01\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x01\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02L\x01\x00;";
+
+fn empty_gif(r: &Request) -> Response {
+    if r.method != "GET" && r.method != "HEAD" { return special(405) }
+    let headers = vec![("Last-Modified".to_string(), expires::http_date(23_349_600))];
+    Response { status: 200, ctype: Some("image/gif".into()), headers, body: GIF.to_vec(), ..Response::default() }
 }
 
 const CACHE_HIDDEN: [&str; 6] = ["HTTP_IF_MODIFIED_SINCE", "HTTP_IF_UNMODIFIED_SINCE", "HTTP_IF_NONE_MATCH", "HTTP_IF_MATCH", "HTTP_RANGE", "HTTP_IF_RANGE"];
@@ -4566,6 +4575,20 @@ pub(crate) mod tests {
             let resp = stub_status(&r);
             assert_eq!(resp.status, status);
             if status == 200 { assert!(resp.body.starts_with(b"Active connections: ") && resp.ctype.as_deref() == Some("text/plain")); }
+        }
+    }
+
+    #[test]
+    fn empty_gif_answers_get_and_head_with_a_dated_gif() {
+        let mut r = crate::vars::tests::request();
+        for (method, status) in [("GET", 200), ("HEAD", 200), ("PUT", 405)] {
+            r.method = method.into();
+            let resp = empty_gif(&r);
+            assert_eq!(resp.status, status);
+            if status == 200 {
+                assert_eq!((resp.ctype.as_deref(), resp.body.len(), &resp.body[..6]), (Some("image/gif"), 43, &b"GIF89a"[..]));
+                assert_eq!(resp.headers, [("Last-Modified".to_string(), "Mon, 28 Sep 1970 06:00:00 GMT".to_string())]);
+            }
         }
     }
 

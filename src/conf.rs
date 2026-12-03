@@ -262,6 +262,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("satisfy", HSL, 1, 1, false),
     ("autoindex", HSL, 1, 1, false),
     ("stub_status", SRV | LOC, 0, 1, false),
+    ("empty_gif", LOC, 0, 0, false),
     ("autoindex_format", HSL, 1, 1, false),
     ("charset", HSL | LIF, 1, 1, false),
     ("source_charset", HSL | LIF, 1, 1, false),
@@ -602,6 +603,7 @@ pub struct Level {
     pub auth_basic: Option<Template>,
     pub autoindex: bool,
     pub stub_status: bool,
+    pub empty_gif: bool,
     pub autoindex_format: crate::autoindex::Format,
     pub charset: Option<Template>,
     pub source_charset: Option<Template>,
@@ -1538,7 +1540,7 @@ impl Builder<'_> {
     fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, fastcgi: None, stub_status: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy: None, fastcgi: None, stub_status: false, empty_gif: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
@@ -2011,6 +2013,7 @@ impl Builder<'_> {
                 "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "autoindex" => level.autoindex = flag(d).map_err(at)?,
                 "stub_status" => level.stub_status = true,
+                "empty_gif" => level.empty_gif = true,
                 "autoindex_format" => level.autoindex_format = crate::autoindex::Format::parse(&d.args[0]).map_err(at)?,
                 "charset" => level.charset = (d.args[0] != "off").then(|| Template::parse(&d.args[0])).transpose().map_err(at)?,
                 "source_charset" => level.source_charset = Some(Template::parse(&d.args[0]).map_err(at)?),
@@ -4262,6 +4265,15 @@ mod tests {
         assert_eq!((server.autoindex, server.autoindex_format, server.charset.is_some()), (true, crate::autoindex::Format::Xml, true));
         assert_eq!((location.autoindex, location.autoindex_format, location.charset.is_some()), (false, crate::autoindex::Format::Xml, false));
         assert!(build_text("http { autoindex_format yaml; }").unwrap_err().starts_with("invalid value \"yaml\""));
+    }
+
+    #[test]
+    fn empty_gif_is_only_in_locations_and_not_inherited() {
+        let c = build_text("http { server { location / { empty_gif; location /a { } } } }").unwrap();
+        let l = &c.servers[0].locations;
+        assert!(l[0].level.empty_gif && !l[l[0].children[0]].level.empty_gif);
+        assert!(build_text("http { server { empty_gif; } }").is_err());
+        assert!(build_text("http { server { location / { empty_gif on; } } }").is_err());
     }
 
     #[test]
