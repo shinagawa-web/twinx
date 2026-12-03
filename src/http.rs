@@ -1322,9 +1322,15 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
     sub.set_internal();
     let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && &l.path == uri);
     let found = named.map_or_else(|| located(server, &sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
-    let (resp, _, moved) = answer(server, &sub, Ok(()), found, None).await;
+    let (resp, at, moved) = answer(server, &sub, Ok(()), found, None).await;
     let mut done = moved.map_or(sub, |m| *m);
     done.upstream = resp.upstream.clone();
+    // As nginx does, the subrequest is logged when it ends, before the main request, by the level it ended at;
+    // $request_method is the main request's there.
+    if at.log_subrequest && !at.access_log.is_empty() {
+        let (logged, sent) = (Request { method: to.method.clone(), ..done.clone() }, Sent { status: resp.status, headers: resp.headers.clone(), ..Sent::default() });
+        at.access_log.iter().for_each(|log| log.write(at, &logged, &sent));
+    }
     for op in &level.auth_request_set {
         if let Op::Set(name, value) = op { assign(to, name, value.render(&done, &Sent::default())); }
     }
