@@ -98,11 +98,16 @@ cargo_in() {
     -v "$JUDGE_DIR/cargo:/cargo" -v "$tree:$tree" -w "$tree" "$IMAGE" cargo "$@"
 }
 
-# Run cargo test in the tree at $1 with coverage; succeeds only when the tests do.
-# Writes the share of src/ the unit tests run and their time to $2 (recorded, not judged).
+# Build the unit tests in the tree at $1 and run them with coverage; succeeds only when
+# both do. build leaves the test harness out, so that it compiles here while nginx-tests
+# runs; same profile and RUSTFLAGS as build, so twinx itself is not built again.
+# Writes the share of src/ the unit tests run and their time, without the build, to $2
+# (recorded, not judged).
 unit_tests() {
-  local tree=$1 out=$2 profiles="$JUDGE_DIR/unit-profiles" seconds=$SECONDS
+  local tree=$1 out=$2 profiles="$JUDGE_DIR/unit-profiles" seconds
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
+  cargo_in "$tree" none "$RUSTFLAGS_COVERAGE" test --release --offline --no-run || return 1
+  seconds=$SECONDS
   UNIT_PROFILES="$profiles" cargo_in "$tree" none "$RUSTFLAGS_COVERAGE" test --release --offline || return 1
   seconds=$((SECONDS - seconds))
   local objects=()
@@ -141,15 +146,13 @@ finish_unit_tests() {
   return "$status"
 }
 
-# Build the tree at $1 and its unit tests, and copy twinx to $3, apart from the tests'
-# container; succeeds only when cargo build does.
+# Build twinx in the tree at $1 on every core, without its unit tests (unit_tests builds
+# them beside nginx-tests), and copy it to $3, apart from the tests' container;
+# succeeds only when cargo build does.
 build() {
   local tree=$1 rustflags=$2 binary=$3
   rm -f "$binary"
   cargo_in "$tree" net "$rustflags" fetch || return 1
-  # Only to build twinx and its tests at the same time: the next build decides, and
-  # leaves out what only dev-dependencies turn on.
-  cargo_in "$tree" none "$rustflags" build --release --offline --bins --tests || true
   cargo_in "$tree" none "$rustflags" build --release --offline || return 1
   [ ! -f "$tree/target/release/twinx" ] || cp "$tree/target/release/twinx" "$binary"
 }
