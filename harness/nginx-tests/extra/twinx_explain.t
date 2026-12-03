@@ -8,7 +8,9 @@
 # took it. On twinx each case runs "twinx explain" and maps the FILE:LINE it
 # names to the tag on that line. The headers cases compare the "X-*" headers
 # of the answer with explain's "header" lines; the uri cases compare the URI a
-# recording server on port 8082 got with explain's "uri" line. Both are
+# recording server on port 8082 got with explain's "uri" line; the fastcgi
+# cases compare the params a FastCGI responder on port 8083 got with explain's
+# "fastcgi_param" lines. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -21,6 +23,9 @@ use Test::More;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
+use IO::Socket::INET;
+use POSIX ();
+
 use lib 'lib';
 use Test::Nginx;
 
@@ -29,7 +34,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my @columns = qw/server location headers uri proxy_headers/;
+my @columns = qw/server location headers uri proxy_headers fastcgi/;
 
 # each: a name, the port, the Host header, the URI, the expected value of
 # each column, and the http block's contents
@@ -1758,6 +1763,258 @@ END
         }
     }
 END
+	['fastcgi: SCRIPT_FILENAME, location\'s own drop server\'s', '8080', 'a.example', '/own/a.php?x=1', {fastcgi => 'QUERY_STRING=x=1|REQUEST_METHOD=GET|SCRIPT_FILENAME=/srv/www/own/a.php'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+END
+	['fastcgi: from the server', '8080', 'a.example', '/inherit/a', {fastcgi => 'X_SERVER=server'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+END
+	['fastcgi: fastcgi_index', '8080', 'a.example', '/index/d/', {fastcgi => 'REQUEST_URI=/index/d/|SCRIPT_NAME=/index/d/index.php'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+END
+	['fastcgi: fastcgi_split_path_info', '8080', 'a.example', '/split/a.php/b/c', {fastcgi => 'PATH_INFO=/b/c|SCRIPT_NAME=/split/a.php'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+END
+	['fastcgi: if_not_empty, empty values', '8080', 'a.example', '/empty/', {fastcgi => 'CONTENT_LENGTH=|SERVER_NAME=a.example|SERVER_PORT=%%PORT_8080%%'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+END
+	['fastcgi: alias as $document_root', '8080', 'a.example', '/alias/a.php', {fastcgi => 'SCRIPT_FILENAME=/srv/other//alias/a.php'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+END
 	['proxy_headers: default Host, from http', '8080', 'a.example', '/default/', {proxy_headers => 'X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%'},
 		<<'END'],
     proxy_set_header X-A http;
@@ -2101,6 +2358,22 @@ my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
+# On nginx, the FastCGI responder the fastcgi cases pass to, in a child process
+# of its own; twinx explain does not connect to it
+
+my $fastcgi_pid;
+unless ($twinx) {
+	my $server = IO::Socket::INET->new(Proto => 'tcp', LocalAddr => '127.0.0.1:' . port(8083),
+		Listen => 5, Reuse => 1) or die "Can't listen on port 8083: $!\n";
+	$fastcgi_pid = fork() // die "Can't fork: $!\n";
+	if ($fastcgi_pid == 0) {
+		fastcgi_echo($server);
+		POSIX::_exit(0);
+	}
+	close $server;
+}
+END { kill 'TERM', $fastcgi_pid if $fastcgi_pid; }
+
 my %right = map { $_ => 0 } @columns;
 my %all = map { $_ => 0 } @columns;
 my %unevaluated = map { $_ => 0 } @columns;
@@ -2172,7 +2445,58 @@ EOF
 		headers => join('; ', sort @headers),
 		uri => $body =~ m!^(/.*)$!s ? $1 : 'none',
 		proxy_headers => $body =~ /^(X-A=.*)$/s ? $1 : 'none',
+		fastcgi => $body =~ /^F:(.*)$/s ? $1 : 'none',
 	);
+}
+
+# A FastCGI responder: for each connection, reads one request's records and
+# answers "F:" and the params it got but the HTTP_* ones, sorted, as
+# "NAME=VALUE|..."
+
+sub fastcgi_echo {
+	my ($server) = @_;
+	while (my $c = $server->accept()) {
+		my ($params, $id) = ('', 1);
+		while (defined(my $h = fastcgi_read($c, 8))) {
+			my (undef, $type, $rid, $len, $pad) = unpack('CCnnC', $h);
+			my $body = fastcgi_read($c, $len + $pad) // last;
+			$id = $rid;
+			$params .= substr($body, 0, $len) if $type == 4;
+			last if $type == 5 && $len == 0;
+		}
+		my @sent;
+		while (length $params) {
+			my @len;
+			for (1, 2) {
+				if (ord($params) & 0x80) {
+					push @len, unpack('N', $params) & 0x7fffffff;
+					substr($params, 0, 4) = '';
+				} else {
+					push @len, ord($params);
+					substr($params, 0, 1) = '';
+				}
+			}
+			my $n = substr($params, 0, $len[0]);
+			my $v = substr($params, $len[0], $len[1]);
+			substr($params, 0, $len[0] + $len[1]) = '';
+			push @sent, "$n=$v" unless $n =~ /^HTTP_/;
+		}
+		my $out = "Content-Type: text/plain\x0d\x0a\x0d\x0aF:" . join('|', sort @sent);
+		print $c pack('CCnnCC', 1, 6, $id, length($out), 0, 0) . $out
+			. pack('CCnnCC', 1, 6, $id, 0, 0, 0)
+			. pack('CCnnCC', 1, 3, $id, 8, 0, 0) . pack('NCCCC', 0, 0, 0, 0, 0);
+		close $c;
+	}
+}
+
+sub fastcgi_read {
+	my ($c, $n) = @_;
+	my $buf = '';
+	while (length($buf) < $n) {
+		my $got = sysread($c, $buf, $n - length($buf), length($buf));
+		return undef unless $got;
+	}
+	return $buf;
 }
 
 # READERS: each column's value on twinx, from "twinx explain": the tag on the
@@ -2200,8 +2524,20 @@ sub twinx_explain {
 		$got{uri} = $out =~ /^uri \S+ (.*)$/m
 			? ($1 =~ /^unevaluated\b/ ? 'unevaluated' : $1) : 'none';
 		$got{proxy_headers} = proxy_headers($out);
+		$got{fastcgi} = fastcgi_params($out);
 	}
 	return %got;
+}
+
+# The params the "fastcgi_param" lines say are sent, as the FastCGI responder
+# answers them
+
+sub fastcgi_params {
+	my ($out) = @_;
+	return 'none' unless $out =~ /^fastcgi /m;
+	my @params = $out =~ /^fastcgi_param \S+ (.*)$/mg;
+	return 'unevaluated' if grep { /^unevaluated / } @params;
+	return join('|', sort map { s/: /=/r } @params);
 }
 
 # The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the

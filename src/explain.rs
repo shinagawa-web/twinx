@@ -21,6 +21,12 @@ request line URI it sends there:
   uri FILE:LINE URI
   proxy_header FILE:LINE[ unevaluated] NAME: VALUE
 
+then, when the location has fastcgi_pass, where it sends the request and the
+FastCGI parameters it sends there:
+
+  fastcgi FILE:LINE ADDRESS
+  fastcgi_param FILE:LINE[ unevaluated] NAME: VALUE
+
 then one line for each response header that add_header adds:
 
   header FILE:LINE WHEN[ unevaluated] NAME: VALUE
@@ -55,6 +61,21 @@ headers that are not passed on, besides those set above. VALUE is the value
 for this request, or as written with \"unevaluated\", as for add_header.
 Content-Length, Transfer-Encoding and the conditions of cache revalidation,
 which depend on the body and the cache, are not said.
+
+FILE:LINE of the fastcgi line is the fastcgi_pass directive and ADDRESS its
+address as written; twinx does not speak FastCGI, and explain says what nginx
+sends. There is one fastcgi_param line for each fastcgi_param of the location,
+or the ones it inherits when it has none, those of included files such as
+fastcgi.conf too, with FILE:LINE the directive. VALUE is the value for this
+request: $document_root is the root or the alias; $fastcgi_script_name and
+$fastcgi_path_info come from the URI as fastcgi_split_path_info splits it, with
+fastcgi_index added to a script name that ends in \"/\"; $request_method,
+$query_string, $args, $uri, $document_uri, $request_uri, $host, $content_type,
+$content_length and $server_* are the request's. When the value uses another
+variable, the line says \"unevaluated\" and VALUE is the value as written. A
+parameter with if_not_empty whose value is empty is not sent and has no line.
+The request's headers, which nginx also sends as HTTP_* parameters, are not
+said.
 
 The headers are those of the location, or of the server when no location
 takes the request, as add_header and add_header_inherit give them, in the
@@ -130,6 +151,7 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
         location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" "))),
     ];
     lines.extend(location.map_or_else(Vec::new, |l| proxy_lines(server, l, &r)));
+    lines.extend(location.map_or_else(Vec::new, |l| fastcgi_lines(&l.level, &r)));
     lines.extend(header_lines(location.map_or(&server.level, |l| &l.level), &r));
     Ok(lines)
 }
@@ -179,6 +201,68 @@ fn proxy_header_lines(level: &Level, r: &crate::vars::Request, host: Option<Stri
         lines.push(format!("proxy_header default *: the request's other headers but {}", crate::http::PROXY_DROPPED.join(", ")));
     }
     lines
+}
+
+/// The lines of where the location's fastcgi_pass sends `r` and the fastcgi_param values it sends,
+/// as nginx computes them; twinx does not speak FastCGI, so they come from the skipped directives.
+fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
+    let Some(pass) = level.skipped_here("fastcgi_pass").next() else { return Vec::new() };
+    let mut lines = vec![format!("fastcgi {}:{} {}", pass.file, pass.line, pass.args.join(" "))];
+    // $fastcgi_script_name and $fastcgi_path_info, as ngx_http_fastcgi_split gives them.
+    let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| regex::Regex::new(s.args.first()?).ok());
+    let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri)) {
+        Some(c) if c.len() >= 3 => (c.get(1).map_or("", |m| m.as_str()).to_string(), c.get(2).map_or("", |m| m.as_str()).to_string()),
+        _ => (r.uri.clone(), String::new()),
+    };
+    if script.ends_with('/') && let Some(index) = level.skipped_inherited("fastcgi_index").last().and_then(|s| s.args.first()) {
+        script += index;
+    }
+    let document_root = match &level.alias {
+        Some(alias) => level.alias_vars.as_ref().map_or_else(|| alias.display().to_string(), |t| t.render(r, &Sent::default())),
+        None => level.root_vars.as_ref().map_or_else(|| level.root.display().to_string(), |t| t.render(r, &Sent::default())),
+    };
+    let known = |name: &str| -> Option<String> {
+        match name {
+            "fastcgi_script_name" => return Some(script.clone()),
+            "fastcgi_path_info" => return Some(path_info.clone()),
+            "document_root" => return Some(document_root.clone()),
+            _ => {}
+        }
+        let Ok(t) = crate::vars::Template::parse(&format!("${{{name}}}")) else { return None };
+        let [Part::Var(v)] = &t.0[..] else { return None };
+        let request = matches!(v, Var::Uri | Var::RequestMethod | Var::Args | Var::IsArgs | Var::RequestUri | Var::Host | Var::Arg(_)
+            | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_))
+            || matches!(v, Var::Http(h) if h == "content-type" || h == "content-length");
+        request.then(|| t.render(r, &Sent::default()))
+    };
+    for p in level.skipped_inherited("fastcgi_param") {
+        let (Some(name), Some(value)) = (p.args.first(), p.args.get(1)) else { continue };
+        let at = format!("{}:{}", p.file, p.line);
+        match evaluate(value, &known) {
+            None => lines.push(format!("fastcgi_param {at} unevaluated {name}: {value}")),
+            Some(v) if v.is_empty() && p.args.get(2).is_some_and(|a| a == "if_not_empty") => {}
+            Some(v) => lines.push(format!("fastcgi_param {at} {name}: {v}")),
+        }
+    }
+    lines
+}
+
+/// `value` with each of its variables replaced by what `known` gives, or None when one of them
+/// is not known.
+fn evaluate(value: &str, known: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let (mut out, mut rest) = (String::new(), value);
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let braced = after.starts_with('{');
+        let body = if braced { &after[1..] } else { after };
+        let len = if body.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len()) };
+        if len == 0 || (braced && !body[len..].starts_with('}')) { return None }
+        out.push_str(&known(&body[..len])?);
+        rest = &body[len + braced as usize..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// The lines of the headers add_header adds at `level`, with their values for `r`.
@@ -370,6 +454,64 @@ mod tests {
     fn says_a_header_an_empty_value_removes() {
         let conf = "location / {\nproxy_set_header Accept \"\";\nproxy_set_header X-S $status;\nproxy_pass http://127.0.0.1:9000;\n}";
         assert_eq!(proxy_headers_of(conf, "http://a:8080/"), ["proxy_header t:5 Accept: ", "proxy_header t:6 unevaluated X-S: $status", "proxy_header default Host: 127.0.0.1:9000", PASSED]);
+    }
+
+    /// The fastcgi lines for a server holding `conf`, read as `twinx check` reads, which keeps the
+    /// fastcgi_* directives twinx skips.
+    fn fastcgi_of(conf: &str, url: &str, headers: &[&str]) -> Vec<String> {
+        let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
+        let (config, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()));
+        let mut list = vec!["GET".to_string(), url.to_string()];
+        headers.iter().for_each(|h| list.extend(["-H".to_string(), h.to_string()]));
+        explain(&config.unwrap(), &ask(&list).unwrap()).unwrap().into_iter().filter(|l| l.starts_with("fastcgi")).collect()
+    }
+
+    #[test]
+    fn says_the_fastcgi_params_of_an_included_file() {
+        let file = std::env::temp_dir().join(format!("twinx-explain-fastcgi-{}.conf", std::process::id()));
+        std::fs::write(&file, "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\nfastcgi_param QUERY_STRING $query_string;\nfastcgi_param REQUEST_METHOD $request_method;\nfastcgi_param REMOTE_ADDR $remote_addr;\n").unwrap();
+        let conf = format!("root /srv/www;\nlocation ~ \\.php$ {{\ninclude {};\nfastcgi_pass 127.0.0.1:9000;\n}}", file.display());
+        let lines = fastcgi_of(&conf, "http://a:8080/x/i.php?a=1", &[]);
+        std::fs::remove_file(&file).ok();
+        let f = file.display();
+        assert_eq!(lines, [
+            "fastcgi t:7 127.0.0.1:9000".to_string(),
+            format!("fastcgi_param {f}:1 SCRIPT_FILENAME: /srv/www/x/i.php"),
+            format!("fastcgi_param {f}:2 QUERY_STRING: a=1"),
+            format!("fastcgi_param {f}:3 REQUEST_METHOD: GET"),
+            format!("fastcgi_param {f}:4 unevaluated REMOTE_ADDR: $remote_addr"),
+        ]);
+    }
+
+    #[test]
+    fn adds_fastcgi_index_to_a_directory_uri() {
+        let conf = "location / {\nfastcgi_index index.php;\nfastcgi_param SCRIPT_NAME $fastcgi_script_name;\nfastcgi_pass unix:/run/php.sock;\n}";
+        assert_eq!(fastcgi_of(conf, "http://a:8080/d/", &[]), ["fastcgi t:7 unix:/run/php.sock", "fastcgi_param t:6 SCRIPT_NAME: /d/index.php"]);
+        assert_eq!(fastcgi_of(conf, "http://a:8080/d/a", &[]), ["fastcgi t:7 unix:/run/php.sock", "fastcgi_param t:6 SCRIPT_NAME: /d/a"]);
+    }
+
+    #[test]
+    fn splits_the_path_info_off_the_script_name() {
+        let conf = "location ~ \\.php(/|$) {\nfastcgi_split_path_info ^(.+\\.php)(/.*)$;\nfastcgi_param SCRIPT_NAME $fastcgi_script_name;\nfastcgi_param PATH_INFO $fastcgi_path_info;\nfastcgi_pass 127.0.0.1:9000;\n}";
+        assert_eq!(fastcgi_of(conf, "http://a:8080/a.php/b/c?q", &[]), ["fastcgi t:8 127.0.0.1:9000", "fastcgi_param t:6 SCRIPT_NAME: /a.php", "fastcgi_param t:7 PATH_INFO: /b/c"]);
+        // When the regex does not match, the script name is the URI.
+        assert_eq!(fastcgi_of(conf, "http://a:8080/a.php", &[]), ["fastcgi t:8 127.0.0.1:9000", "fastcgi_param t:6 SCRIPT_NAME: /a.php", "fastcgi_param t:7 PATH_INFO: "]);
+    }
+
+    #[test]
+    fn says_only_the_fastcgi_params_of_a_location_with_its_own() {
+        let conf = "fastcgi_param A a;\nfastcgi_param B $server_port;\nlocation / {\nfastcgi_param C $uri;\nfastcgi_pass 127.0.0.1:9000;\n}\nlocation /i/ {\nfastcgi_pass 127.0.0.1:9000;\n}";
+        assert_eq!(fastcgi_of(conf, "http://a:8080/x", &[]), ["fastcgi t:8 127.0.0.1:9000", "fastcgi_param t:7 C: /x"]);
+        assert_eq!(fastcgi_of(conf, "http://a:8080/i/", &[]), ["fastcgi t:11 127.0.0.1:9000", "fastcgi_param t:4 A: a", "fastcgi_param t:5 B: 8080"]);
+        // No fastcgi_pass, no lines.
+        assert!(fastcgi_of("fastcgi_param A a;\nlocation / { }", "http://a:8080/", &[]).is_empty());
+    }
+
+    #[test]
+    fn leaves_out_an_empty_param_with_if_not_empty() {
+        let conf = "location / {\nfastcgi_param CONTENT_TYPE $content_type if_not_empty;\nfastcgi_param CONTENT_LENGTH $content_length;\nfastcgi_pass 127.0.0.1:9000;\n}";
+        assert_eq!(fastcgi_of(conf, "http://a:8080/", &[]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:6 CONTENT_LENGTH: "]);
+        assert_eq!(fastcgi_of(conf, "http://a:8080/", &["Content-Type: text/plain"]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:5 CONTENT_TYPE: text/plain", "fastcgi_param t:6 CONTENT_LENGTH: "]);
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {
