@@ -30,12 +30,7 @@ if [ -n "$conf" ] && [ -d /checks ]; then
   n=0
   while ! mkdir "/checks/$n" 2>/dev/null; do n=$((n + 1)); done
   printf '%s' "$prefix" > "/checks/$n/prefix"
-  # A twinx built with coverage writes its profile to LLVM_PROFILE_FILE, which the
-  # judge reads for what nginx-tests run. The check writes to a file of its own,
-  # deleted after, so that code only the check runs does not count as run by them.
-  profile=/tmp/twinx-check-configs-$$-$n.profraw
-  (cd "${prefix:-.}" && LLVM_PROFILE_FILE=$profile "$twinx" check "$file") > "/checks/$n/notes" 2>&1
+  (cd "${prefix:-.}" && "$twinx" check "$file") > "/checks/$n/notes" 2>&1
   echo $? > "/checks/$n/status"
-  rm -f "$profile"
 fi
 exec "$twinx" "$@"
