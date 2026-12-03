@@ -26,7 +26,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http rewrite/)
-	->plan(231);
+	->plan(239);
 
 ###############################################################################
 
@@ -151,6 +151,8 @@ my @cases = (
 		'load_module /usr/lib/nginx/modules/ngx_stream_geoip_module.so; events { } stream { server { listen 127.0.0.1:8090; return $geoip_region_name; } }',
 	'$grpc_internal_trailers in http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $grpc_internal_trailers; } } }',
+	'$gzip_ratio in http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $gzip_ratio; } } }',
 	'$host in http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $host; } } }',
 	'$hostname in http',
@@ -177,6 +179,8 @@ my @cases = (
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $http_x_forwarded_for; } } }',
 	'$https in http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $https; } } }',
+	'$invalid_referer in http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $invalid_referer; } } }',
 	'$is_args in http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $is_args; } } }',
 	'$is_request_port in http',
@@ -287,6 +291,10 @@ my @cases = (
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $request_uri; } } }',
 	'$scheme in http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $scheme; } } }',
+	'$secure_link in http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $secure_link; } } }',
+	'$secure_link_expires in http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $secure_link_expires; } } }',
 	'$sent_http_x_a in http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $sent_http_x_a; } } }',
 	'$sent_http_cache_control in http',
@@ -325,6 +333,8 @@ my @cases = (
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $server_protocol; } } }',
 	'$session_time in stream',
 		'events { } stream { server { listen 127.0.0.1:8090; return $session_time; } }',
+	'$slice_range in http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $slice_range; } } }',
 	'$ssl_alpn_protocol in http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $ssl_alpn_protocol; } } }',
 	'$ssl_alpn_protocol in stream',
@@ -453,6 +463,12 @@ my @cases = (
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $time_local; } } }',
 	'$time_local in stream',
 		'events { } stream { server { listen 127.0.0.1:8090; return $time_local; } }',
+	'$uid_got in http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $uid_got; } } }',
+	'$uid_reset in http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $uid_reset; } } }',
+	'$uid_set in http',
+		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $uid_set; } } }',
 	'$upstream_addr in http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { return 200 $upstream_addr; } } }',
 	'$upstream_addr in stream',
