@@ -787,7 +787,7 @@ mod tests {
         let run = |conf: &str, url: &str| {
             let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
             let (config, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()));
-            explain(&config.unwrap(), &ask(&["GET".to_string(), url.to_string()]).unwrap()).unwrap()[1..].to_vec()
+            explain(&config.unwrap(), &ask(&["GET".to_string(), url.to_string()]).unwrap()).unwrap()[1..].iter().filter(|l| !l.starts_with("default_server ")).cloned().collect::<Vec<_>>()
         };
         let tf = "try_files t:6 $uri $uri/ /index.php?$args ->";
         let fallback = run(&conf, "http://a:8080/blog/post?x=1");
@@ -945,6 +945,13 @@ mod tests {
         assert_eq!(files_of(conf, "GET", "http://a:8080/i/a.png"), ["alias t:5 /data/img/", "file /data/img/a.png"]);
         assert_eq!(files_of(conf, "GET", "http://a:8080/r/x/y.txt"), ["alias t:9 /data/r/$1", "file /data/r/x/y.txt"]);
         assert_eq!(files_of(conf, "GET", "http://a:8080/s.txt"), ["alias t:11 /data/s", "file /data/s.txt"]);
+    }
+
+    #[test]
+    fn strips_the_aliased_location_in_a_nested_location() {
+        // nginx strips the prefix of the location where alias is written, not the nested one's (#713).
+        let conf = "location /i/ {\nalias /d/;\nlocation /i/n/ { }\n}";
+        assert_eq!(files_of(conf, "GET", "http://a:8080/i/n/b"), ["alias t:5 /d/", "file /d/n/b"]);
     }
 
     #[test]

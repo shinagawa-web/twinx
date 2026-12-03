@@ -66,7 +66,7 @@ impl Files {
     fn filename(&self, r: &Request, s: &Sent) -> Option<String> {
         if self.alias.is_some() && r.rewritten() { return None }
         let whole = self.alias_vars.is_some() && self.alias_len.is_none();
-        let rest = if self.alias.is_none() { &r.uri[..] } else if whole { "" } else { r.uri.get(self.prefix.len()..).unwrap_or_default() };
+        let rest = if self.alias.is_none() { &r.uri[..] } else if whole { "" } else { r.uri.get(self.alias_len.unwrap_or(self.prefix.len())..).unwrap_or_default() };
         Some(format!("{}{rest}", self.root(r, s)))
     }
 }
