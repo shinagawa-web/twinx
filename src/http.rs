@@ -425,7 +425,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
-        let reading = if !reads_body(level, &server.level.script) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !reads_body(level, &server.level.script) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering || level.fastcgi.is_some() && !level.fastcgi_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
         if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
@@ -443,13 +443,13 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 Ok(())
             }
             Err(status) => Err(status),
-            Ok(Some(n)) if (level.proxy.is_some() && !level.proxy_request_buffering || level.fastcgi.is_some() && !level.fastcgi_request_buffering && origin.is_none()) && (buf.len() as u64) < n => {
+            Ok(Some(n)) if level.proxy.is_some() && !level.proxy_request_buffering && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false });
                 Ok(())
             }
-            Ok(None) if (level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_http_11 || level.fastcgi.is_some() && !level.fastcgi_request_buffering && origin.is_none()) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
+            Ok(None) if (level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_http_11 || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 r.body = decode_chunked(&buf, level.max_body).unwrap_or_default().0;
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some((std::mem::take(&mut buf), r.body.len())), rest: Vec::new(), cut: false });
                 Ok(())
@@ -1400,15 +1400,23 @@ async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream, max:
             raw.extend_from_slice(&buf[..got]);
         }
     }
-    while u.left > 0 {
-        let got = client.read(&mut buf[..u.left.min(16384) as usize]).await?;
-        if got == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()) }
+    // An HTTP/2 body ends with the stream, which may come after the declared length.
+    let (streamed, mut out) = (matches!(client, Stream::Pipe(_)), Vec::new());
+    while u.left > 0 || streamed {
+        let waiting = u.left == 0 && !out.is_empty();
+        let got = tokio::select! {
+            biased;
+            got = client.read(&mut buf[..u.left.clamp(1, 16384) as usize]) => got?,
+            () = std::future::ready(()), if waiting => { tokio::io::AsyncWriteExt::write_all(to, &std::mem::take(&mut out)).await?; continue }
+        };
+        if got == 0 && u.left == 0 { break }
+        if got == 0 || u.left == 0 { return Err(std::io::ErrorKind::InvalidData.into()) }
         u.left -= got as u64;
-        let mut out = Vec::with_capacity(got + 16);
-        crate::fastcgi::stdin(&buf[..got], u.left == 0, &mut out);
-        tokio::io::AsyncWriteExt::write_all(to, &out).await?;
+        crate::fastcgi::stdin(&buf[..got], u.left == 0 && !streamed, &mut out);
+        if u.left > 0 || !streamed { tokio::io::AsyncWriteExt::write_all(to, &std::mem::take(&mut out)).await? }
     }
-    Ok(())
+    crate::fastcgi::stdin(&[], streamed, &mut out);
+    tokio::io::AsyncWriteExt::write_all(to, &out).await
 }
 
 fn header_params(headers: &[(String, String)], hidden: &[&str]) -> Vec<(String, Vec<u8>)> {
@@ -1585,7 +1593,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if level.gunzip && gzipped {
         resp.vary = true;
         if !streams { finish(&mut resp, (level, r)).await; }
-        if !gzip_ok(r, level) {
+        if !gzip_ok(r, level, Some(&resp)) {
             if streams || resp.told.is_some() || resp.file.is_some() { coded(&mut resp, Coder::gunzip()); }
             else if !gunzip(&mut resp) && r.method != "HEAD" && ![204, 304].contains(&resp.status) { unended(level, r, &mut resp); }
         }
@@ -1623,7 +1631,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     match resp.rest.as_ref().map(|rest| rest.length).or(resp.told) {
         Some(length) => if length.is_none_or(|n| n as u64 >= level.gzip_min_length) && gzips(level, &resp) {
             resp.vary = true;
-            if gzip_ok(r, level) {
+            if gzip_ok(r, level, Some(&resp)) {
                 coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)));
                 resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
             }
@@ -1631,7 +1639,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         None => {
             if resp.file.as_ref().is_some_and(|f| f.len >= level.gzip_min_length) && gzips(level, &resp) {
                 resp.vary = true;
-                if gzip_ok(r, level) {
+                if gzip_ok(r, level, Some(&resp)) {
                     if resp.len() as u64 > PIECE || r.method == "HEAD" {
                         coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)));
                         resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
@@ -2515,7 +2523,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         open(&path).ok().filter(|f| f.1.is_file()).map(|open| (always, open, path))
     });
     let vary = gz.is_some();
-    let (opened, gz) = match gz.filter(|(always, ..)| *always || gzip_ok(r, level)) {
+    let (opened, gz) = match gz.filter(|(always, ..)| *always || gzip_ok(r, level, None)) {
         Some((_, open, path)) => (Ok(open), Some(path)),
         None => (open(&path), None),
     };
@@ -2545,21 +2553,47 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     let ctype = ctype.unwrap_or_else(|| level.default_type.clone().into());
     let mut headers = vec![("Last-Modified".to_string(), modified)];
     headers.extend(gz.as_ref().map(|_| ("Content-Encoding".to_string(), "gzip".to_string())));
-    let mut etag = String::with_capacity(36);
-    let _ = std::fmt::Write::write_fmt(&mut etag, format_args!("\"{mtime:x}-{:x}\"", meta.len()));
-    headers.push(("ETag".to_string(), etag));
+    if level.etag {
+        let mut etag = String::with_capacity(36);
+        let _ = std::fmt::Write::write_fmt(&mut etag, format_args!("\"{mtime:x}-{:x}\"", meta.len()));
+        headers.push(("ETag".to_string(), etag));
+    }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
     let file = Some(Box::new(FileBody { file, path: gz.unwrap_or(path), start: 0, len: meta.len(), coder: None }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
 }
 
-fn gzip_ok(r: &Request, level: &Level) -> bool {
+/// nginx's ngx_http_gzip_ok, with the response's headers so far, none for gzip_static.
+fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
     let gzip = |c: &str| {
         let (name, q) = c.split_once(';').unwrap_or((c, ""));
         name.trim().eq_ignore_ascii_case("gzip") && q.trim().strip_prefix("q=").is_none_or(|q| q.parse::<f64>() != Ok(0.0))
     };
     let accepts = header(r, "accept-encoding").is_some_and(|v| v.split(',').any(gzip));
-    accepts && (http11(&r.line) || r.line.ends_with("HTTP/2.0") || !level.gzip_http_11) && header(r, "via").is_none()
+    let ua = header(r, "user-agent");
+    if !accepts || level.gzip_disable_msie6 && ua.is_some_and(|ua| browser(ua).0) { return false; }
+    if !(http11(&r.line) || r.line.ends_with("HTTP/2.0") || !level.gzip_http_11) { return false; }
+    let disabled = || ua.is_some_and(|ua| level.gzip_disable.iter().any(|re| re.is_match(ua)));
+    if header(r, "via").is_none() { return !disabled(); }
+    let p = |name: &str| crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == name).is_some_and(|m| level.gzip_proxied & m.1 != 0);
+    if p("off") { return false; }
+    if p("any") || header(r, "authorization").is_some() && p("auth") { return !disabled(); }
+    let sent = |name: &str| resp.and_then(|resp| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case(name))).map(|h| h.1.as_str());
+    if let Some(e) = sent("expires") {
+        if !p("expired") { return false; }
+        let Some(expires) = expires::http_time(e) else { return false };
+        let date = match sent("date") { Some(d) => match expires::http_time(d) { Some(d) => d, None => return false }, None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) };
+        return expires < date && !disabled();
+    }
+    let controls = resp.map(|resp| resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("cache-control")).collect::<Vec<_>>()).unwrap_or_default();
+    if !controls.is_empty() {
+        let has = |token: &str| controls.iter().any(|h| h.1.split([',', ';']).any(|t| t.trim().split('=').next().is_some_and(|t| t.trim().eq_ignore_ascii_case(token))));
+        return ["no-cache", "no-store", "private"].iter().any(|t| p(t) && has(t)) && !disabled();
+    }
+    // nginx has a static file's Last-Modified only as a time until the header is written.
+    if p("no_last_modified") && resp.is_some_and(|resp| resp.proxied) && sent("last-modified").is_some() { return false; }
+    if p("no_etag") && sent("etag").is_some() { return false; }
+    !disabled()
 }
 
 fn recoded(resp: &mut Response) {
@@ -2570,7 +2604,7 @@ fn recoded(resp: &mut Response) {
 fn gzip(r: &Request, level: &Level, resp: &mut Response) {
     if (resp.bytes().len() as u64) < level.gzip_min_length || !gzips(level, resp) { return; }
     resp.vary = true;
-    if !gzip_ok(r, level) { return; }
+    if !gzip_ok(r, level, Some(resp)) { return; }
     recoded(resp);
     resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
     let (mut coder, mut body) = (Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)), Vec::new());
@@ -7701,6 +7735,31 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn ends_fastcgi_stdin_of_an_http2_body_with_the_stream() {
+        block_on(async {
+            let stdin = |data: &[u8], ended: bool| { let mut out = Vec::new(); crate::fastcgi::stdin(data, ended, &mut out); out };
+            for (sent, slow, more, ok) in [(&b"abc"[..], false, &b""[..], true), (b"abc", true, b"", true), (b"abc", true, b"d", false)] {
+                let ((ours, theirs), (mut to, mut up)) = (tokio::io::duplex(64), pair().await);
+                let (mut client, mut u) = (Stream::Pipe(theirs.into()), Unread { left: 3, chunked: None, rest: Vec::new(), cut: false });
+                let mut ours = Some(ours);
+                let writes = async {
+                    let mut o = ours.take().unwrap();
+                    o.write_all(sent).await.unwrap();
+                    if slow { tokio::time::sleep(Duration::from_millis(50)).await }
+                    o.write_all(more).await.unwrap();
+                    drop(o);
+                };
+                let (done, ()) = tokio::join!(stream_stdin(&mut u, &mut client, &mut to, 100), writes);
+                drop(to);
+                let mut got = Vec::new();
+                up.read_to_end(&mut got).await.unwrap();
+                assert_eq!(done.is_ok(), ok);
+                assert_eq!(got, if ok { [stdin(b"abc", false), stdin(b"", true)].concat() } else { stdin(b"abc", false) });
+            }
+        });
+    }
+
+    #[test]
     fn passes_bodies_as_they_come() {
         block_on(async {
             let (mut client, mut out) = pair().await;
@@ -7809,14 +7868,22 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     #[test]
     fn gzip_ok_and_gunzip() {
-        let level = Level { gzip_http_11: true, ..Level::default() };
-        let ok = |head: &str, level: &Level| gzip_ok(&request(head).1, level);
+        let level = Level { gzip_http_11: true, gzip_proxied: crate::conf::GZIP_PROXIED[0].1, ..Level::default() };
+        let ok = |head: &str, level: &Level| gzip_ok(&request(head).1, level, None);
+        let proxied = |p: &str| Level { gzip_proxied: crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == p).unwrap().1, ..level.clone() };
+        assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &proxied("any")));
+        // Without Expires, Cache-Control, Last-Modified or ETag, nginx gzips for any value.
+        assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &proxied("expired")));
+        let disabled = Level { gzip_disable: vec![regex::Regex::new("(?i)^curl/").unwrap()], gzip_disable_msie6: true, ..level.clone() };
+        assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: CURL/8\n\n", &disabled));
+        assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)\n\n", &disabled));
+        assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)\n\n", &disabled));
         assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: deflate, GZIP;q=0.5\n\n", &level));
         assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip;q=0\n\n", &level));
         assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &level));
         assert!(!ok("GET / HTTP/1.0\nAccept-Encoding: gzip\n\n", &level));
         assert!(ok("GET / HTTP/1.0\nAccept-Encoding: gzip\n\n", &Level::default()));
-        assert!(gzip_ok(&Request { line: "GET / HTTP/2.0".to_string(), ..request("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n").1 }, &level));
+        assert!(gzip_ok(&Request { line: "GET / HTTP/2.0".to_string(), ..request("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n").1 }, &level, None));
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(b"abc").unwrap();
         let member = gz.finish().unwrap();
