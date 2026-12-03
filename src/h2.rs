@@ -54,7 +54,7 @@ pub(crate) enum Ended { Whole(Fields), Cut }
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Part { pub hints: Vec<Vec<u8>>, pub head: Option<(Vec<u8>, bool)>, pub data: Vec<u8>, pub ended: Option<Ended> }
 pub(crate) type Encode = fn(u16, &[(&[u8], &[u8])]) -> Vec<u8>;
-enum Told { Reading(Reading, Duration, usize), Answer(Part) }
+enum Told { Reading(Reading, Duration, usize, bool), Answer(Part) }
 
 static STATIC: [(&str, &str); 61] = [
     (":authority", ""), (":method", "GET"), (":method", "POST"), (":path", "/"),
@@ -546,7 +546,8 @@ impl Connection {
         if self.recv < MAX_WINDOW / 4 { frame(&mut self.out, WINDOW_UPDATE, 0, 0, &((MAX_WINDOW - self.recv) as u32).to_be_bytes()); self.recv = MAX_WINDOW; }
         let Some(s) = self.streams.get_mut(&sid) else { return Ok(()) };
         s.heard = s.heard.map(|_| Instant::now());
-        if size > s.recv { self.rst(sid, FLOW_CONTROL_ERROR); return Ok(()) }
+        if size > s.recv && (s.reading.is_some() || size - s.recv > 1 << 24) { self.rst(sid, FLOW_CONTROL_ERROR); return Ok(()) }
+        if s.reading.is_none() { s.recv -= size; }
         if s.ended && s.early.is_some() { s.early = Some(true); return Ok(()) }
         if s.ended { self.rst(sid, STREAM_CLOSED); return Ok(()) }
         let data = &p[usize::from(padding > 0)..p.len() - padding.saturating_sub(1)];
@@ -568,18 +569,18 @@ impl Connection {
                 if s.recv < MAX_WINDOW / 4 { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &((MAX_WINDOW - s.recv) as u32).to_be_bytes()); s.recv = MAX_WINDOW; }
             }
             Some(Reading::Unbuffered) if size > 0 => frame(&mut self.out, WINDOW_UPDATE, 0, sid, &(size as u32).to_be_bytes()),
-            None => s.recv -= size,
             _ => {}
         }
         Ok(())
     }
 
-    fn reading(&mut self, sid: u32, reading: Reading) {
+    fn reading(&mut self, sid: u32, reading: Reading, at_once: bool) {
         let Some(s) = self.streams.get_mut(&sid) else { return };
         s.reading = Some(reading);
+        if s.recv < 0 && !(reading == Reading::Buffered && at_once) { return self.rst(sid, FLOW_CONTROL_ERROR) }
         match s.early.take() { Some(_) if reading == Reading::Discarded => s.ended = false, Some(true) => return self.rst(sid, STREAM_CLOSED), _ => {} }
         let to = match reading { Reading::Buffered => MAX_WINDOW, Reading::Unbuffered => PREREAD, Reading::Discarded => return };
-        if !s.ended && s.recv < to { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &((to - s.recv) as u32).to_be_bytes()); s.recv = to; }
+        if !s.ended && s.recv < to { frame(&mut self.out, WINDOW_UPDATE, 0, sid, &((to - s.recv).min(MAX_WINDOW) as u32).to_be_bytes()); s.recv = to.min(s.recv + MAX_WINDOW); }
     }
 
     fn settings(&mut self, flags: u8, sid: u32, p: &[u8]) -> Result<(), u32> {
@@ -642,9 +643,9 @@ impl Connection {
     fn hold(&mut self, (sid, number, told): (u32, u32, Told)) {
         if self.streams.get(&sid).is_none_or(|s| s.exchange != number) { return }
         match told {
-            Told::Reading(r, timeout, chunk) => {
+            Told::Reading(r, timeout, chunk, at_once) => {
                 if let Some(s) = self.streams.get_mut(&sid) { (s.chunk, s.body_timeout, s.heard) = (chunk, timeout, (!s.ended && r != Reading::Discarded).then(Instant::now)); }
-                self.reading(sid, r)
+                self.reading(sid, r, at_once)
             }
             Told::Answer(part) => self.answer(sid, part),
         }
@@ -721,7 +722,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk))); })), held: s.held.clone() };
+            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); })), held: s.held.clone() };
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };
@@ -2571,7 +2572,9 @@ mod tests {
         frame(&mut buf, DATA, 0, 5, b"abc");
         frame(&mut buf, DATA, 0, 5, b"de");
         assert_eq!(c.read(&mut buf), Ok(()));
-        assert_eq!((c.ready.clone(), c.out.ends_with(&[&5u32.to_be_bytes()[..], &FLOW_CONTROL_ERROR.to_be_bytes()].concat())), (vec![1, 5], true));
+        assert_eq!((c.ready.clone(), c.streams[&5].recv), (vec![1, 5], -1));
+        c.reading(5, Reading::Buffered, false);
+        assert!(c.out.ends_with(&[&5u32.to_be_bytes()[..], &FLOW_CONTROL_ERROR.to_be_bytes()].concat()));
         let mut c = Connection { preread: 65535, acked: false, ..connection() };
         frame(&mut buf, HEADERS, END_HEADERS, 1, &post);
         assert_eq!((c.read(&mut buf), c.streams[&1].recv), (Ok(()), 65535));
@@ -2591,16 +2594,16 @@ mod tests {
             let mut c = connection();
             open(&mut c, late);
             assert_eq!(c.streams[&1].early, Some(late));
-            c.reading(1, Reading::Discarded);
+            c.reading(1, Reading::Discarded, true);
             assert!(!c.streams[&1].ended && c.out.is_empty());
         }
         let mut c = connection();
         open(&mut c, true);
-        c.reading(1, Reading::Buffered);
+        c.reading(1, Reading::Buffered, true);
         assert!(c.streams.is_empty() && c.out.ends_with(&STREAM_CLOSED.to_be_bytes()));
         let mut c = connection();
         open(&mut c, false);
-        c.reading(1, Reading::Buffered);
+        c.reading(1, Reading::Buffered, true);
         assert!(c.streams[&1].ended && c.streams[&1].early.is_none());
     }
 
@@ -2645,7 +2648,7 @@ mod tests {
         };
         let mut c = connection();
         open(&mut c);
-        c.reading(1, Reading::Buffered);
+        c.reading(1, Reading::Buffered, true);
         assert_eq!(c.out, [&[0, 0, 4, WINDOW_UPDATE, 0, 0, 0, 0, 1][..], &((MAX_WINDOW - PREREAD + 1000) as u32).to_be_bytes()].concat());
         c.streams.get_mut(&1).unwrap().recv = MAX_WINDOW / 4 + 10;
         c.out.clear();
@@ -2653,19 +2656,38 @@ mod tests {
         assert_eq!(&c.out[9..], &((MAX_WINDOW - MAX_WINDOW / 4 + 10) as u32).to_be_bytes());
         let mut c = connection();
         open(&mut c);
-        c.reading(1, Reading::Unbuffered);
+        c.reading(1, Reading::Unbuffered, true);
         assert_eq!(&c.out[9..], &1000u32.to_be_bytes());
         c.out.clear();
         assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
         assert_eq!(&c.out[9..], &7u32.to_be_bytes());
         let mut c = connection();
         open(&mut c);
-        c.reading(1, Reading::Discarded);
+        c.reading(1, Reading::Discarded, true);
         assert_eq!(c.data(0, 1, &[0; 7]), Ok(()));
         assert!(c.out.is_empty());
         c.answer(1, Part { hints: Vec::new(), head: Some((header_block(204, &[], false), false)), data: Vec::new(), ended: Some(Ended::Whole(Vec::new())) });
         c.send_data();
         assert!(c.out.ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, 0]) && c.streams.is_empty());
+    }
+
+    #[test]
+    fn bodies_beyond_the_window_before_reading() {
+        let open = |at_once: bool, reading: Reading| {
+            let mut c = connection();
+            let mut buf = Vec::new();
+            frame(&mut buf, HEADERS, END_HEADERS, 1, &[0x83, 0x86, 0x84, 0x41, 0x01, b'h']);
+            frame(&mut buf, DATA, END_STREAM, 1, &vec![0; PREREAD as usize + 10]);
+            assert_eq!(c.read(&mut buf), Ok(()));
+            c.out.clear();
+            c.reading(1, reading, at_once);
+            c
+        };
+        assert!(open(true, Reading::Buffered).streams[&1].ended);
+        for (at_once, reading) in [(false, Reading::Buffered), (true, Reading::Unbuffered), (true, Reading::Discarded)] {
+            let c = open(at_once, reading);
+            assert!(c.streams.is_empty() && c.out.ends_with(&FLOW_CONTROL_ERROR.to_be_bytes()));
+        }
     }
 
     #[test]

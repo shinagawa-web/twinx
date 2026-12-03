@@ -343,7 +343,7 @@ pub(crate) struct Origin {
     pub number: u64,
     pub made: usize,
     pub length: usize,
-    pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize)>>,
+    pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize, bool)>>,
     pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
 }
 
@@ -420,6 +420,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             shared: spare.take().unwrap_or_else(|| Arc::new(crate::vars::Shared { number: peer.1, fd: stream.tcp().map(std::os::fd::AsRawFd::as_raw_fd), nodelay: AtomicBool::new(nodelay), held: origin.as_ref().map(|o| o.held.clone()).unwrap_or_default(), ..Default::default() })),
             ssl: ssl.clone(),
         };
+        let _ = r.shared.config.set(config.clone());
         let parsed = parse(&mut r, &buf[..end], &default.level, matches!(stream, Stream::Pipe(_)));
         phase.writing();
         buf.drain(..end);
@@ -437,8 +438,8 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering) || level.fastcgi.is_some() && !level.fastcgi_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
-        if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size); } }
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
+        if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.auth_request.is_none()); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
         let late = origin.is_none() && reading == Reading::Discarded;
@@ -455,13 +456,13 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 Ok(())
             }
             Err(status) => Err(status),
-            Ok(Some(n)) if level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n) => {
+            Ok(Some(n)) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false });
                 Ok(())
             }
-            Ok(None) if (level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering && level.proxy_http_11) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
+            Ok(None) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering && level.proxy_http_11) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 r.body = decode_chunked(&buf, level.max_body).unwrap_or_default().0;
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some((std::mem::take(&mut buf), r.body.len())), rest: Vec::new(), cut: false });
                 Ok(())
@@ -514,6 +515,8 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         drop(busy);
         let background = r.shared.background.lock().unwrap().take();
         if let Some(update) = background { let _ = update.await; }
+        let mirrors = std::mem::take(&mut *r.shared.mirrors.lock().unwrap());
+        for m in mirrors { let _ = m.await; }
         let unread = r.shared.unread.lock().unwrap().take();
         let (unbuffered, cut) = (unread.is_some(), unread.as_ref().is_some_and(|u| u.cut));
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
@@ -743,8 +746,12 @@ fn in_memory(buffer: u64, chunked: bool, preread: usize, room: usize) -> u64 {
     (preread + (buffer + buffer / 4).saturating_sub(1)).max(head)
 }
 
+fn mirrored(level: &Level) -> bool {
+    !level.mirror.is_empty() && level.mirror_request_body
+}
+
 fn unbuffered(level: &Level, chunked: bool) -> bool {
-    level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_pass_request_body && level.proxy_set_body.is_none() && (!chunked || level.proxy_http_11)
+    !mirrored(level) && level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_pass_request_body && level.proxy_set_body.is_none() && (!chunked || level.proxy_http_11)
 }
 
 fn bad_method(buf: &[u8]) -> bool {
@@ -756,7 +763,7 @@ fn bad_method(buf: &[u8]) -> bool {
 
 fn reads_body(level: &Level, server: &[Op]) -> bool {
     let returns = matches!(level.script.first(), Some(Op::Return(..))) && server.is_empty();
-    !returns && (level.proxy.is_some() || level.fastcgi.is_some() || !level.script.is_empty() || !server.is_empty() || level.try_files.is_some() || level.post_action.is_some())
+    !returns && (level.proxy.is_some() || level.fastcgi.is_some() || !level.script.is_empty() || !server.is_empty() || level.try_files.is_some() || level.post_action.is_some() || mirrored(level))
 }
 
 fn header<'a>(r: &'a Request, name: &str) -> Option<&'a str> {
@@ -1193,6 +1200,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
         return (resp, level, owned(to));
     }
+    mirror(server, level, &to);
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
         Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, &grpc_level(level, &to), &to, prefix, client).await }).await),
         None => serve(&to, level, prefix, None, client).await,
@@ -1338,7 +1346,29 @@ async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Res
     subrequest_at(server, to, uri, uri).await
 }
 
+fn mirror(server: &Server, level: &Level, r: &Request) {
+    let Some(config) = r.shared.config.get().filter(|_| !level.mirror.is_empty()) else { return };
+    let Some(at) = config.servers.iter().position(|s| std::ptr::eq(s, server)) else { return };
+    for uri in &level.mirror {
+        let mut sub = subrequest_of(r, uri, &format!("{uri}{}", args(r)));
+        sub.method.clone_from(&r.method);
+        if level.mirror_request_body { (sub.body, sub.body_file) = (r.body.clone(), r.body_file.clone()); }
+        let config = config.clone();
+        let handle = tokio::task::spawn_local(async move {
+            let server = &config.servers[at];
+            let method = sub.method.clone();
+            let (mut resp, at, done) = run_subrequest(server, &method, sub).await;
+            finish(&mut resp, (at, &done)).await;
+        });
+        r.shared.mirrors.lock().unwrap().push(handle);
+    }
+}
+
 async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: &str) -> (Box<Response>, &'a Level, Request) {
+    run_subrequest(server, &to.method, subrequest_of(to, uri, target)).await
+}
+
+fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
     let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), ..Default::default() };
     shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
@@ -1346,7 +1376,11 @@ async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: 
         upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..to.clone()
     };
     sub.set_internal();
-    let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == uri);
+    sub
+}
+
+async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (Box<Response>, &'a Level, Request) {
+    let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == sub.uri);
     let found = named.map_or_else(|| located(server, &sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
     let (resp, at, moved) = answer(server, &sub, Ok(()), found, None).await;
     let mut done = moved.map_or(sub, |m| *m);
@@ -1354,7 +1388,7 @@ async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: 
     // As nginx does, the subrequest is logged when it ends, before the main request, by the level it ended at;
     // $request_method is the main request's there.
     if at.log_subrequest && !at.access_log.is_empty() {
-        let (logged, sent) = (Request { method: to.method.clone(), ..done.clone() }, Sent { status: resp.status, headers: resp.headers.clone(), ..Sent::default() });
+        let (logged, sent) = (Request { method: method.to_string(), ..done.clone() }, Sent { status: resp.status, headers: resp.headers.clone(), ..Sent::default() });
         at.access_log.iter().for_each(|log| log.write(at, &logged, &sent));
     }
     (resp, at, done)
