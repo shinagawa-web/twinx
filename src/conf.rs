@@ -278,6 +278,18 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("grpc_next_upstream_tries", HSL, 1, 1, false),
     ("grpc_next_upstream_timeout", HSL, 1, 1, false),
     ("grpc_intercept_errors", HSL, 1, 1, false),
+    ("grpc_ssl_session_reuse", HSL, 1, 1, false),
+    ("grpc_ssl_certificate", HSL, 1, 1, false),
+    ("grpc_ssl_certificate_key", HSL, 1, 1, false),
+    ("grpc_ssl_password_file", HSL, 1, 1, false),
+    ("grpc_ssl_certificate_cache", HSL, 1, 3, false),
+    ("grpc_ssl_verify", HSL, 1, 1, false),
+    ("grpc_ssl_trusted_certificate", HSL, 1, 1, false),
+    ("grpc_ssl_crl", HSL, 1, 1, false),
+    ("grpc_ssl_verify_depth", HSL, 1, 1, false),
+    ("grpc_ssl_name", HSL, 1, 1, false),
+    ("grpc_ssl_server_name", HSL, 1, 1, false),
+    ("grpc_ssl_protocols", HSL, 1, usize::MAX, false),
     ("autoindex_format", HSL, 1, 1, false),
     ("charset", HSL | LIF, 1, 1, false),
     ("source_charset", HSL | LIF, 1, 1, false),
@@ -327,7 +339,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 
 const REPEATED: &[&str] = &[
     "error_log", "index", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
-    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "fastcgi_next_upstream",
+    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
@@ -688,7 +700,6 @@ pub struct Level {
     pub ssl_session_ticket_key: Vec<PathBuf>,
     pub ssl_conf_command: Vec<(String, String)>,
     pub limit_except: Option<(Vec<String>, Arc<Level>, Written)>,
-    pub proxy_ssl_session_reuse: bool,
     pub ssl_sessions: crate::tls::Sessions,
     pub ssl_certificate_cache: Option<Arc<crate::tls::CertCache>>,
     pub ssl_password_file: Option<PathBuf>,
@@ -705,21 +716,28 @@ pub struct Level {
     pub ssl_stapling_file: Option<PathBuf>,
     pub ssl_stapling_responder: Option<String>,
     pub ssl_stapling_verify: bool,
-    pub proxy_ssl_certificate: Option<Template>,
-    pub proxy_ssl_certificate_key: Option<Template>,
-    pub proxy_ssl_password_file: Option<PathBuf>,
-    pub proxy_ssl_certificate_vars: Option<(Template, Template, PathBuf)>,
-    pub proxy_ssl_certificate_cache: Option<Arc<crate::tls::CertCache>>,
-    pub proxy_ssl_verify: bool,
-    pub proxy_ssl_trusted_certificate: Option<PathBuf>,
-    pub proxy_ssl_crl: Option<PathBuf>,
-    pub proxy_ssl_verify_depth: usize,
-    pub proxy_ssl_name: Option<Template>,
-    pub proxy_ssl_server_name: bool,
     pub proxy_ignore_client_abort: bool,
     pub proxy_socket_keepalive: bool,
-    pub proxy_ssl_protocols: [bool; 2],
-    pub proxy_tls: Option<Arc<rustls::ClientConfig>>,
+    pub proxy_ssl: SslTo,
+    pub grpc_ssl: SslTo,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SslTo {
+    pub session_reuse: bool,
+    pub certificate: Option<Template>,
+    pub certificate_key: Option<Template>,
+    pub password_file: Option<PathBuf>,
+    pub certificate_vars: Option<(Template, Template, PathBuf)>,
+    pub certificate_cache: Option<Arc<crate::tls::CertCache>>,
+    pub verify: bool,
+    pub trusted_certificate: Option<PathBuf>,
+    pub crl: Option<PathBuf>,
+    pub verify_depth: usize,
+    pub name: Option<Template>,
+    pub server_name: bool,
+    pub protocols: [bool; 2],
+    pub tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 #[derive(Debug)]
@@ -792,7 +810,7 @@ pub struct Server {
 
 /// The directives naming a file that TLS loads, which reading for checking and explaining does not;
 /// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
-const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl"];
+const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl"];
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
 // setfib= is left out: nginx has it only where SO_SETFIB exists, and on Linux it says
 // "invalid parameter".
@@ -1325,6 +1343,38 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn ssl_to(&self, d: &Directive, rest: &str, s: &mut SslTo) -> Result<(), String> {
+        let a = &d.args[0];
+        match rest {
+            "session_reuse" => s.session_reuse = flag(d)?,
+            "certificate" => s.certificate = Some(Template::parse(a)?),
+            "certificate_key" => s.certificate_key = Some(Template::parse(a)?),
+            "certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args)?,
+            "password_file" => s.password_file = Some(self.path(a)),
+            "verify" => s.verify = flag(d)?,
+            "trusted_certificate" => s.trusted_certificate = Some(self.path(a)),
+            "crl" => s.crl = Some(self.path(a)),
+            "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
+            "server_name" => s.server_name = flag(d)?,
+            "protocols" => s.protocols = protocols(&d.args)?,
+            _ => s.name = Some(Template::parse(a)?),
+        }
+        Ok(())
+    }
+
+    fn ssl_to_tls(&self, s: &mut SslTo, used: bool, module: &str) -> Result<(), String> {
+        let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
+        let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
+        s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
+        // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
+        let analyzing = crate::config::analyzing();
+        let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), s.password_file.as_deref()));
+        if s.verify && s.trusted_certificate.is_none() && used { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
+        let verify = (s.verify && !analyzing).then(|| crate::tls::verify(s.trusted_certificate.as_deref(), s.crl.as_deref(), s.verify_depth)).transpose()?;
+        s.tls = Some(crate::tls::client((s.session_reuse, s.server_name, s.protocols), cert, verify)?);
+        Ok(())
+    }
+
     fn path(&self, p: &str) -> PathBuf {
         self.prefix.join(p)
     }
@@ -1377,9 +1427,10 @@ impl Builder<'_> {
 
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
+        let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -1608,7 +1659,7 @@ impl Builder<'_> {
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
         let mut flags: Option<Option<Vec<CookieFlags>>> = None;
         let (mut redirects, mut own_proxy): (Option<Option<Vec<CookieRewrite>>>, bool) = (None, false);
-        let (mut ifs, mut limit, mut own_tls) = (Vec::new(), None, false);
+        let (mut ifs, mut limit, mut own_tls) = (Vec::new(), None, [false; 2]);
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
@@ -1729,7 +1780,6 @@ impl Builder<'_> {
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
-                "proxy_ssl_session_reuse" => (level.proxy_ssl_session_reuse, own_tls) = (flag(d).map_err(at)?, true),
                 "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
                 "ssl_verify_client" => level.ssl_verify_client = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\"", d.args[0])))? as u8,
                 "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
@@ -1752,18 +1802,13 @@ impl Builder<'_> {
                 "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
                 "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
-                "proxy_ssl_certificate" => (level.proxy_ssl_certificate, own_tls) = (Some(Template::parse(&d.args[0]).map_err(at)?), true),
-                "proxy_ssl_certificate_key" => (level.proxy_ssl_certificate_key, own_tls) = (Some(Template::parse(&d.args[0]).map_err(at)?), true),
-                "proxy_ssl_certificate_cache" | "ssl_certificate_cache" => *if d.name == "ssl_certificate_cache" { &mut level.ssl_certificate_cache } else { &mut level.proxy_ssl_certificate_cache } = cert_cache(&d.name, &d.args).map_err(at)?,
-                "proxy_ssl_password_file" => (level.proxy_ssl_password_file, own_tls) = (Some(self.path(&d.args[0])), true),
-                "proxy_ssl_verify" => (level.proxy_ssl_verify, own_tls) = (flag(d).map_err(at)?, true),
-                "proxy_ssl_trusted_certificate" => (level.proxy_ssl_trusted_certificate, own_tls) = (Some(self.path(&d.args[0])), true),
-                "proxy_ssl_crl" => (level.proxy_ssl_crl, own_tls) = (Some(self.path(&d.args[0])), true),
-                "proxy_ssl_verify_depth" => (level.proxy_ssl_verify_depth, own_tls) = (d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"proxy_ssl_verify_depth\" directive", d.args[0])))?, true),
+                "ssl_certificate_cache" => level.ssl_certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
+                n if ssl_to(n).is_some() => {
+                    let (grpc, rest) = ssl_to(n).unwrap_or_default();
+                    self.ssl_to(d, rest, if grpc { &mut level.grpc_ssl } else { &mut level.proxy_ssl }).map_err(at)?;
+                    own_tls[usize::from(grpc)] = true;
+                }
                 "proxy_pass_trailers" => level.proxy_pass_trailers = flag(d).map_err(at)?,
-                "proxy_ssl_server_name" => (level.proxy_ssl_server_name, own_tls) = (flag(d).map_err(at)?, true),
-                "proxy_ssl_protocols" => (level.proxy_ssl_protocols, own_tls) = (protocols(&d.args).map_err(at)?, true),
-                "proxy_ssl_name" => level.proxy_ssl_name = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "proxy_redirect" => {
                     let rule = if d.args == ["default"] {
                         let proxy = level.proxy.as_ref().filter(|_| own_proxy).ok_or_else(|| at("\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive".into()))?;
@@ -2161,16 +2206,8 @@ impl Builder<'_> {
         if let Some(path) = path { level.proxy_cookie_path = path; }
         if let Some(flags) = flags { level.proxy_cookie_flags = flags; }
         if let Some(redirects) = redirects { level.proxy_redirect = redirects; }
-        if own_tls {
-            let names = level.proxy_ssl_certificate.clone().zip(level.proxy_ssl_certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
-            let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
-            level.proxy_ssl_certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-            // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
-            let analyzing = crate::config::analyzing();
-            let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), level.proxy_ssl_password_file.as_deref()));
-            if level.proxy_ssl_verify && level.proxy_ssl_trusted_certificate.is_none() && level.proxy.as_ref().is_some_and(|p| p.ssl) { return Err("no proxy_ssl_trusted_certificate for proxy_ssl_verify".into()) }
-            let verify = (level.proxy_ssl_verify && !analyzing).then(|| crate::tls::verify(level.proxy_ssl_trusted_certificate.as_deref(), level.proxy_ssl_crl.as_deref(), level.proxy_ssl_verify_depth)).transpose()?;
-            level.proxy_tls = Some(crate::tls::client((level.proxy_ssl_session_reuse, level.proxy_ssl_server_name, level.proxy_ssl_protocols), cert, verify)?);
+        for (own, grpc) in own_tls.into_iter().zip([false, true]) {
+            if own { self.ssl_to_tls(if grpc { &mut level.grpc_ssl } else { &mut level.proxy_ssl }, level.proxy.as_ref().is_some_and(|p| p.ssl) && level.grpc == grpc, if grpc { "grpc" } else { "proxy" })?; }
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
             level.proxy_redirect = level.proxy.as_ref().and_then(|p| self.default_redirect(p)).map(|r| vec![r]).or(Some(Vec::new()));
@@ -2399,6 +2436,12 @@ fn log_cache(args: &[String]) -> Result<Option<Arc<Cache>>, String> {
 
 fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
+}
+
+fn ssl_to(name: &str) -> Option<(bool, &str)> {
+    const NAMES: [&str; 12] = ["session_reuse", "certificate", "certificate_key", "certificate_cache", "password_file", "verify", "trusted_certificate", "crl", "verify_depth", "name", "server_name", "protocols"];
+    let (grpc, rest) = name.strip_prefix("proxy_ssl_").map(|r| (false, r)).or_else(|| name.strip_prefix("grpc_ssl_").map(|r| (true, r)))?;
+    NAMES.contains(&rest).then_some((grpc, rest))
 }
 
 fn cert_cache(name: &str, args: &[String]) -> Result<Option<Arc<crate::tls::CertCache>>, String> {
@@ -4000,7 +4043,7 @@ mod tests {
     fn proxy_socket_options() {
         let c = build_text("http { proxy_socket_keepalive on; proxy_ignore_client_abort on; proxy_ssl_protocols TLSv1.2; server { location /a { proxy_socket_keepalive off; proxy_ssl_protocols TLSv1 TLSv1.3; } location /b { } } }").unwrap();
         let l = &c.servers[0].locations;
-        let of = |l: &Location| (l.level.proxy_socket_keepalive, l.level.proxy_ignore_client_abort, l.level.proxy_ssl_protocols);
+        let of = |l: &Location| (l.level.proxy_socket_keepalive, l.level.proxy_ignore_client_abort, l.level.proxy_ssl.protocols);
         assert_eq!((of(&l[0]), of(&l[1])), ((false, true, [false, true]), (true, true, [true, false])));
         assert_eq!(build_text("http { proxy_ssl_protocols TLSv2; }").unwrap_err(), "invalid value \"TLSv2\" in t.conf:1");
         assert!(build_text("http { proxy_socket_keepalive yes; }").is_err());
@@ -4513,13 +4556,29 @@ mod tests {
     }
 
     #[test]
+    fn grpc_ssl_settings_are_apart_from_proxy_ssl() {
+        let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_verify on; } } }").unwrap_err();
+        assert!(e.contains("no grpc_ssl_trusted_certificate for grpc_ssl_verify"), "{e}");
+        assert!(build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; grpc_ssl_verify on; } } }").is_ok());
+        let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_ssl_verify_depth x; } } }").unwrap_err();
+        assert!(e.contains("invalid value \"x\" in \"grpc_ssl_verify_depth\" directive"), "{e}");
+        let c = build_text("http { grpc_ssl_name $host; grpc_ssl_server_name on; server { listen 127.0.0.1:8080; grpc_ssl_certificate $arg_c.crt; grpc_ssl_certificate_key k.key; location / { } } }").unwrap();
+        let l = &c.servers[0].level;
+        assert!(l.grpc_ssl.name.is_some() && l.grpc_ssl.server_name && l.grpc_ssl.certificate_vars.is_some());
+        assert!(l.proxy_ssl.name.is_none() && !l.proxy_ssl.server_name && l.proxy_ssl.certificate_vars.is_none());
+        assert_eq!(ssl_to("grpc_ssl_crl"), Some((true, "crl")));
+        assert_eq!(ssl_to("proxy_ssl_protocols"), Some((false, "protocols")));
+        assert_eq!(ssl_to("grpc_ssl_ciphers"), None);
+    }
+
+    #[test]
     fn proxy_ssl_verify() {
         let e = build_text("http { proxy_ssl_verify on; server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; } } }").unwrap_err();
         assert!(e.contains("no proxy_ssl_trusted_certificate for proxy_ssl_verify"), "{e}");
         let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_ssl_verify_depth x; } } }").unwrap_err();
         assert!(e.contains("invalid value \"x\" in \"proxy_ssl_verify_depth\" directive"), "{e}");
         let c = build_text("http { proxy_ssl_verify on; proxy_ssl_name $host; server { listen 127.0.0.1:8080; location / { proxy_ssl_verify_depth 2; } } }").unwrap();
-        assert!(c.servers[0].level.proxy_ssl_verify && c.servers[0].level.proxy_ssl_name.is_some());
+        assert!(c.servers[0].level.proxy_ssl.verify && c.servers[0].level.proxy_ssl.name.is_some());
     }
 
     #[test]
@@ -4542,9 +4601,9 @@ mod tests {
         assert_eq!(cert_cache("proxy_ssl_certificate_cache", &["max=0".into()]).unwrap_err(), "invalid parameter \"max=0\"");
         assert_eq!(cert_cache("proxy_ssl_certificate_cache", &["size=1".into()]).unwrap_err(), "invalid parameter \"size=1\"");
         let c = build_text("http { server { listen 127.0.0.1:8080; proxy_ssl_certificate $arg_c.crt; proxy_ssl_certificate_key k.key; location / { } } }").unwrap();
-        assert!(c.servers[0].level.proxy_ssl_certificate_vars.is_some());
+        assert!(c.servers[0].level.proxy_ssl.certificate_vars.is_some());
         let c = build_text("http { server { listen 127.0.0.1:8080; proxy_ssl_certificate \"\"; proxy_ssl_certificate_key \"\"; location / { } } }").unwrap();
-        assert!(c.servers[0].level.proxy_ssl_certificate_vars.is_none());
+        assert!(c.servers[0].level.proxy_ssl.certificate_vars.is_none());
     }
 
     #[test]
@@ -5090,13 +5149,13 @@ mod tests {
         let text = "http { server { location / { proxy_pass https://127.0.0.1:8443; proxy_ssl_certificate no.crt; proxy_ssl_certificate_key no.key;\nproxy_ssl_password_file p; proxy_ssl_verify on; proxy_ssl_trusted_certificate ca.crt; proxy_ssl_crl crl.pem; } } }";
         assert!(build_text(text).is_err());
         let (built, notes) = analyzed(text);
-        assert!(built.unwrap().servers[0].locations[0].level.proxy_tls.is_some());
+        assert!(built.unwrap().servers[0].locations[0].level.proxy_ssl.tls.is_some());
         assert_eq!(notes, [
             "t.conf:1: proxy_ssl_certificate \"no.crt\" not loaded", "t.conf:1: proxy_ssl_certificate_key \"no.key\" not loaded",
             "t.conf:2: proxy_ssl_password_file \"p\" not loaded", "t.conf:2: proxy_ssl_trusted_certificate \"ca.crt\" not loaded", "t.conf:2: proxy_ssl_crl \"crl.pem\" not loaded",
         ]);
         let (built, notes) = analyzed("http { server { location / { proxy_pass https://127.0.0.1:8443; proxy_ssl_certificate $arg_c; proxy_ssl_certificate_key $arg_k; } } }");
-        assert!(built.unwrap().servers[0].locations[0].level.proxy_ssl_certificate_vars.is_some() && notes.is_empty());
+        assert!(built.unwrap().servers[0].locations[0].level.proxy_ssl.certificate_vars.is_some() && notes.is_empty());
     }
 
     #[test]
