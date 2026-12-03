@@ -443,7 +443,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 Ok(())
             }
             Err(status) => Err(status),
-            Ok(Some(n)) if level.proxy.is_some() && !level.proxy_request_buffering && (buf.len() as u64) < n => {
+            Ok(Some(n)) if (level.proxy.is_some() && !level.proxy_request_buffering || level.fastcgi.is_some() && !level.fastcgi_request_buffering && origin.is_none()) && (buf.len() as u64) < n => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false });
@@ -773,6 +773,7 @@ pub(crate) struct Response {
     rewritten: bool,
     unknown_length: bool,
     proxied: bool,
+    fastcgi: bool,
     unconditional: bool,
     ranges: bool,
     single_range: bool,
@@ -1371,11 +1372,24 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
         }
         (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
         (None, Some(p), None) => Box::pin(proxy(p, level, r, prefix, client)).await,
-        (None, None, None) => match &level.fastcgi { Some(f) => Box::pin(fastcgi(f, level, r)).await, None => file(level, r, prefix) },
+        (None, None, None) => match &level.fastcgi { Some(f) => Box::pin(fastcgi(f, level, r, client)).await, None => file(level, r, prefix) },
     })
 }
 
 const CACHE_HIDDEN: [&str; 6] = ["HTTP_IF_MODIFIED_SINCE", "HTTP_IF_UNMODIFIED_SINCE", "HTTP_IF_NONE_MATCH", "HTTP_IF_MATCH", "HTTP_RANGE", "HTTP_IF_RANGE"];
+
+async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 16384];
+    while u.left > 0 {
+        let got = client.read(&mut buf[..u.left.min(16384) as usize]).await?;
+        if got == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()) }
+        u.left -= got as u64;
+        let mut out = Vec::with_capacity(got + 16);
+        crate::fastcgi::stdin(&buf[..got], u.left == 0, &mut out);
+        tokio::io::AsyncWriteExt::write_all(to, &out).await?;
+    }
+    Ok(())
+}
 
 fn header_params(headers: &[(String, String)], hidden: &[&str]) -> Vec<(String, Vec<u8>)> {
     let mut params: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1390,7 +1404,7 @@ fn header_params(headers: &[(String, String)], hidden: &[&str]) -> Vec<(String, 
     params
 }
 
-async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
+async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>) -> Response {
     let own: Vec<(String, Vec<u8>)> = level.fastcgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &Sent::default())), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
     let mut hidden: Vec<&str> = level.fastcgi_param.iter().map(|p| p.0.as_str()).collect();
     if level.fastcgi_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
@@ -1398,7 +1412,9 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
     params.splice(0..0, own);
     let file = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body).map(|f| std::fs::read(f).unwrap_or_default());
     let body = file.as_deref().unwrap_or(if level.fastcgi_pass_request_body { &r.body } else { &[] });
-    let req = crate::fastcgi::request(&params, body, level.fastcgi_keep_conn);
+    let mut unread = r.shared.unread.lock().unwrap();
+    let streams = level.fastcgi_pass_request_body && unread.is_some();
+    let req = crate::fastcgi::request(&params, body, (level.fastcgi_keep_conn, !streams));
     let tag = level as *const Level as usize;
     let up = match &f.url {
         None => f.upstream.clone(),
@@ -1406,7 +1422,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
     };
     let zone = match level.fastcgi_cache.as_ref().filter(|_| matches!(r.method.as_str(), "GET" | "HEAD")) { Some(crate::conf::CacheZone::Named(name, zones)) => zones.get(&name.render(r, &Sent::default())), Some(crate::conf::CacheZone::Fixed(z)) => Some(z), None => None };
     let key = zone.map(|z| z.resolve(&level.fastcgi_cache_key.as_ref().map_or_else(String::new, |k| k.render(r, &Sent::default())), &r.headers)).unwrap_or_default();
-    if let Some(e) = zone.and_then(|z| z.get(&key)) { return Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), upstream: e.upstream, ..Response::default() } }
+    if let Some(e) = zone.and_then(|z| z.get(&key)) { return Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), upstream: e.upstream, fastcgi: true, ..Response::default() } }
     let (mut tried, mut tries, mut timed) = (vec![false; up.peers.len()], up.tries(), false);
     let (mut out, headers, at, url) = loop {
         let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
@@ -1418,6 +1434,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
         let (mut buf, mut out, mut chunk, mut caught) = (Vec::new(), Vec::new(), vec![0; 16384], false);
         let read = async {
             tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req).await?;
+            if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), client.as_deref_mut()) { stream_stdin(u, c, &mut s.stream).await? }
             loop {
                 while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
                     if kind == crate::fastcgi::STDOUT { out.extend_from_slice(&buf[content.clone()]); }
@@ -1444,7 +1461,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
     let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
     let (status, body) = (crate::fastcgi::status(&headers), out.split_off(at));
     if let (Some(z), Some(valid)) = (zone, crate::cache::validity(&level.fastcgi_cache_valid, status)) { z.put((&key, &key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (crate::clock::seconds() + valid.as_secs() as i64, 0, 0), (Vec::new(), &r.headers)); }
-    Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, upstream_addr: Some(url.trim_start_matches("fastcgi://").to_string()), ..Response::default() }
+    Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, upstream_addr: Some(url.trim_start_matches("fastcgi://").to_string()), fastcgi: true, ..Response::default() }
 }
 
 async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
@@ -1457,7 +1474,7 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
             return match (&level.proxy, &level.fastcgi) {
                 (Some(p), _) => Box::pin(async move { proxy(p, level, &to, prefix, client).await }).await,
                 // A file found goes to the FastCGI server, as nginx's try_files only sets the URI.
-                (None, Some(f)) => Box::pin(fastcgi(f, level, &to)).await,
+                (None, Some(f)) => Box::pin(fastcgi(f, level, &to, client)).await,
                 (None, None) if to.uri.ends_with('/') => index(level, &to, &path),
                 (None, None) => file_at(level, &to, path),
             };
@@ -1493,7 +1510,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let mut base = r;
     let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
     if precondition_fails(r, &resp) { *resp = special(412); }
-    let intercepted = !resp.proxied || level.proxy_intercept_errors;
+    let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || level.proxy_intercept_errors };
     if let Some(ep) = level.error_page.iter().find(|e| e.codes.contains(&resp.status)).filter(|_| intercepted) {
         let auth = |h: &&(String, String)| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
@@ -4356,7 +4373,8 @@ pub(crate) mod tests {
             record(3, &[0; 8]);
             s.write_all(&out).unwrap();
         });
-        let text = format!("http {{ server {{ location /f {{ fastcgi_pass {addr}; fastcgi_pass_request_body off; }} location /g {{ fastcgi_pass 127.0.0.1:1; fastcgi_keep_conn on; }} }} }}");
+        let text = format!("http {{ server {{ error_page 404 /e; location /f {{ fastcgi_pass {addr}; fastcgi_pass_request_body off; }} location /g {{ fastcgi_pass 127.0.0.1:1; fastcgi_keep_conn on; }} \
+                            location /i {{ fastcgi_pass {addr}; fastcgi_intercept_errors on; fastcgi_request_buffering off; }} location /e {{ return 200 e; }} }} }}");
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let f = exchanged(s, "/f");
@@ -4366,6 +4384,9 @@ pub(crate) mod tests {
         assert!(exchanged(s, "/g").starts_with("HTTP/1.1 502 "));
         assert!(!s.locations[0].level.fastcgi_pass_request_body && s.locations[1].level.fastcgi_pass_request_body);
         assert!(!s.locations[0].level.fastcgi_keep_conn && s.locations[1].level.fastcgi_keep_conn);
+        let i = exchanged(s, "/i");
+        assert!(i.starts_with("HTTP/1.1 404 ") && i.ends_with("\r\n\r\ne"), "{i}");
+        assert!(s.locations[0].level.fastcgi_request_buffering && !s.locations[2].level.fastcgi_request_buffering);
     }
 
     #[test]
