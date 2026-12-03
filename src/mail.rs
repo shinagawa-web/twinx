@@ -41,6 +41,7 @@ pub const PLAIN: u8 = 1;
 pub const LOGIN: u8 = 2;
 pub const APOP: u8 = 4;
 pub const CRAM_MD5: u8 = 8;
+pub const EXTERNAL: u8 = 16;
 
 const IMAP_NAMES: [&str; 5] = ["AUTH=PLAIN", "AUTH=LOGIN", "", "AUTH=CRAM-MD5", "AUTH=EXTERNAL"];
 const POP3_NAMES: [&str; 5] = ["PLAIN", "LOGIN", "", "CRAM-MD5", "EXTERNAL"];
@@ -69,6 +70,9 @@ pub struct Server {
     pub timeout: Duration,
     pub proxy_timeout: Duration,
     pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
+    pub auth_http: Option<AuthHttp>,
+    pub pass_error_message: bool,
+    auth: u8,
     replies: Replies,
 }
 
@@ -84,7 +88,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), replies }
+        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, auth, replies }
     }
 }
 
@@ -173,15 +177,18 @@ impl Session<'_> {
 
     fn imap(&self, line: &str) -> (Vec<u8>, Next) {
         let (tag, rest) = match line.split_once(' ') { Some((t, r)) if !t.is_empty() => (format!("{t} "), r), _ => ("* ".to_string(), "") };
-        let command = rest.split(' ').next().unwrap_or_default().to_ascii_uppercase();
-        let (text, next): (&[u8], Next) = match command.as_str() {
+        self.imap_command(tag.as_bytes(), &rest.split(' ').next().unwrap_or_default().to_ascii_uppercase())
+    }
+
+    fn imap_command(&self, tag: &[u8], command: &str) -> (Vec<u8>, Next) {
+        let (text, next): (&[u8], Next) = match command {
             "CAPABILITY" => (self.capability(), Next::Stay),
             "NOOP" => (b"", Next::Stay),
             "LOGOUT" => (b"* BYE\r\n", Next::Quit),
             "STARTTLS" if self.starttls() => (b"", Next::Tls),
-            _ => return ([tag.as_bytes(), b"BAD invalid command\r\n"].concat(), Next::Stay),
+            _ => return ([tag, b"BAD invalid command\r\n"].concat(), Next::Stay),
         };
-        ([text, tag.as_bytes(), b"OK completed\r\n"].concat(), next)
+        ([text, tag, b"OK completed\r\n"].concat(), next)
     }
 
     fn pop3(&self, line: &str) -> (Vec<u8>, Next) {
@@ -211,16 +218,6 @@ impl Session<'_> {
     }
 }
 
-fn greeting(server: &Server) -> Vec<u8> {
-    let r = &server.replies;
-    if !r.salt { return r.greeting.clone() }
-    let mut random = [0u8; 4];
-    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
-    let head = r.greeting.strip_suffix(b"\r\n").unwrap_or(&r.greeting);
-    let salt = format!(" <{}.{}@{}>\r\n", u32::from_le_bytes(random) >> 1, chrono::Utc::now().timestamp(), server.name);
-    [head, salt.as_bytes()].concat()
-}
-
 const BUFFER: usize = 4096;
 
 fn info(server: &Server, text: &str) {
@@ -228,41 +225,387 @@ fn info(server: &Server, text: &str) {
     server.error_log.iter().filter(|l| l.1 <= 1).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthHttp {
+    pub addr: SocketAddr,
+    pub host: String,
+    pub uri: String,
+}
+
+impl AuthHttp {
+    pub fn parse(url: &str) -> Option<(String, String)> {
+        let rest = url.strip_prefix("http://").unwrap_or(url);
+        let (host, uri) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+        (!host.is_empty()).then(|| (host.to_string(), uri.to_string()))
+    }
+}
+
+#[derive(Debug)]
+enum Closed { Eof, Timeout, Error }
+
+struct Io {
+    stream: Stream,
+    buf: Vec<u8>,
+    pos: usize,
+    tls: bool,
+    timeout: Duration,
+}
+
+impl Io {
+    fn new(stream: Stream, timeout: Duration) -> Io {
+        Io { stream, buf: Vec::new(), pos: 0, tls: false, timeout }
+    }
+
+    async fn fill(&mut self) -> Result<(), Closed> {
+        self.buf.drain(..self.pos);
+        self.pos = 0;
+        let mut chunk = [0u8; BUFFER];
+        match tokio::time::timeout(self.timeout, self.stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => Err(Closed::Eof),
+            Ok(Ok(n)) => { self.buf.extend_from_slice(&chunk[..n]); Ok(()) }
+            Ok(Err(_)) => Err(Closed::Error),
+            Err(_) => Err(Closed::Timeout),
+        }
+    }
+
+    async fn byte(&mut self) -> Result<u8, Closed> {
+        while self.pos >= self.buf.len() { self.fill().await? }
+        self.pos += 1;
+        Ok(self.buf[self.pos - 1])
+    }
+
+    async fn line(&mut self) -> Result<Vec<u8>, Closed> {
+        loop {
+            if let Some(i) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
+                let line = &self.buf[self.pos..self.pos + i];
+                let line = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
+                self.pos += i + 1;
+                return Ok(line)
+            }
+            if self.buf.len() - self.pos >= BUFFER { return Err(Closed::Error) }
+            self.fill().await?;
+        }
+    }
+
+    async fn send(&mut self, data: &[u8]) -> Result<(), Closed> {
+        self.stream.write_all(data).await.map_err(|_| Closed::Error)
+    }
+
+    fn rest(&mut self) -> Vec<u8> {
+        let rest = self.buf[self.pos..].to_vec();
+        self.buf.clear();
+        self.pos = 0;
+        rest
+    }
+
+    async fn starttls(self, config: Option<Arc<rustls::ServerConfig>>) -> Option<Io> {
+        let (Stream::Tcp(tcp), Some(config)) = (self.stream, config) else { return None };
+        let s = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await.ok()?;
+        Some(Io { stream: Stream::Server(Box::new(s)), buf: Vec::new(), pos: 0, tls: true, timeout: self.timeout })
+    }
+}
+
+async fn imap_words(io: &mut Io) -> Result<Vec<Vec<u8>>, Closed> {
+    let mut words = Vec::new();
+    let mut word: Option<Vec<u8>> = None;
+    loop {
+        match io.byte().await? {
+            b'\n' => break,
+            b'\r' => {}
+            b' ' => words.extend(word.take()),
+            b'"' if word.is_none() => {
+                let mut quoted = Vec::new();
+                loop {
+                    match io.byte().await? {
+                        b'\\' => quoted.push(io.byte().await?),
+                        b'"' => break,
+                        b'\n' => { words.push(quoted); return Ok(words) }
+                        c => quoted.push(c),
+                    }
+                }
+                words.push(quoted);
+            }
+            b'{' if word.is_none() => {
+                let mut spec = Vec::new();
+                loop {
+                    match io.byte().await? {
+                        b'}' => break,
+                        b'\n' => return Ok(words),
+                        c => spec.push(c),
+                    }
+                }
+                let sync = spec.last() != Some(&b'+');
+                if !sync { spec.pop(); }
+                let n = std::str::from_utf8(&spec).ok().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<usize>().ok());
+                let n = n.filter(|&n| n <= BUFFER).ok_or(Closed::Error)?;
+                while io.byte().await? != b'\n' {}
+                if sync { io.send(b"+ OK\r\n").await? }
+                let mut literal = Vec::with_capacity(n);
+                for _ in 0..n { literal.push(io.byte().await?) }
+                words.push(literal);
+            }
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    Ok(words)
+}
+
+#[derive(Debug, PartialEq)]
+struct Credentials {
+    login: Vec<u8>,
+    passwd: Vec<u8>,
+    method: &'static str,
+}
+
+fn base64(word: &[u8]) -> Option<Vec<u8>> {
+    crate::vars::decode_base64(std::str::from_utf8(word).ok()?)
+}
+
+fn plain(word: &[u8]) -> Option<Credentials> {
+    let decoded = base64(word)?;
+    let mut parts = decoded.splitn(3, |&b| b == 0).skip(1);
+    let (login, passwd) = (parts.next()?.to_vec(), parts.next()?.to_vec());
+    Some(Credentials { login, passwd, method: "plain" })
+}
+
+fn cram_md5(word: &[u8]) -> Option<Credentials> {
+    let decoded = base64(word)?;
+    let at = decoded.iter().rposition(|&b| b == b' ')?;
+    let digest = decoded[at + 1..].to_vec();
+    (digest.len() == 32).then(|| Credentials { login: decoded[..at].to_vec(), passwd: digest, method: "cram-md5" })
+}
+
+fn salt(server: &Server) -> String {
+    let mut random = [0u8; 4];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
+    format!("<{}.{}@{}>", u32::from_le_bytes(random) >> 1, chrono::Utc::now().timestamp(), server.name)
+}
+
+fn greeting(server: &Server, salt: &str) -> Vec<u8> {
+    let r = &server.replies;
+    if !r.salt { return r.greeting.clone() }
+    let head = r.greeting.strip_suffix(b"\r\n").unwrap_or(&r.greeting);
+    [head, format!(" {salt}\r\n").as_bytes()].concat()
+}
+
+const USERNAME: &str = "VXNlcm5hbWU6";
+const PASSWORD: &str = "UGFzc3dvcmQ6";
+
+async fn authenticate(server: &Server, io: &mut Io, args: &[Vec<u8>], salt: &str, next: &str) -> Result<Option<Credentials>, Closed> {
+    let Some(method) = args.first().map(|m| String::from_utf8_lossy(m).to_ascii_uppercase()) else { return Ok(None) };
+    let ask = |text: &str| format!("{next}{text}\r\n").into_bytes();
+    let auth = server.auth;
+    Ok(match (method.as_str(), args.len()) {
+        ("LOGIN", 1 | 2) => {
+            let login = if args.len() == 2 { base64(&args[1]) } else { io.send(&ask(USERNAME)).await?; base64(&io.line().await?) };
+            let Some(login) = login else { return Ok(None) };
+            io.send(&ask(PASSWORD)).await?;
+            base64(&io.line().await?).map(|passwd| Credentials { login, passwd, method: "plain" })
+        }
+        ("PLAIN", 1) => { io.send(&ask("")).await?; plain(&io.line().await?) }
+        ("PLAIN", 2) => plain(&args[1]),
+        ("CRAM-MD5", 1) if auth & CRAM_MD5 != 0 => {
+            io.send(&ask(&crate::tls::base64(salt.as_bytes()))).await?;
+            cram_md5(&io.line().await?)
+        }
+        ("EXTERNAL", 1 | 2) if auth & EXTERNAL != 0 => {
+            let login = if args.len() == 2 { base64(&args[1]) } else { io.send(&ask(USERNAME)).await?; base64(&io.line().await?) };
+            login.map(|login| Credentials { login, passwd: Vec::new(), method: "external" })
+        }
+        _ => None,
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum Auth {
+    Ok { addr: SocketAddr, login: Vec<u8>, passwd: Vec<u8> },
+    Fail { message: Vec<u8>, wait: u64 },
+    Error,
+}
+
+fn escape(value: &[u8]) -> String {
+    value.iter().map(|&b| if b <= b' ' || b == b'%' || b >= 0x7f { format!("%{b:02X}") } else { (b as char).to_string() }).collect()
+}
+
+fn auth_request(server: &Server, a: &AuthHttp, c: &Credentials, salt: &str, attempt: u32, peer: SocketAddr) -> Vec<u8> {
+    let protocol = match server.protocol { Protocol::Imap => "imap", Protocol::Pop3 => "pop3", Protocol::Smtp => "smtp" };
+    let salt = if ["cram-md5", "apop"].contains(&c.method) { format!("Auth-Salt: {salt}\r\n") } else { String::new() };
+    format!(
+        "GET {} HTTP/1.0\r\nHost: {}\r\nAuth-Method: {}\r\nAuth-User: {}\r\nAuth-Pass: {}\r\n{salt}Auth-Protocol: {protocol}\r\nAuth-Login-Attempt: {attempt}\r\nClient-IP: {}\r\n\r\n",
+        a.uri, a.host, c.method, escape(&c.login), escape(&c.passwd), peer.ip()
+    ).into_bytes()
+}
+
+fn auth_response(head: &[u8], c: &Credentials) -> Auth {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
+    if !lines.next().is_some_and(|l| l.starts_with("HTTP/")) { return Auth::Error }
+    let (mut status, mut server, mut port, mut wait) = (None, None, None, 0);
+    let (mut login, mut passwd) = (c.login.clone(), c.passwd.clone());
+    for line in lines.take_while(|l| !l.is_empty()) {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auth-status" => status = Some(value.to_string()),
+            "auth-server" => server = Some(value.to_string()),
+            "auth-port" => port = Some(value.to_string()),
+            "auth-user" => login = value.as_bytes().to_vec(),
+            "auth-pass" => passwd = value.as_bytes().to_vec(),
+            "auth-wait" => match value.parse() { Ok(n) => wait = n, Err(_) => return Auth::Error },
+            _ => {}
+        }
+    }
+    match status {
+        None => Auth::Error,
+        Some(s) if s != "OK" => Auth::Fail { message: s.into_bytes(), wait },
+        Some(_) => {
+            let ip = server.and_then(|s| s.parse::<std::net::IpAddr>().ok());
+            let port = port.and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0);
+            match (ip, port) {
+                (Some(ip), Some(port)) if c.method != "external" || !passwd.is_empty() => Auth::Ok { addr: SocketAddr::new(ip, port), login, passwd },
+                _ => Auth::Error,
+            }
+        }
+    }
+}
+
+async fn auth_http(server: &Server, c: &Credentials, salt: &str, attempt: u32, peer: SocketAddr) -> Auth {
+    let Some(a) = &server.auth_http else { return Auth::Error };
+    let ask = async {
+        let mut tcp = TcpStream::connect(a.addr).await.ok()?;
+        tcp.write_all(&auth_request(server, a, c, salt, attempt, peer)).await.ok()?;
+        let mut head = Vec::new();
+        let mut chunk = [0u8; BUFFER];
+        loop {
+            let n = tcp.read(&mut chunk).await.ok()?;
+            head.extend_from_slice(&chunk[..n]);
+            if n == 0 || head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 4 * BUFFER { break }
+        }
+        Some(head)
+    };
+    match tokio::time::timeout(Duration::from_secs(60), ask).await {
+        Ok(Some(head)) => auth_response(&head, c),
+        _ => Auth::Error,
+    }
+}
+
+async fn upstream_line(up: &mut Io) -> Option<Vec<u8>> {
+    up.line().await.ok()
+}
+
+async fn imap_login(server: &Server, tag: &[u8], addr: SocketAddr, login: &[u8], passwd: &[u8]) -> Option<(Io, Vec<u8>)> {
+    let tcp = tokio::time::timeout(server.timeout, TcpStream::connect(addr)).await.ok()?.ok()?;
+    let mut up = Io::new(Stream::Tcp(tcp), server.timeout);
+    if !upstream_line(&mut up).await?.starts_with(b"* OK") { return None }
+    up.send(&[tag, format!("LOGIN {{{}}}\r\n", login.len()).as_bytes()].concat()).await.ok()?;
+    if !upstream_line(&mut up).await?.starts_with(b"+") { return None }
+    up.send(&[login, format!(" {{{}}}\r\n", passwd.len()).as_bytes()].concat()).await.ok()?;
+    if !upstream_line(&mut up).await?.starts_with(b"+") { return None }
+    up.send(&[passwd, b"\r\n"].concat()).await.ok()?;
+    let mut reply = Vec::new();
+    loop {
+        let line = upstream_line(&mut up).await?;
+        reply.extend_from_slice(&line);
+        reply.extend_from_slice(b"\r\n");
+        if let Some(rest) = line.strip_prefix(tag) {
+            return rest.starts_with(b"OK").then_some((up, reply))
+        }
+    }
+}
+
+async fn proxy(server: &Server, mut client: Io, mut up: Io) {
+    let pending = client.rest();
+    if up.send(&pending).await.is_err() { return }
+    let pending = up.rest();
+    if client.send(&pending).await.is_err() { return }
+    let (mut a, mut b) = ([0u8; BUFFER], [0u8; BUFFER]);
+    loop {
+        let moved = tokio::time::timeout(server.proxy_timeout, async {
+            tokio::select! {
+                r = client.stream.read(&mut a) => match r { Ok(n @ 1..) => up.stream.write_all(&a[..n]).await.is_ok(), _ => false },
+                r = up.stream.read(&mut b) => match r { Ok(n @ 1..) => client.stream.write_all(&b[..n]).await.is_ok(), _ => false },
+            }
+        }).await;
+        if moved != Ok(true) { return }
+    }
+}
+
+const INTERNAL: &[u8] = b"* BAD internal server error\r\n";
+
+async fn imap(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &dyn Fn(&str)) -> Result<(), Closed> {
+    let mut attempt = 0;
+    loop {
+        let words = imap_words(&mut io).await?;
+        let tag = words.first().filter(|t| !t.is_empty()).map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
+        let command = words.get(1).map(|c| String::from_utf8_lossy(c).to_ascii_uppercase()).unwrap_or_default();
+        let args = words.get(2..).unwrap_or_default();
+        let only = !io.tls && server.starttls == Starttls::Only;
+        let credentials = match command.as_str() {
+            "LOGIN" if args.len() == 2 && !only => Some(Credentials { login: args[0].clone(), passwd: args[1].clone(), method: "plain" }),
+            "AUTHENTICATE" if !only => authenticate(server, &mut io, args, salt, "+ ").await?,
+            "LOGIN" | "AUTHENTICATE" => None,
+            _ => {
+                let (reply, next) = Session { server, tls: io.tls }.imap_command(&tag, &command);
+                io.send(&reply).await?;
+                match next {
+                    Next::Stay => continue,
+                    Next::Quit => { let _ = io.stream.shutdown().await; return Ok(()) }
+                    Next::Tls => { io = io.starttls(server.tls.clone()).await.ok_or(Closed::Error)?; continue }
+                }
+            }
+        };
+        let Some(c) = credentials else {
+            io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await?;
+            continue
+        };
+        attempt += 1;
+        match auth_http(server, &c, salt, attempt, peer).await {
+            Auth::Fail { message, wait } => {
+                log(&format!("client login failed: \"{}\"", String::from_utf8_lossy(&message)));
+                let reply = [tag.as_slice(), b"NO ", &message, b"\r\n"].concat();
+                if wait == 0 { let _ = io.send(&reply).await; return Ok(()) }
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                io.send(&reply).await?;
+            }
+            Auth::Error => { let _ = io.send(INTERNAL).await; return Ok(()) }
+            Auth::Ok { addr, login, passwd } => {
+                let Some((up, reply)) = imap_login(server, &tag, addr, &login, &passwd).await else { let _ = io.send(INTERNAL).await; return Ok(()) };
+                io.send(&reply).await?;
+                proxy(server, io, up).await;
+                return Ok(())
+            }
+        }
+    }
+}
+
+async fn lines(server: &Server, mut io: Io) -> Result<(), Closed> {
+    loop {
+        let line = io.line().await?;
+        let (reply, next) = Session { server, tls: io.tls }.command(&line);
+        io.send(&reply).await?;
+        match next {
+            Next::Stay => {}
+            Next::Quit => { let _ = io.stream.shutdown().await; return Ok(()) }
+            Next::Tls => io = io.starttls(server.tls.clone()).await.ok_or(Closed::Error)?,
+        }
+    }
+}
+
 pub async fn serve(server: Arc<Server>, tcp: TcpStream, (peer, addr, number): (SocketAddr, SocketAddr, u64)) {
     info(&server, &format!("*{number} client {peer} connected to {addr}"));
     let state = |what: &str| info(&server, &format!("*{number} {what} while in auth state, client: {}, server: {addr}", peer.ip()));
-    let mut stream = Stream::Tcp(tcp);
-    let mut tls = false;
-    if stream.write_all(&greeting(&server)).await.is_err() { return }
-    let mut buf = Vec::new();
-    loop {
-        let Some(end) = buf.iter().position(|&b| b == b'\n') else {
-            if buf.len() >= BUFFER { return }
-            let mut chunk = [0u8; BUFFER];
-            match tokio::time::timeout(server.timeout, stream.read(&mut chunk)).await {
-                Ok(Ok(n @ 1..)) => buf.extend_from_slice(&chunk[..n]),
-                Ok(Ok(_)) => return state("client closed connection"),
-                Ok(Err(_)) => return,
-                Err(_) => return state("client timed out (110: Connection timed out)"),
-            }
-            continue
-        };
-        let line: Vec<u8> = buf.drain(..=end).collect();
-        let (reply, next) = Session { server: &server, tls }.command(&line);
-        if stream.write_all(&reply).await.is_err() { return }
-        match next {
-            Next::Stay => {}
-            Next::Quit => { let _ = stream.shutdown().await; return }
-            Next::Tls => {
-                let (Stream::Tcp(tcp), Some(config)) = (stream, server.tls.clone()) else { return };
-                buf.clear();
-                match tokio_rustls::TlsAcceptor::from(config).accept(tcp).await {
-                    Ok(s) => stream = Stream::Server(Box::new(s)),
-                    Err(_) => return,
-                }
-                tls = true;
-            }
-        }
+    let salt = salt(&server);
+    let mut io = Io::new(Stream::Tcp(tcp), server.timeout);
+    if io.send(&greeting(&server, &salt)).await.is_err() { return }
+    let done = match server.protocol {
+        Protocol::Imap => imap(&server, io, &salt, peer, &state).await,
+        _ => lines(&server, io).await,
+    };
+    match done {
+        Err(Closed::Eof) => state("client closed connection"),
+        Err(Closed::Timeout) => state("client timed out (110: Connection timed out)"),
+        _ => {}
     }
 }
 
@@ -320,7 +663,7 @@ mod tests {
         assert_eq!(reply(&s, "EHLO example.com"), "250-mx.example\r\n250 STARTTLS\r\n");
         let s = server(Protocol::Smtp, &[], 0, Starttls::Off);
         assert_eq!(reply(&s, "EHLO example.com"), "250 mx.example\r\n");
-        assert_eq!(String::from_utf8(greeting(&s)).unwrap(), "220 mx.example ESMTP ready\r\n");
+        assert_eq!(String::from_utf8(greeting(&s, "")).unwrap(), "220 mx.example ESMTP ready\r\n");
         assert_eq!(reply(&s, "QUIT"), "221 2.0.0 Bye\r\n");
     }
 
@@ -336,5 +679,56 @@ mod tests {
         assert_eq!(auth_methods(Protocol::Pop3, &["login".into()]), Err("invalid value \"login\"".into()));
         assert_eq!(auth_methods(Protocol::Smtp, &["none".into()]), Ok(1 << 5));
         assert_eq!(auth_methods(Protocol::Imap, &["none".into()]), Err("invalid value \"none\"".into()));
+    }
+
+    fn words(input: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (ours, mut theirs) = tokio::io::duplex(4096);
+            theirs.write_all(input).await.unwrap();
+            let mut io = Io::new(Stream::Pipe(ours.into()), Duration::from_secs(1));
+            let words = imap_words(&mut io).await.unwrap();
+            drop(io);
+            let mut sent = Vec::new();
+            theirs.read_to_end(&mut sent).await.unwrap();
+            (words, sent)
+        })
+    }
+
+    #[test]
+    fn imap_reads_atoms_quoted_strings_and_literals() {
+        let w = |list: &[&str]| list.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+        assert_eq!(words(b"a01 LOGIN \"te\\\\\\\"st\" secret\r\n"), (w(&["a01", "LOGIN", "te\\\"st", "secret"]), Vec::new()));
+        assert_eq!(words(b"a01 LOGIN {4}\r\nuser {2}\r\npw\r\n"), (w(&["a01", "LOGIN", "user", "pw"]), b"+ OK\r\n+ OK\r\n".to_vec()));
+        assert_eq!(words(b"a03 FOOBAR {10+}\r\ntest test \r\na04 NOOP\r\n"), (w(&["a03", "FOOBAR", "test test "]), Vec::new()));
+    }
+
+    #[test]
+    fn credentials_are_decoded_as_each_method_sends_them() {
+        let b = |s: &[u8]| crate::tls::base64(s).into_bytes();
+        assert_eq!(plain(&b(b"\0user\0pass")), Some(Credentials { login: b"user".to_vec(), passwd: b"pass".to_vec(), method: "plain" }));
+        assert_eq!(plain(&b(b"user")), None);
+        assert_eq!(plain(b"*"), None);
+        let digest = "0".repeat(32);
+        assert_eq!(cram_md5(&b(format!("user {digest}").as_bytes())), Some(Credentials { login: b"user".to_vec(), passwd: digest.into_bytes(), method: "cram-md5" }));
+        assert_eq!(cram_md5(&b(b"user 00")), None);
+    }
+
+    #[test]
+    fn auth_http_asks_with_escaped_credentials_and_reads_the_answer() {
+        assert_eq!(AuthHttp::parse("http://127.0.0.1:8080/mail/auth"), Some(("127.0.0.1:8080".into(), "/mail/auth".into())));
+        assert_eq!(AuthHttp::parse("127.0.0.1"), Some(("127.0.0.1".into(), "/".into())));
+        let s = server(Protocol::Imap, &[], PLAIN, Starttls::Off);
+        let a = AuthHttp { addr: "127.0.0.1:8080".parse().unwrap(), host: "127.0.0.1:8080".into(), uri: "/auth".into() };
+        let c = Credentials { login: b"a b%".to_vec(), passwd: b"te\\\"st".to_vec(), method: "cram-md5" };
+        assert_eq!(String::from_utf8(auth_request(&s, &a, &c, "<1.2@mx>", 1, "127.0.0.2:5000".parse().unwrap())).unwrap(),
+            "GET /auth HTTP/1.0\r\nHost: 127.0.0.1:8080\r\nAuth-Method: cram-md5\r\nAuth-User: a%20b%25\r\nAuth-Pass: te\\\"st\r\nAuth-Salt: <1.2@mx>\r\nAuth-Protocol: imap\r\nAuth-Login-Attempt: 1\r\nClient-IP: 127.0.0.2\r\n\r\n");
+        let ok = auth_response(b"HTTP/1.1 204 No Content\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 8144\r\nAuth-Pass: secret\r\n\r\n", &c);
+        assert_eq!(ok, Auth::Ok { addr: "127.0.0.1:8144".parse().unwrap(), login: b"a b%".to_vec(), passwd: b"secret".to_vec() });
+        assert_eq!(auth_response(b"HTTP/1.0 200 OK\r\nAuth-Status: Invalid login\r\nAuth-Wait: 1\r\n\r\n", &c), Auth::Fail { message: b"Invalid login".to_vec(), wait: 1 });
+        assert_eq!(auth_response(b"HTTP/1.0 200 OK\r\nAuth-Status: OK\r\nAuth-Server: host\r\nAuth-Port: 1\r\n\r\n", &c), Auth::Error);
+        assert_eq!(auth_response(b"200 OK\r\n\r\n", &c), Auth::Error);
+        let external = Credentials { login: b"u".to_vec(), passwd: Vec::new(), method: "external" };
+        assert_eq!(auth_response(b"HTTP/1.0 200 OK\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 1\r\n\r\n", &external), Auth::Error);
     }
 }

@@ -55,6 +55,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("server_name", MSM, 1, 1, false),
     ("timeout", MSM, 1, 1, false),
     ("proxy_timeout", MSM, 1, 1, false),
+    ("proxy_pass_error_message", MSM, 1, 1, false),
     ("error_log", MSM, 1, usize::MAX, false),
     ("auth_http", MSM, 1, 1, false),
     ("imap_capabilities", MSM, 1, usize::MAX, false),
@@ -913,12 +914,13 @@ struct MailLevel {
     certificates: Vec<(PathBuf, String)>,
     keys: Vec<PathBuf>,
     proxy_timeout: Duration,
+    pass_error_message: bool,
     error_log: Option<Vec<(Arc<crate::log::Log>, usize)>>,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), proxy_timeout: Duration::from_secs(24 * 3600), error_log: None }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None }
     }
 }
 
@@ -1409,6 +1411,10 @@ impl Builder<'_> {
             let mut server = crate::mail::Server::new(listen, protocol, name, &caps, l.auth[i].unwrap_or_else(|| protocol.default_auth()));
             server.timeout = l.timeout;
             server.proxy_timeout = l.proxy_timeout;
+            server.pass_error_message = l.pass_error_message;
+            if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
+                server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
+            }
             server.error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             server.starttls = l.starttls.as_ref().map_or(Starttls::Off, |s| s.0);
             if let Some((_, at)) = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off) {
@@ -1438,6 +1444,7 @@ impl Builder<'_> {
                 "server_name" => l.server_name = Some(d.args[0].clone()),
                 "timeout" => l.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_timeout" => l.proxy_timeout = millis(&d.args[0]).map_err(at)?,
+                "proxy_pass_error_message" => l.pass_error_message = flag(d).map_err(at)?,
                 "error_log" => {
                     let log = self.error_log(d)?;
                     if !logs_set { l.error_log = Some(Vec::new()); logs_set = true; }
