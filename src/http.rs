@@ -1396,6 +1396,11 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
 
 async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &mut crate::ssi::Vars) -> Vec<u8> {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    if at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) {
+        finish(&mut resp, (at, &done)).await;
+        load(&done, at, &mut resp);
+        if !gunzip(&mut resp) && ![204, 304].contains(&resp.status) { unended(at, &done, &mut resp); }
+    }
     let (subbing, nested) = (subs(at, &done, &resp), ssis(at, &resp));
     finish(&mut resp, (at, &done)).await;
     load(&done, at, &mut resp);
@@ -4480,6 +4485,22 @@ pub(crate) mod tests {
         assert_eq!(body("/s.html"), (false, "[i1]&lt;b&gt;<b>(none)i[an error occurred while processing the directive]".to_string()));
         assert_eq!(body("/s.txt"), (true, page.to_string()));
         assert_eq!(body("/q.html"), (false, "q".to_string()));
+    }
+
+    #[test]
+    fn ssi_includes_are_gunzipped() {
+        let dir = std::env::temp_dir().join(format!("twinx-ssi-gunzip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, b"inner").unwrap();
+        std::fs::write(dir.join("g"), b"plain").unwrap();
+        std::fs::write(dir.join("g.gz"), gz.finish().unwrap()).unwrap();
+        let text = format!("http {{ server {{ location /s {{ ssi on; return 200 'a<!--#include virtual=\"/g\" -->b'; }} location /g {{ root {}; gzip_static always; gunzip on; }} location /z/ {{ alias {}/; gzip_static always; }} location /t {{ ssi on; return 200 '<!--#include virtual=\"/z/g\" -->'; }} }} }}", dir.display(), dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let body = |uri: &str| { let got = exchanged_bytes(&config.servers[0], uri); got[got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..].to_vec() };
+        assert_eq!(body("/s.html"), b"ainnerb");
+        assert!(body("/t.html").starts_with(&[0x1f, 0x8b]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
