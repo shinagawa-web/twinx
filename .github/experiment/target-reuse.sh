@@ -50,15 +50,20 @@ mkdir -p "$J/main"
 git archive "$base" | tar -x -C "$J/main"
 find "$J/main" -exec touch -h -d @946684800 {} +
 cp -a "$J/main" "$J/pr-src"
-case $change in
-  src) sed -i '1i #[allow(dead_code)] const EXPERIMENT_648: u32 = 1;' "$J/pr-src/src/geo.rs" ;;
-  docs) echo "experiment #648" >> "$J/pr-src/README.md" ;;
-esac
+# The pull request's change, made after main's build, so its file is newer than main's
+# artifacts, as it is when main's target comes from the cache.
+apply_change() {
+  case $change in
+    src) sed -i '1i #[allow(dead_code)] const EXPERIMENT_648: u32 = 1;' "$J/pr-src/src/geo.rs" ;;
+    docs) echo "experiment #648" >> "$J/pr-src/README.md" ;;
+  esac
+}
 echo "| variant/change | step | time | crates compiled |" >> "$GITHUB_STEP_SUMMARY"
 echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
 
 if [ "$variant" = cold ]; then
   tree="$J/pr"
+  apply_change
   mv "$J/pr-src" "$tree"
   with_deps "$tree"
   build_all "$tree" pr
@@ -68,7 +73,8 @@ else
   du -sh "$J/main/target" "$J/main/target/release"/* 2>/dev/null | tee -a "$J/sizes" || true
   find "$J/main/target" -type d -name 'incremental' -exec du -sh {} + | tee -a "$J/sizes" || true
   echo "sizes: $(tr '\n' ' ' < "$J/sizes")" >> "$GITHUB_STEP_SUMMARY"
-  if [ "$variant" = reuse-incr-samepath ]; then
+  apply_change
+  if [[ $variant == *-samepath ]]; then
     tree="$J/main"
     mv "$J/main/target" "$J/target"
     rm -rf "$J/main"

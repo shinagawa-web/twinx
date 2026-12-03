@@ -18,8 +18,8 @@ jobs:
       matrix:
         include:
           - { variant: cold, change: src }
-          - { variant: reuse, change: src }
-          - { variant: reuse, change: docs }
+          - { variant: reuse-samepath, change: src }
+          - { variant: reuse-samepath, change: docs }
           - { variant: reuse-incr, change: src }
           - { variant: reuse-incr-samepath, change: src }
     steps:
