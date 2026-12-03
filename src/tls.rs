@@ -732,6 +732,13 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
 }
 
 impl ServerTls {
+    pub fn with_alpn(mut self, protocol: &[u8]) -> ServerTls {
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![protocol.to_vec()];
+        self.config = Arc::new(config);
+        self
+    }
+
     pub fn quic(&self) -> Option<ServerConfig> {
         if self.named.is_some() { return None }
         let mut config = (*self.config).clone();
@@ -1861,6 +1868,28 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let accepted = tokio::task::spawn_local(async move { accept(l.accept().await.unwrap().0, &config, addr).await.unwrap().1.alpn });
             drop(connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &h2(&base)).await.unwrap());
             assert_eq!(accepted.await.unwrap(), "h2");
+        });
+    }
+
+    #[test]
+    fn a_mail_server_takes_only_its_own_protocol_in_alpn() {
+        let dir = dir();
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let text = format!("mail {{ auth_http 127.0.0.1:1; server {{ listen {addr} ssl; protocol imap; ssl_certificate c.pem; ssl_certificate_key k.pem; }} }}");
+            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap();
+            let tls = config.mail[0].tls.clone().unwrap();
+            let accepted = tokio::task::spawn_local(async move {
+                let mut done = Vec::new();
+                for _ in 0..2 { done.push(accept_fixed(l.accept().await.unwrap().0, &tls, Duration::from_secs(5)).await.is_some()) }
+                done
+            });
+            for (offered, ok) in [(&b"imap"[..], true), (b"unknown", false)] {
+                let mut c = (*client((true, false, [true, true]), None, None).unwrap()).clone();
+                c.alpn_protocols = vec![offered.to_vec()];
+                assert_eq!(connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &Arc::new(c)).await.is_ok(), ok);
+            }
+            assert_eq!(accepted.await.unwrap(), [true, false]);
         });
     }
 

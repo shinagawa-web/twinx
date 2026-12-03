@@ -27,6 +27,10 @@ impl Protocol {
         }
     }
 
+    pub fn alpn(self) -> &'static [u8] {
+        match self { Protocol::Imap => b"imap", Protocol::Pop3 => b"pop3", Protocol::Smtp => b"smtp" }
+    }
+
     pub fn default_auth(self) -> u8 {
         match self { Protocol::Smtp => PLAIN | LOGIN, _ => PLAIN }
     }
@@ -1004,6 +1008,11 @@ mod tests {
     fn starttls_needs_a_certificate_and_a_plain_connection() {
         let s = server(Protocol::Smtp, &[], PLAIN, Starttls::On);
         assert_eq!(reply(&s, "STARTTLS"), "500 5.5.1 Invalid command\r\n");
+    }
+
+    #[test]
+    fn alpn_names_the_protocol() {
+        assert_eq!([Protocol::Imap, Protocol::Pop3, Protocol::Smtp].map(Protocol::alpn), [&b"imap"[..], b"pop3", b"smtp"]);
     }
 
     #[test]
