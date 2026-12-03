@@ -79,6 +79,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("set_real_ip_from", MSM, 1, 1, false),
     ("resolver", MSM, 1, usize::MAX, false),
     ("resolver_timeout", MSM, 1, 1, false),
+    ("smtp_client_buffer", MSM, 1, 1, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -940,11 +941,12 @@ struct MailLevel {
     real_ip_from: Option<Vec<crate::geo::Net>>,
     resolver: Option<Arc<Resolver>>,
     resolver_timeout: Duration,
+    client_buffer: usize,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30) }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096 }
     }
 }
 
@@ -1449,6 +1451,7 @@ impl Builder<'_> {
             server.auth_http_headers = l.auth_http_headers.clone().unwrap_or_default();
             server.real_ip_from = l.real_ip_from.clone().unwrap_or_default();
             server.resolver = l.resolver.clone().map(|r| (r, l.resolver_timeout));
+            server.client_buffer = l.client_buffer;
             if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
                 server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
             }
@@ -1530,6 +1533,7 @@ impl Builder<'_> {
                 "resolver" if d.args == ["off"] => l.resolver = None,
                 "resolver" => l.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => l.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
+                "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
                 "xclient" => l.xclient = flag(d).map_err(at)?,
                 "auth_http_header" => {
                     if !headers_set { l.auth_http_headers = Some(String::new()); headers_set = true; }
@@ -5256,6 +5260,9 @@ mod tests {
         assert_eq!((a.real_ip_from.len(), b.real_ip_from.len()), (1, 1));
         let built = build_text("mail { auth_http 127.0.0.1:80; resolver 127.0.0.1:5353; resolver_timeout 2s; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; resolver off; } server { listen 127.0.0.1:27; protocol smtp; resolver_timeout 1s; } }").unwrap();
         assert_eq!(built.mail.iter().map(|s| s.resolver.as_ref().map(|r| r.1.as_secs())).collect::<Vec<_>>(), [Some(2), None, Some(1)]);
+        let built = build_text("mail { auth_http 127.0.0.1:80; smtp_client_buffer 1k; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; smtp_client_buffer 128; } }").unwrap();
+        assert_eq!(built.mail.iter().map(|s| s.client_buffer).collect::<Vec<_>>(), [1024, 128]);
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; smtp_client_buffer x; }"), "invalid value in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; proxy_smtp_auth maybe; }"), "invalid value \"maybe\" in \"proxy_smtp_auth\" directive, it must be \"on\" or \"off\" in t.conf:1");
     }
 
