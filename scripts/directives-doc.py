@@ -125,6 +125,13 @@ NOOPS = [
      " the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable"
      " file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security"
      " level asks for."),
+    ("ssl_early_data",
+     "with `on`, twinx takes TLS 1.3 early data (0-RTT) of up to 16384 bytes, as nginx does, and reads it"
+     " as the start of the first request; `$ssl_early_data` is `1` for that request. rustls takes early"
+     " data only on a session kept on the server, so a server with `ssl_early_data on` keeps its"
+     " sessions in the `ssl_session_cache` zone, or in memory when there is none, and its TLS 1.3"
+     " tickets only name the kept session, even with `ssl_session_tickets on`; the client resumes"
+     " either way."),
     ("open_file_cache off",
      "the default. Any other value is refused as not implemented by twinx: within"
      " `open_file_cache_valid`, nginx serves a file changed, replaced or deleted on disk as it was"

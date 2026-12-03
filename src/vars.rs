@@ -246,7 +246,7 @@ pub fn changeable(name: &str) -> bool {
 fn kept(var: &Var) -> bool {
     matches!(var, Var::Geo(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
         | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslClientSigalg
-        | Var::SslAlpnProtocol | Var::SslNone | Var::SslClient(_))
+        | Var::SslAlpnProtocol | Var::SslNone | Var::SslEarlyData | Var::SslClient(_))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -354,6 +354,7 @@ pub enum Var {
     RequestCompletion,
     ProxyProtocolTlv(String),
     SslNone,
+    SslEarlyData,
     SslClient(&'static str),
     LimitRate,
     Capture(String),
@@ -400,7 +401,7 @@ impl Var {
             ("ssl_client_verify", Var::SslClientVerify), ("ssl_client_s_dn", Var::SslClientSDn),
             ("ssl_session_id", Var::SslSessionId), ("ssl_cipher", Var::SslCipher), ("ssl_ciphers", Var::SslCiphers),
             ("ssl_curve", Var::SslCurve), ("ssl_curves", Var::SslCurves), ("ssl_sigalg", Var::SslSigalg), ("ssl_client_sigalg", Var::SslClientSigalg),
-            ("ssl_alpn_protocol", Var::SslAlpnProtocol), ("ssl_early_data", Var::SslNone), ("ssl_ech_status", Var::SslNone), ("ssl_ech_outer_server_name", Var::SslNone),
+            ("ssl_alpn_protocol", Var::SslAlpnProtocol), ("ssl_early_data", Var::SslEarlyData), ("ssl_ech_status", Var::SslNone), ("ssl_ech_outer_server_name", Var::SslNone),
             ("ssl_client_serial", Var::SslClient("serial")), ("ssl_client_fingerprint", Var::SslClient("fingerprint")),
             ("ssl_client_i_dn", Var::SslClient("i_dn")), ("ssl_client_s_dn_legacy", Var::SslClient("s_dn_legacy")), ("ssl_client_i_dn_legacy", Var::SslClient("i_dn_legacy")),
             ("ssl_client_v_start", Var::SslClient("v_start")), ("ssl_client_v_end", Var::SslClient("v_end")), ("ssl_client_v_remain", Var::SslClient("v_remain")),
@@ -476,6 +477,9 @@ impl Var {
             Var::SslCurves => r.ssl.as_ref()?.curves.clone(),
             Var::SslAlpnProtocol => r.ssl.as_ref()?.alpn.clone(),
             Var::SslNone => { r.ssl.as_ref()?; String::new() }
+            // nginx gives "1" while the handshake is not complete, that is for a request read from
+            // early data: only the first one on the connection.
+            Var::SslEarlyData => if r.ssl.as_ref()?.early && r.requests == 1 { "1".to_string() } else { String::new() },
             Var::DocumentRoot => r.shared.files.lock().unwrap().clone()?.root(r, s),
             Var::FastcgiScriptName => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).0,
             Var::FastcgiPathInfo => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).1,
