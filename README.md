@@ -49,7 +49,7 @@ Each stage is a list of nginx-tests files (`harness/stages.toml`). A stage is do
 | 4 | HTTP/2 | done at v0.4.0 (2026-11-24): those that also need only http_v2 (33; grpc, HTTP/3, caching and other modules wait) |
 | 5 | Caching (proxy_cache), and kept connections to servers | done at v0.5.0 (2026-11-25): those that also need only cache and upstream_keepalive (30; fastcgi, grpc, HTTP/3 and other modules wait), and twinx's own tests of behaviour nginx-tests does not check (29) |
 | 6 | What the files of stage 5 leave unchecked | twinx's own tests of behaviour nginx-tests does not check |
-| 7 | Configurations people write | those that also need only map, geo, split_clients, charset, auth_basic, autoindex, limit_req, limit_conn, realip and auth_request (44; fastcgi, uwsgi, scgi, memcached, grpc, HTTP/3 and other modules wait) |
+| 7 | Configurations people write | done at v0.7.0 (2026-12-03): those that also need only map, geo, split_clients, charset, auth_basic, autoindex, limit_req, limit_conn, realip and auth_request (44; fastcgi, uwsgi, scgi, memcached, grpc, HTTP/3 and other modules wait), and one of twinx's own tests; all 43 files that count pass |
 
 ## The automated loop
 
