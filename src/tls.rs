@@ -274,7 +274,7 @@ fn provider() -> Arc<CryptoProvider> {
 
 #[derive(Debug)]
 pub struct ServerTls {
-    config: Arc<ServerConfig>,
+    pub(crate) config: Arc<ServerConfig>,
     trusted: Vec<CertificateDer<'static>>,
     crls: Option<Arc<[Crl]>>,
     depth: usize,

@@ -79,7 +79,7 @@ pub fn files_used() -> bool {
     FILES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn hostname() -> &'static str {
+pub(crate) fn hostname() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
         let mut buf = [0u8; 256];
