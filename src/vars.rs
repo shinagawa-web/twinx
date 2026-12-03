@@ -65,8 +65,8 @@ impl Files {
 
     fn filename(&self, r: &Request, s: &Sent) -> Option<String> {
         if self.alias.is_some() && r.rewritten() { return None }
-        let whole = self.alias_vars.is_some() && self.alias_len.is_none();
-        let rest = if self.alias.is_none() { &r.uri[..] } else if whole { "" } else { r.uri.get(self.prefix.len()..).unwrap_or_default() };
+        let whole = self.alias_len.is_none();
+        let rest = if self.alias.is_none() { &r.uri[..] } else if whole { "" } else { r.uri.get(self.alias_len.unwrap_or(self.prefix.len())..).unwrap_or_default() };
         Some(format!("{}{rest}", self.root(r, s)))
     }
 }
@@ -768,6 +768,8 @@ pub(crate) mod tests {
         let alias = |alias_vars: Option<Template>, alias_len| Files { alias: Some("/al/".into()), alias_vars, alias_len, prefix: "/".into(), ..Files::default() };
         *r.shared.files.lock().unwrap() = Some(alias(None, Some(1)));
         assert_eq!(t.render(&r, &Sent::default()), "[/al/][/al/a][]");
+        *r.shared.files.lock().unwrap() = Some(alias(None, None));
+        assert_eq!(t.render(&r, &Sent::default()), "[/al/][/al/][]");
         *r.shared.files.lock().unwrap() = Some(alias(Some(Template::parse("/x$uri").unwrap()), None));
         assert_eq!(t.render(&r, &Sent::default()), "[/x/a][/x/a][]");
         r.shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed);

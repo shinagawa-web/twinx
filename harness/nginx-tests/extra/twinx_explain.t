@@ -15,7 +15,9 @@
 # upstream a limit_except block proxies through, or a 403, with explain's
 # "limit_except" and "access" lines; the rewrite cases compare the upstream
 # and URI a recording server got, or the status and Location or body, with
-# explain's "rewrite", "return", "upstream" and "uri" lines. Both are
+# explain's "rewrite", "return", "upstream" and "uri" lines; the file cases
+# compare the file nginx serves, of those the test writes, with explain's
+# "root", "alias", "index" and "file" lines. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -28,6 +30,7 @@ use Test::More;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
+use File::Path ();
 use IO::Socket::INET;
 use POSIX ();
 
@@ -39,10 +42,12 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my @columns = qw/server location headers uri proxy_headers fastcgi if limit_except rewrite/;
+my @columns = qw/server location headers uri proxy_headers fastcgi if limit_except rewrite file/;
 
 # each: a name, the port, the Host header, the URI, the expected value of
 # each column, and the http block's contents
+
+my @files = ('h.txt', 's/inh/a.txt', 's/inh/a b.txt', 'o/own/a.txt', 'o/own/n/a.txt', 'a/b.txt', 'a/f.txt', 'c/x/y.txt', 's/ix/i2.html', 's/dx/index.html');
 
 my @cases = (
 	['server: exact name', '8080', 'a.example', '/', 'GET', {server => 's1', location => 'l1'},
@@ -4906,6 +4911,356 @@ END
         }
     }
 END
+	['file: root from http', '8080', 'b.example', '/h.txt', 'GET', {file => 'h.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: root from the server', '8080', 'a.example', '/inh/a.txt', 'GET', {file => 's/inh/a.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: root from the server, escaped URI', '8080', 'a.example', '/inh/a%20b.txt?q=1', 'GET', {file => 's/inh/a b.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: location\'s own root', '8080', 'a.example', '/own/a.txt', 'GET', {file => 'o/own/a.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: root from the outer location', '8080', 'a.example', '/own/n/a.txt', 'GET', {file => 'o/own/n/a.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: alias for a prefix', '8080', 'a.example', '/al/b.txt', 'GET', {file => 'a/b.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: alias for an exact location, a file', '8080', 'a.example', '/alf', 'GET', {file => 'a/f.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: alias for a regex, with captures', '8080', 'a.example', '/re/x/y.txt', 'GET', {file => 'c/x/y.txt'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: index, the first that exists', '8080', 'a.example', '/ix/', 'GET', {file => 's/ix/i2.html'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
+	['file: default index', '8080', 'a.example', '/dx/', 'GET', {file => 's/dx/index.html'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+END
 );
 
 my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
@@ -4928,6 +5283,15 @@ unless ($twinx) {
 	close $server;
 }
 END { kill 'TERM', $fastcgi_pid if $fastcgi_pid; }
+
+# The files the file cases serve, each holding "P:" and its own path
+
+for my $f (@files) {
+	my $path = $t->testdir() . '/' . $f;
+	(my $dir = $path) =~ s!/[^/]*$!!;
+	File::Path::make_path($dir);
+	$t->write_file($f, "P:$f");
+}
 
 my %right = map { $_ => 0 } @columns;
 my %all = map { $_ => 0 } @columns;
@@ -5007,6 +5371,7 @@ EOF
 		if => $body =~ /^H:(.*)$/s ? $1 : 'no answer',
 		limit_except => ($status // '') eq '403' ? '403' : $upstream // 'no answer',
 		rewrite => rewrite_answer($status, $head, $body),
+		file => $body =~ /^P:(.*)$/s ? $1 : ($status // 'no answer'),
 	);
 }
 
@@ -5103,6 +5468,7 @@ sub twinx_explain {
 		$got{if} = if_taken($out, @lines);
 		$got{limit_except} = limit_taken($out, @lines);
 		$got{rewrite} = rewrite_said($out);
+		$got{file} = file_said($t, $out, $uri, @lines);
 	}
 	return %got;
 }
@@ -5176,6 +5542,36 @@ sub rewrite_said {
 	return 'unevaluated' if grep { /^unevaluated\b/ } @upstreams, @uris;
 	my ($up) = ($upstreams[-1] // '') =~ m!^http://([^/\s]+)!;
 	return 'up=' . ($up // 'none') . ' uri=' . ($uris[-1] // 'none');
+}
+
+# The file the "file" lines say is served, as a path under the test's
+# directory: the only one, or for a URI ending in "/" the first that exists.
+# The "root" or "alias" line must name a line with that directive, and its
+# path, up to a variable, must begin the file's
+
+sub file_said {
+	my ($t, $out, $uri, @lines) = @_;
+	my $d = $t->testdir();
+	my ($kind, $at, $root) = $out =~ /^(root|alias) (\S+) (.*)$/m
+		or return 'no root or alias line';
+	my @files = $out =~ /^file (.*)$/mg or return 'no file line';
+	return 'unevaluated' if $files[0] eq 'unevaluated';
+	if ($at ne 'default') {
+		my ($n) = $at =~ /:(\d+)$/;
+		my $line = $lines[($n // 0) - 1] // '';
+		return "$kind $at: line has no $kind" unless $line =~ /^\s*\Q$kind\E\s/;
+	}
+	(my $begin = $root) =~ s/\$.*//s;
+	return "$kind $root does not begin $_" for grep { index($_, $begin) != 0 } @files;
+	(my $path = $uri) =~ s/\?.*//s;
+	if ($path =~ m!/$!) {
+		return 'no index line' unless $out =~ /^index /m;
+		@files = grep { -e } @files;
+	} elsif (@files > 1) {
+		return 'more than one file line';
+	}
+	my $file = $files[0] // return 'none of the files exists';
+	return $file =~ s!^\Q$d\E/!!r;
 }
 
 # The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the
