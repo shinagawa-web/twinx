@@ -265,6 +265,7 @@ pub struct Sent {
     pub upstream_bytes: Option<Vec<[u64; 3]>>,
     pub proxy_host: Option<String>,
     pub complete: bool,
+    pub connection: Option<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -528,6 +529,7 @@ impl Var {
             }
             Var::Http(name) => joined(&r.headers, name, if name.eq_ignore_ascii_case("cookie") { "; " } else { ", " })?,
             Var::Cookie(name) => cookie(&r.headers, name)?,
+            Var::SentHttp(name) if name.eq_ignore_ascii_case("connection") && s.connection.is_some() => s.connection?.to_string(),
             Var::SentHttp(name) => joined(&s.headers, name, ", ")?,
             Var::SentTrailer(name) => joined(&s.trailers, name, ", ")?,
             Var::UpstreamHttp(name) => joined(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name, ", ")?,
@@ -965,6 +967,15 @@ pub(crate) mod tests {
             r.headers = vec![h("Authorization", auth)];
             assert_eq!(basic_user(&r).as_deref(), user, "{auth}");
         }
+    }
+
+    #[test]
+    fn sent_connection_is_the_one_answered() {
+        let (r, t) = (request(), Template::parse("$sent_http_connection").unwrap());
+        let h = vec![("Connection".to_string(), "x".to_string())];
+        assert_eq!(t.render(&r, &Sent { connection: Some("upgrade"), headers: h.clone(), ..Sent::default() }), "upgrade");
+        assert_eq!(t.render(&r, &Sent { headers: h, ..Sent::default() }), "x");
+        assert_eq!(t.render(&r, &Sent::default()), "");
     }
 
     #[test]
