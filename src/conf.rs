@@ -82,6 +82,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("smtp_client_buffer", MSM, 1, 1, false),
     ("smtp_greeting_delay", MSM, 1, 1, false),
     ("ssl_password_file", MSM, 1, 1, false),
+    ("ssl_protocols", MSM, 1, usize::MAX, false),
+    ("ssl_ciphers", MSM, 1, 1, false),
+    ("ssl_prefer_server_ciphers", MSM, 1, 1, false),
+    ("ssl_session_tickets", MSM, 1, 1, false),
+    ("ssl_conf_command", MSM, 2, 2, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -946,11 +951,16 @@ struct MailLevel {
     client_buffer: usize,
     greeting_delay: Duration,
     password_file: Option<PathBuf>,
+    protocols: [bool; 2],
+    ciphers: Option<(String, String)>,
+    prefer: bool,
+    tickets: bool,
+    conf_commands: Vec<(String, String)>,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, greeting_delay: Duration::ZERO, password_file: None }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, tickets: true, conf_commands: Vec::new() }
     }
 }
 
@@ -1474,7 +1484,14 @@ impl Builder<'_> {
                 let files: Vec<(&Path, &Path)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.as_path(), k.as_path())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
                 let trust: Vec<&Path> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
-                let options = crate::tls::Options { verify: l.verify > 0, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: l.client_certificate.clone() };
+                let sessions = crate::tls::Sessions { tickets: l.tickets, ..crate::tls::Sessions::default() };
+                let mut options = crate::tls::Options { verify: l.verify > 0, sessions, compress: false, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: l.client_certificate.clone() };
+                if let Some((list, at)) = &l.ciphers {
+                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    options.ciphers = Some(list.clone());
+                }
+                let extra = conf_commands(&l.conf_commands, &mut options)?;
+                let files: Vec<(&Path, &Path)> = files.into_iter().chain(extra[0].iter().zip(&extra[1]).map(|(c, k)| (c.as_path(), k.as_path()))).collect();
                 server.tls = Some(Arc::new(crate::tls::server((&files, l.password_file.as_deref()), None, &trust, options)?.with_alpn(protocol.alpn())));
             }
             servers.push(Arc::new(server));
@@ -1531,6 +1548,15 @@ impl Builder<'_> {
                 "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
                 "ssl_password_file" => l.password_file = Some(self.path(&d.args[0])),
+                "ssl_protocols" => l.protocols = protocols(&d.args).map_err(at)?,
+                "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
+                "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
+                "ssl_session_tickets" => l.tickets = flag(d).map_err(at)?,
+                "ssl_conf_command" => {
+                    if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
+                    let value = if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
+                    l.conf_commands.push((d.args[0].clone(), value));
+                }
                 "ssl_trusted_certificate" => l.trusted_certificate = Some(self.path(&d.args[0])),
                 "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
                 "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
@@ -5253,6 +5279,9 @@ mod tests {
         assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_password_file p; ssl_password_file q; }"), "\"ssl_password_file\" directive is duplicate in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command Protocol TLSv1.2; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.2\") failed");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_protocols TLSv9; }"), "invalid value \"TLSv9\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_tickets maybe; }"), "invalid value \"maybe\" in \"ssl_session_tickets\" directive, it must be \"on\" or \"off\" in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_verify_client maybe; }"), "invalid value \"maybe\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\" in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; max_errors x; }"), "invalid number in t.conf:1");
         assert_eq!(build_text("mail { auth_http 127.0.0.1:80; max_errors 2; server { listen 127.0.0.1:8025; protocol smtp; } }").unwrap().mail[0].max_errors, 2);
