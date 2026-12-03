@@ -2377,6 +2377,13 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
     file_at(level, r, path)
 }
 
+/// The URI `index` sends `r` to when the first of the level's index files is an absolute URI or
+/// is in `dir`, for explain; None when serving would answer otherwise.
+pub(crate) fn index_target(level: &Level, r: &Request, dir: &std::path::Path) -> Option<String> {
+    let name = level.index.iter().map(|t| t.render(r, &Sent::default())).find(|n| n.starts_with('/') || std::fs::metadata(dir.join(n)).is_ok())?;
+    Some(if name.starts_with('/') { format!("{name}{}", args(r)) } else { format!("{}{name}{}", r.uri, args(r)) })
+}
+
 fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     use std::io::ErrorKind::{InvalidFilename, NotADirectory, NotFound, PermissionDenied};
     let mut dir_tested = false;
