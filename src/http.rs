@@ -1472,20 +1472,31 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
 }
 
 async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
-    for (name, dir) in &tf.files {
-        let name = name.render(r, &Sent::default());
-        let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(r.uri.get(..n)?)).unwrap_or(&name);
-        let path = os_path(&format!("{}{rest}", level.alias.clone().unwrap_or_else(|| root(level, r)).display()));
-        if std::fs::metadata(&path).is_ok_and(|m| m.is_dir() == *dir) {
-            let to = Request { uri: name, ..r.clone() };
-            // A file found goes to the proxied or FastCGI server, as nginx's try_files only sets the URI.
-            return upstream(level, &to, prefix, client, || if to.uri.ends_with('/') { index(level, &to, &path) } else { file_at(level, &to, path) }).await;
-        }
+    if let Some((name, path)) = tried_file(tf, level, r) {
+        let to = Request { uri: name, ..r.clone() };
+        // A file found goes to the proxied or FastCGI server, as nginx's try_files only sets the URI.
+        return upstream(level, &to, prefix, client, || if to.uri.ends_with('/') { index(level, &to, &path) } else { file_at(level, &to, path) }).await;
     }
     match &tf.fallback {
         Fallback::Status(code) => special(*code),
         Fallback::Uri(uri) => Response { internal: Some(Box::new((uri.render(r, &Sent::default()), None))), ..Response::default() },
     }
+}
+
+/// The directory try_files looks for its files in: the level's alias, or its root.
+pub(crate) fn try_files_dir(level: &Level, r: &Request) -> PathBuf {
+    level.alias.clone().unwrap_or_else(|| root(level, r))
+}
+
+/// The first of try_files' files that exists, as the URI it sets and the path found; serving and
+/// explain both ask it.
+pub(crate) fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, PathBuf)> {
+    tf.files.iter().find_map(|(name, dir)| {
+        let name = name.render(r, &Sent::default());
+        let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(r.uri.get(..n)?)).unwrap_or(&name);
+        let path = os_path(&format!("{}{rest}", try_files_dir(level, r).display()));
+        std::fs::metadata(&path).is_ok_and(|m| m.is_dir() == *dir).then(|| (name.to_string(), path))
+    })
 }
 
 fn unescape_redirect(url: &str) -> String {
@@ -7169,7 +7180,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn locations_that_read_bodies() {
         assert!(!reads_body(&Level::default(), &[]));
-        assert!(reads_body(&Level { try_files: Some(Arc::new(TryFiles { files: Vec::new(), fallback: Fallback::Status(404) })), ..Level::default() }, &[]));
+        assert!(reads_body(&Level { try_files: Some(Arc::new(TryFiles { files: Vec::new(), fallback: Fallback::Status(404), at: String::new(), written: String::new() })), ..Level::default() }, &[]));
         assert!(reads_body(&Level { post_action: Some("/a".into()), ..Level::default() }, &[]));
         let returns = Level { script: vec![Op::Return(204, Template::default(), String::new())], ..Level::default() };
         assert!(!reads_body(&returns, &[]));
