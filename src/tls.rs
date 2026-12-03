@@ -972,6 +972,17 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr) -> Opti
     Some((Stream::Server(Box::new(stream)), session))
 }
 
+pub async fn accept_fixed(tcp: TcpStream, tls: &ServerTls, timeout: Duration) -> Option<(Stream, Session)> {
+    let stream = tokio::time::timeout(timeout, tokio_rustls::TlsAcceptor::from(tls.config.clone()).accept(tcp)).await.ok()?.ok()?;
+    let conn = stream.get_ref().1;
+    let protocol = conn.protocol_version().map(|v| format!("{v:?}").replace('_', ".")).unwrap_or_default();
+    let cipher = conn.negotiated_cipher_suite().map(|c| cipher(u16::from(c.suite()))).unwrap_or_default();
+    let chain = conn.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
+    let verify = verified(&chain, (&tls.trusted, tls.crls.as_deref(), tls.depth), None);
+    let session = Session { protocol, cipher, verify, subject: chain.first().and_then(|c| subject(c)), cert: chain.first().cloned(), ..Session::default() };
+    Some((Stream::Server(Box::new(stream)), session))
+}
+
 fn sni(records: &[u8]) -> Option<String> {
     let (mut msg, mut rest) = (Vec::new(), records);
     while let [0x16, _, _, hi, lo, more @ ..] = rest {

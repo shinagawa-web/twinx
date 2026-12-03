@@ -66,7 +66,10 @@ pub struct Server {
     pub protocol: Protocol,
     pub name: String,
     pub starttls: Starttls,
-    pub tls: Option<Arc<rustls::ServerConfig>>,
+    pub tls: Option<Arc<crate::tls::ServerTls>>,
+    pub ssl: Vec<SocketAddr>,
+    pub verify: u8,
+    pub pass_client_cert: bool,
     pub timeout: Duration,
     pub proxy_timeout: Duration,
     pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
@@ -88,7 +91,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, auth, replies }
+        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, auth, replies }
     }
 }
 
@@ -247,13 +250,13 @@ struct Io {
     stream: Stream,
     buf: Vec<u8>,
     pos: usize,
-    tls: bool,
+    ssl: Option<Box<crate::tls::Session>>,
     timeout: Duration,
 }
 
 impl Io {
     fn new(stream: Stream, timeout: Duration) -> Io {
-        Io { stream, buf: Vec::new(), pos: 0, tls: false, timeout }
+        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout }
     }
 
     async fn fill(&mut self) -> Result<(), Closed> {
@@ -298,10 +301,16 @@ impl Io {
         rest
     }
 
-    async fn starttls(self, config: Option<Arc<rustls::ServerConfig>>) -> Option<Io> {
-        let (Stream::Tcp(tcp), Some(config)) = (self.stream, config) else { return None };
-        let s = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await.ok()?;
-        Some(Io { stream: Stream::Server(Box::new(s)), buf: Vec::new(), pos: 0, tls: true, timeout: self.timeout })
+    async fn secure(self, server: &Server) -> Result<Io, Closed> {
+        let (Stream::Tcp(tcp), Some(tls)) = (self.stream, server.tls.as_deref()) else { return Err(Closed::Error) };
+        let (stream, session) = crate::tls::accept_fixed(tcp, tls, self.timeout).await.ok_or(Closed::Error)?;
+        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout };
+        if let Err(status) = crate::http::cert_error(server.verify, Some(&session)) {
+            let _ = io.send(cert_reply(server.protocol, status == 496)).await;
+            return Err(Closed::Error)
+        }
+        io.ssl = Some(Box::new(session));
+        Ok(io)
     }
 }
 
@@ -428,12 +437,36 @@ fn escape(value: &[u8]) -> String {
     value.iter().map(|&b| if b <= b' ' || b == b'%' || b >= 0x7f { format!("%{b:02X}") } else { (b as char).to_string() }).collect()
 }
 
-fn auth_request(server: &Server, a: &AuthHttp, c: &Credentials, salt: &str, attempt: u32, peer: SocketAddr) -> Vec<u8> {
+fn ssl_headers(server: &Server, ssl: Option<&crate::tls::Session>) -> String {
+    let Some(s) = ssl else { return String::new() };
+    let mut fields = vec![("", "on".to_string())];
+    if server.verify > 0 {
+        let subject = s.subject.clone().unwrap_or_default();
+        fields.extend([("-Verify", s.verify.clone()), ("-Subject", escape(subject.as_bytes())), ("-Issuer", escape(s.client_var("i_dn").as_bytes()))]);
+        fields.extend([("-Serial", s.client_var("serial")), ("-Fingerprint", s.client_var("fingerprint"))]);
+        if server.pass_client_cert { fields.push(("-Cert", s.client_var("escaped_cert"))) }
+    }
+    fields.extend([("-Cipher", escape(s.cipher.as_bytes())), ("-Protocol", escape(s.protocol.as_bytes()))]);
+    fields.iter().filter(|f| !f.1.is_empty()).map(|(name, value)| format!("Auth-SSL{name}: {value}\r\n")).collect()
+}
+
+fn cert_reply(protocol: Protocol, no_cert: bool) -> &'static [u8] {
+    match (protocol, no_cert) {
+        (Protocol::Imap, false) => b"* BYE SSL certificate error\r\n",
+        (Protocol::Imap, true) => b"* BYE No required SSL certificate\r\n",
+        (Protocol::Pop3, false) => b"-ERR SSL certificate error\r\n",
+        (Protocol::Pop3, true) => b"-ERR No required SSL certificate\r\n",
+        (Protocol::Smtp, false) => b"421 4.7.1 SSL certificate error\r\n",
+        (Protocol::Smtp, true) => b"421 4.7.1 No required SSL certificate\r\n",
+    }
+}
+
+fn auth_request(server: &Server, a: &AuthHttp, c: &Credentials, (salt, attempt, peer): (&str, u32, SocketAddr), ssl: Option<&crate::tls::Session>) -> Vec<u8> {
     let protocol = match server.protocol { Protocol::Imap => "imap", Protocol::Pop3 => "pop3", Protocol::Smtp => "smtp" };
     let salt = if ["cram-md5", "apop"].contains(&c.method) { format!("Auth-Salt: {salt}\r\n") } else { String::new() };
     format!(
-        "GET {} HTTP/1.0\r\nHost: {}\r\nAuth-Method: {}\r\nAuth-User: {}\r\nAuth-Pass: {}\r\n{salt}Auth-Protocol: {protocol}\r\nAuth-Login-Attempt: {attempt}\r\nClient-IP: {}\r\n\r\n",
-        a.uri, a.host, c.method, escape(&c.login), escape(&c.passwd), peer.ip()
+        "GET {} HTTP/1.0\r\nHost: {}\r\nAuth-Method: {}\r\nAuth-User: {}\r\nAuth-Pass: {}\r\n{salt}Auth-Protocol: {protocol}\r\nAuth-Login-Attempt: {attempt}\r\nClient-IP: {}\r\n{}\r\n",
+        a.uri, a.host, c.method, escape(&c.login), escape(&c.passwd), peer.ip(), ssl_headers(server, ssl)
     ).into_bytes()
 }
 
@@ -470,11 +503,11 @@ fn auth_response(head: &[u8], c: &Credentials) -> Auth {
     }
 }
 
-async fn auth_http(server: &Server, c: &Credentials, salt: &str, attempt: u32, peer: SocketAddr) -> Auth {
+async fn auth_http(server: &Server, c: &Credentials, (salt, attempt, peer): (&str, u32, SocketAddr), ssl: Option<&crate::tls::Session>) -> Auth {
     let Some(a) = &server.auth_http else { return Auth::Error };
     let ask = async {
         let mut tcp = TcpStream::connect(a.addr).await.ok()?;
-        tcp.write_all(&auth_request(server, a, c, salt, attempt, peer)).await.ok()?;
+        tcp.write_all(&auth_request(server, a, c, (salt, attempt, peer), ssl)).await.ok()?;
         let mut head = Vec::new();
         let mut chunk = [0u8; BUFFER];
         loop {
@@ -540,18 +573,18 @@ async fn imap(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &d
         let tag = words.first().filter(|t| !t.is_empty()).map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
         let command = words.get(1).map(|c| String::from_utf8_lossy(c).to_ascii_uppercase()).unwrap_or_default();
         let args = words.get(2..).unwrap_or_default();
-        let only = !io.tls && server.starttls == Starttls::Only;
+        let only = io.ssl.is_none() && server.starttls == Starttls::Only;
         let credentials = match command.as_str() {
             "LOGIN" if args.len() == 2 && !only => Some(Credentials { login: args[0].clone(), passwd: args[1].clone(), method: "plain" }),
             "AUTHENTICATE" if !only => authenticate(server, &mut io, args, salt, "+ ").await?,
             "LOGIN" | "AUTHENTICATE" => None,
             _ => {
-                let (reply, next) = Session { server, tls: io.tls }.imap_command(&tag, &command);
+                let (reply, next) = Session { server, tls: io.ssl.is_some() }.imap_command(&tag, &command);
                 io.send(&reply).await?;
                 match next {
                     Next::Stay => continue,
                     Next::Quit => { let _ = io.stream.shutdown().await; return Ok(()) }
-                    Next::Tls => { io = io.starttls(server.tls.clone()).await.ok_or(Closed::Error)?; continue }
+                    Next::Tls => { io = io.secure(server).await?; continue }
                 }
             }
         };
@@ -560,7 +593,7 @@ async fn imap(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &d
             continue
         };
         attempt += 1;
-        match auth_http(server, &c, salt, attempt, peer).await {
+        match auth_http(server, &c, (salt, attempt, peer), io.ssl.as_deref()).await {
             Auth::Fail { message, wait } => {
                 log(&format!("client login failed: \"{}\"", String::from_utf8_lossy(&message)));
                 let reply = [tag.as_slice(), b"NO ", &message, b"\r\n"].concat();
@@ -582,12 +615,12 @@ async fn imap(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &d
 async fn lines(server: &Server, mut io: Io) -> Result<(), Closed> {
     loop {
         let line = io.line().await?;
-        let (reply, next) = Session { server, tls: io.tls }.command(&line);
+        let (reply, next) = Session { server, tls: io.ssl.is_some() }.command(&line);
         io.send(&reply).await?;
         match next {
             Next::Stay => {}
             Next::Quit => { let _ = io.stream.shutdown().await; return Ok(()) }
-            Next::Tls => io = io.starttls(server.tls.clone()).await.ok_or(Closed::Error)?,
+            Next::Tls => io = io.secure(server).await?,
         }
     }
 }
@@ -597,6 +630,10 @@ pub async fn serve(server: Arc<Server>, tcp: TcpStream, (peer, addr, number): (S
     let state = |what: &str| info(&server, &format!("*{number} {what} while in auth state, client: {}, server: {addr}", peer.ip()));
     let salt = salt(&server);
     let mut io = Io::new(Stream::Tcp(tcp), server.timeout);
+    if server.ssl.contains(&addr) {
+        let Ok(secured) = io.secure(&server).await else { return };
+        io = secured;
+    }
     if io.send(&greeting(&server, &salt)).await.is_err() { return }
     let done = match server.protocol {
         Protocol::Imap => imap(&server, io, &salt, peer, &state).await,
@@ -721,7 +758,7 @@ mod tests {
         let s = server(Protocol::Imap, &[], PLAIN, Starttls::Off);
         let a = AuthHttp { addr: "127.0.0.1:8080".parse().unwrap(), host: "127.0.0.1:8080".into(), uri: "/auth".into() };
         let c = Credentials { login: b"a b%".to_vec(), passwd: b"te\\\"st".to_vec(), method: "cram-md5" };
-        assert_eq!(String::from_utf8(auth_request(&s, &a, &c, "<1.2@mx>", 1, "127.0.0.2:5000".parse().unwrap())).unwrap(),
+        assert_eq!(String::from_utf8(auth_request(&s, &a, &c, ("<1.2@mx>", 1, "127.0.0.2:5000".parse().unwrap()), None)).unwrap(),
             "GET /auth HTTP/1.0\r\nHost: 127.0.0.1:8080\r\nAuth-Method: cram-md5\r\nAuth-User: a%20b%25\r\nAuth-Pass: te\\\"st\r\nAuth-Salt: <1.2@mx>\r\nAuth-Protocol: imap\r\nAuth-Login-Attempt: 1\r\nClient-IP: 127.0.0.2\r\n\r\n");
         let ok = auth_response(b"HTTP/1.1 204 No Content\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 8144\r\nAuth-Pass: secret\r\n\r\n", &c);
         assert_eq!(ok, Auth::Ok { addr: "127.0.0.1:8144".parse().unwrap(), login: b"a b%".to_vec(), passwd: b"secret".to_vec() });
@@ -730,5 +767,19 @@ mod tests {
         assert_eq!(auth_response(b"200 OK\r\n\r\n", &c), Auth::Error);
         let external = Credentials { login: b"u".to_vec(), passwd: Vec::new(), method: "external" };
         assert_eq!(auth_response(b"HTTP/1.0 200 OK\r\nAuth-Status: OK\r\nAuth-Server: 127.0.0.1\r\nAuth-Port: 1\r\n\r\n", &external), Auth::Error);
+    }
+
+    #[test]
+    fn auth_http_tells_of_the_tls_session_and_the_client_certificate() {
+        let mut s = server(Protocol::Imap, &[], PLAIN, Starttls::Off);
+        let plain = crate::tls::Session { protocol: "TLSv1.3".into(), cipher: "TLS_AES_256_GCM_SHA384".into(), verify: "NONE".into(), ..Default::default() };
+        assert_eq!(ssl_headers(&s, None), "");
+        assert_eq!(ssl_headers(&s, Some(&plain)), "Auth-SSL: on\r\nAuth-SSL-Cipher: TLS_AES_256_GCM_SHA384\r\nAuth-SSL-Protocol: TLSv1.3\r\n");
+        s.verify = 2;
+        assert_eq!(ssl_headers(&s, Some(&plain)), "Auth-SSL: on\r\nAuth-SSL-Verify: NONE\r\nAuth-SSL-Cipher: TLS_AES_256_GCM_SHA384\r\nAuth-SSL-Protocol: TLSv1.3\r\n");
+        let signed = crate::tls::Session { subject: Some("CN=a b".into()), verify: "SUCCESS".into(), ..plain };
+        assert!(ssl_headers(&s, Some(&signed)).contains("Auth-SSL-Verify: SUCCESS\r\nAuth-SSL-Subject: CN=a%20b\r\n"));
+        assert_eq!(cert_reply(Protocol::Imap, true), b"* BYE No required SSL certificate\r\n");
+        assert_eq!(cert_reply(Protocol::Smtp, false), b"421 4.7.1 SSL certificate error\r\n");
     }
 }
