@@ -41,6 +41,12 @@ server that answers "R:" and the Host and the URI it got; the column is
 "STATUS BODY" for any other answer, against explain's last "rewrite" or
 "return" line when it answers the request, or else its "upstream" and "uri"
 lines.
+The file cases serve files the test writes under its directory, each holding
+"P:" and its own path there; the column is that path from the answer, against
+explain's "file" line, or for a URI ending in "/" the first of its "file" lines
+that exists, as nginx's index takes the first that exists. explain's "root" or
+"alias" line must name a line that holds that directive, its path must begin
+the file's, and a URI ending in "/" must have an "index" line.
 A value twinx marks
 "unevaluated" is a miss.
 
@@ -57,7 +63,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_explain.t"
 
-COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi", "if", "limit_except", "rewrite"]
+COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi", "if", "limit_except", "rewrite", "file"]
 
 # Lines that open a server or a location; each gets the next tag.
 OPENS = re.compile(r"^\s*(server|location)\b.*\{\s*$")
@@ -549,6 +555,47 @@ REWRITES = r"""
     }
 """
 
+# Files the file cases serve, under the test's directory; each holds "P:" and
+# its own path. %%TESTDIR%% is the test's directory; %%TEST_GLOBALS_HTTP%% gives
+# the http level "root %%TESTDIR%%;".
+FILE_PATHS = ["h.txt", "s/inh/a.txt", "s/inh/a b.txt", "o/own/a.txt", "o/own/n/a.txt",
+              "a/b.txt", "a/f.txt", "c/x/y.txt", "s/ix/i2.html", "s/dx/index.html"]
+
+FILES = r"""
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root %%TESTDIR%%/s;
+        location /inh/ {
+        }
+        location /own/ {
+            root %%TESTDIR%%/o;
+            location /own/n/ {
+            }
+        }
+        location /al/ {
+            alias %%TESTDIR%%/a/;
+        }
+        location = /alf {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location ~ ^/re/(\w+)/(.*)$ {
+            alias %%TESTDIR%%/c/$1/$2;
+        }
+        location /ix/ {
+            index none.html i2.html;
+        }
+        location /dx/ {
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        location / {
+        }
+    }
+"""
+
 
 def sl(name, conf, port, host, uri, server, location):
     return (name, conf, port, host, uri, {"server": server, "location": location})
@@ -580,6 +627,10 @@ def rw(name, uri, answer):
 
 def fc(name, uri, params):
     return (name, FASTCGI, 8080, "a.example", uri, {"fastcgi": "|".join(sorted(params))})
+
+
+def fl(name, uri, host, path):
+    return (name, FILES, 8080, host, uri, {"file": path})
 
 
 # Each: a name, a configuration, the port (8080 or 8081), the Host header, the
@@ -690,6 +741,17 @@ CASES = [sl(*c) for c in [
     rw("rewrite: set, if on it does not hold", "/set/?v=2", "up=none uri=/set/?v=2"),
     rw("rewrite: set, proxy_pass with it", "/var/a", "up=rv uri=/"),
     rw("rewrite: in the server", "/old/z", "up=rl uri=/tgt/z"),
+] + [
+    fl("file: root from http", "/h.txt", "b.example", "h.txt"),
+    fl("file: root from the server", "/inh/a.txt", "a.example", "s/inh/a.txt"),
+    fl("file: root from the server, escaped URI", "/inh/a%20b.txt?q=1", "a.example", "s/inh/a b.txt"),
+    fl("file: location's own root", "/own/a.txt", "a.example", "o/own/a.txt"),
+    fl("file: root from the outer location", "/own/n/a.txt", "a.example", "o/own/n/a.txt"),
+    fl("file: alias for a prefix", "/al/b.txt", "a.example", "a/b.txt"),
+    fl("file: alias for an exact location, a file", "/alf", "a.example", "a/f.txt"),
+    fl("file: alias for a regex, with captures", "/re/x/y.txt", "a.example", "c/x/y.txt"),
+    fl("file: index, the first that exists", "/ix/", "a.example", "s/ix/i2.html"),
+    fl("file: default index", "/dx/", "a.example", "s/dx/index.html"),
 ]
 
 
@@ -744,7 +806,9 @@ HEAD = r"""#!/usr/bin/perl
 # upstream a limit_except block proxies through, or a 403, with explain's
 # "limit_except" and "access" lines; the rewrite cases compare the upstream
 # and URI a recording server got, or the status and Location or body, with
-# explain's "rewrite", "return", "upstream" and "uri" lines. Both are
+# explain's "rewrite", "return", "upstream" and "uri" lines; the file cases
+# compare the file nginx serves, of those the test writes, with explain's
+# "root", "alias", "index" and "file" lines. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -757,6 +821,7 @@ use Test::More;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
+use File::Path ();
 use IO::Socket::INET;
 use POSIX ();
 
@@ -791,6 +856,15 @@ unless ($twinx) {
 	close $server;
 }
 END { kill 'TERM', $fastcgi_pid if $fastcgi_pid; }
+
+# The files the file cases serve, each holding "P:" and its own path
+
+for my $f (@files) {
+	my $path = $t->testdir() . '/' . $f;
+	(my $dir = $path) =~ s!/[^/]*$!!;
+	File::Path::make_path($dir);
+	$t->write_file($f, "P:$f");
+}
 
 my %right = map { $_ => 0 } @columns;
 my %all = map { $_ => 0 } @columns;
@@ -870,6 +944,7 @@ EOF
 		if => $body =~ /^H:(.*)$/s ? $1 : 'no answer',
 		limit_except => ($status // '') eq '403' ? '403' : $upstream // 'no answer',
 		rewrite => rewrite_answer($status, $head, $body),
+		file => $body =~ /^P:(.*)$/s ? $1 : ($status // 'no answer'),
 	);
 }
 
@@ -966,6 +1041,7 @@ sub twinx_explain {
 		$got{if} = if_taken($out, @lines);
 		$got{limit_except} = limit_taken($out, @lines);
 		$got{rewrite} = rewrite_said($out);
+		$got{file} = file_said($t, $out, $uri, @lines);
 	}
 	return %got;
 }
@@ -1041,6 +1117,36 @@ sub rewrite_said {
 	return 'up=' . ($up // 'none') . ' uri=' . ($uris[-1] // 'none');
 }
 
+# The file the "file" lines say is served, as a path under the test's
+# directory: the only one, or for a URI ending in "/" the first that exists.
+# The "root" or "alias" line must name a line with that directive, and its
+# path, up to a variable, must begin the file's
+
+sub file_said {
+	my ($t, $out, $uri, @lines) = @_;
+	my $d = $t->testdir();
+	my ($kind, $at, $root) = $out =~ /^(root|alias) (\S+) (.*)$/m
+		or return 'no root or alias line';
+	my @files = $out =~ /^file (.*)$/mg or return 'no file line';
+	return 'unevaluated' if $files[0] eq 'unevaluated';
+	if ($at ne 'default') {
+		my ($n) = $at =~ /:(\d+)$/;
+		my $line = $lines[($n // 0) - 1] // '';
+		return "$kind $at: line has no $kind" unless $line =~ /^\s*\Q$kind\E\s/;
+	}
+	(my $begin = $root) =~ s/\$.*//s;
+	return "$kind $root does not begin $_" for grep { index($_, $begin) != 0 } @files;
+	(my $path = $uri) =~ s/\?.*//s;
+	if ($path =~ m!/$!) {
+		return 'no index line' unless $out =~ /^index /m;
+		@files = grep { -e } @files;
+	} elsif (@files > 1) {
+		return 'more than one file line';
+	}
+	my $file = $files[0] // return 'none of the files exists';
+	return $file =~ s!^\Q$d\E/!!r;
+}
+
 # The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the
 # recording server answers them; the request sends no other header than Host,
 # which is not passed on
@@ -1065,6 +1171,7 @@ def main():
     text = (HEAD + "my @columns = qw/" + " ".join(COLUMNS) + "/;\n\n"
             + "# each: a name, the port, the Host header, the URI, the expected value of\n"
             + "# each column, and the http block's contents\n\n"
+            + "my @files = (" + ", ".join(perl_string(f) for f in FILE_PATHS) + ");\n\n"
             + "my @cases = (\n" + cases_perl() + ");\n" + BODY)
     OUT.write_text(text)
 
