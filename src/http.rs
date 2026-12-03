@@ -42,6 +42,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     let mut addrs: Vec<SocketAddr> = Vec::new();
     for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
     for addr in config.mail.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     crate::h3::bind(config)?;
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map_or(crate::conf::LISTEN_BACKLOG, |b| b.1);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
@@ -193,6 +194,11 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
             crate::shm::count(Stat::Handled);
             if let Some(server) = config.mail.iter().find(|s| s.listen.contains(&addr)) {
                 tokio::task::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
+                continue
+            }
+            if let Some(server) = config.stream.iter().find(|s| s.listen.contains(&addr)) {
+                let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
+                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve(server.clone(), stream, (peer, local))));
                 continue
             }
             let (config, fresh) = (config.clone(), Busy::new());
