@@ -133,7 +133,7 @@ def main():
         "",
         "\"Accepted\" means that twinx reads the directive and uses it when serving. It does not mean that"
         " every argument and option of it is implemented. A configuration with a directive that is"
-        " not accepted does not start: twinx stops with \"unknown directive\".",
+        " not accepted does not start: twinx stops with \"directive is not implemented by twinx\".",
         "",
         "A directive is counted once for each module that has it, in that module's contexts:"
         " `server` of `ngx_http_upstream_module` is accepted, `server` of `ngx_stream_upstream_module` is not."
