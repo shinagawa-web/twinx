@@ -3457,9 +3457,17 @@ fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
 }
 
 pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> (&'a Server, Vec<(String, String)>) {
+    named(config, listen, host).map_or_else(|| (default_server(config, listen), Vec::new()), |(s, _, c)| (s, c))
+}
+
+/// The server on `listen` that one of its server names gives `host` to, as nginx searches them:
+/// exact names, then the longest leading wildcard, then the longest trailing one, then the
+/// regexes in order. Gives the name that matched and the regex's captures; None when no name
+/// matches and the request goes to the default server.
+pub fn named<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> Option<(&'a Server, &'a ServerName, Vec<(String, String)>)> {
     let on = || config.servers.iter().filter(|s| s.listen.contains(&listen));
     let host = host.unwrap_or_default();
-    let mut best: Option<(u8, std::cmp::Reverse<usize>, &Server)> = None;
+    let mut best: Option<(u8, std::cmp::Reverse<usize>, &Server, &ServerName)> = None;
     for (s, n) in on().flat_map(|s| s.names.iter().map(move |n| (s, n))) {
         let found = match n {
             ServerName::Exact(name) => (name == host).then_some((0, 0)),
@@ -3467,15 +3475,14 @@ pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) ->
             ServerName::Trailing(prefix) => (host.len() > prefix.len() && host.starts_with(prefix.as_str())).then_some((2, prefix.len())),
             ServerName::Regex(_) => None,
         };
-        let found = found.map(|(rank, len)| (rank, std::cmp::Reverse(len), s));
+        let found = found.map(|(rank, len)| (rank, std::cmp::Reverse(len), s, n));
         if found.as_ref().is_some_and(|f| best.as_ref().is_none_or(|b| (f.0, f.1) < (b.0, b.1))) { best = found; }
     }
-    if let Some((_, _, s)) = best { return (s, Vec::new()); }
-    let regex = on().flat_map(|s| s.names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
-        ServerName::Regex(re) => re.captures(host).map(|c| (s, re.capture_names().enumerate().flat_map(|(i, name)| { let v = c.get(i).map_or("", |m| m.as_str()); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect())),
+    if let Some((_, _, s, n)) = best { return Some((s, n, Vec::new())); }
+    on().flat_map(|s| s.names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
+        ServerName::Regex(re) => re.captures(host).map(|c| (s, n, re.capture_names().enumerate().flat_map(|(i, name)| { let v = c.get(i).map_or("", |m| m.as_str()); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect())),
         _ => None,
-    });
-    regex.unwrap_or_else(|| (default_server(config, listen), Vec::new()))
+    })
 }
 
 /// Chooses the server and the location for a request head that comes in on `listen`, as serving
