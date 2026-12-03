@@ -215,21 +215,24 @@ END
 		},
 		requests => sub {
 			my $form = 'application/x-www-form-urlencoded';
+			my $php = '~ \\.php$';
 			return (
-				fpm('GET', '/', {}, { DOCUMENT_URI => '/index.php' }),
+				# try_files passes these on to location ~ \.php$
+				fpm('GET', '/', {}, { DOCUMENT_URI => '/index.php' }, undef, $php),
 				fpm('GET', '/index.php?a=1', {}, { QUERY_STRING => 'a=1' }),
 				# not a .php URI, so location / and its fallback, not the split
 				fpm('GET', '/info.php/extra/path', {},
-					{ DOCUMENT_URI => '/index.php' }),
+					{ DOCUMENT_URI => '/index.php' }, undef, $php),
 				['GET', '/missing.php', {}, '404 Not Found',
 					{ 'Content-Type' => 'text/html' }, page('404 Not Found')],
 				fpm('GET', '/blog/post?x=1&y=2', {},
-					{ DOCUMENT_URI => '/index.php', QUERY_STRING => 'x=1&y=2' }),
+					{ DOCUMENT_URI => '/index.php', QUERY_STRING => 'x=1&y=2' },
+					undef, $php),
 				fpm('POST', '/contact', { 'Content-Type' => $form },
 					{ DOCUMENT_URI => '/index.php', CONTENT_TYPE => $form,
 						CONTENT_LENGTH => 16, HTTP_CONTENT_TYPE => $form,
 						HTTP_CONTENT_LENGTH => 16 },
-					'name=twinx&x=a+b'),
+					'name=twinx&x=a+b', $php),
 				fpm('POST', '/index.php', { 'Content-Type' => $form },
 					{ CONTENT_TYPE => $form, CONTENT_LENGTH => 16,
 						HTTP_CONTENT_TYPE => $form, HTTP_CONTENT_LENGTH => 16 },
@@ -520,9 +523,10 @@ sub app {
 }
 
 # a request PHP-FPM answers, to index.php unless PARAMS give SCRIPT_NAME: the
-# responder answers with the params it received and the body
+# responder answers with the params it received and the body; LOCATION is the
+# location the request ends in when try_files passes it on to another
 sub fpm {
-	my ($method, $uri, $extra, $params, $body) = @_;
+	my ($method, $uri, $extra, $params, $body, $location) = @_;
 	my %env = (SCRIPT_NAME => '/index.php', QUERY_STRING => '',
 		REQUEST_METHOD => $method, CONTENT_TYPE => '', CONTENT_LENGTH => '',
 		REQUEST_URI => $uri, DOCUMENT_ROOT => "$d/php/html",
@@ -537,20 +541,24 @@ sub fpm {
 		. "\n" . ($body // '');
 	return [$method, $uri, $extra, '200 OK',
 		{ 'Content-Type' => 'text/plain', 'Content-Length' => length $seen },
-		$seen, defined $body ? { body => $body } : {}];
+		$seen, { defined $body ? (body => $body) : (),
+			defined $location ? (location => $location) : () }];
 }
 
 ###############################################################################
 
 # The explain items that apply to REQUEST of SETUP, with what nginx did: the
-# server's listen address; the location the URI search takes, by its
-# arguments as written ("none" for none), found in the conf as nginx finds
-# it; and, when the request reached the upstream, the request line URI and
-# the headers the location sets (proxy_set_header, and Host) as the recording
-# upstream got them, or the params the FastCGI responder got but HTTP_*. When
-# try_files passes the request on to another location, which explain does not
-# follow as it asks the filesystem, the upstream items are not counted and are
-# named in "-runtime".
+# server's listen address; the location the request ends in, by its
+# arguments as written ("none" for none): the one the URI search takes,
+# found in the conf as nginx finds it, or the one the request names when
+# try_files passes it on (on nginx, the X-Twinx-Location header of nginx's
+# answer says which location nginx chose, see "located_conf"); and,
+# when the request reached the upstream, the request line URI and the headers
+# the location sets (proxy_set_header, and Host) as the recording
+# upstream got them, or the params the FastCGI responder got but HTTP_*. When the
+# upstream got the request from a location that does not pass to it, as
+# try_files passed it on and the request names no LOCATION, the upstream
+# items are not counted and are named in "-runtime".
 sub explain_expected {
 	my ($setup, $request) = @_;
 	return $setup->{expected}{$request} //= do {
@@ -567,7 +575,7 @@ sub explain_expected {
 }
 
 # The port REQUEST goes to, and the location of SETUP's server there that
-# the URI search takes: [its arguments, its block]
+# the URI search takes, or the one REQUEST names: [its arguments, its block]
 sub location_of {
 	my ($setup, $request) = @_;
 	my ($uri, $how) = @$request[1, 6];
@@ -577,6 +585,10 @@ sub location_of {
 	my ($server) = grep { /listen\s+127\.0\.0\.1:%%PORT_$port%%/ } @servers;
 	my @l;
 	push @l, [$1, $2] while $server =~ /^    location ([^{]*?) \{\n(.*?)^    \}$/msg;
+	if (defined $how->{location}) {
+		my ($named) = grep { $_->[0] eq $how->{location} } @l;
+		return ($port, $named);
+	}
 	(my $path = $uri) =~ s/\?.*//;
 	my ($prefix, $plen);
 	for (@l) {
@@ -625,16 +637,38 @@ sub seen_items {
 	return %seen;
 }
 
-# On nginx, the explain items as nginx's answer GOT to REQUEST shows them:
-# the server and the location from the port and the URI search, as nginx's
-# answer does not name them (the checks of the answer above pin what they
-# did), and the upstream items from what the upstream got
+# On nginx, the explain items as nginx's answer to REQUEST shows them, with
+# HEAD and GOT its head and body: the server from the port (the checks of the
+# answer above pin what it did), the location from the X-Twinx-Location
+# header "located_conf" adds, and the upstream items from what the upstream
+# got
 sub nginx_did {
-	my ($setup, $request, $got) = @_;
+	my ($setup, $request, $head, $got) = @_;
 	my ($port, $l) = location_of($setup, $request);
+	my ($n) = $head =~ /\x0d\x0aX-Twinx-Location: (\d+|none)(?=\x0d\x0a|\z)/i;
 	return (server => '127.0.0.1:' . port($port),
-		location => $l ? $l->[0] : 'none',
+		location => !defined $n ? 'no X-Twinx-Location'
+			: $n eq 'none' ? 'none' : $setup->{located}[$n],
 		seen_items($setup, $request->[6] // {}, $got, $l ? $l->[1] : ''));
+}
+
+# For the nginx run only: SETUP's conf with an "add_header X-Twinx-Location
+# N always" in each location, N its place in the conf, so that nginx's
+# answer names the location it chose (a value cannot hold the location's own
+# arguments, as "$" ends a variable there). Every location gets one, so the
+# inheritance of add_header from the server is lost alike everywhere; none
+# of the setups has one there.
+sub located_conf {
+	my ($setup) = @_;
+	my $n = 0;
+	my $conf = $setup->{conf};
+	$conf =~ s#^([ \t]*)location ([^\{]*?) \{\n#
+		push @{$setup->{located}}, $2;
+		"$1location $2 {\n$1    add_header X-Twinx-Location \"" . $n++ . "\" always;\n"
+	#mge;
+	# and "none" in each server, for an answer made before the location search
+	$conf =~ s#^(server \{\n)#$1    add_header X-Twinx-Location "none" always;\n#mg;
+	return $conf;
 }
 
 # On twinx, the explain items of "twinx explain" for REQUEST
@@ -1071,7 +1105,8 @@ for my $setup (@setups) {
 		}
 		$t->write_file("$name/$path", $setup->{files}{$path});
 	}
-	$t->write_file_expand("$name/conf.d/default.conf", $setup->{conf});
+	$t->write_file_expand("$name/conf.d/default.conf",
+		$twinx ? $setup->{conf} : located_conf($setup));
 	$setup->{list} = [ $setup->{requests}->() ];
 	$planned += @{$setup->{list}} * (2 + @compared);
 	$planned += grep { !/^-/ } keys %{explain_expected($setup, $_)}
@@ -1137,7 +1172,7 @@ for my $setup (@setups) {
 		my $expected = explain_expected($setup, $request);
 		next unless %$expected;
 		my %said = $twinx ? twinx_explain($setup, $request)
-			: nginx_did($setup, $request, $got);
+			: nginx_did($setup, $request, $head, $got);
 		for my $item (grep { exists $expected->{$_} } @items) {
 			$explained{$item}{all}++;
 			if (($said{$item} // '') =~ /unevaluated/) {

@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::conf::{Condition, Config, Level, Location, Proxy, Server, ServerName};
+use crate::conf::{Condition, Config, Fallback, Level, Location, Match, Proxy, Server, ServerName};
 use crate::http::{Script, Stop};
 use crate::vars::{Part, Sent, Var};
 
@@ -23,6 +23,21 @@ new location line when a rewrite searches the location again:
   if FILE:LINE[ unevaluated] (CONDITION)
   rewrite FILE:LINE URI -> NEWURI (last|break|redirect|permanent|no flag)
   return FILE:LINE STATUS[ TEXT]
+
+then, when the location has try_files, what it does: the URI of the first
+file that exists, with its path, or its last argument, the fallback, a URI
+searched as a new location line says, or a status. Files are looked for under
+the root or alias on the machine explain runs on, as serving does; when that
+directory is not there, the line says \"unevaluated\":
+
+  try_files FILE:LINE ARGS -> URI (file PATH)
+  try_files FILE:LINE ARGS -> URI|=STATUS (fallback)
+  try_files FILE:LINE unevaluated ARGS
+
+and, when the file is a directory and the location passes nowhere, the URI
+the index module sends the request to when one of the index files is there:
+
+  index -> URI
 
 then, when the location has limit_except, whether its level applies to the
 request, and whether allow and deny answer 403:
@@ -87,8 +102,9 @@ received when proxy_pass has no URI part, else its URI part in place of the
 part the location matched. When proxy_pass uses a variable that request
 processing gives later, both lines say \"unevaluated\" and the upstream line
 gives the URL as written. After a rewrite, the URI is the rewritten one, sent
-whole as serving sends it. When try_files is run before proxying, which
-explain does not do, the URI is \"unevaluated\".
+whole as serving sends it. When try_files is not run, as its directory is
+not on this machine, the URI is \"unevaluated\"; when it is, the URI is the
+one it sets.
 When the URL is invalid, the upstream line says \"status=500\" and why.
 
 The proxy_header lines are the request headers sent upstream, in order: one
@@ -207,31 +223,74 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     let mut level = None;
     // A rewrite ... last searches the location again, up to nginx's 10 cycles.
     let mut cycles = 0;
-    while let (Some(l), false) = (location, ended) {
-        let limited = crate::http::limited(&l.level, &to);
-        if let Some((_, _, w)) = &l.level.limit_except {
-            lines.push(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" }));
+    // Whether try_files was run against the filesystem; it is not when its directory is not here.
+    let mut tried = false;
+    'search: loop {
+        while let (Some(l), false) = (location, ended) {
+            let limited = crate::http::limited(&l.level, &to);
+            if let Some((_, _, w)) = &l.level.limit_except {
+                lines.push(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" }));
+            }
+            let taken = limited.unwrap_or(&l.level);
+            let mut s = Script::new(taken, true);
+            let stop = crate::http::script(&mut to, &taken.script, &mut s);
+            lines.extend(s.said.take().unwrap_or_default());
+            level = Some(s.level);
+            moved |= s.moved;
+            ended = !matches!(stop, Stop::No | Stop::Yes);
+            if ended || !s.changed { break }
+            cycles += 1;
+            if cycles > 10 { lines.push("rewrite cycles status=500".into()); ended = true; break }
+            location = crate::http::relocated(server, &to).map(|i| &server.locations[i]);
+            lines.push(location_line(location));
+            level = None;
         }
-        let taken = limited.unwrap_or(&l.level);
-        let mut s = Script::new(taken, true);
-        let stop = crate::http::script(&mut to, &taken.script, &mut s);
-        lines.extend(s.said.take().unwrap_or_default());
-        level = Some(s.level);
-        moved |= s.moved;
-        ended = !matches!(stop, Stop::No | Stop::Yes);
-        if ended || !s.changed { break }
+        // try_files runs after the access phase, with serving's own `http::tried_file`; a fallback URI
+        // searches the location again, as serving's internal redirect does.
+        let Some(lv) = level.filter(|_| !ended) else { break };
+        let Some(tf) = lv.try_files.as_deref() else { break };
+        if access_line(lv).is_some_and(|a| a.ends_with("status=403")) { break }
+        if !crate::http::try_files_dir(lv, &to).is_dir() {
+            lines.push(format!("try_files {} unevaluated {}", tf.at, tf.written));
+            break
+        }
+        tried = true;
+        let head = format!("try_files {} {} ->", tf.at, tf.written);
+        let target = if let Some((name, path)) = crate::http::tried_file(tf, lv, &to) {
+            lines.push(format!("{head} {name} (file {})", path.display()));
+            to.to_mut().uri = name;
+            // A directory found is served by the index module when the location passes nowhere.
+            let passes = lv.proxy.is_some() || lv.skipped_here("fastcgi_pass").next().is_some();
+            match crate::http::index_target(lv, &to, &path).filter(|_| to.uri.ends_with('/') && !passes) {
+                Some(target) => { lines.push(format!("index -> {target}")); target }
+                None => break,
+            }
+        } else {
+            match &tf.fallback {
+                Fallback::Status(code) => { lines.push(format!("{head} ={code} (fallback)")); ended = true; break }
+                Fallback::Uri(t) => { let target = t.render(&to, &Sent::default()); lines.push(format!("{head} {target} (fallback)")); target }
+            }
+        };
         cycles += 1;
         if cycles > 10 { lines.push("rewrite cycles status=500".into()); ended = true; break }
-        location = crate::http::relocated(server, &to).map(|i| &server.locations[i]);
+        to.set_internal();
+        location = match server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == target) {
+            Some(named) => Some(named),
+            None => {
+                to.to_mut().redirect(target.split('?').next().unwrap_or_default().to_string(), target.clone());
+                crate::http::relocated(server, &to).map(|i| &server.locations[i])
+            }
+        };
         lines.push(location_line(location));
-        level = None;
+        (level, tried) = (None, false);
+        if location.is_none() { break 'search }
     }
     let r = &*to;
     let access = level.filter(|_| !ended).and_then(access_line);
     let denied = ended || access.as_ref().is_some_and(|a| a.ends_with("status=403"));
     lines.extend(access);
     if !denied {
-        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(l, level, r, moved)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(l, level, r, moved, tried)));
         lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(level, r)));
     }
     lines.extend(header_lines(level.unwrap_or(&server.level), r));
@@ -265,7 +324,7 @@ fn access_line(level: &Level) -> Option<String> {
 
 /// The lines of where the location's proxy_pass sends `r` and the URI it sends, as serving builds
 /// them with `http::upstream_uri`.
-fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: bool) -> Vec<String> {
+fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: bool, tried: bool) -> Vec<String> {
     let (Some(p), Some(w)) = (&level.proxy, &level.proxy_pass) else { return Vec::new() };
     if p.url.as_ref().is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
         let mut lines = vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
@@ -283,8 +342,8 @@ fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: boo
         None => w.value.strip_suffix(p.uri.as_deref().unwrap_or_default()).unwrap_or(&w.value).to_string(),
         Some(_) => format!("http://{host}"),
     };
-    // try_files, which asks the filesystem, can change the URI.
-    let uri = if level.try_files.is_some() { "unevaluated".to_string() } else { uri };
+    // try_files, which asks the filesystem, can change the URI; it is not run when its directory is not here.
+    let uri = if level.try_files.is_some() && !tried { "unevaluated".to_string() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
     lines.extend(proxy_header_lines(level, r, Some(host)));
     lines
@@ -618,6 +677,37 @@ mod tests {
             format!("fastcgi_param {f}:3 REQUEST_METHOD: GET"),
             format!("fastcgi_param {f}:4 REMOTE_ADDR: 127.0.0.1"),
         ]);
+    }
+
+    #[test]
+    fn runs_try_files_against_the_filesystem() {
+        let dir = std::env::temp_dir().join(format!("twinx-explain-try-files-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("x.html"), "x").unwrap();
+        std::fs::write(dir.join("index.html"), "i").unwrap();
+        let conf = format!("root {};\nlocation / {{\ntry_files $uri $uri/ /index.php?$args;\n}}\nlocation ~ \\.php$ {{\nfastcgi_param Q $query_string;\nfastcgi_param U $uri;\nfastcgi_pass 127.0.0.1:9000;\n}}\nlocation /s/ {{\ntry_files $uri =404;\n}}", dir.display());
+        let run = |conf: &str, url: &str| {
+            let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
+            let (config, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()));
+            explain(&config.unwrap(), &ask(&["GET".to_string(), url.to_string()]).unwrap()).unwrap()[1..].to_vec()
+        };
+        let tf = "try_files t:6 $uri $uri/ /index.php?$args ->";
+        let fallback = run(&conf, "http://a:8080/blog/post?x=1");
+        let file = run(&conf, "http://a:8080/x.html");
+        let directory = run(&conf, "http://a:8080/d");
+        let index = run(&conf, "http://a:8080/");
+        let status = run(&conf, "http://a:8080/s/none");
+        let away = run(&conf.replace(&dir.display().to_string(), "/twinx-no-such-dir"), "http://a:8080/x.html");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(fallback, ["location t:5 /".to_string(), format!("{tf} /index.php?x=1 (fallback)"), "location t:8 ~ \\.php$".into(),
+            "fastcgi t:11 127.0.0.1:9000".into(), "fastcgi_param t:9 Q: x=1".into(), "fastcgi_param t:10 U: /index.php".into()]);
+        assert_eq!(file, ["location t:5 /".to_string(), format!("{tf} /x.html (file {}/x.html)", dir.display())]);
+        assert_eq!(directory, ["location t:5 /".to_string(), format!("{tf} /d (file {}/d)", dir.display())]);
+        // a directory goes on to its index file, which searches the location again
+        assert_eq!(index, ["location t:5 /".to_string(), format!("{tf} / (file {}/)", dir.display()), "index -> /index.html".into(),
+            "location t:5 /".into(), format!("{tf} /index.html (file {}/index.html)", dir.display())]);
+        assert_eq!(status, ["location t:13 /s/", "try_files t:14 $uri =404 -> =404 (fallback)"]);
+        assert_eq!(away, ["location t:5 /", "try_files t:6 unevaluated $uri $uri/ /index.php?$args"]);
     }
 
     #[test]

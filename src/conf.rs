@@ -649,6 +649,9 @@ pub struct Level {
 pub struct TryFiles {
     pub files: Vec<(Template, bool)>,
     pub fallback: Fallback,
+    /// Where the directive is and its arguments as written, for explain.
+    pub at: String,
+    pub written: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1571,7 +1574,7 @@ impl Builder<'_> {
                     level.alias_vars = d.args[0].contains('$').then(|| Template::parse(&path.to_string_lossy())).transpose().map_err(at)?;
                     level.alias = Some(path);
                 }
-                "try_files" => level.try_files = Some(Arc::new(try_files(&d.args).map_err(at)?)),
+                "try_files" => level.try_files = Some(Arc::new(TryFiles { at: d.at.clone(), written: d.args.join(" "), ..try_files(&d.args).map_err(at)? })),
                 "absolute_redirect" => level.absolute_redirect = flag(d).map_err(at)?,
                 "internal" => level.internal = true,
                 "server_tokens" => level.server_tokens = d.args[0] == "build" || flag(d).map_err(|_| at(format!("invalid value \"{}\" in \"server_tokens\" directive, it must be \"on\", \"off\" or \"build\"", d.args[0])))?,
@@ -2281,7 +2284,7 @@ fn try_files(args: &[String]) -> Result<TryFiles, String> {
         Some(code) => Fallback::Status(code.parse().ok().filter(|c| *c <= 999).ok_or_else(|| format!("invalid code \"{last}\""))?),
         None => Fallback::Uri(Template::parse(last)?),
     };
-    Ok(TryFiles { files: files.collect::<Result<_, _>>()?, fallback })
+    Ok(TryFiles { files: files.collect::<Result<_, _>>()?, fallback, at: String::new(), written: String::new() })
 }
 
 fn location(args: &[String]) -> Result<(Match, String), String> {
