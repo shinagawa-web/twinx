@@ -70,6 +70,7 @@ pub struct Server {
     pub ssl: Vec<SocketAddr>,
     pub verify: u8,
     pub pass_client_cert: bool,
+    pub max_errors: u32,
     pub timeout: Duration,
     pub proxy_timeout: Duration,
     pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
@@ -91,7 +92,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, auth, replies }
+        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, auth, replies }
     }
 }
 
@@ -146,7 +147,7 @@ fn replies(protocol: Protocol, name: &str, caps: &[String], auth: u8) -> Replies
 }
 
 #[derive(Debug, PartialEq)]
-enum Next { Stay, Quit, Tls }
+enum Next { Stay, Quit, Tls, Invalid }
 
 struct Session<'a> {
     server: &'a Server,
@@ -189,7 +190,8 @@ impl Session<'_> {
             "NOOP" => (b"", Next::Stay),
             "LOGOUT" => (b"* BYE\r\n", Next::Quit),
             "STARTTLS" if self.starttls() => (b"", Next::Tls),
-            _ => return ([tag, b"BAD invalid command\r\n"].concat(), Next::Stay),
+            "STARTTLS" => return ([tag, b"BAD invalid command\r\n"].concat(), Next::Stay),
+            _ => return ([tag, b"BAD invalid command\r\n"].concat(), Next::Invalid),
         };
         ([text, tag, b"OK completed\r\n"].concat(), next)
     }
@@ -201,7 +203,8 @@ impl Session<'_> {
             "NOOP" => (b"+OK\r\n".to_vec(), Next::Stay),
             "QUIT" => (b"+OK\r\n".to_vec(), Next::Quit),
             "STLS" if self.starttls() => (b"+OK\r\n".to_vec(), Next::Tls),
-            _ => (b"-ERR invalid command\r\n".to_vec(), Next::Stay),
+            "STLS" => (b"-ERR invalid command\r\n".to_vec(), Next::Stay),
+            _ => (b"-ERR invalid command\r\n".to_vec(), Next::Invalid),
         }
     }
 
@@ -216,7 +219,8 @@ impl Session<'_> {
             "NOOP" | "RSET" => (b"250 2.0.0 OK\r\n".to_vec(), Next::Stay),
             "QUIT" => (b"221 2.0.0 Bye\r\n".to_vec(), Next::Quit),
             "STARTTLS" if self.starttls() => (b"220 2.0.0 Start TLS\r\n".to_vec(), Next::Tls),
-            _ => (b"500 5.5.1 Invalid command\r\n".to_vec(), Next::Stay),
+            "STARTTLS" => (b"500 5.5.1 Invalid command\r\n".to_vec(), Next::Stay),
+            _ => (b"500 5.5.1 Invalid command\r\n".to_vec(), Next::Invalid),
         }
     }
 }
@@ -566,8 +570,15 @@ async fn proxy(server: &Server, mut client: Io, mut up: Io) {
 
 const INTERNAL: &[u8] = b"* BAD internal server error\r\n";
 
+fn too_many(server: &Server, errors: &mut u32) -> bool {
+    *errors += 1;
+    let over = *errors >= server.max_errors;
+    if over { info(server, "client sent too many invalid commands") }
+    over
+}
+
 async fn imap(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &dyn Fn(&str)) -> Result<(), Closed> {
-    let mut attempt = 0;
+    let (mut attempt, mut errors) = (0, 0);
     loop {
         let words = imap_words(&mut io).await?;
         let tag = words.first().filter(|t| !t.is_empty()).map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
@@ -583,7 +594,8 @@ async fn imap(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &d
                 io.send(&reply).await?;
                 match next {
                     Next::Stay => continue,
-                    Next::Quit => { let _ = io.stream.shutdown().await; return Ok(()) }
+                    Next::Invalid if !too_many(server, &mut errors) => continue,
+                    Next::Quit | Next::Invalid => { let _ = io.stream.shutdown().await; return Ok(()) }
                     Next::Tls => { io = io.secure(server).await?; continue }
                 }
             }
@@ -613,13 +625,15 @@ async fn imap(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &d
 }
 
 async fn lines(server: &Server, mut io: Io) -> Result<(), Closed> {
+    let mut errors = 0;
     loop {
         let line = io.line().await?;
         let (reply, next) = Session { server, tls: io.ssl.is_some() }.command(&line);
         io.send(&reply).await?;
         match next {
             Next::Stay => {}
-            Next::Quit => { let _ = io.stream.shutdown().await; return Ok(()) }
+            Next::Invalid if !too_many(server, &mut errors) => {}
+            Next::Quit | Next::Invalid => { let _ = io.stream.shutdown().await; return Ok(()) }
             Next::Tls => io = io.secure(server).await?,
         }
     }
@@ -781,5 +795,16 @@ mod tests {
         assert!(ssl_headers(&s, Some(&signed)).contains("Auth-SSL-Verify: SUCCESS\r\nAuth-SSL-Subject: CN=a%20b\r\n"));
         assert_eq!(cert_reply(Protocol::Imap, true), b"* BYE No required SSL certificate\r\n");
         assert_eq!(cert_reply(Protocol::Smtp, false), b"421 4.7.1 SSL certificate error\r\n");
+    }
+
+    #[test]
+    fn only_commands_unknown_to_the_parser_count_as_errors() {
+        let next = |p, line: &str| Session { server: &server(p, &[], PLAIN, Starttls::Off), tls: false }.command(line.as_bytes()).1;
+        assert_eq!([next(Protocol::Imap, "a FOO"), next(Protocol::Pop3, "FOO"), next(Protocol::Smtp, "FOO")], [Next::Invalid, Next::Invalid, Next::Invalid]);
+        assert_eq!([next(Protocol::Imap, "a STARTTLS"), next(Protocol::Pop3, "STLS"), next(Protocol::Smtp, "HELO")], [Next::Stay, Next::Stay, Next::Stay]);
+        let mut s = server(Protocol::Smtp, &[], PLAIN, Starttls::Off);
+        s.max_errors = 2;
+        let mut errors = 0;
+        assert_eq!([too_many(&s, &mut errors), too_many(&s, &mut errors)], [false, true]);
     }
 }
