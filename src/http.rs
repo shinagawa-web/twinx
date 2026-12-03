@@ -1144,7 +1144,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
     if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
-    let denied = match auth_basic(level, &to) { Some(resp) => Some(resp), None => Box::pin(auth_request(server, level, &mut to)).await };
+    let denied = access(server, level, &mut to).await;
     if let Some(resp) = denied {
         if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
         return (resp, level, owned(to));
@@ -1218,6 +1218,31 @@ async fn delayed(delay: Duration, client: Option<&Stream>) -> bool {
     }
 }
 
+async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
+    let mut kept: Option<Box<Response>> = None;
+    for step in 0..3 {
+        let (on, resp) = match step {
+            0 => (!level.access.is_empty(), access_rules(level, to)),
+            1 => (level.auth_basic.as_ref().is_some_and(|t| t.render(to, &Sent::default()) != "off") && level.auth_basic_user_file.is_some(), auth_basic(level, to)),
+            _ => (level.auth_request.is_some(), Box::pin(auth_request(server, level, to)).await),
+        };
+        match resp {
+            None if on && level.satisfy_any => return None,
+            Some(resp) if !level.satisfy_any || !matches!(resp.status, 401 | 403) => return Some(resp),
+            Some(resp) if kept.as_ref().is_none_or(|k| k.status != 401) => kept = Some(resp),
+            _ => {}
+        }
+    }
+    kept
+}
+
+fn access_rules(level: &Level, r: &Request) -> Option<Box<Response>> {
+    let ip = crate::geo::mapped(r.peer.ip());
+    if level.access.iter().find(|(net, _)| net.is_none_or(|n| n.holds(ip))).is_none_or(|(_, allow)| *allow) { return None }
+    if !level.satisfy_any { error_log(level, r, "access forbidden by rule"); }
+    Some(Box::new(special(403)))
+}
+
 fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
     let realm = level.auth_basic.as_ref()?.render(r, &Sent::default());
     let (file, prefix) = level.auth_basic_user_file.as_ref()?;
@@ -1251,6 +1276,7 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
     let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), ..Default::default() };
+    shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
         method: "GET".into(), uri: uri.clone(), target: uri.clone(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
         upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..(**to).clone()
@@ -7144,6 +7170,22 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(answer("/d").0, 404);
         assert_eq!(s.locations[1].level.auth_request.as_deref(), Some("@n"));
         assert!(s.locations[3].level.auth_request.is_none());
+    }
+
+    #[test]
+    fn access_rules_and_satisfy() {
+        let text = "http { server { location /a { deny 127.0.0.2; allow 127.0.0.0/8; deny all; } location /b { deny all; } location /c { allow ::1; deny all; } \
+                    location /d { satisfy any; deny all; auth_request /x/401; } location /e { satisfy any; deny all; auth_request /x/204; } \
+                    location /f { satisfy all; allow all; auth_request /x/403; } location /g { satisfy any; auth_request /x/500; } \
+                    location /h { satisfy any; auth_basic off; auth_basic_user_file /dev/null; deny all; } location = /x/401 { return 401; } location = /x/403 { return 403; } \
+                    location = /x/204 { return 204; } location = /x/500 { return 500; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let status = |target: &str| { let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n")); block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status };
+        assert_eq!(["/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h"].map(status), [404, 403, 403, 401, 404, 403, 500, 403]);
+        assert!(s.locations[3].level.satisfy_any && !s.locations[5].level.satisfy_any);
+        assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { allow 1.2.3; }"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid parameter \"1.2.3\""));
+        assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { satisfy some; }"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid value \"some\" in \"satisfy\" directive"));
     }
 
     #[test]
