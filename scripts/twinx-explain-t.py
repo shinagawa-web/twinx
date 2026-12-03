@@ -28,7 +28,14 @@ block, tagged "iN" by a comment on its line, proxies to the recording server
 through the upstream named iN, and the location itself through the one named
 "none"; the recording server answers with the Host header it got, which is
 the upstream's name, against the tag on the line of the last "if" line of
-"twinx explain", or "none" when there is none. A value twinx marks
+"twinx explain", or "none" when there is none. The limit_except cases send
+the method the case gives; each limit_except block, tagged "eN", proxies
+through the upstream named eN, and its location through "none", and the
+recording server adds the header "X-U" with the Host it got, which a HEAD
+answer has too. The column is that name, or "403" when the answer is 403,
+against the tag on the "limit_except" line when it says "applies", "none"
+when it says "not applied", or "403" when an "access status=403" line follows.
+A value twinx marks
 "unevaluated" is a miss.
 
 COLUMNS lists the columns. Adding one means naming it there, giving cases its
@@ -44,7 +51,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_explain.t"
 
-COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi", "if"]
+COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi", "if", "limit_except"]
 
 # Lines that open a server or a location; each gets the next tag.
 OPENS = re.compile(r"^\s*(server|location)\b.*\{\s*$")
@@ -387,6 +394,49 @@ IFS = r"""
     }
 """
 
+# Port 8082 answers with the Host header it got, as the header X-U too, so that
+# a HEAD answer shows it. Each limit_except block is tagged by hand.
+LIMITS = r"""
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
+            return 200 "H:$http_host";
+        }
+    }
+"""
+
 
 def sl(name, conf, port, host, uri, server, location):
     return (name, conf, port, host, uri, {"server": server, "location": location})
@@ -408,12 +458,17 @@ def fi(name, uri, host, taken):
     return (name, IFS, 8080, host, uri, {"if": taken})
 
 
+def le(name, method, uri, taken):
+    return (name, LIMITS, 8080, "a.example", uri, {"limit_except": taken}, method)
+
+
 def fc(name, uri, params):
     return (name, FASTCGI, 8080, "a.example", uri, {"fastcgi": "|".join(sorted(params))})
 
 
 # Each: a name, a configuration, the port (8080 or 8081), the Host header, the
-# URI, and the expected value of the columns it is about. "none" is no location;
+# URI, the expected value of the columns it is about, and the method when it is
+# not GET. "none" is no location;
 # headers are "NAME: VALUE" sorted and joined with "; ".
 CASES = [sl(*c) for c in [
     ("server: exact name", SERVERS, 8080, "a.example", "/", "s1", "l1"),
@@ -491,6 +546,15 @@ CASES = [sl(*c) for c in [
     fi("if: first of two", "/two/?a=1", "a.example", "i6"),
     fi("if: both of two, the last", "/two/?a=1&b=1", "a.example", "i7"),
     fi("if: none of two", "/two/?a=0", "a.example", "none"),
+] + [
+    le("limit_except: GET listed, GET", "GET", "/get/", "none"),
+    le("limit_except: GET listed, HEAD", "HEAD", "/get/", "none"),
+    le("limit_except: GET listed, POST", "POST", "/get/", "e1"),
+    le("limit_except: GET listed, DELETE", "DELETE", "/get/", "e1"),
+    le("limit_except: GET POST listed, POST", "POST", "/getpost/", "none"),
+    le("limit_except: GET POST listed, PUT", "PUT", "/getpost/", "e2"),
+    le("limit_except: deny all, GET", "GET", "/deny/", "none"),
+    le("limit_except: deny all, POST", "POST", "/deny/", "403"),
 ]
 
 
@@ -518,10 +582,11 @@ def perl_string(s):
 
 def cases_perl():
     out = []
-    for name, conf, port, host, uri, expected in CASES:
+    for name, conf, port, host, uri, expected, *method in CASES:
         assert expected and set(expected) <= set(COLUMNS)
+        method = method[0] if method else "GET"
         conf = tagged(conf) if "server" in expected else conf.strip("\n") + "\n"
-        out.append("\t[" + ", ".join(perl_string(v) for v in (name, str(port), host, uri)) + ", {"
+        out.append("\t[" + ", ".join(perl_string(v) for v in (name, str(port), host, uri, method)) + ", {"
                    + ", ".join(f"{c} => {perl_string(v)}" for c, v in expected.items()) + "},\n"
                    + "\t\t<<'END'],\n" + conf + "END\n")
     return "".join(out)
@@ -540,7 +605,9 @@ HEAD = r"""#!/usr/bin/perl
 # recording server on port 8082 got with explain's "uri" line; the fastcgi
 # cases compare the params a FastCGI responder on port 8083 got with explain's
 # "fastcgi_param" lines; the if cases compare the upstream an if block proxies
-# through with explain's last "if" line. Both are
+# through with explain's last "if" line; the limit_except cases compare the
+# upstream a limit_except block proxies through, or a 403, with explain's
+# "limit_except" and "access" lines. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -568,7 +635,7 @@ select STDOUT; $| = 1;
 
 BODY = r"""
 my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
-	->plan(eval { my $n = 0; $n += keys %{$_->[4]} for @cases; $n });
+	->plan(eval { my $n = 0; $n += keys %{$_->[5]} for @cases; $n });
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
@@ -593,15 +660,15 @@ my %all = map { $_ => 0 } @columns;
 my %unevaluated = map { $_ => 0 } @columns;
 
 for my $case (@cases) {
-	my ($name, $port, $host, $uri, $expected, $conf) = @$case;
+	my ($name, $port, $host, $uri, $method, $expected, $conf) = @$case;
 	$t->stop() unless $twinx;
 	$t->write_file_expand('nginx.conf', conf($conf));
 	my %got;
 	if ($twinx) {
-		%got = twinx_explain($t, $port, $host, $uri);
+		%got = twinx_explain($t, $port, $host, $uri, $method);
 	} else {
 		eval { $t->run(); };
-		%got = nginx_answer($port, $host, $uri);
+		%got = nginx_answer($port, $host, $uri, $method);
 	}
 	for my $c (grep { exists $expected->{$_} } @columns) {
 		(my $want = $expected->{$c}) =~ s/%%PORT_(\d+)%%/port($1)/ge;
@@ -642,16 +709,19 @@ END
 # READERS: each column's value on nginx, from the answer to the request
 
 sub nginx_answer {
-	my ($port, $host, $uri) = @_;
+	my ($port, $host, $uri, $method) = @_;
+	my $length = $method =~ /^(GET|HEAD)$/ ? '' : "Content-Length: 0\n";
 	my $r = http(<<"EOF", PeerAddr => '127.0.0.1:' . port($port));
-GET $uri HTTP/1.0
+$method $uri HTTP/1.0
 Host: $host
-
+$length
 EOF
 	return map { $_ => 'no answer' } @columns
 		unless defined $r && $r =~ /^(.*?)\x0d\x0a\x0d\x0a(.*)$/s;
 	my ($head, $body) = ($1, $2);
 	my ($server) = $head =~ /^X-S: (\S+)/mi;
+	my ($status) = $head =~ m!^HTTP/\S+ (\d+)!;
+	my ($upstream) = $head =~ /^X-U: (\S+)/mi;
 	my @headers = $head =~ /^(X-[^:]+: .*?)\x0d?$/mg;
 	return (
 		server => $server // 'none',
@@ -661,6 +731,7 @@ EOF
 		proxy_headers => $body =~ /^(X-A=.*)$/s ? $1 : 'none',
 		fastcgi => $body =~ /^F:(.*)$/s ? $1 : 'none',
 		if => $body =~ /^H:(.*)$/s ? $1 : 'no answer',
+		limit_except => ($status // '') eq '403' ? '403' : $upstream // 'no answer',
 	);
 }
 
@@ -718,10 +789,10 @@ sub fastcgi_read {
 # line each of its lines names
 
 sub twinx_explain {
-	my ($t, $port, $host, $uri) = @_;
+	my ($t, $port, $host, $uri, $method) = @_;
 	my $d = $t->testdir();
 	my $url = 'http://127.0.0.1:' . port($port) . $uri;
-	my $out = `cd $d && $Test::Nginx::NGINX explain $d/nginx.conf GET '$url' -H 'Host: $host' 2>&1`;
+	my $out = `cd $d && $Test::Nginx::NGINX explain $d/nginx.conf $method '$url' -H 'Host: $host' 2>&1`;
 	my @lines = split /\n/, $t->read_file('nginx.conf');
 	my %got = map { $_ => "explain: $out" } @columns;
 	for my $c (qw/server location/) {
@@ -741,6 +812,7 @@ sub twinx_explain {
 		$got{proxy_headers} = proxy_headers($out);
 		$got{fastcgi} = fastcgi_params($out);
 		$got{if} = if_taken($out, @lines);
+		$got{limit_except} = limit_taken($out, @lines);
 	}
 	return %got;
 }
@@ -770,6 +842,28 @@ sub if_taken {
 	}
 	my ($upstream) = $out =~ m!^upstream \S+ http://(\S+)$!m;
 	return "if $taken, upstream " . ($upstream // 'none')
+		unless ($upstream // '') eq $taken;
+	return $taken;
+}
+
+# The tag on the "limit_except" line when it applies, or "none", or "403" when
+# allow and deny answer 403; the "upstream" line must name the upstream of
+# that tag, and there is none after a 403
+
+sub limit_taken {
+	my ($out, @lines) = @_;
+	my ($at, $applies) = $out =~ /^limit_except \S*:(\d+) \(.*\) (applies|not applied)$/m
+		or return 'no limit_except line';
+	my ($upstream) = $out =~ m!^upstream \S+ http://(\S+)$!m;
+	if ($out =~ /^access (.*)$/m) {
+		return $1 eq 'status=403' && !defined $upstream ? '403' : "access $1";
+	}
+	my $taken = 'none';
+	if ($applies eq 'applies') {
+		my $line = $lines[$at - 1] // '';
+		$taken = $line =~ /# (\w+)$/ ? $1 : "line $at has no tag";
+	}
+	return "limit_except $taken, upstream " . ($upstream // 'none')
 		unless ($upstream // '') eq $taken;
 	return $taken;
 }
