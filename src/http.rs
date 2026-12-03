@@ -449,7 +449,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false });
                 Ok(())
             }
-            Ok(None) if level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_http_11 && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
+            Ok(None) if (level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_http_11 || level.fastcgi.is_some() && !level.fastcgi_request_buffering && origin.is_none()) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 r.body = decode_chunked(&buf, level.max_body).unwrap_or_default().0;
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some((std::mem::take(&mut buf), r.body.len())), rest: Vec::new(), cut: false });
                 Ok(())
@@ -1385,8 +1385,21 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 
 const CACHE_HIDDEN: [&str; 6] = ["HTTP_IF_MODIFIED_SINCE", "HTTP_IF_UNMODIFIED_SINCE", "HTTP_IF_NONE_MATCH", "HTTP_IF_MATCH", "HTTP_RANGE", "HTTP_IF_RANGE"];
 
-async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream) -> std::io::Result<()> {
+async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream, max: u64) -> std::io::Result<()> {
     let mut buf = vec![0u8; 16384];
+    if let Some((raw, sent)) = &mut u.chunked {
+        loop {
+            let (data, used) = decode_chunked(raw, max).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+            let mut out = Vec::new();
+            crate::fastcgi::stdin(&data[*sent..], used.is_some(), &mut out);
+            *sent = data.len();
+            tokio::io::AsyncWriteExt::write_all(to, &out).await?;
+            if let Some(used) = used { u.rest = raw.split_off(used); u.chunked = None; return Ok(()) }
+            let got = client.read(&mut buf).await?;
+            if got == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()) }
+            raw.extend_from_slice(&buf[..got]);
+        }
+    }
     while u.left > 0 {
         let got = client.read(&mut buf[..u.left.min(16384) as usize]).await?;
         if got == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()) }
@@ -1441,7 +1454,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
         let (mut buf, mut out, mut chunk, mut caught) = (Vec::new(), Vec::new(), vec![0; 16384], false);
         let read = async {
             tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req).await?;
-            if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), client.as_deref_mut()) { stream_stdin(u, c, &mut s.stream).await? }
+            if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), client.as_deref_mut()) { stream_stdin(u, c, &mut s.stream, level.max_body).await? }
             loop {
                 while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
                     if kind == crate::fastcgi::STDOUT { out.extend_from_slice(&buf[content.clone()]); }
@@ -7588,6 +7601,24 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(sent[2].contains("Content-Length: 3\r\n") && sent[2].ends_with("\r\n\r\n"), "{sent:?}");
         assert!(sent[0].contains("Content-Length: 3\r\n") && sent[0].ends_with("\r\n\r\nb=1"), "{sent:?}");
         assert!(sent[1].contains("Content-Length: 7\r\n") && !sent[1].contains("Content-Length: 3") && sent[1].ends_with("\r\n\r\nxyz"), "{sent:?}");
+    }
+
+    #[test]
+    fn streams_chunked_bodies_to_fastcgi_stdin() {
+        block_on(async {
+            let ((mut client, mut out), (mut to, mut up)) = (pair().await, pair().await);
+            out.write_all(b"c\r\n3\r\nabc\r\n0\r\n\r\nNEXT").await.unwrap();
+            let mut u = Unread { left: 0, chunked: Some((b"2\r\nxy\r\n2\r\nz".to_vec(), 3)), rest: Vec::new(), cut: false };
+            stream_stdin(&mut u, &mut client, &mut to, 100).await.unwrap();
+            drop(to);
+            let mut got = Vec::new();
+            up.read_to_end(&mut got).await.unwrap();
+            let mut want = Vec::new();
+            crate::fastcgi::stdin(b"cabc", true, &mut want);
+            assert_eq!((got, u.rest.as_slice(), u.chunked.is_none()), (want, &b"NEXT"[..], true));
+            let mut u = Unread { left: 0, chunked: Some((b"zz\r\n".to_vec(), 0)), rest: Vec::new(), cut: false };
+            assert!(stream_stdin(&mut u, &mut client, &mut pair().await.0, 100).await.is_err());
+        });
     }
 
     #[test]
