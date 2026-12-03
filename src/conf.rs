@@ -72,6 +72,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_trusted_certificate", MSM, 1, 1, false),
     ("auth_http_pass_client_cert", MSM, 1, 1, false),
     ("max_errors", MSM, 1, 1, false),
+    ("proxy_protocol", MSM, 1, 1, false),
+    ("proxy_smtp_auth", MSM, 1, 1, false),
+    ("xclient", MSM, 1, 1, false),
+    ("auth_http_header", MSM, 2, 2, false),
+    ("set_real_ip_from", MSM, 1, 1, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -369,7 +374,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 ];
 
 const REPEATED: &[&str] = &[
-    "error_log", "index", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
+    "error_log", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
@@ -926,11 +931,16 @@ struct MailLevel {
     proxy_timeout: Duration,
     pass_error_message: bool,
     error_log: Option<Vec<(Arc<crate::log::Log>, usize)>>,
+    proxy_protocol: bool,
+    smtp_auth: bool,
+    xclient: bool,
+    auth_http_headers: Option<String>,
+    real_ip_from: Option<Vec<crate::geo::Net>>,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None }
     }
 }
 
@@ -1406,10 +1416,10 @@ impl Builder<'_> {
             let l = self.mail_level(inner, MSRV, top.clone())?;
             let mut listen = Vec::new();
             let mut guessed = None;
-            let (mut ssl, mut ssl_at) = (Vec::new(), None);
+            let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
             for e in inner.iter().filter(|e| e.name == "listen") {
-                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind" && *p != "ssl") {
-                    let known = ["ssl", "proxy_protocol", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "multipath"].iter().any(|k| p.starts_with(k));
+                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "ssl", "proxy_protocol"].contains(&p.as_str())) {
+                    let known = ["ipv6only=on", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "multipath"].iter().any(|k| p.starts_with(k));
                     return Err(if known { format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx in {}", e.at) } else { format!("invalid parameter \"{p}\" in {}", e.at) });
                 }
                 let addr = listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
@@ -1417,6 +1427,7 @@ impl Builder<'_> {
                 seen.push(addr);
                 listen.push(addr);
                 if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
+                if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
                 if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
             }
             if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
@@ -1430,6 +1441,9 @@ impl Builder<'_> {
             server.proxy_timeout = l.proxy_timeout;
             server.pass_error_message = l.pass_error_message;
             server.max_errors = l.max_errors;
+            (server.proxy_protocol, server.send_proxy_protocol, server.smtp_auth, server.xclient) = (proxy_protocol, l.proxy_protocol, l.smtp_auth, l.xclient);
+            server.auth_http_headers = l.auth_http_headers.clone().unwrap_or_default();
+            server.real_ip_from = l.real_ip_from.clone().unwrap_or_default();
             if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
                 server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
             }
@@ -1457,7 +1471,7 @@ impl Builder<'_> {
 
     fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
         use crate::mail::{Protocol, Starttls};
-        let (mut caps_set, mut certs_set, mut logs_set) = ([false; 3], [false; 2], false);
+        let (mut caps_set, mut certs_set, mut logs_set, mut headers_set, mut real_set) = ([false; 3], [false; 2], false, false, false);
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
@@ -1506,6 +1520,17 @@ impl Builder<'_> {
                 "ssl_trusted_certificate" => l.trusted_certificate = Some(self.path(&d.args[0])),
                 "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
                 "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                "proxy_protocol" => l.proxy_protocol = flag(d).map_err(at)?,
+                "proxy_smtp_auth" => l.smtp_auth = flag(d).map_err(at)?,
+                "xclient" => l.xclient = flag(d).map_err(at)?,
+                "auth_http_header" => {
+                    if !headers_set { l.auth_http_headers = Some(String::new()); headers_set = true; }
+                    l.auth_http_headers.get_or_insert_default().push_str(&format!("{}: {}\r\n", d.args[0], d.args[1]));
+                }
+                "set_real_ip_from" => {
+                    if !real_set { l.real_ip_from = Some(Vec::new()); real_set = true; }
+                    l.real_ip_from.get_or_insert_default().extend(real_ip_from(&d.args[0]).map_err(at)?);
+                }
                 _ => {}
             }
         }
@@ -5035,7 +5060,7 @@ mod tests {
         assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
-        assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; auth_http_header X-A 1; } }").unwrap_err(), not_implemented("auth_http_header"));
+        assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; smtp_greeting_delay 1s; } }").unwrap_err(), not_implemented("smtp_greeting_delay"));
         assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
@@ -5216,6 +5241,12 @@ mod tests {
         assert_eq!(built.mail.iter().map(|s| s.protocol).collect::<Vec<_>>(), [crate::mail::Protocol::Smtp, crate::mail::Protocol::Imap]);
         let built = build_text("mail { auth_http 127.0.0.1:80; proxy_timeout 15s; server { listen 127.0.0.1:25; error_log stderr info; error_log stderr debug; } server { listen 127.0.0.1:110; proxy_timeout 1s; } }").unwrap();
         assert_eq!(built.mail.iter().map(|s| (s.error_log.iter().map(|l| l.1).collect::<Vec<_>>(), s.proxy_timeout.as_secs())).collect::<Vec<_>>(), [(vec![1, 0], 15), (vec![], 1)]);
+        let built = build_text("mail { auth_http 127.0.0.1:80; proxy_protocol on; proxy_smtp_auth on; auth_http_header X-A 1; set_real_ip_from 127.0.0.1; server { listen 127.0.0.1:25 proxy_protocol; } server { listen 127.0.0.1:26; protocol smtp; xclient off; auth_http_header X-B 2; auth_http_header X-C 3; set_real_ip_from 10.0.0.0/8; } }").unwrap();
+        let (a, b) = (&built.mail[0], &built.mail[1]);
+        assert_eq!((a.proxy_protocol.len(), b.proxy_protocol.len(), a.send_proxy_protocol, a.smtp_auth, a.xclient, b.xclient), (1, 0, true, true, true, false));
+        assert_eq!((a.auth_http_headers.as_str(), b.auth_http_headers.as_str()), ("X-A: 1\r\n", "X-B: 2\r\nX-C: 3\r\n"));
+        assert_eq!((a.real_ip_from.len(), b.real_ip_from.len()), (1, 1));
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; proxy_smtp_auth maybe; }"), "invalid value \"maybe\" in \"proxy_smtp_auth\" directive, it must be \"on\" or \"off\" in t.conf:1");
     }
 
     #[test]
