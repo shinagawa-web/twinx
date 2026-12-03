@@ -1468,7 +1468,7 @@ async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Respon
     load(r, level, resp);
     let mut body = before;
     body.extend_from_slice(resp.bytes());
-    if !level.addition[1].is_empty() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &mut crate::ssi::Vars::new()).await); }
+    if !level.addition[1].is_empty() && resp.cut.is_none() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &mut crate::ssi::Vars::new()).await); }
     (resp.body, resp.cached) = (body, None);
 }
 
@@ -1651,16 +1651,24 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
     // Content-Length is the body's own, sent once as for any answer.
     let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
-    let (status, body) = (crate::fastcgi::status(&headers), out.split_off(at));
+    let (status, mut body) = (crate::fastcgi::status(&headers), out.split_off(at));
     let upstream_addr = Some(url.trim_start_matches("fastcgi://").to_string());
+    let length = headers.iter().rev().find(|h| h.0.eq_ignore_ascii_case("content-length")).and_then(|h| h.1.trim().parse::<usize>().ok());
     if let Some((conn, buf)) = streamed {
         let (mine, theirs) = tokio::io::duplex(65536);
         tokio::task::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout));
-        let rest = Rest { conn: Conn::new(Stream::Pipe(theirs.into()), Instant::now()), answer: body, end: 0, length: None, chunked: false, rate: 0, started: Instant::now(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, to: None, store: None };
+        let rest = Rest { conn: Conn::new(Stream::Pipe(theirs.into()), Instant::now()), answer: body, end: 0, length, chunked: false, rate: 0, started: Instant::now(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, to: None, store: None };
         return Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, rest: Some(Box::new(rest)), unbuffered: true, upstream_addr, fastcgi: true, ..Response::default() };
     }
-    if let (Some(z), Some(valid)) = (zone, crate::cache::validity(&level.fastcgi_cache_valid, status)) { z.put((&key, &key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (crate::clock::seconds() + valid.as_secs() as i64, 0, 0), (Vec::new(), &r.headers)); }
-    Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, upstream_addr, fastcgi: true, ..Response::default() }
+    let short = length.filter(|n| *n > body.len());
+    match length {
+        Some(n) if body.len() > n => { body.truncate(n); log_at(level, r, "warn", &format!("{MORE} while reading upstream"), &url) }
+        Some(_) if short.is_some() => log_at(level, r, "error", &format!("{PREMATURE} while reading upstream"), &url),
+        _ => {}
+    }
+    let cut = short.map(|n| Box::new(Cut { length: Some(n), malformed: false, failed: None }));
+    if let (Some(z), Some(valid), None) = (zone, crate::cache::validity(&level.fastcgi_cache_valid, status), &cut) { z.put((&key, &key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (crate::clock::seconds() + valid.as_secs() as i64, 0, 0), (Vec::new(), &r.headers)); }
+    Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, cut, upstream_addr, fastcgi: true, ..Response::default() }
 }
 
 async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::DuplexStream, wait: Duration) {
@@ -4986,6 +4994,32 @@ pub(crate) mod tests {
         let i = exchanged(s, "/i");
         assert!(i.starts_with("HTTP/1.1 404 ") && i.ends_with("\r\n\r\ne"), "{i}");
         assert!(s.locations[0].level.fastcgi_request_buffering && !s.locations[2].level.fastcgi_request_buffering);
+    }
+
+    #[test]
+    fn fastcgi_bodies_end_at_their_content_length() {
+        let (addr, _told) = listening(|i, mut s, _: &Arc<Mutex<()>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let k = s.read(&mut chunk).unwrap();
+                if k == 0 { return }
+                req.extend_from_slice(&chunk[..k]);
+            }
+            let mut out = Vec::new();
+            crate::fastcgi::record(crate::fastcgi::STDOUT, format!("Content-Type: text/html\nContent-Length: {}\n\nabc", if i == 0 { 2 } else { 9 }).as_bytes(), &mut out);
+            crate::fastcgi::record(crate::fastcgi::END_REQUEST, &[0; 8], &mut out);
+            s.write_all(&out).unwrap();
+        });
+        let text = format!("http {{ server {{ location /p {{ fastcgi_pass {addr}; }} location /x {{ fastcgi_pass {addr}; add_after_body /after; }} \
+            location /u {{ fastcgi_pass {addr}; fastcgi_buffering off; add_after_body /after; }} location /after {{ return 200 :after; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let extra = exchanged(s, "/p");
+        assert!(extra.contains("Content-Length: 2\r\n") && extra.ends_with("\r\n\r\nab"), "{extra}");
+        for uri in ["/x", "/u"] {
+            let short = exchanged(s, uri);
+            assert!(short.contains("abc") && !short.contains(":after"), "{uri} {short}");
+        }
     }
 
     #[test]
