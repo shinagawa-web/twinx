@@ -176,6 +176,8 @@ fn run(a: &Args) -> Result<(), String> {
     if config.daemon { daemon()? }
     let pid = config.pid.clone();
     std::fs::write(&pid, format!("{}\n", std::process::id())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
+    // nginx names itself at startup ("nginx/x.y.z", ngx_os_status); twinx writes its own name.
+    log(&config.notice_logs, "notice", http::NAME);
     let mut workers = spawn(&config, &listeners, &set)?;
     let mut old = Vec::new();
     let sig = loop {
