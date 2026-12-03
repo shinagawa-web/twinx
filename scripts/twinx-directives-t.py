@@ -278,6 +278,7 @@ SAMPLES = {
     "quic_host_key": ("quic.key", None),
     "ssl_certificate": ("localhost.crt", None),
     "ssl_password_file": ("password", None),
+    "ssl_engine": ("dynamic", None),
     "sticky": ("cookie srv_id", None),
     "thread_pool": ("tp threads=2", None),
     "uwsgi_ssl_password_file": ("password", None),
@@ -287,39 +288,27 @@ SAMPLES = {
 
 # Directives left out: no sample argument that is valid without
 # more set up than one directive.
-LEFT_OUT = {
-    "ssl_engine": "needs an OpenSSL engine, which the reference image lacks",
-}
+LEFT_OUT = {}
 
 # (directive, context) left out of the accepted cases, and why; "*" for every context.
-# NO_SAMPLE: nginx 1.30.6 refuses the arguments the table's kind gives (or the
-# skeleton lacks a prerequisite), and no hand-written sample is there yet.
-NO_SAMPLE = "no valid sample yet"
-NO_GEOIP = "needs a GeoIP database, which the reference image lacks"
 LEFT_OUT_CASES = {
-    ("client_body_temp_path", "Http"): NO_SAMPLE,
-    ("fastcgi_temp_path", "Http"): NO_SAMPLE,
-    ("geoip_city", "Http"): NO_GEOIP,
-    ("geoip_city", "Stream"): NO_GEOIP,
-    ("geoip_country", "Http"): NO_GEOIP,
-    ("geoip_country", "Stream"): NO_GEOIP,
-    ("geoip_org", "Http"): NO_GEOIP,
-    ("geoip_org", "Stream"): NO_GEOIP,
-    ("geoip_proxy", "Http"): NO_GEOIP,
-    ("log_format", "Stream"): NO_SAMPLE,
-    ("proxy_ssl_name", "Stream"): NO_SAMPLE,
-    ("proxy_ssl_name", "StreamServer"): NO_SAMPLE,
-    ("proxy_temp_path", "Http"): NO_SAMPLE,
-    ("root", "Http"): NO_SAMPLE,
-    ("scgi_temp_path", "Http"): NO_SAMPLE,
-    ("server", "Http"): NO_SAMPLE,
-    ("server", "Mail"): NO_SAMPLE,
-    ("server", "Stream"): NO_SAMPLE,
-    ("uwsgi_temp_path", "Http"): NO_SAMPLE,
 }
 
 # Arguments for a directive in one context: (arguments, block body).
 CONTEXT_SAMPLES = {
+    ("geoip_city", "Http"): ("city.dat", None),
+    ("geoip_city", "Stream"): ("city.dat", None),
+    ("geoip_country", "Http"): ("country.dat", None),
+    ("geoip_country", "Stream"): ("country.dat", None),
+    ("geoip_org", "Http"): ("org.dat", None),
+    ("geoip_org", "Stream"): ("org.dat", None),
+    ("geoip_proxy", "Http"): ("127.0.0.1", None),
+    ("log_format", "Stream"): ("f $remote_addr", None),
+    ("proxy_ssl_name", "Stream"): ("localhost", None),
+    ("proxy_ssl_name", "StreamServer"): ("localhost", None),
+    ("server", "Http"): ("", "{ listen 127.0.0.1:8082; }"),
+    ("server", "Mail"): ("", "{ listen 127.0.0.1:8026; protocol imap; auth_http 127.0.0.1:8081; }"),
+    ("server", "Stream"): ("", "{ listen 127.0.0.1:8092; return x; }"),
     ("imap_auth", "Mail"): ("plain", None),
     ("imap_auth", "MailServer"): ("plain", None),
     ("map", "Stream"): ("$remote_addr $m", "{ default 0; }"),
@@ -463,6 +452,46 @@ def table():
     return entries
 
 
+def pack_node(n):
+    return n.to_bytes(4, "little")[:3]
+
+
+def geoip_files():
+    """Legacy GeoIP databases, as nginx-tests' geoip.t makes them: a country
+    (IPv6), a city and an organization database. name -> bytes."""
+    country = b""
+    for i in range(157):
+        if i == 2:
+            country += pack_node(i + 1) + pack_node(32)
+        elif i == 31:
+            country += pack_node(0xffffb9) + pack_node(0xffff00)
+        elif i in (44, 49, 50, 52, 53, 55, 56, 57):
+            country += pack_node(0xffff00) + pack_node(i + 1)
+        elif i == 156:
+            country += pack_node(0xffffe1) + pack_node(0xffff00)
+        else:
+            country += pack_node(i + 1) + pack_node(0xffff00)
+    country += b"\0" * 3 + b"\xff" * 3 + bytes([12])
+
+    def tree(pack):
+        out = b""
+        for i in range(32):
+            if i in (4, 6):
+                out += pack(32) + pack(i + 1)
+            elif i == 31:
+                out += pack(32) + pack(i + 2)
+            else:
+                out += pack(i + 1) + pack(32)
+        return out
+
+    city = tree(pack_node) + bytes([42, 185]) + b"48\0Moscow\0119034\0" \
+        + pack_node(int((55.7543 + 180) * 10000)) + pack_node(int((37.6202 + 180) * 10000)) \
+        + b"\0" * 3 + b"\xff" * 3 + bytes([2]) + pack_node(32)
+    org = tree(lambda n: n.to_bytes(4, "little")) + bytes([42]) + b"Nginx\0" \
+        + b"\xff" * 3 + bytes([5]) + pack_node(32)
+    return {"country.dat": country, "city.dat": city, "org.dat": org}
+
+
 def directive(name, args, body):
     text = " ".join([name] + args)
     return f"{text} {body}" if body is not None else f"{text};"
@@ -479,7 +508,9 @@ def cases(name, entries, samples):
     allowed = sorted({c for e in entries for c in e[1]})
     if not samples:
         return []
-    where = next((c for c in ALLOWED_ORDER if c in samples), next(iter(samples)))
+    # a sample with arguments first, so that server's refused cases are those of upstream's
+    order = [c for c in ALLOWED_ORDER if c in samples] or list(samples)
+    where = next((c for c in order if samples[c][3]), order[0])
     module, kind, counts, args, body = samples[where]
     out = []
 
@@ -580,9 +611,14 @@ sub check {
 	my $d = $t->testdir();
 	$said = undef;
 
-	# the case of pid sets it instead of TEST_GLOBALS; a daemon is never started
+	# the case of pid sets it instead of TEST_GLOBALS, and a case setting a
+	# directive of TEST_GLOBALS_HTTP in http instead of it; a daemon is never
+	# started
 	my $globals = $t->test_globals();
 	$globals =~ s/^pid .*\\n//m if $conf =~ /^pid /;
+	my $http = $t->test_globals_http();
+	$http =~ s/^\\Q$1\\E .*\\n//mg if $conf =~ /%%%%TEST_GLOBALS_HTTP%%%% (\\w+) /;
+	$conf =~ s/%%%%TEST_GLOBALS_HTTP%%%%/$http/;
 	$t->write_file_expand('nginx.conf', "$globals\\n$conf\\n");
 
 	my $pid = fork();
@@ -701,6 +737,8 @@ def main():
     body = "".join(f"\t{perl_string(n)},\n\t\t{perl_string(c)},\n\t\t'{v}', {perl_string(t)},\n"
                    for n, c, v, t in all_cases)
     files = "".join(f"$t->write_file({perl_string(n)}, {perl_string(c)});\n" for n, c in FILES.items())
+    files += "".join(f"$t->write_file({perl_string(n)}, pack('H*', '{c.hex()}'));\n"
+                     for n, c in geoip_files().items())
     OUT.write_text(HEAD % (len(all_cases), files) + body + TAIL % ())
     reasons = {}
     for _, _, why in left:
