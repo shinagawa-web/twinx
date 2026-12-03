@@ -8271,7 +8271,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn error_page() {
         assert!(page(404).contains("<title>404 Not Found</title>"));
-        assert!(page(401).contains("<title>401 Authorization Required</title>\r\n<body>\r\n<center><h1>401 Authorization Required</h1>"));
+        assert!(page(401).contains("<title>401 Authorization Required</title></head>\r\n<body>\r\n<center><h1>401 Authorization Required</h1>"));
         assert_eq!(reason(401), "Unauthorized");
         for (status, title) in [(402, "402 Payment Required"), (407, "407 Proxy Authentication Required"), (507, "507 Insufficient Storage"), (498, "404 Not Found")] {
             let resp = special(status);
