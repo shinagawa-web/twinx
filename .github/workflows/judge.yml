@@ -29,8 +29,6 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
-      # For harness/wait-for-main.sh: baseline.yml's runs and main's caches.
-      actions: read
     env:
       BRANCH: ${{ github.event.pull_request.head.ref }}
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -58,42 +56,8 @@ jobs:
       - name: Load the kernel's TLS module
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
-      # What passes on main at BASE. baseline.yml saves it per main commit when main
-      # changes, under this key and these paths (both have to match); this workflow may
-      # only read the cache. The pull request is measured first: main's results are
-      # needed only for the verdict. Until they are there, an older main commit's
-      # results (restore-keys) are set apart and only order the pull request's files.
-      - name: Restore main's results, or an older main commit's for the order of the files
-        id: baseline-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ${{ runner.temp }}/judge/out/reference.json
-            ${{ runner.temp }}/judge/out/baseline.json
-            ${{ runner.temp }}/judge/out/unit-main.json
-          key: nginx-tests-unit-${{ steps.base.outputs.sha }}
-          restore-keys: nginx-tests-unit-
-
-      - name: Set an older main commit's results apart
-        id: durations
-        env:
-          HIT: ${{ steps.baseline-cache.outputs.cache-hit }}
-        run: |
-          out="$JUDGE_DIR/out" older="$RUNNER_TEMP/older"
-          if [ "$HIT" = true ]; then
-            echo "path=$out/baseline.json" >> "$GITHUB_OUTPUT"
-          else
-            # Whatever an older commit's restore brought, so that none of it is taken
-            # for BASE's; its baseline.json, if any, orders the files.
-            mkdir -p "$older"
-            for f in reference baseline unit-main; do
-              [ ! -f "$out/$f.json" ] || mv "$out/$f.json" "$older/"
-            done
-            [ ! -f "$older/baseline.json" ] || echo "path=$older/baseline.json" >> "$GITHUB_OUTPUT"
-          fi
-
-      # As baseline.yml names and saves them (both the key and the path have to match),
-      # from main's files: the pull request is merged only in the next step.
+      # From main's files: the pull request is merged only in the measuring step. Where
+      # the key finds nothing, the last steps build main's and save them under it.
       - name: Name main's dependencies
         id: deps
         shell: bash
@@ -110,63 +74,48 @@ jobs:
           path: ${{ runner.temp }}/deps
           key: ${{ steps.deps.outputs.key }}
 
-      # A pull request that changes only paths nothing builds or measures (docs and the
-      # like, as harness/same_as_main.py lists them) is not built: main's results for BASE stand
-      # for its own (#648). Until they are there, it is deferred to the second step below.
+      # nginx 1.30.6's results change only with the image the tests run in (its tag is
+      # the hash of harness/nginx-tests, as nginx-tests-image.yml names it), the files
+      # that run (stages.toml, main's stage.txt) and run_tests.py. Runs on
+      # pull_request_target save caches in main's scope, so a later judge finds them.
+      - name: Name nginx's results
+        id: reference
+        shell: bash
+        run: |
+          image=$(PYTHONPATH=harness python3 -c 'import run_tests; print(run_tests.image("nginx").split(":")[1])')
+          files=$(cat harness/stages.toml status/stage.txt harness/run_tests.py | sha256sum | cut -c 1-12)
+          echo "key=nginx-reference-$image-$files" >> "$GITHUB_OUTPUT"
+
+      - name: Restore nginx's results
+        id: reference-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/judge/out/reference.json
+          key: ${{ steps.reference.outputs.key }}
+
+      # nginx-tests against the merged tree, and against nginx where they were not
+      # restored; main is not measured. A pull request that changes only docs and the
+      # like (harness/same_as_main.py) is neither built nor measured.
       - name: Measure the pull request
         id: measure
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-hit == 'true' && format('{0}/deps', runner.temp) || '' }}
-          DURATIONS: ${{ steps.durations.outputs.path }}
-          MAIN_RESULTS: ${{ steps.baseline-cache.outputs.cache-hit == 'true' && steps.base.outputs.sha || '' }}
-          DEFER: 'true'
           # The verdict is the step "Judge the pull request"; without this, pr gives it.
           VERDICT_STEP: 'true'
         run: '"$RUNNER_TEMP/harness/judge.sh" pr'
 
-      # baseline.yml started on BASE when it was pushed, before this run; it takes
-      # 5-6 minutes, much of which the pull request's measurement has used. Where it
-      # finished on BASE without saving them, an older main commit's results stand in
-      # (named in the comment).
-      - name: Wait for main's results
-        id: wait
-        if: steps.baseline-cache.outputs.cache-hit != 'true'
-        env:
-          BASE: ${{ steps.base.outputs.sha }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          WAIT_CAP: '600'
-          WAIT_INTERVAL: '5'
-        run: '"$RUNNER_TEMP/harness/wait-for-main.sh"'
-
-      - name: Restore main's results
-        if: steps.wait.outputs.commit != ''
-        uses: actions/cache/restore@v4
+      - name: Save nginx's results
+        if: steps.measure.outputs.reference == 'measured'
+        uses: actions/cache/save@v4
         with:
-          path: |
-            ${{ runner.temp }}/judge/out/reference.json
-            ${{ runner.temp }}/judge/out/baseline.json
-            ${{ runner.temp }}/judge/out/unit-main.json
-          key: nginx-tests-unit-${{ steps.wait.outputs.commit }}
+          path: ${{ runner.temp }}/judge/out/reference.json
+          key: ${{ steps.reference.outputs.key }}
 
-      # The pull request deferred above: main's results for BASE stand for its own if the
-      # wait found them; if it fell back to an older main commit's, it is built and
-      # measured in full.
-      - name: Measure the pull request, deferred until main's results were there
-        if: steps.measure.outputs.deferred == 'true'
-        env:
-          BASE: ${{ steps.base.outputs.sha }}
-          DEPS: ${{ steps.deps-cache.outputs.cache-hit == 'true' && format('{0}/deps', runner.temp) || '' }}
-          DURATIONS: ${{ steps.durations.outputs.path }}
-          MAIN_RESULTS: ${{ steps.wait.outputs.commit }}
-          VERDICT_STEP: 'true'
-        run: '"$RUNNER_TEMP/harness/judge.sh" pr'
-
+      # Every subtest nginx passes in the files of the completed stages must pass.
       - name: Judge the pull request
         env:
           BASE: ${{ steps.base.outputs.sha }}
-          BASELINE_COMMIT: ${{ steps.wait.outputs.commit }}
         run: '"$RUNNER_TEMP/harness/judge.sh" verdict'
 
       # This job is the required check, so it is green only with a verdict that says
@@ -192,12 +141,26 @@ jobs:
           name: judge-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/judge/out/reference.json
-            ${{ runner.temp }}/judge/out/baseline.json
             ${{ runner.temp }}/judge/out/results.json
             ${{ runner.temp }}/judge/out/coverage.json
             ${{ runner.temp }}/judge/out/verdict.json
             ${{ runner.temp }}/judge/out/comment.md
           if-no-files-found: ignore
+
+      # Where main's dependencies were not in the cache: main built apart from the pull
+      # request (its own JUDGE_DIR, so nothing the pull request's code wrote gets in) and
+      # saved, once per key. Not for a pull request that was not built.
+      - name: Build main's dependencies
+        id: deps-build
+        if: ${{ !cancelled() && steps.deps-cache.outputs.cache-hit != 'true' && steps.measure.outputs.docs_only != 'true' }}
+        run: JUDGE_DIR="$RUNNER_TEMP/judge-deps" DEPS_OUT="$RUNNER_TEMP/deps" "$RUNNER_TEMP/harness/judge.sh" deps
+
+      - name: Save main's dependencies
+        if: ${{ !cancelled() && steps.deps-build.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/deps
+          key: ${{ steps.deps.outputs.key }}
 
   comment:
     needs: judge

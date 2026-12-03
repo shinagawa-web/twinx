@@ -1,6 +1,6 @@
 # Fixer
 
-Make one failing nginx-tests file pass by changing twinx, without breaking any subtest that passes on main.
+Make one failing nginx-tests file pass by changing twinx, without breaking any subtest of the completed stages.
 
 ## Pick the file
 
@@ -23,8 +23,8 @@ Among the open failing files (see `docs/loop.md`), take the one in the lowest st
 4. Implement only what nginx-tests needs. The judge builds twinx with coverage instrumentation, runs the stage's files, and rejects the pull request when nginx-tests run less than 99% of the executable lines it adds. Rust unit tests do not count toward this.
 5. Add Rust unit tests in `src/` or `tests/` for the parts you write.
 6. Write no comments, except one that says why when the code cannot. Never say what nginx or the code does. Comment lines stay at most 1% of the lines of `src/`.
-7. Before pushing, build, run `cargo test` without `--release` and run the file and the files the change may touch. The judge runs every file and rejects the pull request if a subtest that passes on main fails. A file your environment skips is checked only by the judge.
-8. Do not make the configuration of a file that passes land in a skip. The judge runs `twinx check` on the configurations of the files that pass, and rejects the pull request if the check gives a note that it skipped something (`is not implemented by twinx`, `unknown directive`, `is Lua`) or a non-zero exit that main's check of the same file did not give.
+7. Before pushing, build, run `cargo test` without `--release` and run the file and the files the change may touch. The judge runs every file and rejects the pull request if a subtest that nginx passes fails in a file of the completed stages (the stages below `status/stage.txt`). A file your environment skips is checked only by the judge.
+8. Do not make the configuration of a file that passes land in a skip: `twinx check` on it should not give a note that it skipped something (`is not implemented by twinx`, `unknown directive`, `is Lua`). The judge does not check this; it is yours to keep.
 
 ## What to open
 

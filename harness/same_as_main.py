@@ -4,7 +4,8 @@
 Run by harness/judge.sh in the checkout of main with the pull request merged but not
 committed: exit status 0 when every path the merged tree changes against BASE is one
 that nothing the judge builds, runs or reads comes from. The pull request's binary and
-results are then main's, and main's results for BASE stand for its own. Any other exit
+results would then be main's: it is neither built nor measured, and passes as docs only
+(judge.py). Any other exit
 status (a path outside the list, nothing changed, or an error) means it is built and
 measured in full.
 
