@@ -1109,7 +1109,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
-    if let Some(resp) = limit_req(level, &to).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
+    if let Some(resp) = limit_req(level, &to, client.as_deref()).await.or_else(|| limit_conn(level, &to)) { return (resp, level, owned(to)); }
     let denied = match auth_basic(level, &to) { Some(resp) => Some(resp), None => Box::pin(auth_request(server, level, &mut to)).await };
     if let Some(resp) = denied {
         if resp.status == 401 && !level.auth_delay.is_zero() { tokio::time::sleep(level.auth_delay).await; }
@@ -1150,7 +1150,7 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
     (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
-async fn limit_req(level: &Level, r: &Request) -> Option<Box<Response>> {
+async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
     if r.shared.limit_req.get().is_some() { return None }
     let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
     let excess = |e: u64| format!("{}.{:03}", e / 1000, e % 1000);
@@ -1158,7 +1158,12 @@ async fn limit_req(level: &Level, r: &Request) -> Option<Box<Response>> {
         crate::limit::Verdict::Pass(0, ..) => "PASSED",
         crate::limit::Verdict::Pass(ms, e, zone) => {
             log_at(level, r, crate::conf::LEVELS[severity.saturating_sub(1).max(1)], &format!("delaying request{dry}, excess: {}, by zone \"{zone}\"", excess(e)), "");
-            if !level.limit_req_dry_run { tokio::time::sleep(Duration::from_millis(ms)).await; }
+            if !level.limit_req_dry_run && !delayed(Duration::from_millis(ms), client).await {
+                // As nginx's ngx_http_test_reading: a client that closes during the delay ends the request at once.
+                let _ = r.shared.limit_req.set("DELAYED");
+                log_at(level, r, "info", "client prematurely closed connection", "");
+                return Some(Box::new(Response { status: 499, ..Response::default() }));
+            }
             if level.limit_req_dry_run { "DELAYED_DRY_RUN" } else { "DELAYED" }
         }
         crate::limit::Verdict::Reject(e, zone) => {
@@ -1168,6 +1173,15 @@ async fn limit_req(level: &Level, r: &Request) -> Option<Box<Response>> {
     };
     let _ = r.shared.limit_req.set(status);
     (status == "REJECTED").then(|| Box::new(special(level.limit_req_status)))
+}
+
+/// Sleeps out a limit_req delay; false when the client went away first. A shutdown does not cut it short, as in nginx.
+async fn delayed(delay: Duration, client: Option<&Stream>) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    match client {
+        Some(c) => crate::stream::unless_closed(c, sleep).await.is_some(),
+        None => { sleep.await; true }
+    }
 }
 
 fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
@@ -3760,6 +3774,37 @@ pub(crate) mod tests {
             assert!(started.elapsed() < Duration::from_secs(2));
             assert!(tokio::time::timeout(Duration::from_secs(1), halted()).await.is_ok());
         });
+    }
+
+    #[test]
+    fn a_client_closing_during_a_limit_req_delay_ends_the_request_with_499() {
+        let _busy = alone();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let log = std::env::temp_dir().join(format!("twinx-limit-req-gone-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let text = format!("http {{ limit_req_zone $binary_remote_addr zone=http_test_gone:1m rate=1r/m; log_format s '$status $limit_req_status'; server {{ listen {addr}; access_log {} s; location / {{ limit_req zone=http_test_gone burst=2; root {}; }} }} }}", log.display(), std::env::temp_dir().display());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let client = thread::spawn(move || {
+            let mut first = TcpStream::connect(addr).unwrap();
+            first.write_all(b"GET /twinx-none HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
+            first.read_to_string(&mut String::new()).unwrap();
+            let mut delayed = TcpStream::connect(addr).unwrap();
+            delayed.write_all(b"GET /twinx-none HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        block_on(async {
+            let accepting = accept(config, &[(l, addr)]).unwrap();
+            while !client.is_finished() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            let started = Instant::now();
+            shut_down(accepting, None).await;
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+            assert_eq!(BUSY.load(Ordering::SeqCst), 0);
+        });
+        client.join().unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(logged, "404 PASSED\n499 DELAYED\n");
     }
 
     fn request(head: &str) -> (Result<(), u16>, Request) {

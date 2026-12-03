@@ -177,4 +177,5 @@ files = [
   "proxy_connection_headers.t", "proxy_protocol2_tlv.t", "range.t", "range_charset.t",
   "realip.t", "realip_remote_addr.t", "realip_remote_port.t", "split_clients.t",
   "ssl_certificate.t", "ssl_store_keys.t", "syslog.t",
+  "twinx_limit_req_gone.t",
 ]
