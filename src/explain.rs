@@ -15,6 +15,13 @@ a request goes to, one line each:
   server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...
   location FILE:LINE MATCH
 
+with, between them when no server name matches the host, a line that says the
+server is the default for the address the request comes in on, by the listen
+... default_server directive at FILE:LINE, or as the first server there:
+
+  default_server FILE:LINE ADDR: no server_name matched \"HOST\"
+  default_server implicit ADDR (the first server there): no server_name matched \"HOST\"
+
 then the lines of the rewrite module's script of the server, then of the
 location: one for each if block whose condition holds, or that explain cannot
 evaluate, each rewrite that matches, and the return that ends the run, with a
@@ -229,7 +236,9 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     // A connection to a listen ... ssl address is a TLS one, as serving takes it: $scheme is https.
     if config.servers.iter().any(|s| s.ssl.contains(&listen)) { r.ssl = Some(Default::default()) }
     let mut location = location.map(|i| &server.locations[i]);
-    let mut lines = vec![server_line(server), location_line(location)];
+    let mut lines = vec![server_line(server)];
+    lines.extend(default_line(config, listen, r.host.as_deref()));
+    lines.push(location_line(location));
     let mut to = std::borrow::Cow::Owned(r);
     let (mut ended, mut moved) = (false, false);
     // The server's script runs first, and a rewrite there searches the location again.
@@ -512,6 +521,15 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
         | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..))
 }
 
+/// When no server name on `listen` matches `host`, says that the server is the default one there,
+/// by the listen ... default_server directive or as the first server on the address.
+fn default_line(config: &Config, listen: SocketAddr, host: Option<&str>) -> Option<String> {
+    if crate::http::named(config, listen, host).is_some() { return None }
+    let server = crate::http::default_server(config, listen);
+    let by = server.defaults_at.iter().find(|(a, _)| *a == listen).map_or_else(|| format!("implicit {listen} (the first server there)"), |(_, at)| format!("{at} {listen}"));
+    Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))
+}
+
 fn server_line(s: &Server) -> String {
     let listen: Vec<String> = s.listen.iter().map(|a| if s.defaults.contains(a) { format!("{a} default_server") } else { a.to_string() }).collect();
     let mut names: Vec<String> = s.names.iter().map(|n| match n {
@@ -529,7 +547,12 @@ fn server_line(s: &Server) -> String {
 mod tests {
     use super::*;
 
+    /// The lines of explain but the default_server line, which the tests of the other lines leave out.
     fn explained(conf: &str, method: &str, url: &str, headers: &[&str]) -> Vec<String> {
+        explained_all(conf, method, url, headers).into_iter().filter(|l| !l.starts_with("default_server ")).collect()
+    }
+
+    fn explained_all(conf: &str, method: &str, url: &str, headers: &[&str]) -> Vec<String> {
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }}\nhttp {{\n{conf}\n}}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let mut list = vec![method.to_string(), url.to_string()];
         headers.iter().for_each(|h| list.extend(["-H".to_string(), h.to_string()]));
@@ -585,6 +608,25 @@ mod tests {
         let conf = "server { listen 127.0.0.1:8080; server_name a; }\nserver { listen 127.0.0.1:8080 default_server; server_name b; }";
         assert_eq!(server_at(conf, "http://other:8080/", &[]), "t:4");
         assert_eq!(server_at(conf, "http://a:8080/", &[]), "t:3");
+    }
+
+    #[test]
+    fn says_when_the_server_is_the_default_because_no_name_matches() {
+        let explicit = "server { listen 127.0.0.1:8080; server_name a; }\nserver {\nlisten 127.0.0.1:8080 default_server;\nserver_name _; }";
+        assert_eq!(explained_all(explicit, "GET", "http://other:8080/", &[])[..2], [
+            "server t:4 listen 127.0.0.1:8080 default_server server_name _",
+            "default_server t:5 127.0.0.1:8080: no server_name matched \"other\"",
+        ]);
+        let implicit = "server { listen 127.0.0.1:8080; server_name a; }\nserver { listen 127.0.0.1:8080; server_name b; }";
+        assert_eq!(explained_all(implicit, "GET", "http://other:8080/", &[])[..2], [
+            "server t:3 listen 127.0.0.1:8080 server_name a",
+            "default_server implicit 127.0.0.1:8080 (the first server there): no server_name matched \"other\"",
+        ]);
+        assert_eq!(explained_all(implicit, "GET", "http://127.0.0.1:8080/", &["Host: Other:80"])[1], "default_server implicit 127.0.0.1:8080 (the first server there): no server_name matched \"other\"");
+        // A name that matches, the default server's own too, gives no default_server line.
+        for (conf, host) in [(explicit, "a"), (explicit, "_"), (implicit, "a"), (implicit, "b")] {
+            assert_eq!(explained_all(conf, "GET", &format!("http://{host}:8080/"), &[])[1], "location none");
+        }
     }
 
     #[test]
