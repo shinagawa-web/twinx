@@ -165,6 +165,21 @@ HEADERS = r"""
             add_header X-L merged;
             return 200 "ok";
         }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -265,6 +280,18 @@ PROXY_HEADERS = r"""
             proxy_set_header X-B $proxy_host;
             proxy_pass http://u;
         }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -320,6 +347,18 @@ FASTCGI = r"""
         location /alias/ {
             alias /srv/other/;
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
             fastcgi_pass 127.0.0.1:%%PORT_8083%%;
         }
     }
@@ -584,6 +623,10 @@ CASES = [sl(*c) for c in [
     hd("headers: merge with server", "/merge/", "b.example", ["X-L: merged", "X-S: b"]),
     hd("headers: merge at server and location", "/", "c.example", ["X-H: http", "X-L: c", "X-S: c"]),
     hd("headers: inherit off", "/off/", "c.example", []),
+    hd("headers: inside if, it holds", "/if/?a=1", "a.example", ["X-I: if", "X-J: j"]),
+    hd("headers: inside if, it does not hold", "/if/", "a.example", ["X-L: loc"]),
+    hd("headers: if without add_header, it holds", "/ifset/?a=1", "a.example", ["X-L: loc"]),
+    hd("headers: if without add_header, it does not hold", "/ifset/", "a.example", ["X-L: loc"]),
 ] + [
     up("uri: no URI part", "/np/a", "/np/a"),
     up("uri: no URI part, not normalized", "/np/./a//b", "/np/./a//b"),
@@ -603,6 +646,8 @@ CASES = [sl(*c) for c in [
     fc("fastcgi: fastcgi_split_path_info", "/split/a.php/b/c", ["SCRIPT_NAME=/split/a.php", "PATH_INFO=/b/c"]),
     fc("fastcgi: if_not_empty, empty values", "/empty/", ["CONTENT_LENGTH=", "SERVER_NAME=a.example", "SERVER_PORT=%%PORT_8080%%"]),
     fc("fastcgi: alias as $document_root", "/alias/a.php", ["SCRIPT_FILENAME=/srv/other//alias/a.php"]),
+    fc("fastcgi: $uri after rewrite ... break", "/rw/a.php?q=1", ["SCRIPT_NAME=/new/a.php", "REQUEST_URI=/rw/a.php?q=1"]),
+    fc("fastcgi: a variable set by set", "/setx/?a=1", ["X=v-1", "SCRIPT_NAME=/setx/"]),
 ] + [
     # %%PORT_N%% in an expected value is the port the test gives N.
     ph("proxy_headers: default Host, from http", "/default/", "a.example", "X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%"),
@@ -612,6 +657,8 @@ CASES = [sl(*c) for c in [
     ph("proxy_headers: upstream name as Host", "/name/", "a.example", "X-A=http|X-B=|Host=u"),
     ph("proxy_headers: $proxy_host", "/proxy_host/", "a.example", "X-A=|X-B=u|Host=u"),
     ph("proxy_headers: server's own drop http's", "/", "b.example", "X-A=|X-B=server|Host=127.0.0.1:%%PORT_8082%%"),
+    ph("proxy_headers: $uri after rewrite ... break, $request_uri not", "/rw/z?q=1", "a.example", "X-A=/new/z|X-B=/rw/z?q=1|Host=127.0.0.1:%%PORT_8082%%"),
+    ph("proxy_headers: a variable set by set", "/setx/a?a=1", "a.example", "X-A=v-1|X-B=/setx/a|Host=127.0.0.1:%%PORT_8082%%"),
 ] + [
     fi("if: $arg_x equal", "/eq/?x=1", "a.example", "i1"),
     fi("if: $arg_x not equal", "/eq/?x=2", "a.example", "none"),
