@@ -194,6 +194,31 @@ pub fn add_user(name: &str) {
     USER.lock().unwrap().push(name.to_string());
 }
 
+/// Whether nginx 1.30.6 defines the variable in `protocol` ("http" or "stream"), by name or by a prefix
+/// such as "http_" or "arg_", as NGINX_VARIABLES lists it.
+pub fn nginx_has(name: &str, protocol: &str) -> bool {
+    crate::nginx_variables::NGINX_VARIABLES.iter().filter(|v| v.protocol == protocol)
+        .any(|v| if v.prefix { name.starts_with(v.name) } else { v.name == name })
+}
+
+thread_local! {
+    /// The variables nginx has and twinx does not provide, that checking found, each once and in order.
+    static UNPROVIDED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the variables nginx has and twinx does not provide that checking has found since the last call.
+pub fn take_unprovided() -> Vec<String> {
+    UNPROVIDED.take()
+}
+
+/// A variable twinx does not know: when checking, one nginx has in http is known with its value unknown,
+/// as nginx would read it; otherwise it is refused as nginx refuses it.
+fn unknown(name: &str) -> Result<Var, String> {
+    if !crate::config::analyzing() || !nginx_has(name, "http") { return Err(format!("unknown \"{name}\" variable")); }
+    UNPROVIDED.with_borrow_mut(|u| if !u.iter().any(|n| n == name) { u.push(name.to_string()) });
+    Ok(Var::Unprovided(name.to_string()))
+}
+
 pub fn builtin(name: &str) -> bool {
     !matches!(Var::named(name), None | Some(Var::User(_)))
 }
@@ -337,6 +362,8 @@ pub enum Var {
     Split(crate::split::Slot),
     /// A changeable variable that "set" assigns: the value "set" gave it, else the variable's own.
     Set(String, Box<Var>),
+    /// A variable of nginx that twinx does not provide, known only when checking.
+    Unprovided(String),
 }
 
 impl Var {
@@ -453,6 +480,7 @@ impl Var {
             Var::SslClient(var) => r.ssl.as_ref()?.client_var(var),
             Var::LimitRate => r.shared.limit_rate.get().unwrap_or(0).to_string(),
             Var::Capture(name) => r.captures.iter().find(|c| c.0 == *name)?.1.clone(),
+            Var::Unprovided(_) => return None,
             Var::User(name) => r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name)?.1.clone(),
             Var::UpstreamAddr => s.upstream_addr.clone().or_else(|| r.upstream_addr.clone())?,
             Var::UpstreamStatus => s.upstream_status.clone().or_else(|| r.upstream_status.clone())?,
@@ -611,7 +639,7 @@ impl Template {
             let len = if body.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len()) };
             let name = &body[..len];
             if name.is_empty() || (braced && !body[len..].starts_with('}')) { return Err(format!("invalid variable name in \"{s}\"")); }
-            let var = Var::named(name).ok_or_else(|| format!("unknown \"{name}\" variable"))?;
+            let var = Var::named(name).map_or_else(|| unknown(name), Ok)?;
             parts.extend((!text.is_empty()).then(|| Part::Text(std::mem::take(&mut text))));
             parts.push(Part::Var(var));
             rest = &body[len + braced as usize..];
@@ -840,6 +868,41 @@ pub(crate) mod tests {
         assert_eq!(Template::parse("$nope").unwrap_err(), "unknown \"nope\" variable");
         assert_eq!(Template::parse("a $").unwrap_err(), "invalid variable name in \"a $\"");
         assert_eq!(Template::parse("${uri").unwrap_err(), "invalid variable name in \"${uri\"");
+    }
+
+    #[test]
+    fn variables_of_nginx_that_twinx_does_not_provide() {
+        let parse = |s: &str| crate::config::analysis(|| (Template::parse(s), take_unprovided())).0;
+        // When checking, they are known, each taken once, and have no value.
+        let (t, taken) = parse("$fastcgi_script_name $date_gmt $geoip_country_code $date_gmt");
+        assert_eq!(t.unwrap().render(&request(), &Sent::default()), "   ");
+        assert_eq!(taken, ["fastcgi_script_name", "date_gmt", "geoip_country_code"]);
+        // Those twinx provides, and nginx's prefixes twinx provides, are not taken.
+        let (t, taken) = parse("$uri $sent_http_x_foo $upstream_http_x");
+        assert!(t.is_ok() && taken.is_empty(), "{taken:?}");
+        // A variable nginx does not have is refused as nginx refuses it.
+        assert_eq!(parse("$date_gmt$nope").0.unwrap_err(), "unknown \"nope\" variable");
+        // When serving, nothing changes.
+        assert_eq!(Template::parse("$date_gmt").unwrap_err(), "unknown \"date_gmt\" variable");
+        assert!(take_unprovided().is_empty());
+    }
+
+    #[test]
+    fn nginx_has_its_variables_by_protocol() {
+        for name in ["fastcgi_script_name", "date_gmt", "geoip_country_code", "upstream_cookie_x", "sent_http_x_foo"] {
+            assert!(nginx_has(name, "http"), "{name}");
+        }
+        for name in ["bytes_received", "geoip_country_code", "proxy_protocol_tlv_x", "upstream_addr"] {
+            assert!(nginx_has(name, "stream"), "{name}");
+        }
+        // An http variable is not a stream one, nor a stream variable an http one.
+        for name in ["fastcgi_script_name", "http_host", "request_uri"] {
+            assert!(!nginx_has(name, "stream"), "{name}");
+        }
+        assert!(!nginx_has("bytes_received", "http"));
+        assert!(!nginx_has("nope", "http") && !nginx_has("nope", "stream"));
+        // A prefix alone matches, as nginx compares the prefix only.
+        assert!(nginx_has("arg_", "http"));
     }
 
     #[test]
