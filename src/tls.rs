@@ -986,7 +986,8 @@ pub async fn accept_fixed(tcp: TcpStream, tls: &ServerTls, timeout: Duration) ->
     let cipher = conn.negotiated_cipher_suite().map(|c| cipher(u16::from(c.suite()))).unwrap_or_default();
     let chain = conn.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
     let verify = verified(&chain, (&tls.trusted, tls.crls.as_deref(), tls.depth), None);
-    let session = Session { protocol, cipher, verify, subject: chain.first().and_then(|c| subject(c)), cert: chain.first().cloned(), ..Session::default() };
+    let reused = conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+    let session = Session { protocol, cipher, verify, subject: chain.first().and_then(|c| subject(c)), cert: chain.first().cloned(), reused, ..Session::default() };
     Some((Stream::Server(Box::new(stream)), session))
 }
 
@@ -1904,6 +1905,35 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let accepted = tokio::task::spawn_local(async move { accept_fixed(l.accept().await.unwrap().0, &tls, Duration::from_secs(5)).await.unwrap().1.protocol });
             drop(connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client((true, false, [true, true]), None, None).unwrap()).await.unwrap());
             assert_eq!(accepted.await.unwrap(), "TLSv1.2");
+        });
+    }
+
+    #[test]
+    fn a_mail_server_resumes_sessions_from_its_cache() {
+        let dir = dir();
+        crate::stream::block_on(async {
+            for (cache, resumed) in [("builtin", true), ("off", false)] {
+                let (l, addr) = listener().await;
+                let text = format!("mail {{ auth_http 127.0.0.1:1; server {{ listen {addr} ssl; protocol imap; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_session_tickets off; ssl_session_cache {cache}; }} }}");
+                let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap();
+                let tls = config.mail[0].tls.clone().unwrap();
+                let accepted = tokio::task::spawn_local(async move {
+                    let mut reused = Vec::new();
+                    for _ in 0..2 {
+                        let (mut stream, session) = accept_fixed(l.accept().await.unwrap().0, &tls, Duration::from_secs(5)).await.unwrap();
+                        stream.write_all(b"* OK\r\n").await.unwrap();
+                        reused.push(session.reused);
+                    }
+                    reused
+                });
+                let c = client((true, false, [true, true]), None, None).unwrap();
+                for _ in 0..2 {
+                    let mut stream = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &c).await.unwrap();
+                    let mut buf = [0u8; 8];
+                    let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await.unwrap();
+                }
+                assert_eq!(accepted.await.unwrap(), [false, resumed]);
+            }
         });
     }
 
