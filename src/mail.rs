@@ -84,6 +84,7 @@ pub struct Server {
     pub xclient: bool,
     pub auth_http_headers: String,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
+    pub client_buffer: usize,
     auth: u8,
     replies: Replies,
 }
@@ -101,7 +102,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, auth, replies }
+        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, client_buffer: BUFFER, auth, replies }
     }
 }
 
@@ -260,7 +261,7 @@ impl AuthHttp {
 }
 
 #[derive(Debug)]
-enum Closed { Eof, Timeout, Error }
+enum Closed { Eof, Timeout, Error, TooLong }
 
 struct Io {
     stream: Stream,
@@ -268,11 +269,12 @@ struct Io {
     pos: usize,
     ssl: Option<Box<crate::tls::Session>>,
     timeout: Duration,
+    limit: usize,
 }
 
 impl Io {
     fn new(stream: Stream, timeout: Duration) -> Io {
-        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout }
+        Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout, limit: BUFFER }
     }
 
     async fn fill(&mut self) -> Result<(), Closed> {
@@ -301,7 +303,7 @@ impl Io {
                 self.pos += i + 1;
                 return Ok(line)
             }
-            if self.buf.len() - self.pos >= BUFFER { return Err(Closed::Error) }
+            if self.buf.len() - self.pos >= self.limit { return Err(Closed::TooLong) }
             self.fill().await?;
         }
     }
@@ -320,7 +322,7 @@ impl Io {
     async fn secure(self, server: &Server) -> Result<Io, Closed> {
         let (Stream::Tcp(tcp), Some(tls)) = (self.stream, server.tls.as_deref()) else { return Err(Closed::Error) };
         let (stream, session) = crate::tls::accept_fixed(tcp, tls, self.timeout).await.ok_or(Closed::Error)?;
-        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout };
+        let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, limit: self.limit };
         if let Err(status) = crate::http::cert_error(server.verify, Some(&session)) {
             let _ = io.send(cert_reply(server.protocol, status == 496)).await;
             return Err(Closed::Error)
@@ -760,8 +762,12 @@ async fn smtp(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
     const SEQUENCE: &[u8] = b"503 5.5.1 Bad sequence of commands\r\n";
     const OK: &[u8] = b"250 2.0.0 OK\r\n";
     let (mut attempt, mut errors, mut state) = (0, 0, Smtp::default());
+    io.limit = server.client_buffer;
     loop {
-        let line = io.line().await?;
+        let line = match io.line().await {
+            Err(Closed::TooLong) => { io.send(INVALID).await?; let _ = io.stream.shutdown().await; return Ok(()) }
+            line => line?,
+        };
         let words = words(&line);
         let command = words.first().map(|c| String::from_utf8_lossy(c).to_ascii_uppercase()).unwrap_or_default();
         let args: Vec<Vec<u8>> = words.iter().skip(1).map(|w| w.to_vec()).collect();
