@@ -33,6 +33,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import same_as_main
+
 # The repository the scripts work on. The judge runs copies of these scripts taken from
 # main before the pull request is merged, so a pull request cannot change how it is judged.
 REPO = Path(os.environ.get("TWINX_REPO") or Path(__file__).resolve().parent.parent).resolve()
@@ -157,6 +159,9 @@ def markdown(verdict):
         why = "as on main" if verdict.get("checks_compared") else "main's results have no checks to compare with"
         lines.append(f"- `twinx check` on configurations of files that pass ({why}; recorded, not judged): "
                      + "; ".join(f"`{f}`" for f in verdict["checks"]))
+    if verdict.get("measured_by_main"):
+        lines.append(f"- Not built or measured: the pull request changes only {same_as_main.DESCRIPTION}, "
+                     f"so main's results for `{verdict['measured_by_main'][:7]}` stand for its own")
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     if verdict.get("baseline_commit") and verdict["baseline_commit"] != verdict["base"]:
         # main's results for base never came (baseline.yml failed on it), so an older main's stand in.
@@ -177,6 +182,9 @@ def main():
     parser.add_argument("--baseline-commit",
                         help="the main commit --baseline was measured on, when it is not --base")
     parser.add_argument("--results", help="run_tests.py results for twinx built from the merged tree")
+    parser.add_argument("--measured-by-main",
+                        help="the main commit whose results stand for --results and --unit, since the pull "
+                             "request changes only paths same_as_main.py lets through (#648)")
     parser.add_argument("--coverage", help="JSON written by coverage.py")
     parser.add_argument("--unit", help="JSON written by unit_coverage.py for the merged tree")
     parser.add_argument("--unit-main", help="JSON written by unit_coverage.py for main")
@@ -248,6 +256,7 @@ def main():
         "base": args.base,
         "head": args.head,
         "baseline_commit": args.baseline_commit or args.base,
+        "measured_by_main": args.measured_by_main,
         "passed": not problems,
         "problems": problems,
         "files": len(expected),

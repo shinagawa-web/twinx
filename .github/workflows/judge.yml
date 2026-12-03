@@ -111,7 +111,7 @@ jobs:
           key: ${{ steps.deps.outputs.key }}
 
       # A pull request that changes only paths nothing builds or measures (docs and the
-      # like, SAME_AS_MAIN in harness/judge.sh) is not built: main's results for BASE stand
+      # like, as harness/same_as_main.py lists them) is not built: main's results for BASE stand
       # for its own (#648). Until they are there, it is deferred to the second step below.
       - name: Measure the pull request
         id: measure
