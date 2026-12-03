@@ -50,9 +50,7 @@ DYNAMIC = {
 }
 
 # (name, protocol) -> why nginx itself cannot make it valid in the reference image.
-LEFT_OUT = {
-    ("proxy_add_via", "http"): "under #if 0 in ngx_http_proxy_module.c: no nginx build has it",
-}
+LEFT_OUT = {}
 
 
 def table():

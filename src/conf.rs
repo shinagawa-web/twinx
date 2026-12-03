@@ -3493,6 +3493,7 @@ mod tests {
             let config = built.unwrap_or_else(|e| panic!("{name}: {e}"));
             // Read to the end: the locations after the block are there.
             assert_eq!(config.servers[0].locations.len(), 2, "{name}");
+            // Nothing inside the block is noted.
             assert_eq!(notes, Vec::<String>::new(), "{name}");
             for n in &notes {
                 assert!(!n.contains("unknown directive") && !n.contains("is Lua") && !n.contains("\"gzip_proxied\""), "{name}: {n}");

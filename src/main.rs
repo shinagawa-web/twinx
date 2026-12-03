@@ -449,6 +449,9 @@ mod tests {
         assert_eq!(find("http_", "http"), ("core", true));
         assert_eq!(find("upstream_http_", "http"), ("upstream", true));
         assert_eq!(find("remote_addr", "stream"), ("core", false));
+        assert_eq!(find("invalid_referer", "http"), ("referer", false));
+        assert_eq!(find("secure_link_expires", "http"), ("secure_link", false));
+        assert!(!nginx_variables::NGINX_VARIABLES.iter().any(|v| v.name == "proxy_add_via"));
         let names: Vec<_> = nginx_variables::NGINX_VARIABLES.iter().map(|v| (v.name, v.protocol)).collect();
         assert!(names.windows(2).all(|w| w[0] < w[1]));
     }
