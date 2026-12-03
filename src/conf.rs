@@ -1299,7 +1299,7 @@ impl Builder<'_> {
                         if !crate::config::analyzing() { return Err(format!("{what} in {}", d.at)); }
                         crate::config::note(&d.at, what);
                     }
-                    let options = d.args[1..].iter().any(|a| valued(a) || ["deferred", "bind", "reuseport"].contains(&a.as_str()));
+                    let options = d.args[1..].iter().any(|a| valued(a) || ["deferred", "bind", "reuseport", "multipath"].contains(&a.as_str()));
                     let default = d.args[1..].iter().any(|a| a == "default_server" || a == "default");
                     for a in &addrs {
                         if listens.contains(&(*a, quic)) { return Err(format!("a duplicate listen {a} in {}", d.at)); }
@@ -1316,6 +1316,19 @@ impl Builder<'_> {
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("backlog=")) {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
                         s.backlogs.extend(addrs.iter().map(|addr| (*addr, n)));
+                    }
+                    // twinx sets none of these socket options, but checks their values as nginx does.
+                    for a in &d.args[1..] {
+                        let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
+                        let ok = match name {
+                            "rcvbuf" | "sndbuf" => size(value).is_ok(),
+                            "fastopen" => atoi(value),
+                            "so_keepalive" => so_keepalive(value),
+                            _ => true,
+                        };
+                        if ok { continue }
+                        if name == "so_keepalive" { return Err(format!("invalid so_keepalive value: \"{value}\" in {}", d.at)); }
+                        return Err(format!("invalid {name} \"{a}\" in {}", d.at));
                     }
                     let mut ipv6only = true;
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("ipv6only=")) {
@@ -2614,6 +2627,22 @@ fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
         if noted.insert(i) { crate::config::note(at[i], what.into()) }
     }
     Ok(())
+}
+
+/// Whether nginx's ngx_atoi takes the string: digits only, at least one, and no overflow.
+fn atoi(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
+}
+
+/// Whether nginx takes the value of `listen ... so_keepalive=`: "on", "off", or
+/// "idle:intvl:cnt", each part optional but not all of them empty or 0.
+fn so_keepalive(value: &str) -> bool {
+    if value == "on" || value == "off" { return true }
+    let mut parts = value.splitn(3, ':');
+    let (idle, intvl, cnt) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs()) };
+    let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok() } else { None };
+    matches!((time(idle), time(intvl), cnt), (Some(i), Some(v), Some(c)) if i > 0 || v > 0 || c > 0)
 }
 
 pub fn size(s: &str) -> Result<u64, String> {
