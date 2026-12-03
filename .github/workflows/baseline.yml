@@ -4,8 +4,9 @@ name: baseline
 # results in the cache under the key judge.yml restores, so the judge need not
 # measure the same commit again for every pull request. judge.yml cannot save
 # them itself: runs on pull_request_target may only read the cache, and runs on
-# a push to main may write it. Where the results are missing (this run is still
-# going, failed, or the cache was evicted), the judge measures main itself.
+# a push to main may write it. The judge never measures main itself: while this
+# run is still going it waits for it (harness/wait-for-main.sh), and where this
+# run failed it compares with the newest older main commit that has results.
 #
 # Only main's code runs here, and as in the judge only in containers
 # (harness/judge.sh); the results are written on the runner, by the harness.
@@ -18,9 +19,8 @@ on:
 
 # One group per commit, never cancelled: every main commit gets its results,
 # even when several pull requests are merged within the run's 5-6 minutes. A
-# judge run that starts on a commit whose run is cancelled finds no results and
-# measures main itself, which adds 5.5-6 minutes; in a burst of merges, cancelling
-# left no finished run at all. A run started again on the same commit waits for
+# judge run that starts on a commit whose run is cancelled would wait for results
+# that never come; in a burst of merges, cancelling left no finished run at all. A run started again on the same commit waits for
 # the first one and then finds its results in the cache. Runs on different
 # commits save under different keys; where they share the dependencies' key,
 # the later save finds the key taken and leaves it, without failing.

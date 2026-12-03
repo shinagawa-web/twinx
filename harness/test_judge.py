@@ -29,7 +29,7 @@ def check(notes=(), exit=0):
 
 
 class Judge(unittest.TestCase):
-    def judge(self, main, pr):
+    def judge(self, main, pr, extra=()):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             for name, data in (("nginx", files(None)), ("main", main), ("pr", pr)):
@@ -38,7 +38,7 @@ class Judge(unittest.TestCase):
                 [sys.executable, str(JUDGE), "--branch", "human", "--base", "0" * 40, "--head", "1" * 40,
                  "--build", "success", "--test", "success", "--reference", str(tmp / "nginx.json"),
                  "--baseline", str(tmp / "main.json"), "--results", str(tmp / "pr.json"),
-                 "--verdict", str(tmp / "verdict.json"), "--comment", str(tmp / "comment.md")],
+                 "--verdict", str(tmp / "verdict.json"), "--comment", str(tmp / "comment.md"), *extra],
                 capture_output=True, text=True,
             )
             verdict = json.loads((tmp / "verdict.json").read_text())
@@ -87,6 +87,29 @@ class Judge(unittest.TestCase):
         verdict, comment = self.judge(files([check()]), files([check()]))
         self.assertTrue(verdict["passed"])
         self.assertNotIn("twinx check", comment)
+
+    def test_baseline_commit_defaults_to_base(self):
+        verdict, comment = self.judge(files([check()]), files([check()]))
+        self.assertEqual(verdict["baseline_commit"], "0" * 40)
+        self.assertNotIn("compared with main", comment)
+
+    def test_baseline_commit_same_as_base_is_not_shown(self):
+        verdict, comment = self.judge(files([check()]), files([check()]), ["--baseline-commit", "0" * 40])
+        self.assertEqual(verdict["baseline_commit"], "0" * 40)
+        self.assertNotIn("compared with main", comment)
+
+    def test_older_baseline_commit_is_shown(self):
+        verdict, comment = self.judge(files([check()]), files([check()]), ["--baseline-commit", "2" * 40])
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["baseline_commit"], "2" * 40)
+        self.assertIn("compared with main `2222222`: main's results for `0000000` are missing", comment)
+
+    def test_older_baseline_commit_still_judges_regressions(self):
+        pr = {"files": {"a.t": {"tests": {"1 - get": "not ok"}, "checks": [check()]}}}
+        verdict, comment = self.judge(files([check()]), pr, ["--baseline-commit", "2" * 40])
+        self.assertFalse(verdict["passed"])
+        self.assertIn("subtests that pass on main no longer pass: a.t (1)", comment)
+        self.assertIn("compared with main `2222222`", comment)
 
 
 if __name__ == "__main__":

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Judge a pull request into main. Run by .github/workflows/judge.yml from a copy
-# of main's harness, in a checkout of main ($TWINX_REPO), in two phases:
+# of main's harness, in a checkout of main ($TWINX_REPO), in phases:
 #
 #   judge.sh baseline   run nginx-tests against nginx (the reference) and
-#                       against twinx built from main as it is
+#                       against twinx built from main as it is; run by
+#                       baseline.yml, which saves the results for judge.yml
 #   judge.sh pr         merge the pull request without committing, build and test
-#                       it, run nginx-tests against it, measure coverage and
-#                       write the verdict
+#                       it, run nginx-tests against it and measure coverage
+#   judge.sh verdict    compare the pull request's results with main's
+#                       (reference.json, baseline.json, unit-main.json in
+#                       $JUDGE_DIR/out) and write the verdict
 #
 # Everything that comes from the pull request (cargo build with its build
 # scripts, cargo test, twinx) runs in a container that sees only a copy of the
@@ -18,6 +21,10 @@
 # and for the pr phase BRANCH, PR_NUMBER, PR_HEAD and BASE (main's commit).
 # PR_REF names a local ref to merge instead of fetching the pull request.
 # DEPS, if set, has main's compiled dependencies; the pr phase moves them away.
+# DURATIONS, if set, names earlier results of main whose seconds order the pr
+# phase's files, longest first; without them the files keep their order.
+# The verdict phase takes BRANCH, PR_HEAD and BASE, and BASELINE_COMMIT, the main
+# commit main's results were measured on, when it is not BASE.
 set -euo pipefail
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
@@ -215,9 +222,10 @@ pr() {
   await_job tests-image
   await_llvm_tools
   [ "$build" != success ] || start_unit_tests "$tree" "$OUT/unit.json"
-  # --durations: longest first, by the seconds each file took against main.
+  # --durations: longest first, by the seconds each file took against a main commit,
+  # if any are at hand; main's results for BASE are only needed by the verdict.
   python3 "$HARNESS/run_tests.py" --profiles "$profiles" \
-    --twinx "$binary" --check-configs --durations "$OUT/baseline.json" --out "$OUT/results.json" || true
+    --twinx "$binary" --check-configs --durations "${DURATIONS:-}" --out "$OUT/results.json" || true
   if [ "$build" = success ]; then
     finish_unit_tests && test=success || test=failure
   fi
@@ -239,9 +247,25 @@ pr() {
       && lcov=(--lcov "$OUT/tests.lcov" --regions "$OUT/tests-regions.json")
   fi
   python3 "$HARNESS/coverage.py" --base "$BASE" "${lcov[@]}" --out "$OUT/coverage.json" || true
+  printf 'build=%s\ntest=%s\n' "$build" "$test" > "$OUT/pr-status"
+}
 
+verdict() {
+  local build test
+  if [ ! -f "$OUT/reference.json" ] || [ ! -f "$OUT/baseline.json" ]; then
+    local message="main's results for \`${BASELINE_COMMIT:-$BASE}\` are not ready; re-run the judge."
+    printf '## judge: fail\n\n%s\n' "$message" > "$OUT/comment.md"
+    python3 -I -c 'import json, sys; print(json.dumps({"passed": False, "problems": [sys.argv[1]]}))' \
+      "$message" > "$OUT/verdict.json"
+    echo "$message" >&2
+    exit 1
+  fi
+  build=$(sed -n 's/^build=//p' "$OUT/pr-status")
+  test=$(sed -n 's/^test=//p' "$OUT/pr-status")
+  local commit=()
+  [ -z "${BASELINE_COMMIT:-}" ] || commit=(--baseline-commit "$BASELINE_COMMIT")
   python3 "$HARNESS/judge.py" \
-    --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" \
+    --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" "${commit[@]}" \
     --reference "$OUT/reference.json" --baseline "$OUT/baseline.json" \
     --results "$OUT/results.json" --coverage "$OUT/coverage.json" \
     --unit "$OUT/unit.json" --unit-main "$OUT/unit-main.json" \
