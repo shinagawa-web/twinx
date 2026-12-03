@@ -313,6 +313,8 @@ pub struct Rewrite {
     pub add_args: bool,
     pub redirect: bool,
     pub flag: Flag,
+    /// The directive's FILE:LINE and its arguments as written.
+    pub written: Written,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -325,7 +327,8 @@ pub enum Flag {
 #[derive(Debug, Clone)]
 pub enum Op {
     Rewrite(Rewrite),
-    Return(u16, Template),
+    /// The status, the text or URL, and the directive's FILE:LINE.
+    Return(u16, Template, String),
     Break,
     Set(String, Template),
     /// The condition, the block's script and level, and the directive's arguments as written.
@@ -368,7 +371,7 @@ pub enum CacheZone {
 
 /// An add_header, add_trailer, proxy_set_header, proxy_pass, if or limit_except directive's value as written and where it is, FILE:LINE, as
 /// `twinx explain` says them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Written {
     pub value: String,
     pub at: String,
@@ -1516,8 +1519,8 @@ impl Builder<'_> {
             let at = |e: String| format!("{e} in {}", d.at);
             let invalid = || at(format!("\"{}\" directive invalid value", d.name));
             match d.name.as_str() {
-                "return" => level.script.push(ret(&d.args).map(|(code, text)| Op::Return(code, text)).map_err(at)?),
-                "rewrite" => level.script.push(rewrite(&d.args).map(Op::Rewrite).map_err(at)?),
+                "return" => level.script.push(ret(&d.args).map(|(code, text)| Op::Return(code, text, d.at.clone())).map_err(at)?),
+                "rewrite" => level.script.push(rewrite(&d.args).map(|rw| Op::Rewrite(Rewrite { written: Written { value: d.args.join(" "), at: d.at.clone() }, ..rw })).map_err(at)?),
                 "break" => level.script.push(Op::Break),
                 "set" => level.script.push(set(&d.args, &d.at).map_err(at)?),
                 "if" => {
@@ -2949,7 +2952,7 @@ fn rewrite(args: &[String]) -> Result<Rewrite, String> {
     let (url, add_args) = args[1].strip_suffix('?').map_or((args[1].as_str(), true), |u| (u, false));
     let redirect = ["http://", "https://", "$scheme"].iter().any(|p| url.starts_with(p)) || ["redirect", "permanent"].contains(&flag);
     let flag = match flag { "last" => Flag::Last, "break" => Flag::Break, _ => Flag::Next };
-    Ok(Rewrite { regex, url: Template::parse(url)?, status: if args.get(2).is_some_and(|f| f == "permanent") { 301 } else { 302 }, add_args, redirect, flag })
+    Ok(Rewrite { regex, url: Template::parse(url)?, status: if args.get(2).is_some_and(|f| f == "permanent") { 301 } else { 302 }, add_args, redirect, flag, written: Written::default() })
 }
 
 fn ret(args: &[String]) -> Result<(u16, Template), String> {
@@ -3017,7 +3020,7 @@ mod tests {
     }
 
     fn return_code(level: &Level) -> u16 {
-        level.script.iter().find_map(|s| if let Op::Return(code, _) = s { Some(*code) } else { None }).unwrap()
+        level.script.iter().find_map(|s| if let Op::Return(code, ..) = s { Some(*code) } else { None }).unwrap()
     }
 
     #[test]
@@ -3927,7 +3930,7 @@ mod tests {
         let c = build_text("http { server { rewrite ^/s http://s/; set $a 1; location / { rewrite ^/l http://l/; if ($a) { set $a 2; } break; return 204; } } }").unwrap();
         assert!(matches!(c.servers[0].level.script[..], [Op::Rewrite(_), Op::Set(..)]));
         let ops = &c.servers[0].locations[0].level.script;
-        assert!(matches!(&ops[..], [Op::Rewrite(_), Op::If(_, body, ..), Op::Break, Op::Return(204, _)] if matches!(body[..], [Op::Set(..)])));
+        assert!(matches!(&ops[..], [Op::Rewrite(_), Op::If(_, body, ..), Op::Break, Op::Return(204, ..)] if matches!(body[..], [Op::Set(..)])));
         assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), "invalid number of arguments in \"break\" directive in t.conf:1");
     }
 

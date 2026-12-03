@@ -752,7 +752,7 @@ fn header<'a>(r: &'a Request, name: &str) -> Option<&'a str> {
 }
 
 #[derive(Debug, Default)]
-struct Response {
+pub(crate) struct Response {
     status: u16,
     ctype: Option<Cow<'static, str>>,
     headers: Vec<(String, String)>,
@@ -1056,14 +1056,24 @@ fn redirect(status: u16, location: String) -> Response {
     resp
 }
 
-struct Script<'a> {
-    level: &'a Level,
-    changed: bool,
-    moved: bool,
-    proxied: bool,
+/// The state of a run of the rewrite module's script: the level the if blocks that hold give,
+/// whether a rewrite changed the URI (`moved`) and asks for a new location search (`changed`),
+/// and, for `twinx explain`, the lines of what the run does.
+pub(crate) struct Script<'a> {
+    pub level: &'a Level,
+    pub changed: bool,
+    pub moved: bool,
+    pub proxied: bool,
+    pub said: Option<Vec<String>>,
 }
 
-enum Stop<'a> {
+impl<'a> Script<'a> {
+    pub fn new(level: &'a Level, said: bool) -> Self {
+        Script { level, changed: false, moved: false, proxied: level.proxy.is_some(), said: said.then(Vec::new) }
+    }
+}
+
+pub(crate) enum Stop<'a> {
     No,
     Yes,
     Return(u16, &'a Template),
@@ -1082,17 +1092,30 @@ fn assign(to: &mut Cow<'_, Request>, name: &str, value: String) {
     }
 }
 
-fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> Stop<'a> {
+/// Runs the rewrite module's script `ops` on `to`, as serving does, and as `twinx explain` does
+/// when `s.said` is set: it then adds a line for each if that holds or that explain cannot
+/// evaluate, each rewrite that matches and the return that ends the run.
+pub(crate) fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> Stop<'a> {
     for op in ops {
         let rw = match op {
             Op::Set(name, value) => { let value = value.render(to, &Sent::default()); assign(to, name, value); continue }
-            Op::If(cond, body, level, _) => {
+            Op::If(cond, body, level, written) => {
+                if let Some(said) = &mut s.said {
+                    if crate::explain::unknown(cond, to) { said.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
+                }
                 if !holds(to, cond) { continue }
+                if let Some(said) = &mut s.said { said.push(format!("if {} {}", written.at, written.value)) }
                 s.level = level;
                 s.proxied |= level.proxy.is_some();
                 match script(to, body, s) { Stop::No => continue, stop => return stop }
             }
-            Op::Return(code, text) => return Stop::Return(*code, text),
+            Op::Return(code, text, at) => {
+                if let Some(said) = &mut s.said {
+                    let shown = text.render(to, &Sent::default());
+                    said.push(format!("return {at} {code}{}{shown}", if shown.is_empty() { "" } else { " " }));
+                }
+                return Stop::Return(*code, text);
+            }
             Op::Break => { s.changed = false; return Stop::Yes }
             Op::Rewrite(rw) => rw,
         };
@@ -1108,6 +1131,13 @@ fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> S
             None if !rw.redirect && !old.is_empty() => "?".to_string(),
             None => String::new(),
         };
+        if let Some(said) = &mut s.said {
+            let flag = match (rw.redirect, rw.flag) {
+                (true, _) if rw.status == 301 => "permanent", (true, _) => "redirect",
+                (_, Flag::Last) => "last", (_, Flag::Break) => "break", (_, Flag::Next) => "no flag",
+            };
+            said.push(format!("rewrite {} {} -> {uri}{args} ({flag})", rw.written.at, to.uri));
+        }
         if rw.redirect { return Stop::Answer(Box::new(redirect(rw.status, format!("{uri}{args}")))); }
         if uri.is_empty() { error_log(s.level, to, "the rewritten URI has a zero length"); return Stop::Answer(Box::new(special(500))); }
         let target = format!("{uri}{args}");
@@ -1138,7 +1168,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     }
     let mut to = Cow::Borrowed(r);
     realip(level, &mut to);
-    let mut s = Script { level, changed: false, moved: false, proxied: level.proxy.is_some() };
+    let mut s = Script::new(level, false);
     let stop = script(&mut to, &level.script, &mut s);
     let (level, moved) = (s.level, s.moved);
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
@@ -2253,7 +2283,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
 
 async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Found<'a>, client: Option<&mut Stream>) -> Result<Found<'a>, (Box<Response>, &'a Level)> {
     if server.level.script.is_empty() { return Ok(found); }
-    let mut s = Script { level: &server.level, changed: false, moved: false, proxied: false };
+    let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
     match ended(to, s.level, "", stop, client).await {
         Some(resp) => Err((resp, s.level)),
@@ -3437,6 +3467,17 @@ pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(
         if let Some(caps) = re.captures(&crate::vars::bytes(&r.uri)) { r.set_byte_captures(re, &caps); }
     }
     Ok((server, search.found, r))
+}
+
+/// The index of the location that takes `r` in `server` after a rewrite changed its URI, with
+/// the captures of a regex location set on `r`, as `located` finds it.
+pub fn relocated(server: &Server, r: &Request) -> Option<usize> {
+    let mut search = Search { found: None, regex: None };
+    search.level(&server.locations, &server.children, &r.uri);
+    if let Some(Match::Regex(re)) = search.regex.map(|i| &server.locations[i].kind) {
+        if let Some(caps) = re.captures(&crate::vars::bytes(&r.uri)) { r.set_byte_captures(re, &caps); }
+    }
+    search.found
 }
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
@@ -7103,7 +7144,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(!reads_body(&Level::default(), &[]));
         assert!(reads_body(&Level { try_files: Some(Arc::new(TryFiles { files: Vec::new(), fallback: Fallback::Status(404) })), ..Level::default() }, &[]));
         assert!(reads_body(&Level { post_action: Some("/a".into()), ..Level::default() }, &[]));
-        let returns = Level { script: vec![Op::Return(204, Template::default())], ..Level::default() };
+        let returns = Level { script: vec![Op::Return(204, Template::default(), String::new())], ..Level::default() };
         assert!(!reads_body(&returns, &[]));
         assert!(reads_body(&returns, &[Op::Break]));
     }

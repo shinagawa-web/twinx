@@ -3,7 +3,8 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::conf::{Condition, Config, Level, Location, Op, Server, ServerName};
+use crate::conf::{Condition, Config, Level, Location, Proxy, Server, ServerName};
+use crate::http::{Script, Stop};
 use crate::vars::{Part, Sent, Var};
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
@@ -14,10 +15,14 @@ a request goes to, one line each:
   server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...
   location FILE:LINE MATCH
 
-then one line for each if block of the location whose condition holds, or
-that explain cannot evaluate:
+then the lines of the rewrite module's script of the server, then of the
+location: one for each if block whose condition holds, or that explain cannot
+evaluate, each rewrite that matches, and the return that ends the run, with a
+new location line when a rewrite searches the location again:
 
   if FILE:LINE[ unevaluated] (CONDITION)
+  rewrite FILE:LINE URI -> NEWURI (last|break|redirect|permanent|no flag)
+  return FILE:LINE STATUS[ TEXT]
 
 then, when the location has limit_except, whether its level applies to the
 request, and whether allow and deny answer 403:
@@ -51,10 +56,15 @@ The if conditions are run in order, as serving runs them, and the request
 takes the level of the last one that holds: the lines below say that level's
 proxy_pass, fastcgi_pass and add_header, inherited from the location as nginx
 inherits them. FILE:LINE is the if directive and CONDITION its arguments as
-written. A return or break ends the conditions run, as it ends serving's.
--f, -d, -e and -x, which ask the filesystem, and a condition with a variable
-known only later or after set or rewrite, which explain does not run, are
-\"unevaluated\"; the level is then the one of the conditions before.
+written. set, rewrite, return and break run as serving runs them, with
+serving's own code: set gives its variable to the lines after it, a rewrite
+changes the URI, and break, a return or a rewrite with a flag ends the run. A
+rewrite in the server, or one with last, searches the location again, up to
+nginx's 10 cycles (\"rewrite cycles status=500\" after). A return, or a
+rewrite with redirect or permanent, answers the request: no upstream or
+fastcgi lines follow. -f, -d, -e and -x, which ask the filesystem, and a
+condition with a variable known only later are \"unevaluated\"; the level is
+then the one of the conditions before.
 
 The limit_except level applies when the method is not one of METHODS, as
 written; GET lists HEAD too. Its level then replaces the location's, with its
@@ -75,9 +85,10 @@ name of an upstream block or the address as written, or as its variables give
 them. URI is the path and the query string, as serving sends them: the URI as
 received when proxy_pass has no URI part, else its URI part in place of the
 part the location matched. When proxy_pass uses a variable that request
-processing gives, such as one set gives, both lines say \"unevaluated\" and
-the upstream line gives the URL as written. When rewrite, set or try_files is
-run before proxying, which explain does not do, the URI is \"unevaluated\".
+processing gives later, both lines say \"unevaluated\" and the upstream line
+gives the URL as written. After a rewrite, the URI is the rewritten one, sent
+whole as serving sends it. When try_files is run before proxying, which
+explain does not do, the URI is \"unevaluated\".
 When the URL is invalid, the upstream line says \"status=500\" and why.
 
 The proxy_header lines are the request headers sent upstream, in order: one
@@ -114,8 +125,8 @@ order they are added. FILE:LINE is the add_header directive. WHEN is
 when the response has one of these statuses, which explain does not know.
 VALUE is the value for this request; a header with an empty value is not
 added. When the value uses a variable known only once the response is made,
-such as $status, $upstream_* or $sent_http_*, or one that set, rewrite or
-other request processing gives, the line says \"unevaluated\" and VALUE is
+such as $status, $upstream_* or $sent_http_*, or one that other
+request processing gives, the line says \"unevaluated\" and VALUE is
 the value as written.";
 
 /// The statuses add_header without "always" adds its header to.
@@ -174,61 +185,68 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     ask.headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
     head += "\r\n";
     let (server, location, r) = crate::http::route(config, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
-    let location = location.map(|i| &server.locations[i]);
-    let mut lines = vec![
-        server_line(server),
-        location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" "))),
-    ];
-    let level = location.map(|l| {
-        let limited = crate::http::limited(&l.level, &r);
+    let mut location = location.map(|i| &server.locations[i]);
+    let mut lines = vec![server_line(server), location_line(location)];
+    let mut to = std::borrow::Cow::Owned(r);
+    let (mut ended, mut moved) = (false, false);
+    // The server's script runs first, and a rewrite there searches the location again.
+    if !server.level.script.is_empty() {
+        let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
+        let stop = crate::http::script(&mut to, &server.level.script, &mut s);
+        lines.extend(s.said.take().unwrap_or_default());
+        ended = !matches!(stop, Stop::No | Stop::Yes);
+        if !ended && s.moved {
+            location = crate::http::relocated(server, &to).map(|i| &server.locations[i]);
+            lines.push(location_line(location));
+        }
+    }
+    let mut level = None;
+    // A rewrite ... last searches the location again, up to nginx's 10 cycles.
+    let mut cycles = 0;
+    while let (Some(l), false) = (location, ended) {
+        let limited = crate::http::limited(&l.level, &to);
         if let Some((_, _, w)) = &l.level.limit_except {
             lines.push(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" }));
         }
-        let mut taken = limited.unwrap_or(&l.level);
-        if_lines(&taken.script, &r, &mut taken, &mut lines);
-        taken
-    });
-    let access = level.and_then(access_line);
-    let denied = access.as_ref().is_some_and(|a| a.ends_with("status=403"));
+        let taken = limited.unwrap_or(&l.level);
+        let mut s = Script::new(taken, true);
+        let stop = crate::http::script(&mut to, &taken.script, &mut s);
+        lines.extend(s.said.take().unwrap_or_default());
+        level = Some(s.level);
+        moved |= s.moved;
+        ended = !matches!(stop, Stop::No | Stop::Yes);
+        if ended || !s.changed { break }
+        cycles += 1;
+        if cycles > 10 { lines.push("rewrite cycles status=500".into()); ended = true; break }
+        location = crate::http::relocated(server, &to).map(|i| &server.locations[i]);
+        lines.push(location_line(location));
+        level = None;
+    }
+    let r = &*to;
+    let access = level.filter(|_| !ended).and_then(access_line);
+    let denied = ended || access.as_ref().is_some_and(|a| a.ends_with("status=403"));
     lines.extend(access);
     if !denied {
-        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(server, l, level, &r)));
-        lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(level, &r)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(l, level, r, moved)));
+        lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(level, r)));
     }
-    lines.extend(header_lines(level.unwrap_or(&server.level), &r));
+    lines.extend(header_lines(level.unwrap_or(&server.level), r));
     Ok(lines)
 }
 
-/// Runs the `if` conditions of a location's script `ops` in order, as serving does with
-/// `http::holds`, adding a line for each that holds or that explain cannot evaluate; `taken` is
-/// left at the level of the last that holds. It stops at return and break, as serving does; after
-/// set or rewrite, which explain does not run, and for -f, -d, -e and -x, which ask the filesystem,
-/// a condition is unevaluated.
-fn if_lines<'a>(ops: &'a [Op], r: &crate::vars::Request, taken: &mut &'a Level, lines: &mut Vec<String>) -> bool {
-    for (i, op) in ops.iter().enumerate() {
-        let (cond, body, level, written) = match op {
-            Op::If(cond, body, level, written) => (cond, body, level, written),
-            Op::Return(..) | Op::Break => return false,
-            Op::Set(..) | Op::Rewrite(_) => {
-                ops[i..].iter().for_each(|o| if let Op::If(_, _, _, w) = o { lines.push(format!("if {} unevaluated {}", w.at, w.value)) });
-                return false;
-            }
-        };
-        let vars = match cond {
-            Condition::Var(t) | Condition::Match(t, ..) => vec![t],
-            Condition::Equal(t, to, _) => vec![t, to],
-            Condition::File(..) => { lines.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
-        };
-        if vars.iter().any(|t| t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
-            lines.push(format!("if {} unevaluated {}", written.at, written.value));
-            continue;
-        }
-        if !crate::http::holds(r, cond) { continue }
-        lines.push(format!("if {} {}", written.at, written.value));
-        *taken = level;
-        if !if_lines(body, r, taken, lines) { return false }
-    }
-    true
+fn location_line(location: Option<&Location>) -> String {
+    location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
+}
+
+/// Whether explain cannot evaluate the if condition `cond` for `r`: -f, -d, -e and -x ask the
+/// filesystem, and some variables are known only later.
+pub(crate) fn unknown(cond: &Condition, r: &crate::vars::Request) -> bool {
+    let vars = match cond {
+        Condition::Var(t) | Condition::Match(t, ..) => vec![t],
+        Condition::Equal(t, to, _) => vec![t, to],
+        Condition::File(..) => return true,
+    };
+    vars.iter().any(|t| t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))))
 }
 
 /// The line of what the allow and deny rules of `level` do, as serving's access phase does with
@@ -243,14 +261,17 @@ fn access_line(level: &Level) -> Option<String> {
 
 /// The lines of where the location's proxy_pass sends `r` and the URI it sends, as serving builds
 /// them with `http::upstream_uri`.
-fn proxy_lines(server: &Server, l: &Location, level: &Level, r: &crate::vars::Request) -> Vec<String> {
+fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: bool) -> Vec<String> {
     let (Some(p), Some(w)) = (&level.proxy, &level.proxy_pass) else { return Vec::new() };
     if p.url.as_ref().is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
         let mut lines = vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
         lines.extend(proxy_header_lines(level, r, None));
         return lines;
     }
-    let (host, uri) = match crate::http::upstream_uri(p, r, &l.path) {
+    // After a rewrite, serving sends the URI as rewritten, without proxy_pass's URI part.
+    let unparted = Proxy { uri: None, ..(**p).clone() };
+    let sent = if moved && p.uri.is_some() && level.try_files.is_none() { &unparted } else { &**p };
+    let (host, uri) = match crate::http::upstream_uri(sent, r, &l.path) {
         Ok(t) => t,
         Err(e) => return vec![format!("upstream {} status=500 {e}", w.at)],
     };
@@ -258,10 +279,8 @@ fn proxy_lines(server: &Server, l: &Location, level: &Level, r: &crate::vars::Re
         None => w.value.strip_suffix(p.uri.as_deref().unwrap_or_default()).unwrap_or(&w.value).to_string(),
         Some(_) => format!("http://{host}"),
     };
-    // Serving runs rewrite, set and try_files first, which can change the URI.
-    // An if block with no script of its own changes the level, not the URI.
-    let ran = !server.level.script.is_empty() || l.level.script.iter().any(|o| !matches!(o, Op::If(_, body, ..) if body.is_empty())) || level.try_files.is_some();
-    let uri = if ran { "unevaluated".to_string() } else { uri };
+    // try_files, which asks the filesystem, can change the URI.
+    let uri = if level.try_files.is_some() { "unevaluated".to_string() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
     lines.extend(proxy_header_lines(level, r, Some(host)));
     lines
@@ -493,13 +512,38 @@ mod tests {
         let conf = "location ~ ^/r/(.*)$ { proxy_pass http://$host:9000/s/$1$is_args$args; }";
         assert_eq!(proxied(conf, "http://a:8080/r/z?k=v"), ["upstream t:4 http://a:9000", "uri t:4 /s/z?k=v"]);
         assert_eq!(proxied("location / { proxy_pass http://$arg_h; }", "http://a:8080/p?h=u"), ["upstream t:4 http://u", "uri t:4 /p?h=u"]);
-        // A variable that set gives is not known to explain.
-        assert_eq!(proxied("location / { set $b u; proxy_pass http://$b; }", "http://a:8080/p"), ["upstream t:4 unevaluated http://$b", "uri t:4 unevaluated"]);
+        // A variable that set gives, as serving runs set first.
+        assert_eq!(proxied("location / { set $b u; proxy_pass http://$b; }", "http://a:8080/p"), ["upstream t:4 http://u", "uri t:4 /p"]);
+        // One that only the response gives is not known.
+        assert_eq!(proxied("location / { proxy_pass http://$status; }", "http://a:8080/p"), ["upstream t:4 unevaluated http://$status", "uri t:4 unevaluated"]);
     }
 
     #[test]
-    fn leaves_the_uri_a_rewrite_changes_unevaluated() {
-        assert_eq!(proxied("location / { rewrite ^/a(.*)$ /b$1 break; proxy_pass http://127.0.0.1:9000; }", "http://a:8080/a1"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 unevaluated"]);
+    fn says_the_uri_a_rewrite_changes() {
+        let conf = "location / { rewrite ^/a(.*)$ /b$1 break; proxy_pass http://127.0.0.1:9000/x/; }";
+        assert_eq!(explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", "http://a:8080/a1?k", &[])[2..5], ["rewrite t:4 /a1 -> /b1?k (break)", "upstream t:4 http://127.0.0.1:9000", "uri t:4 /b1?k"]);
+    }
+
+    fn script_of(conf: &str, url: &str) -> Vec<String> {
+        let wanted = ["location ", "rewrite ", "return ", "if ", "upstream ", "uri "];
+        explained(conf, "GET", url, &[]).into_iter().skip(1).filter(|l| wanted.iter().any(|w| l.starts_with(w))).collect()
+    }
+
+    #[test]
+    fn runs_rewrite_last_and_searches_the_location_again() {
+        let conf = "server { listen 127.0.0.1:8080;\nlocation /a/ {\nrewrite ^/a/(.*)$ /b/$1 last;\n}\nlocation /b/ {\nproxy_pass http://127.0.0.1:9000;\n}\n}";
+        assert_eq!(script_of(conf, "http://a:8080/a/z"), ["location t:4 /a/", "rewrite t:5 /a/z -> /b/z (last)", "location t:7 /b/", "upstream t:8 http://127.0.0.1:9000", "uri t:8 /b/z"]);
+        // A loop ends after nginx's 10 cycles.
+        let looped = "server { listen 127.0.0.1:8080;\nlocation / {\nrewrite ^ /x last;\n}\n}";
+        assert_eq!(explained(looped, "GET", "http://a:8080/", &[]).last().unwrap(), "rewrite cycles status=500");
+    }
+
+    #[test]
+    fn runs_the_server_script_first_and_ends_at_return_or_redirect() {
+        let conf = "server { listen 127.0.0.1:8080;\nrewrite ^/old/(.*)$ /new/$1;\nlocation /new/ {\nreturn 302 /n$uri;\n}\nlocation /p {\nrewrite ^ http://e.example/p permanent;\n}\nlocation /t {\nreturn 200 \"t $uri\";\n}\n}";
+        assert_eq!(script_of(conf, "http://a:8080/old/z"), ["location none", "rewrite t:4 /old/z -> /new/z (no flag)", "location t:5 /new/", "return t:6 302 /n/new/z"]);
+        assert_eq!(script_of(conf, "http://a:8080/p"), ["location t:8 /p", "rewrite t:9 /p -> http://e.example/p (permanent)"]);
+        assert_eq!(script_of(conf, "http://a:8080/t"), ["location t:11 /t", "return t:12 200 t /t"]);
     }
 
     fn proxy_headers_of(conf: &str, url: &str) -> Vec<String> {
@@ -515,7 +559,7 @@ mod tests {
         let lines: Vec<String> = explained(conf, "GET", "http://a:8080/", &[])[4..].to_vec();
         assert_eq!(lines, ["proxy_header default Host: u"]);
         // Not known when the upstream is not.
-        assert_eq!(proxy_headers_of("location / { set $b u; proxy_pass http://$b; }", "http://a:8080/"), ["proxy_header default unevaluated Host: $proxy_host", PASSED]);
+        assert_eq!(proxy_headers_of("location / { proxy_pass http://$status; }", "http://a:8080/"), ["proxy_header default unevaluated Host: $proxy_host", PASSED]);
     }
 
     #[test]
@@ -637,9 +681,9 @@ mod tests {
     }
 
     #[test]
-    fn leaves_a_condition_on_files_or_after_set_unevaluated() {
+    fn leaves_a_condition_on_files_unevaluated_and_runs_set() {
         let conf = "location / {\nif (!-f $request_filename) {\nadd_header X-F f;\n}\nif ($uri) { }\nset $a 1;\nif ($a) { }\n}";
-        assert_eq!(ifs_of(conf, "http://a:8080/", &[]), ["if t:5 unevaluated (!-f $request_filename)", "if t:8 ($uri)", "if t:10 unevaluated ($a)"]);
+        assert_eq!(ifs_of(conf, "http://a:8080/", &[]), ["if t:5 unevaluated (!-f $request_filename)", "if t:8 ($uri)", "if t:10 ($a)"]);
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {
