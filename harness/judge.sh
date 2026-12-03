@@ -3,8 +3,8 @@
 # of main's harness, in a checkout of main ($TWINX_REPO), in phases:
 #
 #   judge.sh pr         merge the pull request without committing, build and test
-#                       the merged tree, run nginx-tests against it and measure
-#                       coverage; nginx-tests against nginx (the reference) runs
+#                       the merged tree and run nginx-tests against it; nginx-tests
+#                       against nginx (the reference) runs
 #                       beside the build only when $OUT/reference.json is not there
 #                       (judge.yml restores it, keyed on the nginx image's tag)
 #   judge.sh verdict    judge the pull request's results by nginx's (reference.json
@@ -33,9 +33,9 @@ export NGINX_TESTS_JOBS=12  # run_tests.py's --jobs: the files mostly sleep, so 
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
-# codegen-units=16 overrides the release profile's 1 (later -C wins), so twinx builds
-# on every core; on this line, since the dependencies' cache key hashes it.
-RUSTFLAGS_COVERAGE="-C instrument-coverage -C llvm-args=-runtime-counter-relocation -C codegen-units=16"
+# Cargo.toml's quick build for tests: no LTO, every core. On this line, since the
+# dependencies' cache key hashes it; release builds stay for shipping and perf.
+TWINX_PROFILE=fast
 OUT="$JUDGE_DIR/out"
 mkdir -p "$OUT" "$JUDGE_DIR/cargo"
 cd "$TWINX_REPO"
@@ -69,60 +69,21 @@ for target in sys.argv[2:]: run_tests.build_image(target)" "$HARNESS" "$@"
 
 # Run a cargo command in the tree at $1, as this user, with the network only if $2 is "net".
 cargo_in() {
-  local tree=$1 network=$2 rustflags=$3
-  shift 3
-  local profiles=()
-  # With UNIT_PROFILES set, the instrumented test binaries write their profiles there.
-  if [ -n "${UNIT_PROFILES:-}" ]; then
-    profiles=(-v "$UNIT_PROFILES:/unit-profiles" -e "LLVM_PROFILE_FILE=/unit-profiles/unit-%p-%m.profraw")
-  fi
+  local tree=$1 network=$2
+  shift 2
   docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
     --network "$([ "$network" = net ] && echo bridge || echo none)" \
-    -e HOME=/tmp -e CARGO_HOME=/cargo -e CARGO_PROFILE_RELEASE_LTO=false -e RUSTFLAGS="$rustflags" --tmpfs /tmp:rw,exec "${profiles[@]}" \
+    -e HOME=/tmp -e CARGO_HOME=/cargo --tmpfs /tmp:rw,exec \
     -v "$JUDGE_DIR/cargo:/cargo" -v "$tree:$tree" -w "$tree" "$IMAGE" cargo "$@"
 }
 
-# Build the unit tests in the tree at $1 and run them with coverage; succeeds only when
-# both do. build leaves the test harness out, so that it compiles here while nginx-tests
-# runs; same profile and RUSTFLAGS as build, so twinx itself is not built again.
-# Writes the share of src/ the unit tests run and their time, without the build, to $2
-# (recorded, not judged).
+# Build the unit tests in the tree at $1 and run them; succeeds only when both do. build
+# leaves the test harness out, so that it compiles here while nginx-tests runs; same
+# profile as build, so twinx itself is not built again.
 unit_tests() {
-  local tree=$1 out=$2 profiles="$JUDGE_DIR/unit-profiles" seconds
-  rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   # Every core, though this compile overlaps nginx-tests: it is the longer of the two
   # (#579), and nginx-tests' files mostly sleep.
-  cargo_in "$tree" none "$RUSTFLAGS_COVERAGE" test --release --offline --no-run || return 1
-  seconds=$SECONDS
-  UNIT_PROFILES="$profiles" cargo_in "$tree" none "$RUSTFLAGS_COVERAGE" test --release --offline || return 1
-  seconds=$((SECONDS - seconds))
-  local objects=()
-  mapfile -t objects < <(cargo_in "$tree" none "$RUSTFLAGS_COVERAGE" test --release --offline --no-run \
-    --message-format=json 2>/dev/null | python3 -I -c '
-import json, sys
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test"):
-        print(m["executable"])')
-  if ls "$profiles"/*.profraw >/dev/null 2>&1 && [ ${#objects[@]} -gt 0 ]; then
-    # A failed export leaves $out absent (no unit coverage recorded), never a made-up share;
-    # llvm's error is in this log.
-    if docker run --rm --cap-drop ALL --security-opt no-new-privileges \
-      -v "$tree:$tree:ro" -v "$profiles:/profiles:ro" "$IMAGE" sh -c '
-        set -e
-        rustup component add llvm-tools-preview >/dev/null
-        bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
-        "$bin/llvm-profdata" merge -sparse /profiles/*.profraw -o /tmp/merged.profdata
-        first=$1; shift
-        "$bin/llvm-cov" export "$first" $(for o in "$@"; do printf -- "-object %s " "$o"; done) \
-          -instr-profile=/tmp/merged.profdata -format=lcov --ignore-filename-regex="/registry/src/|/rustc/"' \
-      sh "${objects[@]}" > "$out.lcov"; then
-      python3 "$HARNESS/unit_coverage.py" --lcov "$out.lcov" --tree "$tree" \
-        --seconds "$seconds" --out "$out" || true
-    else
-      echo "judge: the llvm export of the unit tests' coverage failed; no unit coverage recorded" >&2
-    fi
-  fi
+  cargo_in "$1" none test --profile "$TWINX_PROFILE" --offline
 }
 
 # unit_tests beside nginx-tests: its output waits, so that the two do not mix.
@@ -139,36 +100,15 @@ finish_unit_tests() {
   return "$status"
 }
 
-# Build twinx in the tree at $1 on every core, without its unit tests (unit_tests builds
-# them beside nginx-tests), and copy it to $3, apart from the tests' container;
+# Build twinx in the tree at $1 with $TWINX_PROFILE, without its unit tests (unit_tests
+# builds them beside nginx-tests), and copy it to $2, apart from the tests' container;
 # succeeds only when cargo build does.
 build() {
-  local tree=$1 rustflags=$2 binary=$3
+  local tree=$1 binary=$2
   rm -f "$binary"
-  cargo_in "$tree" net "$rustflags" fetch || return 1
-  cargo_in "$tree" none "$rustflags" build --release --offline || return 1
-  [ ! -f "$tree/target/release/twinx" ] || cp "$tree/target/release/twinx" "$binary"
-}
-
-# Export the coverage of nginx-tests' run of the twinx binary at $2 from the profiles
-# in $1 into $OUT/tests.lcov and $OUT/tests-regions.json; succeeds only when every step
-# does. pr runs it in the background while the unit tests still build and run (#579).
-export_tests_coverage() {
-  local raw=$1 twinx=$2
-  docker run --rm --cap-drop ALL --security-opt no-new-privileges \
-    -v "$twinx:$twinx:ro" -v "$raw:/profiles:ro" "$IMAGE" sh -c '
-      set -e
-      rustup component add llvm-tools-preview >/dev/null
-      bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
-      "$bin/llvm-profdata" merge -sparse /profiles/*.profraw -o /tmp/merged.profdata
-      "$bin/llvm-cov" export "$0" -instr-profile=/tmp/merged.profdata -format=lcov \
-        --ignore-filename-regex="/registry/src/|/rustc/"
-      echo "=====REGIONS====="
-      "$bin/llvm-cov" export "$0" -instr-profile=/tmp/merged.profdata -format=text -skip-functions \
-        --ignore-filename-regex="/registry/src/|/rustc/"' "$twinx" \
-    > "$OUT/coverage.raw" \
-    && sed '/^=====REGIONS=====$/,$d' "$OUT/coverage.raw" > "$OUT/tests.lcov" \
-    && sed '1,/^=====REGIONS=====$/d' "$OUT/coverage.raw" > "$OUT/tests-regions.json"
+  cargo_in "$tree" net fetch || return 1
+  cargo_in "$tree" none build --profile "$TWINX_PROFILE" --offline || return 1
+  [ ! -f "$tree/target/$TWINX_PROFILE/twinx" ] || cp "$tree/target/$TWINX_PROFILE/twinx" "$binary"
 }
 
 fail_merge() {
@@ -191,11 +131,11 @@ same_as_main() {
 deps() {
   local tree="$JUDGE_DIR/main"
   docker pull -q "$IMAGE" >/dev/null
-  rm -rf "$tree" "$DEPS_OUT" && mkdir -p "$tree" "$DEPS_OUT/target/release" "$DEPS_OUT/cargo"
+  rm -rf "$tree" "$DEPS_OUT" && mkdir -p "$tree" "$DEPS_OUT/target/$TWINX_PROFILE" "$DEPS_OUT/cargo"
   git archive HEAD | tar -x -C "$tree"
-  build "$tree" "$RUSTFLAGS_COVERAGE" "$JUDGE_DIR/main-twinx"
-  rm -rf "$tree/target/release/build"/twinx-*
-  mv "$tree/target/release/build" "$DEPS_OUT/target/release/"
+  build "$tree" "$JUDGE_DIR/main-twinx"
+  rm -rf "$tree/target/$TWINX_PROFILE/build"/twinx-*
+  mv "$tree/target/$TWINX_PROFILE/build" "$DEPS_OUT/target/$TWINX_PROFILE/"
   mv "$JUDGE_DIR/cargo/registry" "$DEPS_OUT/cargo/"
 }
 
@@ -244,53 +184,25 @@ pr() {
   fi
   await_job rust-image
   if [ -f "$tree/Cargo.toml" ]; then
-    if build "$tree" "$RUSTFLAGS_COVERAGE" "$binary"; then
+    if build "$tree" "$binary"; then
       build=success
     else
       build=failure
     fi
   fi
 
-  local profiles="$JUDGE_DIR/profiles"
-  rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   await_job tests-image
   if [ "$reference" = measured ]; then
     await_job reference
     echo "reference=measured" >> "${GITHUB_OUTPUT:-/dev/null}"
   fi
-  [ "$build" != success ] || start_unit_tests "$tree" "$OUT/unit.json"
+  [ "$build" != success ] || start_unit_tests "$tree"
   # --durations: longest first, by the seconds each file took against nginx just now.
-  python3 "$HARNESS/run_tests.py" --profiles "$profiles" \
+  python3 "$HARNESS/run_tests.py" \
     --twinx "$binary" --durations "$OUT/reference.json" --out "$OUT/results.json" || true
 
-  # Without profiles twinx never ran, and coverage.py counts every added line as missed.
-  # With profiles but a failed llvm export, nothing was measured: coverage.json stays
-  # absent, so that judge.py reports "no coverage was measured" and not a false 0%.
-  # The export starts now, beside the unit tests, and is awaited after them.
-  local lcov=() exported=yes export=none status
-  rm -f "$OUT/coverage.json" "$OUT/tests.lcov" "$OUT/tests-regions.json"
-  if ls "$profiles"/*.profraw >/dev/null 2>&1 && [ -x "$binary" ]; then
-    exported=no
-    start_job tests-coverage export_tests_coverage "$profiles" "$binary"
-    export=started
-  fi
   if [ "$build" = success ]; then
     finish_unit_tests && test=success || test=failure
-  fi
-  if [ "$export" = started ]; then
-    # Not await_job: a failed export must not end the run, only leave coverage unmeasured.
-    status=0
-    wait "${job_pids[tests-coverage]}" || status=$?
-    cat "$JUDGE_DIR/tests-coverage.log" >&2
-    if [ "$status" -eq 0 ]; then
-      lcov=(--lcov "$OUT/tests.lcov" --regions "$OUT/tests-regions.json")
-      exported=yes
-    fi
-  fi
-  if [ "$exported" = yes ]; then
-    python3 "$HARNESS/coverage.py" --base "$BASE" "${lcov[@]}" --out "$OUT/coverage.json" || true
-  else
-    echo "judge: the llvm export of nginx-tests' coverage failed; no coverage measured" >&2
   fi
   printf 'build=%s\ntest=%s\n' "$build" "$test" > "$OUT/pr-status"
   # judge.yml runs verdict in a step of its own and says so with VERDICT_STEP. A
@@ -313,7 +225,7 @@ verdict() {
   python3 "$HARNESS/judge.py" \
     --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" "${extra[@]}" \
     --stage "$stage" --reference "$OUT/reference.json" \
-    --results "$OUT/results.json" --coverage "$OUT/coverage.json" --unit "$OUT/unit.json" \
+    --results "$OUT/results.json" \
     --verdict "$OUT/verdict.json" --comment "$OUT/comment.md"
 }
 

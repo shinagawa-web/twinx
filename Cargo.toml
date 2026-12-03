@@ -23,3 +23,11 @@ pwhash = "1"
 # One unit: the functions a request goes through are inlined across modules.
 codegen-units = 1
 lto = "fat"
+
+# The quick build for tests (the judge, local runs of the harness): no LTO and every
+# core. Shipped binaries and performance numbers stay on release.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

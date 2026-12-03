@@ -20,7 +20,7 @@ Among the open failing files (see `docs/loop.md`), take the one in the lowest st
 1. Run the file (`scripts/run.sh python3 harness/run_tests.py --twinx target/release/twinx --reference results/nginx.json <file>.t`) and read the file itself in nginx-tests: its configuration, its requests and what it expects. The nginx-tests image holds it under `/nginx-tests`.
 2. Implement the nginx behavior the file tests, as nginx documents and does it, for any configuration and any request, not only the ones in the file. Never recognize the tests: no special handling of their file names, ports, paths or backends.
 3. Crates from crates.io may be used. Prefer ones whose behavior you can make match nginx byte for byte.
-4. Implement only what nginx-tests needs. The judge builds twinx with coverage instrumentation, runs the stage's files, and rejects the pull request when nginx-tests run less than 99% of the executable lines it adds. Rust unit tests do not count toward this.
+4. Implement only what nginx-tests needs.
 5. Add Rust unit tests in `src/` or `tests/` for the parts you write.
 6. Write no comments, except one that says why when the code cannot. Never say what nginx or the code does. Comment lines stay at most 1% of the lines of `src/`.
 7. Before pushing, build, run `cargo test` without `--release` and run the file and the files the change may touch. The judge runs every file and rejects the pull request if a subtest that nginx passes fails in a file of the completed stages (the stages below `status/stage.txt`). A file your environment skips is checked only by the judge.

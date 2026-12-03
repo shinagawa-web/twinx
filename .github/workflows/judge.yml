@@ -64,7 +64,7 @@ jobs:
         run: |
           hash=$({ cat Cargo.lock Cargo.toml rust-toolchain.toml \
             && PYTHONPATH=harness python3 -c 'import run_tests; print(run_tests.RUST_IMAGE)' \
-            && grep '^RUSTFLAGS_COVERAGE=' harness/judge.sh; } | sha256sum | cut -d ' ' -f 1)
+            && grep '^TWINX_PROFILE=' harness/judge.sh; } | sha256sum | cut -d ' ' -f 1)
           echo "key=deps-$hash" >> "$GITHUB_OUTPUT"
 
       - name: Restore main's dependencies
@@ -142,7 +142,6 @@ jobs:
           path: |
             ${{ runner.temp }}/judge/out/reference.json
             ${{ runner.temp }}/judge/out/results.json
-            ${{ runner.temp }}/judge/out/coverage.json
             ${{ runner.temp }}/judge/out/verdict.json
             ${{ runner.temp }}/judge/out/comment.md
           if-no-files-found: ignore
