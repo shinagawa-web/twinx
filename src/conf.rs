@@ -23,6 +23,9 @@ const LIF: u16 = 64;
 const SIF: u16 = 128;
 const LMT: u16 = 256;
 const HSL: u16 = HTTP | SRV | LOC;
+const MAIL: u16 = 512;
+const MSRV: u16 = 1024;
+const MSM: u16 = MAIL | MSRV;
 
 pub const LEVELS: &[&str] = &["debug", "info", "notice", "warn", "error", "crit", "alert", "emerg"];
 
@@ -45,6 +48,22 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("use", EVENTS, 1, 1, false),
     ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
     ("http", MAIN, 0, 0, true),
+    ("mail", MAIN, 0, 0, true),
+    ("server", MAIL, 0, 0, true),
+    ("listen", MSRV, 1, usize::MAX, false),
+    ("protocol", MSRV, 1, 1, false),
+    ("server_name", MSM, 1, 1, false),
+    ("timeout", MSM, 1, 1, false),
+    ("auth_http", MSM, 1, 1, false),
+    ("imap_capabilities", MSM, 1, usize::MAX, false),
+    ("pop3_capabilities", MSM, 1, usize::MAX, false),
+    ("smtp_capabilities", MSM, 1, usize::MAX, false),
+    ("imap_auth", MSM, 1, usize::MAX, false),
+    ("pop3_auth", MSM, 1, usize::MAX, false),
+    ("smtp_auth", MSM, 1, usize::MAX, false),
+    ("starttls", MSM, 1, 1, false),
+    ("ssl_certificate", MSM, 1, 1, false),
+    ("ssl_certificate_key", MSM, 1, 1, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -346,6 +365,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
+    "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
 ];
 
@@ -849,6 +869,7 @@ pub struct Config {
     pub workers: usize,
     pub temp_paths: Vec<PathBuf>,
     pub servers: Vec<Server>,
+    pub mail: Vec<Arc<crate::mail::Server>>,
 }
 
 #[derive(Debug)]
@@ -876,6 +897,25 @@ struct Builder<'a> {
     ignored: Vec<String>,
     /// nginx's warnings for obsolete directives, in the order they are read.
     obsolete: Vec<String>,
+}
+
+#[derive(Clone)]
+struct MailLevel {
+    server_name: Option<String>,
+    timeout: Duration,
+    auth_http: Option<String>,
+    protocol: Option<crate::mail::Protocol>,
+    capabilities: [Option<Vec<String>>; 3],
+    auth: [Option<u8>; 3],
+    starttls: Option<(crate::mail::Starttls, String)>,
+    certificates: Vec<(PathBuf, String)>,
+    keys: Vec<PathBuf>,
+}
+
+impl Default for MailLevel {
+    fn default() -> MailLevel {
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new() }
+    }
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
@@ -910,7 +950,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new() };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -982,12 +1022,13 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.conflicts.extend(skipped_try_files(block));
                 if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block)) }
             }
+            "mail" => config.mail = b.mail(d.block.as_deref().unwrap_or_default())?,
             _ => {}
         }
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
     if root && config.user.is_none() && !crate::config::analyzing() { config.user = Some(default_user()?) }
-    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).collect();
+    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).collect();
     listening.sort();
     listening.dedup();
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
@@ -1334,6 +1375,96 @@ fn nginx_has(name: &str) -> bool {
 }
 
 impl Builder<'_> {
+    fn mail(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::mail::Server>>, String> {
+        use crate::mail::{Protocol, Starttls};
+        let top = self.mail_level(block, MAIL, MailLevel::default())?;
+        let mut servers = Vec::new();
+        let mut seen: Vec<SocketAddr> = Vec::new();
+        for d in block.iter().filter(|d| d.name == "server") {
+            let inner = d.block.as_deref().unwrap_or_default();
+            let l = self.mail_level(inner, MSRV, top.clone())?;
+            let mut listen = Vec::new();
+            let mut guessed = None;
+            for e in inner.iter().filter(|e| e.name == "listen") {
+                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind") {
+                    let known = ["ssl", "proxy_protocol", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "multipath"].iter().any(|k| p.starts_with(k));
+                    return Err(if known { format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx in {}", e.at) } else { format!("invalid parameter \"{p}\" in {}", e.at) });
+                }
+                let addr = listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
+                if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
+                seen.push(addr);
+                listen.push(addr);
+                if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
+            }
+            if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
+            let protocol = l.protocol.or(guessed).ok_or_else(|| format!("unknown mail protocol for server in {}", d.at))?;
+            if l.auth_http.is_none() { return Err(format!("no \"auth_http\" is defined for server in {}", d.at)) }
+            let i = protocol as usize;
+            let caps = l.capabilities[i].clone().unwrap_or_else(|| protocol.default_capabilities());
+            let name = l.server_name.clone().unwrap_or_else(|| crate::vars::hostname().to_lowercase());
+            let mut server = crate::mail::Server::new(listen, protocol, name, &caps, l.auth[i].unwrap_or_else(|| protocol.default_auth()));
+            server.timeout = l.timeout;
+            server.starttls = l.starttls.as_ref().map_or(Starttls::Off, |s| s.0);
+            if let Some((_, at)) = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off) {
+                if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"starttls\" directive in {at}")) }
+            }
+            if !l.certificates.is_empty() && !crate::config::analyzing() {
+                let keys = &l.keys;
+                if keys.len() < l.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" in {}", l.certificates[keys.len()].0.display(), l.certificates[keys.len()].1)) }
+                let files: Vec<(&Path, &Path)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.as_path(), k.as_path())).collect();
+                let options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+                server.tls = Some(crate::tls::server((&files, None), None, &[], options)?.config);
+            }
+            servers.push(Arc::new(server));
+        }
+        Ok(servers)
+    }
+
+    fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
+        use crate::mail::{Protocol, Starttls};
+        let (mut caps_set, mut certs_set) = ([false; 3], [false; 2]);
+        for (i, d) in block.iter().enumerate() {
+            self.check(d, ctx)?;
+            once(&block[..i], d)?;
+            let at = |m: String| format!("{m} in {}", d.at);
+            let protocol = |n: &str| Protocol::named(n.split('_').next().unwrap_or_default());
+            match d.name.as_str() {
+                "server_name" => l.server_name = Some(d.args[0].clone()),
+                "timeout" => l.timeout = millis(&d.args[0]).map_err(at)?,
+                "auth_http" => {
+                    let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
+                    let host = url.split('/').next().unwrap_or_default();
+                    if !crate::config::analyzing() && unresolved(host).is_none() && listen(host).is_err() {
+                        return Err(at(format!("host not found in auth_http \"{}\"", d.args[0])));
+                    }
+                    l.auth_http = Some(d.args[0].clone());
+                }
+                "protocol" => l.protocol = Some(Protocol::named(&d.args[0]).ok_or_else(|| at(format!("unknown protocol \"{}\"", d.args[0])))?),
+                "imap_capabilities" | "pop3_capabilities" | "smtp_capabilities" => {
+                    let i = protocol(&d.name).map_or(0, |p| p as usize);
+                    if !caps_set[i] { l.capabilities[i] = Some(Vec::new()); caps_set[i] = true; }
+                    l.capabilities[i].get_or_insert_default().extend(d.args.iter().cloned());
+                }
+                "imap_auth" | "pop3_auth" | "smtp_auth" => {
+                    let p = protocol(&d.name).unwrap_or(Protocol::Imap);
+                    let bits = crate::mail::auth_methods(p, &d.args).map_err(at)?;
+                    l.auth[p as usize] = Some(l.auth[p as usize].filter(|_| block[..i].iter().any(|b| b.name == d.name)).unwrap_or(0) | bits);
+                }
+                "starttls" => l.starttls = Some((match d.args[0].as_str() { "on" => Starttls::On, "off" => Starttls::Off, "only" => Starttls::Only, v => return Err(at(format!("invalid value \"{v}\""))) }, d.at.clone())),
+                "ssl_certificate" => {
+                    if !certs_set[0] { l.certificates.clear(); certs_set[0] = true; }
+                    l.certificates.push((self.path(&d.args[0]), d.at.clone()));
+                }
+                "ssl_certificate_key" => {
+                    if !certs_set[1] { l.keys.clear(); certs_set[1] = true; }
+                    l.keys.push(self.path(&d.args[0]));
+                }
+                _ => {}
+            }
+        }
+        Ok(l)
+    }
+
     fn check(&self, d: &Directive, ctx: u16) -> Result<(), String> {
         let at = &d.at;
         let named = || DIRECTIVES.iter().filter(|s| s.0 == d.name);
@@ -4857,7 +4988,7 @@ mod tests {
         assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
-        assert_eq!(build_text("mail { server { listen 1; } }").unwrap_err(), not_implemented("mail"));
+        assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; auth_http_header X-A 1; } }").unwrap_err(), not_implemented("auth_http_header"));
         assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
@@ -5003,16 +5134,34 @@ mod tests {
         // and what comes after is read to the end.
         let text = "events { }\nstream {\nmap $remote_addr $m { default gzip_proxied; }\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         let (built, notes) = analyzed(text);
-        assert_eq!(built.unwrap().servers.len(), 1);
+        let built = built.unwrap();
+        assert_eq!((built.servers.len(), built.mail.len()), (1, 1));
         let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" directive is not implemented by twinx");
         assert_eq!(notes, [
             noted("stream", 2), noted("map", 3), noted("server", 4), noted("listen", 5), noted("proxy_pass", 6),
-            noted("mail", 9), noted("auth_http", 10), noted("server", 11), noted("listen", 12), noted("protocol", 13),
         ]);
         // One nginx does not have is noted as unknown, as in http.
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn mail_servers_are_refused_as_nginx_refuses_them() {
+        let err = |t: &str| build_text(t).unwrap_err();
+        assert_eq!(err("mail { server { listen 127.0.0.1:8025; protocol smtp; } }"), "no \"auth_http\" is defined for server in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; } }"), "unknown mail protocol for server in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { protocol smtp; } }"), "no \"listen\" is defined for server in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; starttls on; } }"), "no \"ssl_certificate\" is defined for the \"starttls\" directive in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; listen 127.0.0.1:8025; } }"), "duplicate \"127.0.0.1:8025\" address and port pair in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtpx; } }"), "unknown protocol \"smtpx\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; pop3_auth plain foo; server { listen 127.0.0.1:8025; protocol pop3; } }"), "invalid value \"foo\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol pop3; starttls maybe; } }"), "invalid value \"maybe\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025 foo; protocol pop3; } }"), "invalid parameter \"foo\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; imap_capabilities; }"), "invalid number of arguments in \"imap_capabilities\" directive in t.conf:1");
+        assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
+        let built = build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:8143; protocol imap; } }").unwrap();
+        assert_eq!(built.mail.iter().map(|s| s.protocol).collect::<Vec<_>>(), [crate::mail::Protocol::Smtp, crate::mail::Protocol::Imap]);
     }
 
     #[test]
@@ -5028,7 +5177,7 @@ mod tests {
         assert_eq!(read("events { }\nstream {\nmap $nope $m { default 1; }\n}"), Err("unknown \"nope\" variable in t.conf:3".into()));
         // A directive that takes a plain string is left alone, and mail has no variables.
         assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_ssl_ciphers $nope;\n}\n}"), Ok(()));
-        assert_eq!(read("events { }\nmail {\nserver {\nlisten 1;\nprotocol smtp;\nauth_http_header X-V $nope;\n}\n}"), Ok(()));
+        assert_eq!(read("events { }\nmail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 1;\nprotocol smtp;\nauth_http_header X-V $nope;\n}\n}"), Ok(()));
     }
 
     #[test]
