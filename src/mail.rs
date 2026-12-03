@@ -85,6 +85,7 @@ pub struct Server {
     pub auth_http_headers: String,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
     pub client_buffer: usize,
+    pub greeting_delay: Duration,
     auth: u8,
     replies: Replies,
 }
@@ -102,7 +103,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, client_buffer: BUFFER, auth, replies }
+        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, client_buffer: BUFFER, greeting_delay: Duration::ZERO, auth, replies }
     }
 }
 
@@ -911,6 +912,19 @@ pub async fn serve(server: Arc<Server>, mut tcp: TcpStream, (peer, addr, number)
         io = secured;
     }
     if server.protocol == Protocol::Smtp { client.host = client_host(&server, peer.ip()).await }
+    if server.protocol == Protocol::Smtp && !server.greeting_delay.is_zero() {
+        match tokio::time::timeout(server.greeting_delay, io.fill()).await {
+            Err(_) => {}
+            Ok(Ok(())) => {
+                let sent: Vec<u8> = io.rest().iter().map(|&b| if b == b'\r' || b == b'\n' { b'_' } else { b }).collect();
+                state(&format!("client was rejected before greeting: \"{}\"", String::from_utf8_lossy(&sent)));
+                let _ = io.send(b"554 5.7.0 Improper use of SMTP command pipelining\r\n").await;
+                let _ = io.stream.shutdown().await;
+                return
+            }
+            Ok(Err(_)) => return,
+        }
+    }
     if io.send(&greeting(&server, &salt)).await.is_err() { return }
     let done = match server.protocol {
         Protocol::Imap => imap(&server, io, &salt, &client, &state).await,
@@ -1105,6 +1119,31 @@ mod tests {
         assert_eq!((up.is_some(), reply), (true, b"+OK pass ok\r\n".to_vec()));
         let (up, reply) = pop3_login(&s, &client(None), addr, b"u", b"p").await.unwrap();
         assert_eq!((up.is_some(), reply), (false, b"-ERR bad\r\n".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn smtp_greeting_delay_rejects_a_client_that_speaks_first() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut s = server(Protocol::Smtp, &[], PLAIN, Starttls::Off);
+        s.greeting_delay = Duration::from_millis(300);
+        let s = Arc::new(s);
+        let mut early = TcpStream::connect(addr).await.unwrap();
+        early.write_all(b"HELO example.com\r\n").await.unwrap();
+        let (tcp, peer) = listener.accept().await.unwrap();
+        let mut seen = Vec::new();
+        let ((), read) = tokio::join!(serve(s.clone(), tcp, (peer, addr, 1)), early.read_to_end(&mut seen));
+        read.unwrap();
+        assert_eq!(seen, b"554 5.7.0 Improper use of SMTP command pipelining\r\n");
+        let mut patient = TcpStream::connect(addr).await.unwrap();
+        let (tcp, peer) = listener.accept().await.unwrap();
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        tokio::select! {
+            _ = serve(s, tcp, (peer, addr, 2)) => panic!("the session ended"),
+            n = patient.read(&mut buf) => assert!(buf[..n.unwrap()].starts_with(b"220 ")),
+        }
+        assert!(started.elapsed() >= Duration::from_millis(250));
     }
 
     #[test]

@@ -80,6 +80,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("resolver", MSM, 1, usize::MAX, false),
     ("resolver_timeout", MSM, 1, 1, false),
     ("smtp_client_buffer", MSM, 1, 1, false),
+    ("smtp_greeting_delay", MSM, 1, 1, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -942,11 +943,12 @@ struct MailLevel {
     resolver: Option<Arc<Resolver>>,
     resolver_timeout: Duration,
     client_buffer: usize,
+    greeting_delay: Duration,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096 }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, greeting_delay: Duration::ZERO }
     }
 }
 
@@ -1452,6 +1454,7 @@ impl Builder<'_> {
             server.real_ip_from = l.real_ip_from.clone().unwrap_or_default();
             server.resolver = l.resolver.clone().map(|r| (r, l.resolver_timeout));
             server.client_buffer = l.client_buffer;
+            server.greeting_delay = l.greeting_delay;
             if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
                 server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
             }
@@ -1534,6 +1537,7 @@ impl Builder<'_> {
                 "resolver" => l.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => l.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
                 "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
+                "smtp_greeting_delay" => l.greeting_delay = millis(&d.args[0]).map_err(at)?,
                 "xclient" => l.xclient = flag(d).map_err(at)?,
                 "auth_http_header" => {
                     if !headers_set { l.auth_http_headers = Some(String::new()); headers_set = true; }
@@ -5072,7 +5076,7 @@ mod tests {
         assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
-        assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; smtp_greeting_delay 1s; } }").unwrap_err(), not_implemented("smtp_greeting_delay"));
+        assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
         assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
@@ -5262,6 +5266,8 @@ mod tests {
         assert_eq!(built.mail.iter().map(|s| s.resolver.as_ref().map(|r| r.1.as_secs())).collect::<Vec<_>>(), [Some(2), None, Some(1)]);
         let built = build_text("mail { auth_http 127.0.0.1:80; smtp_client_buffer 1k; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; smtp_client_buffer 128; } }").unwrap();
         assert_eq!(built.mail.iter().map(|s| s.client_buffer).collect::<Vec<_>>(), [1024, 128]);
+        let built = build_text("mail { auth_http 127.0.0.1:80; smtp_greeting_delay 500ms; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; smtp_greeting_delay 0; } }").unwrap();
+        assert_eq!(built.mail.iter().map(|s| s.greeting_delay.as_millis()).collect::<Vec<_>>(), [500, 0]);
         assert_eq!(err("mail { auth_http 127.0.0.1:80; smtp_client_buffer x; }"), "invalid value in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; proxy_smtp_auth maybe; }"), "invalid value \"maybe\" in \"proxy_smtp_auth\" directive, it must be \"on\" or \"off\" in t.conf:1");
     }
