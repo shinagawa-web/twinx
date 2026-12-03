@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::Directive;
-use crate::nginx_directives::NGINX_DIRECTIVES;
+use crate::nginx_directives::{Context, NGINX_DIRECTIVES};
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
 use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
@@ -639,7 +639,7 @@ struct Builder<'a> {
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let skipped;
-    let main = if crate::config::analyzing() { skipped = skip_unimplemented(main); &skipped } else { main };
+    let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new() };
@@ -738,11 +738,16 @@ const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset
 /// Read for checking and explaining, leaves out each directive that twinx does not implement,
 /// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
 /// lua-nginx-module has it, and as unknown otherwise. Serving stops at it as unknown.
-fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
+/// One that nginx has is first refused, as nginx refuses it, where nginx does not allow it.
+/// `ctx` is where `block` is, if it is somewhere nginx reads directives.
+fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<Directive>, String> {
     let mut out = Vec::new();
     for d in block {
         if !DIRECTIVES.iter().any(|s| s.0 == d.name) {
             let name = &d.name;
+            if ctx.is_some_and(|c| !nginx_allows(name, c)) {
+                return Err(format!("\"{name}\" directive is not allowed here in {}", d.at));
+            }
             let note = if nginx_has(name) {
                 format!("\"{name}\" is not implemented by twinx")
             } else if ["_by_lua_block", "_by_lua", "_by_lua_file"].iter().any(|s| name.ends_with(s)) {
@@ -758,10 +763,40 @@ fn skip_unimplemented(block: &[Directive]) -> Vec<Directive> {
             }
             continue;
         }
-        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(skip_unimplemented);
+        let inner_ctx = ctx.and_then(|c| inner_context(c, &d.name));
+        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx)).transpose()?;
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
-    out
+    Ok(out)
+}
+
+/// Where the directives in the block of `name` are, for a block at `ctx`, as nginx 1.30.6 sets
+/// cf->cmd_type for them; None for a block nginx does not have there.
+fn inner_context(ctx: Context, name: &str) -> Option<Context> {
+    use Context::*;
+    Some(match (ctx, name) {
+        (Main, "events") => Events,
+        (Main, "http") => Http,
+        (Main, "stream") => Stream,
+        (Main, "mail") => Mail,
+        (Http, "server") => HttpServer,
+        (Http, "upstream") => HttpUpstream,
+        (HttpServer | HttpLocation, "location") => HttpLocation,
+        (HttpServer, "if") => HttpServerIf,
+        (HttpLocation, "if") => HttpLocationIf,
+        (HttpLocation, "limit_except") => HttpLimitExcept,
+        (Stream, "server") => StreamServer,
+        (Stream, "upstream") => StreamUpstream,
+        (Mail, "server") => MailServer,
+        _ => return None,
+    })
+}
+
+/// Whether nginx allows a directive it has at `ctx`, in any module that has it. One nginx does
+/// not have is left to be noted as unknown.
+fn nginx_allows(name: &str, ctx: Context) -> bool {
+    let mut named = NGINX_DIRECTIVES.iter().filter(|d| d.name == name).peekable();
+    named.peek().is_none() || named.any(|d| d.contexts.iter().any(|&c| c == ctx || c == Context::Any))
 }
 
 /// The variable a directive defines, for one that twinx leaves out: split_clients, perl_set,
@@ -3260,13 +3295,36 @@ mod tests {
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { accept_mutex on; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { gzip_proxied any; } location / { limit_except GET { allow all; } } } }");
+        let (built, notes) = analyzed("events { accept_mutex on; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { allow all; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["accept_mutex", "hash", "gzip_proxied", "allow"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
+        assert_eq!(notes, ["accept_mutex", "hash", "rewrite_log", "ssi", "allow"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
         // Serving still stops at each.
         assert_eq!(build_text("http { split_clients $a $b { * 1; } }").unwrap_err(), "unknown directive \"split_clients\" in t.conf:1");
         assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), "unknown directive \"stream\" in t.conf:1");
+    }
+
+    #[test]
+    fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
+        // As nginx 1.30.6 refuses each.
+        let refused = |text: &str| analyzed(text).0.unwrap_err();
+        assert_eq!(refused("gzip_proxied any;\nevents { }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"), "\"map\" directive is not allowed here in t.conf:5");
+        assert_eq!(refused("events { gzip_proxied any; }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { if ($uri) { gzip_proxied any; } } }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { if ($uri) { gzip_proxied any; } } } }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { limit_except GET { gzip_proxied any; } } } }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; gzip_proxied any; } }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
+        // Where nginx allows it, it is only noted and left out.
+        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_types text/x;\nserver {\nlocation / {\ngzip_proxied any;\n}\n}\n}");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["t.conf:4: \"ssi_types\" is not implemented by twinx", "t.conf:7: \"gzip_proxied\" is not implemented by twinx"]);
+        // What is inside a skipped block is not looked at yet.
+        let (built, notes) = analyzed("events { } stream { server { listen 1; proxy_timeout 1s; } }");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["t.conf:1: \"stream\" is not implemented by twinx"]);
+        // Serving is unchanged: it stops at the directive as unknown.
+        assert_eq!(build_text("gzip_proxied any;").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
     }
 
     #[test]
