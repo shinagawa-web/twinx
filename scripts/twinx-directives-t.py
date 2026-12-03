@@ -3,10 +3,13 @@
 
 The test checks the verdict of the server under test's -t (for twinx, of
 "twinx check") on small configurations. Every directive of the table is tried
-in each context the table allows it in (accepted). The directives of MODULES,
-SAMPLES and OTHER_FLAGS are also tried in a context where they are not allowed,
-with one argument too few and with one too many (refused). The verdicts come
-from the table, which scripts/nginx-directives.py generates from nginx's source.
+in each context the table allows it in (accepted). Each directive with an
+accepted case is also tried, on that case's skeleton and arguments, in a context
+where it is not allowed and with one argument too few and one too many, where
+its kind allows them (refused). On nginx a refused case must name nginx's
+reason: NOT_ALLOWED or ARG_COUNT. The verdicts come from the table, which
+scripts/nginx-directives.py generates from nginx's source. The test ends with
+"accepted: N of M" and "refused: N of M".
 
 The arguments of an accepted case come from CONTEXT_SAMPLES, else SAMPLES, else
 the table's kind ("on" for a flag, "1" for each argument). PREREQS adds the
@@ -24,13 +27,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 TABLE = REPO / "src" / "nginx_directives.rs"
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_directives.t"
-
-# Every directive of these modules is covered or listed in LEFT_OUT.
-MODULES = [
-    "ngx_http_core_module",
-    "ngx_http_proxy_module",
-    "ngx_http_upstream_module",
-]
 
 # Sample arguments valid where the directive is allowed: (arguments, block body).
 # A flag directive needs none: it gets "on".
@@ -267,10 +263,7 @@ SAMPLES = {
     "zone": ("z 64k", None),
 }
 
-# Flag directives of the sample of other modules that are covered.
-OTHER_FLAGS = {"gzip", "rewrite_log", "uninitialized_variable_warn", "multi_accept", "accept_mutex"}
-
-# Directives of MODULES left out: no sample argument that is valid without
+# Directives left out: no sample argument that is valid without
 # more set up than one directive.
 LEFT_OUT = {
     "proxy_ssl_certificate": "needs a certificate file",
@@ -449,48 +442,42 @@ def directive(name, args, body):
     return f"{text} {body}" if body is not None else f"{text};"
 
 
-def cases(name, entries):
-    """(description, configuration, expected verdict) of one directive."""
-    allowed = sorted({c for e in entries for c in e[1]})
-    if "Any" in allowed:
-        return []
-    # The entry the sample is for: the first with a context in WRAP.
-    module, contexts, kind, counts, block = entries[0]
-    if name == "server":
-        # the upstream module's server; the http block's server is not covered
-        module, contexts, kind, counts, block = next(e for e in entries if "HttpUpstream" in e[1])
-    if name in SAMPLES:
-        sample, body = SAMPLES[name]
-        args = sample.split()
-    elif kind == "Flag":
-        args, body = ["on"], None
-    else:
-        return []
+NOT_ALLOWED = '"%s" directive is not allowed here'
+ARG_COUNT = 'invalid number of arguments in "%s" directive'
 
-    where = next(c for c in ALLOWED_ORDER if c in contexts)
+
+def cases(name, entries, samples):
+    """(description, configuration, "refused", nginx's text) of one directive:
+    in a context it is not allowed in, and with too few and too many arguments,
+    built on the accepted case of samples, {context: (module, kind, counts, args, body)}."""
+    allowed = sorted({c for e in entries for c in e[1]})
+    if "Any" in allowed or not samples:
+        return []
+    where = next((c for c in ALLOWED_ORDER if c in samples), next(iter(samples)))
+    module, kind, counts, args, body = samples[where]
     out = []
 
     wrong = next((c for c in REFUSED_ORDER if c not in allowed), None)
     if wrong:
-        out.append((f"{name} in {wrong}", WRAP[wrong].replace("X", directive(name, args, body)), "refused"))
+        out.append((f"{name} in {wrong}", wrap(wrong, directive(name, args, body), name, module),
+                    "refused", NOT_ALLOWED % name))
 
     if kind == "Flag":
-        few, many = [], args + ["off"]
+        few, many = [], ["on", "off"]
     elif kind == "Counts":
         few = args[: min(counts) - 1] if min(counts) > 0 else None
-        many = (args + [args[-1] if args else "a"] * (max(counts) + 1))[: max(counts) + 1]
+        many = (args + [args[-1] if args else "1"] * (max(counts) + 1))[: max(counts) + 1] \
+            if max(counts) < 7 else None
     elif kind == "OneOrMore":
         few, many = [], None
     elif kind == "TwoOrMore":
         few, many = args[:1], None
     else:
         few, many = None, None
-    if few is not None:
-        out.append((f"{name} with too few arguments",
-                    WRAP[where].replace("X", directive(name, few, body)), "refused"))
-    if many is not None:
-        out.append((f"{name} with too many arguments",
-                    WRAP[where].replace("X", directive(name, many, body)), "refused"))
+    for what, a in (("few", few), ("many", many)):
+        if a is not None:
+            out.append((f"{name} with too {what} arguments",
+                        wrap(where, directive(name, a, body), name, module), "refused", ARG_COUNT % name))
     return out
 
 
@@ -498,7 +485,7 @@ HEAD = """#!/usr/bin/perl
 
 # An extra test for twinx, not part of nginx-tests: the verdict of -t on a
 # directive in a context it is allowed in and in one it is not, and with too
-# few and too many arguments.
+# few and too many arguments. It ends with the number of each that passed.
 # Generated by scripts/twinx-directives-t.py from src/nginx_directives.rs.
 # Do not edit. Checked against nginx 1.30.6.
 
@@ -526,7 +513,8 @@ my $t = Test::Nginx->new()->has(qw/http proxy rewrite gzip upstream_keepalive/)
 
 ###############################################################################
 
-# each: a name, a configuration, and the verdict of -t
+# each: a name, a configuration, the verdict of -t, and for a refused case
+# the text nginx refuses it with
 
 my @cases = (
 """
@@ -534,22 +522,33 @@ my @cases = (
 TAIL = """);
 
 # twinx is measured with "twinx check", not -t; when it fails a case, the
-# first line of what it wrote is noted under the case.
+# first line of what it wrote is noted under the case. On nginx a refused case
+# must also be refused for its reason: the text it names is in what -t wrote.
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 my $said;
+my (%%passed, %%total);
 
-while (my ($name, $conf, $verdict) = splice @cases, 0, 3) {
-	is(check($t, $conf), $verdict, $name)
-		or $twinx && note("twinx: " . ($said // "read to the end"));
+while (my ($name, $conf, $verdict, $text) = splice @cases, 0, 4) {
+	$total{$verdict}++;
+	if (is(check($t, $conf, $text), $verdict, $name)) {
+		$passed{$verdict}++;
+	} else {
+		note(($twinx ? "twinx: " : "nginx: ") . ($said // "read to the end"));
+	}
+}
+
+for my $verdict (qw/ accepted refused /) {
+	diag("$verdict: " . ($passed{$verdict} // 0) . " of " . ($total{$verdict} // 0));
 }
 
 ###############################################################################
 
 # whether -t, or for twinx "twinx check", accepts a configuration:
-# "accepted" or "refused"
+# "accepted" or "refused"; on nginx, "refused for another reason" when what
+# -t wrote lacks the text expected
 
 sub check {
-	my ($t, $conf) = @_;
+	my ($t, $conf, $text) = @_;
 	my $d = $t->testdir();
 	$said = undef;
 
@@ -560,7 +559,7 @@ sub check {
 
 	if ($pid == 0) {
 		open STDOUT, '>', '/dev/null';
-		open STDERR, '>', $twinx ? "$d/check.err" : '/dev/null';
+		open STDERR, '>', "$d/check.err";
 		chdir $d;
 		exec($Test::Nginx::NGINX, 'check', "$d/nginx.conf") if $twinx;
 		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'nginx.conf', '-e', 'error.log',
@@ -571,12 +570,16 @@ sub check {
 	for (1 .. 1000) {
 		if (waitpid($pid, WNOHANG) == $pid) {
 			my $status = $?;
-			if ($twinx && $status != 0) {
-				($said) = split /\\n/, $t->read_file('check.err');
+			my $err = $t->read_file('check.err');
+			if ($status != 0) {
+				($said) = split /\\n/, $err;
 				$said //= 'exit status ' . ($status >> 8);
 				$said =~ s/\\Q$d\\E/<testdir>/g;
 			}
-			return $status == 0 ? 'accepted' : 'refused';
+			return 'accepted' if $status == 0;
+			return 'refused for another reason'
+				if !$twinx && $text ne '' && index($err, $text) < 0;
+			return 'refused';
 		}
 		select undef, undef, undef, 0.01;
 	}
@@ -622,7 +625,7 @@ def wrap(context, text, name, module):
 def accepted(name, entries):
     """(description, configuration, "accepted") in each context the table allows,
     and (context, reason) of those left out."""
-    out, left = [], []
+    out, left, samples = [], [], {}
     seen = set()
     for module, contexts, kind, counts, block in entries:
         for context in contexts:
@@ -650,27 +653,22 @@ def accepted(name, entries):
                 args = default_args(kind, counts)
                 body = "{ }" if block else None
             text = directive(name, args, body)
-            out.append((f"{name} in {context}", wrap(context, text, name, module), "accepted"))
-    return out, left
+            out.append((f"{name} in {context}", wrap(context, text, name, module), "accepted", ""))
+            samples[context] = (module, kind, counts, args, body)
+    return out, left, samples
 
 
 def main():
     entries = table()
-    accepted_cases, left = [], []
+    accepted_cases, left, refused_cases = [], [], []
     for name in sorted(entries):
-        c, l = accepted(name, entries[name])
+        c, l, samples = accepted(name, entries[name])
         accepted_cases += c
         left += [(name, ctx, why) for ctx, why in l]
-
-    names = sorted(n for n, es in entries.items() if any(e[0] in MODULES for e in es))
-    names += sorted(n for n in set(SAMPLES) | OTHER_FLAGS if n in entries and n not in names)
-    refused_cases = []
-    for name in names:
-        if name in LEFT_OUT:
-            continue
-        refused_cases += cases(name, entries[name])
+        refused_cases += cases(name, entries[name], samples)
     all_cases = accepted_cases + refused_cases
-    body = "".join(f"\t{perl_string(n)},\n\t\t{perl_string(c)},\n\t\t'{v}',\n" for n, c, v in all_cases)
+    body = "".join(f"\t{perl_string(n)},\n\t\t{perl_string(c)},\n\t\t'{v}', {perl_string(t)},\n"
+                   for n, c, v, t in all_cases)
     OUT.write_text(HEAD % len(all_cases) + body + TAIL % ())
     reasons = {}
     for _, _, why in left:
