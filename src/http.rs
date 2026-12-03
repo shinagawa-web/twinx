@@ -1495,7 +1495,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         Some(length) => if length.is_none_or(|n| n as u64 >= level.gzip_min_length) && gzips(level, &resp) {
             resp.vary = true;
             if gzip_ok(r, level) {
-                coded(&mut resp, Coder::gzip(Some(r.shared.clone())));
+                coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)));
                 resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
             }
         },
@@ -1504,7 +1504,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
                 resp.vary = true;
                 if gzip_ok(r, level) {
                     if resp.len() as u64 > PIECE || r.method == "HEAD" {
-                        coded(&mut resp, Coder::gzip(Some(r.shared.clone())));
+                        coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)));
                         resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
                     } else { load(r, level, &mut resp); }
                 }
@@ -2421,7 +2421,7 @@ fn gzip(r: &Request, level: &Level, resp: &mut Response) {
     if !gzip_ok(r, level) { return; }
     recoded(resp);
     resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
-    let (mut coder, mut body) = (Coder::gzip(Some(r.shared.clone())), Vec::new());
+    let (mut coder, mut body) = (Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)), Vec::new());
     loop {
         let all = coder.code(resp.bytes(), false, false).unwrap_or(true);
         if all { let _ = coder.end(); }

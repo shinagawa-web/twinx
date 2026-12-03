@@ -40,6 +40,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("index", HSL, 1, usize::MAX, false),
     ("events", MAIN, 0, 0, true),
     ("worker_connections", EVENTS, 1, 1, false),
+    ("multi_accept", EVENTS, 1, 1, false),
+    ("accept_mutex", EVENTS, 1, 1, false),
+    ("use", EVENTS, 1, 1, false),
+    ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
     ("http", MAIN, 0, 0, true),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
@@ -209,6 +213,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_http_version", HSL, 1, 1, false),
     ("gzip_types", HSL, 1, usize::MAX, false),
     ("gzip_min_length", HSL, 1, 1, false),
+    ("gzip_comp_level", HSL, 1, 1, false),
+    ("gzip_buffers", HSL, 2, 2, false),
     ("limit_rate", HSL | LIF, 1, 1, false),
     ("proxy_limit_rate", HSL, 1, 1, false),
     ("limit_rate_after", HSL | LIF, 1, 1, false),
@@ -494,6 +500,8 @@ pub struct Level {
     pub gunzip: bool,
     pub gzip_vary: bool,
     pub gzip_min_length: u64,
+    /// 0 is nginx's default, 1.
+    pub gzip_comp_level: u32,
     pub gzip_http_11: bool,
     pub resolver: Option<Arc<Resolver>>,
     pub resolver_timeout: Duration,
@@ -768,6 +776,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             // SAFETY: sysconf() only reads a system value.
             "worker_processes" if d.args[0] == "auto" => config.workers = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize,
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
+            // Only checked: it binds workers to CPUs, which changes no answer.
+            "worker_cpu_affinity" => cpu_affinity(d)?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "user" if crate::config::analyzing() => {}
@@ -784,9 +794,16 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "events" => for (j, e) in d.block.iter().flatten().enumerate() {
                 b.check(e, EVENTS)?;
                 once(&d.block.as_deref().unwrap_or_default()[..j], e)?;
-                if e.name == "worker_connections" {
-                    let n = Some(&e.args[0]).filter(|v| v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse().ok());
-                    config.connections = n.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
+                match e.name.as_str() {
+                    "worker_connections" => {
+                        let n = Some(&e.args[0]).filter(|v| v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse().ok());
+                        config.connections = n.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
+                    }
+                    // Only checked: they tune how workers accept connections, not what a client gets.
+                    "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
+                    // The methods nginx has on Linux; twinx uses its own.
+                    "use" if !["epoll", "poll", "select"].contains(&e.args[0].as_str()) => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
+                    _ => {}
                 }
             },
             "http" => {
@@ -1743,6 +1760,15 @@ impl Builder<'_> {
                 "gzip_types" => level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "gzip_vary" => level.gzip_vary = flag(d).map_err(at)?,
                 "gzip_min_length" => level.gzip_min_length = size(&d.args[0]).map_err(at)?,
+                "gzip_comp_level" => {
+                    let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
+                    level.gzip_comp_level = n.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| at("value must be between 1 and 9".into()))?;
+                }
+                // Only checked: twinx compresses in buffers of its own, and the body is the same.
+                "gzip_buffers" => {
+                    let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
+                    if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
+                }
                 "sendfile" => level.sendfile = flag(d).map_err(at)?,
                 "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
@@ -1948,6 +1974,17 @@ fn account(user: &str, group: &str, at: &str) -> Result<User, String> {
     if grp.is_null() { return Err(failed("getgrnam", group)) }
     // SAFETY: grp is not null.
     Ok(User { name, uid, gid: unsafe { (*grp).gr_gid } })
+}
+
+/// nginx's checks of the masks: "auto" with at most one mask after it, each of 0, 1 and spaces.
+fn cpu_affinity(d: &Directive) -> Result<(), String> {
+    let masks = if d.args[0] == "auto" { &d.args[1..] } else { &d.args[..] };
+    if d.args[0] == "auto" && masks.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
+    for m in masks {
+        if m.len() > 1024 { return Err(format!("\"worker_cpu_affinity\" supports up to 1024 CPUs only in {}", d.at)) }
+        if let Some(c) = m.chars().rev().find(|c| !matches!(c, '0' | '1' | ' ')) { return Err(format!("invalid character \"{c}\" in \"worker_cpu_affinity\" in {}", d.at)) }
+    }
+    Ok(())
 }
 
 fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
@@ -3256,6 +3293,25 @@ mod tests {
     }
 
     #[test]
+    fn tuning() {
+        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; }";
+        assert!(build_text(ok).is_ok());
+        for (conf, err) in [
+            ("events { use kqueue; }", "invalid event type \"kqueue\" in t.conf:1"),
+            ("events { use epoll; use epoll; }", "\"use\" directive is duplicate in t.conf:1"),
+            ("events { multi_accept yes; }", "invalid value \"yes\" in \"multi_accept\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("worker_cpu_affinity 0102; events { }", "invalid character \"2\" in \"worker_cpu_affinity\" in t.conf:1"),
+            ("worker_cpu_affinity auto 01 10; events { }", "invalid number of arguments in \"worker_cpu_affinity\" directive in t.conf:1"),
+            ("events { } http { gzip_comp_level 10; }", "value must be between 1 and 9 in t.conf:1"),
+            ("events { } http { gzip_comp_level x; }", "\"gzip_comp_level\" directive invalid number in t.conf:1"),
+            ("events { } http { gzip_buffers 0 8k; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
+            ("events { } http { gzip_buffers 16 x; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
+        ] {
+            assert_eq!(build_text(conf).err().as_deref(), Some(err), "{conf}");
+        }
+    }
+
+    #[test]
     fn worker_connections() {
         assert_eq!(build_text("events { worker_connections 3; } http { server { listen 127.0.0.1:1; } server { listen 127.0.0.1:2; } }").unwrap().connections, 3);
         assert_eq!(build_text("events { worker_connections 2; } http { server { listen 127.0.0.1:1; } server { listen 127.0.0.1:2; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
@@ -4131,14 +4187,14 @@ mod tests {
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { accept_mutex on; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { perl a; } } } }");
+        let (built, notes) = analyzed("events { worker_aio_requests 32; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["accept_mutex", "hash", "rewrite_log", "ssi", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        assert_eq!(notes, ["worker_aio_requests", "hash", "rewrite_log", "ssi", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
         assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), not_implemented("gzip_proxied"));
-        assert_eq!(build_text("events { accept_mutex on; }").unwrap_err(), not_implemented("accept_mutex"));
+        assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
         assert_eq!(build_text("mail { server { listen 1; } }").unwrap_err(), not_implemented("mail"));
         assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));

@@ -19,9 +19,15 @@ struct Gunzip { inflate: Decompress, at: At, came: u32, flags: u8, extra: u32, l
 enum At { Head, ExtraLength, Extra, Name, Comment, HeadSum, Data, Trailer, End }
 
 impl Coder {
+    #[cfg(test)]
     pub fn gzip(to: Option<std::sync::Arc<crate::vars::Shared>>) -> Coder {
+        Coder::gzip_at(to, 1)
+    }
+
+    /// At gzip_comp_level `level`, from 1 to 9.
+    pub fn gzip_at(to: Option<std::sync::Arc<crate::vars::Shared>>, level: u32) -> Coder {
         let out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 3];
-        Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Compress::new(Compression::new(1), false), crc: Crc::new(), held: true, filled: false }), out) }
+        Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Compress::new(Compression::new(level), false), crc: Crc::new(), held: true, filled: false }), out) }
     }
 
     pub fn gunzip() -> Coder {
