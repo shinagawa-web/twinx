@@ -1499,9 +1499,9 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
             vars.borrow_mut().insert(param("var").ok_or(())?.to_string(), value);
         }
         _ => {
-            let (given, file) = match (param("virtual"), param("file")) { (Some(v), None) => (v, false), (None, Some(f)) => (f, true), _ => return Err(()) };
+            let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
             let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(r, vars, n))?).into_owned();
-            if file && !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
+            if !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
             let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
             let body = Box::pin(async move { sub_body(server, r, (target.split('?').next().unwrap_or_default(), &target), vars).await });
             return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
@@ -4636,6 +4636,15 @@ pub(crate) mod tests {
         assert_eq!(body("/s.html"), (false, "[i1]&lt;b&gt;<b>(none)i[an error occurred while processing the directive]".to_string()));
         assert_eq!(body("/s.txt"), (true, page.to_string()));
         assert_eq!(body("/q.html"), (false, "q".to_string()));
+    }
+
+    #[test]
+    fn ssi_relative_includes_are_under_the_uri_of_the_page() {
+        let page = r#"<!--#include virtual="i" -->,<!--#include virtual="/i" -->,<!--#include file="i" -->"#;
+        let text = format!("http {{ server {{ location /d/s {{ ssi on; return 200 '{page}'; }} location /d/i {{ return 200 'di'; }} location /d/i/i {{ return 200 'x'; }} location /i {{ return 200 'i'; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let got = exchanged(&config.servers[0], "/d/s.html");
+        assert_eq!(got.split_once("\r\n\r\n").unwrap().1, "di,i,di");
     }
 
     #[test]
