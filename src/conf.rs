@@ -132,6 +132,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("open_log_file_cache", HSL, 1, 4, false),
     ("client_body_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("proxy_temp_path", HTTP | SRV | LOC, 1, 4, false),
+    ("proxy_store", HSL, 1, 1, false),
+    ("proxy_store_access", HSL, 1, 3, false),
     ("fastcgi_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("client_header_buffer_size", HTTP | SRV, 1, 1, false),
     ("large_client_header_buffers", HTTP | SRV, 2, 2, false),
@@ -684,6 +686,8 @@ pub struct Level {
     pub proxy_max_temp_file_size: usize,
     pub proxy_temp_path: PathBuf,
     pub proxy_temp_levels: Vec<usize>,
+    pub proxy_store: Option<Option<Template>>,
+    pub proxy_store_access: u32,
     pub proxy_next_upstream: Vec<String>,
     pub proxy_next_upstream_tries: usize,
     pub proxy_next_upstream_timeout: Duration,
@@ -1822,7 +1826,7 @@ impl Builder<'_> {
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
         let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -2568,6 +2572,8 @@ impl Builder<'_> {
                     if a.eq_ignore_ascii_case("off") { return Ok(m); }
                     crate::dav::METHODS.iter().find(|x| x.0.eq_ignore_ascii_case(a)).map(|x| m | x.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
                 })?,
+                "proxy_store" => level.proxy_store = match d.args[0].as_str() { "off" => None, "on" => Some(None), a => Some(Some(Template::parse(a).map_err(at)?)) },
+                "proxy_store_access" => level.proxy_store_access = crate::dav::access(&d.args).map_err(at)?,
                 "dav_access" => level.dav_access = crate::dav::access(&d.args).map_err(at)?,
                 "create_full_put_path" => level.create_full_put_path = flag(d).map_err(at)?,
                 "min_delete_depth" => level.min_delete_depth = d.args[0].parse().map_err(|_| at(format!("invalid number \"{}\"", d.args[0])))?,
@@ -5046,6 +5052,16 @@ mod tests {
         assert_eq!(ssl_to("proxy_ssl_protocols"), Some((0, "protocols")));
         assert_eq!(ssl_to("uwsgi_ssl_conf_command"), Some((2, "conf_command")));
         assert_eq!(ssl_to("grpc_ssl_ciphers"), None);
+    }
+
+    #[test]
+    fn proxy_store_takes_on_off_or_a_path() {
+        let c = build_text("http { proxy_store on; proxy_store_access user:rw group:r; server { listen 127.0.0.1:8080; location /a { } location /b { proxy_store off; } location /c { proxy_store /s$uri; proxy_store_access all:r; } } }").unwrap();
+        let [a, b, p] = [0, 1, 2].map(|i| &c.servers[0].locations[i].level);
+        assert!(matches!(a.proxy_store, Some(None)) && a.proxy_store_access == 0o640);
+        assert!(b.proxy_store.is_none());
+        assert!(matches!(p.proxy_store, Some(Some(_))) && p.proxy_store_access == 0o604);
+        assert!(build_text("http { proxy_store_access user:x; }").is_err());
     }
 
     #[test]

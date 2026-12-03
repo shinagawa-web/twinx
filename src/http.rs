@@ -977,12 +977,34 @@ struct Cut { length: Option<usize>, malformed: bool, failed: Option<String> }
 struct Rest { conn: Conn, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>> }
 
 #[derive(Debug)]
-struct Store { zone: Arc<crate::cache::Zone>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, Vec<(String, String)>), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Vec<u8>, lock: Option<crate::cache::Held> }
+struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, Vec<(String, String)>), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Vec<u8>, lock: Option<crate::cache::Held> }
+
+#[derive(Debug)]
+struct StoreFile { path: PathBuf, temp: (PathBuf, Vec<usize>), access: u32, mtime: Option<i64> }
+
+impl StoreFile {
+    fn put(&self, body: &[u8]) -> std::io::Result<()> {
+        let (mut file, temp) = crate::spool::open_new(&self.temp.0, &self.temp.1).map_err(std::io::Error::other)?;
+        let written = file.write_all(body).and_then(|()| { drop(file); crate::dav::chmod(&temp, self.access) })
+            .and_then(|()| { if let Some(t) = self.mtime { let _ = crate::dav::set_mtime(&temp, t); } crate::dav::rename(&temp, &self.path, self.access, true).map_err(|e| e.1) });
+        if written.is_err() { let _ = std::fs::remove_file(&temp); }
+        written
+    }
+}
 
 impl Store {
+    fn file(file: StoreFile) -> Self {
+        Store { file: Some(Box::new(file)), zone: None, keys: Default::default(), head: Default::default(), told: Default::default(), times: Default::default(), vary: Default::default(), raw: Vec::new(), lock: None }
+    }
+
     fn put(self, body: Vec<u8>) {
+        if let Some(f) = &self.file {
+            let _ = f.put(&body);
+            return;
+        }
+        let Some(zone) = &self.zone else { return };
         let (status, ctype, headers) = self.head;
-        self.zone.put((&self.keys.0, &self.keys.1), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1));
+        zone.put((&self.keys.0, &self.keys.1), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1));
         // Only then do the requests waiting for it go on.
         drop(self.lock);
     }
@@ -1615,7 +1637,7 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
     if level.uwsgi {
         return Cow::Owned(Level {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_cache: None, proxy_method: None, proxy_set_body: None, proxy_redirect: None,
-            proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(),
+            proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: None,
             ..level.clone()
         })
     }
@@ -1628,7 +1650,7 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
         proxy_h2: true, proxy_http_11: true, proxy_set_header: headers, proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
         proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
         proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: Vec::new(), proxy_pass_header: Vec::new(), proxy_intercept_errors: level.grpc_intercept_errors,
-        proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2,
+        proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2, proxy_store: None,
         ..level.clone()
     })
 }
@@ -3569,8 +3591,13 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let unsatisfiable = resp.ranges && resp.status == 200 && ranges_asked(r, &resp).is_some_and(|(_, asked)| asked.is_err());
         let line = resp.status_line.as_deref().map(|l| crate::vars::text(l));
         let lock = locked.flatten().flatten();
-        let store = Store { zone: zone.clone(), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.clone()), raw: Vec::new(), lock };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.clone()), raw: Vec::new(), lock };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put(resp.body.clone()); }
+    } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
+        let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
+        let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
+        let store = Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime });
+        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put(resp.body.clone()); }
     }
     if level.proxy_force_ranges && !resp.ranges {
         if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
@@ -4401,6 +4428,21 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use std::thread;
+
+    #[test]
+    fn stored_files_are_moved_into_place_from_the_temporary_directory() {
+        let dir = std::env::temp_dir().join(format!("twinx-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("temp")).unwrap();
+        let file = StoreFile { path: dir.join("a/b/f.html"), temp: (dir.join("temp"), vec![1]), access: 0o640, mtime: Some(1_000_000_000) };
+        Store::file(file).put(b"body".to_vec());
+        let meta = std::fs::metadata(dir.join("a/b/f.html")).unwrap();
+        assert_eq!(std::fs::read(dir.join("a/b/f.html")).unwrap(), b"body");
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o640);
+        assert_eq!(std::os::unix::fs::MetadataExt::mtime(&meta), 1_000_000_000);
+        assert!(std::fs::read_dir(dir.join("temp")).unwrap().flatten().all(|d| std::fs::read_dir(d.path()).unwrap().next().is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     static SERVING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
