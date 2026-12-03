@@ -64,8 +64,7 @@ pub fn murmur2(data: &[u8]) -> u32 {
     const M: u32 = 0x5bd1_e995;
     let chunks = data.chunks_exact(4);
     let rest = chunks.remainder();
-    let mix = |k: u32| { let k = k.wrapping_mul(M); (k ^ k >> 24).wrapping_mul(M) };
-    let h = chunks.fold(data.len() as u32, |h, c| h.wrapping_mul(M) ^ mix(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    let h = chunks.fold(data.len() as u32, |h, c| { let k = u32::from_le_bytes([c[0], c[1], c[2], c[3]]).wrapping_mul(M); h.wrapping_mul(M) ^ (k ^ k >> 24).wrapping_mul(M) });
     let h = if rest.is_empty() { h } else { (h ^ rest.iter().rev().fold(0, |k, &b| k << 8 | u32::from(b))).wrapping_mul(M) };
     let h = (h ^ h >> 13).wrapping_mul(M);
     h ^ h >> 15
