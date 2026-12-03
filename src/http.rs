@@ -42,16 +42,21 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     let mut addrs: Vec<SocketAddr> = Vec::new();
     for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
     for addr in config.mail.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     crate::h3::bind(config)?;
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map_or(crate::conf::LISTEN_BACKLOG, |b| b.1);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
-    let get = |addr| open.iter().find(|o| o.1 == addr).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr)), |o| o.0.try_clone());
+    let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or([None; 2], |b| b.1);
+    let get = |addr| open.iter().find(|o| o.1 == addr).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr)), |o| o.0.try_clone());
     addrs.into_iter().map(|addr| get(addr).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
 }
 
-fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool) -> std::io::Result<TcpListener> {
+fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2]) -> std::io::Result<TcpListener> {
+    if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
     socket.set_reuse_address(true)?;
+    if let Some(n) = rcvbuf { socket.set_recv_buffer_size(n)?; }
+    if let Some(n) = sndbuf { socket.set_send_buffer_size(n)?; }
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
     socket.bind(&addr.into())?;
     socket.listen(backlog)?;
@@ -195,6 +200,11 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
                 tokio::task::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
                 continue
             }
+            if let Some(server) = config.stream.iter().find(|s| s.listen.contains(&addr)) {
+                let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
+                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve(server.clone(), stream, (addr, peer, local))));
+                continue
+            }
             let (config, fresh) = (config.clone(), Busy::new());
             let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
             tokio::task::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
@@ -205,7 +215,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
 /// The listening sockets in an epoll of this worker's own, so that the kernel wakes one worker for each new connection.
 struct Listening {
     epoll: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
-    sockets: Vec<(TcpListener, u64)>,
+    sockets: Vec<(TcpListener, u64, bool)>,
 }
 
 impl Listening {
@@ -217,8 +227,8 @@ impl Listening {
         // SAFETY: fd is a new descriptor of this process.
         let epoll = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
         // The socket keeps the options it was opened with; the event loop needs it non-blocking.
-        let sockets = listeners.iter().map(|(l, _)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (l, 0)))).collect::<std::io::Result<Vec<_>>>()?;
-        for (i, (l, _)) in sockets.iter().enumerate() { watch(&epoll, l, i, libc::EPOLL_CTL_ADD)? }
+        let sockets = listeners.iter().map(|(l, a)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (l, 0, crate::unix::is(a))))).collect::<std::io::Result<Vec<_>>>()?;
+        for (i, (l, ..)) in sockets.iter().enumerate() { watch(&epoll, l, i, libc::EPOLL_CTL_ADD)? }
         // SAFETY: the AsyncFd owns the descriptor and closes it.
         let epoll = unsafe { tokio::io::unix::AsyncFd::register_with_interest(epoll, tokio::io::Interest::READABLE) }.map_err(|e| e.into_parts().1)?;
         Ok(Self { epoll, sockets })
@@ -232,8 +242,8 @@ impl Listening {
             // SAFETY: event has room for the one event asked for.
             if unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), &mut event, 1, 0) } < 1 { ready.clear_ready(); continue }
             let i = event.u64 as usize;
-            let (listener, accepts) = &mut self.sockets[i];
-            match listener.accept() {
+            let (listener, accepts, unix) = &mut self.sockets[i];
+            match if *unix { crate::unix::accept(listener) } else { listener.accept() } {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) => return (i, Err(e)),
                 Ok(got) => {
@@ -970,12 +980,34 @@ struct Cut { length: Option<usize>, malformed: bool, failed: Option<String> }
 struct Rest { conn: Conn, answer: Vec<u8>, end: usize, length: Option<usize>, chunked: bool, rate: u64, started: Instant, wait: Option<Duration>, keep: bool, home: Option<(Arc<Upstream>, Addr, usize)>, held: Option<Held>, trailers: Option<Trailers>, slot: Option<crate::h2::Slot>, sizes: Result<Sizes, usize>, coder: Option<Box<Coder>>, to: Option<(&'static str, Addr, String)>, store: Option<Box<Store>> }
 
 #[derive(Debug)]
-struct Store { zone: Arc<crate::cache::Zone>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, Vec<(String, String)>), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Vec<u8>, lock: Option<crate::cache::Held> }
+struct Store { file: Option<Box<StoreFile>>, zone: Option<Arc<crate::cache::Zone>>, keys: (String, String), head: (u16, Option<String>, Vec<(String, String)>), told: (Option<usize>, Option<String>, Vec<(String, String)>), times: (i64, i64, i64), vary: (Vec<String>, Vec<(String, String)>), raw: Vec<u8>, lock: Option<crate::cache::Held> }
+
+#[derive(Debug)]
+struct StoreFile { path: PathBuf, temp: (PathBuf, Vec<usize>), access: u32, mtime: Option<i64> }
+
+impl StoreFile {
+    fn put(&self, body: &[u8]) -> std::io::Result<()> {
+        let (mut file, temp) = crate::spool::open_new(&self.temp.0, &self.temp.1).map_err(std::io::Error::other)?;
+        let written = file.write_all(body).and_then(|()| { drop(file); crate::dav::chmod(&temp, self.access) })
+            .and_then(|()| { if let Some(t) = self.mtime { let _ = crate::dav::set_mtime(&temp, t); } crate::dav::rename(&temp, &self.path, self.access, true).map_err(|e| e.1) });
+        if written.is_err() { let _ = std::fs::remove_file(&temp); }
+        written
+    }
+}
 
 impl Store {
+    fn file(file: StoreFile) -> Self {
+        Store { file: Some(Box::new(file)), zone: None, keys: Default::default(), head: Default::default(), told: Default::default(), times: Default::default(), vary: Default::default(), raw: Vec::new(), lock: None }
+    }
+
     fn put(self, body: Vec<u8>) {
+        if let Some(f) = &self.file {
+            let _ = f.put(&body);
+            return;
+        }
+        let Some(zone) = &self.zone else { return };
         let (status, ctype, headers) = self.head;
-        self.zone.put((&self.keys.0, &self.keys.1), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1));
+        zone.put((&self.keys.0, &self.keys.1), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1));
         // Only then do the requests waiting for it go on.
         drop(self.lock);
     }
@@ -1004,10 +1036,36 @@ async fn finish(resp: &mut Response, (level, r): (&Level, &Request)) {
         let any = t.take(&mut rest.conn.stream, Some(rest.wait.unwrap_or_default())).await;
         resp.unknown_length |= any && rest.length.is_none();
     }
+    if resp.cut.is_none() && resp.proxied && rest.sizes.is_ok() && rest.slot.is_none() { hold(resp, (level, r), (&rest.url(), rest.length)); }
     if let Some(store) = rest.store.take().filter(|_| resp.cut.is_none()) { store.put(resp.body.clone()); }
     note(resp, &rest, read);
     if !why.is_empty() { log_at(level, r, "error", &why, &rest.url()); }
     rest.give_back(ended, resp.cut.is_none());
+}
+
+fn hold(resp: &mut Response, (level, r): (&Level, &Request), (url, length): (&str, Option<usize>)) {
+    let memory = level.proxy_buffers.0 * level.proxy_buffers.1;
+    if resp.body.len() <= memory || level.proxy_max_temp_file_size == 0 { return }
+    let mut spool = crate::spool::Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffers.1));
+    let end = memory + (spool.room() as usize).min(resp.body.len() - memory);
+    let failed = match spool.write(&resp.body[memory..end], 1) {
+        Ok(path) => {
+            if let Some(path) = path { log_at(level, r, "warn", &format!("an upstream response is buffered to a temporary file {} while reading upstream", path.display()), url); }
+            let (mut at, mut piece) = (memory, Vec::new());
+            loop {
+                if let Err(msg) = spool.read(&mut piece) { break Some(msg) }
+                if piece.is_empty() { break None }
+                resp.body[at..at + piece.len()].copy_from_slice(&piece);
+                at += piece.len();
+            }
+        }
+        Err(msg) => Some(msg),
+    };
+    if let Some(msg) = failed {
+        log_at(level, r, "crit", &format!("{msg} while reading upstream"), url);
+        resp.body.truncate(memory);
+        resp.cut = Some(Box::new(Cut { length, malformed: false, failed: None }));
+    }
 }
 
 fn note(resp: &mut Response, rest: &Rest, read: usize) {
@@ -1050,7 +1108,7 @@ fn misdirected(ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8
     sni.zip(host).is_some_and(|(sni, host)| !sni.eq_ignore_ascii_case(host) && verify > 0)
 }
 
-fn cert_error(mode: u8, ssl: Option<&crate::tls::Session>) -> Result<(), u16> {
+pub fn cert_error(mode: u8, ssl: Option<&crate::tls::Session>) -> Result<(), u16> {
     const OPTIONAL: &[&str] = &["self-signed certificate", "self-signed certificate in certificate chain", "unable to get issuer certificate", "unable to get local issuer certificate", "unable to verify the first certificate"];
     let Some(verify) = ssl.filter(|_| mode > 0).map(|s| s.verify.as_str()) else { return Ok(()) };
     match verify.strip_prefix("FAILED:") {
@@ -1399,7 +1457,7 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
     (resp, at, done)
 }
 
-async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &mut crate::ssi::Vars) -> Vec<u8> {
+async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
     if at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) {
         finish(&mut resp, (at, &done)).await;
@@ -1425,28 +1483,60 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     if r.method == "HEAD" { return; }
     finish(resp, (level, r)).await;
     load(r, level, resp);
-    let body = ssi_body(server, level, r, resp.bytes().to_vec(), &mut crate::ssi::Vars::new()).await;
+    let body = ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await;
     (resp.body, resp.cached) = (body, None);
 }
 
-async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &mut crate::ssi::Vars) -> Vec<u8> {
-    let mut out = Vec::new();
+type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + 'a>>;
+
+struct Include<'a> { body: Included<'a>, set: Option<String>, wait: bool }
+
+async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
+    let (mut out, mut pending) = (Vec::new(), Vec::new());
     for piece in crate::ssi::parse(&body) {
         let done = match piece {
             crate::ssi::Piece::Text(t) => { out.extend(t); Ok(()) }
             crate::ssi::Piece::Invalid => Err(()),
-            crate::ssi::Piece::Command(name, params) => Box::pin(ssi_command(server, r, (&name, &params), vars, &mut out)).await,
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, r, (&name, &params), vars, &mut out) {
+                Ok(Some(Include { body, set: None, wait: false })) => { pending.push((out.len(), body)); Ok(()) }
+                Ok(Some(Include { body, set, .. })) => {
+                    pending.push((usize::MAX, body));
+                    let got = settle(&mut out, std::mem::take(&mut pending)).await;
+                    match set { Some(v) => { vars.borrow_mut().insert(v, got); } None => out.extend(got) }
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(()) => Err(()),
+            },
         };
         if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(crate::ssi::ERROR) }
     }
+    settle(&mut out, pending).await;
     out
 }
 
-fn ssi_variable(r: &Request, vars: &crate::ssi::Vars, name: &str) -> Option<Vec<u8>> {
-    vars.get(name).cloned().or_else(|| crate::vars::Var::named(name)?.value(r, &Sent::default(), &crate::vars::Now::default()))
+async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Vec<u8> {
+    use std::task::Poll;
+    let (at, mut subs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+    let mut bodies: Vec<Option<Vec<u8>>> = subs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut ready = true;
+        for (sub, body) in subs.iter_mut().zip(bodies.iter_mut()).filter(|(_, b)| b.is_none()) {
+            match sub.as_mut().poll(cx) { Poll::Ready(got) => *body = Some(got), Poll::Pending => ready = false }
+        }
+        if ready { Poll::Ready(()) } else { Poll::Pending }
+    }).await;
+    let mut bodies: Vec<Vec<u8>> = bodies.into_iter().map(Option::unwrap_or_default).collect();
+    let last = if at.last() == Some(&usize::MAX) { bodies.pop().unwrap_or_default() } else { Vec::new() };
+    for (&at, body) in at.iter().zip(bodies).rev() { out.splice(at..at, body); }
+    last
 }
 
-async fn ssi_command(server: &Server, r: &Request, (name, params): (&str, &[(String, String)]), vars: &mut crate::ssi::Vars, out: &mut Vec<u8>) -> Result<(), ()> {
+fn ssi_variable(r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str) -> Option<Vec<u8>> {
+    vars.borrow().get(name).cloned().or_else(|| crate::vars::Var::named(name)?.value(r, &Sent::default(), &crate::vars::Now::default()))
+}
+
+fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[(String, String)]), vars: &'a RefCell<crate::ssi::Vars>, out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
@@ -1457,17 +1547,18 @@ async fn ssi_command(server: &Server, r: &Request, (name, params): (&str, &[(Str
         }
         "set" => {
             let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(r, vars, n))?;
-            vars.insert(param("var").ok_or(())?.to_string(), value);
+            vars.borrow_mut().insert(param("var").ok_or(())?.to_string(), value);
         }
         _ => {
-            let (given, file) = match (param("virtual"), param("file")) { (Some(v), None) => (v, false), (None, Some(f)) => (f, true), _ => return Err(()) };
+            let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
             let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(r, vars, n))?).into_owned();
-            if file && !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
-            let body = Box::pin(sub_body(server, r, (target.split('?').next().unwrap_or_default(), &target), vars)).await;
-            match param("set") { Some(v) => { vars.insert(v.to_string(), body); } None => out.extend(body) }
+            if !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
+            let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
+            let body = Box::pin(async move { sub_body(server, r, (target.split('?').next().unwrap_or_default(), &target), vars).await });
+            return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn typed(types: &[String], resp: &Response) -> bool {
@@ -1509,12 +1600,12 @@ async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Respon
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
-    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &mut crate::ssi::Vars::new()).await };
+    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
     finish(resp, (level, r)).await;
     load(r, level, resp);
     let mut body = before;
     body.extend_from_slice(resp.bytes());
-    if !level.addition[1].is_empty() && resp.cut.is_none() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &mut crate::ssi::Vars::new()).await); }
+    if !level.addition[1].is_empty() && resp.cut.is_none() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await); }
     (resp.body, resp.cached) = (body, None);
 }
 
@@ -1556,7 +1647,7 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
             Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
         }
         (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
-        (None, _, None) => upstream(level, r, prefix, client, || dav(level, r, prefix).unwrap_or_else(|| file(level, r, prefix))).await,
+        (None, _, None) => upstream(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
     })
 }
 
@@ -1572,6 +1663,13 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 }
 
 fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
+    if level.uwsgi {
+        return Cow::Owned(Level {
+            proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_cache: None, proxy_method: None, proxy_set_body: None, proxy_redirect: None,
+            proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: None,
+            ..level.clone()
+        })
+    }
     if !level.grpc { return Cow::Borrowed(level) }
     let mut headers = level.grpc_set_header.clone();
     let trailers = header(r, "te").is_some_and(|te| te.split(',').any(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("trailers")));
@@ -1581,7 +1679,7 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
         proxy_h2: true, proxy_http_11: true, proxy_set_header: headers, proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
         proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
         proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: Vec::new(), proxy_pass_header: Vec::new(), proxy_intercept_errors: level.grpc_intercept_errors,
-        proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2,
+        proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2, proxy_store: None,
         ..level.clone()
     })
 }
@@ -1944,6 +2042,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     if (495..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
     let r = last.as_deref().unwrap_or(base);
+    if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(msie) { refresh(&mut resp); }
     not_modified(r, level, &mut resp);
     let absolute = level.absolute_redirect && !resp.relative;
     if let Some(h) = resp.headers.iter_mut().find(|h| h.0.eq_ignore_ascii_case("location") && h.1.starts_with('/')).filter(|_| absolute) {
@@ -2659,6 +2758,24 @@ fn keeps_alive(r: &Request, level: &Level) -> bool {
     limits && (!post && !safari || { let is = browser(header(r, "user-agent").unwrap_or_default()); !(post && is.0) && !(safari && is.1) })
 }
 
+fn msie(ua: &str) -> bool {
+    let b = ua.as_bytes();
+    b.windows(5).position(|w| w == b"MSIE ").is_some_and(|i| i + 7 < b.len()) && !b.windows(5).any(|w| w == b"Opera")
+}
+
+fn refresh(resp: &mut Response) {
+    let Some(at) = resp.headers.iter().position(|h| h.0.eq_ignore_ascii_case("location")) else { return };
+    let location = resp.headers.remove(at).1;
+    const ESCAPED: [u32; 8] = [0xffffffff, 0x50000085, 0x50000000, 0xd8000001, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff];
+    let mut body = b"<html><head><meta http-equiv=\"Refresh\" content=\"0; URL=".to_vec();
+    for c in location.bytes() {
+        if ESCAPED[usize::from(c >> 5)] & (1 << (c & 0x1f)) != 0 { body.extend_from_slice(format!("%{c:02X}").as_bytes()) } else { body.push(c) }
+    }
+    body.extend_from_slice(b"\"></head><body></body></html>\r\n");
+    resp.headers.retain(|h| !["accept-ranges", "last-modified", "etag", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n)));
+    (resp.status, resp.ctype, resp.body, resp.cached, resp.status_line) = (200, Some("text/html".into()), body, None, None);
+}
+
 fn browser(ua: &str) -> (bool, bool) {
     let b = ua.as_bytes();
     let has = |h: &[u8], n: &[u8]| h.windows(n.len()).any(|w| w == n);
@@ -2925,6 +3042,64 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
     let path = file_path(level, r, prefix);
     if r.uri.ends_with('/') { return index(level, r, &path); }
     file_at(level, r, path)
+}
+
+fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
+    if !level.mp4 { return None }
+    if r.method != "GET" && r.method != "HEAD" { return Some(special(405)) }
+    if r.uri.ends_with('/') { return None }
+    let path = file_path(level, r, prefix);
+    let (file, meta) = match opened(level, r, &path) {
+        Ok(opened) => opened,
+        Err(e) => {
+            let (code, severity) = match e.raw_os_error().unwrap_or(0) {
+                libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG => (404, "error"),
+                libc::EACCES | libc::EMLINK | libc::ELOOP => (403, "error"),
+                _ => (500, "crit"),
+            };
+            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), ""); }
+            return Some(special(code));
+        }
+    };
+    if !meta.is_file() { return None }
+    let arg = |name: &str| Template::parse(&format!("$arg_{name}")).map(|t| t.render(r, &Sent::default())).ok().and_then(|v| crate::mp4::atofp(&v, 3));
+    let mut start = if args(r).is_empty() { None } else { arg("start") };
+    let mut length = 0;
+    if let Some(end) = arg("end").filter(|e| *e > 0 && !args(r).is_empty()) {
+        let from = *start.get_or_insert(0);
+        if end > from { length = end - from }
+    }
+    start = start.filter(|s| *s >= 0);
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let mut len = meta.len();
+    let (mut body, mut whole) = (Vec::new(), true);
+    if let Some(start) = start {
+        let asked = crate::mp4::Asked { start: start as u64, length: length as u64, buffer_size: level.mp4_buffer_size, max_buffer_size: level.mp4_max_buffer_size, start_key_frame: level.mp4_start_key_frame };
+        match crate::mp4::cut(&file, meta.len(), &path.display().to_string(), &asked) {
+            Ok(None) => {}
+            Ok(Some(cut)) => {
+                let (from, to) = cut.data;
+                body = cut.head;
+                let at = body.len();
+                body.resize(at + (to - from) as usize, 0);
+                if let Err(e) = file.read_exact_at(&mut body[at..], from) {
+                    log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path.display(), os_error(&e)), "");
+                    return Some(special(500));
+                }
+                (len, whole) = (body.len() as u64, false);
+            }
+            Err(msg) => {
+                error_log(level, r, &msg);
+                return Some(special(500));
+            }
+        }
+    }
+    let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
+    let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
+    if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
+    headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None }));
+    Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
 /// The path of the file `r` maps to at `level`, in a location that matched `prefix`: root and
@@ -3217,8 +3392,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some(e) = stale.clone().filter(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return hit(e) }
     if let Some(e) = stale.clone().filter(|e| level.proxy_cache_background_update && !r.shared.updater && updating(e)) {
         noted("STALE");
-        let (p, level, mut update, prefix) = (p.clone(), level.clone(), r.clone(), prefix.to_string());
-        update.shared = Arc::new(crate::vars::Shared { number: r.shared.number, updater: true, ..Default::default() });
+        let (p, level, update, prefix) = (p.clone(), level.clone(), updater(r), prefix.to_string());
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
         let (zone, key) = (cache.cloned(), key.clone());
         *r.shared.background.lock().unwrap() = Some(tokio::task::spawn_local(async move {
@@ -3276,6 +3450,16 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     passed.for_each(|(n, v)| req.extend([n.as_str(), ": ", v.as_str(), "\r\n"]));
     req.push_str("\r\n");
     let mut req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
+    if level.uwsgi {
+        let own: Vec<(String, Vec<u8>)> = level.uwsgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
+        let hidden: Vec<&str> = level.uwsgi_param.iter().map(|p| p.0.as_str()).collect();
+        let mut params = if level.uwsgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
+        params.splice(0..0, own);
+        req = match crate::uwsgi::packet(&params, level.uwsgi_modifier) {
+            Ok(packet) => packet,
+            Err(n) => { error_log(level, r, &format!("uwsgi request is too big: {n}")); return special(500) }
+        };
+    }
     req.extend_from_slice(&body);
     if let Some((n, _)) = file.as_ref().filter(|f| chunked && f.0 > 0) { req.extend_from_slice(format!("{n:x}\r\n").as_bytes()); }
     let bind = level.proxy_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
@@ -3436,14 +3620,24 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let unsatisfiable = resp.ranges && resp.status == 200 && ranges_asked(r, &resp).is_some_and(|(_, asked)| asked.is_err());
         let line = resp.status_line.as_deref().map(|l| crate::vars::text(l));
         let lock = locked.flatten().flatten();
-        let store = Store { zone: zone.clone(), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.clone()), raw: Vec::new(), lock };
+        let store = Store { file: None, zone: Some(zone.clone()), keys: (main, key), head: (resp.status, kept.0, kept.1), told: (length, line, resp.upstream.clone()), times: (valid.0, valid.1, crate::cache::stale_if_error(&resp.upstream, &level.proxy_ignore_headers)), vary: (vary.unwrap_or_default(), r.headers.clone()), raw: Vec::new(), lock };
         if unsatisfiable {} else if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put(resp.body.clone()); }
+    } else if let Some(to) = level.proxy_store.as_ref().filter(|_| cache.is_none() && r.method == "GET" && resp.status == 200 && !resp.unbuffered && !resp.generated) {
+        let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
+        let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
+        let store = Store::file(StoreFile { path, temp: (level.proxy_temp_path.clone(), level.proxy_temp_levels.clone()), access: level.proxy_store_access, mtime });
+        if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put(resp.body.clone()); }
     }
     if level.proxy_force_ranges && !resp.ranges {
         if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
         allow_ranges(&mut resp, true, true);
     }
     resp
+}
+
+fn updater(r: &Request) -> Request {
+    let shared = crate::vars::Shared { number: r.shared.number, updater: true, vars: r.shared.vars.lock().unwrap().clone().into(), ..Default::default() };
+    Request { shared: Arc::new(shared), ..r.clone() }
 }
 
 fn location_headers(r: &Request, level: &Level, resp: &mut Response) {
@@ -4264,6 +4458,45 @@ pub(crate) mod tests {
     use tokio::io::AsyncWriteExt;
     use std::thread;
 
+    #[test]
+    fn bodies_held_whole_go_to_the_temporary_file_beyond_the_buffers() {
+        let dir = std::env::temp_dir().join(format!("twinx-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = request("GET / HTTP/1.1\n\n").1;
+        let body: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        let level = Level { proxy_buffers: (4, 1024), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: dir.join("t"), proxy_temp_levels: vec![1], ..Level::default() };
+        let mut resp = Response { body: body.clone(), proxied: true, ..Response::default() };
+        hold(&mut resp, (&level, &r), ("", None));
+        assert!(resp.body == body && resp.cut.is_none());
+        std::fs::write(dir.join("f"), "").unwrap();
+        let unwritable = Level { proxy_temp_path: dir.join("f"), ..level.clone() };
+        hold(&mut resp, (&unwritable, &r), ("", Some(100_000)));
+        assert!(resp.body == body[..4096] && resp.cut.as_ref().is_some_and(|c| c.length == Some(100_000)));
+        let mut small = Response { body: body[..4096].to_vec(), proxied: true, ..Response::default() };
+        hold(&mut small, (&unwritable, &r), ("", None));
+        assert!(small.cut.is_none() && small.body.len() == 4096);
+        let mut kept = Response { body: body.clone(), proxied: true, ..Response::default() };
+        hold(&mut kept, (&Level { proxy_max_temp_file_size: 0, ..unwritable }, &r), ("", None));
+        assert!(kept.cut.is_none() && kept.body == body);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stored_files_are_moved_into_place_from_the_temporary_directory() {
+        let dir = std::env::temp_dir().join(format!("twinx-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("temp")).unwrap();
+        let file = StoreFile { path: dir.join("a/b/f.html"), temp: (dir.join("temp"), vec![1]), access: 0o640, mtime: Some(1_000_000_000) };
+        Store::file(file).put(b"body".to_vec());
+        let meta = std::fs::metadata(dir.join("a/b/f.html")).unwrap();
+        assert_eq!(std::fs::read(dir.join("a/b/f.html")).unwrap(), b"body");
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o640);
+        assert_eq!(std::os::unix::fs::MetadataExt::mtime(&meta), 1_000_000_000);
+        assert!(std::fs::read_dir(dir.join("temp")).unwrap().flatten().all(|d| std::fs::read_dir(d.path()).unwrap().next().is_none()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     static SERVING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     #[test]
@@ -4282,6 +4515,18 @@ pub(crate) mod tests {
         let mut to = Cow::Borrowed(&r);
         realip(&untrusted, &mut to);
         assert!(matches!(to, Cow::Borrowed(_)) && to.shared.realip.get().is_none());
+    }
+
+    #[test]
+    fn a_background_update_keeps_the_captures_and_variables() {
+        let r = crate::vars::tests::request();
+        let re = regex::Regex::new("/(reg)(?P<name>exp)").unwrap();
+        r.set_captures(&re, &re.captures("/regexp.html").unwrap());
+        r.set_var("v", "1".to_string());
+        let u = updater(&r);
+        assert!(u.shared.updater && !Arc::ptr_eq(&u.shared, &r.shared));
+        let vars = u.shared.vars.lock().unwrap().clone();
+        for (n, v) in [("1", "reg"), ("name", "exp"), ("v", "1")] { assert!(vars.contains(&(n.to_string(), v.to_string())), "{n}"); }
     }
 
     /// What tests run under that count in BUSY: meanwhile nothing is shutting down.
@@ -4351,11 +4596,13 @@ pub(crate) mod tests {
 
     #[test]
     fn listens_with_the_backlog() {
-        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true).unwrap();
+        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true, [None; 2]).unwrap();
         let addr = l.local_addr().unwrap();
         let _client = TcpStream::connect(addr).unwrap();
         assert_eq!(l.accept().unwrap().1.ip(), addr.ip());
-        assert!(listen(addr, 511, true).is_err());
+        assert!(listen(addr, 511, true, [None; 2]).is_err());
+        let sized = socket2::Socket::from(listen("127.0.0.1:0".parse().unwrap(), 511, true, [Some(16384), Some(32768)]).unwrap());
+        assert_eq!((sized.recv_buffer_size().unwrap(), sized.send_buffer_size().unwrap()), (32768, 65536));
     }
 
     #[test]
@@ -4503,6 +4750,15 @@ pub(crate) mod tests {
         assert_eq!(body("/s.html"), (false, "[i1]&lt;b&gt;<b>(none)i[an error occurred while processing the directive]".to_string()));
         assert_eq!(body("/s.txt"), (true, page.to_string()));
         assert_eq!(body("/q.html"), (false, "q".to_string()));
+    }
+
+    #[test]
+    fn ssi_relative_includes_are_under_the_uri_of_the_page() {
+        let page = r#"<!--#include virtual="i" -->,<!--#include virtual="/i" -->,<!--#include file="i" -->"#;
+        let text = format!("http {{ server {{ location /d/s {{ ssi on; return 200 '{page}'; }} location /d/i {{ return 200 'di'; }} location /d/i/i {{ return 200 'x'; }} location /i {{ return 200 'i'; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let got = exchanged(&config.servers[0], "/d/s.html");
+        assert_eq!(got.split_once("\r\n\r\n").unwrap().1, "di,i,di");
     }
 
     #[test]
@@ -4918,6 +5174,26 @@ pub(crate) mod tests {
             assert_eq!(resp.status, status);
             if status == 200 { assert!(resp.body.starts_with(b"Active connections: ") && resp.ctype.as_deref() == Some("text/plain")); }
         }
+    }
+
+    #[test]
+    fn included_bodies_run_at_once_and_land_where_their_includes_were() {
+        let started = &std::cell::Cell::new(0);
+        let wait = |text: &'static [u8], ms: u64| -> Included<'_> { Box::pin(async move { started.set(started.get() + 1); tokio::time::sleep(Duration::from_millis(ms)).await; text.to_vec() }) };
+        let (mut out, now) = (b"ab".to_vec(), std::time::Instant::now());
+        let last = crate::stream::block_on(settle(&mut out, vec![(0, wait(b"1", 200)), (1, wait(b"2", 200)), (usize::MAX, wait(b"3", 200))]));
+        assert!(now.elapsed() < Duration::from_millis(500) && started.get() == 3);
+        assert_eq!((out, last), (b"1a2b".to_vec(), b"3".to_vec()));
+    }
+
+    #[test]
+    fn msie_refresh_turns_a_redirect_into_a_page_with_the_escaped_location() {
+        assert!(msie("Mozilla/4.0 (compatible; MSIE 6.0)") && msie("MSIE foo") && !msie("MSIE 6") && !msie("MSIE 6.0 Opera"));
+        let mut resp = redirect(301, "/a b\"%'?x=1".into());
+        resp.headers.push(("ETag".into(), "\"1\"".into()));
+        refresh(&mut resp);
+        assert_eq!((resp.status, resp.headers.len(), resp.ctype.as_deref()), (200, 0, Some("text/html")));
+        assert_eq!(String::from_utf8_lossy(&resp.body), "<html><head><meta http-equiv=\"Refresh\" content=\"0; URL=/a%20b%22%%27?x=1\"></head><body></body></html>\r\n");
     }
 
     #[test]

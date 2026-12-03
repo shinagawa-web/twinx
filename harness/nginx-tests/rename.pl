@@ -5,6 +5,9 @@
 #
 # - server_tokens.t and h2_server_tokens.t check the name in the Server header
 #   and in error pages; for twinx they expect "twinx" in exactly these places.
+# - mail_error_log.t and stream_error_log.t check the startup notice nginx
+#   writes to the global error log ("nginx/x.y.z"); for twinx they expect
+#   twinx's own ("twinx/x.y.z") in exactly these two checks each.
 # - Test::Nginx's has_version reads "nginx version: nginx/x.y.z" from -V to
 #   decide whether a file or subtest runs; for twinx it answers as for the
 #   reference nginx (NGINX_VERSION of the nginx image), so twinx is expected
@@ -28,6 +31,14 @@ my %renames = (
 		[ "'nginx', 'http2 tokens off 200'", "'twinx', 'http2 tokens off 200'" ],
 		[ "'nginx', 'http2 tokens off 404'", "'twinx', 'http2 tokens off 404'" ],
 		[ 'qr/nginx(?!\/)/', 'qr/twinx(?!\/)/' ],
+	],
+	'/nginx-tests/mail_error_log.t' => [
+		[ "qr!nginx/[.0-9]+!, 'error global');", "qr!twinx/[.0-9]+!, 'error global');" ],
+		[ "qr!nginx/[.0-9]+!, 'error global 2');", "qr!twinx/[.0-9]+!, 'error global 2');" ],
+	],
+	'/nginx-tests/stream_error_log.t' => [
+		[ "qr!nginx/[.0-9]+!, 'error global');", "qr!twinx/[.0-9]+!, 'error global');" ],
+		[ "qr!nginx/[.0-9]+!, 'error global 2');", "qr!twinx/[.0-9]+!, 'error global 2');" ],
 	],
 	'/nginx-tests/lib/Test/Nginx.pm' => [
 		[ "\t\$self->{_configure_args} =~ m!nginx version: nginx/([0-9.]+)!;\n\n\tmy \@v = split(/\\./, \$1);",

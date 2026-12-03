@@ -72,6 +72,12 @@ pub async fn read(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Pr
     parse(&line).ok_or_else(|| String::from_utf8_lossy(line.strip_suffix(b"\r\n").unwrap_or(&line)).into_owned())
 }
 
+pub fn header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
+    if crate::unix::is(&src) || crate::unix::is(&dst) || src.is_ipv4() != dst.is_ipv4() { return b"PROXY UNKNOWN\r\n".to_vec() }
+    let family = if src.is_ipv4() { "TCP4" } else { "TCP6" };
+    format!("PROXY {family} {} {} {} {}\r\n", src.ip(), dst.ip(), src.port(), dst.port()).into_bytes()
+}
+
 fn parse_v2(version: u8, family: u8, body: Vec<u8>) -> Option<Proxied> {
     if version & 0xf0 != 0x20 { return None }
     let none = Proxied { src: None, dst: None, tlvs: Vec::new() };

@@ -44,9 +44,10 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 fn command(b: &[u8]) -> Option<(Piece, usize)> {
     let word = |b: &[u8], from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'-').count();
     let space = |b: &[u8], from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_whitespace()).count();
-    let end = word(b, 0);
-    if end == 0 || end > 32 { return None }
-    let name = String::from_utf8_lossy(&b[..end]).into_owned();
+    let start = space(b, 0);
+    let end = word(b, start);
+    if end == start || end - start > 32 { return None }
+    let name = String::from_utf8_lossy(&b[start..end]).into_owned();
     let (mut params, mut i) = (Vec::new(), end);
     loop {
         let after = space(b, i);
@@ -121,6 +122,8 @@ mod tests {
     fn bad_commands_are_invalid_and_unended_ones_text() {
         assert_eq!(parse(b"<!--#echo var=v -->z"), [Piece::Invalid, Piece::Text(b"z".to_vec())]);
         assert_eq!(parse(b"<!--#echo var=\"a"), [Piece::Text(b"<!--#echo var=\"a".to_vec())]);
+        assert_eq!(parse(b"<!--# \techo var=\"a\" -->"), [Piece::Command("echo".into(), vec![("var".into(), "a".into())])]);
+        assert_eq!(parse(b"<!--#  -->"), [Piece::Invalid]);
         assert_eq!(parse(b"<!--#echo var=\"a\\\"b\" -->"), [Piece::Command("echo".into(), vec![("var".into(), "a\"b".into())])]);
     }
 

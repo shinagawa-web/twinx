@@ -5,9 +5,12 @@
 # here (it needs root, another OS, or a tool the image lacks) is not expected.
 #
 # twinx names itself twinx, not nginx. server_tokens.t checks the name in the
-# Server header and error pages, so for twinx it is run expecting "twinx" there,
-# and Test::Nginx's version checks (has_version) answer for twinx as for nginx
-# 1.30.6 (harness/nginx-tests/rename.pl); nginx runs them as they are.
+# Server header and error pages, so for twinx it is run expecting "twinx" there;
+# mail_error_log.t and stream_error_log.t check nginx's startup notice
+# ("nginx/x.y.z") in the global error log, so for twinx they expect
+# "twinx/x.y.z" there; and Test::Nginx's version checks (has_version) answer
+# for twinx as for nginx 1.30.6 (harness/nginx-tests/rename.pl); nginx runs
+# them as they are.
 
 # Stage 1, static files and reverse proxying over HTTP/1.1, was cut at v0.1.0
 # (2026-11-20): these are the files that passed then, and those nginx passes no
@@ -248,6 +251,14 @@ files = [
   "http_disable_symlinks.t", "random_index.t", "range_flv.t", "referer.t",
   # mp4, which the image runs with ffmpeg since #734 (4)
   "mp4.t", "mp4_ssi.t", "mp4_start_key_frame.t", "range_mp4.t",
+  # group B extra tests (#736) (16)
+  "twinx_browser_autoindex_mp4.t", "twinx_core_answers.t",
+  "twinx_core_files.t", "twinx_events.t", "twinx_fastcgi_buffering.t",
+  "twinx_fastcgi_cache.t", "twinx_fastcgi_cache_stale.t",
+  "twinx_fastcgi_conn.t", "twinx_fastcgi_headers.t", "twinx_grpc_options.t",
+  "twinx_grpc_ssl.t", "twinx_gzip_options.t", "twinx_h2_options.t",
+  "twinx_main_context.t", "twinx_memcached_options.t",
+  "twinx_proxy_ssl_hash.t",
   # stream (85)
   "proxy_protocol_ipv6.t", "proxy_protocol_unix.t", "stream_access.t",
   "stream_access_log.t", "stream_access_log_escape.t",

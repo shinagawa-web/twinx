@@ -26,6 +26,9 @@ const HSL: u16 = HTTP | SRV | LOC;
 const MAIL: u16 = 512;
 const MSRV: u16 = 1024;
 const MSM: u16 = MAIL | MSRV;
+const STREAM: u16 = 2048;
+const SSRV: u16 = 4096;
+const SSM: u16 = STREAM | SSRV;
 
 pub const LEVELS: &[&str] = &["debug", "info", "notice", "warn", "error", "crit", "alert", "emerg"];
 
@@ -47,14 +50,25 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("accept_mutex", EVENTS, 1, 1, false),
     ("use", EVENTS, 1, 1, false),
     ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
+    ("load_module", MAIN, 1, 1, false),
     ("http", MAIN, 0, 0, true),
     ("mail", MAIN, 0, 0, true),
+    ("stream", MAIN, 0, 0, true),
+    ("server", STREAM, 0, 0, true),
+    ("listen", SSRV, 1, usize::MAX, false),
+    ("proxy_pass", SSRV, 1, 1, false),
+    ("proxy_protocol", SSM, 1, 1, false),
+    ("proxy_timeout", SSM, 1, 1, false),
+    ("proxy_connect_timeout", SSM, 1, 1, false),
+    ("return", SSRV, 1, 1, false),
+    ("set_real_ip_from", SSM, 1, 1, false),
     ("server", MAIL, 0, 0, true),
     ("listen", MSRV, 1, usize::MAX, false),
     ("protocol", MSRV, 1, 1, false),
     ("server_name", MSM, 1, 1, false),
     ("timeout", MSM, 1, 1, false),
     ("proxy_timeout", MSM, 1, 1, false),
+    ("proxy_pass_error_message", MSM, 1, 1, false),
     ("error_log", MSM, 1, usize::MAX, false),
     ("auth_http", MSM, 1, 1, false),
     ("imap_capabilities", MSM, 1, usize::MAX, false),
@@ -66,6 +80,28 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("starttls", MSM, 1, 1, false),
     ("ssl_certificate", MSM, 1, 1, false),
     ("ssl_certificate_key", MSM, 1, 1, false),
+    ("ssl_verify_client", MSM, 1, 1, false),
+    ("ssl_client_certificate", MSM, 1, 1, false),
+    ("ssl_trusted_certificate", MSM, 1, 1, false),
+    ("auth_http_pass_client_cert", MSM, 1, 1, false),
+    ("max_errors", MSM, 1, 1, false),
+    ("proxy_protocol", MSM, 1, 1, false),
+    ("proxy_smtp_auth", MSM, 1, 1, false),
+    ("xclient", MSM, 1, 1, false),
+    ("auth_http_header", MSM, 2, 2, false),
+    ("set_real_ip_from", MSM, 1, 1, false),
+    ("resolver", MSM, 1, usize::MAX, false),
+    ("resolver_timeout", MSM, 1, 1, false),
+    ("smtp_client_buffer", MSM, 1, 1, false),
+    ("smtp_greeting_delay", MSM, 1, 1, false),
+    ("ssl_password_file", MSM, 1, 1, false),
+    ("ssl_protocols", MSM, 1, usize::MAX, false),
+    ("ssl_ciphers", MSM, 1, 1, false),
+    ("ssl_prefer_server_ciphers", MSM, 1, 1, false),
+    ("ssl_session_tickets", MSM, 1, 1, false),
+    ("ssl_session_cache", MSM, 1, 2, false),
+    ("ssl_session_timeout", MSM, 1, 1, false),
+    ("ssl_conf_command", MSM, 2, 2, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -97,6 +133,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("open_log_file_cache", HSL, 1, 4, false),
     ("client_body_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("proxy_temp_path", HTTP | SRV | LOC, 1, 4, false),
+    ("proxy_store", HSL, 1, 1, false),
+    ("proxy_store_access", HSL, 1, 3, false),
     ("fastcgi_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("client_header_buffer_size", HTTP | SRV, 1, 1, false),
     ("large_client_header_buffers", HTTP | SRV, 2, 2, false),
@@ -288,6 +326,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("autoindex", HSL, 1, 1, false),
     ("stub_status", SRV | LOC, 0, 1, false),
     ("empty_gif", LOC, 0, 0, false),
+    ("mp4", LOC, 0, 0, false),
+    ("msie_refresh", HSL, 1, 1, false),
+    ("mp4_buffer_size", HSL, 1, 1, false),
+    ("mp4_max_buffer_size", HSL, 1, 1, false),
+    ("mp4_start_key_frame", HSL, 1, 1, false),
     ("ssi", HSL | LIF, 1, 1, false),
     ("ssi_types", HSL, 1, usize::MAX, false),
     ("ssi_last_modified", HSL, 1, 1, false),
@@ -315,6 +358,28 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("grpc_ssl_name", HSL, 1, 1, false),
     ("grpc_ssl_server_name", HSL, 1, 1, false),
     ("grpc_ssl_protocols", HSL, 1, usize::MAX, false),
+    ("grpc_ssl_conf_command", HSL, 2, 2, false),
+    ("proxy_ssl_conf_command", HSL, 2, 2, false),
+    ("uwsgi_pass", LOC | LIF, 1, 1, false),
+    ("uwsgi_param", HSL, 2, 3, false),
+    ("uwsgi_pass_request_headers", HSL, 1, 1, false),
+    ("uwsgi_pass_request_body", HSL, 1, 1, false),
+    ("uwsgi_modifier1", HSL, 1, 1, false),
+    ("uwsgi_modifier2", HSL, 1, 1, false),
+    ("uwsgi_temp_path", HTTP | SRV | LOC, 1, 4, false),
+    ("uwsgi_ssl_session_reuse", HSL, 1, 1, false),
+    ("uwsgi_ssl_certificate", HSL, 1, 1, false),
+    ("uwsgi_ssl_certificate_key", HSL, 1, 1, false),
+    ("uwsgi_ssl_password_file", HSL, 1, 1, false),
+    ("uwsgi_ssl_certificate_cache", HSL, 1, 3, false),
+    ("uwsgi_ssl_verify", HSL, 1, 1, false),
+    ("uwsgi_ssl_trusted_certificate", HSL, 1, 1, false),
+    ("uwsgi_ssl_crl", HSL, 1, 1, false),
+    ("uwsgi_ssl_verify_depth", HSL, 1, 1, false),
+    ("uwsgi_ssl_name", HSL, 1, 1, false),
+    ("uwsgi_ssl_server_name", HSL, 1, 1, false),
+    ("uwsgi_ssl_protocols", HSL, 1, usize::MAX, false),
+    ("uwsgi_ssl_conf_command", HSL, 2, 2, false),
     ("autoindex_format", HSL, 1, 1, false),
     ("charset", HSL | LIF, 1, 1, false),
     ("source_charset", HSL | LIF, 1, 1, false),
@@ -363,8 +428,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 ];
 
 const REPEATED: &[&str] = &[
-    "error_log", "index", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
-    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
+    "error_log", "load_module", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
+    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
@@ -622,6 +687,8 @@ pub struct Level {
     pub proxy_max_temp_file_size: usize,
     pub proxy_temp_path: PathBuf,
     pub proxy_temp_levels: Vec<usize>,
+    pub proxy_store: Option<Option<Template>>,
+    pub proxy_store_access: u32,
     pub proxy_next_upstream: Vec<String>,
     pub proxy_next_upstream_tries: usize,
     pub proxy_next_upstream_timeout: Duration,
@@ -664,6 +731,11 @@ pub struct Level {
     pub autoindex: bool,
     pub stub_status: bool,
     pub empty_gif: bool,
+    pub mp4: bool,
+    pub msie_refresh: bool,
+    pub mp4_buffer_size: u64,
+    pub mp4_max_buffer_size: u64,
+    pub mp4_start_key_frame: bool,
     pub ssi: bool,
     pub ssi_types: Vec<String>,
     pub ssi_last_modified: bool,
@@ -750,6 +822,12 @@ pub struct Level {
     pub proxy_socket_keepalive: bool,
     pub proxy_ssl: SslTo,
     pub grpc_ssl: SslTo,
+    pub uwsgi_ssl: SslTo,
+    pub uwsgi: bool,
+    pub uwsgi_param: Vec<(String, Template, bool)>,
+    pub uwsgi_pass_request_headers: bool,
+    pub uwsgi_pass_request_body: bool,
+    pub uwsgi_modifier: [u8; 2],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -767,6 +845,7 @@ pub struct SslTo {
     pub name: Option<Template>,
     pub server_name: bool,
     pub protocols: [bool; 2],
+    pub conf_commands: Vec<(String, String)>,
     pub tls: Option<Arc<rustls::ClientConfig>>,
 }
 
@@ -828,6 +907,7 @@ pub struct Server {
     /// The FILE:LINE of the listen directive that makes the server the default for each of `defaults`.
     pub defaults_at: Vec<(SocketAddr, String)>,
     pub backlogs: Vec<(SocketAddr, i32)>,
+    pub buffers: Vec<(SocketAddr, [Option<usize>; 2])>,
     pub ipv6only_off: Vec<SocketAddr>,
     pub http2: Vec<SocketAddr>,
     pub proxy_protocol: Vec<SocketAddr>,
@@ -840,7 +920,7 @@ pub struct Server {
 
 /// The directives naming a file that TLS loads, which reading for checking and explaining does not;
 /// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
-const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl"];
+const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl", "uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_password_file", "uwsgi_ssl_trusted_certificate", "uwsgi_ssl_crl"];
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
 // setfib= is left out: nginx has it only where SO_SETFIB exists, and on Linux it says
 // "invalid parameter".
@@ -872,6 +952,7 @@ pub struct Config {
     pub temp_paths: Vec<PathBuf>,
     pub servers: Vec<Server>,
     pub mail: Vec<Arc<crate::mail::Server>>,
+    pub stream: Vec<Arc<crate::stream_proxy::Server>>,
 }
 
 #[derive(Debug)]
@@ -912,14 +993,40 @@ struct MailLevel {
     starttls: Option<(crate::mail::Starttls, String)>,
     certificates: Vec<(PathBuf, String)>,
     keys: Vec<PathBuf>,
+    verify: u8,
+    client_certificate: Option<PathBuf>,
+    trusted_certificate: Option<PathBuf>,
+    pass_client_cert: bool,
+    max_errors: u32,
     proxy_timeout: Duration,
+    pass_error_message: bool,
     error_log: Option<Vec<(Arc<crate::log::Log>, usize)>>,
+    proxy_protocol: bool,
+    smtp_auth: bool,
+    xclient: bool,
+    auth_http_headers: Option<String>,
+    real_ip_from: Option<Vec<crate::geo::Net>>,
+    resolver: Option<Arc<Resolver>>,
+    resolver_timeout: Duration,
+    client_buffer: usize,
+    greeting_delay: Duration,
+    password_file: Option<PathBuf>,
+    protocols: [bool; 2],
+    ciphers: Option<(String, String)>,
+    prefer: bool,
+    sessions: crate::tls::Sessions,
+    conf_commands: Vec<(String, String)>,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), proxy_timeout: Duration::from_secs(24 * 3600), error_log: None }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), conf_commands: Vec::new() }
     }
+}
+
+fn verify_client(value: &str) -> Result<u8, String> {
+    let i = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == value);
+    i.map(|i| i as u8).ok_or_else(|| format!("invalid value \"{value}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\""))
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
@@ -954,7 +1061,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new() };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -983,6 +1090,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
             // Only checked: it binds workers to CPUs, which changes no answer.
             "worker_cpu_affinity" => cpu_affinity(d)?,
+            "load_module" => load_module(&main[..i], d)?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "user" if crate::config::analyzing() => {}
@@ -1027,12 +1135,13 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block)) }
             }
             "mail" => config.mail = b.mail(d.block.as_deref().unwrap_or_default())?,
+            "stream" => config.stream = b.stream(d.block.as_deref().unwrap_or_default())?,
             _ => {}
         }
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
     if root && config.user.is_none() && !crate::config::analyzing() { config.user = Some(default_user()?) }
-    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).collect();
+    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).chain(config.stream.iter().flat_map(|s| &s.listen)).collect();
     listening.sort();
     listening.dedup();
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
@@ -1165,6 +1274,8 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
 fn unimplemented(name: &str) -> String {
     if nginx_has(name) {
         not_implemented(name)
+    } else if NOT_BUILT.contains(&name) {
+        format!("unknown directive \"{name}\"")
     } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
         format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
     } else {
@@ -1175,7 +1286,50 @@ fn unimplemented(name: &str) -> String {
 /// The message for a directive nginx has that twinx does not implement, the same in checking
 /// and in serving.
 fn not_implemented(name: &str) -> String {
-    format!("\"{name}\" directive is not implemented by twinx")
+    let lacks = |n: &&str| name == *n || n.strip_suffix('*').is_some_and(|start| name.starts_with(start));
+    match LACKS.iter().find(|l| l.0.iter().any(lacks)) {
+        Some((_, needs)) => format!("\"{name}\" directive is not supported by twinx: it needs {needs}"),
+        None => format!("\"{name}\" directive is not implemented by twinx"),
+    }
+}
+
+/// Directives nginx has that need what twinx does not have, a C library or OpenSSL, with what
+/// each needs (#814). A name ending in `*` stands for every name it starts.
+const LACKS: &[(&[&str], &str)] = &[
+    (&["xslt_*", "xml_entities"], "libxslt"),
+    (&["image_filter*"], "libgd"),
+    (&["ssl_engine"], "an OpenSSL ENGINE"),
+    (&["ssl_ech_file"], "ECH keys"),
+];
+
+/// Directives in nginx's source whose modules the reference nginx 1.30.6 is not built with: perl
+/// and degradation are left out of its build, and the event modules are not of Linux. nginx
+/// answers each as unknown, and so does twinx (#814).
+const NOT_BUILT: &[&str] = &[
+    "acceptex_read", "degradation", "degrade", "devpoll_changes", "devpoll_events", "eventport_events", "iocp_threads",
+    "kqueue_changes", "kqueue_events", "perl", "perl_modules", "perl_require", "perl_set", "post_acceptex",
+];
+
+/// The dynamic modules twinx has built in, by the file name `load_module` gives: loading one
+/// changes nothing, as its directives are there without it.
+const BUILT_IN_MODULES: &[&str] = &["ngx_http_geoip_module.so", "ngx_stream_geoip_module.so"];
+
+/// Checks `load_module`, given the directives of the main context before it: twinx loads no
+/// module, so the one named must be built in. As nginx, it must come before the blocks that use
+/// modules, and names a module once.
+fn load_module(before: &[Directive], d: &Directive) -> Result<(), String> {
+    let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let (path, name) = (&d.args[0], file(&d.args[0]));
+    if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
+        return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
+    }
+    if !BUILT_IN_MODULES.contains(&name.as_str()) {
+        return Err(format!("twinx cannot load dynamic modules: \"{path}\" is not built into twinx in {}", d.at));
+    }
+    if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
+        return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));
+    }
+    Ok(())
 }
 
 /// Reads, for checking and explaining, a block that twinx leaves out as a whole, as stream and
@@ -1344,14 +1498,14 @@ fn inner_context(ctx: Context, name: &str) -> Option<Context> {
 /// Whether nginx allows a directive it has at `ctx`, in any module that has it. One nginx does
 /// not have is left to be noted as unknown.
 fn nginx_allows(name: &str, ctx: Context) -> bool {
-    let mut named = NGINX_DIRECTIVES.iter().filter(|d| d.name == name).peekable();
+    let mut named = nginx_named(name).peekable();
     named.peek().is_none() || named.any(|d| d.contexts.iter().any(|&c| c == ctx || c == Context::Any))
 }
 
 /// Whether nginx takes this number of arguments for a directive, in any module that has it, as
 /// ngx_conf_handler checks it. One nginx does not have takes any number.
 fn nginx_takes(name: &str, n: usize) -> bool {
-    let mut named = NGINX_DIRECTIVES.iter().filter(|d| d.name == name).peekable();
+    let mut named = nginx_named(name).peekable();
     named.peek().is_none() || named.any(|d| match d.args {
         Args::Counts(counts) => counts.iter().any(|&c| usize::from(c) == n),
         Args::Flag => n == 1,
@@ -1373,9 +1527,14 @@ fn defined_variable(d: &Directive) -> Option<&str> {
     (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(name)
 }
 
-/// Whether nginx has a directive of this name, in any module.
+/// Whether nginx has a directive of this name, in any module the reference nginx is built with.
 fn nginx_has(name: &str) -> bool {
-    NGINX_DIRECTIVES.binary_search_by(|d| d.name.cmp(name)).is_ok()
+    !NOT_BUILT.contains(&name) && NGINX_DIRECTIVES.binary_search_by(|d| d.name.cmp(name)).is_ok()
+}
+
+/// nginx's directives of this name, in the modules the reference nginx is built with.
+fn nginx_named(name: &str) -> impl Iterator<Item = &'static crate::nginx_directives::Directive> + '_ {
+    NGINX_DIRECTIVES.iter().filter(move |d| d.name == name && !NOT_BUILT.contains(&name))
 }
 
 impl Builder<'_> {
@@ -1389,15 +1548,18 @@ impl Builder<'_> {
             let l = self.mail_level(inner, MSRV, top.clone())?;
             let mut listen = Vec::new();
             let mut guessed = None;
+            let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
             for e in inner.iter().filter(|e| e.name == "listen") {
-                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind") {
-                    let known = ["ssl", "proxy_protocol", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "multipath"].iter().any(|k| p.starts_with(k));
+                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "ssl", "proxy_protocol"].contains(&p.as_str())) {
+                    let known = ["ipv6only=on", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "multipath"].iter().any(|k| p.starts_with(k));
                     return Err(if known { format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx in {}", e.at) } else { format!("invalid parameter \"{p}\" in {}", e.at) });
                 }
                 let addr = listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
                 if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
                 seen.push(addr);
                 listen.push(addr);
+                if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
+                if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
                 if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
             }
             if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
@@ -1409,26 +1571,124 @@ impl Builder<'_> {
             let mut server = crate::mail::Server::new(listen, protocol, name, &caps, l.auth[i].unwrap_or_else(|| protocol.default_auth()));
             server.timeout = l.timeout;
             server.proxy_timeout = l.proxy_timeout;
+            server.pass_error_message = l.pass_error_message;
+            server.max_errors = l.max_errors;
+            (server.proxy_protocol, server.send_proxy_protocol, server.smtp_auth, server.xclient) = (proxy_protocol, l.proxy_protocol, l.smtp_auth, l.xclient);
+            server.auth_http_headers = l.auth_http_headers.clone().unwrap_or_default();
+            server.real_ip_from = l.real_ip_from.clone().unwrap_or_default();
+            server.resolver = l.resolver.clone().map(|r| (r, l.resolver_timeout));
+            server.client_buffer = l.client_buffer;
+            server.greeting_delay = l.greeting_delay;
+            if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
+                server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
+            }
             server.error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             server.starttls = l.starttls.as_ref().map_or(Starttls::Off, |s| s.0);
-            if let Some((_, at)) = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off) {
-                if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"starttls\" directive in {at}")) }
+            let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
+            if let Some((mode, at)) = ssl_at.as_ref().map(|at| ("listen ... ssl", at)).or(starttls) {
+                if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")) }
+                if [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
             }
+            (server.ssl, server.verify, server.pass_client_cert) = (ssl, l.verify, l.pass_client_cert);
             if !l.certificates.is_empty() && !crate::config::analyzing() {
                 let keys = &l.keys;
                 if keys.len() < l.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" in {}", l.certificates[keys.len()].0.display(), l.certificates[keys.len()].1)) }
                 let files: Vec<(&Path, &Path)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.as_path(), k.as_path())).collect();
-                let options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
-                server.tls = Some(crate::tls::server((&files, None), None, &[], options)?.config);
+                let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
+                let trust: Vec<&Path> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
+                let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: false, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: l.client_certificate.clone() };
+                if let Some((list, at)) = &l.ciphers {
+                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    options.ciphers = Some(list.clone());
+                }
+                let extra = conf_commands(&l.conf_commands, &mut options)?;
+                let files: Vec<(&Path, &Path)> = files.into_iter().chain(extra[0].iter().zip(&extra[1]).map(|(c, k)| (c.as_path(), k.as_path()))).collect();
+                server.tls = Some(Arc::new(crate::tls::server((&files, l.password_file.as_deref()), None, &trust, options)?.with_alpn(protocol.alpn())));
             }
             servers.push(Arc::new(server));
         }
         Ok(servers)
     }
 
+    fn stream(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::stream_proxy::Server>>, String> {
+        check_stream_variables(block)?;
+        let top = self.stream_level(block, STREAM, Context::Stream, crate::stream_proxy::Server::default())?;
+        let mut servers = Vec::new();
+        let mut seen: Vec<SocketAddr> = Vec::new();
+        for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            let mut server = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
+            for e in inner.iter().filter(|e| e.name == "listen") {
+                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind" && *p != "proxy_protocol") {
+                    let known = ["ssl", "udp", "proxy_protocol", "reuseport", "fastopen", "multipath", "deferred", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "setfib=", "accept_filter="].iter().any(|k| p.starts_with(k));
+                    if !known { return Err(format!("invalid parameter \"{p}\" in {}", e.at)) }
+                    stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
+                    continue;
+                }
+                let addr = match e.args[0].strip_prefix("unix:") {
+                    Some(path) => crate::unix::addr(Path::new(path)),
+                    None => listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
+                };
+                if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
+                seen.push(addr);
+                server.listen.push(addr);
+                if e.args[1..].iter().any(|p| p == "proxy_protocol") { server.proxy_protocol_listen.push(addr) }
+            }
+            if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
+            if server.listen.is_empty() { continue }
+            if server.pass.is_none() && server.ret.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
+            servers.push(Arc::new(server));
+        }
+        Ok(servers)
+    }
+
+    fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut s: crate::stream_proxy::Server) -> Result<crate::stream_proxy::Server, String> {
+        for (i, d) in block.iter().enumerate() {
+            if !stream_reads(d, ctx) {
+                check_unread(std::slice::from_ref(d), Some(context))?;
+                if !crate::config::analyzing() { return Err(format!("{} in {}", not_implemented(&d.name), d.at)) }
+                continue;
+            }
+            self.check(d, ctx)?;
+            once(&block[..i], d)?;
+            let at = |m: String| format!("{m} in {}", d.at);
+            match d.name.as_str() {
+                "proxy_pass" => match stream_upstream(&d.args[0]) {
+                    Ok(addr) => s.pass = Some(addr),
+                    Err(m) => stream_unimplemented(&d.at, m)?,
+                },
+                "return" => match crate::stream_proxy::template(&d.args[0]) {
+                    Ok(pieces) => s.ret = Some(pieces),
+                    Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                },
+                "set_real_ip_from" => s.real_ip_from.extend(real_ip_from(&d.args[0]).map_err(at)?),
+                "proxy_protocol" => s.proxy_protocol = flag(d).map_err(at)?,
+                "proxy_timeout" => s.timeout = millis(&d.args[0]).map_err(at)?,
+                "proxy_connect_timeout" => s.connect_timeout = millis(&d.args[0]).map_err(at)?,
+                _ => {}
+            }
+        }
+        Ok(s)
+    }
+
+    fn session_cache(&mut self, d: &Directive) -> Result<(bool, Option<&'static crate::shm::Zone>), String> {
+        let at = |m: String| format!("{m} in {}", d.at);
+        if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
+        let mut zone = None;
+        for (a, (name, n)) in d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))) {
+            let n = size(n).map_err(|_| at(format!("invalid session cache \"{a}\"")))?;
+            if n < 8 * page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
+            let declared = *self.ssl_zones.entry(name.to_string()).or_insert(n);
+            if declared != n { return Err(at(format!("the size {n} of shared memory zone \"{name}\" conflicts with already declared size {declared}"))); }
+            zone = Some(crate::shm::zone(name, n).map_err(at)?);
+        }
+        let cache = d.args.iter().all(|a| a != "off" && a != "none");
+        Ok((cache, zone.filter(|_| cache)))
+    }
+
     fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
         use crate::mail::{Protocol, Starttls};
-        let (mut caps_set, mut certs_set, mut logs_set) = ([false; 3], [false; 2], false);
+        let (mut caps_set, mut certs_set, mut logs_set, mut headers_set, mut real_set) = ([false; 3], [false; 2], false, false, false);
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
@@ -1438,6 +1698,7 @@ impl Builder<'_> {
                 "server_name" => l.server_name = Some(d.args[0].clone()),
                 "timeout" => l.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_timeout" => l.proxy_timeout = millis(&d.args[0]).map_err(at)?,
+                "proxy_pass_error_message" => l.pass_error_message = flag(d).map_err(at)?,
                 "error_log" => {
                     let log = self.error_log(d)?;
                     if !logs_set { l.error_log = Some(Vec::new()); logs_set = true; }
@@ -1470,6 +1731,39 @@ impl Builder<'_> {
                 "ssl_certificate_key" => {
                     if !certs_set[1] { l.keys.clear(); certs_set[1] = true; }
                     l.keys.push(self.path(&d.args[0]));
+                }
+                "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
+                "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
+                "ssl_password_file" => l.password_file = Some(self.path(&d.args[0])),
+                "ssl_protocols" => l.protocols = protocols(&d.args).map_err(at)?,
+                "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
+                "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
+                "ssl_session_tickets" => l.sessions.tickets = flag(d).map_err(at)?,
+                "ssl_session_cache" => (l.sessions.cache, l.sessions.zone) = self.session_cache(d)?,
+                "ssl_session_timeout" => l.sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
+                "ssl_conf_command" => {
+                    if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
+                    let value = if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
+                    l.conf_commands.push((d.args[0].clone(), value));
+                }
+                "ssl_trusted_certificate" => l.trusted_certificate = Some(self.path(&d.args[0])),
+                "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
+                "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                "proxy_protocol" => l.proxy_protocol = flag(d).map_err(at)?,
+                "proxy_smtp_auth" => l.smtp_auth = flag(d).map_err(at)?,
+                "resolver" if d.args == ["off"] => l.resolver = None,
+                "resolver" => l.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
+                "resolver_timeout" => l.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
+                "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
+                "smtp_greeting_delay" => l.greeting_delay = millis(&d.args[0]).map_err(at)?,
+                "xclient" => l.xclient = flag(d).map_err(at)?,
+                "auth_http_header" => {
+                    if !headers_set { l.auth_http_headers = Some(String::new()); headers_set = true; }
+                    l.auth_http_headers.get_or_insert_default().push_str(&format!("{}: {}\r\n", d.args[0], d.args[1]));
+                }
+                "set_real_ip_from" => {
+                    if !real_set { l.real_ip_from = Some(Vec::new()); real_set = true; }
+                    l.real_ip_from.get_or_insert_default().extend(real_ip_from(&d.args[0]).map_err(at)?);
                 }
                 _ => {}
             }
@@ -1508,6 +1802,7 @@ impl Builder<'_> {
             "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
+            "conf_command" => s.conf_commands.push((a.clone(), if ["Certificate", "PrivateKey"].contains(&a.as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
             _ => s.name = Some(Template::parse(a)?),
         }
         Ok(())
@@ -1519,6 +1814,11 @@ impl Builder<'_> {
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
         // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
         let analyzing = crate::config::analyzing();
+        let command = |name: &str| s.conf_commands.iter().rev().find(|c| c.0 == name).map(|c| PathBuf::from(&c.1));
+        let fixed = match (command("Certificate"), command("PrivateKey")) {
+            (None, None) => fixed,
+            (c, k) => fixed.map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
+        };
         let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), s.password_file.as_deref()));
         if s.verify && s.trusted_certificate.is_none() && used { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
         let verify = (s.verify && !analyzing).then(|| crate::tls::verify(s.trusted_certificate.as_deref(), s.crl.as_deref(), s.verify_depth)).transpose()?;
@@ -1579,9 +1879,9 @@ impl Builder<'_> {
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
         let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -1646,12 +1946,13 @@ impl Builder<'_> {
         servers.iter().flat_map(|s| [&s.level].into_iter().chain(s.locations.iter().map(|l| &l.level))).try_for_each(check_proxy_buffers)?;
         if default("proxy_temp_path") { self.temp_path("proxy_temp", &[1, 2], None)?; }
         if default("fastcgi_temp_path") { self.temp_path("fastcgi_temp", &[1, 2], None)?; }
+        if default("uwsgi_temp_path") { self.temp_path("uwsgi_temp", &[1, 2], None)?; }
         block.iter().filter(|d| d.name == "server").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))?;
         Ok(servers)
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -1686,7 +1987,9 @@ impl Builder<'_> {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
                         s.backlogs.extend(addrs.iter().map(|addr| (*addr, n)));
                     }
-                    // twinx sets none of these socket options, but checks their values as nginx does.
+                    let buffer = |name: &str| d.args[1..].iter().rev().find_map(|a| a.strip_prefix(name)).and_then(|v| size(v).ok()).map(|n| n as usize);
+                    if let b @ [Some(_), _] | b @ [_, Some(_)] = [buffer("rcvbuf="), buffer("sndbuf=")] { s.buffers.extend(addrs.iter().map(|addr| (*addr, b))); }
+                    // twinx sets none of the others, but checks their values as nginx does.
                     for a in &d.args[1..] {
                         let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
                         let ok = match name {
@@ -1766,7 +2069,7 @@ impl Builder<'_> {
     fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, grpc: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy: None, grpc: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, mp4: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
@@ -1797,6 +2100,7 @@ impl Builder<'_> {
         let mut proxy_headers: Option<Vec<(String, Template, Written)>> = None;
         let mut mirrors: Option<Vec<String>> = None;
         let mut grpc_headers: Option<Vec<(String, Template, Written)>> = None;
+        let mut uwsgi_params: Option<Vec<(String, Template, bool)>> = None;
         let (mut fastcgi_params, mut catch_stderr): (Option<Vec<(String, Template, bool)>>, Option<Vec<String>>) = (None, None);
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut subs: Option<Vec<(Template, Template)>> = None;
@@ -1810,13 +2114,13 @@ impl Builder<'_> {
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
         let mut flags: Option<Option<Vec<CookieFlags>>> = None;
         let (mut redirects, mut own_proxy): (Option<Option<Vec<CookieRewrite>>>, bool) = (None, false);
-        let (mut ifs, mut limit, mut own_tls) = (Vec::new(), None, [false; 2]);
+        let (mut ifs, mut limit, mut own_tls, mut own_commands) = (Vec::new(), None, [false; 3], [false; 3]);
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
             if crate::config::analyzing() {
                 let named = |name: &str| ["Certificate", "PrivateKey"].contains(&name);
-                let file = if d.name == "ssl_conf_command" { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str())) };
+                let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str())) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { crate::config::note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| format!("{e} in {}", d.at);
@@ -1886,7 +2190,7 @@ impl Builder<'_> {
                     if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
                         return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
                     }
-                    (level.proxy, own_proxy, level.grpc) = (Some(Arc::new(proxy)), true, false);
+                    (level.proxy, own_proxy, level.grpc, level.uwsgi) = (Some(Arc::new(proxy)), true, false, false);
                     level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
                 }
                 "grpc_pass" => {
@@ -1895,8 +2199,24 @@ impl Builder<'_> {
                     let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
                     if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(Template::parse(a).map_err(at)?), true); }
                     if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
-                    (level.proxy, own_proxy, level.grpc) = (Some(Arc::new(proxy)), true, true);
+                    (level.proxy, own_proxy, level.grpc, level.uwsgi) = (Some(Arc::new(proxy)), true, true, false);
                 }
+                "uwsgi_pass" => {
+                    let a = &d.args[0];
+                    let url = match (a.strip_prefix("uwsgi://"), a.strip_prefix("suwsgi://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
+                    let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
+                    if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
+                    if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
+                    (level.proxy, own_proxy, level.grpc, level.uwsgi) = (Some(Arc::new(proxy)), true, false, true);
+                }
+                "uwsgi_param" => {
+                    if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
+                    uwsgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                }
+                "uwsgi_pass_request_headers" => level.uwsgi_pass_request_headers = flag(d).map_err(at)?,
+                "uwsgi_pass_request_body" => level.uwsgi_pass_request_body = flag(d).map_err(at)?,
+                "uwsgi_modifier1" | "uwsgi_modifier2" => level.uwsgi_modifier[usize::from(d.name == "uwsgi_modifier2")] = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
+                "uwsgi_temp_path" => self.temp_path(&d.args[0], &temp_levels(&d.args[1..]).ok_or_else(invalid)?, Some(&d.at))?,
                 "limit_except" => {
                     const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "OPTIONS", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "PATCH"];
                     if let Some(m) = d.args.iter().find(|m| !METHODS.contains(&m.as_str())) { return Err(at(format!("invalid method \"{m}\""))); }
@@ -1915,24 +2235,12 @@ impl Builder<'_> {
                 "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
-                "ssl_session_cache" => {
-                    if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
-                    let mut zone = None;
-                    for (a, (name, n)) in d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))) {
-                        let n = size(n).map_err(|_| at(format!("invalid session cache \"{a}\"")))?;
-                        if n < 8 * page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
-                        let declared = *self.ssl_zones.entry(name.to_string()).or_insert(n);
-                        if declared != n { return Err(at(format!("the size {n} of shared memory zone \"{name}\" conflicts with already declared size {declared}"))); }
-                        zone = Some(crate::shm::zone(name, n).map_err(at)?);
-                    }
-                    level.ssl_sessions.cache = d.args.iter().all(|a| a != "off" && a != "none");
-                    level.ssl_sessions.zone = zone.filter(|_| level.ssl_sessions.cache);
-                }
+                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
                 "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
-                "ssl_verify_client" => level.ssl_verify_client = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\"", d.args[0])))? as u8,
+                "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
                 "ssl_ocsp_responder" | "ssl_stapling_responder" => {
                     // nginx reads the URL of "ssl_ocsp_responder" only for a server that does TLS with "ssl_ocsp" on.
@@ -1955,9 +2263,10 @@ impl Builder<'_> {
                 "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
                 "ssl_certificate_cache" => level.ssl_certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
                 n if ssl_to(n).is_some() => {
-                    let (grpc, rest) = ssl_to(n).unwrap_or_default();
-                    self.ssl_to(d, rest, if grpc { &mut level.grpc_ssl } else { &mut level.proxy_ssl }).map_err(at)?;
-                    own_tls[usize::from(grpc)] = true;
+                    let (module, rest) = ssl_to(n).unwrap_or_default();
+                    if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }
+                    self.ssl_to(d, rest, [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module]).map_err(at)?;
+                    own_tls[module] = true;
                 }
                 "proxy_pass_trailers" => level.proxy_pass_trailers = flag(d).map_err(at)?,
                 "proxy_redirect" => {
@@ -2276,6 +2585,11 @@ impl Builder<'_> {
                 "autoindex" => level.autoindex = flag(d).map_err(at)?,
                 "stub_status" => level.stub_status = true,
                 "empty_gif" => level.empty_gif = true,
+                "mp4" => level.mp4 = true,
+                "msie_refresh" => level.msie_refresh = flag(d).map_err(at)?,
+                "mp4_buffer_size" => level.mp4_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
+                "mp4_max_buffer_size" => level.mp4_max_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
+                "mp4_start_key_frame" => level.mp4_start_key_frame = flag(d).map_err(at)?,
                 "ssi" => level.ssi = flag(d).map_err(at)?,
                 "ssi_types" => level.ssi_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "ssi_last_modified" => level.ssi_last_modified = flag(d).map_err(at)?,
@@ -2313,6 +2627,8 @@ impl Builder<'_> {
                     if a.eq_ignore_ascii_case("off") { return Ok(m); }
                     crate::dav::METHODS.iter().find(|x| x.0.eq_ignore_ascii_case(a)).map(|x| m | x.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
                 })?,
+                "proxy_store" => level.proxy_store = match d.args[0].as_str() { "off" => None, "on" => Some(None), a => Some(Some(Template::parse(a).map_err(at)?)) },
+                "proxy_store_access" => level.proxy_store_access = crate::dav::access(&d.args).map_err(at)?,
                 "dav_access" => level.dav_access = crate::dav::access(&d.args).map_err(at)?,
                 "create_full_put_path" => level.create_full_put_path = flag(d).map_err(at)?,
                 "min_delete_depth" => level.min_delete_depth = d.args[0].parse().map_err(|_| at(format!("invalid number \"{}\"", d.args[0])))?,
@@ -2362,6 +2678,7 @@ impl Builder<'_> {
         if let Some(m) = mirrors { level.mirror = m; }
         if let Some(headers) = grpc_headers { level.grpc_set_header = headers; }
         if let Some(params) = fastcgi_params { level.fastcgi_param = params; }
+        if let Some(params) = uwsgi_params { level.uwsgi_param = params; }
         if let Some(c) = catch_stderr { level.fastcgi_catch_stderr = c; }
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
         if let Some(subs) = subs { level.sub_filter = subs; }
@@ -2378,8 +2695,10 @@ impl Builder<'_> {
         if let Some(path) = path { level.proxy_cookie_path = path; }
         if let Some(flags) = flags { level.proxy_cookie_flags = flags; }
         if let Some(redirects) = redirects { level.proxy_redirect = redirects; }
-        for (own, grpc) in own_tls.into_iter().zip([false, true]) {
-            if own { self.ssl_to_tls(if grpc { &mut level.grpc_ssl } else { &mut level.proxy_ssl }, level.proxy.as_ref().is_some_and(|p| p.ssl) && level.grpc == grpc, if grpc { "grpc" } else { "proxy" })?; }
+        let ssl = level.proxy.as_ref().is_some_and(|p| p.ssl);
+        let used = [ssl && !level.grpc && !level.uwsgi, ssl && level.grpc, ssl && level.uwsgi];
+        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0]) {
+            self.ssl_to_tls([&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module], used[module], name)?;
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
             level.proxy_redirect = level.proxy.as_ref().and_then(|p| self.default_redirect(p)).map(|r| vec![r]).or(Some(Vec::new()));
@@ -2610,10 +2929,10 @@ fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
 }
 
-fn ssl_to(name: &str) -> Option<(bool, &str)> {
-    const NAMES: [&str; 12] = ["session_reuse", "certificate", "certificate_key", "certificate_cache", "password_file", "verify", "trusted_certificate", "crl", "verify_depth", "name", "server_name", "protocols"];
-    let (grpc, rest) = name.strip_prefix("proxy_ssl_").map(|r| (false, r)).or_else(|| name.strip_prefix("grpc_ssl_").map(|r| (true, r)))?;
-    NAMES.contains(&rest).then_some((grpc, rest))
+fn ssl_to(name: &str) -> Option<(usize, &str)> {
+    const NAMES: [&str; 13] = ["session_reuse", "certificate", "certificate_key", "certificate_cache", "password_file", "verify", "trusted_certificate", "crl", "verify_depth", "name", "server_name", "protocols", "conf_command"];
+    let (module, rest) = ["proxy_ssl_", "grpc_ssl_", "uwsgi_ssl_"].iter().enumerate().find_map(|(i, p)| name.strip_prefix(p).map(|r| (i, r)))?;
+    NAMES.contains(&rest).then_some((module, rest))
 }
 
 fn cert_cache(name: &str, args: &[String]) -> Result<Option<Arc<crate::tls::CertCache>>, String> {
@@ -3196,6 +3515,7 @@ fn protocols(args: &[String]) -> Result<[bool; 2], String> {
 /// Like nginx, what is not an address or a network is a host name, resolved once when reading:
 /// so "1" is 0.0.0.1, as inet_aton() reads it.
 fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
+    if arg == "unix:" { return Ok(crate::geo::net(&crate::unix::PEER.ip().to_string()).into_iter().collect()) }
     if let Some(net) = crate::geo::net(arg) { return Ok(vec![net]) }
     let not_found = || format!("host not found in set_real_ip_from \"{arg}\"");
     if arg.contains('/') { return Err(not_found()) }
@@ -3440,6 +3760,7 @@ fn ret(args: &[String]) -> Result<(u16, Template), String> {
 }
 
 fn listen_ports(arg: &str) -> Result<Vec<SocketAddr>, String> {
+    if let Some(path) = arg.strip_prefix("unix:") { return Ok(vec![crate::unix::addr(Path::new(path))]) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
     let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
         let addr = listen_addr(arg)?;
@@ -3465,6 +3786,7 @@ fn listen_addr(arg: &str) -> Result<SocketAddr, String> {
 
 /// The host name in the address of a listen directive, when it is neither an address, nor "*", nor only a port.
 fn listen_name(arg: &str) -> Option<&str> {
+    if arg.starts_with("unix:") { return None }
     let host = match arg.rsplit_once(':') {
         Some((host, port)) if !port.contains(']') => host,
         _ if arg.bytes().all(|b| b.is_ascii_digit() || b == b'-') => return None,
@@ -3477,6 +3799,25 @@ fn listen_name(arg: &str) -> Option<&str> {
 /// A host name that reading for checking and explaining keeps as it is, instead of resolving it.
 fn unresolved(name: &str) -> Option<&str> {
     (crate::config::analyzing() && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
+}
+
+fn stream_unimplemented(at: &str, what: String) -> Result<(), String> {
+    if crate::config::analyzing() { crate::config::note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
+}
+
+fn stream_reads(d: &Directive, ctx: u16) -> bool {
+    DIRECTIVES.iter().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
+}
+
+fn stream_upstream(arg: &str) -> Result<SocketAddr, String> {
+    if let Some(path) = arg.strip_prefix("unix:").filter(|p| !p.contains('$')) { return Ok(crate::unix::addr(Path::new(path))) }
+    if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
+    let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
+    match port {
+        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => arg.to_socket_addrs().ok().and_then(|mut a| a.next()).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
+        Some(_) => Err(format!("invalid port in upstream \"{arg}\"")),
+        None => Err(format!("\"proxy_pass\" to the upstream \"{arg}\" is not implemented by twinx")),
+    }
 }
 
 fn listen(arg: &str) -> Result<SocketAddr, String> {
@@ -3603,6 +3944,9 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         assert_eq!(c.servers[0].backlogs, vec![(addr, 1024)]);
         assert!(c.servers[1].backlogs.is_empty());
+        let c = build_text("events {} http { server { listen 127.0.0.1:8080 sndbuf=32k; listen 127.0.0.1:8082 rcvbuf=8k sndbuf=1m; } server { listen 127.0.0.1:8081; } }").unwrap();
+        assert_eq!(c.servers[0].buffers, vec![(addr, [None, Some(32768)]), ("127.0.0.1:8082".parse().unwrap(), [Some(8192), Some(1 << 20)])]);
+        assert!(c.servers[1].buffers.is_empty());
         for bad in ["x", "0"] {
             let e = build_text(&format!("events {{}} http {{ server {{ listen 127.0.0.1:8080 backlog={bad}; }} }}")).unwrap_err();
             assert!(e.starts_with(&format!("invalid backlog \"{bad}\" in ")), "{e}");
@@ -4266,11 +4610,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
         for (http, want) in [
             ("", &[][..]),
-            ("server { }", &["client_body_temp", "proxy_temp", "fastcgi_temp"]),
-            ("server { location / { client_body_temp_path a; } }", &["a", "client_body_temp", "proxy_temp", "fastcgi_temp"]),
-            ("server { client_body_temp_path a/; proxy_temp_path a; fastcgi_temp_path a; }", &["a"]),
-            ("server { client_body_temp_path a; proxy_temp_path b 1; } server { proxy_temp_path /c/; }", &["a", "b", "/c/", "client_body_temp", "fastcgi_temp"]),
-            ("client_body_temp_path a; proxy_temp_path b; fastcgi_temp_path e 1 2; server { client_body_temp_path c; location / { client_body_temp_path d; } } server { }", &["a", "b", "e", "c", "d"]),
+            ("server { }", &["client_body_temp", "proxy_temp", "fastcgi_temp", "uwsgi_temp"]),
+            ("server { location / { client_body_temp_path a; } }", &["a", "client_body_temp", "proxy_temp", "fastcgi_temp", "uwsgi_temp"]),
+            ("server { client_body_temp_path a/; proxy_temp_path a; fastcgi_temp_path a; uwsgi_temp_path a; }", &["a"]),
+            ("server { client_body_temp_path a; proxy_temp_path b 1; } server { proxy_temp_path /c/; }", &["a", "b", "/c/", "client_body_temp", "fastcgi_temp", "uwsgi_temp"]),
+            ("client_body_temp_path a; proxy_temp_path b; fastcgi_temp_path e 1 2; server { client_body_temp_path c; location / { client_body_temp_path d; } } server { }", &["a", "b", "e", "c", "d", "uwsgi_temp"]),
         ] {
             let paths = build_text(&format!("http {{ {http} }}")).unwrap().temp_paths;
             let want: Vec<_> = want.iter().map(|p| dir.join(p).into_os_string()).collect();
@@ -4762,9 +5106,44 @@ mod tests {
         let l = &c.servers[0].level;
         assert!(l.grpc_ssl.name.is_some() && l.grpc_ssl.server_name && l.grpc_ssl.certificate_vars.is_some());
         assert!(l.proxy_ssl.name.is_none() && !l.proxy_ssl.server_name && l.proxy_ssl.certificate_vars.is_none());
-        assert_eq!(ssl_to("grpc_ssl_crl"), Some((true, "crl")));
-        assert_eq!(ssl_to("proxy_ssl_protocols"), Some((false, "protocols")));
+        assert_eq!(ssl_to("grpc_ssl_crl"), Some((1, "crl")));
+        assert_eq!(ssl_to("proxy_ssl_protocols"), Some((0, "protocols")));
+        assert_eq!(ssl_to("uwsgi_ssl_conf_command"), Some((2, "conf_command")));
         assert_eq!(ssl_to("grpc_ssl_ciphers"), None);
+    }
+
+    #[test]
+    fn proxy_store_takes_on_off_or_a_path() {
+        let c = build_text("http { proxy_store on; proxy_store_access user:rw group:r; server { listen 127.0.0.1:8080; location /a { } location /b { proxy_store off; } location /c { proxy_store /s$uri; proxy_store_access all:r; } } }").unwrap();
+        let [a, b, p] = [0, 1, 2].map(|i| &c.servers[0].locations[i].level);
+        assert!(matches!(a.proxy_store, Some(None)) && a.proxy_store_access == 0o640);
+        assert!(b.proxy_store.is_none());
+        assert!(matches!(p.proxy_store, Some(Some(_))) && p.proxy_store_access == 0o604);
+        assert!(build_text("http { proxy_store_access user:x; }").is_err());
+    }
+
+    #[test]
+    fn upstream_ssl_conf_commands_are_kept_per_module_and_replaced_as_a_whole() {
+        let c = build_text("http { proxy_ssl_conf_command Options -SessionTicket; uwsgi_ssl_conf_command Certificate c.crt; server { listen 127.0.0.1:8080; \
+            location / { proxy_ssl_conf_command PrivateKey k.key; } location /u { } } }").unwrap();
+        let (own, inherited) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+        assert_eq!(own.proxy_ssl.conf_commands.len(), 1);
+        assert!(own.proxy_ssl.conf_commands[0].0 == "PrivateKey" && own.proxy_ssl.conf_commands[0].1.ends_with("/k.key"));
+        assert_eq!(inherited.proxy_ssl.conf_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
+        assert!(inherited.uwsgi_ssl.conf_commands[0].1.ends_with("/c.crt") && inherited.grpc_ssl.conf_commands.is_empty());
+    }
+
+    #[test]
+    fn uwsgi_pass_takes_uwsgi_and_suwsgi_addresses() {
+        let c = build_text("http { server { listen 127.0.0.1:8080; uwsgi_param A $uri; uwsgi_modifier1 5; \
+            location /a { uwsgi_pass suwsgi://127.0.0.1:8081; uwsgi_pass_request_headers off; } location /b { uwsgi_pass 127.0.0.1:8081; uwsgi_param B 1 if_not_empty; } location /c { uwsgi_pass uwsgi://127.0.0.1:8081; proxy_pass http://127.0.0.1:8082; } } }").unwrap();
+        let [a, b, p] = [0, 1, 2].map(|i| &c.servers[0].locations[i].level);
+        assert!(a.uwsgi && a.proxy.as_ref().unwrap().ssl && !a.uwsgi_pass_request_headers && a.uwsgi_param.len() == 1 && a.uwsgi_modifier == [5, 0]);
+        assert!(b.uwsgi && !b.proxy.as_ref().unwrap().ssl && b.uwsgi_pass_request_headers && b.uwsgi_param.len() == 1 && b.uwsgi_param[0].2);
+        assert!(!p.uwsgi && !p.grpc);
+        assert!(build_text("http { server { listen 127.0.0.1:8080; location / { uwsgi_pass uwsgi://127.0.0.1:8081/x; } } }").unwrap_err().contains("invalid host in upstream"));
+        assert!(build_text("http { server { listen 127.0.0.1:8080; uwsgi_param A b if_empty; } }").unwrap_err().contains("invalid parameter \"if_empty\""));
+        assert!(build_text("http { server { listen 127.0.0.1:8080; uwsgi_modifier1 x; } }").is_err());
     }
 
     #[test]
@@ -4927,7 +5306,7 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         // map and geo are implemented, so they define their variables without a note.
         assert_eq!(notes, [
-            "t.conf:4: \"perl_set\" directive is not implemented by twinx",
+            "t.conf:4: unknown directive \"perl_set\"",
             "t.conf:4: the value of $skipped_split (\"perl_set\") is not known",
         ]);
     }
@@ -4982,28 +5361,89 @@ mod tests {
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
-            "t.conf:2: \"perl_set\" directive is not implemented by twinx",
+            "t.conf:2: unknown directive \"perl_set\"",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
             "t.conf:6: \"msie_padding\" directive is not implemented by twinx",
-            "t.conf:11: \"stream\" directive is not implemented by twinx",
-            "t.conf:11: \"server\" directive is not implemented by twinx",
-            "t.conf:11: \"listen\" directive is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
         let (built, notes) = analyzed("events { worker_aio_requests 32; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { rewrite_log on; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["worker_aio_requests", "hash", "rewrite_log", "rewrite_log", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        let mut expected = ["worker_aio_requests", "hash", "rewrite_log", "rewrite_log"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
+        expected.push("t.conf:1: unknown directive \"perl\"".into());
+        assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
-        assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
         assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
-        assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
-        assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; auth_http_header X-A 1; } }").unwrap_err(), not_implemented("auth_http_header"));
-        assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
+        assert_eq!(build_text("stream { server { listen 1; return 1; preread_timeout 1s; } }").unwrap_err(), not_implemented("preread_timeout"));
+        assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
+    }
+
+    #[test]
+    fn directives_the_reference_nginx_is_not_built_with_are_unknown() {
+        // As the reference nginx answers them, whatever their arguments or context in nginx's source.
+        for name in NOT_BUILT {
+            let (built, notes) = analyzed(&format!("{name} a b c d;\nevents {{ }}\nhttp {{ server {{ listen 127.0.0.1:8080; }} }}"));
+            assert!(built.is_ok(), "{name}: {built:?}");
+            assert_eq!(notes, [format!("t.conf:1: unknown directive \"{name}\"")]);
+            assert_eq!(build_text(&format!("{name} a;\nevents {{ }}")).unwrap_err(), format!("unknown directive \"{name}\" in t.conf:1"));
+        }
+        assert_eq!(build_text("http { server { location / { perl Mod::handler; } } }").unwrap_err(), "unknown directive \"perl\" in t.conf:1");
+        assert_eq!(build_text("events { kqueue_events 512; }").unwrap_err(), "unknown directive \"kqueue_events\" in t.conf:1");
+    }
+
+    #[test]
+    fn directives_that_need_what_twinx_lacks_say_what_it_lacks() {
+        let cases = [
+            ("http { server { location / { xslt_stylesheet a.xslt; } } }", "xslt_stylesheet", "libxslt"),
+            ("http { xslt_types text/xml; }", "xslt_types", "libxslt"),
+            ("http { xml_entities a.dtd; }", "xml_entities", "libxslt"),
+            ("http { server { location / { image_filter resize 10 10; } } }", "image_filter", "libgd"),
+            ("http { image_filter_jpeg_quality 75; }", "image_filter_jpeg_quality", "libgd"),
+            ("ssl_engine pkcs11;", "ssl_engine", "an OpenSSL ENGINE"),
+            ("http { server { ssl_ech_file ech.pem; } }", "ssl_ech_file", "ECH keys"),
+        ];
+        for (text, name, needs) in cases {
+            let message = format!("\"{name}\" directive is not supported by twinx: it needs {needs}");
+            assert_eq!(build_text(text).unwrap_err(), format!("{message} in t.conf:1"));
+            let (built, notes) = analyzed(text);
+            assert!(built.is_ok(), "{name}: {built:?}");
+            assert_eq!(notes, [format!("t.conf:1: {message}")]);
+        }
+        // nginx's own checks still come first.
+        assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
+        // Others nginx has stay not implemented.
+        assert_eq!(build_text("http { msie_padding on; }").unwrap_err(), "\"msie_padding\" directive is not implemented by twinx in t.conf:1");
+    }
+
+    #[test]
+    fn load_module_is_accepted_only_for_a_module_built_in() {
+        // Given before events, which build_text adds first when there is none.
+        let server = "events { }\nhttp { server { listen 127.0.0.1:8080; } }";
+        for path in ["modules/ngx_http_geoip_module.so", "/usr/lib/nginx/modules/ngx_stream_geoip_module.so", "ngx_http_geoip_module.so"] {
+            assert!(build_text(&format!("load_module {path};\n{server}")).is_ok(), "{path}");
+            let (built, notes) = analyzed(&format!("load_module {path};\n{server}"));
+            assert!(built.is_ok(), "{path}: {built:?}");
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+        assert!(build_text(&format!("load_module modules/ngx_http_geoip_module.so;\nload_module modules/ngx_stream_geoip_module.so;\n{server}")).is_ok());
+        let refused = [
+            ("load_module modules/ngx_http_image_filter_module.so;\nevents { }", "twinx cannot load dynamic modules: \"modules/ngx_http_image_filter_module.so\" is not built into twinx in t.conf:1"),
+            ("load_module modules/ngx_http_geoip_module.so.1;\nevents { }", "twinx cannot load dynamic modules: \"modules/ngx_http_geoip_module.so.1\" is not built into twinx in t.conf:1"),
+            ("load_module a.so;\nload_module a.so;\nevents { }", "twinx cannot load dynamic modules: \"a.so\" is not built into twinx in t.conf:1"),
+            ("load_module ngx_http_geoip_module.so;\nload_module modules/ngx_http_geoip_module.so;\nevents { }", "module \"ngx_http_geoip_module\" is already loaded in t.conf:2"),
+            ("events { }\nload_module modules/ngx_http_geoip_module.so;", "\"load_module\" directive is specified too late in t.conf:2"),
+            ("load_module;\nevents { }", "invalid number of arguments in \"load_module\" directive in t.conf:1"),
+            ("load_module a b;\nevents { }", "invalid number of arguments in \"load_module\" directive in t.conf:1"),
+            ("http { load_module modules/ngx_http_geoip_module.so; }\nevents { }", "\"load_module\" directive is not allowed here in t.conf:1"),
+        ];
+        for (text, error) in refused {
+            assert_eq!(build_text(text).unwrap_err(), error, "{text}");
+            assert_eq!(analyzed(text).0.unwrap_err(), error, "{text}");
+        }
     }
 
     #[test]
@@ -5013,7 +5453,7 @@ mod tests {
         let (built, notes) = analyzed(text);
         assert_eq!(built.unwrap().servers.len(), 1);
         // Skipped directives are noted first, as they are left out before the rest is read.
-        assert_eq!(notes, ["t.conf:6: \"stream\" directive is not implemented by twinx", "t.conf:2: \"charset_map\" to \"utf-8\" is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:2: \"charset_map\" to \"utf-8\" is not implemented by twinx"]);
         // So is a "set" of $proxy_host or $proxy_port.
         let (built, notes) = analyzed("http {\nserver {\nset $proxy_host x;\nlocation / { set $proxy_port 1; }\n}\n}");
         assert!(built.is_ok(), "{built:?}");
@@ -5121,9 +5561,11 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"msie_padding\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
-        let (built, notes) = analyzed("events { } stream { server { listen 1; proxy_timeout 1s; } }");
+        let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_buffer_size 1k; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["stream", "server", "listen", "proxy_timeout"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        let mut expected = ["upstream", "server", "proxy_buffer_size"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
+        expected.push("t.conf:1: \"proxy_pass\" to the upstream \"u\" is not implemented by twinx".into());
+        assert_eq!(notes, expected);
         // Serving is unchanged: it stops at the directive.
         assert_eq!(build_text("msie_padding on;").unwrap_err(), "\"msie_padding\" directive is not implemented by twinx in t.conf:1");
     }
@@ -5147,15 +5589,47 @@ mod tests {
         let text = "events { }\nstream {\nmap $remote_addr $m { default gzip_proxied; }\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         let (built, notes) = analyzed(text);
         let built = built.unwrap();
-        assert_eq!((built.servers.len(), built.mail.len()), (1, 1));
+        assert_eq!((built.servers.len(), built.mail.len(), built.stream.len()), (1, 1, 1));
         let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" directive is not implemented by twinx");
-        assert_eq!(notes, [
-            noted("stream", 2), noted("map", 3), noted("server", 4), noted("listen", 5), noted("proxy_pass", 6),
-        ]);
+        assert_eq!(notes, [noted("map", 3)]);
         // One nginx does not have is noted as unknown, as in http.
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn stream_servers_pass_connections_on() {
+        let c = build_text("stream { proxy_protocol on; proxy_timeout 5s; server { listen 127.0.0.1:9000; listen 9001; proxy_pass [::1]:9002; proxy_connect_timeout 1s; } server { listen 127.0.0.1:9003; proxy_pass 127.0.0.1:9004; proxy_protocol off; } }").unwrap();
+        let s = &c.stream[0];
+        assert_eq!(s.listen, ["127.0.0.1:9000".parse::<SocketAddr>().unwrap(), "0.0.0.0:9001".parse().unwrap()]);
+        assert_eq!((s.pass, s.proxy_protocol, s.timeout, s.connect_timeout), (Some("[::1]:9002".parse().unwrap()), true, Duration::from_secs(5), Duration::from_secs(1)));
+        assert_eq!((c.stream[1].proxy_protocol, c.stream[1].timeout), (false, Duration::from_secs(5)));
+        let err = |t: &str| build_text(t).unwrap_err();
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; } }"), "no handler for server in t.conf:1");
+        assert_eq!(err("stream { server { proxy_pass 127.0.0.1:1; } }"), "no \"listen\" is defined for server in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1; } }"), "\"proxy_pass\" to the upstream \"127.0.0.1\" is not implemented by twinx in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:x; } }"), "invalid port in upstream \"127.0.0.1:x\" in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "the \"udp\" parameter of \"listen\" is not implemented by twinx in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $hostname; } }"), "the value of $hostname is not known: twinx does not provide it in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; msie_padding on; } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
+    }
+
+    #[test]
+    fn unix_sockets_are_listened_on_and_passed_to() {
+        use crate::stream_proxy::Piece;
+        let c = build_text("stream { set_real_ip_from unix:; server { listen unix:/tmp/a.sock proxy_protocol; listen 127.0.0.1:9000; return \"$remote_addr:${proxy_protocol_addr}\"; } server { listen 127.0.0.1:9001; proxy_pass unix:/tmp/b.sock; } } http { server { listen unix:/tmp/c.sock proxy_protocol; set_real_ip_from unix:; } }").unwrap();
+        let (a, b, h) = (crate::unix::addr(Path::new("/tmp/a.sock")), crate::unix::addr(Path::new("/tmp/b.sock")), crate::unix::addr(Path::new("/tmp/c.sock")));
+        let s = &c.stream[0];
+        assert_eq!((s.listen.clone(), s.proxy_protocol_listen.clone()), (vec![a, "127.0.0.1:9000".parse().unwrap()], vec![a]));
+        assert_eq!(s.ret.as_deref().unwrap(), [Piece::Var("remote_addr".into()), Piece::Text(":".into()), Piece::Var("proxy_protocol_addr".into())]);
+        assert!(s.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(crate::unix::PEER.ip()))));
+        assert_eq!(c.stream[1].pass, Some(b));
+        assert_eq!((c.servers[0].listen.clone(), c.servers[0].proxy_protocol.clone()), (vec![h], vec![h]));
+        assert!(c.servers[0].level.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(crate::unix::PEER.ip()))));
+        assert_eq!(listen_name("unix:/tmp/d.sock"), None);
+        assert_eq!(build_text("stream { server { listen unix:/tmp/d.sock; listen unix:/tmp/d.sock; return x; } }").unwrap_err(), "duplicate \"unix:/tmp/d.sock\" address and port pair in t.conf:1");
     }
 
     #[test]
@@ -5172,10 +5646,34 @@ mod tests {
         assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025 foo; protocol pop3; } }"), "invalid parameter \"foo\" in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; imap_capabilities; }"), "invalid number of arguments in \"imap_capabilities\" directive in t.conf:1");
         assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_password_file p; ssl_password_file q; }"), "\"ssl_password_file\" directive is duplicate in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command Protocol TLSv1.2; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.2\") failed");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_protocols TLSv9; }"), "invalid value \"TLSv9\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:x; }"), "invalid session cache \"shared:x\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:MAILSSL:1m; server { listen 127.0.0.1:8993; ssl_session_cache shared:MAILSSL:2m; } }"), "the size 2097152 of shared memory zone \"MAILSSL\" conflicts with already declared size 1048576 in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_tickets maybe; }"), "invalid value \"maybe\" in \"ssl_session_tickets\" directive, it must be \"on\" or \"off\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_verify_client maybe; }"), "invalid value \"maybe\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; max_errors x; }"), "invalid number in t.conf:1");
+        assert_eq!(build_text("mail { auth_http 127.0.0.1:80; max_errors 2; server { listen 127.0.0.1:8025; protocol smtp; } }").unwrap().mail[0].max_errors, 2);
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; auth_http_pass_client_cert maybe; }"), "invalid value \"maybe\" in \"auth_http_pass_client_cert\" directive, it must be \"on\" or \"off\" in t.conf:1");
         let built = build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:8143; protocol imap; } }").unwrap();
         assert_eq!(built.mail.iter().map(|s| s.protocol).collect::<Vec<_>>(), [crate::mail::Protocol::Smtp, crate::mail::Protocol::Imap]);
         let built = build_text("mail { auth_http 127.0.0.1:80; proxy_timeout 15s; server { listen 127.0.0.1:25; error_log stderr info; error_log stderr debug; } server { listen 127.0.0.1:110; proxy_timeout 1s; } }").unwrap();
         assert_eq!(built.mail.iter().map(|s| (s.error_log.iter().map(|l| l.1).collect::<Vec<_>>(), s.proxy_timeout.as_secs())).collect::<Vec<_>>(), [(vec![1, 0], 15), (vec![], 1)]);
+        let built = build_text("mail { auth_http 127.0.0.1:80; proxy_protocol on; proxy_smtp_auth on; auth_http_header X-A 1; set_real_ip_from 127.0.0.1; server { listen 127.0.0.1:25 proxy_protocol; } server { listen 127.0.0.1:26; protocol smtp; xclient off; auth_http_header X-B 2; auth_http_header X-C 3; set_real_ip_from 10.0.0.0/8; } }").unwrap();
+        let (a, b) = (&built.mail[0], &built.mail[1]);
+        assert_eq!((a.proxy_protocol.len(), b.proxy_protocol.len(), a.send_proxy_protocol, a.smtp_auth, a.xclient, b.xclient), (1, 0, true, true, true, false));
+        assert_eq!((a.auth_http_headers.as_str(), b.auth_http_headers.as_str()), ("X-A: 1\r\n", "X-B: 2\r\nX-C: 3\r\n"));
+        assert_eq!((a.real_ip_from.len(), b.real_ip_from.len()), (1, 1));
+        let built = build_text("mail { auth_http 127.0.0.1:80; resolver 127.0.0.1:5353; resolver_timeout 2s; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; resolver off; } server { listen 127.0.0.1:27; protocol smtp; resolver_timeout 1s; } }").unwrap();
+        assert_eq!(built.mail.iter().map(|s| s.resolver.as_ref().map(|r| r.1.as_secs())).collect::<Vec<_>>(), [Some(2), None, Some(1)]);
+        let built = build_text("mail { auth_http 127.0.0.1:80; smtp_client_buffer 1k; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; smtp_client_buffer 128; } }").unwrap();
+        assert_eq!(built.mail.iter().map(|s| s.client_buffer).collect::<Vec<_>>(), [1024, 128]);
+        let built = build_text("mail { auth_http 127.0.0.1:80; smtp_greeting_delay 500ms; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; smtp_greeting_delay 0; } }").unwrap();
+        assert_eq!(built.mail.iter().map(|s| s.greeting_delay.as_millis()).collect::<Vec<_>>(), [500, 0]);
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; smtp_client_buffer x; }"), "invalid value in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; proxy_smtp_auth maybe; }"), "invalid value \"maybe\" in \"proxy_smtp_auth\" directive, it must be \"on\" or \"off\" in t.conf:1");
     }
 
     #[test]
