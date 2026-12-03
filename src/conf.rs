@@ -66,6 +66,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("open_log_file_cache", HSL, 1, 4, false),
     ("client_body_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("proxy_temp_path", HTTP | SRV | LOC, 1, 4, false),
+    ("fastcgi_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("client_header_buffer_size", HTTP | SRV, 1, 1, false),
     ("large_client_header_buffers", HTTP | SRV, 2, 2, false),
     ("connection_pool_size", HTTP | SRV, 1, 1, false),
@@ -154,6 +155,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_intercept_errors", HSL, 1, 1, false),
     ("proxy_pass_request_headers", HSL, 1, 1, false),
     ("proxy_pass_request_body", HSL, 1, 1, false),
+    ("fastcgi_pass", LOC | LIF, 1, 1, false),
+    ("fastcgi_pass_request_body", HSL, 1, 1, false),
     ("proxy_connect_timeout", HSL, 1, 1, false),
     ("proxy_read_timeout", HSL, 1, 1, false),
     ("proxy_send_timeout", HSL, 1, 1, false),
@@ -447,6 +450,8 @@ pub struct Level {
     pub proxy_intercept_errors: bool,
     pub proxy_pass_request_headers: bool,
     pub proxy_pass_request_body: bool,
+    pub fastcgi: Option<Arc<Proxy>>,
+    pub fastcgi_pass_request_body: bool,
     pub proxy_request_buffering: bool,
     pub proxy_http_11: bool,
     pub proxy_h2: bool,
@@ -1197,7 +1202,7 @@ impl Builder<'_> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -1261,6 +1266,7 @@ impl Builder<'_> {
         if default("client_body_temp_path") { self.temp_path("client_body_temp", &[], None)?; }
         servers.iter().flat_map(|s| [&s.level].into_iter().chain(s.locations.iter().map(|l| &l.level))).try_for_each(check_proxy_buffers)?;
         if default("proxy_temp_path") { self.temp_path("proxy_temp", &[1, 2], None)?; }
+        if default("fastcgi_temp_path") { self.temp_path("fastcgi_temp", &[1, 2], None)?; }
         block.iter().filter(|d| d.name == "server").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))?;
         Ok(servers)
     }
@@ -1351,7 +1357,7 @@ impl Builder<'_> {
     fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy: None, fastcgi: None, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
@@ -1615,6 +1621,7 @@ impl Builder<'_> {
                     level.proxy_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
                     self.temp_path(&d.args[0], &level.proxy_temp_levels, Some(&d.at))?;
                 }
+                "fastcgi_temp_path" => self.temp_path(&d.args[0], &temp_levels(&d.args[1..]).ok_or_else(invalid)?, Some(&d.at))?,
                 "proxy_bind" => level.proxy_bind = proxy_bind(&d.args).map_err(at)?,
                 "proxy_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
                     (Ok(n @ 1..), Ok(size @ 1..)) => level.proxy_buffers = (n as usize, size as usize),
@@ -1647,6 +1654,16 @@ impl Builder<'_> {
                 "proxy_intercept_errors" => level.proxy_intercept_errors = flag(d).map_err(at)?,
                 "proxy_pass_request_headers" => level.proxy_pass_request_headers = flag(d).map_err(at)?,
                 "proxy_pass_request_body" => level.proxy_pass_request_body = flag(d).map_err(at)?,
+                "fastcgi_pass_request_body" => level.fastcgi_pass_request_body = flag(d).map_err(at)?,
+                "fastcgi_pass" => {
+                    level.fastcgi = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?));
+                    // Analysis finds fastcgi_pass among the directives it keeps, as it did when twinx left it out.
+                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
+                    let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
+                    SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
+                    level.skipped.push(kept);
+                    level.skipped_own += 1;
+                }
                 "proxy_next_upstream" => {
                     const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_502", "http_503", "http_504", "http_403", "http_404", "http_429", "non_idempotent", "updating", "off"];
                     if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
@@ -3403,11 +3420,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
         for (http, want) in [
             ("", &[][..]),
-            ("server { }", &["client_body_temp", "proxy_temp"]),
-            ("server { location / { client_body_temp_path a; } }", &["a", "client_body_temp", "proxy_temp"]),
-            ("server { client_body_temp_path a/; proxy_temp_path a; }", &["a"]),
-            ("server { client_body_temp_path a; proxy_temp_path b 1; } server { proxy_temp_path /c/; }", &["a", "b", "/c/", "client_body_temp"]),
-            ("client_body_temp_path a; proxy_temp_path b; server { client_body_temp_path c; location / { client_body_temp_path d; } } server { }", &["a", "b", "c", "d"]),
+            ("server { }", &["client_body_temp", "proxy_temp", "fastcgi_temp"]),
+            ("server { location / { client_body_temp_path a; } }", &["a", "client_body_temp", "proxy_temp", "fastcgi_temp"]),
+            ("server { client_body_temp_path a/; proxy_temp_path a; fastcgi_temp_path a; }", &["a"]),
+            ("server { client_body_temp_path a; proxy_temp_path b 1; } server { proxy_temp_path /c/; }", &["a", "b", "/c/", "client_body_temp", "fastcgi_temp"]),
+            ("client_body_temp_path a; proxy_temp_path b; fastcgi_temp_path e 1 2; server { client_body_temp_path c; location / { client_body_temp_path d; } } server { }", &["a", "b", "e", "c", "d"]),
         ] {
             let paths = build_text(&format!("http {{ {http} }}")).unwrap().temp_paths;
             let want: Vec<_> = want.iter().map(|p| dir.join(p).into_os_string()).collect();

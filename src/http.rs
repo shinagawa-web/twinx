@@ -744,7 +744,7 @@ fn bad_method(buf: &[u8]) -> bool {
 
 fn reads_body(level: &Level, server: &[Op]) -> bool {
     let returns = matches!(level.script.first(), Some(Op::Return(..))) && server.is_empty();
-    !returns && (level.proxy.is_some() || !level.script.is_empty() || !server.is_empty() || level.try_files.is_some() || level.post_action.is_some())
+    !returns && (level.proxy.is_some() || level.fastcgi.is_some() || !level.script.is_empty() || !server.is_empty() || level.try_files.is_some() || level.post_action.is_some())
 }
 
 fn header<'a>(r: &'a Request, name: &str) -> Option<&'a str> {
@@ -1308,8 +1308,43 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
         }
         (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
         (None, Some(p), None) => Box::pin(proxy(p, level, r, prefix, client)).await,
-        (None, None, None) => file(level, r, prefix),
+        (None, None, None) => match &level.fastcgi { Some(f) => Box::pin(fastcgi(f, level, r)).await, None => file(level, r, prefix) },
     })
+}
+
+async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
+    let mut params: Vec<(String, Vec<u8>)> = r.headers.iter().map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), crate::vars::bytes(v))).collect();
+    params.dedup_by(|b, a| a.0 == b.0 && { a.1.extend_from_slice(b", "); a.1.append(&mut b.1); true });
+    let file = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body).map(|f| std::fs::read(f).unwrap_or_default());
+    let body = file.as_deref().unwrap_or(if level.fastcgi_pass_request_body { &r.body } else { &[] });
+    let req = crate::fastcgi::request(&params, body);
+    let mut answer = None;
+    for peer in &f.upstream.peers {
+        if answer.is_some() { break }
+        let url = format!("fastcgi://{}", peer.addr);
+        match connect(&peer.addr, None, level).await { Ok(s) => answer = Some((s, url)), Err(NoAnswer::Closed(m)) => log_at(level, r, "error", &m, &url), Err(_) => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &url) }
+    }
+    let Some((mut s, url)) = answer else { return special(502) };
+    let (mut buf, mut out, mut chunk) = (Vec::new(), Vec::new(), vec![0; 16384]);
+    let read = async {
+        tokio::io::AsyncWriteExt::write_all(&mut s, &req).await?;
+        loop {
+            while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
+                if kind == crate::fastcgi::STDOUT { out.extend_from_slice(&buf[content.clone()]); }
+                if kind == crate::fastcgi::STDERR { log_at(level, r, "error", &format!("FastCGI sent in stderr: \"{}\" while reading response header from upstream", String::from_utf8_lossy(&buf[content]).trim_end()), &url); }
+                buf.drain(..total);
+                if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
+            }
+            let n = s.read(&mut chunk).await?;
+            if n == 0 { return Ok(false) }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    };
+    let ended: std::io::Result<bool> = tokio::time::timeout(level.proxy_read_timeout, read).await.unwrap_or(Ok(false));
+    let Some((headers, at)) = crate::fastcgi::head(&out).filter(|_| ended.is_ok()) else { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url); return special(502) };
+    let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone().into());
+    let kept: Vec<_> = headers.iter().filter(|h| !h.0.eq_ignore_ascii_case("status") && !h.0.eq_ignore_ascii_case("content-type")).cloned().collect();
+    Response { status: crate::fastcgi::status(&headers), ctype, headers: kept, upstream: headers, body: out.split_off(at), upstream_addr: Some(url.trim_start_matches("fastcgi://").to_string()), ..Response::default() }
 }
 
 async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
@@ -4163,6 +4198,35 @@ pub(crate) mod tests {
         assert!(on.contains("WWW-Authenticate: a\r\nWWW-Authenticate: b\r\n") && !on.contains("X-A"), "{on}");
         let off = answer("/off");
         assert!(off.starts_with("HTTP/1.1 401 ") && off.contains("X-A: 1") && off.ends_with("upstream"), "{off}");
+    }
+
+    #[test]
+    fn fastcgi_answers() {
+        let (addr, told) = listening(|_, mut s, got: &Arc<Mutex<Vec<u8>>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let n = s.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&chunk[..n]);
+            }
+            got.lock().unwrap().extend_from_slice(&req);
+            let mut out = Vec::new();
+            let mut record = |kind: u8, content: &[u8]| { out.extend_from_slice(&[1, kind, 0, 1, 0, content.len() as u8, 0, 0]); out.extend_from_slice(content); };
+            record(7, b"oops\n");
+            record(6, b"Status: 404 Not Found\r\nX-A: 1\r\nContent-Type: text/x\r\n\r\nfound");
+            record(6, b" not");
+            record(3, &[0; 8]);
+            s.write_all(&out).unwrap();
+        });
+        let text = format!("http {{ server {{ location /f {{ fastcgi_pass {addr}; fastcgi_pass_request_body off; }} location /g {{ fastcgi_pass 127.0.0.1:1; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let f = exchanged(s, "/f");
+        assert!(f.starts_with("HTTP/1.1 404 ") && f.contains("Content-Type: text/x\r\n") && f.contains("X-A: 1\r\n") && f.ends_with("\r\n\r\nfound not"), "{f}");
+        assert!(!f.contains("Status:"), "{f}");
+        assert_eq!(&told.told.lock().unwrap()[..8], &[1, 1, 0, 1, 0, 8, 0, 0]);
+        assert!(exchanged(s, "/g").starts_with("HTTP/1.1 502 "));
+        assert!(!s.locations[0].level.fastcgi_pass_request_body && s.locations[1].level.fastcgi_pass_request_body);
     }
 
     #[test]
