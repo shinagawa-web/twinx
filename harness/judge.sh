@@ -148,6 +148,27 @@ build() {
   [ ! -f "$tree/target/release/twinx" ] || cp "$tree/target/release/twinx" "$binary"
 }
 
+# Export the coverage of nginx-tests' run of the twinx binary at $2 from the profiles
+# in $1 into $OUT/tests.lcov and $OUT/tests-regions.json; succeeds only when every step
+# does. pr runs it in the background while the unit tests still build and run (#579).
+export_tests_coverage() {
+  local raw=$1 twinx=$2
+  docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+    -v "$twinx:$twinx:ro" -v "$raw:/profiles:ro" "$IMAGE" sh -c '
+      set -e
+      rustup component add llvm-tools-preview >/dev/null
+      bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
+      "$bin/llvm-profdata" merge -sparse /profiles/*.profraw -o /tmp/merged.profdata
+      "$bin/llvm-cov" export "$0" -instr-profile=/tmp/merged.profdata -format=lcov \
+        --ignore-filename-regex="/registry/src/|/rustc/"
+      echo "=====REGIONS====="
+      "$bin/llvm-cov" export "$0" -instr-profile=/tmp/merged.profdata -format=text -skip-functions \
+        --ignore-filename-regex="/registry/src/|/rustc/"' "$twinx" \
+    > "$OUT/coverage.raw" \
+    && sed '/^=====REGIONS=====$/,$d' "$OUT/coverage.raw" > "$OUT/tests.lcov" \
+    && sed '1,/^=====REGIONS=====$/d' "$OUT/coverage.raw" > "$OUT/tests-regions.json"
+}
+
 baseline() {
   local tree="$JUDGE_DIR/main" binary="$JUDGE_DIR/main-twinx"
   start_pulls nginx twinx
@@ -217,33 +238,30 @@ pr() {
   # if any are at hand; main's results for BASE are only needed by the verdict.
   python3 "$HARNESS/run_tests.py" --profiles "$profiles" \
     --twinx "$binary" --check-configs --durations "${DURATIONS:-}" --out "$OUT/results.json" || true
-  if [ "$build" = success ]; then
-    finish_unit_tests && test=success || test=failure
-  fi
 
   # Without profiles twinx never ran, and coverage.py counts every added line as missed.
   # With profiles but a failed llvm export, nothing was measured: coverage.json stays
   # absent, so that judge.py reports "no coverage was measured" and not a false 0%.
-  local lcov=() exported=yes
-  rm -f "$OUT/coverage.json"
+  # The export starts now, beside the unit tests, and is awaited after them.
+  local lcov=() exported=yes export=none status
+  rm -f "$OUT/coverage.json" "$OUT/tests.lcov" "$OUT/tests-regions.json"
   if ls "$profiles"/*.profraw >/dev/null 2>&1 && [ -x "$binary" ]; then
     exported=no
-    docker run --rm --cap-drop ALL --security-opt no-new-privileges \
-      -v "$binary:$binary:ro" -v "$profiles:/profiles:ro" "$IMAGE" sh -c '
-        set -e
-        rustup component add llvm-tools-preview >/dev/null
-        bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
-        "$bin/llvm-profdata" merge -sparse /profiles/*.profraw -o /tmp/merged.profdata
-        "$bin/llvm-cov" export "$0" -instr-profile=/tmp/merged.profdata -format=lcov \
-          --ignore-filename-regex="/registry/src/|/rustc/"
-        echo "=====REGIONS====="
-        "$bin/llvm-cov" export "$0" -instr-profile=/tmp/merged.profdata -format=text -skip-functions \
-          --ignore-filename-regex="/registry/src/|/rustc/"' "$binary" \
-      > "$OUT/coverage.raw" \
-      && sed '/^=====REGIONS=====$/,$d' "$OUT/coverage.raw" > "$OUT/tests.lcov" \
-      && sed '1,/^=====REGIONS=====$/d' "$OUT/coverage.raw" > "$OUT/tests-regions.json" \
-      && lcov=(--lcov "$OUT/tests.lcov" --regions "$OUT/tests-regions.json") \
-      && exported=yes
+    start_job tests-coverage export_tests_coverage "$profiles" "$binary"
+    export=started
+  fi
+  if [ "$build" = success ]; then
+    finish_unit_tests && test=success || test=failure
+  fi
+  if [ "$export" = started ]; then
+    # Not await_job: a failed export must not end the run, only leave coverage unmeasured.
+    status=0
+    wait "${job_pids[tests-coverage]}" || status=$?
+    cat "$JUDGE_DIR/tests-coverage.log" >&2
+    if [ "$status" -eq 0 ]; then
+      lcov=(--lcov "$OUT/tests.lcov" --regions "$OUT/tests-regions.json")
+      exported=yes
+    fi
   fi
   if [ "$exported" = yes ]; then
     python3 "$HARNESS/coverage.py" --base "$BASE" "${lcov[@]}" --out "$OUT/coverage.json" || true
