@@ -731,6 +731,10 @@ fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.servers = b.http(block)?;
                 config.conflicts = conflicting_names(block, &config.servers);
                 config.conflicts.extend(dropped_arrays(block));
+                config.conflicts.extend(proxy_pass_slashes(block));
+                // Not an error or a warning of nginx: only "twinx check" says it.
+                if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
+                config.conflicts.extend(skipped_try_files(block));
             }
             _ => {}
         }
@@ -2051,6 +2055,168 @@ fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
+/// Finds each prefix location whose `proxy_pass` has a URI part that disagrees with it about the
+/// trailing slash. nginx replaces the part of the request URI that matched the location with
+/// that URI, so `location /a/ { proxy_pass http://b/c; }` sends `/a/x` as `/cx`, and
+/// `location /a { proxy_pass http://b/c/; }` sends `/a/x` as `/c//x`. Exact, regex and named
+/// locations, `if` and `limit_except` are left out: there nginx does not replace, or refuses a
+/// URI part. So are a `proxy_pass` with variables and a location that rewrites the URI.
+fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
+    fn uri(pass: &str) -> Option<&str> {
+        let lower = pass.to_ascii_lowercase();
+        let rest = &pass[["http://", "https://"].iter().find(|s| lower.starts_with(*s))?.len()..];
+        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("unix:") { return rest[5..].find(':').map(|i| &rest[5 + i + 1..]) }
+        rest.find('/').map(|i| &rest[i..])
+    }
+    fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            walk(inner, out);
+            if d.name != "location" || inner.iter().any(|e| e.name == "rewrite") { continue }
+            let loc = match d.args.as_slice() {
+                [m, l] if m == "^~" => l.as_str(),
+                [l] if l.starts_with("^~") => &l[2..],
+                [l] if !l.starts_with(['=', '~', '@']) => l.as_str(),
+                _ => continue,
+            };
+            let Some(pass) = inner.iter().find(|e| e.name == "proxy_pass" && e.args.len() == 1 && !e.args[0].contains('$')) else { continue };
+            let Some(to) = uri(&pass.args[0]).filter(|u| !u.is_empty()) else { continue };
+            let (request, sent) = match (loc.ends_with('/'), to.ends_with('/')) {
+                (true, false) => (format!("{loc}x"), format!("{to}x")),
+                (false, true) => (format!("{loc}/x"), format!("{to}/x")),
+                _ => continue,
+            };
+            out.push((pass.at.clone(), format!("\"proxy_pass {}\" in location \"{loc}\" of {} sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash", pass.args[0], d.at)));
+        }
+    }
+    let mut out = Vec::new();
+    walk(block, &mut out);
+    out
+}
+
+/// The regexes that always match a URI, as each one starts with "/".
+const CATCH_ALL: [&str; 13] = ["", ".", "/", "^", "^/", ".*", "^.*", ".*$", "^.*$", "(.*)", "^(.*)$", "^/.*", "^/(.*)"];
+
+/// Finds where nginx's order of picking a location surprises: a regex location that answers a
+/// URI under a prefix location without `^~` (the first regex that matches wins over the longest
+/// prefix), and a regex location that an earlier one always answers before it. Only the locations
+/// at a server's own level are compared, and a prefix with nested locations or `location /` is
+/// left out. Each warning on a prefix names a URI checked against the real regexes.
+fn location_order(block: &[Directive]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for server in block.iter().filter(|d| d.name == "server") {
+        let locations: Vec<(&Directive, Match, String)> = server.block.iter().flatten().filter(|d| d.name == "location")
+            .filter_map(|d| location(&d.args).ok().map(|(kind, path)| (d, kind, path))).collect();
+        let regexes: Vec<(&Directive, &regex::bytes::Regex, &String)> = locations.iter()
+            .filter_map(|(d, kind, path)| if let Match::Regex(re) = kind { Some((*d, re, path)) } else { None }).collect();
+        let name = |d: &Directive| d.args.join(" ");
+        for (i, (b, _, path)) in regexes.iter().enumerate() {
+            let caseless = b.args[0] == "~*";
+            let earlier = regexes[..i].iter().find(|(a, _, p)| CATCH_ALL.contains(&p.as_str()) || *p == *path && (a.args[0] == "~*" || !caseless));
+            if let Some((a, _, p)) = earlier {
+                let what = if CATCH_ALL.contains(&p.as_str()) { "every URI" } else { "every URI it matches" };
+                out.push((b.at.clone(), format!("location \"{}\" is never used: location \"{}\" of {} before it matches {what}", name(b), name(a), a.at)));
+            }
+        }
+        for (d, kind, path) in &locations {
+            if !matches!(kind, Match::Prefix) || path == "/" || d.block.iter().flatten().any(|d| d.name == "location") { continue }
+            let longest = |uri: &str| locations.iter().filter(|(_, k, p)| matches!(k, Match::Prefix | Match::NoRegex) && uri.starts_with(p.as_str())).map(|(_, _, p)| p.len()).max();
+            let exact = |uri: &str| locations.iter().any(|(_, k, p)| matches!(k, Match::Exact) && p == uri);
+            let found = regexes.iter().find_map(|(_, _, p)| {
+                let s = regex_sample(p);
+                [format!("{path}a{s}"), format!("{path}{s}"), s.clone(), path.clone()].into_iter().find(|u| {
+                    u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c))
+                        && longest(u) == Some(path.len()) && !exact(u) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes()))
+                })
+            });
+            if let Some(uri) = found {
+                let (r, _, _) = regexes.iter().find(|(_, re, _)| re.is_match(uri.as_bytes())).unwrap();
+                out.push((d.at.clone(), format!("location \"{}\" of {} answers \"{uri}\" instead of location \"{path}\": nginx tries the regexes before a prefix without \"^~\"", name(r), r.at)));
+            }
+        }
+    }
+    out
+}
+
+/// A string that a regex is likely to match, taking the first branch of each alternation and
+/// each repeated item once. It is a guess: the caller checks it against the regex.
+fn regex_sample(p: &str) -> String {
+    let (mut out, mut chars, mut skip, mut depth) = (String::new(), p.chars().peekable(), 0usize, 0usize);
+    while let Some(c) = chars.next() {
+        if skip > 0 {
+            match c {
+                '\\' => { chars.next(); }
+                '(' => skip += 1,
+                ')' => { skip -= 1; if skip == 0 { depth -= 1 } }
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '^' | '$' | '*' | '+' | '?' => {}
+            '{' => { for c in chars.by_ref() { if c == '}' { break } } }
+            '(' => {
+                depth += 1;
+                if chars.peek() == Some(&'?') {
+                    chars.next();
+                    if let Some('<' | 'P' | '\'') = chars.next() { for c in chars.by_ref() { if c == '>' || c == '\'' { break } } }
+                }
+            }
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth > 0 => skip = 1,
+            '|' => break,
+            '.' => out.push('a'),
+            '[' => {
+                let mut first = None;
+                if chars.peek() == Some(&'^') { chars.next(); first = Some('a') }
+                let mut start = true;
+                while let Some(c) = chars.next() {
+                    if c == ']' && !start { break }
+                    start = false;
+                    let c = if c == '\\' { chars.next().unwrap_or('a') } else { c };
+                    first.get_or_insert(c);
+                }
+                out.push(first.unwrap_or('a'));
+            }
+            '\\' => match chars.next() {
+                Some('d') => out.push('0'),
+                Some('w') => out.push('a'),
+                Some('s' | 'b' | 'B' | 'A' | 'z' | 'Z') | None => {}
+                Some(c) => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Finds each `if` in a location with `try_files` that can let the request go on in the `if`'s
+/// own configuration: nginx's try_files module has no merge, so when the `if` matches, the
+/// request is served without the location's `try_files`. An `if` with a `return`, or a `rewrite`
+/// that ends with `last`, `redirect` or `permanent` or redirects to a URL, is left alone.
+fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
+    fn leaves(d: &Directive) -> bool {
+        d.name == "return" || d.name == "rewrite" && d.args.len() >= 2
+            && (matches!(d.args.last().map(String::as_str), Some("last" | "redirect" | "permanent"))
+                || ["http://", "https://", "$scheme"].iter().any(|p| d.args[1].starts_with(p)))
+    }
+    fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            let try_files = inner.iter().find(|d| d.name == "try_files").filter(|_| d.name == "location");
+            if let Some(t) = try_files {
+                for i in inner.iter().filter(|d| d.name == "if" && !d.block.iter().flatten().any(leaves)) {
+                    out.push((i.at.clone(), format!("\"try_files\" of {} is not run when the \"if\" matches", t.at)));
+                }
+            }
+            walk(inner, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(block, &mut out);
+    out
+}
+
 fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -2703,6 +2869,66 @@ mod tests {
         assert!(dropped("http { add_header X-A a; server { add_header_inherit off; add_header X-B b; } }").is_empty());
         assert_eq!(dropped("http { add_header_inherit merge;\nadd_header X-A a; server { location / {\nadd_header_inherit on; add_header X-B b; } } }"), [warning("add_header", "X-A", "2", "3")]);
         assert!(dropped("http { add_header X-A a; server { add_trailer_inherit merge; add_header X-B b; } }").len() == 1);
+    }
+
+    #[test]
+    fn proxy_pass_slash_mismatches() {
+        let found = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+        let warning = |pass: &str, loc: &str, request: &str, sent: &str| (String::from("t.conf:3"), format!("\"proxy_pass {pass}\" in location \"{loc}\" of t.conf:2 sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash"));
+        assert_eq!(found("location /api/ {\nproxy_pass http://127.0.0.1:8081/v1;\n}"), [warning("http://127.0.0.1:8081/v1", "/api/", "/api/x", "/v1x")]);
+        assert_eq!(found("location /api {\nproxy_pass http://127.0.0.1:8081/;\n}"), [warning("http://127.0.0.1:8081/", "/api", "/api/x", "//x")]);
+        assert_eq!(found("location ^~ /api {\nproxy_pass http://127.0.0.1:8081/v1/;\n}"), [warning("http://127.0.0.1:8081/v1/", "/api", "/api/x", "/v1//x")]);
+        assert_eq!(found("location / {\nproxy_pass http://unix:/tmp/s.sock:/v1;\n}"), [warning("http://unix:/tmp/s.sock:/v1", "/", "/x", "/v1x")]);
+        assert_eq!(found("location / { location /api/ {\nproxy_pass https://b/v1;\n} }").len(), 1);
+        // no URI part, slashes that agree, exact and regex locations, variables and rewrites
+        for text in ["location /api/ { proxy_pass http://b; }", "location /api/ { proxy_pass http://b/; }", "location /api { proxy_pass http://b/v1; }",
+            "location = /api { proxy_pass http://b/v1/; }", "location ~ ^/api { proxy_pass http://b; }", "location /api { proxy_pass http://unix:/tmp/s.sock; }",
+            "location /api/ { proxy_pass http://b/v1$request_uri; }", "location /api/ { rewrite ^ /x break; proxy_pass http://b/v1; }"] {
+            assert!(found(text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn location_order_traps() {
+        let warned = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+        let at = |line: u32| format!("t.conf:{line}");
+        assert_eq!(warned("location /static/ { }\nlocation ~ \\.(js|css)$ { }"),
+            [(at(2), "location \"~ \\.(js|css)$\" of t.conf:3 answers \"/static/a.js\" instead of location \"/static/\": nginx tries the regexes before a prefix without \"^~\"".to_string())]);
+        assert!(warned("location ~ ^/api/v2 { }\nlocation /api/ { }")[0].1.contains(" answers \"/api/v2\" "));
+        assert_eq!(warned("location ~* \\.png$ { }\nlocation /images/ { }").len(), 1);
+        assert_eq!(warned("location ~ \\.php$ { }\nlocation ~ \\.php$ { }"),
+            [(at(3), "location \"~ \\.php$\" is never used: location \"~ \\.php$\" of t.conf:2 before it matches every URI it matches".to_string())]);
+        assert_eq!(warned("location ~ . { }\nlocation ~ \\.js$ { }"),
+            [(at(3), "location \"~ \\.js$\" is never used: location \"~ .\" of t.conf:2 before it matches every URI".to_string())]);
+        assert_eq!(warned("location ~* \\.JPG$ { }\nlocation ~ \\.JPG$ { }").len(), 1);
+        // ^~, an unrelated regex, a longer ^~ prefix, location /, nested locations, ~ before ~*
+        assert!(warned("location ^~ /static/ { }\nlocation ~ \\.js$ { }").is_empty());
+        assert!(warned("location /static/ { }\nlocation ~ ^/api/ { }").is_empty());
+        assert!(warned("location /static/ { }\nlocation ^~ /static/a { }\nlocation ~ ^/static/a { }").is_empty());
+        assert!(warned("location / { }\nlocation ~ \\.php$ { }").is_empty());
+        assert!(warned("location /a/ { location ~ \\.js$ { } }\nlocation ~ \\.css$ { }").is_empty());
+        assert!(warned("location ~ \\.JPG$ { }\nlocation ~* \\.JPG$ { }").is_empty());
+        assert!(warned("location ~ \\.js$ { }\nlocation ~ \\.css$ { }").is_empty());
+        assert_eq!(regex_sample("^/(?<x>a|b)[0-9]+\\.(js|css)$"), "/a0.js");
+        // only "twinx check" says it
+        assert!(build_text("http { server { location /s/ { } location ~ \\.js$ { } } }").unwrap().conflicts.is_empty());
+    }
+
+    #[test]
+    fn try_files_skipped_by_if() {
+        let warned = |text: &str| crate::config::analysis(|| build_text(text).unwrap().conflicts).0;
+        let warning = |tf: &str, at: &str| (format!("t.conf:{at}"), format!("\"try_files\" of t.conf:{tf} is not run when the \"if\" matches"));
+        assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) {\nset $x 1;\n} } } }"), [warning("2", "3")]);
+        assert_eq!(warned("http { server { location / {\nif ($arg_a) { add_header X-A a; }\ntry_files $uri /f;\n}\nlocation /b { location /b/c {\ntry_files $uri /f;\nif ($arg_b) { rewrite ^ /x break; } } } } }"),
+            [warning("3", "2"), warning("6", "7")]);
+        assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) { rewrite ^/a /x; } } } }"), [warning("2", "3")]);
+        // the if leaves, there is no try_files, or the try_files is in another level
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { return 404; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ /x last; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ /x redirect; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ http://a/; } } } }").is_empty());
+        assert!(warned("http { server { location / { if ($arg_a) { set $x 1; } } } }").is_empty());
+        assert!(warned("http { server { try_files $uri /f; if ($arg_a) { set $x 1; } location / { if ($arg_a) { set $x 1; } } } }").is_empty());
     }
 
     #[test]
