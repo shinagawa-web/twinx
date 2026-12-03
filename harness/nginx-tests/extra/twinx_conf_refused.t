@@ -23,7 +23,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(43);
+my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(45);
 
 ###############################################################################
 
@@ -69,6 +69,11 @@ my @http = (
 	'gzip_comp_level not a number' => 'gzip_comp_level x;',
 	'gzip_buffers of no buffers' => 'gzip_buffers 0 8k;',
 	'gzip_buffers size not a size' => 'gzip_buffers 16 x;',
+	'server name too long for server_names_hash_bucket_size'
+		=> 'server { listen 127.0.0.1:8080; server_name ' . ('a' x 200) . '; }',
+	'server_names_hash_max_size 0'
+		=> 'server_names_hash_max_size 0;'
+		. ' server { listen 127.0.0.1:8080; server_name a; }',
 );
 
 my @server = (
