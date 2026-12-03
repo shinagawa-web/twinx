@@ -1345,11 +1345,13 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
     })
 }
 
-fn header_params(headers: &[(String, String)], own: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+const CACHE_HIDDEN: [&str; 6] = ["HTTP_IF_MODIFIED_SINCE", "HTTP_IF_UNMODIFIED_SINCE", "HTTP_IF_NONE_MATCH", "HTTP_IF_MATCH", "HTTP_RANGE", "HTTP_IF_RANGE"];
+
+fn header_params(headers: &[(String, String)], hidden: &[&str]) -> Vec<(String, Vec<u8>)> {
     let mut params: Vec<(String, Vec<u8>)> = Vec::new();
     for (n, v) in headers {
         let name = format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_"));
-        if own.iter().any(|p| p.0 == name) { continue }
+        if hidden.contains(&name.as_str()) { continue }
         match params.iter_mut().find(|p| p.0 == name) {
             Some(p) => { p.1.extend_from_slice(if name == "HTTP_COOKIE" { b"; " } else { b", " }); p.1.extend(crate::vars::bytes(v)) }
             None => params.push((name, crate::vars::bytes(v))),
@@ -1360,7 +1362,9 @@ fn header_params(headers: &[(String, String)], own: &[(String, Vec<u8>)]) -> Vec
 
 async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
     let own: Vec<(String, Vec<u8>)> = level.fastcgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &Sent::default())), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
-    let mut params = header_params(&r.headers, &own);
+    let mut hidden: Vec<&str> = level.fastcgi_param.iter().map(|p| p.0.as_str()).collect();
+    if level.fastcgi_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
+    let mut params = header_params(&r.headers, &hidden);
     params.splice(0..0, own);
     let file = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body).map(|f| std::fs::read(f).unwrap_or_default());
     let body = file.as_deref().unwrap_or(if level.fastcgi_pass_request_body { &r.body } else { &[] });
@@ -3738,9 +3742,9 @@ pub(crate) mod tests {
     fn header_params_join_repeated_headers() {
         let h = |n: &str, v: &str| (n.to_string(), v.to_string());
         let headers = [h("Cookie", "a"), h("X-Foo", "1"), h("cookie", "b"), h("X-Blah", "x"), h("x-foo", "2"), h("Cookie", "c")];
-        let own = [("HTTP_X_BLAH".to_string(), b"own".to_vec())];
         let p = |n: &str, v: &str| (n.to_string(), v.as_bytes().to_vec());
-        assert_eq!(header_params(&headers, &own), [p("HTTP_COOKIE", "a; b; c"), p("HTTP_X_FOO", "1, 2")]);
+        assert_eq!(header_params(&headers, &["HTTP_X_BLAH"]), [p("HTTP_COOKIE", "a; b; c"), p("HTTP_X_FOO", "1, 2")]);
+        assert_eq!(header_params(&[h("If-Range", "x"), h("X-Blah", "y")], &CACHE_HIDDEN), [p("HTTP_X_BLAH", "y")]);
     }
 
     fn exchanged(s: &Server, target: &str) -> String {
