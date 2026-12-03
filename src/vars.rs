@@ -369,6 +369,7 @@ pub enum Var {
     GzipRatio,
     LimitReq,
     LimitConn,
+    Stat(crate::shm::Stat),
     ProxyProtocol(bool, bool),
     RealipRemote(bool),
     Geo(std::sync::Arc<crate::geo::Geo>),
@@ -408,6 +409,8 @@ impl Var {
             ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
             ("document_root", Var::DocumentRoot), ("fastcgi_script_name", Var::FastcgiScriptName), ("fastcgi_path_info", Var::FastcgiPathInfo), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
             ("request_id", Var::RequestId), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
+            ("connections_active", Var::Stat(crate::shm::Stat::Active)), ("connections_reading", Var::Stat(crate::shm::Stat::Reading)),
+            ("connections_writing", Var::Stat(crate::shm::Stat::Writing)), ("connections_waiting", Var::Stat(crate::shm::Stat::Waiting)),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
             ("proxy_protocol_addr", Var::ProxyProtocol(false, false)), ("proxy_protocol_port", Var::ProxyProtocol(false, true)), ("proxy_protocol_server_addr", Var::ProxyProtocol(true, false)),
             ("proxy_protocol_server_port", Var::ProxyProtocol(true, true)), ("realip_remote_addr", Var::RealipRemote(false)), ("realip_remote_port", Var::RealipRemote(true)),
@@ -457,6 +460,7 @@ impl Var {
             Var::RequestPort => request_port(r).to_string(),
             Var::IsRequestPort => (if request_port(r).is_empty() { "" } else { ":" }).to_string(),
             Var::Pid => std::process::id().to_string(),
+            Var::Stat(s) => crate::shm::stat(*s).to_string(),
             Var::ServerName => r.server_name.to_string(),
             Var::Scheme => (if r.ssl.is_some() { "https" } else { "http" }).to_string(),
             Var::Https => (if r.ssl.is_some() { "on" } else { "" }).to_string(),
@@ -745,6 +749,12 @@ pub(crate) mod tests {
             shared: Default::default(),
             ssl: None,
         }
+    }
+
+    #[test]
+    fn connections_variables() {
+        let t = Template::parse("$connections_active $connections_reading $connections_writing $connections_waiting").unwrap();
+        assert!(t.render(&request(), &Sent::default()).split(' ').all(|n| n.parse::<u64>().is_ok()));
     }
 
     #[test]
