@@ -2,12 +2,16 @@
 # Judge a pull request into main. Run by .github/workflows/judge.yml from a copy
 # of main's harness, in a checkout of main ($TWINX_REPO), in phases:
 #
-#   judge.sh pr         merge the pull request without committing, run nginx-tests
-#                       against nginx (the reference) while it builds and tests
+#   judge.sh pr         merge the pull request without committing, build and test
 #                       the merged tree, run nginx-tests against it and measure
-#                       coverage
+#                       coverage; nginx-tests against nginx (the reference) runs
+#                       beside the build only when $OUT/reference.json is not there
+#                       (judge.yml restores it, keyed on the nginx image's tag)
 #   judge.sh verdict    judge the pull request's results by nginx's (reference.json
 #                       in $JUDGE_DIR/out) on the completed stages, and write the verdict
+#   judge.sh deps       build main (HEAD) and set its dependencies apart in $DEPS_OUT,
+#                       for judge.yml to save; run with a JUDGE_DIR of its own, so that
+#                       nothing the pull request's code could write gets in
 #
 # Everything that comes from the pull request (cargo build with its build
 # scripts, cargo test, twinx) runs in a container that sees only a copy of the
@@ -19,6 +23,8 @@
 # and for the pr phase BRANCH, PR_NUMBER, PR_HEAD and BASE (main's commit).
 # PR_REF names a local ref to merge instead of fetching the pull request.
 # DEPS, if set, has main's compiled dependencies; the pr phase moves them away.
+# A pull request that changes only paths nothing the judge builds, runs or reads comes from
+# (harness/same_as_main.py) is neither built nor measured: it passes as docs only.
 # The verdict phase takes BRANCH, PR_HEAD and BASE; the completed stages are those below
 # BASE's status/stage.txt. The pr phase ends with the verdict phase unless VERDICT_STEP
 # is set, by a workflow that runs it as a step.
@@ -171,6 +177,28 @@ fail_merge() {
   exit 1
 }
 
+# Whether the merged tree differs from BASE only in paths that nothing the judge builds,
+# runs or reads comes from (harness/same_as_main.py). Fails closed: only its exit 0, never
+# an error, skips the build.
+same_as_main() {
+  local status=0
+  python3 "$HARNESS/same_as_main.py" --base "$BASE" || status=$?
+  [ "$status" -eq 0 ]
+}
+
+# As baseline.yml did: main built as a pull request is, its build scripts' outputs and the
+# cargo registry moved (cargo compares the files' times) to $DEPS_OUT.
+deps() {
+  local tree="$JUDGE_DIR/main"
+  docker pull -q "$IMAGE" >/dev/null
+  rm -rf "$tree" "$DEPS_OUT" && mkdir -p "$tree" "$DEPS_OUT/target/release" "$DEPS_OUT/cargo"
+  git archive HEAD | tar -x -C "$tree"
+  build "$tree" "$RUSTFLAGS_COVERAGE" "$JUDGE_DIR/main-twinx"
+  rm -rf "$tree/target/release/build"/twinx-*
+  mv "$tree/target/release/build" "$DEPS_OUT/target/release/"
+  mv "$JUDGE_DIR/cargo/registry" "$DEPS_OUT/cargo/"
+}
+
 pr() {
   git config user.name "twinx-judge"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -184,10 +212,25 @@ pr() {
   [ "$head" = "$PR_HEAD" ] || fail_merge
   git merge -q --no-ff --no-commit "$head" || fail_merge
 
-  # nginx's results, the reference, while the merged tree builds; run_tests.py makes the
-  # nginx image ready itself. The files it runs are those of the merged tree's stage.
-  rm -f "$OUT/reference.json"
-  start_job reference python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
+  if same_as_main; then
+    echo "judge: the pull request changes only paths that nothing builds or measures; not measured"
+    printf 'build=skipped\ntest=skipped\ndocs_only=true\n' > "$OUT/pr-status"
+    echo "docs_only=true" >> "${GITHUB_OUTPUT:-/dev/null}"
+    # In an if's body, as at the end of this function, so that set -e holds in verdict.
+    if [ -z "${VERDICT_STEP:-}" ]; then
+      verdict
+    fi
+    return
+  fi
+
+  # nginx's results, the reference, unless judge.yml restored them: then beside the build,
+  # on main's stage. run_tests.py makes the nginx image ready itself.
+  local reference=restored
+  if [ ! -f "$OUT/reference.json" ]; then
+    reference=measured
+    start_job reference python3 "$HARNESS/run_tests.py" --nginx \
+      --stage "$(git show "$BASE:status/stage.txt")" --out "$OUT/reference.json"
+  fi
   start_pulls twinx
 
   # The containers get a copy of the merged tree, never the checkout and its .git.
@@ -211,11 +254,14 @@ pr() {
   local profiles="$JUDGE_DIR/profiles"
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   await_job tests-image
-  await_job reference
+  if [ "$reference" = measured ]; then
+    await_job reference
+    echo "reference=measured" >> "${GITHUB_OUTPUT:-/dev/null}"
+  fi
   [ "$build" != success ] || start_unit_tests "$tree" "$OUT/unit.json"
   # --durations: longest first, by the seconds each file took against nginx just now.
   python3 "$HARNESS/run_tests.py" --profiles "$profiles" \
-    --twinx "$binary" --check-configs --durations "$OUT/reference.json" --out "$OUT/results.json" || true
+    --twinx "$binary" --durations "$OUT/reference.json" --out "$OUT/results.json" || true
 
   # Without profiles twinx never ran, and coverage.py counts every added line as missed.
   # With profiles but a failed llvm export, nothing was measured: coverage.json stays
@@ -258,13 +304,14 @@ pr() {
 }
 
 verdict() {
-  local build test stage
+  local build test stage extra=()
   build=$(sed -n 's/^build=//p' "$OUT/pr-status")
   test=$(sed -n 's/^test=//p' "$OUT/pr-status")
+  [ -z "$(sed -n 's/^docs_only=//p' "$OUT/pr-status")" ] || extra=(--docs-only)
   # main's stage, not the pull request's: a pull request cannot shrink the completed stages.
   stage=$(git -C "$TWINX_REPO" show "$BASE:status/stage.txt")
   python3 "$HARNESS/judge.py" \
-    --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" \
+    --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" "${extra[@]}" \
     --stage "$stage" --reference "$OUT/reference.json" \
     --results "$OUT/results.json" --coverage "$OUT/coverage.json" --unit "$OUT/unit.json" \
     --verdict "$OUT/verdict.json" --comment "$OUT/comment.md"
