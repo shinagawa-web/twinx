@@ -638,6 +638,26 @@ struct Builder<'a> {
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
+    let built = build_main(main, prefix);
+    // When checking, a variable nginx has and twinx does not provide is noted where it is first used.
+    for name in crate::vars::take_unprovided() {
+        let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
+        crate::config::note(&at, format!("the value of ${name} is not known: twinx does not provide it"));
+    }
+    built
+}
+
+/// Where the first directive whose arguments use the variable is.
+fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
+    let ends = |r: &str| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let uses = |a: &str| a.match_indices('$').any(|(i, _)| match a[i + 1..].strip_prefix('{') {
+        Some(b) => b.strip_prefix(name).is_some_and(|r| r.starts_with('}')),
+        None => a[i + 1..].strip_prefix(name).is_some_and(ends),
+    });
+    block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
+}
+
+fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let skipped;
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
@@ -3321,6 +3341,24 @@ mod tests {
             "t.conf:2: the value of $data_split (\"split_clients\") is not known",
         ]);
         assert!(DATA_BLOCKS.contains(&"split_clients"));
+    }
+
+    #[test]
+    fn analysis_knows_the_variables_of_nginx_that_twinx_does_not_provide() {
+        let text = "http {\nlog_format f '$date_gmt $geoip_country_code';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${fastcgi_script_name}.$date_gmt;\nadd_header Y $geoip_country_code;\n}\n}\n";
+        let (built, notes) = analyzed(text);
+        assert!(built.is_ok(), "{built:?}");
+        // Each once, where it is first used.
+        assert_eq!(notes, [
+            "t.conf:2: the value of $date_gmt is not known: twinx does not provide it",
+            "t.conf:2: the value of $geoip_country_code is not known: twinx does not provide it",
+            "t.conf:5: the value of $fastcgi_script_name is not known: twinx does not provide it",
+        ]);
+        // An unknown variable still stops the reading, as in nginx.
+        let (built, _) = analyzed("http { server { listen 127.0.0.1:8080; add_header X $date_gmt$nope; } }");
+        assert!(built.unwrap_err().starts_with("unknown \"nope\" variable"));
+        // When serving, nothing changes.
+        assert!(build_text("http { server { listen 127.0.0.1:8080; add_header X $date_gmt; } }").unwrap_err().starts_with("unknown \"date_gmt\" variable"));
     }
 
     #[test]
