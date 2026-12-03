@@ -34,13 +34,11 @@ IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests
 # on every core; on this line, since the dependencies' cache key hashes it.
 RUSTFLAGS_COVERAGE="-C instrument-coverage -C llvm-args=-runtime-counter-relocation -C codegen-units=16"
 OUT="$JUDGE_DIR/out"
-# llvm-profdata and llvm-cov, installed once per run by install_llvm_tools.
-LLVM_TOOLS="$JUDGE_DIR/llvm-tools"
 mkdir -p "$OUT" "$JUDGE_DIR/cargo"
 cd "$TWINX_REPO"
 
 # Run a command in the background, its output in $JUDGE_DIR/<name>.log, so that pulls
-# and installs overlap the build; await_job <name> waits for it and ends the run if it failed.
+# overlap the build; await_job <name> waits for it and ends the run if it failed.
 declare -A job_pids
 start_job() {
   local name=$1
@@ -64,23 +62,6 @@ start_pulls() {
   start_job rust-image docker pull -q "$IMAGE"
   start_job tests-image python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import run_tests
 for target in sys.argv[2:]: run_tests.build_image(target)" "$HARNESS" "$@"
-}
-
-# Install llvm-tools-preview once, and keep llvm-profdata and llvm-cov in $LLVM_TOOLS;
-# the coverage containers mount them where rustup puts them, in place of installing them again.
-install_llvm_tools() {
-  rm -rf "$LLVM_TOOLS" && mkdir -p "$LLVM_TOOLS" && chmod 0777 "$LLVM_TOOLS"
-  docker run --rm --cap-drop ALL --security-opt no-new-privileges -v "$LLVM_TOOLS:/llvm-tools" "$IMAGE" sh -c '
-    rustup component add llvm-tools-preview >/dev/null || exit 1
-    bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
-    cp "$bin/llvm-profdata" "$bin/llvm-cov" /llvm-tools/ && echo "$bin"' > "$JUDGE_DIR/llvm-tools-bin"
-}
-
-# Wait for install_llvm_tools; then llvm_mount has the docker run options that give a
-# container its tools.
-await_llvm_tools() {
-  await_job llvm-tools
-  llvm_mount=(-v "$LLVM_TOOLS:$(cat "$JUDGE_DIR/llvm-tools-bin"):ro")
 }
 
 # Run a cargo command in the tree at $1, as this user, with the network only if $2 is "net".
@@ -120,16 +101,23 @@ for line in sys.stdin:
     if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test"):
         print(m["executable"])')
   if ls "$profiles"/*.profraw >/dev/null 2>&1 && [ ${#objects[@]} -gt 0 ]; then
-    docker run --rm --cap-drop ALL --security-opt no-new-privileges "${llvm_mount[@]}" \
+    # A failed export leaves $out absent (no unit coverage recorded), never a made-up share;
+    # llvm's error is in this log.
+    if docker run --rm --cap-drop ALL --security-opt no-new-privileges \
       -v "$tree:$tree:ro" -v "$profiles:/profiles:ro" "$IMAGE" sh -c '
+        set -e
+        rustup component add llvm-tools-preview >/dev/null
         bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
         "$bin/llvm-profdata" merge -sparse /profiles/*.profraw -o /tmp/merged.profdata
         first=$1; shift
         "$bin/llvm-cov" export "$first" $(for o in "$@"; do printf -- "-object %s " "$o"; done) \
           -instr-profile=/tmp/merged.profdata -format=lcov --ignore-filename-regex="/registry/src/|/rustc/"' \
-      sh "${objects[@]}" > "$out.lcov" \
-      && python3 "$HARNESS/unit_coverage.py" --lcov "$out.lcov" --tree "$tree" \
+      sh "${objects[@]}" > "$out.lcov"; then
+      python3 "$HARNESS/unit_coverage.py" --lcov "$out.lcov" --tree "$tree" \
         --seconds "$seconds" --out "$out" || true
+    else
+      echo "judge: the llvm export of the unit tests' coverage failed; no unit coverage recorded" >&2
+    fi
   fi
 }
 
@@ -164,12 +152,10 @@ baseline() {
   rm -rf "$tree" && mkdir -p "$tree"
   git archive HEAD | tar -x -C "$tree"
   await_job rust-image
-  start_job llvm-tools install_llvm_tools
   if [ -f "$tree/Cargo.toml" ]; then
     build "$tree" "$RUSTFLAGS_COVERAGE" "$binary" || true
   fi
   await_job tests-image
-  await_llvm_tools
   python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
   # Nothing reads these profiles: main is built and run as a pull request is.
   local profiles="$JUDGE_DIR/main-profiles" status=0
@@ -213,7 +199,6 @@ pr() {
     mv -T "$DEPS/cargo/registry" "$JUDGE_DIR/cargo/registry" || true
   fi
   await_job rust-image
-  start_job llvm-tools install_llvm_tools
   if [ -f "$tree/Cargo.toml" ]; then
     if build "$tree" "$RUSTFLAGS_COVERAGE" "$binary"; then
       build=success
@@ -225,7 +210,6 @@ pr() {
   local profiles="$JUDGE_DIR/profiles"
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   await_job tests-image
-  await_llvm_tools
   [ "$build" != success ] || start_unit_tests "$tree" "$OUT/unit.json"
   # --durations: longest first, by the seconds each file took against a main commit,
   # if any are at hand; main's results for BASE are only needed by the verdict.
@@ -235,10 +219,17 @@ pr() {
     finish_unit_tests && test=success || test=failure
   fi
 
-  local lcov=()
+  # Without profiles twinx never ran, and coverage.py counts every added line as missed.
+  # With profiles but a failed llvm export, nothing was measured: coverage.json stays
+  # absent, so that judge.py reports "no coverage was measured" and not a false 0%.
+  local lcov=() exported=yes
+  rm -f "$OUT/coverage.json"
   if ls "$profiles"/*.profraw >/dev/null 2>&1 && [ -x "$binary" ]; then
-    docker run --rm --cap-drop ALL --security-opt no-new-privileges "${llvm_mount[@]}" \
+    exported=no
+    docker run --rm --cap-drop ALL --security-opt no-new-privileges \
       -v "$binary:$binary:ro" -v "$profiles:/profiles:ro" "$IMAGE" sh -c '
+        set -e
+        rustup component add llvm-tools-preview >/dev/null
         bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
         "$bin/llvm-profdata" merge -sparse /profiles/*.profraw -o /tmp/merged.profdata
         "$bin/llvm-cov" export "$0" -instr-profile=/tmp/merged.profdata -format=lcov \
@@ -249,9 +240,14 @@ pr() {
       > "$OUT/coverage.raw" \
       && sed '/^=====REGIONS=====$/,$d' "$OUT/coverage.raw" > "$OUT/tests.lcov" \
       && sed '1,/^=====REGIONS=====$/d' "$OUT/coverage.raw" > "$OUT/tests-regions.json" \
-      && lcov=(--lcov "$OUT/tests.lcov" --regions "$OUT/tests-regions.json")
+      && lcov=(--lcov "$OUT/tests.lcov" --regions "$OUT/tests-regions.json") \
+      && exported=yes
   fi
-  python3 "$HARNESS/coverage.py" --base "$BASE" "${lcov[@]}" --out "$OUT/coverage.json" || true
+  if [ "$exported" = yes ]; then
+    python3 "$HARNESS/coverage.py" --base "$BASE" "${lcov[@]}" --out "$OUT/coverage.json" || true
+  else
+    echo "judge: the llvm export of nginx-tests' coverage failed; no coverage measured" >&2
+  fi
   printf 'build=%s\ntest=%s\n' "$build" "$test" > "$OUT/pr-status"
 }
 
