@@ -51,6 +51,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("use", EVENTS, 1, 1, false),
     ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
     ("load_module", MAIN, 1, 1, false),
+    ("quic_bpf", MAIN, 1, 1, false),
     ("http", MAIN, 0, 0, true),
     ("mail", MAIN, 0, 0, true),
     ("stream", MAIN, 0, 0, true),
@@ -1091,6 +1092,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             // Only checked: it binds workers to CPUs, which changes no answer.
             "worker_cpu_affinity" => cpu_affinity(d)?,
             "load_module" => load_module(&main[..i], d)?,
+            // Only checked: twinx serves no QUIC, so there is no packet to route to a worker (#814).
+            "quic_bpf" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "user" if crate::config::analyzing() => {}
@@ -5417,6 +5420,26 @@ mod tests {
         assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
         // Others nginx has stay not implemented.
         assert_eq!(build_text("http { msie_padding on; }").unwrap_err(), "\"msie_padding\" directive is not implemented by twinx in t.conf:1");
+    }
+
+    #[test]
+    fn quic_bpf_is_accepted_as_a_no_op() {
+        // Accepted without a stage test, as the user decided in #814.
+        let server = "http { server { listen 127.0.0.1:8080; } }";
+        for value in ["on", "off"] {
+            assert!(build_text(&format!("quic_bpf {value};\n{server}")).is_ok(), "{value}");
+            let (built, notes) = analyzed(&format!("quic_bpf {value};\n{server}"));
+            assert!(built.is_ok() && notes.is_empty(), "{value}: {built:?} {notes:?}");
+        }
+        for (text, error) in [
+            ("http { quic_bpf on; }", "\"quic_bpf\" directive is not allowed here in t.conf:1"),
+            ("quic_bpf yes;", "invalid value \"yes\" in \"quic_bpf\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("quic_bpf;", "invalid number of arguments in \"quic_bpf\" directive in t.conf:1"),
+            ("quic_bpf on off;", "invalid number of arguments in \"quic_bpf\" directive in t.conf:1"),
+            ("quic_bpf on;\nquic_bpf off;", "\"quic_bpf\" directive is duplicate in t.conf:2"),
+        ] {
+            assert_eq!(build_text(text).unwrap_err(), error, "{text}");
+        }
     }
 
     #[test]
