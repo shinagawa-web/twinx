@@ -928,11 +928,6 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
             }
             continue;
         }
-        // Analysis keeps fastcgi_param as it did when twinx left it out: explain and the traps read it there.
-        if let Some(level) = level.filter(|_| d.name == "fastcgi_param") {
-            let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
-            kept.push(Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level });
-        }
         let inner_ctx = ctx.and_then(|c| inner_context(c, &d.name));
         let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx)).transpose()?;
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
@@ -1695,7 +1690,14 @@ impl Builder<'_> {
                 "fastcgi_pass_request_body" => level.fastcgi_pass_request_body = flag(d).map_err(at)?,
                 "fastcgi_param" => {
                     if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
+                    // Analysis finds fastcgi_param among the directives it keeps, as it did when twinx left it out.
+                    if fastcgi_params.is_none() { level.skipped.retain(|s| s.name != "fastcgi_param"); }
                     fastcgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
+                    let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
+                    SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
+                    level.skipped.push(kept);
+                    level.skipped_own += 1;
                 }
                 "fastcgi_catch_stderr" => catch_stderr.get_or_insert_default().push(d.args[0].clone()),
                 "fastcgi_pass" => {
