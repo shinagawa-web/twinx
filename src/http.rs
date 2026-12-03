@@ -1617,7 +1617,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
     let tag = level as *const Level as usize;
     let up = match &f.url {
         None => f.upstream.clone(),
-        Some(_) => match async { let (host, uri) = upstream_uri(f, r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
+        Some(_) => match async { let (host, uri, _) = upstream_uri(f, r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
     };
     let zone = match level.fastcgi_cache.as_ref().filter(|_| matches!(r.method.as_str(), "GET" | "HEAD")) { Some(crate::conf::CacheZone::Named(name, zones)) => zones.get(&name.render(r, &Sent::default())), Some(crate::conf::CacheZone::Fixed(z)) => Some(z), None => None };
     let key = zone.map(|z| z.resolve(&level.fastcgi_cache_key.as_ref().map_or_else(String::new, |k| k.render(r, &Sent::default())), &r.headers)).unwrap_or_default();
@@ -3038,7 +3038,9 @@ fn passed(r: &Request) -> String {
 }
 
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
-    let (host, uri) = match upstream_uri(p, r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
+    let (host, uri, ssl) = match upstream_uri(p, r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
+    let secured = (ssl != p.ssl).then(|| Proxy { ssl, ..p.clone() });
+    let p = secured.as_ref().unwrap_or(p);
     let (host, mut uri, up) = match &p.url {
         None => (host, uri, p.upstream.clone()),
         Some(_) => match resolved(&host, uri, p, level).await {
@@ -3418,24 +3420,26 @@ pub fn proxy_set_headers<'a>(level: &'a Level, r: &Request, sent: &Sent) -> Vec<
     level.proxy_set_header.iter().map(|(n, v, _)| (n, v.render(r, sent))).collect()
 }
 
-pub fn upstream_uri(p: &Proxy, r: &Request, prefix: &str) -> Result<(String, String), String> {
+pub fn upstream_uri(p: &Proxy, r: &Request, prefix: &str) -> Result<(String, String, bool), String> {
     let Some(url) = &p.url else {
         let rest = escape_uri(r.uri.get(prefix.len()..).unwrap_or_default());
-        return Ok((p.host.clone(), p.uri.as_ref().map_or_else(|| passed(r), |u| format!("{u}{rest}{}", args(r)))));
+        return Ok((p.host.clone(), p.uri.as_ref().map_or_else(|| passed(r), |u| format!("{u}{rest}{}", args(r))), p.ssl));
     };
     let url = url.render(r, &Sent::default());
-    let Some(rest) = url.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")).map(|_| &url[7..]) else { return Err(format!("invalid URL prefix in \"{url}\"")) };
-    if let Some((path, uri)) = crate::conf::unix_url(rest) { return Ok((format!("unix:{path}"), uri.unwrap_or_else(|| passed(r)))) }
+    let schemes: &[(&str, bool)] = if p.grpc { &[("grpc://", false), ("grpcs://", true), ("", false)] } else { &[("http://", false), ("https://", true)] };
+    let scheme = schemes.iter().find(|(s, _)| url.get(..s.len()).is_some_and(|u| u.eq_ignore_ascii_case(s)));
+    let Some((rest, ssl)) = scheme.map(|(s, ssl)| (&url[s.len()..], *ssl)) else { return Err(format!("invalid URL prefix in \"{url}\"")) };
+    if let Some((path, uri)) = crate::conf::unix_url(rest) { return Ok((format!("unix:{path}"), uri.unwrap_or_else(|| passed(r)), ssl)) }
     let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
     if host.is_empty() { return Err(format!("no host in upstream \"{rest}\"")) }
-    Ok((host.to_string(), uri.unwrap_or_else(|| passed(r))))
+    Ok((host.to_string(), uri.unwrap_or_else(|| passed(r)), ssl))
 }
 
 /// Where the host and URI `upstream_uri` gives for a proxy_pass with variables go.
 async fn resolved(host: &str, uri: String, p: &Proxy, level: &Level) -> Result<(String, String, Arc<Upstream>), u16> {
     if let Some(path) = host.strip_prefix("unix:") { return Ok(("localhost".into(), uri, Arc::new(Upstream::new(vec![Peer::new(Addr::Unix(std::path::Path::new(path).into()))])))) }
     if let Some(up) = p.groups.get(host) { return Ok((host.to_string(), uri, up.clone())); }
-    let (name, port) = crate::conf::host_port(host, 80).ok_or(500u16)?;
+    let (name, port) = crate::conf::host_port(host, if p.ssl { 443 } else { 80 }).ok_or(500u16)?;
     let implicit = p.implicit.lock().unwrap().get(&format!("{}:{port}", name.to_ascii_lowercase())).cloned();
     if let Some(up) = implicit { return Ok((host.to_string(), uri, up)); }
     let addrs = match name.parse::<IpAddr>() {
@@ -7552,7 +7556,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let _ = s.read(&mut buf);
         });
         let upstream = Arc::new(crate::upstream::Upstream::new(vec![crate::upstream::Peer::new(addr)]));
-        let p = Proxy { host: "h".into(), ssl: false, upstream, uri: None, url: None, groups: Default::default(), implicit: Default::default() };
+        let p = Proxy { host: "h".into(), ssl: false, upstream, uri: None, url: None, grpc: false, groups: Default::default(), implicit: Default::default() };
         let level = Level { proxy_buffer_size: 4096, proxy_connect_timeout: Duration::from_secs(1), proxy_read_timeout: Duration::from_secs(1), ..Level::default() };
         let (_, r) = request("POST /a HTTP/1.0\n\n");
         let resp = block_on(proxy(&p, &level, &r, "", None));
@@ -7729,7 +7733,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: a/b\r\nX-Location: 1\r\nX-B: 2\r\n\r\n").unwrap();
         });
         let upstream = Arc::new(crate::upstream::Upstream::new(vec![crate::upstream::Peer::new(addr)]));
-        let p = Proxy { host: "h".into(), ssl: false, upstream, uri: None, url: None, groups: Default::default(), implicit: Default::default() };
+        let p = Proxy { host: "h".into(), ssl: false, upstream, uri: None, url: None, grpc: false, groups: Default::default(), implicit: Default::default() };
         let level = Level { proxy_hide_header: vec!["x-location".into(), "content-type".into()], proxy_buffer_size: 4096, proxy_connect_timeout: Duration::from_secs(1), proxy_read_timeout: Duration::from_secs(1), ..Level::default() };
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let resp = block_on(proxy(&p, &level, &r, "/", None));
@@ -7740,7 +7744,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     /// `resolved` for a proxy_pass whose URL with variables gives `url`.
     async fn resolved_url(url: &str, p: &Proxy, level: &Level, r: &Request) -> Result<(String, String, Arc<Upstream>), u16> {
         let p = Proxy { url: Some(crate::vars::Template(vec![crate::vars::Part::Text(url.into())])), ..p.clone() };
-        let (host, uri) = upstream_uri(&p, r, "").map_err(|_| 500u16)?;
+        let (host, uri, _) = upstream_uri(&p, r, "").map_err(|_| 500u16)?;
         resolved(&host, uri, &p, level).await
     }
 
@@ -7748,7 +7752,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn urls_with_variables() {
         let (_, r) = request("GET /a?b HTTP/1.0\n\n");
         let group = Arc::new(Upstream::new(Vec::new()));
-        let p = Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: None, groups: [("u".to_string(), group)].into(), implicit: Default::default() };
+        let p = Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: None, grpc: false, groups: [("u".to_string(), group)].into(), implicit: Default::default() };
         assert_eq!(block_on(resolved_url("http://u/y", &p, &Level::default(), &r)).map(|t| (t.0, t.1)), Ok(("u".into(), "/y".into())));
         assert_eq!(block_on(resolved_url("HTTP://u", &p, &Level::default(), &r)).map(|t| (t.0, t.1)), Ok(("u".into(), "/a?b".into())));
         for url in ["ftp://u/", "u/x", "http://", "http:///x", "", "http://a:b/"] {
@@ -7763,6 +7767,15 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(block_on(resolved_url("http://example.net/x", &p, &Level::default(), &r)).err(), Some(502));
         let (_, _, up) = block_on(resolved_url("http://[::1]:82/x", &p, &Level::default(), &r)).unwrap();
         assert_eq!(up.peers[0].addr.to_string(), "[::1]:82");
+        let target = |p: &Proxy, url: &str| upstream_uri(&Proxy { url: Some(crate::vars::Template(vec![crate::vars::Part::Text(url.into())])), ..p.clone() }, &r, "");
+        assert_eq!(target(&p, "HTTPS://u/y"), Ok(("u".into(), "/y".into(), true)));
+        assert!(target(&p, "grpc://u").is_err());
+        let grpc = Proxy { grpc: true, ..p.clone() };
+        assert_eq!(target(&grpc, "grpc://u"), Ok(("u".into(), "/a?b".into(), false)));
+        assert_eq!(target(&grpc, "grpcs://127.0.0.1:1"), Ok(("127.0.0.1:1".into(), "/a?b".into(), true)));
+        assert_eq!(target(&grpc, "127.0.0.1:1"), Ok(("127.0.0.1:1".into(), "/a?b".into(), false)));
+        let (_, _, up) = block_on(resolved("127.0.0.2", String::new(), &Proxy { ssl: true, ..p.clone() }, &Level::default())).unwrap();
+        assert_eq!(up.peers[0].addr.to_string(), "127.0.0.2:443");
     }
 
     #[test]
@@ -8290,7 +8303,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             }).collect::<Vec<_>>()
         });
         let upstream = Arc::new(crate::upstream::Upstream::new(vec![crate::upstream::Peer::new(addr)]));
-        let p = Proxy { host: "h".into(), ssl: false, upstream, uri: None, url: None, groups: Default::default(), implicit: Default::default() };
+        let p = Proxy { host: "h".into(), ssl: false, upstream, uri: None, url: None, grpc: false, groups: Default::default(), implicit: Default::default() };
         let set = Some(Template::parse("b=$arg_a").unwrap());
         let level = Level { proxy_buffer_size: 4096, proxy_connect_timeout: Duration::from_secs(1), proxy_read_timeout: Duration::from_secs(1), proxy_set_body: set, ..Level::default() };
         let (_, mut r) = request("POST /a?a=1 HTTP/1.0\nContent-Length: 3\n\n");
