@@ -164,6 +164,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("fastcgi_param", HSL, 2, 3, false),
     ("fastcgi_catch_stderr", HSL, 1, 1, false),
     ("fastcgi_read_timeout", HSL, 1, 1, false),
+    ("fastcgi_cache_path", HTTP, 2, usize::MAX, false),
+    ("fastcgi_cache", HSL, 1, 1, false),
+    ("fastcgi_cache_key", HSL, 1, 1, false),
+    ("fastcgi_cache_valid", HSL, 1, usize::MAX, false),
     ("proxy_connect_timeout", HSL, 1, 1, false),
     ("proxy_read_timeout", HSL, 1, 1, false),
     ("proxy_send_timeout", HSL, 1, 1, false),
@@ -267,7 +271,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 const REPEATED: &[&str] = &[
     "error_log", "index", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
-    "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
+    "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "types", "auth_request_set", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
 ];
@@ -471,6 +475,9 @@ pub struct Level {
     pub fastcgi_param: Vec<(String, Template, bool)>,
     pub fastcgi_catch_stderr: Vec<String>,
     pub fastcgi_read_timeout: Duration,
+    pub fastcgi_cache: Option<CacheZone>,
+    pub fastcgi_cache_key: Option<Template>,
+    pub fastcgi_cache_valid: Vec<(Option<u16>, Duration)>,
     pub proxy_request_buffering: bool,
     pub proxy_http_11: bool,
     pub proxy_h2: bool,
@@ -1279,7 +1286,7 @@ impl Builder<'_> {
             self.upstreams.insert(d.args[0].clone(), Arc::new(upstream));
         }
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
-        for d in block.iter().filter(|d| d.name == "proxy_cache_path") {
+        for d in block.iter().filter(|d| d.name == "proxy_cache_path" || d.name == "fastcgi_cache_path") {
             self.check(d, HTTP)?;
             let ((name, size), levels, inactive, limits) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
@@ -1661,14 +1668,19 @@ impl Builder<'_> {
                 "proxy_buffering" => level.proxy_buffering = flag(d).map_err(at)?,
                 "proxy_ignore_client_abort" => level.proxy_ignore_client_abort = flag(d).map_err(at)?,
                 "proxy_socket_keepalive" => level.proxy_socket_keepalive = flag(d).map_err(at)?,
-                "proxy_cache" => level.proxy_cache = match Template::parse(&d.args[0]).map_err(at)? {
+                "proxy_cache" | "fastcgi_cache" => {
+                    let zone = match Template::parse(&d.args[0]).map_err(at)? {
                     t if t.fixed().is_none() => Some(CacheZone::Named(t, Arc::new(self.zones.clone()))),
-                    _ => (d.args[0] != "off").then(|| self.zones.get(&d.args[0]).cloned().map(CacheZone::Fixed).ok_or_else(|| at(format!("\"proxy_cache\" zone \"{}\" is unknown", d.args[0])))).transpose()?,
-                },
-                "proxy_cache_valid" => {
-                    let valid = block.iter().filter(|v| v.name == "proxy_cache_valid").map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
-                    level.proxy_cache_valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
+                    _ => (d.args[0] != "off").then(|| self.zones.get(&d.args[0]).cloned().map(CacheZone::Fixed).ok_or_else(|| at(format!("\"{}\" zone \"{}\" is unknown", d.name, d.args[0])))).transpose()?,
+                    };
+                    if d.name == "proxy_cache" { level.proxy_cache = zone } else { level.fastcgi_cache = zone }
                 }
+                "proxy_cache_valid" | "fastcgi_cache_valid" => {
+                    let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
+                    let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
+                    if d.name == "proxy_cache_valid" { level.proxy_cache_valid = valid } else { level.fastcgi_cache_valid = valid }
+                }
+                "fastcgi_cache_key" => level.fastcgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "proxy_cache_lock" => level.proxy_cache_lock = flag(d).map_err(at)?,
                 "proxy_cache_lock_timeout" => level.proxy_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_cache_lock_age" => level.proxy_cache_lock_age = millis(&d.args[0]).map_err(at)?,

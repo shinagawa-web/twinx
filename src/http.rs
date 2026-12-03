@@ -1350,6 +1350,9 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
         None => f.upstream.clone(),
         Some(_) => match async { let (host, uri) = upstream_uri(f, r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
     };
+    let zone = match level.fastcgi_cache.as_ref().filter(|_| matches!(r.method.as_str(), "GET" | "HEAD")) { Some(crate::conf::CacheZone::Named(name, zones)) => zones.get(&name.render(r, &Sent::default())), Some(crate::conf::CacheZone::Fixed(z)) => Some(z), None => None };
+    let key = zone.map(|z| z.resolve(&level.fastcgi_cache_key.as_ref().map_or_else(String::new, |k| k.render(r, &Sent::default())), &r.headers)).unwrap_or_default();
+    if let Some(e) = zone.and_then(|z| z.get(&key)) { return Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), upstream: e.upstream, ..Response::default() } }
     let (mut tried, mut tries, mut timed) = (vec![false; up.peers.len()], up.tries(), false);
     let (mut out, headers, at, url) = loop {
         let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
@@ -1380,9 +1383,11 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
         let Some((headers, at)) = crate::fastcgi::head(&out).filter(|_| ended.is_ok()) else { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url); return special(502) };
         break (out, headers, at, url);
     };
-    let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone().into());
+    let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
     let kept: Vec<_> = headers.iter().filter(|h| !h.0.eq_ignore_ascii_case("status") && !h.0.eq_ignore_ascii_case("content-type")).cloned().collect();
-    Response { status: crate::fastcgi::status(&headers), ctype, headers: kept, upstream: headers, body: out.split_off(at), upstream_addr: Some(url.trim_start_matches("fastcgi://").to_string()), ..Response::default() }
+    let (status, body) = (crate::fastcgi::status(&headers), out.split_off(at));
+    if let (Some(z), Some(valid)) = (zone, crate::cache::validity(&level.fastcgi_cache_valid, status)) { z.put((&key, &key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (crate::clock::seconds() + valid.as_secs() as i64, 0, 0), (Vec::new(), &r.headers)); }
+    Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, upstream_addr: Some(url.trim_start_matches("fastcgi://").to_string()), ..Response::default() }
 }
 
 async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
@@ -4336,6 +4341,46 @@ pub(crate) mod tests {
         let u = exchanged(s, "/u");
         assert!(u.starts_with("HTTP/1.1 200 ") && u.ends_with("ok\n"), "{u}");
         assert!(exchanged(s, "/all").starts_with("HTTP/1.1 504 "));
+    }
+
+    #[test]
+    fn fastcgi_cache_keeps_valid_answers() {
+        let (addr, told) = listening(|i, mut s, n: &Arc<Mutex<usize>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let k = s.read(&mut chunk).unwrap();
+                if k == 0 { return }
+                req.extend_from_slice(&chunk[..k]);
+            }
+            *n.lock().unwrap() += 1;
+            let body = format!("Location: /r\nContent-Type: text/x\n\n{i}\n");
+            let mut out = vec![1, 6, 0, 1, 0, body.len() as u8, 0, 0];
+            out.extend_from_slice(body.as_bytes());
+            out.extend_from_slice(&[1, 3, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            s.write_all(&out).unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("twinx-fastcgi-cache-{}", std::process::id()));
+        let text = format!("http {{ fastcgi_cache_path {} keys_zone=F:1m; server {{ fastcgi_cache_key $uri; \
+            location /c {{ fastcgi_cache F; fastcgi_cache_valid 302 1m; fastcgi_pass {addr}; }} location /n {{ fastcgi_cache F; fastcgi_cache_valid 200 1m; fastcgi_pass {addr}; }} \
+            location /v {{ fastcgi_cache $arg_z; fastcgi_cache_valid 1m; fastcgi_pass {addr}; }} location /o {{ fastcgi_cache off; fastcgi_pass {addr}; }} }} }}", dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let first = exchanged(s, "/c");
+        assert!(first.starts_with("HTTP/1.1 302 ") && first.ends_with("\r\n\r\n0\n"), "{first}");
+        let cached = exchanged(s, "/c");
+        assert!(cached.starts_with("HTTP/1.1 302 ") && cached.contains("Location: ") && cached.ends_with("\r\n\r\n0\n"), "{cached}");
+        assert_eq!(*told.told.lock().unwrap(), 1);
+        exchanged(s, "/n");
+        exchanged(s, "/n");
+        assert_eq!(*told.told.lock().unwrap(), 3);
+        exchanged(s, "/v?z=F");
+        exchanged(s, "/v?z=F");
+        assert_eq!(*told.told.lock().unwrap(), 4);
+        assert!(s.locations[3].level.fastcgi_cache.is_none());
+        assert_eq!(s.locations[1].level.fastcgi_cache_valid, [(Some(200), Duration::from_secs(60))]);
+        let unknown = crate::conf::build(&crate::config::parse("events { } http { server { fastcgi_cache X; } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir());
+        assert_eq!(unknown.err().as_deref(), Some("\"fastcgi_cache\" zone \"X\" is unknown in t:1"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
