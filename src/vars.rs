@@ -383,7 +383,7 @@ pub enum Var {
 }
 
 impl Var {
-    fn named(name: &str) -> Option<Var> {
+    pub(crate) fn named(name: &str) -> Option<Var> {
         let known = [
             ("uri", Var::Uri), ("status", Var::Status), ("request_length", Var::RequestLength),
             ("request_time", Var::RequestTime), ("bytes_sent", Var::BytesSent),

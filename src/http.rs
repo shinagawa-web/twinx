@@ -1333,10 +1333,14 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
 }
 
 async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Response>, &'a Level, Request) {
+    subrequest_at(server, to, uri, uri).await
+}
+
+async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: &str) -> (Box<Response>, &'a Level, Request) {
     let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), ..Default::default() };
     shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
-        method: "GET".into(), uri: uri.to_string(), target: uri.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
+        method: "GET".into(), uri: uri.to_string(), target: target.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
         upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..to.clone()
     };
     sub.set_internal();
@@ -1354,12 +1358,70 @@ async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Res
     (resp, at, done)
 }
 
-async fn sub_body(server: &Server, r: &Request, uri: &str) -> Vec<u8> {
-    let (mut resp, at, done) = subrequest(server, r, uri).await;
-    let subbing = subs(at, &done, &resp);
+async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &mut crate::ssi::Vars) -> Vec<u8> {
+    let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    let (subbing, nested) = (subs(at, &done, &resp), ssis(at, &resp));
     finish(&mut resp, (at, &done)).await;
     load(&done, at, &mut resp);
-    match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() }
+    let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() };
+    if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { body }
+}
+
+fn ssis(level: &Level, resp: &Response) -> bool {
+    level.ssi && !bodiless(resp) && typed(&level.ssi_types, resp)
+}
+
+async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
+    let kept = |name: &str| !["content-length", "accept-ranges"].iter().chain(if level.ssi_last_modified { &[][..] } else { &["last-modified", "etag"][..] }).any(|n| name.eq_ignore_ascii_case(n));
+    resp.headers.retain(|h| kept(&h.0));
+    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
+    (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
+    if r.method == "HEAD" { return; }
+    finish(resp, (level, r)).await;
+    load(r, level, resp);
+    let body = ssi_body(server, level, r, resp.bytes().to_vec(), &mut crate::ssi::Vars::new()).await;
+    (resp.body, resp.cached) = (body, None);
+}
+
+async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &mut crate::ssi::Vars) -> Vec<u8> {
+    let mut out = Vec::new();
+    for piece in crate::ssi::parse(&body) {
+        let done = match piece {
+            crate::ssi::Piece::Text(t) => { out.extend(t); Ok(()) }
+            crate::ssi::Piece::Invalid => Err(()),
+            crate::ssi::Piece::Command(name, params) => Box::pin(ssi_command(server, r, (&name, &params), vars, &mut out)).await,
+        };
+        if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(crate::ssi::ERROR) }
+    }
+    out
+}
+
+fn ssi_variable(r: &Request, vars: &crate::ssi::Vars, name: &str) -> Option<Vec<u8>> {
+    vars.get(name).cloned().or_else(|| crate::vars::Var::named(name)?.value(r, &Sent::default(), &crate::vars::Now::default()))
+}
+
+async fn ssi_command(server: &Server, r: &Request, (name, params): (&str, &[(String, String)]), vars: &mut crate::ssi::Vars, out: &mut Vec<u8>) -> Result<(), ()> {
+    let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
+    if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
+    let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
+    match name {
+        "echo" => {
+            let value = ssi_variable(r, vars, param("var").ok_or(())?).or_else(|| param("default").map(|d| d.as_bytes().to_vec())).unwrap_or_else(|| b"(none)".to_vec());
+            out.extend(crate::ssi::encode(&value, param("encoding").unwrap_or("entity")).ok_or(())?);
+        }
+        "set" => {
+            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(r, vars, n))?;
+            vars.insert(param("var").ok_or(())?.to_string(), value);
+        }
+        _ => {
+            let (given, file) = match (param("virtual"), param("file")) { (Some(v), None) => (v, false), (None, Some(f)) => (f, true), _ => return Err(()) };
+            let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(r, vars, n))?).into_owned();
+            if file && !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
+            let body = Box::pin(sub_body(server, r, (target.split('?').next().unwrap_or_default(), &target), vars)).await;
+            match param("set") { Some(v) => { vars.insert(v.to_string(), body); } None => out.extend(body) }
+        }
+    }
+    Ok(())
 }
 
 fn typed(types: &[String], resp: &Response) -> bool {
@@ -1371,13 +1433,16 @@ fn adds(level: &Level, resp: &Response) -> bool {
     resp.status == 200 && level.addition.iter().any(|u| !u.is_empty()) && typed(&level.addition_types, resp)
 }
 
-fn subs(level: &Level, r: &Request, resp: &Response) -> Option<Box<crate::sub::Matches>> {
-    let empty = match (&resp.rest, &resp.file) {
+fn bodiless(resp: &Response) -> bool {
+    match (&resp.rest, &resp.file) {
         (Some(rest), _) => rest.length == Some(0),
         (_, Some(file)) => file.len == 0,
         _ => resp.told.map_or(resp.bytes().is_empty(), |told| told == Some(0)),
-    };
-    if level.sub_filter.is_empty() || empty || !typed(&level.sub_filter_types, resp) { return None; }
+    }
+}
+
+fn subs(level: &Level, r: &Request, resp: &Response) -> Option<Box<crate::sub::Matches>> {
+    if level.sub_filter.is_empty() || bodiless(resp) || !typed(&level.sub_filter_types, resp) { return None; }
     let pattern = |(i, (m, _)): (usize, &(Template, Template))| Some((crate::vars::bytes(&m.render(r, &Sent::default())).to_ascii_lowercase(), i)).filter(|p| !p.0.is_empty());
     crate::sub::Matches::new(level.sub_filter.iter().enumerate().filter_map(pattern).collect()).map(Box::new)
 }
@@ -1398,12 +1463,12 @@ async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Respon
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
-    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, &level.addition[0]).await };
+    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &mut crate::ssi::Vars::new()).await };
     finish(resp, (level, r)).await;
     load(r, level, resp);
     let mut body = before;
     body.extend_from_slice(resp.bytes());
-    if !level.addition[1].is_empty() { body.extend(sub_body(server, r, &level.addition[1]).await); }
+    if !level.addition[1].is_empty() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &mut crate::ssi::Vars::new()).await); }
     (resp.body, resp.cached) = (body, None);
 }
 
@@ -1543,14 +1608,15 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
     let (mut tried, mut tries, mut timed) = (vec![false; up.peers.len()], up.tries(), false);
     let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
     let next = |cond: &str, sent: bool| listed(cond) && !(sent && (streams || matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") && !listed("non_idempotent")));
-    let (mut out, headers, at, url) = loop {
+    let unbuffered = |head: &[(String, String)]| head.iter().rev().find(|h| h.0.eq_ignore_ascii_case("x-accel-buffering")).and_then(|h| match h.1.to_ascii_lowercase().as_str() { "yes" => Some(false), "no" => Some(true), _ => None }).unwrap_or(!level.fastcgi_buffering);
+    let (mut out, headers, at, url, streamed) = loop {
         let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
         let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr), up.held(i));
         tries -= 1;
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
         let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
         let mut s = match taken { Some(c) => c, None => match connect(&up.peers[i].addr, None, level).await { Ok(s) => Conn::new(Stream::Tcp(s), Instant::now()), Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); if next("error", false) { continue } return special(502) } } };
-        let (mut buf, mut out, mut chunk, mut caught) = (Vec::new(), Vec::new(), vec![0; 16384], false);
+        let (mut buf, mut out, mut chunk, mut caught, mut headed) = (Vec::new(), Vec::new(), vec![0; 16384], false, false);
         let read = async {
             tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req).await?;
             if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), client.as_deref_mut()) { stream_stdin(u, c, &mut s.stream, level.max_body).await? }
@@ -1563,6 +1629,8 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
                     buf.drain(..total);
                     if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
                 }
+                headed = crate::fastcgi::head(&out).is_some_and(|h| unbuffered(&h.0));
+                if headed { return Ok(false) }
                 let n = s.stream.read(&mut chunk).await?;
                 if n == 0 { return Ok(false) }
                 buf.extend_from_slice(&chunk[..n]);
@@ -1576,15 +1644,38 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
         if let Some(s) = again { if next(&format!("http_{s}"), true) { continue } return special(s) }
         let Some((headers, at)) = head else { if next("invalid_header", true) { continue } return special(502) };
+        if headed { break (out, headers, at, url, Some((s, buf))) }
         if level.fastcgi_keep_conn && matches!(ended, Ok(true)) && buf.is_empty() && r.method != "HEAD" { up.put(s, up.peers[i].addr.clone(), tag) }
-        break (out, headers, at, url);
+        break (out, headers, at, url, None);
     };
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
     // Content-Length is the body's own, sent once as for any answer.
     let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
     let (status, body) = (crate::fastcgi::status(&headers), out.split_off(at));
+    let upstream_addr = Some(url.trim_start_matches("fastcgi://").to_string());
+    if let Some((conn, buf)) = streamed {
+        let (mine, theirs) = tokio::io::duplex(65536);
+        tokio::task::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout));
+        let rest = Rest { conn: Conn::new(Stream::Pipe(theirs.into()), Instant::now()), answer: body, end: 0, length: None, chunked: false, rate: 0, started: Instant::now(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(4096), coder: None, to: None, store: None };
+        return Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, rest: Some(Box::new(rest)), unbuffered: true, upstream_addr, fastcgi: true, ..Response::default() };
+    }
     if let (Some(z), Some(valid)) = (zone, crate::cache::validity(&level.fastcgi_cache_valid, status)) { z.put((&key, &key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (crate::clock::seconds() + valid.as_secs() as i64, 0, 0), (Vec::new(), &r.headers)); }
-    Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, upstream_addr: Some(url.trim_start_matches("fastcgi://").to_string()), fastcgi: true, ..Response::default() }
+    Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, upstream_addr, fastcgi: true, ..Response::default() }
+}
+
+async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::DuplexStream, wait: Duration) {
+    let mut chunk = vec![0; 16384];
+    loop {
+        while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
+            if kind == crate::fastcgi::STDOUT && tokio::io::AsyncWriteExt::write_all(&mut to, &buf[content]).await.is_err() { return }
+            buf.drain(..total);
+            if kind == crate::fastcgi::END_REQUEST { return }
+        }
+        match tokio::time::timeout(wait, from.stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => return,
+        }
+    }
 }
 
 async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
@@ -1701,8 +1792,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let port = if level.port_in_redirect && local.port() != default { format!(":{}", local.port()) } else { String::new() };
         h.1 = format!("{scheme}://{host}{port}{}", h.1);
     }
-    let (adding, subbing) = (adds(level, &resp), subs(level, r, &resp));
-    if (adding || subbing.is_some()) && r.method != "HEAD" {
+    let (adding, subbing, including) = (adds(level, &resp), subs(level, r, &resp), ssis(level, &resp));
+    if (adding || subbing.is_some() || including) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
     }
@@ -1744,6 +1835,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     if let Some(m) = &subbing { sub_filter(level, r, &mut resp, m); }
     if adding { Box::pin(addition(server, level, r, &mut resp)).await; }
+    if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
     if !streams { finish(&mut resp, (level, r)).await; }
     if resp.generated && !level.server_tokens {
         resp.body = String::from_utf8_lossy(&resp.body).replace(&format!("<hr><center>{NAME}</center>"), "<hr><center>twinx</center>").into_bytes();
@@ -4227,6 +4319,37 @@ pub(crate) mod tests {
         assert_eq!(body("/p/x"), (false, "bodyA".to_string()));
         assert_eq!(body("/c.html"), (true, "body".to_string()));
         assert_eq!(body("/a.html"), (false, "BA".to_string()));
+    }
+
+    #[test]
+    fn ssi_includes_sets_and_echoes() {
+        let page = r#"<!--#include virtual="/i?a=1" set="x" -->[<!--#echo var="x" -->]<!--#set var="v" value="<b>" --><!--#echo var="v" --><!--#echo var="v" encoding="none" --><!--#echo var="no" --><!--#include virtual="/i" --><!--#bad -->"#;
+        let text = format!("http {{ server {{ location /s {{ ssi on; return 200 '{page}'; }} location /q {{ ssi on; ssi_silent_errors on; return 200 '<!--#echo -->q'; }} location /i {{ return 200 'i$arg_a'; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let body = |uri: &str| { let got = exchanged(&config.servers[0], uri); (got.contains("Content-Length"), got.split_once("\r\n\r\n").unwrap().1.to_string()) };
+        assert_eq!(body("/s.html"), (false, "[i1]&lt;b&gt;<b>(none)i[an error occurred while processing the directive]".to_string()));
+        assert_eq!(body("/s.txt"), (true, page.to_string()));
+        assert_eq!(body("/q.html"), (false, "q".to_string()));
+    }
+
+    #[test]
+    fn fastcgi_stdout_is_passed_on_until_the_request_ends() {
+        let mut records = Vec::new();
+        crate::fastcgi::record(crate::fastcgi::STDOUT, b"ab", &mut records);
+        crate::fastcgi::record(crate::fastcgi::STDERR, b"e", &mut records);
+        crate::fastcgi::record(crate::fastcgi::STDOUT, b"cd", &mut records);
+        crate::fastcgi::record(crate::fastcgi::END_REQUEST, &[0; 8], &mut records);
+        crate::fastcgi::record(crate::fastcgi::STDOUT, b"late", &mut records);
+        let got = crate::stream::block_on(async {
+            let (mut upstream, from) = tokio::io::duplex(1024);
+            let (to, mut out) = tokio::io::duplex(1024);
+            tokio::io::AsyncWriteExt::write_all(&mut upstream, &records[10..]).await.unwrap();
+            fastcgi_stdout(Conn::new(Stream::Pipe(from.into()), Instant::now()), records[..10].to_vec(), to, Duration::from_secs(1)).await;
+            let mut got = Vec::new();
+            out.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        assert_eq!(got, b"abcd");
     }
 
     #[test]
