@@ -6,7 +6,7 @@ pub const STDOUT: u8 = 6;
 pub const STDERR: u8 = 7;
 const RESPONDER: u8 = 1;
 
-fn record(kind: u8, content: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn record(kind: u8, content: &[u8], out: &mut Vec<u8>) {
     let pad = (8 - content.len() % 8) % 8;
     out.extend_from_slice(&[1, kind, 0, 1, (content.len() >> 8) as u8, content.len() as u8, pad as u8, 0]);
     out.extend_from_slice(content);

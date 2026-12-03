@@ -263,6 +263,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("autoindex", HSL, 1, 1, false),
     ("stub_status", SRV | LOC, 0, 1, false),
     ("empty_gif", LOC, 0, 0, false),
+    ("ssi", HSL | LIF, 1, 1, false),
+    ("ssi_types", HSL, 1, usize::MAX, false),
+    ("ssi_last_modified", HSL, 1, 1, false),
+    ("ssi_silent_errors", HSL, 1, 1, false),
+    ("fastcgi_buffering", HSL, 1, 1, false),
     ("autoindex_format", HSL, 1, 1, false),
     ("charset", HSL | LIF, 1, 1, false),
     ("source_charset", HSL | LIF, 1, 1, false),
@@ -604,6 +609,11 @@ pub struct Level {
     pub autoindex: bool,
     pub stub_status: bool,
     pub empty_gif: bool,
+    pub ssi: bool,
+    pub ssi_types: Vec<String>,
+    pub ssi_last_modified: bool,
+    pub ssi_silent_errors: bool,
+    pub fastcgi_buffering: bool,
     pub autoindex_format: crate::autoindex::Format,
     pub charset: Option<Template>,
     pub source_charset: Option<Template>,
@@ -1348,7 +1358,7 @@ impl Builder<'_> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -2014,6 +2024,11 @@ impl Builder<'_> {
                 "autoindex" => level.autoindex = flag(d).map_err(at)?,
                 "stub_status" => level.stub_status = true,
                 "empty_gif" => level.empty_gif = true,
+                "ssi" => level.ssi = flag(d).map_err(at)?,
+                "ssi_types" => level.ssi_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
+                "ssi_last_modified" => level.ssi_last_modified = flag(d).map_err(at)?,
+                "ssi_silent_errors" => level.ssi_silent_errors = flag(d).map_err(at)?,
+                "fastcgi_buffering" => level.fastcgi_buffering = flag(d).map_err(at)?,
                 "autoindex_format" => level.autoindex_format = crate::autoindex::Format::parse(&d.args[0]).map_err(at)?,
                 "charset" => level.charset = (d.args[0] != "off").then(|| Template::parse(&d.args[0])).transpose().map_err(at)?,
                 "source_charset" => level.source_charset = Some(Template::parse(&d.args[0]).map_err(at)?),
@@ -4654,9 +4669,9 @@ mod tests {
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { worker_aio_requests 32; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { perl a; } } } }");
+        let (built, notes) = analyzed("events { worker_aio_requests 32; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { rewrite_log on; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["worker_aio_requests", "hash", "rewrite_log", "ssi", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        assert_eq!(notes, ["worker_aio_requests", "hash", "rewrite_log", "rewrite_log", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
@@ -4741,7 +4756,7 @@ mod tests {
 
     #[test]
     fn analysis_keeps_what_it_skips_at_each_level() {
-        let text = "http {\nfastcgi_param A 1;\nserver {\nfastcgi_param B 2;\nfastcgi_param C 3 if_not_empty;\nfastcgi_index i.php;\nlocation /a {\nfastcgi_param D 4;\nif ($uri) { ssi on; }\n}\nlocation /b {\nlocation /b/c { }\n}\n}\n}\n";
+        let text = "http {\nfastcgi_param A 1;\nserver {\nfastcgi_param B 2;\nfastcgi_param C 3 if_not_empty;\nfastcgi_index i.php;\nlocation /a {\nfastcgi_param D 4;\nif ($uri) { rewrite_log on; }\n}\nlocation /b {\nlocation /b/c { }\n}\n}\n}\n";
         let config = analyzed(text).0.unwrap();
         let (s, a, b, c) = (&config.servers[0], &config.servers[0].locations[0].level, &config.servers[0].locations[1].level, &config.servers[0].locations[2].level);
         let at = |l: &Level, name: &str, inherited: bool| {
@@ -4763,7 +4778,7 @@ mod tests {
         assert_eq!(at(&http.servers[0].level, "fastcgi_param", true), ["fastcgi_param A 1 t.conf:1 http"]);
         // Inside if.
         let Some(Op::If(_, _, inner, _)) = a.script.first() else { panic!("{:?}", a.script) };
-        assert_eq!(at(inner, "ssi", false), ["ssi on t.conf:9 if"]);
+        assert_eq!(at(inner, "rewrite_log", false), ["rewrite_log on t.conf:9 if"]);
         assert_eq!(at(inner, "fastcgi_param", true), ["fastcgi_param D 4 t.conf:8 location"]);
         // Nothing is kept when serving.
         assert!(build_text("http { server { } }").unwrap().servers[0].level.skipped.is_empty());
@@ -4781,9 +4796,9 @@ mod tests {
         assert_eq!(refused("events { } http { server { location / { limit_except GET { msie_padding on; } } } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; msie_padding on; } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
         // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_types text/x;\nserver {\nlocation / {\nmsie_padding on;\n}\n}\n}");
+        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_value_length 256;\nserver {\nlocation / {\nmsie_padding on;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"ssi_types\" directive is not implemented by twinx", "t.conf:7: \"msie_padding\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"msie_padding\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { server { listen 1; proxy_timeout 1s; } }");
         assert!(built.is_ok(), "{built:?}");

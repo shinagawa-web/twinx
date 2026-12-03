@@ -1,0 +1,136 @@
+use std::collections::HashMap;
+
+pub const ERROR: &[u8] = b"[an error occurred while processing the directive]";
+
+#[derive(Debug, PartialEq)]
+pub enum Piece {
+    Text(Vec<u8>),
+    Command(String, Vec<(String, String)>),
+    Invalid,
+}
+
+pub type Vars = HashMap<String, Vec<u8>>;
+
+pub fn parse(body: &[u8]) -> Vec<Piece> {
+    let (mut pieces, mut text, mut at) = (Vec::new(), Vec::new(), 0);
+    while let Some(i) = find(&body[at..], b"<!--#") {
+        text.extend_from_slice(&body[at..at + i]);
+        let start = at + i + 5;
+        match command(&body[start..]) {
+            Some((piece, used)) => {
+                if !text.is_empty() { pieces.push(Piece::Text(std::mem::take(&mut text))) }
+                pieces.push(piece);
+                at = start + used;
+            }
+            None => match find(&body[start..], b"-->") {
+                Some(end) => {
+                    if !text.is_empty() { pieces.push(Piece::Text(std::mem::take(&mut text))) }
+                    pieces.push(Piece::Invalid);
+                    at = start + end + 3;
+                }
+                None => { text.extend_from_slice(&body[at + i..]); at = body.len() }
+            },
+        }
+    }
+    text.extend_from_slice(&body[at..]);
+    if !text.is_empty() { pieces.push(Piece::Text(text)) }
+    pieces
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn command(b: &[u8]) -> Option<(Piece, usize)> {
+    let word = |b: &[u8], from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'-').count();
+    let space = |b: &[u8], from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+    let end = word(b, 0);
+    if end == 0 || end > 32 { return None }
+    let name = String::from_utf8_lossy(&b[..end]).into_owned();
+    let (mut params, mut i) = (Vec::new(), end);
+    loop {
+        let after = space(b, i);
+        if b[after..].starts_with(b"-->") { return Some((Piece::Command(name, params), after + 3)) }
+        if after == i { return None }
+        let key_end = word(b, after);
+        if key_end == after || b.get(key_end) != Some(&b'=') { return None }
+        let quote = *b.get(key_end + 1).filter(|q| **q == b'"' || **q == b'\'')?;
+        let (mut value, mut j) = (Vec::new(), key_end + 2);
+        loop {
+            match *b.get(j)? {
+                c if c == quote => break,
+                b'\\' if b.get(j + 1) == Some(&quote) => { value.push(quote); j += 2 }
+                c => { value.push(c); j += 1 }
+            }
+        }
+        params.push((String::from_utf8_lossy(&b[after..key_end]).to_ascii_lowercase(), String::from_utf8_lossy(&value).into_owned()));
+        i = j + 1;
+    }
+}
+
+pub fn evaluate(s: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<u8>, ()> {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        match b[i] {
+            b'\\' if b.get(i + 1) == Some(&b'$') => { out.push(b'$'); i += 2 }
+            b'$' => {
+                let braced = b.get(i + 1) == Some(&b'{');
+                let from = i + 1 + braced as usize;
+                let to = from + b[from..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+                if to == from || braced && b.get(to) != Some(&b'}') { return Err(()) }
+                out.extend(lookup(&s[from..to]).unwrap_or_default());
+                i = to + braced as usize;
+            }
+            c => { out.push(c); i += 1 }
+        }
+    }
+    Ok(out)
+}
+
+pub fn encode(value: &[u8], encoding: &str) -> Option<Vec<u8>> {
+    match encoding {
+        "none" => Some(value.to_vec()),
+        "entity" => Some(value.iter().flat_map(|&c| match c {
+            b'<' => b"&lt;".to_vec(),
+            b'>' => b"&gt;".to_vec(),
+            b'&' => b"&amp;".to_vec(),
+            b'"' => b"&quot;".to_vec(),
+            c => vec![c],
+        }).collect()),
+        "url" => Some(value.iter().flat_map(|&c| if c.is_ascii_alphanumeric() || b"-._~/:@!$&'()*+,;=".contains(&c) { vec![c] } else { format!("%{c:02X}").into_bytes() }).collect()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commands_between_text() {
+        let pieces = parse(b"a<!--#include virtual=\"/x$y\" set='v' -->b<!--#echo var=\"v\"-->");
+        assert_eq!(pieces, [
+            Piece::Text(b"a".to_vec()),
+            Piece::Command("include".into(), vec![("virtual".into(), "/x$y".into()), ("set".into(), "v".into())]),
+            Piece::Text(b"b".to_vec()),
+            Piece::Command("echo".into(), vec![("var".into(), "v".into())]),
+        ]);
+    }
+
+    #[test]
+    fn bad_commands_are_invalid_and_unended_ones_text() {
+        assert_eq!(parse(b"<!--#echo var=v -->z"), [Piece::Invalid, Piece::Text(b"z".to_vec())]);
+        assert_eq!(parse(b"<!--#echo var=\"a"), [Piece::Text(b"<!--#echo var=\"a".to_vec())]);
+        assert_eq!(parse(b"<!--#echo var=\"a\\\"b\" -->"), [Piece::Command("echo".into(), vec![("var".into(), "a\"b".into())])]);
+    }
+
+    #[test]
+    fn evaluates_variables_and_encodes() {
+        let lookup = |n: &str| (n == "a").then(|| b"1".to_vec());
+        assert_eq!(evaluate("x$a${a}\\$a$b.", lookup).unwrap(), b"x11$a.");
+        assert!(evaluate("${a", lookup).is_err());
+        assert_eq!(encode(b"<a&\"b\">", "entity").unwrap(), b"&lt;a&amp;&quot;b&quot;&gt;");
+        assert_eq!(encode(b"a b", "url").unwrap(), b"a%20b");
+        assert!(encode(b"", "other").is_none());
+    }
+}

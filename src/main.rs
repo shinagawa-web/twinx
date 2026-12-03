@@ -14,6 +14,7 @@ mod geo;
 mod map;
 mod split;
 mod sub;
+mod ssi;
 mod limit;
 mod proxy_protocol;
 mod config;
