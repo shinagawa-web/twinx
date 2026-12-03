@@ -192,7 +192,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
             };
             crate::shm::count(Stat::Handled);
             if let Some(server) = config.mail.iter().find(|s| s.listen.contains(&addr)) {
-                tokio::task::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream)));
+                tokio::task::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
                 continue
             }
             let (config, fresh) = (config.clone(), Busy::new());

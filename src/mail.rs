@@ -67,6 +67,8 @@ pub struct Server {
     pub starttls: Starttls,
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub timeout: Duration,
+    pub proxy_timeout: Duration,
+    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
     replies: Replies,
 }
 
@@ -82,7 +84,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, timeout: Duration::from_secs(60), replies }
+        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), replies }
     }
 }
 
@@ -221,7 +223,14 @@ fn greeting(server: &Server) -> Vec<u8> {
 
 const BUFFER: usize = 4096;
 
-pub async fn serve(server: Arc<Server>, tcp: TcpStream) {
+fn info(server: &Server, text: &str) {
+    let line = format!("{} [info] {}#0: {text}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+    server.error_log.iter().filter(|l| l.1 <= 1).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
+}
+
+pub async fn serve(server: Arc<Server>, tcp: TcpStream, (peer, addr, number): (SocketAddr, SocketAddr, u64)) {
+    info(&server, &format!("*{number} client {peer} connected to {addr}"));
+    let state = |what: &str| info(&server, &format!("*{number} {what} while in auth state, client: {}, server: {addr}", peer.ip()));
     let mut stream = Stream::Tcp(tcp);
     let mut tls = false;
     if stream.write_all(&greeting(&server)).await.is_err() { return }
@@ -232,7 +241,9 @@ pub async fn serve(server: Arc<Server>, tcp: TcpStream) {
             let mut chunk = [0u8; BUFFER];
             match tokio::time::timeout(server.timeout, stream.read(&mut chunk)).await {
                 Ok(Ok(n @ 1..)) => buf.extend_from_slice(&chunk[..n]),
-                _ => return,
+                Ok(Ok(_)) => return state("client closed connection"),
+                Ok(Err(_)) => return,
+                Err(_) => return state("client timed out (110: Connection timed out)"),
             }
             continue
         };
