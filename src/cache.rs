@@ -108,6 +108,7 @@ pub fn variant(names: &[String], request: &[(String, String)]) -> String {
 pub struct Zone {
     dir: Option<std::path::PathBuf>,
     levels: Vec<usize>,
+    inactive: i64,
     entries: Mutex<HashMap<String, Entry>>,
     keys: Keys,
 }
@@ -120,6 +121,7 @@ struct Slot {
     held: bool,
     since: i64,
     refreshing: bool,
+    accessed: i64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -191,8 +193,16 @@ impl Refresh<'_> {
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Zone {
-    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64)) -> Result<Zone, String> {
-        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), entries: Mutex::default() })
+    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64) -> Result<Zone, String> {
+        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, entries: Mutex::default() })
+    }
+
+    /// Notes a use of the key, and whether it was used within inactive before: as nginx's
+    /// cache manager does, what is not used for that long is removed.
+    fn touched(&self, key: &str) -> bool {
+        let now = crate::clock::seconds();
+        // A key not seen yet, such as one read from the cache directory at start, counts as used now.
+        self.keys.with(key, |s| { let before = std::mem::replace(&mut s.accessed, now); before == 0 || now - before <= self.inactive })
     }
 
     fn file(&self, dir: &std::path::Path, key: &str) -> std::path::PathBuf {
@@ -204,6 +214,11 @@ impl Zone {
     }
 
     fn kept<'a>(&self, entries: &'a mut HashMap<String, Entry>, key: &str) -> Option<&'a Entry> {
+        if !self.touched(key) {
+            entries.remove(key);
+            if let Some(dir) = &self.dir { let _ = std::fs::remove_file(self.file(dir, key)); }
+            return None;
+        }
         let Some(dir) = &self.dir else { return entries.get(key) };
         let file = std::fs::File::open(self.file(dir, key)).ok();
         let stamp = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.len()));
@@ -262,6 +277,7 @@ impl Zone {
         let key = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { at } else { key };
         let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream, until, updating, error, vary, variant, stamp: None };
         self.save(key, &e);
+        self.touched(key);
         self.entries.lock().unwrap().insert(key.to_string(), e);
     }
 
@@ -328,7 +344,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
         }
     }
 
@@ -475,14 +491,14 @@ mod tests {
     fn kept_in_files() {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20)).unwrap();
+        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600).unwrap();
         let valid = (crate::clock::seconds() + 60, 5, 7);
         let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
         z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), b"body".to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])));
         z.put(("n", "n"), (404, None, Vec::new(), Vec::new()), (Some(3), Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")])), valid, (Vec::new(), &[]));
         z.renew("n", (valid.0 + 1, 0), None);
         std::fs::write(dir.join("junk"), b"x").unwrap();
-        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20)).unwrap();
+        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600).unwrap();
         let e = again.get("k").unwrap();
         assert_eq!((e.status, e.ctype.as_deref(), e.headers.clone(), (*e.body).clone(), e.updating, e.error), (200, Some("text/plain"), headers, b"body".to_vec(), 5, 7));
         assert_eq!(again.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
@@ -538,5 +554,17 @@ mod tests {
         assert!(z.stale("k").unwrap().erring() && !z.stale("k").unwrap().updating());
         assert!(z.stale("other").is_none());
         assert!(z.get("other").is_none());
+    }
+
+    #[test]
+    fn removed_when_inactive() {
+        let z = Zone::default();
+        let now = crate::clock::seconds();
+        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now + 3600, 0, 0), (Vec::new(), &[]));
+        z.keys.with("k", |s| s.accessed -= 600);
+        assert!(z.get("k").is_some());
+        z.keys.with("k", |s| s.accessed -= 601);
+        assert!(z.get("k").is_none());
+        assert!(z.stale("k").is_none());
     }
 }
