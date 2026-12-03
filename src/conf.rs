@@ -54,6 +54,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("protocol", MSRV, 1, 1, false),
     ("server_name", MSM, 1, 1, false),
     ("timeout", MSM, 1, 1, false),
+    ("proxy_timeout", MSM, 1, 1, false),
+    ("proxy_pass_error_message", MSM, 1, 1, false),
+    ("error_log", MSM, 1, usize::MAX, false),
     ("auth_http", MSM, 1, 1, false),
     ("imap_capabilities", MSM, 1, usize::MAX, false),
     ("pop3_capabilities", MSM, 1, usize::MAX, false),
@@ -910,11 +913,14 @@ struct MailLevel {
     starttls: Option<(crate::mail::Starttls, String)>,
     certificates: Vec<(PathBuf, String)>,
     keys: Vec<PathBuf>,
+    proxy_timeout: Duration,
+    pass_error_message: bool,
+    error_log: Option<Vec<(Arc<crate::log::Log>, usize)>>,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new() }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None }
     }
 }
 
@@ -1404,6 +1410,12 @@ impl Builder<'_> {
             let name = l.server_name.clone().unwrap_or_else(|| crate::vars::hostname().to_lowercase());
             let mut server = crate::mail::Server::new(listen, protocol, name, &caps, l.auth[i].unwrap_or_else(|| protocol.default_auth()));
             server.timeout = l.timeout;
+            server.proxy_timeout = l.proxy_timeout;
+            server.pass_error_message = l.pass_error_message;
+            if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
+                server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
+            }
+            server.error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             server.starttls = l.starttls.as_ref().map_or(Starttls::Off, |s| s.0);
             if let Some((_, at)) = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off) {
                 if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"starttls\" directive in {at}")) }
@@ -1422,7 +1434,7 @@ impl Builder<'_> {
 
     fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
         use crate::mail::{Protocol, Starttls};
-        let (mut caps_set, mut certs_set) = ([false; 3], [false; 2]);
+        let (mut caps_set, mut certs_set, mut logs_set) = ([false; 3], [false; 2], false);
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
@@ -1431,6 +1443,13 @@ impl Builder<'_> {
             match d.name.as_str() {
                 "server_name" => l.server_name = Some(d.args[0].clone()),
                 "timeout" => l.timeout = millis(&d.args[0]).map_err(at)?,
+                "proxy_timeout" => l.proxy_timeout = millis(&d.args[0]).map_err(at)?,
+                "proxy_pass_error_message" => l.pass_error_message = flag(d).map_err(at)?,
+                "error_log" => {
+                    let log = self.error_log(d)?;
+                    if !logs_set { l.error_log = Some(Vec::new()); logs_set = true; }
+                    l.error_log.get_or_insert_default().push(log);
+                }
                 "auth_http" => {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
                     let host = url.split('/').next().unwrap_or_default();
@@ -5162,6 +5181,8 @@ mod tests {
         assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
         let built = build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:8143; protocol imap; } }").unwrap();
         assert_eq!(built.mail.iter().map(|s| s.protocol).collect::<Vec<_>>(), [crate::mail::Protocol::Smtp, crate::mail::Protocol::Imap]);
+        let built = build_text("mail { auth_http 127.0.0.1:80; proxy_timeout 15s; server { listen 127.0.0.1:25; error_log stderr info; error_log stderr debug; } server { listen 127.0.0.1:110; proxy_timeout 1s; } }").unwrap();
+        assert_eq!(built.mail.iter().map(|s| (s.error_log.iter().map(|l| l.1).collect::<Vec<_>>(), s.proxy_timeout.as_secs())).collect::<Vec<_>>(), [(vec![1, 0], 15), (vec![], 1)]);
     }
 
     #[test]
