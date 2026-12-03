@@ -1371,7 +1371,7 @@ fn adds(level: &Level, resp: &Response) -> bool {
     resp.status == 200 && level.addition.iter().any(|u| !u.is_empty()) && typed(&level.addition_types, resp)
 }
 
-fn subs(level: &Level, r: &Request, resp: &Response) -> Option<crate::sub::Matches> {
+fn subs(level: &Level, r: &Request, resp: &Response) -> Option<Box<crate::sub::Matches>> {
     let empty = match (&resp.rest, &resp.file) {
         (Some(rest), _) => rest.length == Some(0),
         (_, Some(file)) => file.len == 0,
@@ -1379,7 +1379,7 @@ fn subs(level: &Level, r: &Request, resp: &Response) -> Option<crate::sub::Match
     };
     if level.sub_filter.is_empty() || empty || !typed(&level.sub_filter_types, resp) { return None; }
     let pattern = |(i, (m, _)): (usize, &(Template, Template))| Some((crate::vars::bytes(&m.render(r, &Sent::default())).to_ascii_lowercase(), i)).filter(|p| !p.0.is_empty());
-    crate::sub::Matches::new(level.sub_filter.iter().enumerate().filter_map(pattern).collect())
+    crate::sub::Matches::new(level.sub_filter.iter().enumerate().filter_map(pattern).collect()).map(Box::new)
 }
 
 fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: &crate::sub::Matches) {
