@@ -3,7 +3,8 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::conf::{Config, Server, ServerName};
+use crate::conf::{Config, Level, Server, ServerName};
+use crate::vars::{Part, Sent, Var};
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
 
@@ -13,6 +14,10 @@ a request goes to, one line each:
   server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...
   location FILE:LINE MATCH
 
+then one line for each response header that add_header adds:
+
+  header FILE:LINE WHEN[ unevaluated] NAME: VALUE
+
 ADDR is each address the server listens on, with default_server when it is the
 default server there. NAME is each server name; \"\" is the empty name. MATCH is
 the location's arguments as written, such as \"= /a\", \"^~ /b/\", \"~* \\.php$\" or
@@ -21,7 +26,22 @@ the location's arguments as written, such as \"= /a\", \"^~ /b/\", \"~* \\.php$\
 The server is chosen by the port of <URL> and by its host, or by a Host header
 given with -H. The address is the host of <URL> when it is an IP address a
 server listens on, else the wildcard address on that port, else the first
-address on that port.";
+address on that port.
+
+The headers are those of the location, or of the server when no location
+takes the request, as add_header and add_header_inherit give them, in the
+order they are added. FILE:LINE is the add_header directive. WHEN is
+\"always\" for add_header ... always, else
+\"status=200,201,204,206,301,302,303,304,307,308\": the header is added only
+when the response has one of these statuses, which explain does not know.
+VALUE is the value for this request; a header with an empty value is not
+added. When the value uses a variable known only once the response is made,
+such as $status, $upstream_* or $sent_http_*, or one that set, rewrite or
+other request processing gives, the line says \"unevaluated\" and VALUE is
+the value as written.";
+
+/// The statuses add_header without "always" adds its header to.
+const ADDED_FOR: &str = "status=200,201,204,206,301,302,303,304,307,308";
 
 /// The parts of a `twinx explain` command line after the configuration file.
 #[derive(Debug, PartialEq)]
@@ -75,12 +95,37 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     if !given_host { head += &format!("Host: {authority}\r\n") }
     ask.headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
     head += "\r\n";
-    let (server, location) = crate::http::route(config, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
+    let (server, location, r) = crate::http::route(config, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
     let location = location.map(|i| &server.locations[i]);
-    Ok(vec![
+    let mut lines = vec![
         server_line(server),
         location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" "))),
-    ])
+    ];
+    lines.extend(header_lines(location.map_or(&server.level, |l| &l.level), &r));
+    Ok(lines)
+}
+
+/// The lines of the headers add_header adds at `level`, with their values for `r`.
+fn header_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
+    level.add_header.iter().map(|(name, value, always, written)| {
+        let when = if *always { "always" } else { ADDED_FOR };
+        match value.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))) {
+            true => format!("header {} {when} unevaluated {name}: {}", written.at, written.value),
+            false => format!("header {} {when} {name}: {}", written.at, value.render(r, &Sent::default())),
+        }
+    }).collect()
+}
+
+/// Whether a variable's value is known only once the response is made, or is given by request
+/// processing that explain does not do, such as set and rewrite; a capture of the server name or
+/// of a regex location is known.
+fn later(v: &Var, r: &crate::vars::Request) -> bool {
+    if let Var::User(name) = v { return !r.shared.vars.lock().unwrap().iter().any(|v| v.0 == *name) }
+    matches!(v,
+        Var::Status | Var::BytesSent | Var::BodyBytesSent | Var::RequestCompletion | Var::GzipRatio | Var::LimitReq | Var::LimitConn | Var::LimitRate
+        | Var::UpstreamAddr | Var::UpstreamStatus | Var::UpstreamCacheStatus | Var::UpstreamTime(_) | Var::UpstreamBytes(_)
+        | Var::UpstreamHttp(_) | Var::UpstreamCookie(_) | Var::UpstreamTrailer(_) | Var::SentHttp(_) | Var::SentTrailer(_)
+        | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..))
 }
 
 fn server_line(s: &Server) -> String {
@@ -175,5 +220,41 @@ mod tests {
         assert_eq!(location_of(conf, "http://a:8080/o/a"), "location t:10 /o/");
         assert_eq!(location_of(conf, "http://a:8080/%70/./q//a"), "location t:7 /p/q/");
         assert_eq!(location_of("location = /x { }", "http://a:8080/y"), "location none");
+    }
+
+    fn headers_of(conf: &str, url: &str) -> Vec<String> {
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, &[])[2..].to_vec()
+    }
+
+    #[test]
+    fn says_the_headers_a_location_inherits_from_its_server() {
+        let conf = "add_header X-A a;\nadd_header X-B b;\nlocation / { }";
+        assert_eq!(headers_of(conf, "http://a:8080/"), [format!("header t:4 {ADDED_FOR} X-A: a"), format!("header t:5 {ADDED_FOR} X-B: b")]);
+        assert_eq!(headers_of("add_header X-A a;", "http://a:8080/"), [format!("header t:4 {ADDED_FOR} X-A: a")]);
+    }
+
+    #[test]
+    fn says_only_the_headers_of_a_location_with_its_own() {
+        let conf = "add_header X-A a;\nlocation / {\nadd_header X-C c;\n}\nlocation /m/ {\nadd_header_inherit merge;\nadd_header X-M m;\n}";
+        assert_eq!(headers_of(conf, "http://a:8080/"), [format!("header t:6 {ADDED_FOR} X-C: c")]);
+        assert_eq!(headers_of(conf, "http://a:8080/m/"), [format!("header t:4 {ADDED_FOR} X-A: a"), format!("header t:10 {ADDED_FOR} X-M: m")]);
+        assert_eq!(headers_of("add_header X-A a;\nlocation / { add_header_inherit off; }", "http://a:8080/"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn says_always_for_a_header_added_to_every_status() {
+        assert_eq!(headers_of("add_header X-A \"a b\" always;", "http://a:8080/"), ["header t:4 always X-A: a b"]);
+    }
+
+    #[test]
+    fn evaluates_a_value_with_the_request() {
+        let conf = "server_name s.example;\nlocation ~ ^/(?<p>\\w+)$ { add_header X-H \"$host $uri $server_name $p $arg_a\"; }";
+        assert_eq!(headers_of(conf, "http://A.example:8080/x?a=1"), [format!("header t:5 {ADDED_FOR} X-H: a.example /x s.example x 1")]);
+    }
+
+    #[test]
+    fn leaves_a_value_known_only_with_the_response_as_written() {
+        let conf = "add_header X-U \"$host:$upstream_status\" always;\nadd_header X-S $sent_http_etag;";
+        assert_eq!(headers_of(conf, "http://a:8080/"), ["header t:4 always unevaluated X-U: $host:$upstream_status".to_string(), format!("header t:5 {ADDED_FOR} unevaluated X-S: $sent_http_etag")]);
     }
 }

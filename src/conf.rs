@@ -337,6 +337,14 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
+/// An add_header or add_trailer directive's value as written and where it is, FILE:LINE, as
+/// `twinx explain` says them.
+#[derive(Debug, Clone)]
+pub struct Written {
+    pub value: String,
+    pub at: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Level {
     pub script: Vec<Op>,
@@ -348,8 +356,8 @@ pub struct Level {
     pub log_cache: Option<Arc<Cache>>,
     pub root: PathBuf,
     pub root_vars: Option<Template>,
-    pub add_header: Vec<(String, Template, bool)>,
-    pub add_trailer: Vec<(String, Template, bool)>,
+    pub add_header: Vec<(String, Template, bool, Written)>,
+    pub add_trailer: Vec<(String, Template, bool, Written)>,
     pub add_inherit: [Inherit; 2],
     pub error_page: Vec<ErrorPage>,
     pub index: Vec<Template>,
@@ -1144,7 +1152,7 @@ impl Builder<'_> {
     fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
         let mut logs: Option<Vec<Arc<AccessLog>>> = None;
         let mut errors: Option<Vec<(Arc<File>, usize)>> = None;
-        let (mut headers, mut trailers): (Option<Vec<(String, Template, bool)>>, Option<Vec<_>>) = (None, None);
+        let (mut headers, mut trailers): (Option<Vec<(String, Template, bool, Written)>>, Option<Vec<_>>) = (None, None);
         let mut pages: Option<Vec<ErrorPage>> = None;
         let mut certs: [Option<Vec<PathBuf>>; 2] = [None, None];
         let mut commands: Option<Vec<(String, String)>> = None;
@@ -1216,8 +1224,8 @@ impl Builder<'_> {
                 }
                 "open_log_file_cache" => level.log_cache = log_cache(&d.args).map_err(at)?,
                 "access_log" => logs.get_or_insert_default().extend(self.access_log(&d.args, &d.at).map_err(at)?),
-                "add_header" => headers.get_or_insert_default().push(add_header(&d.args).map_err(at)?),
-                "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args).map_err(at)?),
+                "add_header" => headers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
+                "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
                 "add_header_inherit" | "add_trailer_inherit" => {
                     const VALUES: [(&str, Inherit); 3] = [("on", Inherit::On), ("off", Inherit::Off), ("merge", Inherit::Merge)];
                     let value = VALUES.iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"{}\" directive, it must be \"on\", \"off\" or \"merge\"", d.args[0], d.name)))?.1;
@@ -2168,10 +2176,10 @@ fn inherited<T>(how: Inherit, around: Vec<T>, own: Option<Vec<T>>) -> Vec<T> {
     }
 }
 
-fn add_header(args: &[String]) -> Result<(String, Template, bool), String> {
+fn add_header(args: &[String], at: &str) -> Result<(String, Template, bool, Written), String> {
     if let Some(a) = args.get(2).filter(|a| *a != "always") { return Err(format!("invalid parameter \"{a}\"")); }
     let always = args.len() > 2;
-    Ok((args[0].clone(), Template::parse(&args[1])?, always))
+    Ok((args[0].clone(), Template::parse(&args[1])?, always, Written { value: args[1].clone(), at: at.to_string() }))
 }
 
 fn error_page(args: &[String]) -> Result<ErrorPage, String> {
