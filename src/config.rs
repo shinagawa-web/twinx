@@ -220,6 +220,11 @@ pub fn note(at: &str, what: String) {
     NOTES.with_borrow_mut(|n| if let Some(n) = n { n.push(Note { at: at.to_string(), what }) });
 }
 
+/// Whether reading the configuration for checking and explaining left out an include it could not read.
+pub fn unread_includes() -> bool {
+    NOTES.with_borrow(|n| n.iter().flatten().any(|n| n.what.starts_with("include \"") && n.what.contains("\" not read: ")))
+}
+
 fn include(name: &str, dir: &Path, at: &str) -> Result<Vec<Directive>, String> {
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
