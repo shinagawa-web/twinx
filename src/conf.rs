@@ -546,7 +546,8 @@ pub struct Level {
     pub ssl_certificate: Vec<PathBuf>,
     pub ssl_certificate_key: Vec<PathBuf>,
     pub ssl_certificate_compression: bool,
-    pub ssl_ciphers: Option<String>,
+    /// The list and where it is set.
+    pub ssl_ciphers: Option<(String, String)>,
     pub ssl_protocols: [bool; 2],
     pub ssl_prefer_server_ciphers: bool,
     pub ssl_reject_handshake: bool,
@@ -1321,7 +1322,7 @@ impl Builder<'_> {
                     if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {
                         self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", d.at));
                     }
-                    let options = d.args[1..].iter().any(|a| valued(a) || ["deferred", "bind", "reuseport"].contains(&a.as_str()));
+                    let options = d.args[1..].iter().any(|a| valued(a) || ["deferred", "bind", "reuseport", "multipath"].contains(&a.as_str()));
                     let default = d.args[1..].iter().any(|a| a == "default_server" || a == "default");
                     for a in &addrs {
                         if listens.contains(&(*a, quic)) { return Err(format!("a duplicate listen {a} in {}", d.at)); }
@@ -1338,6 +1339,19 @@ impl Builder<'_> {
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("backlog=")) {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
                         s.backlogs.extend(addrs.iter().map(|addr| (*addr, n)));
+                    }
+                    // twinx sets none of these socket options, but checks their values as nginx does.
+                    for a in &d.args[1..] {
+                        let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
+                        let ok = match name {
+                            "rcvbuf" | "sndbuf" => size(value).is_ok(),
+                            "fastopen" => atoi(value),
+                            "so_keepalive" => so_keepalive(value),
+                            _ => true,
+                        };
+                        if ok { continue }
+                        if name == "so_keepalive" { return Err(format!("invalid so_keepalive value: \"{value}\" in {}", d.at)); }
+                        return Err(format!("invalid {name} \"{a}\" in {}", d.at));
                     }
                     let mut ipv6only = true;
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("ipv6only=")) {
@@ -1371,7 +1385,16 @@ impl Builder<'_> {
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
-        let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.clone(), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
+        // nginx reads the list only for a server that does TLS; what twinx does not carry out is
+        // refused there, or only noted when checking.
+        if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
+            match crate::tls::ciphers(list) {
+                Err(e) if e.ends_with("is not implemented by twinx") && crate::config::analyzing() => crate::config::note(at, e),
+                Err(e) if e.ends_with("is not implemented by twinx") => return Err(format!("{e} in {at}")),
+                _ => {}
+            }
+        }
+        let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
         // nginx applies "ssl_conf_command" only to a server that does TLS, so a bad one elsewhere is never seen.
         let extra = match conf_commands(&l.ssl_conf_command, &mut options) {
             Err(_) if l.ssl_certificate.is_empty() && !l.ssl_reject_handshake => [Vec::new(), Vec::new()],
@@ -1520,7 +1543,7 @@ impl Builder<'_> {
                     certs[usize::from(key)].get_or_insert_default().push(if key && d.args[0].starts_with("store:") { PathBuf::from(&d.args[0]) } else { self.path(&d.args[0]) });
                 }
                 "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
-                "ssl_ciphers" => level.ssl_ciphers = Some(d.args[0].clone()),
+                "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_protocols" => level.ssl_protocols = protocols(&d.args).map_err(at)?,
                 "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
                 "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
@@ -2711,6 +2734,22 @@ fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
         if noted.insert(i) { crate::config::note(at[i], what.into()) }
     }
     Ok(())
+}
+
+/// Whether nginx's ngx_atoi takes the string: digits only, at least one, and no overflow.
+fn atoi(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
+}
+
+/// Whether nginx takes the value of `listen ... so_keepalive=`: "on", "off", or
+/// "idle:intvl:cnt", each part optional but not all of them empty or 0.
+fn so_keepalive(value: &str) -> bool {
+    if value == "on" || value == "off" { return true }
+    let mut parts = value.splitn(3, ':');
+    let (idle, intvl, cnt) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs()) };
+    let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok() } else { None };
+    matches!((time(idle), time(intvl), cnt), (Some(i), Some(v), Some(c)) if i > 0 || v > 0 || c > 0)
 }
 
 pub fn size(s: &str) -> Result<u64, String> {
