@@ -7505,17 +7505,25 @@ my @cases = (
 		'refused',
 );
 
+# twinx is measured with "twinx check", not -t; when it fails a case, the
+# first line of what it wrote is noted under the case.
+my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
+my $said;
+
 while (my ($name, $conf, $verdict) = splice @cases, 0, 3) {
-	is(check($t, $conf), $verdict, $name);
+	is(check($t, $conf), $verdict, $name)
+		or $twinx && note("twinx: " . ($said // "read to the end"));
 }
 
 ###############################################################################
 
-# whether -t accepts a configuration: "accepted" or "refused"
+# whether -t, or for twinx "twinx check", accepts a configuration:
+# "accepted" or "refused"
 
 sub check {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
+	$said = undef;
 
 	$t->write_file_expand('nginx.conf', "%%TEST_GLOBALS%%\ndaemon off;\n$conf\n");
 
@@ -7524,14 +7532,24 @@ sub check {
 
 	if ($pid == 0) {
 		open STDOUT, '>', '/dev/null';
-		open STDERR, '>', '/dev/null';
+		open STDERR, '>', $twinx ? "$d/check.err" : '/dev/null';
+		chdir $d;
+		exec($Test::Nginx::NGINX, 'check', "$d/nginx.conf") if $twinx;
 		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'nginx.conf', '-e', 'error.log',
 			'-t', '-q')
 			or POSIX::_exit(127);
 	}
 
 	for (1 .. 1000) {
-		return $? == 0 ? 'accepted' : 'refused' if waitpid($pid, WNOHANG) == $pid;
+		if (waitpid($pid, WNOHANG) == $pid) {
+			my $status = $?;
+			if ($twinx && $status != 0) {
+				($said) = split /\n/, $t->read_file('check.err');
+				$said //= 'exit status ' . ($status >> 8);
+				$said =~ s/\Q$d\E/<testdir>/g;
+			}
+			return $status == 0 ? 'accepted' : 'refused';
+		}
 		select undef, undef, undef, 0.01;
 	}
 
