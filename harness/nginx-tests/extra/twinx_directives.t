@@ -10813,6 +10813,33 @@ for my $verdict (qw/ accepted refused /) {
 	diag("$verdict: " . ($passed{$verdict} // 0) . " of " . ($total{$verdict} // 0));
 }
 
+# Test::Nginx's own checks at exit (no alerts) read the log of a server it
+# started: on twinx, start it once, on a plain configuration since the last
+# case's may be refused
+
+if ($twinx) {
+	$t->write_file_expand('nginx.conf', <<'END');
+
+%%TEST_GLOBALS%%
+
+daemon off;
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen       127.0.0.1:8080;
+        server_name  localhost;
+    }
+}
+
+END
+	eval { $t->run(); };
+}
+
 ###############################################################################
 
 # whether -t, or for twinx "twinx check", accepts a configuration:
