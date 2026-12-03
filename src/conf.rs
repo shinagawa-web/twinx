@@ -1136,7 +1136,7 @@ impl Builder<'_> {
                 "return" => level.script.push(ret(&d.args).map(|(code, text)| Op::Return(code, text)).map_err(at)?),
                 "rewrite" => level.script.push(rewrite(&d.args).map(Op::Rewrite).map_err(at)?),
                 "break" => level.script.push(Op::Break),
-                "set" => level.script.push(set(&d.args).map_err(at)?),
+                "set" => level.script.push(set(&d.args, &d.at).map_err(at)?),
                 "if" => {
                     ifs.push((level.script.len(), d));
                     level.script.push(condition(&d.args).map(|c| Op::If(c, Vec::new(), Arc::default())).map_err(at)?);
@@ -1423,11 +1423,15 @@ impl Builder<'_> {
                 "source_charset" => level.source_charset = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "override_charset" => level.override_charset = flag(d).map_err(at)?,
                 "charset_types" => level.charset_types = Some(d.args.iter().map(|t| t.to_ascii_lowercase()).collect()),
-                "charset_map" => { let map = crate::charset::map(&d.args, d.block.as_deref().unwrap_or_default(), &level.charset_maps).map_err(at)?; Arc::make_mut(&mut level.charset_maps).push(map); }
+                "charset_map" => match crate::charset::map(&d.args, d.block.as_deref().unwrap_or_default(), &level.charset_maps) {
+                    // What twinx does not implement is only noted when checking, and the rest is still read.
+                    Err(e) if crate::config::analyzing() && e.ends_with("is not implemented by twinx") => crate::config::note(&d.at, e),
+                    map => { let map = map.map_err(at)?; Arc::make_mut(&mut level.charset_maps).push(map); }
+                },
                 "auth_basic" => level.auth_basic = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
                 "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
-                "auth_request_set" => auth_sets.get_or_insert_default().push(set(&d.args).map_err(at)?),
+                "auth_request_set" => auth_sets.get_or_insert_default().push(set(&d.args, &d.at).map_err(at)?),
                 "limit_req" => { let l = limits.get_or_insert_default(); l.push(crate::limit::limit(&d.args, l, &self.limit_zones).map_err(at)?) }
                 "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
                 "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
@@ -1973,11 +1977,17 @@ fn flag(d: &Directive) -> Result<bool, String> {
     found.ok_or_else(|| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\""))
 }
 
-fn set(args: &[String]) -> Result<Op, String> {
+/// `at` is where it is, for the note when checking.
+fn set(args: &[String], at: &str) -> Result<Op, String> {
     let name = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
     if crate::vars::builtin(name) && !crate::vars::changeable(name) { return Err(format!("the duplicate \"{name}\" variable")); }
     // nginx accepts these, but rereads them when it proxies instead of keeping what "set" gave them.
-    if matches!(name, "proxy_host" | "proxy_port") && !crate::config::analyzing() { return Err(format!("\"set\" of the \"${name}\" variable is not implemented by twinx")); }
+    // Serving stops at it; checking notes it and reads on.
+    if matches!(name, "proxy_host" | "proxy_port") {
+        let what = format!("\"set\" of the \"${name}\" variable is not implemented by twinx");
+        if !crate::config::analyzing() { return Err(what); }
+        crate::config::note(at, what);
+    }
     Ok(Op::Set(name.to_string(), Template::parse(&args[1])?))
 }
 
@@ -3461,6 +3471,25 @@ mod tests {
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), "unknown directive \"perl_set\" in t.conf:1");
         assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), "unknown directive \"stream\" in t.conf:1");
+    }
+
+    #[test]
+    fn analysis_notes_what_a_directive_twinx_has_does_not_implement() {
+        // A charset_map to utf-8 is noted, and what follows is still read.
+        let text = "http {\ncharset_map koi8-r utf-8 { C0 D18E; }\ncharset_map koi8-r windows-1251 { C0 FE; }\nserver { listen 127.0.0.1:8080; }\n}\nstream { }\n";
+        let (built, notes) = analyzed(text);
+        assert_eq!(built.unwrap().servers.len(), 1);
+        // Skipped directives are noted first, as they are left out before the rest is read.
+        assert_eq!(notes, ["t.conf:6: \"stream\" is not implemented by twinx", "t.conf:2: \"charset_map\" to \"utf-8\" is not implemented by twinx"]);
+        // So is a "set" of $proxy_host or $proxy_port.
+        let (built, notes) = analyzed("http {\nserver {\nset $proxy_host x;\nlocation / { set $proxy_port 1; }\n}\n}");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["t.conf:3: \"set\" of the \"$proxy_host\" variable is not implemented by twinx", "t.conf:4: \"set\" of the \"$proxy_port\" variable is not implemented by twinx"]);
+        // What nginx refuses is still refused.
+        assert_eq!(analyzed("http { charset_map utf-8 koi8-r { } }").0.unwrap_err(), "\"charset_map\" with \"utf-8\" charset should be given in the second column in t.conf:1");
+        // Serving still stops at each.
+        assert_eq!(build_text("http { charset_map koi8-r utf-8 { C0 D18E; } }").unwrap_err(), "\"charset_map\" to \"utf-8\" is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("http { server { set $proxy_port 1; } }").unwrap_err(), "\"set\" of the \"$proxy_port\" variable is not implemented by twinx in t.conf:1");
     }
 
     #[test]
