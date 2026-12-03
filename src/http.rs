@@ -435,7 +435,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
-        let reading = if !reads_body(level, &server.level.script) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering || level.fastcgi.is_some() && !level.fastcgi_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering || level.fastcgi.is_some() && !level.fastcgi_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
         if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
@@ -1445,7 +1445,7 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
             Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
         }
         (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
-        (None, _, None) => upstream(level, r, prefix, client, || file(level, r, prefix)).await,
+        (None, _, None) => upstream(level, r, prefix, client, || dav(level, r, prefix).unwrap_or_else(|| file(level, r, prefix))).await,
     })
 }
 
@@ -2498,6 +2498,160 @@ fn os_path(name: &str) -> PathBuf {
 
 fn root(level: &Level, r: &Request) -> PathBuf {
     level.root_vars.as_ref().map_or_else(|| level.root.clone(), |t| PathBuf::from(t.render(r, &Sent::default())))
+}
+
+fn dav(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
+    let method = crate::dav::method(&r.method).filter(|m| level.dav_methods & m != 0)?;
+    let resp = match method { 1 => dav_put(level, r, prefix), 2 => dav_delete(level, r, prefix), 4 => dav_mkcol(level, r, prefix), _ => dav_copy(level, r, prefix, method == 16) };
+    Some(resp.unwrap_or_else(special))
+}
+
+fn dav_failed(level: &Level, r: &Request, (what, e): (String, std::io::Error), missing: u16) -> u16 {
+    let (status, severity) = crate::dav::status(&e, missing);
+    log_at(level, r, severity, &format!("{what} failed {}", os_error(&e)), "");
+    status
+}
+
+fn has_body(r: &Request) -> bool {
+    header(r, "content-length").is_some_and(|n| n.trim().parse::<u64>().is_ok_and(|n| n > 0)) || header(r, "transfer-encoding").is_some()
+}
+
+fn depth(level: &Level, r: &Request, default: u8) -> u8 {
+    match header(r, "depth") {
+        None => default,
+        Some("0") => 0,
+        Some("1") => 1,
+        Some("infinity") => 2,
+        Some(d) => { error_log(level, r, &format!("client sent invalid \"Depth\" header: \"{d}\"")); 3 }
+    }
+}
+
+fn created(r: &Request) -> Response {
+    Response { status: 201, headers: vec![("Location".to_string(), escape_uri(&r.uri))], ..Response::default() }
+}
+
+fn no_content() -> Response {
+    Response { status: 204, ..Response::default() }
+}
+
+fn dav_put(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> {
+    if r.uri.ends_with('/') { error_log(level, r, "cannot PUT to a collection"); return Err(409); }
+    if header(r, "content-range").is_some() { error_log(level, r, "PUT with range is unsupported"); return Err(501); }
+    let path = file_path(level, r, prefix);
+    let exists = std::fs::metadata(&path).ok();
+    if exists.as_ref().is_some_and(|m| m.is_dir()) { log_at(level, r, "error", &format!("\"{}\" could not be created (21: Is a directory)", path.display()), ""); return Err(409); }
+    let (mut file, temp) = crate::spool::open_new(&level.body_temp_path, &level.body_temp_levels).map_err(|e| { log_at(level, r, "crit", &e, ""); 500u16 })?;
+    let written = match &r.body_file { Some(from) => std::fs::File::open(from).and_then(|mut f| std::io::copy(&mut f, &mut file)).map(|_| ()), None => file.write_all(&r.body) };
+    drop(file);
+    let undo = |what: String, e: std::io::Error| { let _ = std::fs::remove_file(&temp); dav_failed(level, r, (what, e), 500) };
+    written.map_err(|e| undo(format!("write() \"{}\"", temp.display()), e))?;
+    crate::dav::chmod(&temp, level.dav_access).map_err(|e| undo(format!("chmod() \"{}\"", temp.display()), e))?;
+    if let Some(time) = header(r, "date").and_then(expires::http_time) { let _ = crate::dav::set_mtime(&temp, time); }
+    crate::dav::rename(&temp, &path, level.dav_access, level.create_full_put_path).map_err(|(what, e)| undo(what, e))?;
+    Ok(if exists.is_some() { no_content() } else { created(r) })
+}
+
+fn dav_delete(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> {
+    if has_body(r) { error_log(level, r, "DELETE with body is unsupported"); return Err(415); }
+    if level.min_delete_depth > 0 {
+        let deep = r.uri.char_indices().filter(|c| c.1 == '/').enumerate().any(|(d, (i, _))| d + 1 >= level.min_delete_depth && i + 1 < r.uri.len());
+        if !deep { error_log(level, r, &format!("insufficient URI depth:{} to DELETE", r.uri.matches('/').count())); return Err(409); }
+    }
+    let path = file_path(level, r, prefix);
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        let missing = if e.raw_os_error() == Some(libc::ENOTDIR) { 409 } else { 404 };
+        dav_failed(level, r, (format!("lstat() \"{}\"", path.display()), e), missing)
+    })?;
+    let failed = |what: &str, p: &std::path::Path, e| dav_failed(level, r, (format!("{what}() \"{}\"", p.display()), e), 404);
+    if meta.is_dir() {
+        if !r.uri.ends_with('/') { log_at(level, r, "error", &format!("DELETE \"{}\" failed (21: Is a directory)", path.display()), ""); return Err(409); }
+        if depth(level, r, 2) != 2 { error_log(level, r, "\"Depth\" header must be infinity"); return Err(400); }
+        crate::dav::delete_tree(&path, &mut |what, e| { dav_failed(level, r, (what, e), 0); }).map_err(|e| failed("rmdir", &path, e))?;
+    } else {
+        if ![0, 2].contains(&depth(level, r, 0)) { error_log(level, r, "\"Depth\" header must be 0 or infinity"); return Err(400); }
+        std::fs::remove_file(&path).map_err(|e| failed("unlink", &path, e))?;
+    }
+    Ok(no_content())
+}
+
+fn dav_mkcol(level: &Level, r: &Request, prefix: &str) -> Result<Response, u16> {
+    if has_body(r) { error_log(level, r, "MKCOL with body is unsupported"); return Err(415); }
+    if !r.uri.ends_with('/') { error_log(level, r, "MKCOL can create a collection only"); return Err(409); }
+    let path = file_path(level, r, prefix);
+    let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), crate::dav::dir_access(level.dav_access)).create(&path);
+    made.map_err(|e| dav_failed(level, r, (format!("mkdir() \"{}\"", path.display()), e), 409))?;
+    Ok(created(r))
+}
+
+fn dav_copy(level: &Level, r: &Request, prefix: &str, moving: bool) -> Result<Response, u16> {
+    if has_body(r) { error_log(level, r, "COPY and MOVE with body are unsupported"); return Err(415); }
+    let Some(dest) = header(r, "destination") else { error_log(level, r, "client sent no \"Destination\" header"); return Err(400) };
+    let invalid = || { error_log(level, r, &format!("client sent invalid \"Destination\" header: \"{dest}\"")); 400u16 };
+    let duri = if dest.starts_with('/') { dest } else {
+        let Some(host) = r.host.as_deref().filter(|h| !h.is_empty()) else { error_log(level, r, "client sent no \"Host\" header"); return Err(400) };
+        let rest = dest.strip_prefix(if r.ssl.is_some() { "https://" } else { "http://" }).ok_or_else(invalid)?;
+        if !rest.as_bytes().starts_with(host.as_bytes()) {
+            error_log(level, r, &format!("\"Destination\" URI \"{dest}\" is handled by different repository than the source URI"));
+            return Err(400);
+        }
+        &rest[rest[host.len()..].find('/').ok_or_else(invalid)? + host.len()..]
+    };
+    let (duri, _) = unsafe_uri(duri).ok_or_else(invalid)?;
+    if r.uri.ends_with('/') != dest.ends_with('/') {
+        error_log(level, r, &format!("both URI \"{}\" and \"Destination\" URI \"{dest}\" should be either collections or non-collections", r.uri));
+        return Err(409);
+    }
+    if level.alias.is_some() && level.alias_vars.is_none() && !duri.starts_with(&r.uri[..prefix.len().min(r.uri.len())]) {
+        error_log(level, r, &format!("\"Destination\" URI \"{dest}\" must be within location prefix when using \"alias\""));
+        return Err(400);
+    }
+    match depth(level, r, 2) {
+        2 => {}
+        0 if !moving => {}
+        _ => { error_log(level, r, if moving { "\"Depth\" header must be infinity" } else { "\"Depth\" header must be 0 or infinity" }); return Err(400) }
+    }
+    let mut overwrite = match header(r, "overwrite") {
+        None | Some("T" | "t") => true,
+        Some("F" | "f") => false,
+        Some(o) => { error_log(level, r, &format!("client sent invalid \"Overwrite\" header: \"{o}\"")); return Err(400) }
+    };
+    let path = file_path(level, r, prefix);
+    let to = file_path(level, &Request { uri: duri, ..r.clone() }, prefix);
+    let slash = to.as_os_str().as_encoded_bytes().ends_with(b"/");
+    let to = if slash { std::path::PathBuf::from(to.to_string_lossy().trim_end_matches('/')) } else { to };
+    let lstat = |p: &std::path::Path| std::fs::symlink_metadata(p).map_err(|e| (format!("lstat() \"{}\"", p.display()), e));
+    let dir = match lstat(&to) {
+        Err((_, e)) if e.raw_os_error() == Some(libc::ENOENT) => { overwrite = false; false }
+        Err(failed) => return Err(dav_failed(level, r, failed, 404)),
+        Ok(meta) => {
+            if meta.is_dir() && !slash {
+                error_log(level, r, &format!("\"{}\" could not be {}ed to collection \"{dest}\"", r.uri, r.method));
+                return Err(409);
+            }
+            if !overwrite { log_at(level, r, "error", &format!("\"{}\" could not be created (17: File exists)", to.display()), ""); return Err(412); }
+            meta.is_dir()
+        }
+    };
+    let meta = lstat(&path).map_err(|failed| dav_failed(level, r, failed, 404))?;
+    if meta.is_dir() {
+        if !r.uri.ends_with('/') { error_log(level, r, &format!("\"{}\" is collection", r.uri)); return Err(400); }
+        if overwrite {
+            let deleted = if dir { crate::dav::delete_tree(&to, &mut |what, e| { dav_failed(level, r, (what, e), 0); }) } else { std::fs::remove_file(&to) };
+            deleted.map_err(|e| dav_failed(level, r, (format!("delete \"{}\"", to.display()), e), 404))?;
+        }
+        let path = std::path::PathBuf::from(path.to_string_lossy().trim_end_matches('/'));
+        if moving && std::fs::rename(&path, &to).is_ok() { return Ok(Response { status: 201, ..Response::default() }); }
+        let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), std::os::unix::fs::MetadataExt::mode(&meta) & 0o7777).create(&to);
+        made.map_err(|e| dav_failed(level, r, (format!("mkdir() \"{}\"", to.display()), e), 404))?;
+        crate::dav::copy_tree(&path, &to, &mut |what, e| { dav_failed(level, r, (what, e), 0); }).map_err(|_| 500u16)?;
+        if moving { crate::dav::delete_tree(&path, &mut |what, e| { dav_failed(level, r, (what, e), 0); }).map_err(|e| dav_failed(level, r, (format!("rmdir() \"{}\"", path.display()), e), 404))?; }
+        return Ok(Response { status: 201, ..Response::default() });
+    }
+    let done = if moving { crate::dav::rename(&path, &to, level.dav_access, true) } else {
+        crate::dav::copy_file(&path, &to, std::os::unix::fs::MetadataExt::mode(&meta) & 0o7777, std::os::unix::fs::MetadataExt::mtime(&meta))
+    };
+    done.map_err(|failed| { dav_failed(level, r, failed, 500); 500u16 })?;
+    Ok(no_content())
 }
 
 fn file(level: &Level, r: &Request, prefix: &str) -> Response {
