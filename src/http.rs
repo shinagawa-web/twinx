@@ -4236,6 +4236,46 @@ pub(crate) mod tests {
         assert!(built("http { sub_filter_once on; sub_filter_once on; }").is_some());
     }
 
+    #[test]
+    fn dav_puts_moves_copies_and_deletes() {
+        let dir = std::env::temp_dir().join(format!("twinx-dav-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("http {{ server {{ root {0}; client_body_temp_path {0}; location / {{ dav_methods PUT DELETE MKCOL COPY MOVE; dav_access group:rw; }} location /m/ {{ dav_methods off; }} }} }}", dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let send = |head: &str, body: &[u8]| -> String {
+            block_on(async {
+                let (mut stream, mut out) = pair().await;
+                let (_, mut r) = request(&format!("{head}\n\n"));
+                r.body = body.to_vec();
+                let s = &config.servers[0];
+                exchange(&mut stream, s, &r, Ok(()), location(s, &r.uri), "127.0.0.1:8080".parse().unwrap(), &[]).await;
+                drop(stream);
+                let mut got = Vec::new();
+                out.read_to_end(&mut got).await.unwrap();
+                String::from_utf8_lossy(&got).split("\r\n").next().unwrap().to_string()
+            })
+        };
+        assert_eq!(send("PUT /a%20b HTTP/1.0", b"x"), "HTTP/1.1 201 Created");
+        assert_eq!(std::os::unix::fs::MetadataExt::mode(&std::fs::metadata(dir.join("a b")).unwrap()) & 0o777, 0o660);
+        assert_eq!(send("PUT /a%20b HTTP/1.0", b"yz"), "HTTP/1.1 204 No Content");
+        assert_eq!(send("PUT /d/ HTTP/1.0", b""), "HTTP/1.1 409 Conflict");
+        assert_eq!(send("MKCOL /d/ HTTP/1.0", b""), "HTTP/1.1 201 Created");
+        assert_eq!(send("MKCOL /d/ HTTP/1.0", b""), "HTTP/1.1 405 Not Allowed");
+        assert_eq!(send("COPY /a%20b HTTP/1.0\nDestination: /d/c", b""), "HTTP/1.1 204 No Content");
+        assert_eq!(send("COPY /a%20b HTTP/1.0\nDestination: /d/c\nOverwrite: F", b""), "HTTP/1.1 412 Precondition Failed");
+        assert_eq!(send("COPY /a%20b HTTP/1.0\nDestination: http://elsewhere/c\nHost: here", b""), "HTTP/1.1 400 Bad Request");
+        assert_eq!(send("MOVE /d/ HTTP/1.0\nDestination: /e/", b""), "HTTP/1.1 201 Created");
+        assert_eq!(std::fs::read_to_string(dir.join("e/c")).unwrap(), "yz");
+        assert_eq!(send("DELETE /e HTTP/1.0", b""), "HTTP/1.1 409 Conflict");
+        assert_eq!(send("DELETE /e/ HTTP/1.0\nDepth: 0", b""), "HTTP/1.1 400 Bad Request");
+        assert_eq!(send("DELETE /e/ HTTP/1.0\nContent-Length: 1", b""), "HTTP/1.1 415 Unsupported Media Type");
+        assert_eq!(send("DELETE /e/ HTTP/1.0", b""), "HTTP/1.1 204 No Content");
+        assert_eq!(send("DELETE /m/x HTTP/1.0", b""), "HTTP/1.1 405 Not Allowed");
+        assert!(!dir.join("e").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     async fn pair() -> (Stream, tokio::net::TcpStream) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let other = tokio::net::TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
