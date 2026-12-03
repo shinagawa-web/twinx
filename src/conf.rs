@@ -798,6 +798,9 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
             // Only a block nginx reads directives in: one from a third-party module may hold data.
             if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
                 check_unread(inner, Some(inner_ctx))?;
+                if inner_ctx == Context::Stream {
+                    check_stream_variables(inner)?;
+                }
             }
             continue;
         }
@@ -840,6 +843,125 @@ fn check_unread(block: &[Directive], ctx: Option<Context>) -> Result<(), String>
         }
     }
     Ok(())
+}
+
+/// Refuses a variable that a stream block uses and nginx 1.30.6 does not know there, as
+/// ngx_stream_variables_init_vars refuses it once the block is read: one is known if nginx has it
+/// in stream (crate::vars::nginx_has) or if the block defines it, anywhere in it, with set, map,
+/// geo, split_clients or a named capture of a regex, as these are registered while the block is
+/// parsed. Only the arguments nginx compiles for variables are looked at; one a directive takes as
+/// a plain string is left alone.
+fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
+    let mut defined = Vec::new();
+    stream_defined(block, &mut defined);
+    let mut used = Vec::new();
+    stream_used(block, &mut used);
+    for (name, at) in used {
+        let lower = name.to_ascii_lowercase();
+        if !crate::vars::nginx_has(&lower, "stream") && !defined.contains(&lower) {
+            return Err(format!("unknown \"{name}\" variable in {at}"));
+        }
+    }
+    Ok(())
+}
+
+/// The variables a stream block defines: with set, map, geo and split_clients, and by the named
+/// captures of a regex in a map entry or in server_name.
+fn stream_defined(block: &[Directive], out: &mut Vec<String>) {
+    for d in block {
+        let var = match (d.name.as_str(), d.args.len()) {
+            ("set", 2) | ("geo", 1) => d.args.first(),
+            ("map" | "split_clients" | "geo", 2) => d.args.get(1),
+            _ => None,
+        };
+        if let Some(v) = var.and_then(|v| v.strip_prefix('$')) {
+            out.push(v.to_ascii_lowercase());
+        }
+        let regexes: Vec<&str> = match d.name.as_str() {
+            "map" => d.block.iter().flatten().map(|e| e.name.as_str()).collect(),
+            "server_name" => d.args.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for r in regexes.into_iter().filter_map(|r| r.strip_prefix('~')) {
+            named_captures(r, out);
+        }
+        if !DATA_BLOCKS.contains(&d.name.as_str()) {
+            if let Some(inner) = &d.block { stream_defined(inner, out); }
+        }
+    }
+}
+
+/// The names of the named captures of a PCRE regex: (?<name>...), (?'name'...) and (?P<name>...).
+fn named_captures(regex: &str, out: &mut Vec<String>) {
+    let b = regex.as_bytes();
+    for i in 0..b.len() {
+        if b[i] != b'(' || b.get(i + 1) != Some(&b'?') { continue; }
+        let mut j = i + 2;
+        if b.get(j) == Some(&b'P') { j += 1; }
+        let close = match b.get(j) { Some(b'<') => b'>', Some(b'\'') => b'\'', _ => continue };
+        let start = j + 1;
+        let len = b[start..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+        if len > 0 && b.get(start + len) == Some(&close) {
+            out.push(regex[start..start + len].to_ascii_lowercase());
+        }
+    }
+}
+
+/// The variables a stream block uses, with where, in the arguments that nginx 1.30.6 compiles
+/// for variables: the complex values of set, map (its source and the values of its entries),
+/// split_clients, return, pass, limit_conn_zone, hash, proxy_pass, proxy_bind, the proxy_ and
+/// ssl_ certificates, proxy_ssl_name and the proxy rates; the source of geo; the path and the
+/// if= condition of access_log; and the format of log_format.
+fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
+    for d in block {
+        let a = &d.args;
+        let args: Vec<&str> = match d.name.as_str() {
+            "set" => a.get(1).into_iter().map(String::as_str).collect(),
+            "map" | "split_clients" | "return" | "pass" | "limit_conn_zone" | "hash" | "proxy_pass" | "ssl_certificate"
+            | "ssl_certificate_key" | "proxy_ssl_certificate" | "proxy_ssl_certificate_key" | "proxy_ssl_name"
+            | "proxy_upload_rate" | "proxy_download_rate" => a.first().into_iter().map(String::as_str).collect(),
+            "proxy_bind" => a.first().filter(|v| *v != "off").into_iter().map(String::as_str).collect(),
+            "geo" if a.len() == 2 => {
+                // The source is a variable name after "$", as ngx_stream_geo_block takes it.
+                if let Some(name) = a[0].strip_prefix('$') { out.push((name, &d.at)); }
+                Vec::new()
+            }
+            "access_log" if a.first().is_some_and(|p| p != "off") => {
+                let cond = a.iter().skip(2).filter_map(|v| v.strip_prefix("if="));
+                std::iter::once(a[0].as_str()).chain(cond).collect()
+            }
+            "log_format" => a.iter().skip(1).filter(|v| !v.starts_with("escape=")).map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for arg in args { script_variables(arg, &d.at, out); }
+        match (d.name.as_str(), &d.block) {
+            ("map", Some(entries)) => {
+                for e in entries.iter().filter(|e| !matches!(e.name.as_str(), "hostnames" | "volatile" | "include")) {
+                    if let Some(v) = e.args.first() { script_variables(v, &e.at, out); }
+                }
+            }
+            (name, Some(inner)) if !DATA_BLOCKS.contains(&name) => stream_used(inner, out),
+            _ => {}
+        }
+    }
+}
+
+/// The variable names in a value, as ngx_stream_script_compile reads them: "$" and then a name of
+/// letters, digits and "_", or one in braces; "$1" to "$9" are captures, not variables.
+fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a str)>) {
+    let b = value.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'$' { i += 1; continue; }
+        i += 1;
+        if b.get(i).is_some_and(|c| (b'1'..=b'9').contains(c)) { i += 1; continue; }
+        let bracket = b.get(i) == Some(&b'{');
+        if bracket { i += 1; }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+        if i > start { out.push((&value[start..i], at)); }
+        if bracket && b.get(i) == Some(&b'}') { i += 1; }
+    }
 }
 
 /// Where the directives in the block of `name` are, for a block at `ctx`, as nginx 1.30.6 sets
@@ -3594,6 +3716,22 @@ mod tests {
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn analysis_checks_the_variables_stream_uses() {
+        let read = |text: &str| analyzed(text).0.map(|_| ());
+        // Those nginx has in stream, and those stream defines anywhere in it, are known.
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn \"$remote_addr ${ssl_preread_server_name}\";\n}\n}"), Ok(()));
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_pass $m;\n}\nmap $remote_addr $m { default 127.0.0.1:1; }\n}"), Ok(()));
+        assert_eq!(read("events { }\nstream {\nmap $remote_addr $n { ~(?<oct>\\d+) $oct; }\nserver {\nlisten 1;\nset $s $n;\nreturn \"$s$1\";\n}\n}"), Ok(()));
+        // An http-only variable and an unknown one are refused, as nginx refuses them.
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn $request_uri;\n}\n}"), Err("unknown \"request_uri\" variable in t.conf:5".into()));
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn ${nope}x;\n}\n}"), Err("unknown \"nope\" variable in t.conf:5".into()));
+        assert_eq!(read("events { }\nstream {\nmap $nope $m { default 1; }\n}"), Err("unknown \"nope\" variable in t.conf:3".into()));
+        // A directive that takes a plain string is left alone, and mail has no variables.
+        assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_ssl_ciphers $nope;\n}\n}"), Ok(()));
+        assert_eq!(read("events { }\nmail {\nserver {\nlisten 1;\nprotocol smtp;\nauth_http_header X-V $nope;\n}\n}"), Ok(()));
     }
 
     #[test]
