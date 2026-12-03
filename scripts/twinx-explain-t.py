@@ -18,7 +18,9 @@ cases are not: their configurations are written as they are, every location
 returns 200, and the column is the set of "X-*" headers in the answer (nginx's
 own headers are left out) against the "header" lines of "twinx explain". The
 upstream URI cases proxy to a recording server on port 8082 that answers with
-the URI of the request line it got, against the "uri" line. A value twinx
+the URI of the request line it got, against the "uri" line. The proxy headers
+cases proxy to one that answers with the X-A, X-B and Host headers it got, as
+"X-A=...|X-B=...|Host=...", against the "proxy_header" lines. A value twinx
 marks "unevaluated" is a miss.
 
 COLUMNS lists the columns. Adding one (FastCGI) means naming it there, giving
@@ -34,7 +36,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_explain.t"
 
-COLUMNS = ["server", "location", "headers", "uri"]
+COLUMNS = ["server", "location", "headers", "uri", "proxy_headers"]
 
 # Lines that open a server or a location; each gets the next tag.
 OPENS = re.compile(r"^\s*(server|location)\b.*\{\s*$")
@@ -211,6 +213,54 @@ PROXY = r"""
     }
 """
 
+PROXY_HEADERS = r"""
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+"""
+
 
 def sl(name, conf, port, host, uri, server, location):
     return (name, conf, port, host, uri, {"server": server, "location": location})
@@ -222,6 +272,10 @@ def hd(name, uri, host, headers):
 
 def up(name, uri, upstream_uri):
     return (name, PROXY, 8080, "a.example", uri, {"uri": upstream_uri})
+
+
+def ph(name, uri, host, sent):
+    return (name, PROXY_HEADERS, 8080, host, uri, {"proxy_headers": sent})
 
 
 # Each: a name, a configuration, the port (8080 or 8081), the Host header, the
@@ -275,6 +329,15 @@ CASES = [sl(*c) for c in [
     up("uri: variable", "/var/a", "/w/var/a"),
     up("uri: argument variable", "/arg/?p=z", "/a/z"),
     up("uri: regex capture", "/re/a/b", "/cap/a/b"),
+] + [
+    # %%PORT_N%% in an expected value is the port the test gives N.
+    ph("proxy_headers: default Host, from http", "/default/", "a.example", "X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%"),
+    ph("proxy_headers: Host $host, location's own drop http's", "/host/", "a.example", "X-A=|X-B=|Host=a.example"),
+    ph("proxy_headers: variables", "/own/x?a=1", "a.example", "X-A=|X-B=/own/x 1|Host=127.0.0.1:%%PORT_8082%%"),
+    ph("proxy_headers: empty value", "/empty/", "a.example", "X-A=|X-B=b|Host=127.0.0.1:%%PORT_8082%%"),
+    ph("proxy_headers: upstream name as Host", "/name/", "a.example", "X-A=http|X-B=|Host=u"),
+    ph("proxy_headers: $proxy_host", "/proxy_host/", "a.example", "X-A=|X-B=u|Host=u"),
+    ph("proxy_headers: server's own drop http's", "/", "b.example", "X-A=|X-B=server|Host=127.0.0.1:%%PORT_8082%%"),
 ]
 
 
@@ -366,9 +429,10 @@ for my $case (@cases) {
 		%got = nginx_answer($port, $host, $uri);
 	}
 	for my $c (grep { exists $expected->{$_} } @columns) {
+		(my $want = $expected->{$c}) =~ s/%%PORT_(\d+)%%/port($1)/ge;
 		$all{$c}++;
 		$unevaluated{$c}++ if $got{$c} eq 'unevaluated';
-		$right{$c}++ if is($got{$c}, $expected->{$c}, "$c, $name");
+		$right{$c}++ if is($got{$c}, $want, "$c, $name");
 	}
 }
 
@@ -419,6 +483,7 @@ EOF
 		location => $body =~ /^(l\d+)$/ ? $1 : 'none',
 		headers => join('; ', sort @headers),
 		uri => $body =~ m!^(/.*)$!s ? $1 : 'none',
+		proxy_headers => $body =~ /^(X-A=.*)$/s ? $1 : 'none',
 	);
 }
 
@@ -446,8 +511,25 @@ sub twinx_explain {
 			: join('; ', sort @headers);
 		$got{uri} = $out =~ /^uri \S+ (.*)$/m
 			? ($1 =~ /^unevaluated\b/ ? 'unevaluated' : $1) : 'none';
+		$got{proxy_headers} = proxy_headers($out);
 	}
 	return %got;
+}
+
+# The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the
+# recording server answers them; the request sends no other header than Host,
+# which is not passed on
+
+sub proxy_headers {
+	my ($out) = @_;
+	return 'none' unless $out =~ /^proxy_header /m;
+	my @sent;
+	for my $n (qw/X-A X-B Host/) {
+		my ($u, $v) = $out =~ /^proxy_header \S+ (unevaluated )?\Q$n\E: (.*)$/mi;
+		return 'unevaluated' if $u;
+		push @sent, "$n=" . ($v // '');
+	}
+	return join('|', @sent);
 }
 
 ###############################################################################

@@ -29,7 +29,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my @columns = qw/server location headers uri/;
+my @columns = qw/server location headers uri proxy_headers/;
 
 # each: a name, the port, the Host header, the URI, the expected value of
 # each column, and the http block's contents
@@ -1758,6 +1758,342 @@ END
         }
     }
 END
+	['proxy_headers: default Host, from http', '8080', 'a.example', '/default/', {proxy_headers => 'X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
+	['proxy_headers: Host $host, location\'s own drop http\'s', '8080', 'a.example', '/host/', {proxy_headers => 'X-A=|X-B=|Host=a.example'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
+	['proxy_headers: variables', '8080', 'a.example', '/own/x?a=1', {proxy_headers => 'X-A=|X-B=/own/x 1|Host=127.0.0.1:%%PORT_8082%%'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
+	['proxy_headers: empty value', '8080', 'a.example', '/empty/', {proxy_headers => 'X-A=|X-B=b|Host=127.0.0.1:%%PORT_8082%%'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
+	['proxy_headers: upstream name as Host', '8080', 'a.example', '/name/', {proxy_headers => 'X-A=http|X-B=|Host=u'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
+	['proxy_headers: $proxy_host', '8080', 'a.example', '/proxy_host/', {proxy_headers => 'X-A=|X-B=u|Host=u'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
+	['proxy_headers: server\'s own drop http\'s', '8080', 'b.example', '/', {proxy_headers => 'X-A=|X-B=server|Host=127.0.0.1:%%PORT_8082%%'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
 );
 
 my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
@@ -1781,9 +2117,10 @@ for my $case (@cases) {
 		%got = nginx_answer($port, $host, $uri);
 	}
 	for my $c (grep { exists $expected->{$_} } @columns) {
+		(my $want = $expected->{$c}) =~ s/%%PORT_(\d+)%%/port($1)/ge;
 		$all{$c}++;
 		$unevaluated{$c}++ if $got{$c} eq 'unevaluated';
-		$right{$c}++ if is($got{$c}, $expected->{$c}, "$c, $name");
+		$right{$c}++ if is($got{$c}, $want, "$c, $name");
 	}
 }
 
@@ -1834,6 +2171,7 @@ EOF
 		location => $body =~ /^(l\d+)$/ ? $1 : 'none',
 		headers => join('; ', sort @headers),
 		uri => $body =~ m!^(/.*)$!s ? $1 : 'none',
+		proxy_headers => $body =~ /^(X-A=.*)$/s ? $1 : 'none',
 	);
 }
 
@@ -1861,8 +2199,25 @@ sub twinx_explain {
 			: join('; ', sort @headers);
 		$got{uri} = $out =~ /^uri \S+ (.*)$/m
 			? ($1 =~ /^unevaluated\b/ ? 'unevaluated' : $1) : 'none';
+		$got{proxy_headers} = proxy_headers($out);
 	}
 	return %got;
+}
+
+# The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the
+# recording server answers them; the request sends no other header than Host,
+# which is not passed on
+
+sub proxy_headers {
+	my ($out) = @_;
+	return 'none' unless $out =~ /^proxy_header /m;
+	my @sent;
+	for my $n (qw/X-A X-B Host/) {
+		my ($u, $v) = $out =~ /^proxy_header \S+ (unevaluated )?\Q$n\E: (.*)$/mi;
+		return 'unevaluated' if $u;
+		push @sent, "$n=" . ($v // '');
+	}
+	return join('|', @sent);
 }
 
 ###############################################################################
