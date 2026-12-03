@@ -1241,7 +1241,10 @@ impl Builder<'_> {
                     let get = d.args.iter().any(|m| m == "GET").then(|| "HEAD".to_string());
                     limit = Some((d.args.iter().cloned().chain(get).collect::<Vec<_>>(), d));
                 }
-                "ssl_certificate" | "ssl_certificate_key" => certs[usize::from(d.name == "ssl_certificate_key")].get_or_insert_default().push(self.path(&d.args[0])),
+                "ssl_certificate" | "ssl_certificate_key" => {
+                    let key = d.name == "ssl_certificate_key";
+                    certs[usize::from(key)].get_or_insert_default().push(if key && d.args[0].starts_with("store:") { PathBuf::from(&d.args[0]) } else { self.path(&d.args[0]) });
+                }
                 "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
                 "ssl_ciphers" => level.ssl_ciphers = Some(d.args[0].clone()),
                 "ssl_protocols" => level.ssl_protocols = protocols(&d.args).map_err(at)?,

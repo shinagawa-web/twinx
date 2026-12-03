@@ -66,13 +66,19 @@ fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String
 }
 
 fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(PrivateKeyDer<'static>, bool), String> {
-    let text = String::from_utf8(read(key, kept).unwrap_or_default()).unwrap_or_default();
+    let text = String::from_utf8(read(&stored(key), kept).unwrap_or_default()).unwrap_or_default();
     let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?.unwrap_or_default();
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
     let decrypt = |doc: &pkcs8::der::Document| passwords.lines().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
     let found = found.filter(|k| provider().key_provider.load_private_key(k.clone_key()).is_ok());
     Ok((found.ok_or_else(|| format!("cannot load certificate key \"{}\"", key.display()))?, encrypted.is_some()))
+}
+
+fn stored(key: &Path) -> PathBuf {
+    let Some(uri) = key.to_str().and_then(|k| k.strip_prefix("store:")) else { return key.to_path_buf() };
+    let path = uri.strip_prefix("file:").map_or(uri, |p| p.strip_prefix("//localhost").or_else(|| p.strip_prefix("//")).unwrap_or(p));
+    PathBuf::from(path)
 }
 
 #[derive(Debug)]
@@ -1305,6 +1311,16 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 4q04yOy8aX97GVjXKn4C5xldyA0=
 -----END CERTIFICATE-----
 ";
+
+    #[test]
+    fn reads_keys_from_file_store_uris() {
+        let read = |k: &str| stored(Path::new(k));
+        assert_eq!(read("store:file:/d/a.key"), Path::new("/d/a.key"));
+        assert_eq!(read("store:file:///d/a.key"), Path::new("/d/a.key"));
+        assert_eq!(read("store:file://localhost/d/a.key"), Path::new("/d/a.key"));
+        assert_eq!(read("store:/d/a.key"), Path::new("/d/a.key"));
+        assert_eq!(read("/p/store:a.key"), Path::new("/p/store:a.key"));
+    }
 
     #[test]
     fn resumes_sessions_under_the_name_the_client_sends() {
