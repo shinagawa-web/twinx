@@ -3493,13 +3493,7 @@ mod tests {
             let config = built.unwrap_or_else(|e| panic!("{name}: {e}"));
             // Read to the end: the locations after the block are there.
             assert_eq!(config.servers[0].locations.len(), 2, "{name}");
-            // Nothing inside the block is noted; only split_clients itself, which twinx skips.
-            let expected: Vec<String> = if name == "split_clients" {
-                vec!["t.conf:3: \"split_clients\" is not implemented by twinx".into(), "t.conf:3: the value of $data_split (\"split_clients\") is not known".into()]
-            } else {
-                vec![]
-            };
-            assert_eq!(notes, expected, "{name}");
+            assert_eq!(notes, Vec::<String>::new(), "{name}");
             for n in &notes {
                 assert!(!n.contains("unknown directive") && !n.contains("is Lua") && !n.contains("\"gzip_proxied\""), "{name}: {n}");
             }
