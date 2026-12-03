@@ -113,7 +113,7 @@ fastcgi_index added to a script name that ends in \"/\"; $request_method,
 $query_string, $args, $uri, $document_uri, $request_uri, $host, $content_type,
 $content_length, $server_*, $scheme and $https are the request's, https on a
 listen ... ssl address, and $remote_addr is 127.0.0.1, as for proxy_header and
-access. When the value uses another
+access; a variable set gives a value to has that value. When the value uses another
 variable, the line says \"unevaluated\" and VALUE is the value as written. A
 parameter with if_not_empty whose value is empty is not sent and has no line.
 The request's headers, which nginx also sends as HTTP_* parameters, are not
@@ -342,7 +342,9 @@ fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
         let request = matches!(v, Var::Uri | Var::RequestMethod | Var::Args | Var::IsArgs | Var::RequestUri | Var::Host | Var::Arg(_)
             | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_)
             | Var::Scheme | Var::Https | Var::RemoteAddr)
-            || matches!(v, Var::Http(h) if h == "content-type" || h == "content-length");
+            || matches!(v, Var::Http(h) if h == "content-type" || h == "content-length")
+            // A variable set has given a value to, as serving's script sets it.
+            || matches!(v, Var::User(_)) && !later(v, r);
         request.then(|| t.render(r, &Sent::default()))
     };
     for p in level.skipped_inherited("fastcgi_param") {
@@ -623,6 +625,12 @@ mod tests {
         let conf = "location / {\nfastcgi_index index.php;\nfastcgi_param SCRIPT_NAME $fastcgi_script_name;\nfastcgi_pass unix:/run/php.sock;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/d/", &[]), ["fastcgi t:7 unix:/run/php.sock", "fastcgi_param t:6 SCRIPT_NAME: /d/index.php"]);
         assert_eq!(fastcgi_of(conf, "http://a:8080/d/a", &[]), ["fastcgi t:7 unix:/run/php.sock", "fastcgi_param t:6 SCRIPT_NAME: /d/a"]);
+    }
+
+    #[test]
+    fn says_a_variable_set_gives_a_value_to() {
+        let conf = "location / {\nset $x \"v-$arg_a\";\nfastcgi_param X $x;\nfastcgi_pass 127.0.0.1:9000;\n}";
+        assert_eq!(fastcgi_of(conf, "http://a:8080/?a=1", &[]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:6 X: v-1"]);
     }
 
     #[test]

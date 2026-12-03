@@ -836,6 +836,21 @@ END
             add_header X-L merged;
             return 200 "ok";
         }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -896,6 +911,21 @@ END
         location /merge/ {
             add_header_inherit merge;
             add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
             return 200 "ok";
         }
     }
@@ -960,6 +990,21 @@ END
             add_header X-L merged;
             return 200 "ok";
         }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1020,6 +1065,21 @@ END
         location /merge/ {
             add_header_inherit merge;
             add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
             return 200 "ok";
         }
     }
@@ -1084,6 +1144,21 @@ END
             add_header X-L merged;
             return 200 "ok";
         }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1144,6 +1219,21 @@ END
         location /merge/ {
             add_header_inherit merge;
             add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
             return 200 "ok";
         }
     }
@@ -1208,6 +1298,21 @@ END
             add_header X-L merged;
             return 200 "ok";
         }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1268,6 +1373,21 @@ END
         location /merge/ {
             add_header_inherit merge;
             add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
             return 200 "ok";
         }
     }
@@ -1332,6 +1452,21 @@ END
             add_header X-L merged;
             return 200 "ok";
         }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1392,6 +1527,329 @@ END
         location /merge/ {
             add_header_inherit merge;
             add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        add_header X-S b;
+        location / {
+            return 200 "ok";
+        }
+        location /own/ {
+            add_header X-L own;
+            return 200 "ok";
+        }
+        location /merge/ {
+            add_header_inherit merge;
+            add_header X-L merged;
+            return 200 "ok";
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name c.example;
+        add_header_inherit merge;
+        add_header X-S c;
+        location / {
+            add_header_inherit merge;
+            add_header X-L c;
+            return 200 "ok";
+        }
+        location /off/ {
+            add_header_inherit off;
+            return 200 "ok";
+        }
+    }
+END
+	['headers: inside if, it holds', '8080', 'a.example', '/if/?a=1', 'GET', {headers => 'X-I: if; X-J: j'},
+		<<'END'],
+    add_header X-H http;
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / {
+            return 200 "ok";
+        }
+        location /own/ {
+            add_header X-L own;
+            return 200 "ok";
+        }
+        location /always/ {
+            add_header X-A a always;
+            add_header X-B b;
+            return 200 "ok";
+        }
+        location /var/ {
+            add_header X-Host $host;
+            add_header X-Uri $uri;
+            return 200 "ok";
+        }
+        location /merge/ {
+            add_header_inherit merge;
+            add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        add_header X-S b;
+        location / {
+            return 200 "ok";
+        }
+        location /own/ {
+            add_header X-L own;
+            return 200 "ok";
+        }
+        location /merge/ {
+            add_header_inherit merge;
+            add_header X-L merged;
+            return 200 "ok";
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name c.example;
+        add_header_inherit merge;
+        add_header X-S c;
+        location / {
+            add_header_inherit merge;
+            add_header X-L c;
+            return 200 "ok";
+        }
+        location /off/ {
+            add_header_inherit off;
+            return 200 "ok";
+        }
+    }
+END
+	['headers: inside if, it does not hold', '8080', 'a.example', '/if/', 'GET', {headers => 'X-L: loc'},
+		<<'END'],
+    add_header X-H http;
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / {
+            return 200 "ok";
+        }
+        location /own/ {
+            add_header X-L own;
+            return 200 "ok";
+        }
+        location /always/ {
+            add_header X-A a always;
+            add_header X-B b;
+            return 200 "ok";
+        }
+        location /var/ {
+            add_header X-Host $host;
+            add_header X-Uri $uri;
+            return 200 "ok";
+        }
+        location /merge/ {
+            add_header_inherit merge;
+            add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        add_header X-S b;
+        location / {
+            return 200 "ok";
+        }
+        location /own/ {
+            add_header X-L own;
+            return 200 "ok";
+        }
+        location /merge/ {
+            add_header_inherit merge;
+            add_header X-L merged;
+            return 200 "ok";
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name c.example;
+        add_header_inherit merge;
+        add_header X-S c;
+        location / {
+            add_header_inherit merge;
+            add_header X-L c;
+            return 200 "ok";
+        }
+        location /off/ {
+            add_header_inherit off;
+            return 200 "ok";
+        }
+    }
+END
+	['headers: if without add_header, it holds', '8080', 'a.example', '/ifset/?a=1', 'GET', {headers => 'X-L: loc'},
+		<<'END'],
+    add_header X-H http;
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / {
+            return 200 "ok";
+        }
+        location /own/ {
+            add_header X-L own;
+            return 200 "ok";
+        }
+        location /always/ {
+            add_header X-A a always;
+            add_header X-B b;
+            return 200 "ok";
+        }
+        location /var/ {
+            add_header X-Host $host;
+            add_header X-Uri $uri;
+            return 200 "ok";
+        }
+        location /merge/ {
+            add_header_inherit merge;
+            add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
+            return 200 "ok";
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        add_header X-S b;
+        location / {
+            return 200 "ok";
+        }
+        location /own/ {
+            add_header X-L own;
+            return 200 "ok";
+        }
+        location /merge/ {
+            add_header_inherit merge;
+            add_header X-L merged;
+            return 200 "ok";
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name c.example;
+        add_header_inherit merge;
+        add_header X-S c;
+        location / {
+            add_header_inherit merge;
+            add_header X-L c;
+            return 200 "ok";
+        }
+        location /off/ {
+            add_header_inherit off;
+            return 200 "ok";
+        }
+    }
+END
+	['headers: if without add_header, it does not hold', '8080', 'a.example', '/ifset/', 'GET', {headers => 'X-L: loc'},
+		<<'END'],
+    add_header X-H http;
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location / {
+            return 200 "ok";
+        }
+        location /own/ {
+            add_header X-L own;
+            return 200 "ok";
+        }
+        location /always/ {
+            add_header X-A a always;
+            add_header X-B b;
+            return 200 "ok";
+        }
+        location /var/ {
+            add_header X-Host $host;
+            add_header X-Uri $uri;
+            return 200 "ok";
+        }
+        location /merge/ {
+            add_header_inherit merge;
+            add_header X-L merged;
+            return 200 "ok";
+        }
+        location /if/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                add_header X-I if always;
+                add_header X-J j;
+            }
+            return 200 "ok";
+        }
+        location /ifset/ {
+            add_header X-L loc;
+            if ($arg_a) {
+                set $x 1;
+            }
             return 200 "ok";
         }
     }
@@ -1808,6 +2266,18 @@ END
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
             fastcgi_pass 127.0.0.1:%%PORT_8083%%;
         }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
     }
 END
 	['fastcgi: from the server', '8080', 'a.example', '/inherit/a', 'GET', {fastcgi => 'X_SERVER=server'},
@@ -1848,6 +2318,18 @@ END
         location /alias/ {
             alias /srv/other/;
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
             fastcgi_pass 127.0.0.1:%%PORT_8083%%;
         }
     }
@@ -1892,6 +2374,18 @@ END
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
             fastcgi_pass 127.0.0.1:%%PORT_8083%%;
         }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
     }
 END
 	['fastcgi: fastcgi_split_path_info', '8080', 'a.example', '/split/a.php/b/c', 'GET', {fastcgi => 'PATH_INFO=/b/c|SCRIPT_NAME=/split/a.php'},
@@ -1932,6 +2426,18 @@ END
         location /alias/ {
             alias /srv/other/;
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
             fastcgi_pass 127.0.0.1:%%PORT_8083%%;
         }
     }
@@ -1976,6 +2482,18 @@ END
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
             fastcgi_pass 127.0.0.1:%%PORT_8083%%;
         }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
     }
 END
 	['fastcgi: alias as $document_root', '8080', 'a.example', '/alias/a.php', 'GET', {fastcgi => 'SCRIPT_FILENAME=/srv/other//alias/a.php'},
@@ -2018,6 +2536,126 @@ END
             fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
             fastcgi_pass 127.0.0.1:%%PORT_8083%%;
         }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+END
+	['fastcgi: $uri after rewrite ... break', '8080', 'a.example', '/rw/a.php?q=1', 'GET', {fastcgi => 'REQUEST_URI=/rw/a.php?q=1|SCRIPT_NAME=/new/a.php'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+END
+	['fastcgi: a variable set by set', '8080', 'a.example', '/setx/?a=1', 'GET', {fastcgi => 'SCRIPT_NAME=/setx/|X=v-1'},
+		<<'END'],
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            fastcgi_param X $x;
+            fastcgi_param SCRIPT_NAME $uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
     }
 END
 	['proxy_headers: default Host, from http', '8080', 'a.example', '/default/', 'GET', {proxy_headers => 'X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%'},
@@ -2051,6 +2689,18 @@ END
         location /proxy_host/ {
             proxy_set_header X-B $proxy_host;
             proxy_pass http://u;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
         }
     }
     server {
@@ -2100,6 +2750,18 @@ END
             proxy_set_header X-B $proxy_host;
             proxy_pass http://u;
         }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -2147,6 +2809,18 @@ END
         location /proxy_host/ {
             proxy_set_header X-B $proxy_host;
             proxy_pass http://u;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
         }
     }
     server {
@@ -2196,6 +2870,18 @@ END
             proxy_set_header X-B $proxy_host;
             proxy_pass http://u;
         }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -2243,6 +2929,18 @@ END
         location /proxy_host/ {
             proxy_set_header X-B $proxy_host;
             proxy_pass http://u;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
         }
     }
     server {
@@ -2292,6 +2990,18 @@ END
             proxy_set_header X-B $proxy_host;
             proxy_pass http://u;
         }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
     }
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -2339,6 +3049,138 @@ END
         location /proxy_host/ {
             proxy_set_header X-B $proxy_host;
             proxy_pass http://u;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
+	['proxy_headers: $uri after rewrite ... break, $request_uri not', '8080', 'a.example', '/rw/z?q=1', 'GET', {proxy_headers => 'X-A=/new/z|X-B=/rw/z?q=1|Host=127.0.0.1:%%PORT_8082%%'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name b.example;
+        proxy_set_header X-B server;
+        location / {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "X-A=$http_x_a|X-B=$http_x_b|Host=$http_host";
+        }
+    }
+END
+	['proxy_headers: a variable set by set', '8080', 'a.example', '/setx/a?a=1', 'GET', {proxy_headers => 'X-A=v-1|X-B=/setx/a|Host=127.0.0.1:%%PORT_8082%%'},
+		<<'END'],
+    proxy_set_header X-A http;
+    upstream u {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /default/ {
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /host/ {
+            proxy_set_header Host $host;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /own/ {
+            proxy_set_header X-B "$uri $arg_a";
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /empty/ {
+            proxy_set_header X-A "";
+            proxy_set_header X-B b;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /name/ {
+            proxy_pass http://u;
+        }
+        location /proxy_host/ {
+            proxy_set_header X-B $proxy_host;
+            proxy_pass http://u;
+        }
+        location /rw/ {
+            rewrite ^/rw/(.*)$ /new/$1 break;
+            proxy_set_header X-A $uri;
+            proxy_set_header X-B $request_uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
+        }
+        location /setx/ {
+            set $x "v-$arg_a";
+            proxy_set_header X-A $x;
+            proxy_set_header X-B $uri;
+            proxy_pass http://127.0.0.1:%%PORT_8082%%;
         }
     }
     server {
