@@ -25,6 +25,8 @@ use Test::More;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
+use IO::Select;
+use IO::Socket::INET;
 use POSIX ();
 
 use lib 'lib';
@@ -35,12 +37,12 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http rewrite/);
+my $t = Test::Nginx->new()->has(qw/http rewrite proxy map/);
 my $d = $t->testdir();
 
 # the headers compared on every answer
 my @compared = qw/Content-Type Content-Length Location Last-Modified ETag
-	Accept-Ranges Connection/;
+	Accept-Ranges Connection Upgrade Sec-WebSocket-Accept/;
 
 # the official image's index.html and 50x.html
 my $welcome = <<'END';
@@ -71,7 +73,10 @@ END
 # its method, URI, extra request headers, and what nginx answers: the status
 # line, the value of each compared header (undef or left out for absent),
 # and the body ("page" gives the body nginx generates for a status, with the
-# server's own name in it)
+# server's own name in it); and, if needed, how to send it: { body => the
+# request body } or { websocket => a message sent after the upgrade }. A
+# setup with "app" set runs the recording upstream on port 8081; what it
+# received is in its answers' bodies, so they compare it too.
 
 my @setups = (
 	{
@@ -131,7 +136,107 @@ END
 			);
 		},
 	},
+	# a reverse proxy to an app with a WebSocket upgrade, Connection set
+	# as a literal, and again through a map of $http_upgrade
+	proxy_setup('proxy', '', '"upgrade"', 'upgrade'),
+	proxy_setup('proxy-map', <<'END', '$connection_upgrade', 'close'),
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+END
 );
+
+# a proxy setup: NAME, what comes before its server, the value its location /
+# sets Connection to, and that value for a request without Upgrade. The app
+# is the recording upstream on port 8081 (see "app"); nothing listens on 8082.
+sub proxy_setup {
+	my ($name, $before, $connection, $plain) = @_;
+	return {
+		name => $name,
+		app => 1,
+		conf => $before . <<"END",
+upstream app {
+    server 127.0.0.1:%%PORT_8081%%;
+}
+
+server {
+    listen       127.0.0.1:%%PORT_8080%%;
+    server_name  localhost;
+
+    location / {
+        proxy_pass http://app;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection $connection;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+
+    location /plain/ {
+        proxy_pass http://app;
+    }
+
+    location /direct/ {
+        proxy_pass http://127.0.0.1:%%PORT_8081%%;
+    }
+
+    location /down/ {
+        proxy_pass http://127.0.0.1:%%PORT_8082%%;
+    }
+}
+END
+		files => {},
+		requests => sub {
+			my $set = "Host: localhost\x0d\x0aX-Real-IP: 127.0.0.1\x0d\x0a"
+				. "X-Forwarded-For: 127.0.0.1\x0d\x0aX-Forwarded-Proto: http\x0d\x0a";
+			my $proxied = sub {
+				my ($line, $more) = @_;
+				return "$line\x0d\x0aConnection: $plain\x0d\x0a$set"
+					. ($more // "\x0d\x0a");
+			};
+			my $ws = "GET /ws HTTP/1.1\x0d\x0aUpgrade: websocket\x0d\x0a"
+				. "Connection: upgrade\x0d\x0a$set"
+				. "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\x0d\x0a"
+				. "Sec-WebSocket-Version: 13\x0d\x0a\x0d\x0a";
+			return (
+				app('GET', '/', {}, $proxied->('GET / HTTP/1.1')),
+				app('GET', '/path?q=1', {},
+					$proxied->('GET /path?q=1 HTTP/1.1')),
+				app('POST', '/api/items',
+					{ 'Content-Type' => 'application/json' },
+					$proxied->('POST /api/items HTTP/1.1',
+						"Content-Length: 7\x0d\x0a"
+						. "Content-Type: application/json\x0d\x0a\x0d\x0a"
+						. '{"a":1}'),
+					'{"a":1}'),
+				# nginx's defaults upstream: the version and Connection (#631)
+				app('GET', '/plain/', {}, "GET /plain/ HTTP/1.1\x0d\x0a"
+					. "Host: app\x0d\x0a\x0d\x0a"),
+				app('GET', '/direct/', {}, "GET /direct/ HTTP/1.1\x0d\x0a"
+					. 'Host: 127.0.0.1:' . port(8081) . "\x0d\x0a\x0d\x0a"),
+				['GET', '/down/', {}, '502 Bad Gateway',
+					{ 'Content-Type' => 'text/html' }, page('502 Bad Gateway')],
+				['GET', '/ws', {}, '101 Switching Protocols',
+					{ 'Connection' => 'upgrade', 'Upgrade' => 'websocket',
+						'Sec-WebSocket-Accept' =>
+							's3pPLMBiTxaQ9kYGzzhZRbK+xOo=' },
+					"hello\n$ws", { websocket => 'hello' }],
+			);
+		},
+	};
+}
+
+# a request the app answers: what it answers is what it received
+sub app {
+	my ($method, $uri, $extra, $seen, $body) = @_;
+	return [$method, $uri, $extra, '200 OK',
+		{ 'Content-Type' => 'text/plain', 'Content-Length' => length $seen },
+		$seen, defined $body ? { body => $body } : {}];
+}
 
 ###############################################################################
 
@@ -153,6 +258,97 @@ sub page {
 	return "<html>\x0d\x0a<head><title>$status</title></head>\x0d\x0a<body>\x0d\x0a"
 		. "<center><h1>$status</h1></center>\x0d\x0a<hr><center>NAME</center>\x0d\x0a"
 		. "</body>\x0d\x0a</html>\x0d\x0a";
+}
+
+# reads from S until the head is in, then LENGTH more bytes if given
+sub read_head {
+	my ($s, $more) = @_;
+	my $r = '';
+	while ($r !~ /\x0d\x0a\x0d\x0a/ || defined $more
+		&& length($r) - index($r, "\x0d\x0a\x0d\x0a") - 4 < $more->($r))
+	{
+		IO::Select->new($s)->can_read(3) or last;
+		$s->sysread(my $buf, 4096) or last;
+		$r .= $buf;
+	}
+	return $r;
+}
+
+# reads exactly N bytes from S
+sub read_n {
+	my ($s, $n) = @_;
+	my $r = '';
+	while (length $r < $n) {
+		IO::Select->new($s)->can_read(3) or last;
+		$s->sysread($r, $n - length $r, length $r) or last;
+	}
+	return $r;
+}
+
+# one WebSocket text frame, masked as a client sends it or not
+sub frame {
+	my ($payload, $masked) = @_;
+	my $n = length $payload;
+	my $head = pack('C', 0x81) . ($n < 126 ? pack('C', $n | ($masked ? 0x80 : 0))
+		: pack('Cn', 126 | ($masked ? 0x80 : 0), $n));
+	return $head . $payload unless $masked;
+	my $mask = 'abcd';
+	return $head . $mask . ($payload ^ substr($mask x ($n / 4 + 1), 0, $n));
+}
+
+# the payload of the frame read from S
+sub read_frame {
+	my ($s) = @_;
+	my ($b0, $b1) = unpack('CC', read_n($s, 2) . "\0\0");
+	my $n = $b1 & 0x7f;
+	$n = unpack('n', read_n($s, 2) . "\0\0") if $n == 126;
+	my $mask = $b1 & 0x80 ? read_n($s, 4) : undef;
+	my $payload = read_n($s, $n);
+	$payload ^= substr($mask x ($n / 4 + 1), 0, length $payload) if defined $mask;
+	return $payload;
+}
+
+# a WebSocket upgrade of URI, then MESSAGE sent and one frame read: the
+# answer's head and the frame's payload as its body
+sub websocket {
+	my ($uri, $message) = @_;
+	my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1:' . port(8080))
+		or return '';
+	$s->print("GET $uri HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a"
+		. "Upgrade: websocket\x0d\x0aConnection: Upgrade\x0d\x0a"
+		. "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\x0d\x0a"
+		. "Sec-WebSocket-Version: 13\x0d\x0a\x0d\x0a");
+	my $head = read_head($s);
+	return $head unless $head =~ /^HTTP\/1\.1 101 /;
+	$s->print(frame($message, 1));
+	return $head . read_frame($s);
+}
+
+# the recording upstream: it answers with what it received, the head and
+# the body; on a WebSocket upgrade it answers 101 and echoes one frame,
+# the message and then what it received
+sub app_daemon {
+	my ($port) = @_;
+	my $server = IO::Socket::INET->new(Proto => 'tcp', LocalHost => '127.0.0.1',
+		LocalPort => $port, Listen => 5, Reuse => 1)
+		or die "Can't create listening socket: $!\n";
+	local $SIG{PIPE} = 'IGNORE';
+	while (my $c = $server->accept()) {
+		$c->autoflush(1);
+		my $seen = read_head($c,
+			sub { $_[0] =~ /\x0d\x0aContent-Length: (\d+)/i ? $1 : 0 });
+		if ($seen =~ /\x0d\x0aUpgrade: websocket\x0d\x0a/i) {
+			print $c "HTTP/1.1 101 Switching Protocols\x0d\x0a"
+				. "Upgrade: websocket\x0d\x0aConnection: Upgrade\x0d\x0a"
+				. "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\x0d\x0a\x0d\x0a";
+			print $c frame(read_frame($c) . "\n$seen");
+		} else {
+			print $c "HTTP/1.1 200 OK\x0d\x0aContent-Type: text/plain\x0d\x0a"
+				. 'Content-Length: ' . length($seen) . "\x0d\x0a"
+				. "Connection: close\x0d\x0a\x0d\x0a$seen";
+		}
+		close $c;
+	}
 }
 
 my $mime = <<'END';
@@ -324,16 +520,23 @@ my @counts;
 for my $setup (@setups) {
 	my $name = $setup->{name};
 	$t->write_file_expand('nginx.conf', main_conf($name));
+	$t->run_daemon(\&app_daemon, port(8081)) if $setup->{app};
 	$t->run();
+	$t->waitforsocket('127.0.0.1:' . port(8081)) if $setup->{app};
 
 	my $ok = 0;
 	for my $request (@{$setup->{list}}) {
-		my ($method, $uri, $extra, $status, $headers, $body) = @$request;
+		my ($method, $uri, $extra, $status, $headers, $body, $how) = @$request;
+		$how //= {};
 		my $what = "$name, $method $uri"
 			. join('', map { ", $_" } sort keys %$extra);
-		my $r = http("$method $uri HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a"
-			. join('', map { "$_: $extra->{$_}\x0d\x0a" } sort keys %$extra)
-			. "Connection: close\x0d\x0a\x0d\x0a");
+		my $sent = $how->{body} // '';
+		my %fields = (%$extra,
+			length $sent ? ('Content-Length' => length $sent) : ());
+		my $r = defined $how->{websocket} ? websocket($uri, $how->{websocket})
+			: http("$method $uri HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a"
+			. join('', map { "$_: $fields{$_}\x0d\x0a" } sort keys %fields)
+			. "Connection: close\x0d\x0a\x0d\x0a$sent");
 		my ($head, $got) = split /\x0d\x0a\x0d\x0a/, $r // '', 2;
 		$head //= '';
 		$got //= '';
@@ -355,6 +558,7 @@ for my $setup (@setups) {
 	}
 
 	$t->stop();
+	$t->stop_daemons();
 
 	my $count = @{$setup->{list}};
 	push @counts, "$name: $ok of $count requests";
