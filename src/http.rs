@@ -2398,7 +2398,9 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
 pub(crate) fn file_path(level: &Level, r: &Request, prefix: &str) -> PathBuf {
     match &level.alias {
         Some(_) if let (Some(t), None) = (&level.alias_vars, level.alias_len) => os_path(&t.render(r, &Sent::default())),
-        Some(alias) => os_path(&format!("{}{}", alias.display(), r.uri.get(prefix.len()..).unwrap_or_default())),
+        // The part after the location where alias is written, as nginx's clcf->alias that a nested
+        // location inherits.
+        Some(alias) => os_path(&format!("{}{}", alias.display(), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default())),
         None => os_path(&format!("{}{}", root(level, r).display(), r.uri)),
     }
 }
