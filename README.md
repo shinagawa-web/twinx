@@ -8,17 +8,28 @@ twinx is a reverse proxy written in Rust that reads nginx configuration. Its con
 
 ## Installing
 
-`twinx check` and `twinx explain` are on main and not yet in a release: v0.6.0 does not have them. Build twinx from main, on Linux:
+`twinx check` and `twinx explain` are in every release since v0.7.0. There are three ways to get twinx.
+
+**The binary.** The [v0.7.0 release](https://github.com/shinagawa-web/twinx/releases/tag/v0.7.0) has `twinx-v0.7.0-x86_64-linux-gnu` and `twinx-v0.7.0-aarch64-linux-gnu`, and `SHA256SUMS` to check them with. They run on Linux with glibc 2.36 or newer, as they are built in the `rust:1.100-slim-bookworm` image (Debian 12). On x86_64:
 
 ```
-git clone https://github.com/shinagawa-web/twinx.git
-cd twinx
-cargo build --release --locked
+curl -LO https://github.com/shinagawa-web/twinx/releases/download/v0.7.0/twinx-v0.7.0-x86_64-linux-gnu
+curl -LO https://github.com/shinagawa-web/twinx/releases/download/v0.7.0/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+chmod +x twinx-v0.7.0-x86_64-linux-gnu
+./twinx-v0.7.0-x86_64-linux-gnu check site.conf
 ```
 
-`rust-toolchain.toml` pins Rust 1.100.0, which rustup installs on the first build; releases are built the same way in the `rust:1.100-slim-bookworm` image. The binary is `target/release/twinx`.
+**The container image.** `ghcr.io/shinagawa-web/twinx:v0.7.0` is built for amd64 and arm64, and runs anywhere Docker does:
 
-Each release publishes a container image used as the official `nginx` image is ([docs/container.md](docs/container.md)); v0.6.0's image does not have `check` or `explain`.
+```
+docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shinagawa-web/twinx:v0.7.0 check /site.conf
+docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shinagawa-web/twinx:v0.7.0 explain /site.conf GET http://example.com/
+```
+
+`--entrypoint twinx` skips the image's `/docker-entrypoint.sh`, which would otherwise print its setup lines and edit `default.conf` before running the command. File names in the output are those inside the container, such as `/site.conf:9`; to have them read `site.conf:9`, mount the directory and set the working directory with `-w`, as in [docs/container.md](docs/container.md#checking-and-explaining-a-configuration).
+
+**From source**, on Linux: `cargo build --release --locked` in a clone of this repository builds `target/release/twinx`. `rust-toolchain.toml` pins Rust 1.100.0, which rustup installs on the first build.
 
 ## Checking a configuration
 
@@ -98,7 +109,7 @@ twinx is built by an automated loop: a scheduled Claude Code session changes the
 
 - [docs/check.md](docs/check.md): what `twinx check` reports, its exit status, and how it is held to nginx's `-t`
 - [docs/explain.md](docs/explain.md): the output of `twinx explain`, line by line, and how it is tested
-- [docs/container.md](docs/container.md): the container image
+- [docs/container.md](docs/container.md): the container image, and running `check` and `explain` in it
 - [docs/directives.md](docs/directives.md): the directives twinx accepts when serving, per nginx module
 - [docs/proxy.md](docs/proxy.md): what twinx has as a reverse proxy, what it does not have yet, and what is out of scope
 - [docs/experiment.md](docs/experiment.md): the approach, the stages and the automated loop
