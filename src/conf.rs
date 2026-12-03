@@ -717,6 +717,7 @@ fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block)?;
                 config.conflicts = conflicting_names(block, &config.servers);
+                config.conflicts.extend(dropped_arrays(block));
             }
             _ => {}
         }
@@ -1835,6 +1836,46 @@ fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, St
     conflicts
 }
 
+/// The array directives that a level takes from the one around it only when it has none of its
+/// own, as nginx merges them: one at an inner level drops all those of the outer levels.
+const ARRAYS: [&str; 7] = ["add_header", "add_trailer", "proxy_set_header", "grpc_set_header", "fastcgi_param", "scgi_param", "uwsgi_param"];
+
+/// Finds each entry of an array directive that an inner level (server, location, `if` in
+/// location) drops by having entries of its own, unless the inner level repeats its name.
+/// `add_header_inherit merge` (and `add_trailer_inherit`) keeps them; `off` drops them on purpose.
+fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode { On, Off, Merge }
+    fn walk(kind: &str, block: &[Directive], around: &[(String, &Directive)], mode: Mode, out: &mut Vec<(String, String)>) {
+        let key = |d: &Directive| if kind.ends_with("_param") { d.args[0].clone() } else { d.args[0].to_lowercase() };
+        let inherit = format!("{kind}_inherit");
+        let mode = match block.iter().rev().find(|d| d.name == inherit).map(|d| d.args[0].as_str()) {
+            Some("off") => Mode::Off,
+            Some("merge") => Mode::Merge,
+            Some("on") => Mode::On,
+            _ => mode,
+        };
+        let own: Vec<(String, &Directive)> = block.iter().filter(|d| d.name == kind && !d.args.is_empty()).map(|d| (key(d), d)).collect();
+        let here: Vec<(String, &Directive)> = match (mode, own.is_empty()) {
+            (Mode::Merge, _) => around.iter().cloned().chain(own).collect(),
+            (Mode::On, true) => around.to_vec(),
+            (Mode::On, false) => {
+                for (_, d) in around.iter().filter(|(k, _)| !own.iter().any(|(o, _)| o == k)) {
+                    out.push((own[0].1.at.clone(), format!("\"{kind} {}\" of {} is dropped by the \"{kind}\"", d.args[0], d.at)));
+                }
+                own
+            }
+            (Mode::Off, _) => own,
+        };
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location" | "if")) {
+            walk(kind, d.block.as_deref().unwrap_or_default(), &here, mode, out);
+        }
+    }
+    let mut out = Vec::new();
+    for kind in ARRAYS { walk(kind, block, &[], Mode::On, &mut out) }
+    out
+}
+
 fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -2458,6 +2499,29 @@ mod tests {
         assert_eq!(build_text("worker_rlimit_nofile 32; http { }").unwrap().rlimit_nofile, Some(32));
         assert_eq!(build_text("http { }").unwrap().rlimit_nofile, None);
         assert_eq!(build_text("worker_rlimit_nofile x;").unwrap_err(), "invalid number in t.conf:1");
+    }
+
+    #[test]
+    fn dropped_array_entries() {
+        let dropped = |text: &str| crate::config::analysis(|| build_text(text).unwrap().conflicts).0;
+        let warning = |kind: &str, name: &str, outer: &str, inner: &str| (format!("t.conf:{inner}"), format!("\"{kind} {name}\" of t.conf:{outer} is dropped by the \"{kind}\""));
+        assert_eq!(dropped("http {\nadd_header X-A a;\nserver {\nadd_header X-B b;\n} }"), [warning("add_header", "X-A", "2", "4")]);
+        assert_eq!(dropped("http {\nadd_header X-A a;\nadd_header X-C c always;\nserver {\nlocation / {\nadd_header X-B b always;\n} } }"),
+            [warning("add_header", "X-A", "2", "6"), warning("add_header", "X-C", "3", "6")]);
+        assert_eq!(dropped("http { server {\nlocation / {\nadd_header X-A a;\nif ($arg_a) {\nadd_header X-B b;\n} } } }"), [warning("add_header", "X-A", "3", "5")]);
+        assert_eq!(dropped("http {\nproxy_set_header X-A a;\nserver { location / {\nproxy_set_header X-B b;\n} } }"), [warning("proxy_set_header", "X-A", "2", "4")]);
+        assert_eq!(dropped("http {\nadd_header X-A a;\nserver { location / { location /b {\nadd_header X-B b;\n} } } }"), [warning("add_header", "X-A", "2", "4")]);
+        // the inner level repeats every outer one, has none of its own, or there is no outer one
+        assert!(dropped("http { add_header X-A a; server { add_header x-a b; add_header X-B b; } }").is_empty());
+        assert!(dropped("http { add_header X-A a; server { location / { return 200; } } }").is_empty());
+        assert!(dropped("http { server { location / { add_header X-A a; if ($arg_a) { return 200; } } } }").is_empty());
+        assert!(dropped("http { proxy_set_header X-A a; server { add_header X-B b; } }").is_empty());
+        assert!(dropped("http { server { location / { proxy_set_header X-A a; } location /b { proxy_set_header X-B b; } } }").is_empty());
+        // add_header_inherit merge keeps them, off drops them on purpose, and both are inherited
+        assert!(dropped("http { add_header X-A a; server { add_header_inherit merge; add_header X-B b; location / { add_header X-C c; } } }").is_empty());
+        assert!(dropped("http { add_header X-A a; server { add_header_inherit off; add_header X-B b; } }").is_empty());
+        assert_eq!(dropped("http { add_header_inherit merge;\nadd_header X-A a; server { location / {\nadd_header_inherit on; add_header X-B b; } } }"), [warning("add_header", "X-A", "2", "3")]);
+        assert!(dropped("http { add_header X-A a; server { add_trailer_inherit merge; add_header X-B b; } }").len() == 1);
     }
 
     #[test]
