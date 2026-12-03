@@ -785,6 +785,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 // Not an error or a warning of nginx: only "twinx check" says it.
                 if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
                 config.conflicts.extend(skipped_try_files(block));
+                if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block)) }
             }
             _ => {}
         }
@@ -2286,6 +2287,48 @@ fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
+/// Finds the FastCGI traps at each level with its own `fastcgi_pass`, from the directives
+/// analysis kept: no `fastcgi_param SCRIPT_FILENAME` applies there (the stock `fastcgi_params`
+/// file has none, unlike `fastcgi.conf`), so PHP-FPM finds no script; or a regex location for
+/// `.php` passes the request on without checking that the script exists (`try_files`, or an
+/// `if` with `-f` or `-e`), so with `cgi.fix_pathinfo` a request such as `/uploads/x.jpg/a.php`
+/// runs `x.jpg` as PHP. Whether SCRIPT_FILENAME is passed is only noted as not known when an
+/// include was not read, since it may have set it.
+fn fastcgi_traps(block: &[Directive]) -> Vec<(String, String)> {
+    fn kept(block: &[Directive], name: &str) -> Vec<Skipped> {
+        SKIPPED.with_borrow(|t| t.get(&(block.as_ptr() as usize)).map(|k| k.iter().filter(|s| s.name == name).cloned().collect()).unwrap_or_default())
+    }
+    fn checks(d: &Directive) -> bool {
+        d.name == "try_files" || d.name == "if" && d.args.iter().any(|a| matches!(a.trim_start_matches('('), "-f" | "!-f" | "-e" | "!-e"))
+    }
+    fn walk(block: &[Directive], params: &[Skipped], php: Option<&Directive>, unread: bool, out: &mut Vec<(String, String)>) {
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location" | "if")) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            let own = kept(inner, "fastcgi_param");
+            let params = if own.is_empty() { params } else { &own };
+            let regex = d.name == "location" && matches!(d.args.first().map(String::as_str), Some("~" | "~*"))
+                && d.args.get(1).is_some_and(|r| r.to_ascii_lowercase().contains("\\.php"));
+            let php = if regex && !inner.iter().any(checks) { Some(d) } else if d.name == "if" { php } else { None };
+            if let Some(pass) = kept(inner, "fastcgi_pass").first() {
+                let at = format!("{}:{}", pass.file, pass.line);
+                if params.iter().any(|p| p.args.first().is_some_and(|n| n == "SCRIPT_FILENAME")) {
+                } else if unread {
+                    crate::config::note(&at, "whether \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\" is not known: an include was not read".into());
+                } else {
+                    out.push((at.clone(), "no \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\": PHP-FPM gets no script to run (the stock \"fastcgi_params\" has none, \"fastcgi.conf\" has it)".into()));
+                }
+                if let Some(l) = php {
+                    out.push((at, format!("location \"{}\" of {} passes to FastCGI without checking that the script exists, as \"try_files $uri =404\" does: with cgi.fix_pathinfo, \"/uploads/x.jpg/a.php\" runs \"/uploads/x.jpg\" as PHP", l.args.join(" "), l.at)));
+                }
+            }
+            walk(inner, params, php, unread, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(block, &kept(block, "fastcgi_param"), None, crate::config::unread_includes(), &mut out);
+    out
+}
+
 fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -2955,6 +2998,40 @@ mod tests {
             "location /api/ { proxy_pass http://b/v1$request_uri; }", "location /api/ { rewrite ^ /x break; proxy_pass http://b/v1; }"] {
             assert!(found(text).is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn fastcgi_traps_found() {
+        let warned = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+        let script = "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;";
+        // No SCRIPT_FILENAME: none at all, only others, or the location's own params replacing the server's.
+        let w = warned("location /x { fastcgi_pass 127.0.0.1:9000; }");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].0, "t.conf:2");
+        assert!(w[0].1.starts_with("no \"fastcgi_param SCRIPT_FILENAME\" applies"), "{}", w[0].1);
+        assert_eq!(warned("location /x { fastcgi_param QUERY_STRING $query_string; fastcgi_pass 127.0.0.1:9000; }").len(), 1);
+        assert_eq!(warned(&format!("{script}\nlocation /x {{ fastcgi_param A b; fastcgi_pass 127.0.0.1:9000; }}")).len(), 1);
+        // Inherited from the server, or set in the location.
+        assert!(warned(&format!("{script}\nlocation /x {{ fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
+        assert!(warned(&format!("location /x {{ {script} fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
+        assert!(warned("location /x { }").is_empty());
+        // A .php regex location without a check that the script exists.
+        for loc in ["location ~ \\.php$", "location ~ \\.php", "location ~* \\.PHP$", "location ~ [^/]\\.php(/|$)"] {
+            let w = warned(&format!("{loc} {{ {script} fastcgi_split_path_info ^(.+\\.php)(/.+)$; fastcgi_pass 127.0.0.1:9000; }}"));
+            assert_eq!(w.len(), 1, "{loc}");
+            assert!(w[0].1.contains("without checking that the script exists"), "{}", w[0].1);
+        }
+        for check in ["try_files $uri =404;", "try_files $fastcgi_script_name =404;", "if (!-f $request_filename) { return 404; }"] {
+            assert!(warned(&format!("location ~ \\.php$ {{ {check} {script} fastcgi_pass 127.0.0.1:9000; }}")).is_empty(), "{check}");
+        }
+        assert!(warned(&format!("location = /index.php {{ {script} fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
+    }
+
+    #[test]
+    fn fastcgi_unread_include_is_unknown() {
+        let (c, notes) = analyzed("http { server { location /x { include /nonexistent/fastcgi_params; fastcgi_pass 127.0.0.1:9000; } } }");
+        assert!(c.unwrap().conflicts.is_empty());
+        assert!(notes.iter().any(|n| n.contains("is not known: an include was not read")), "{notes:?}");
     }
 
     #[test]
