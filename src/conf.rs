@@ -314,7 +314,8 @@ pub enum Op {
     Return(u16, Template),
     Break,
     Set(String, Template),
-    If(Condition, Vec<Op>, Arc<Level>),
+    /// The condition, the block's script and level, and the directive's arguments as written.
+    If(Condition, Vec<Op>, Arc<Level>, Written),
 }
 
 #[derive(Debug, Clone)]
@@ -351,7 +352,7 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
-/// An add_header, add_trailer, proxy_set_header or proxy_pass directive's value as written and where it is, FILE:LINE, as
+/// An add_header, add_trailer, proxy_set_header, proxy_pass or if directive's value as written and where it is, FILE:LINE, as
 /// `twinx explain` says them.
 #[derive(Debug, Clone)]
 pub struct Written {
@@ -683,6 +684,8 @@ pub struct Config {
     pub working_directory: Option<PathBuf>,
     pub user: Option<User>,
     pub warnings: Vec<String>,
+    /// What nginx says it ignores at the level "emerg", yet goes on: accept filters, which Linux has not.
+    pub ignored: Vec<String>,
     /// Server names that an earlier server has on the same address: the place of the server whose
     /// name is ignored, and nginx's warning for it.
     pub conflicts: Vec<(String, String)>,
@@ -719,6 +722,7 @@ struct Builder<'a> {
     ssl_zones: HashMap<String, u64>,
     limit_zones: Vec<Arc<crate::limit::Zone>>,
     conn_zones: Vec<Arc<crate::limit::ConnZone>>,
+    ignored: Vec<String>,
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
@@ -752,8 +756,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new() };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new() };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -813,7 +817,9 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block)?;
+                config.ignored = std::mem::take(&mut b.ignored);
                 config.conflicts = conflicting_names(block, &config.servers);
+                config.warnings.extend(server_names_hash(block, &config.servers)?);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
                 // Not an error or a warning of nginx: only "twinx check" says it.
@@ -1334,6 +1340,10 @@ impl Builder<'_> {
                         if !crate::config::analyzing() { return Err(format!("{what} in {}", d.at)); }
                         crate::config::note(&d.at, what);
                     }
+                    // nginx on Linux says so at the level "emerg", and goes on.
+                    if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {
+                        self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", d.at));
+                    }
                     let options = d.args[1..].iter().any(|a| valued(a) || ["deferred", "bind", "reuseport", "multipath"].contains(&a.as_str()));
                     let default = d.args[1..].iter().any(|a| a == "default_server" || a == "default");
                     for a in &addrs {
@@ -1486,7 +1496,7 @@ impl Builder<'_> {
                 "set" => level.script.push(set(&d.args, &d.at).map_err(at)?),
                 "if" => {
                     ifs.push((level.script.len(), d));
-                    level.script.push(condition(&d.args).map(|c| Op::If(c, Vec::new(), Arc::default())).map_err(at)?);
+                    level.script.push(condition(&d.args).map(|c| Op::If(c, Vec::new(), Arc::default(), Written { value: d.args.join(" "), at: d.at.clone() })).map_err(at)?);
                 }
                 "proxy_cookie_domain" | "proxy_cookie_path" => {
                     let (i, rewrite) = (d.name.ends_with("path") as usize, cookie_rewrite(&d.args, d.name.ends_with("domain")).map_err(at)?);
@@ -1886,7 +1896,7 @@ impl Builder<'_> {
         for (i, d) in ifs {
             let mut inner = Level { script: Vec::new(), ..level.clone() };
             self.level(d.block.as_deref().unwrap_or_default(), if ctx == SRV { SIF } else { LIF }, &mut inner)?;
-            if let Op::If(_, body, to) = &mut level.script[i] { (*body, *to) = (std::mem::take(&mut inner.script), Arc::new(inner)); }
+            if let Op::If(_, body, to, _) = &mut level.script[i] { (*body, *to) = (std::mem::take(&mut inner.script), Arc::new(inner)); }
         }
         if let Some((methods, d)) = limit {
             let mut inner = Level { script: Vec::new(), ..level.clone() };
@@ -2262,6 +2272,81 @@ fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, St
         }
     }
     conflicts
+}
+
+/// The size of a CPU cache line, which nginx rounds `server_names_hash_bucket_size` up to: on
+/// Linux it asks the system as nginx does, and takes 64 when the system does not say.
+fn cacheline() -> u64 {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: sysconf only reads a value of the system.
+    let size = unsafe { libc::sysconf(libc::_SC_LEVEL1_DCACHE_LINESIZE) };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let size = 0;
+    if size > 0 { size as u64 } else { 64 }
+}
+
+/// Builds the server names hash of each address that two or more servers listen on, as nginx's
+/// ngx_http_server_names() and ngx_hash_init() do: refuses a name that does not fit in a bucket,
+/// and returns nginx's warning when the hash cannot have the given bucket size within its maximum
+/// size. A name such as "*.example.com" fits when each of its labels does.
+fn server_names_hash(block: &[Directive], servers: &[Server]) -> Result<Vec<String>, String> {
+    let line = cacheline();
+    let last = |name: &str| block.iter().rfind(|d| d.name == name);
+    let bucket = match last("server_names_hash_bucket_size") {
+        Some(d) => size(&d.args[0]).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at))?,
+        None => line,
+    }.div_ceil(line) * line;
+    let max = match last("server_names_hash_max_size") {
+        Some(d) => d.args[0].parse::<u64>().ok().filter(|&n| n <= i64::MAX as u64).ok_or_else(|| format!("invalid number in {}", d.at))?,
+        None => 512,
+    };
+    let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
+    let names: Vec<Vec<String>> = blocks.iter().map(|d| {
+        let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
+        if given.is_empty() { return vec![String::new()] }
+        given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_lowercase()).collect()
+    }).collect();
+    // ngx_hash_init() keeps each name with a pointer, both aligned to one, in a bucket that ends with a pointer.
+    let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
+    let refuse = || format!("could not build server_names_hash, you should increase server_names_hash_bucket_size: {bucket}");
+    let mut sockets: Vec<(SocketAddr, bool)> = Vec::new();
+    for a in servers.iter().flat_map(|s| &s.sockets) { if !sockets.contains(a) { sockets.push(*a) } }
+    let mut warnings = Vec::new();
+    for socket in sockets {
+        let on: Vec<usize> = servers.iter().enumerate().filter(|(_, s)| s.sockets.contains(&socket)).map(|(i, _)| i).collect();
+        if on.len() < 2 { continue }
+        let (mut exact, mut labels) = (Vec::<&str>::new(), Vec::<&str>::new());
+        for n in on.iter().flat_map(|&i| &names[i]) {
+            let wildcard = if let Some(rest) = n.strip_prefix('.').filter(|r| !r.is_empty()) {
+                if !exact.contains(&rest) { exact.push(rest) }
+                Some(rest)
+            } else if n.len() > 2 && n.starts_with("*.") { Some(&n[2..]) }
+            else if n.len() > 2 && n.ends_with(".*") { Some(&n[..n.len() - 2]) }
+            else { None };
+            match wildcard {
+                Some(w) => labels.extend(w.split('.')),
+                None => if !exact.contains(&n.as_str()) { exact.push(n) },
+            }
+        }
+        if exact.is_empty() && labels.is_empty() { continue }
+        if max == 0 { return Err(format!("could not build server_names_hash, you should increase server_names_hash_max_size: {max}")) }
+        if bucket > 65536 - line { return Err(format!("could not build server_names_hash, too large server_names_hash_bucket_size: {bucket}")) }
+        if exact.iter().chain(&labels).any(|n| bucket < elt(n.len()) + 8) { return Err(refuse()) }
+        if exact.is_empty() { continue }
+        // The smallest number of buckets that hold every name, from where nginx starts looking.
+        let hashes: Vec<(u64, u64)> = exact.iter().map(|n| (n.bytes().fold(0u64, |k, c| k.wrapping_mul(31).wrapping_add(c as u64)), elt(n.len()))).collect();
+        let room = bucket - 8;
+        let mut start = (hashes.len() as u64 / (room / 16)).max(1);
+        if max > 10000 && max / (hashes.len() as u64) < 100 { start = max - 1000 }
+        let fits = |size: u64| {
+            let mut test = vec![0u64; size as usize];
+            hashes.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
+        };
+        if !(start..=max).any(fits) {
+            warnings.push(format!("could not build optimal server_names_hash, you should increase either server_names_hash_max_size: {max} or server_names_hash_bucket_size: {bucket}; ignoring server_names_hash_bucket_size"));
+        }
+    }
+    Ok(warnings)
 }
 
 /// The array directives that a level takes from the one around it only when it has none of its
@@ -3072,7 +3157,7 @@ mod tests {
         let c = build_text("http { server { listen 127.0.0.1:8080; location / { limit_except GET { access_log /dev/null; } if ($uri) { post_action /x; } } } }").unwrap();
         let level = &c.servers[0].locations[0].level;
         assert!(level.limit_except.as_ref().is_some_and(|(_, l)| l.access_log.len() == 1));
-        let Some(Op::If(_, _, inner)) = level.script.first() else { panic!("no if") };
+        let Some(Op::If(_, _, inner, _)) = level.script.first() else { panic!("no if") };
         assert_eq!(inner.post_action.as_deref(), Some("/x"));
         assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver 127.0.0.1; resolver_timeout 5s; } }").is_ok());
         assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver_timeout x; } }").is_err());
@@ -3772,7 +3857,7 @@ mod tests {
         let c = build_text("http { server { rewrite ^/s http://s/; set $a 1; location / { rewrite ^/l http://l/; if ($a) { set $a 2; } break; return 204; } } }").unwrap();
         assert!(matches!(c.servers[0].level.script[..], [Op::Rewrite(_), Op::Set(..)]));
         let ops = &c.servers[0].locations[0].level.script;
-        assert!(matches!(&ops[..], [Op::Rewrite(_), Op::If(_, body, _), Op::Break, Op::Return(204, _)] if matches!(body[..], [Op::Set(..)])));
+        assert!(matches!(&ops[..], [Op::Rewrite(_), Op::If(_, body, ..), Op::Break, Op::Return(204, _)] if matches!(body[..], [Op::Set(..)])));
         assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), "invalid number of arguments in \"break\" directive in t.conf:1");
     }
 
@@ -4295,7 +4380,39 @@ mod tests {
         assert_eq!(build_text("http { server { listen 8080 setfib=1; } }").unwrap_err(), want);
         assert_eq!(analyzed("http { server { listen 8080 setfib=1; } }").0.unwrap_err(), want);
         // nginx on Linux accepts accept_filter=, only saying it is ignored.
-        assert!(build_text("http { server { listen 8080 accept_filter=dataready; } }").is_ok());
+        let c = build_text("http { server { listen 8080 accept_filter=dataready; } }").unwrap();
+        assert_eq!(c.ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:1"]);
+    }
+
+    #[test]
+    fn server_names_hash() {
+        // As nginx 1.30.6 answers on a machine whose cache line is 64 bytes.
+        if cacheline() != 64 { return }
+        let two = |pre: &str, name: &str| build_text(&format!("http {{ {pre} server {{ listen 127.0.0.1:8080; server_name {name}; }} server {{ listen 127.0.0.1:8080; server_name b; }} }}"));
+        let refused = "could not build server_names_hash, you should increase server_names_hash_bucket_size: 64";
+        let (n46, n47) = ("a".repeat(46), "a".repeat(47));
+        assert!(two("", &n46).unwrap().warnings.is_empty());
+        assert_eq!(two("", &n47).unwrap_err(), refused);
+        // The bucket size is rounded up to the cache line.
+        assert_eq!(two("server_names_hash_bucket_size 32;", &n47).unwrap_err(), refused);
+        assert!(two("server_names_hash_bucket_size 65;", &"a".repeat(110)).is_ok());
+        assert_eq!(two("server_names_hash_bucket_size 65;", &"a".repeat(111)).unwrap_err(), refused.replace("64", "128"));
+        // A wildcard name fits when each label does; ".name" is also the exact "name".
+        assert!(two("", &format!(".{n46}")).is_ok());
+        assert_eq!(two("", &format!(".{n47}")).unwrap_err(), refused);
+        assert_eq!(two("", &format!("*.{}", "a".repeat(60))).unwrap_err(), refused);
+        assert_eq!(two("", &format!("{n47}.*")).unwrap_err(), refused);
+        // Regular expressions are not in the hash.
+        assert!(two("", &format!("~^{n47}$")).is_ok());
+        // Only an address that two servers listen on has a hash.
+        assert!(build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; server_name {n47}; }} }}")).is_ok());
+        assert!(build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; server_name {n47}; }} server {{ listen 127.0.0.1:8081; }} }}")).is_ok());
+        assert_eq!(two("server_names_hash_max_size 0;", "a").unwrap_err(), "could not build server_names_hash, you should increase server_names_hash_max_size: 0");
+        assert_eq!(two("server_names_hash_bucket_size 65536;", "a").unwrap_err(), "could not build server_names_hash, too large server_names_hash_bucket_size: 65536");
+        // A hash that cannot keep the bucket size within its maximum size is only a warning.
+        let c = two("server_names_hash_max_size 1;", "a c d e f g").unwrap();
+        assert_eq!(c.warnings, ["could not build optimal server_names_hash, you should increase either server_names_hash_max_size: 1 or server_names_hash_bucket_size: 64; ignoring server_names_hash_bucket_size"]);
+        assert!(two("server_names_hash_max_size 2;", "a c").unwrap().warnings.is_empty());
     }
 
     #[test]
@@ -4321,7 +4438,7 @@ mod tests {
         let http = analyzed("http { fastcgi_param A 1; server { } }").0.unwrap();
         assert_eq!(at(&http.servers[0].level, "fastcgi_param", true), ["fastcgi_param A 1 t.conf:1 http"]);
         // Inside if.
-        let Some(Op::If(_, _, inner)) = a.script.first() else { panic!("{:?}", a.script) };
+        let Some(Op::If(_, _, inner, _)) = a.script.first() else { panic!("{:?}", a.script) };
         assert_eq!(at(inner, "ssi", false), ["ssi on t.conf:9 if"]);
         assert_eq!(at(inner, "fastcgi_param", true), ["fastcgi_param D 4 t.conf:8 location"]);
         // Nothing is kept when serving.
