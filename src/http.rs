@@ -1612,6 +1612,13 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 }
 
 fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
+    if level.uwsgi {
+        return Cow::Owned(Level {
+            proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_cache: None, proxy_method: None, proxy_set_body: None, proxy_redirect: None,
+            proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(),
+            ..level.clone()
+        })
+    }
     if !level.grpc { return Cow::Borrowed(level) }
     let mut headers = level.grpc_set_header.clone();
     let trailers = header(r, "te").is_some_and(|te| te.split(',').any(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("trailers")));
@@ -3392,6 +3399,16 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     passed.for_each(|(n, v)| req.extend([n.as_str(), ": ", v.as_str(), "\r\n"]));
     req.push_str("\r\n");
     let mut req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
+    if level.uwsgi {
+        let own: Vec<(String, Vec<u8>)> = level.uwsgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
+        let hidden: Vec<&str> = level.uwsgi_param.iter().map(|p| p.0.as_str()).collect();
+        let mut params = if level.uwsgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
+        params.splice(0..0, own);
+        req = match crate::uwsgi::packet(&params, level.uwsgi_modifier) {
+            Ok(packet) => packet,
+            Err(n) => { error_log(level, r, &format!("uwsgi request is too big: {n}")); return special(500) }
+        };
+    }
     req.extend_from_slice(&body);
     if let Some((n, _)) = file.as_ref().filter(|f| chunked && f.0 > 0) { req.extend_from_slice(format!("{n:x}\r\n").as_bytes()); }
     let bind = level.proxy_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
