@@ -161,6 +161,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_pass_request_body", HSL, 1, 1, false),
     ("fastcgi_pass", LOC | LIF, 1, 1, false),
     ("fastcgi_pass_request_body", HSL, 1, 1, false),
+    ("fastcgi_param", HSL, 2, 3, false),
+    ("fastcgi_catch_stderr", HSL, 1, 1, false),
     ("proxy_connect_timeout", HSL, 1, 1, false),
     ("proxy_read_timeout", HSL, 1, 1, false),
     ("proxy_send_timeout", HSL, 1, 1, false),
@@ -260,7 +262,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 
 const REPEATED: &[&str] = &[
     "error_log", "index", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
-    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
+    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "types", "auth_request_set", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
@@ -461,6 +463,8 @@ pub struct Level {
     pub proxy_pass_request_body: bool,
     pub fastcgi: Option<Arc<Proxy>>,
     pub fastcgi_pass_request_body: bool,
+    pub fastcgi_param: Vec<(String, Template, bool)>,
+    pub fastcgi_catch_stderr: Vec<String>,
     pub proxy_request_buffering: bool,
     pub proxy_http_11: bool,
     pub proxy_h2: bool,
@@ -1453,6 +1457,7 @@ impl Builder<'_> {
         let mut commands: Option<Vec<(String, String)>> = None;
         let mut ticket_keys: Option<Vec<PathBuf>> = None;
         let mut proxy_headers: Option<Vec<(String, Template, Written)>> = None;
+        let (mut fastcgi_params, mut catch_stderr): (Option<Vec<(String, Template, bool)>>, Option<Vec<String>>) = (None, None);
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut limits: Option<Vec<crate::limit::Limit>> = None;
         let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
@@ -1723,6 +1728,18 @@ impl Builder<'_> {
                 "proxy_pass_request_headers" => level.proxy_pass_request_headers = flag(d).map_err(at)?,
                 "proxy_pass_request_body" => level.proxy_pass_request_body = flag(d).map_err(at)?,
                 "fastcgi_pass_request_body" => level.fastcgi_pass_request_body = flag(d).map_err(at)?,
+                "fastcgi_param" => {
+                    if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
+                    // Analysis finds fastcgi_param among the directives it keeps, as it did when twinx left it out.
+                    if fastcgi_params.is_none() { level.skipped.retain(|s| s.name != "fastcgi_param"); }
+                    fastcgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
+                    let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
+                    SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
+                    level.skipped.push(kept);
+                    level.skipped_own += 1;
+                }
+                "fastcgi_catch_stderr" => catch_stderr.get_or_insert_default().push(d.args[0].clone()),
                 "fastcgi_pass" => {
                     level.fastcgi = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?));
                     // Analysis finds fastcgi_pass among the directives it keeps, as it did when twinx left it out.
@@ -1837,6 +1854,8 @@ impl Builder<'_> {
         if let Some(c) = commands { level.ssl_conf_command = c; }
         if let Some(k) = ticket_keys { level.ssl_session_ticket_key = k; }
         if let Some(headers) = proxy_headers { level.proxy_set_header = headers; }
+        if let Some(params) = fastcgi_params { level.fastcgi_param = params; }
+        if let Some(c) = catch_stderr { level.fastcgi_catch_stderr = c; }
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
         if let Some(limits) = limits { level.limit_req = limits; }
         if let Some(conns) = conns { level.limit_conn = conns; }
@@ -3167,7 +3186,8 @@ mod tests {
         assert_eq!(w[0].0, "t.conf:2");
         assert!(w[0].1.starts_with("no \"fastcgi_param SCRIPT_FILENAME\" applies"), "{}", w[0].1);
         assert_eq!(warned("location /x { fastcgi_param QUERY_STRING $query_string; fastcgi_pass 127.0.0.1:9000; }").len(), 1);
-        assert_eq!(warned(&format!("{script}\nlocation /x {{ fastcgi_param A b; fastcgi_pass 127.0.0.1:9000; }}")).len(), 1);
+        let w = warned(&format!("{script}\nlocation /x {{ fastcgi_param A b; fastcgi_pass 127.0.0.1:9000; }}"));
+        assert_eq!(w.iter().map(|w| w.1.split_once(':').map_or("", |s| s.0)).collect::<Vec<_>>(), ["\"fastcgi_param SCRIPT_FILENAME\" of t.conf", "no \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\""]);
         // Inherited from the server, or set in the location.
         assert!(warned(&format!("{script}\nlocation /x {{ fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
         assert!(warned(&format!("location /x {{ {script} fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
