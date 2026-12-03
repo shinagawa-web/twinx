@@ -362,7 +362,7 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
-/// An add_header, add_trailer, proxy_set_header, proxy_pass or if directive's value as written and where it is, FILE:LINE, as
+/// An add_header, add_trailer, proxy_set_header, proxy_pass, if or limit_except directive's value as written and where it is, FILE:LINE, as
 /// `twinx explain` says them.
 #[derive(Debug, Clone)]
 pub struct Written {
@@ -584,7 +584,7 @@ pub struct Level {
     pub ssl_ecdh_curve: Option<String>,
     pub ssl_session_ticket_key: Vec<PathBuf>,
     pub ssl_conf_command: Vec<(String, String)>,
-    pub limit_except: Option<(Vec<String>, Arc<Level>)>,
+    pub limit_except: Option<(Vec<String>, Arc<Level>, Written)>,
     pub proxy_ssl_session_reuse: bool,
     pub ssl_sessions: crate::tls::Sessions,
     pub ssl_certificate_cache: Option<Arc<crate::tls::CertCache>>,
@@ -1947,7 +1947,7 @@ impl Builder<'_> {
         if let Some((methods, d)) = limit {
             let mut inner = Level { script: Vec::new(), ..level.clone() };
             self.level(d.block.as_deref().unwrap_or_default(), LMT, &mut inner)?;
-            level.limit_except = Some((methods, Arc::new(inner)));
+            level.limit_except = Some((methods, Arc::new(inner), Written { value: d.args.join(" "), at: d.at.clone() }));
         }
         Ok(())
     }
@@ -3202,7 +3202,7 @@ mod tests {
     fn directives_nginx_allows_in_more_places() {
         let c = build_text("http { server { listen 127.0.0.1:8080; location / { limit_except GET { access_log /dev/null; } if ($uri) { post_action /x; } } } }").unwrap();
         let level = &c.servers[0].locations[0].level;
-        assert!(level.limit_except.as_ref().is_some_and(|(_, l)| l.access_log.len() == 1));
+        assert!(level.limit_except.as_ref().is_some_and(|(_, l, _)| l.access_log.len() == 1));
         let Some(Op::If(_, _, inner, _)) = level.script.first() else { panic!("no if") };
         assert_eq!(inner.post_action.as_deref(), Some("/x"));
         assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver 127.0.0.1; resolver_timeout 5s; } }").is_ok());

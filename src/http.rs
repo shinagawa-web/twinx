@@ -1219,6 +1219,13 @@ async fn delayed(delay: Duration, client: Option<&Stream>) -> bool {
     }
 }
 
+/// Whether the allow and deny rules of `level` deny a client at `ip`: the first rule that takes it
+/// decides.
+pub fn denied(level: &Level, ip: std::net::IpAddr) -> bool {
+    let ip = crate::geo::mapped(ip);
+    level.access.iter().find(|(net, _)| net.is_none_or(|n| n.holds(ip))).is_some_and(|(_, allow)| !*allow)
+}
+
 async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let mut kept: Option<Box<Response>> = None;
     for step in 0..3 {
@@ -1238,8 +1245,7 @@ async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Op
 }
 
 fn access_rules(level: &Level, r: &Request) -> Option<Box<Response>> {
-    let ip = crate::geo::mapped(r.peer.ip());
-    if level.access.iter().find(|(net, _)| net.is_none_or(|n| n.holds(ip))).is_none_or(|(_, allow)| *allow) { return None }
+    if !denied(level, r.peer.ip()) { return None }
     if !level.satisfy_any { error_log(level, r, "access forbidden by rule"); }
     Some(Box::new(special(403)))
 }
@@ -3453,8 +3459,13 @@ fn located<'a>(server: &'a Server, r: &Request, uri: &str) -> Found<'a> {
     if let Some(Match::Regex(re)) = regex.map(|i| &server.locations[i].kind) {
         if let Some(caps) = re.captures(&crate::vars::bytes(uri)) { r.set_byte_captures(re, &caps); }
     }
-    let limited = found.1.limit_except.as_ref().filter(|(methods, _)| !methods.contains(&r.method)).map(|(_, l)| &**l);
-    (found.0, limited.unwrap_or(found.1), found.2)
+    (found.0, limited(found.1, r).unwrap_or(found.1), found.2)
+}
+
+/// The level of the location level `level`'s limit_except when it applies to `r`: when the
+/// request's method is not one it lists (GET lists HEAD too), as nginx's.
+pub fn limited<'a>(level: &'a Level, r: &Request) -> Option<&'a Level> {
+    level.limit_except.as_ref().filter(|(methods, ..)| !methods.contains(&r.method)).map(|(_, l, _)| &**l)
 }
 
 #[cfg(test)]
