@@ -63,10 +63,15 @@ my @rows = (
 	'aio_write', 'location', 'aio_write on;', 0,
 	'ssl_buffer_size', 'tls', 'ssl_buffer_size 4k;', 0,
 	'ssl_dhparam', 'tls', 'ssl_dhparam dhparam.pem;', 0,
-	'open_file_cache_valid', 'location', 'open_file_cache_valid 60s;', 0,
-	'open_file_cache_min_uses', 'location', 'open_file_cache_min_uses 3;', 0,
+	'ssl_early_data', 'tls',
+		'ssl_early_data on; add_header X-Early "[$ssl_early_data]";', 0,
+	'open_file_cache', 'location', 'open_file_cache max=10 inactive=60s;', 0,
+	'open_file_cache_valid', 'location',
+		'open_file_cache max=10; open_file_cache_valid 60s;', 0,
+	'open_file_cache_min_uses', 'location',
+		'open_file_cache max=10; open_file_cache_min_uses 3;', 0,
 	'open_file_cache_errors', 'location',
-		'open_file_cache off; open_file_cache_errors on;', 0,
+		'open_file_cache max=10; open_file_cache_errors on;', 0,
 	'uninitialized_variable_warn', 'location', 'uninitialized_variable_warn off;', 0,
 	'http2_max_requests', 'http', 'http2_max_requests 1;', 0,
 	'http2_max_field_size', 'http', 'http2_max_field_size 64;', 0,
@@ -144,6 +149,15 @@ for my $n (0 .. $#answers) {
 	$locations .= "        location /a$n/ { $answers[$n][1] }\n";
 }
 
+# open_file_cache with files changed on disk: /ofc/ keeps what it opened for
+# 60s, /ofs/ for 1s
+$locations .= "        location /ofc/ { open_file_cache max=10 inactive=60s;"
+	. " open_file_cache_valid 60s; open_file_cache_min_uses 1;"
+	. " open_file_cache_errors on; }\n"
+	. "        location /ofs/ { open_file_cache max=10;"
+	. " open_file_cache_valid 1s; open_file_cache_errors on; }\n";
+my @changes = qw/ append rename delete create /;
+
 $t->write_file_expand('nginx.conf', <<"END");
 
 %%TEST_GLOBALS%%
@@ -203,13 +217,20 @@ for my $n (0 .. $#answers) {
 	mkdir "$d/a$n";
 	$t->write_file("a$n/large.html", $files{'large.html'});
 }
+for my $dir (qw/ ofc ofs /) {
+	mkdir "$d/$dir";
+	$t->write_file("$dir/$_.html", "old $_") for qw/ append rename delete /;
+}
 
 # per file, and per TLS version for a tls row: plain (status, Content-Type,
 # Content-Length, ETag, body) and with Accept-Encoding: gzip (status,
 # Content-Type, Content-Encoding, Vary, body); per answer case: status,
-# Content-Encoding, ETag, body
+# Content-Encoding, ETag, body; for open_file_cache, each of @changes: the
+# first answer in both locations, the answer within valid and the answer
+# after it; and for ssl_early_data, a TLS 1.3 session resumed with 0-RTT:
+# early data accepted, status, $ssl_early_data, body
 $t->plan(keys(%files) * 10 * (map { $_->[3] ? (1, 1) : 1 } @cases)
-	+ 4 * @answers);
+	+ 4 * @answers + 4 * @changes + 4);
 
 $t->run();
 
@@ -266,6 +287,23 @@ for my $case (@cases) {
 	$passed{$name} = $ok;
 }
 
+# ssl_early_data: the request sent as early data on a resumed TLS 1.3 session
+
+{
+	my ($n) = map { $_->[1] } grep { $_->[0] eq 'ssl_early_data' } @cases;
+	my $port = port(8443 + $n);
+	$t->write_file('early.txt', "GET /$n/small.html HTTP/1.1" . CRLF
+		. 'Host: localhost' . CRLF . 'Connection: close' . CRLF . CRLF);
+	my $client = "openssl s_client -connect 127.0.0.1:$port -tls1_3 -ign_eof";
+	`$client -sess_out $d/early.sess < $d/early.txt 2>&1`;
+	my $r = `$client -sess_in $d/early.sess -early_data $d/early.txt < /dev/null 2>&1`;
+	my $ok = like($r, qr/Early data was accepted/, 'ssl_early_data, accepted');
+	$ok &= like($r, qr/^HTTP\/1\.1 200 OK\x0d$/m, 'ssl_early_data, status');
+	$ok &= like($r, qr/^X-Early: \[1\]\x0d$/m, 'ssl_early_data, variable');
+	$ok &= like($r, qr/\x0d\x0a\x0d\x0asmall/, 'ssl_early_data, body');
+	$passed{ssl_early_data} &&= $ok;
+}
+
 my @names = map { $_->[0] } @cases;
 
 for my $n (0 .. $#answers) {
@@ -295,8 +333,70 @@ for my $n (0 .. $#answers) {
 	$passed{$name} &&= $ok;
 }
 
+# a file served once, then appended to, replaced by a rename, deleted, or
+# created where it was missing: within open_file_cache_valid nginx answers as
+# it did (the same length, Last-Modified and ETag, and the old body from the
+# descriptor it keeps; with open_file_cache_errors on, still 404), and after it
+# as the file is now
+
+my %first;
+my $ofc = 1;
+for my $dir (qw/ ofc ofs /) {
+	for my $change (@changes) {
+		my $r = $first{"$dir/$change"} = answer("/$dir/$change.html");
+		my $old = "old $change";
+		$ofc &= like($r, $change eq 'create' ? qr/^404 / :
+			qr/^200 ${\ length $old} \S.* "[0-9a-f]+-[0-9a-f]+" \Q$old\E$/,
+			"open_file_cache, /$dir/, $change, first");
+	}
+}
+
+for my $dir (qw/ ofc ofs /) {
+	open my $fh, '>>', "$d/$dir/append.html" or die "Can't append: $!\n";
+	print $fh ' and more';
+	close $fh;
+	$t->write_file("$dir/new.html", 'new rename, longer');
+	rename "$d/$dir/new.html", "$d/$dir/rename.html"
+		or die "Can't rename: $!\n";
+	unlink "$d/$dir/delete.html" or die "Can't delete: $!\n";
+	$t->write_file("$dir/create.html", 'created');
+}
+
+for my $change (@changes) {
+	$ofc &= is(answer("/ofc/$change.html"), $first{"ofc/$change"},
+		"open_file_cache, $change, within valid");
+}
+
+# past the 1s of /ofs/
+select undef, undef, undef, 2.1;
+
+my %now = (append => 'old append and more', rename => 'new rename, longer',
+	create => 'created');
+for my $change (@changes) {
+	my $body = $now{$change};
+	$ofc &= like(answer("/ofs/$change.html"), defined $body
+		? qr/^200 ${\ length $body} \S.* "[0-9a-f]+-[0-9a-f]+" \Q$body\E$/
+		: qr/^404 /, "open_file_cache, $change, after valid");
+}
+$passed{open_file_cache} &&= $ofc;
+
 diag("$_: " . ($passed{$_} ? 'done' : 'not done')) for @names;
 diag("tuning: " . (grep { $_ } values %passed) . " of " . @names);
+
+###############################################################################
+
+# status, Content-Length, Last-Modified, ETag and body of a GET, joined by
+# spaces
+
+sub answer {
+	my ($uri) = @_;
+	my ($head, $body) = split /\x0d\x0a\x0d\x0a/, http_get($uri) // '', 2;
+	$head //= '';
+	my ($status) = $head =~ /^HTTP\/1\.1 (\d+)/;
+	my @h = map { $head =~ /\x0d\x0a$_: ([^\x0d]*)/i ? $1 : '-' }
+		qw/ Content-Length Last-Modified ETag /;
+	return join ' ', $status // '-', @h, $body // '';
+}
 
 ###############################################################################
 

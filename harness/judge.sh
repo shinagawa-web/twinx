@@ -10,8 +10,10 @@
 #   judge.sh verdict    judge the pull request's results by nginx's (reference.json
 #                       in $JUDGE_DIR/out) on the completed stages, and write the verdict
 #   judge.sh deps       build main (HEAD) and set its dependencies apart in $DEPS_OUT,
-#                       for judge.yml to save; run with a JUDGE_DIR of its own, so that
-#                       nothing the pull request's code could write gets in
+#                       for judge-caches.yml to save on a push to main (runs on
+#                       pull_request_target may only read the cache)
+#   judge.sh reference  nginx-tests against nginx on HEAD's stage, into
+#                       $OUT/reference.json, for judge-caches.yml to save
 #
 # Everything that comes from the pull request (cargo build with its build
 # scripts, cargo test, twinx) runs in a container that sees only a copy of the
@@ -137,6 +139,12 @@ deps() {
   rm -rf "$tree/target/$TWINX_PROFILE/build"/twinx-*
   mv "$tree/target/$TWINX_PROFILE/build" "$DEPS_OUT/target/$TWINX_PROFILE/"
   mv "$JUDGE_DIR/cargo/registry" "$DEPS_OUT/cargo/"
+}
+
+# nginx's results on HEAD's stage, as pr measures them where judge.yml restored none.
+reference() {
+  python3 "$HARNESS/run_tests.py" --nginx \
+    --stage "$(git show HEAD:status/stage.txt)" --out "$OUT/reference.json"
 }
 
 pr() {

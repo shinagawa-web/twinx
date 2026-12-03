@@ -288,11 +288,12 @@ pub struct Sessions {
     pub cache: bool,
     pub zone: Option<&'static crate::shm::Zone>,
     pub timeout: u64,
+    pub early_data: bool,
 }
 
 impl Default for Sessions {
     fn default() -> Sessions {
-        Sessions { tickets: true, cache: false, zone: None, timeout: 300 }
+        Sessions { tickets: true, cache: false, zone: None, timeout: 300, early_data: false }
     }
 }
 
@@ -709,14 +710,24 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     config.ignore_client_order = options.prefer;
     config.cert_compressors = if options.compress { vec![rustls::compress::ZLIB_COMPRESSOR] } else { Vec::new() };
     let sessions = options.sessions;
+    // rustls accepts 0-RTT only on a session resumed from the server's own store: it refuses early
+    // data whenever a ticketer is enabled. nginx with ssl_early_data on accepts it on a resumed
+    // ticket too, so with early data on, twinx keeps the session on the server instead, and the
+    // client still resumes: ssl_session_cache's shared zone when there is one, else an in-memory
+    // cache, even with "ssl_session_cache off" or "none", and with no ticketer even when
+    // ssl_session_tickets is on. In TLS 1.3 the client then gets a ticket that only names the
+    // stored session, which it resumes the same way; ssl_session_ticket_key is checked but unused.
+    let stored = sessions.cache || sessions.early_data;
     config.session_storage = match sessions.zone {
         Some(zone) => Arc::new(Shared(zone, sessions.timeout, context)),
-        None if sessions.cache => Arc::new(Kept(rustls::server::ServerSessionMemoryCache::new(20480))),
+        None if stored => Arc::new(Kept(rustls::server::ServerSessionMemoryCache::new(20480))),
         None => Arc::new(rustls::server::NoServerSessionStorage {}),
     };
     let file = options.ticket_keys.iter().map(|f| TicketKey::load(f)).collect::<Result<Vec<_>, _>>()?;
     let keys = Rotated::new(sessions.zone.map(|z| (z, sessions.timeout)), file)?;
-    if sessions.tickets { config.ticketer = Arc::new(Timed(keys, sessions.timeout, context)); }
+    if sessions.tickets && !sessions.early_data { config.ticketer = Arc::new(Timed(keys, sessions.timeout, context)); }
+    // nginx's TLS 1.3 tickets allow 16384 bytes of early data when ssl_early_data is on.
+    if sessions.early_data { config.max_early_data_size = 16384; }
     Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp })
 }
 
@@ -753,6 +764,9 @@ pub struct Session {
     pub alpn: String,
     pub sigalg: String,
     pub client_sigalg: String,
+    // The early data the client sent in its first flight: the start of its first request.
+    pub early_data: Vec<u8>,
+    pub early: bool,
 }
 
 const CIPHERS: &[(u16, &str)] = &[
@@ -1014,7 +1028,11 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     let alpn = String::from_utf8_lossy(conn.alpn_protocol().unwrap_or_default()).into_owned();
     let id = id.iter().map(|b| format!("{b:02x}")).collect();
     let resumed_name = (reused && protocol == "TLSv1.2").then(|| was.lock().unwrap().take()).flatten();
-    Some((stream, tls, Session { protocol, server_name: sent.unwrap_or(name), resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, ..Session::default() }))
+    // tokio-rustls finishes the handshake with the early data still kept apart from the stream.
+    let mut stream = stream;
+    let mut early_data = Vec::new();
+    if let Some(mut early) = stream.get_mut().1.early_data() { std::io::Read::read_to_end(&mut early, &mut early_data).ok()?; }
+    Some((stream, tls, Session { protocol, server_name: sent.unwrap_or(name), resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }))
 }
 
 #[derive(Debug)]

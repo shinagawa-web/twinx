@@ -6,8 +6,15 @@ FROM nginx@sha256:42c68eab6f7e22611786a9fe1d1c019e275c50185bd54b8f75dc2b91843227
 
 ARG NGINX_TESTS_COMMIT=cf2b5bf5f98f578a0a3da13c8c507c996f5f74fe
 
+# Besides Perl and its TLS modules, what nginx-tests' files skip without: FCGI
+# (fastcgi), SCGI (scgi), memcached with Cache::Memcached and ::Fast (memcached),
+# uwsgi with its Python 3 plugin (uwsgi) and CryptX (grpc).
 RUN apt-get update -q \
  && apt-get install -y -q --no-install-recommends perl libio-socket-ssl-perl libnet-ssleay-perl libfcgi-perl git ca-certificates \
+      libscgi-perl \
+      memcached libcache-memcached-perl libcache-memcached-fast-perl \
+      uwsgi-core uwsgi-plugin-python3 \
+      libcryptx-perl \
  && git init -q /nginx-tests \
  && git -C /nginx-tests fetch -q --depth 1 https://github.com/nginx/nginx-tests.git "$NGINX_TESTS_COMMIT" \
  && git -C /nginx-tests checkout -q FETCH_HEAD \
