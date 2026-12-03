@@ -251,16 +251,19 @@ files = [
   "http_disable_symlinks.t", "random_index.t", "range_flv.t", "referer.t",
   # mp4, which the image runs with ffmpeg since #734 (4)
   "mp4.t", "mp4_ssi.t", "mp4_start_key_frame.t", "range_mp4.t",
-  # group B extra tests (#736) (23)
+  # group B extra tests (#736) (30)
   "twinx_browser_autoindex_mp4.t", "twinx_core_answers.t",
   "twinx_core_files.t", "twinx_events.t", "twinx_fastcgi_buffering.t",
   "twinx_fastcgi_cache.t", "twinx_fastcgi_cache_stale.t",
   "twinx_fastcgi_conn.t", "twinx_fastcgi_headers.t", "twinx_geoip.t",
   "twinx_grpc_options.t", "twinx_grpc_ssl.t", "twinx_gzip_options.t",
-  "twinx_h2_options.t", "twinx_main_context.t", "twinx_memcached_options.t",
-  "twinx_proxy_ssl_hash.t", "twinx_scgi_buffering.t", "twinx_scgi_conn.t",
-  "twinx_ssi_options.t", "twinx_uwsgi_buffering.t", "twinx_uwsgi_conn.t",
-  "twinx_uwsgi_headers.t",
+  "twinx_h2_options.t", "twinx_h3_options.t", "twinx_main_context.t",
+  "twinx_memcached_options.t", "twinx_proxy_ssl_hash.t",
+  "twinx_scgi_buffering.t", "twinx_scgi_cache.t", "twinx_scgi_cache_stale.t",
+  "twinx_scgi_conn.t", "twinx_scgi_headers.t", "twinx_ssi_options.t",
+  "twinx_uwsgi_buffering.t", "twinx_uwsgi_cache.t",
+  "twinx_uwsgi_cache_stale.t", "twinx_uwsgi_conn.t", "twinx_uwsgi_headers.t",
+  "twinx_uwsgi_store_ssl.t",
   # stream (85)
   "proxy_protocol_ipv6.t", "proxy_protocol_unix.t", "stream_access.t",
   "stream_access_log.t", "stream_access_log_escape.t",
