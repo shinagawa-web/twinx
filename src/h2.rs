@@ -759,7 +759,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub end: End, pub trailers: Vec<(String, String)>, pub bodiless: bool, conn: Option<Conn>, home: Option<Home>, pub sent: bool, pub moved: Option<std::time::Instant> }
+pub struct Ending { pub end: End, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: bool, pub moved: Option<std::time::Instant> }
 
 type Home = (Arc<Upstream>, crate::upstream::Addr, usize, Option<Duration>);
 
@@ -937,7 +937,11 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
         }
         failed |= done && left.is_some_and(|n| n > 0);
         if failed { to_pipe.truncate(head_end); }
-        if failed || done { slot.lock().unwrap().end = if failed { End::Failed } else { End::Whole }; }
+        if failed || done {
+            let mut ending = slot.lock().unwrap();
+            ending.end = if failed { End::Failed } else { End::Whole };
+            ending.ended.notify_one();
+        }
         if pipe.write_all(&to_pipe).await.is_err() || failed { return }
         if done {
             // An upstream that skipped what was sent on streams it reset can count that against a flood limit, and the reset can come after the answer.

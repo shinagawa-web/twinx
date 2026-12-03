@@ -4305,6 +4305,21 @@ mod tests {
     }
 
     #[test]
+    fn grpc_pass_takes_grpc_urls_and_its_own_headers() {
+        let c = build_text("http { grpc_set_header X a; proxy_set_header Y b; server { location /a { grpc_pass grpc://127.0.0.1:1; location /a/b { } } \
+            location /s { grpc_pass grpcs://127.0.0.1:2; grpc_set_header Z c; grpc_buffer_size 8k; grpc_read_timeout 5s; } location /p { grpc_pass 127.0.0.1:3; proxy_pass http://127.0.0.1:4; } } }").unwrap();
+        let l = &c.servers[0].locations;
+        let (a, nested, s, p) = (&l[0].level, &l[l[0].children[0]].level, &l[2].level, &l[3].level);
+        assert!(a.grpc && !a.proxy.as_ref().unwrap().ssl && a.grpc_set_header[0].0 == "X");
+        assert!(!nested.grpc && nested.proxy.is_none());
+        assert!(s.grpc && s.proxy.as_ref().unwrap().ssl && s.grpc_set_header.len() == 1 && s.grpc_set_header[0].0 == "Z");
+        assert_eq!((s.grpc_buffer_size, s.grpc_timeouts[1], a.grpc_buffer_size), (8 << 10, Duration::from_secs(5), 4 << 10));
+        assert!(!p.grpc && p.proxy.is_some());
+        assert!(build_text("http { server { location / { grpc_pass grpc://127.0.0.1:1/x; } } }").is_err());
+        assert!(build_text("http { server { grpc_pass 127.0.0.1:1; } }").is_err());
+    }
+
+    #[test]
     fn empty_gif_is_only_in_locations_and_not_inherited() {
         let c = build_text("http { server { location / { empty_gif; location /a { } } } }").unwrap();
         let l = &c.servers[0].locations;
