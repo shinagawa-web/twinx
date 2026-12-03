@@ -1132,6 +1132,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         let files = crate::vars::Files {
             root: level.root.clone(), root_vars: level.root_vars.clone(), alias: level.alias.clone(), alias_vars: level.alias_vars.clone(),
             alias_len: level.alias_len, prefix: prefix.to_string(),
+            fastcgi_split: level.fastcgi_split_path_info.clone(), fastcgi_index: level.fastcgi_index.clone(),
         };
         *r.shared.files.lock().unwrap() = Some(files);
     }
@@ -1384,7 +1385,8 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
         break (out, headers, at, url);
     };
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
-    let kept: Vec<_> = headers.iter().filter(|h| !h.0.eq_ignore_ascii_case("status") && !h.0.eq_ignore_ascii_case("content-type")).cloned().collect();
+    // Content-Length is the body's own, sent once as for any answer.
+    let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
     let (status, body) = (crate::fastcgi::status(&headers), out.split_off(at));
     if let (Some(z), Some(valid)) = (zone, crate::cache::validity(&level.fastcgi_cache_valid, status)) { z.put((&key, &key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (crate::clock::seconds() + valid.as_secs() as i64, 0, 0), (Vec::new(), &r.headers)); }
     Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, upstream_addr: Some(url.trim_start_matches("fastcgi://").to_string()), ..Response::default() }
@@ -1397,7 +1399,13 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
         let path = os_path(&format!("{}{rest}", level.alias.clone().unwrap_or_else(|| root(level, r)).display()));
         if std::fs::metadata(&path).is_ok_and(|m| m.is_dir() == *dir) {
             let to = Request { uri: name, ..r.clone() };
-            return match &level.proxy { Some(p) => Box::pin(async move { proxy(p, level, &to, prefix, client).await }).await, None if to.uri.ends_with('/') => index(level, &to, &path), None => file_at(level, &to, path) };
+            return match (&level.proxy, &level.fastcgi) {
+                (Some(p), _) => Box::pin(async move { proxy(p, level, &to, prefix, client).await }).await,
+                // A file found goes to the FastCGI server, as nginx's try_files only sets the URI.
+                (None, Some(f)) => Box::pin(fastcgi(f, level, &to)).await,
+                (None, None) if to.uri.ends_with('/') => index(level, &to, &path),
+                (None, None) => file_at(level, &to, path),
+            };
         }
     }
     match &tf.fallback {
