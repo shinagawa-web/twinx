@@ -214,6 +214,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("limit_rate_after", HSL | LIF, 1, 1, false),
     ("if_modified_since", HSL, 1, 1, false),
     ("auth_basic", HSL | LMT, 1, 1, false),
+    ("allow", HSL | LMT, 1, 1, false),
+    ("deny", HSL | LMT, 1, 1, false),
+    ("satisfy", HSL, 1, 1, false),
     ("autoindex", HSL, 1, 1, false),
     ("autoindex_format", HSL, 1, 1, false),
     ("charset", HSL | LIF, 1, 1, false),
@@ -254,7 +257,7 @@ const REPEATED: &[&str] = &[
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
-    "types", "auth_request_set", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from",
+    "types", "auth_request_set", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
 ];
 
 const COMBINED: &str =
@@ -534,6 +537,8 @@ pub struct Level {
     pub limit_conn_status: u16,
     pub limit_conn_dry_run: bool,
     pub real_ip_from: Vec<crate::geo::Net>,
+    pub access: Vec<(Option<crate::geo::Net>, bool)>,
+    pub satisfy_any: bool,
     pub real_ip_header: String,
     pub real_ip_recursive: bool,
     pub proxy_limit_rate: Template,
@@ -650,7 +655,9 @@ pub struct Server {
 /// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl"];
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
-const LISTEN_VALUES: &[&str] = &["setfib", "fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
+// setfib= is left out: nginx has it only where SO_SETFIB exists, and on Linux it says
+// "invalid parameter".
+const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
 
 pub const LISTEN_BACKLOG: i32 = 511;
 
@@ -1298,6 +1305,13 @@ impl Builder<'_> {
                     let quic = d.args[1..].iter().any(|a| a == "quic");
                     let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
                     if let Some(a) = d.args[1..].iter().find(|a| !LISTEN_WORDS.contains(&a.as_str()) && !valued(a)) { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
+                    // twinx opens no UDP socket for HTTP/3, and a TCP one would answer in its place.
+                    // Serving stops at it; checking notes it and reads on.
+                    if quic {
+                        let what = "\"listen ... quic\" is not implemented by twinx".to_string();
+                        if !crate::config::analyzing() { return Err(format!("{what} in {}", d.at)); }
+                        crate::config::note(&d.at, what);
+                    }
                     let options = d.args[1..].iter().any(|a| valued(a) || ["deferred", "bind", "reuseport"].contains(&a.as_str()));
                     let default = d.args[1..].iter().any(|a| a == "default_server" || a == "default");
                     for a in &addrs {
@@ -1403,6 +1417,7 @@ impl Builder<'_> {
         let mut limits: Option<Vec<crate::limit::Limit>> = None;
         let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
         let mut real_from: Option<Vec<crate::geo::Net>> = None;
+        let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
         let mut types: Option<HashMap<String, String>> = None;
         let (mut hidden, mut passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
@@ -1742,6 +1757,11 @@ impl Builder<'_> {
                 "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
                 "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
                 "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
+                "allow" | "deny" => {
+                    let net = if d.args[0] == "all" { None } else { Some(crate::geo::net(&d.args[0]).ok_or_else(|| at(format!("invalid parameter \"{}\"", d.args[0])))?) };
+                    access.get_or_insert_default().push((net, d.name == "allow"));
+                }
+                "satisfy" => level.satisfy_any = ["all", "any"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"satisfy\" directive, it must be \"all\" or \"any\"", d.args[0])))? == 1,
                 "set_real_ip_from" => real_from.get_or_insert_default().extend(real_ip_from(&d.args[0]).map_err(at)?),
                 "real_ip_header" => level.real_ip_header = d.args[0].clone(),
                 "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
@@ -1772,6 +1792,7 @@ impl Builder<'_> {
         if let Some(limits) = limits { level.limit_req = limits; }
         if let Some(conns) = conns { level.limit_conn = conns; }
         if let Some(from) = real_from { level.real_ip_from = from; }
+        if let Some(access) = access { level.access = access; }
         if let Some(types) = types { level.types = Some(Arc::new(types)); }
         if let Some(hidden) = hidden { level.proxy_hide_header = hidden; }
         if let Some(passed) = passed { level.proxy_pass_header = passed; }
@@ -3496,11 +3517,14 @@ mod tests {
         }
         for conf in [
             "http { gzip on; root /a; server { gzip on; root /a; location / { gzip on; root /a; if ($uri) { gzip on; root /a; } if ($uri) { gzip on; } } } server { gzip on; } }",
-            "http { index a; index a; server { listen 8080; listen 8081; listen 8080 quic; location / { } location = / { } location ~ a { } location ~ a { } location @a { } location @a { } } }",
+            "http { index a; index a; server { listen 8080; listen 8081; location / { } location = / { } location ~ a { } location ~ a { } location @a { } location @a { } } }",
             "http { server { listen 8080; location /a { location /a { } } } server { listen 8080; location /a { } } }",
         ] {
             assert!(build_text(conf).is_ok(), "{conf}");
         }
+        // A quic listen is a socket of its own, so it is no duplicate of a TCP one on the same port.
+        let conf = "http { server { listen 8080; listen 8080 quic; } }";
+        assert!(crate::config::analysis(|| build_text(conf)).0.is_ok(), "{conf}");
         assert!(REPEATED.iter().all(|r| DIRECTIVES.iter().any(|d| d.0 == *r)));
     }
 
@@ -4068,9 +4092,9 @@ mod tests {
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { accept_mutex on; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { allow all; } } } }");
+        let (built, notes) = analyzed("events { accept_mutex on; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["accept_mutex", "hash", "rewrite_log", "ssi", "allow"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        assert_eq!(notes, ["accept_mutex", "hash", "rewrite_log", "ssi", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
@@ -4100,6 +4124,25 @@ mod tests {
         // Serving still stops at each.
         assert_eq!(build_text("http { charset_map koi8-r utf-8 { C0 D18E; } }").unwrap_err(), "\"charset_map\" to \"utf-8\" is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { server { set $proxy_port 1; } }").unwrap_err(), "\"set\" of the \"$proxy_port\" variable is not implemented by twinx in t.conf:1");
+    }
+
+    #[test]
+    fn listen_quic_is_refused_when_serving_and_noted_when_checking() {
+        // Checking reads on past it.
+        let (built, notes) = analyzed("http {\nserver {\nlisten 8443;\nlisten 8443 quic;\nserver_name a;\n}\n}\n");
+        assert_eq!(built.unwrap().servers[0].names.len(), 1);
+        assert_eq!(notes, ["t.conf:4: \"listen ... quic\" is not implemented by twinx"]);
+        assert_eq!(build_text("http { server { listen 8443 quic; } }").unwrap_err(), "\"listen ... quic\" is not implemented by twinx in t.conf:1");
+    }
+
+    #[test]
+    fn listen_setfib_is_refused_as_nginx_on_linux_does() {
+        // nginx 1.30.6 on Linux: invalid parameter "setfib=1". Checking refuses it too.
+        let want = "invalid parameter \"setfib=1\" in t.conf:1";
+        assert_eq!(build_text("http { server { listen 8080 setfib=1; } }").unwrap_err(), want);
+        assert_eq!(analyzed("http { server { listen 8080 setfib=1; } }").0.unwrap_err(), want);
+        // nginx on Linux accepts accept_filter=, only saying it is ignored.
+        assert!(build_text("http { server { listen 8080 accept_filter=dataready; } }").is_ok());
     }
 
     #[test]
@@ -4222,6 +4265,7 @@ mod tests {
         assert_eq!(refused("events { } http { keepalive_disable msie6 safari none; }"), invalid("keepalive_disable", 1));
         // Serving refuses them too, by their count.
         assert_eq!(build_text("http { server { location / { satisfy; } } }").unwrap_err(), invalid("satisfy", 1));
+        assert_eq!(build_text("http { gzip_proxied; }").unwrap_err(), invalid("gzip_proxied", 1));
         assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), invalid("break", 1));
         // A valid count is accepted: a block, NGX_CONF_1MORE and NGX_CONF_2MORE, and skipped ones.
         let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\ngzip_proxied expired no-cache;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");

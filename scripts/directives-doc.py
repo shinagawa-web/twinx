@@ -28,6 +28,21 @@ OUT = os.path.join(ROOT, "docs", "directives.md")
 # Directives the configuration parser reads itself (src/config.rs), wherever they are.
 PARSER = {"include"}
 
+# Options twinx accepts but does not carry out, with the reason each changes
+# nothing a client sees. Each is a row of harness/nginx-tests/extra/twinx_noop.t,
+# which shows nginx and twinx give the same response with it set (#651 2.1):
+# add a row there and an entry here together.
+NOOPS = [
+    ("access_log ... buffer=` / `flush=",
+     "twinx writes each line when its request ends, so lines appear earlier than with nginx, never later;"
+     " the response is the same."),
+    ("postpone_output",
+     "only decides how a response is split into writes; the bytes the client gets are the same."),
+    ("output_buffers",
+     "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the"
+     " response is the same."),
+]
+
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.
 FLAGS = {
     "MAIN": "Main",
@@ -121,6 +136,11 @@ def main():
         "|---|---|---|",
     ]
     out += [f"| `{m}` | {len(modules[m][0])} | {len(modules[m][1])} |" for m in some]
+    out += ["", "## Accepted but not carried out (no-op)", "",
+            "twinx accepts these options and does nothing with them, because what they change is not"
+            " seen by a client. Each has a case in `harness/nginx-tests/extra/twinx_noop.t` showing that"
+            " nginx 1.30.6 and twinx give the same response with it set.", ""]
+    out += [f"- `{option}`: {reason}" for option, reason in NOOPS]
     for m in some:
         acc, rest = modules[m]
         out += ["", f"## {m}", "",
