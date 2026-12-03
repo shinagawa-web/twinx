@@ -869,7 +869,8 @@ const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset
 
 /// Read for checking and explaining, leaves out each directive that twinx does not implement,
 /// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
-/// lua-nginx-module has it (LUA_DIRECTIVES), and as unknown otherwise. Serving stops at it as unknown.
+/// lua-nginx-module has it (LUA_DIRECTIVES), and as unknown otherwise. Serving stops at it as
+/// not implemented if nginx has it, and as unknown otherwise.
 /// One that nginx has is first refused, as nginx refuses it, where nginx does not allow it.
 /// `ctx` is where `block` is, if it is somewhere nginx reads directives.
 fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<Directive>, String> {
@@ -928,12 +929,18 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
 /// lua-nginx-module has it (LUA_DIRECTIVES), and as unknown otherwise.
 fn unimplemented(name: &str) -> String {
     if nginx_has(name) {
-        format!("\"{name}\" is not implemented by twinx")
+        not_implemented(name)
     } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
         format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
     } else {
         format!("unknown directive \"{name}\", perhaps from a third-party module")
     }
+}
+
+/// The message for a directive nginx has that twinx does not implement, the same in checking
+/// and in serving.
+fn not_implemented(name: &str) -> String {
+    format!("\"{name}\" directive is not implemented by twinx")
 }
 
 /// Reads, for checking and explaining, a block that twinx leaves out as a whole, as stream and
@@ -1141,7 +1148,13 @@ impl Builder<'_> {
         let at = &d.at;
         let named = || DIRECTIVES.iter().filter(|s| s.0 == d.name);
         let spec = named().find(|s| s.1 & ctx != 0).or_else(|| named().next());
-        let (_, where_, min, max, block) = spec.ok_or_else(|| format!("unknown directive \"{}\" in {at}", d.name))?;
+        // One that nginx has is not implemented by twinx, not unknown: serving stops at it as such.
+        // nginx counts its arguments first.
+        let (_, where_, min, max, block) = spec.ok_or_else(|| match nginx_has(&d.name) {
+            true if !nginx_takes(&d.name, d.args.len()) => format!("invalid number of arguments in \"{}\" directive in {at}", d.name),
+            true => format!("{} in {at}", not_implemented(&d.name)),
+            false => format!("unknown directive \"{}\" in {at}", d.name),
+        })?;
         if where_ & ctx == 0 { return Err(format!("\"{}\" directive is not allowed here in {at}", d.name)); }
         if d.block.is_some() != *block { return Err(format!("directive \"{}\" has no opening \"{{\" in {at}", d.name)); }
         if d.args.len() < *min || d.args.len() > *max || !nginx_takes(&d.name, d.args.len()) { return Err(format!("invalid number of arguments in \"{}\" directive in {at}", d.name)); }
@@ -3991,7 +4004,7 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         // map and geo are implemented, so they define their variables without a note.
         assert_eq!(notes, [
-            "t.conf:4: \"perl_set\" is not implemented by twinx",
+            "t.conf:4: \"perl_set\" directive is not implemented by twinx",
             "t.conf:4: the value of $skipped_split (\"perl_set\") is not known",
         ]);
     }
@@ -4046,22 +4059,28 @@ mod tests {
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
-            "t.conf:2: \"perl_set\" is not implemented by twinx",
+            "t.conf:2: \"perl_set\" directive is not implemented by twinx",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
-            "t.conf:6: \"gzip_proxied\" is not implemented by twinx",
-            "t.conf:11: \"stream\" is not implemented by twinx",
-            "t.conf:11: \"server\" is not implemented by twinx",
-            "t.conf:11: \"listen\" is not implemented by twinx",
+            "t.conf:6: \"gzip_proxied\" directive is not implemented by twinx",
+            "t.conf:11: \"stream\" directive is not implemented by twinx",
+            "t.conf:11: \"server\" directive is not implemented by twinx",
+            "t.conf:11: \"listen\" directive is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
         let (built, notes) = analyzed("events { accept_mutex on; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { allow all; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["accept_mutex", "hash", "rewrite_log", "ssi", "allow"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
-        // Serving still stops at each.
-        assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), "unknown directive \"perl_set\" in t.conf:1");
-        assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
-        assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), "unknown directive \"stream\" in t.conf:1");
+        assert_eq!(notes, ["accept_mutex", "hash", "rewrite_log", "ssi", "allow"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
+        let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
+        assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), not_implemented("gzip_proxied"));
+        assert_eq!(build_text("events { accept_mutex on; }").unwrap_err(), not_implemented("accept_mutex"));
+        assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
+        assert_eq!(build_text("mail { server { listen 1; } }").unwrap_err(), not_implemented("mail"));
+        assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
+        // A name nginx does not have stays unknown.
+        assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
     }
 
     #[test]
@@ -4071,7 +4090,7 @@ mod tests {
         let (built, notes) = analyzed(text);
         assert_eq!(built.unwrap().servers.len(), 1);
         // Skipped directives are noted first, as they are left out before the rest is read.
-        assert_eq!(notes, ["t.conf:6: \"stream\" is not implemented by twinx", "t.conf:2: \"charset_map\" to \"utf-8\" is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:6: \"stream\" directive is not implemented by twinx", "t.conf:2: \"charset_map\" to \"utf-8\" is not implemented by twinx"]);
         // So is a "set" of $proxy_host or $proxy_port.
         let (built, notes) = analyzed("http {\nserver {\nset $proxy_host x;\nlocation / { set $proxy_port 1; }\n}\n}");
         assert!(built.is_ok(), "{built:?}");
@@ -4127,13 +4146,13 @@ mod tests {
         // Where nginx allows it, it is only noted and left out.
         let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_types text/x;\nserver {\nlocation / {\ngzip_proxied any;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"ssi_types\" is not implemented by twinx", "t.conf:7: \"gzip_proxied\" is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:4: \"ssi_types\" directive is not implemented by twinx", "t.conf:7: \"gzip_proxied\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { server { listen 1; proxy_timeout 1s; } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["stream", "server", "listen", "proxy_timeout"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
-        // Serving is unchanged: it stops at the directive as unknown.
-        assert_eq!(build_text("gzip_proxied any;").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
+        assert_eq!(notes, ["stream", "server", "listen", "proxy_timeout"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        // Serving is unchanged: it stops at the directive.
+        assert_eq!(build_text("gzip_proxied any;").unwrap_err(), "\"gzip_proxied\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -4155,7 +4174,7 @@ mod tests {
         let text = "events { }\nstream {\nmap $remote_addr $m { default gzip_proxied; }\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         let (built, notes) = analyzed(text);
         assert_eq!(built.unwrap().servers.len(), 1);
-        let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" is not implemented by twinx");
+        let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" directive is not implemented by twinx");
         assert_eq!(notes, [
             noted("stream", 2), noted("map", 3), noted("server", 4), noted("listen", 5), noted("proxy_pass", 6),
             noted("mail", 9), noted("auth_http", 10), noted("server", 11), noted("listen", 12), noted("protocol", 13),
@@ -4201,8 +4220,8 @@ mod tests {
         assert_eq!(refused("events { } http { types_hash_max_size; }"), invalid("types_hash_max_size", 1));
         assert_eq!(refused("events { } http { gzip_proxied; }"), invalid("gzip_proxied", 1));
         assert_eq!(refused("events { } http { keepalive_disable msie6 safari none; }"), invalid("keepalive_disable", 1));
-        // Serving refuses them too, as unknown or by their count.
-        assert_eq!(build_text("http { server { location / { satisfy; } } }").unwrap_err(), "unknown directive \"satisfy\" in t.conf:1");
+        // Serving refuses them too, by their count.
+        assert_eq!(build_text("http { server { location / { satisfy; } } }").unwrap_err(), invalid("satisfy", 1));
         assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), invalid("break", 1));
         // A valid count is accepted: a block, NGX_CONF_1MORE and NGX_CONF_2MORE, and skipped ones.
         let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\ngzip_proxied expired no-cache;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");

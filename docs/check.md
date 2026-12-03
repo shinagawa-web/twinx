@@ -6,7 +6,7 @@
 
 It stops only where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out:
 
-- directives nginx has that twinx does not implement (`"ssi" is not implemented by twinx`)
+- directives nginx has that twinx does not implement (`"ssi" directive is not implemented by twinx`)
 - Lua (`"content_by_lua_block" is Lua (lua-nginx-module), which twinx does not run`)
 - directives nginx does not have, such as those of third-party modules (`unknown directive "geoip2", perhaps from a third-party module`)
 - variables whose value is not known (`the value of $date_gmt is not known: twinx does not provide it`)
