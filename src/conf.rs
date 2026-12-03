@@ -67,6 +67,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("starttls", MSM, 1, 1, false),
     ("ssl_certificate", MSM, 1, 1, false),
     ("ssl_certificate_key", MSM, 1, 1, false),
+    ("ssl_verify_client", MSM, 1, 1, false),
+    ("ssl_client_certificate", MSM, 1, 1, false),
+    ("ssl_trusted_certificate", MSM, 1, 1, false),
+    ("auth_http_pass_client_cert", MSM, 1, 1, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -913,6 +917,10 @@ struct MailLevel {
     starttls: Option<(crate::mail::Starttls, String)>,
     certificates: Vec<(PathBuf, String)>,
     keys: Vec<PathBuf>,
+    verify: u8,
+    client_certificate: Option<PathBuf>,
+    trusted_certificate: Option<PathBuf>,
+    pass_client_cert: bool,
     proxy_timeout: Duration,
     pass_error_message: bool,
     error_log: Option<Vec<(Arc<crate::log::Log>, usize)>>,
@@ -920,8 +928,13 @@ struct MailLevel {
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None }
     }
+}
+
+fn verify_client(value: &str) -> Result<u8, String> {
+    let i = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == value);
+    i.map(|i| i as u8).ok_or_else(|| format!("invalid value \"{value}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\""))
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
@@ -1391,8 +1404,9 @@ impl Builder<'_> {
             let l = self.mail_level(inner, MSRV, top.clone())?;
             let mut listen = Vec::new();
             let mut guessed = None;
+            let (mut ssl, mut ssl_at) = (Vec::new(), None);
             for e in inner.iter().filter(|e| e.name == "listen") {
-                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind") {
+                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind" && *p != "ssl") {
                     let known = ["ssl", "proxy_protocol", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "multipath"].iter().any(|k| p.starts_with(k));
                     return Err(if known { format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx in {}", e.at) } else { format!("invalid parameter \"{p}\" in {}", e.at) });
                 }
@@ -1400,6 +1414,7 @@ impl Builder<'_> {
                 if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
                 seen.push(addr);
                 listen.push(addr);
+                if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
                 if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
             }
             if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
@@ -1417,15 +1432,20 @@ impl Builder<'_> {
             }
             server.error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             server.starttls = l.starttls.as_ref().map_or(Starttls::Off, |s| s.0);
-            if let Some((_, at)) = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off) {
-                if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"starttls\" directive in {at}")) }
+            let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
+            if let Some((mode, at)) = ssl_at.as_ref().map(|at| ("listen ... ssl", at)).or(starttls) {
+                if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")) }
+                if [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
             }
+            (server.ssl, server.verify, server.pass_client_cert) = (ssl, l.verify, l.pass_client_cert);
             if !l.certificates.is_empty() && !crate::config::analyzing() {
                 let keys = &l.keys;
                 if keys.len() < l.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" in {}", l.certificates[keys.len()].0.display(), l.certificates[keys.len()].1)) }
                 let files: Vec<(&Path, &Path)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.as_path(), k.as_path())).collect();
-                let options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
-                server.tls = Some(crate::tls::server((&files, None), None, &[], options)?.config);
+                let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
+                let trust: Vec<&Path> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
+                let options = crate::tls::Options { verify: l.verify > 0, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: l.client_certificate.clone() };
+                server.tls = Some(Arc::new(crate::tls::server((&files, None), None, &trust, options)?));
             }
             servers.push(Arc::new(server));
         }
@@ -1478,6 +1498,10 @@ impl Builder<'_> {
                     if !certs_set[1] { l.keys.clear(); certs_set[1] = true; }
                     l.keys.push(self.path(&d.args[0]));
                 }
+                "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
+                "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
+                "ssl_trusted_certificate" => l.trusted_certificate = Some(self.path(&d.args[0])),
+                "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
                 _ => {}
             }
         }
@@ -1939,7 +1963,7 @@ impl Builder<'_> {
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
                 "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
-                "ssl_verify_client" => level.ssl_verify_client = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\"", d.args[0])))? as u8,
+                "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
                 "ssl_ocsp_responder" | "ssl_stapling_responder" => {
                     // nginx reads the URL of "ssl_ocsp_responder" only for a server that does TLS with "ssl_ocsp" on.
@@ -5179,6 +5203,9 @@ mod tests {
         assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025 foo; protocol pop3; } }"), "invalid parameter \"foo\" in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; imap_capabilities; }"), "invalid number of arguments in \"imap_capabilities\" directive in t.conf:1");
         assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_verify_client maybe; }"), "invalid value \"maybe\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; auth_http_pass_client_cert maybe; }"), "invalid value \"maybe\" in \"auth_http_pass_client_cert\" directive, it must be \"on\" or \"off\" in t.conf:1");
         let built = build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:8143; protocol imap; } }").unwrap();
         assert_eq!(built.mail.iter().map(|s| s.protocol).collect::<Vec<_>>(), [crate::mail::Protocol::Smtp, crate::mail::Protocol::Imap]);
         let built = build_text("mail { auth_http 127.0.0.1:80; proxy_timeout 15s; server { listen 127.0.0.1:25; error_log stderr info; error_log stderr debug; } server { listen 127.0.0.1:110; proxy_timeout 1s; } }").unwrap();

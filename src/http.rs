@@ -1050,7 +1050,7 @@ fn misdirected(ssl: Option<&crate::tls::Session>, host: Option<&str>, verify: u8
     sni.zip(host).is_some_and(|(sni, host)| !sni.eq_ignore_ascii_case(host) && verify > 0)
 }
 
-fn cert_error(mode: u8, ssl: Option<&crate::tls::Session>) -> Result<(), u16> {
+pub fn cert_error(mode: u8, ssl: Option<&crate::tls::Session>) -> Result<(), u16> {
     const OPTIONAL: &[&str] = &["self-signed certificate", "self-signed certificate in certificate chain", "unable to get issuer certificate", "unable to get local issuer certificate", "unable to verify the first certificate"];
     let Some(verify) = ssl.filter(|_| mode > 0).map(|s| s.verify.as_str()) else { return Ok(()) };
     match verify.strip_prefix("FAILED:") {
