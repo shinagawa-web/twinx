@@ -111,8 +111,9 @@ request: $document_root is the root or the alias; $fastcgi_script_name and
 $fastcgi_path_info come from the URI as fastcgi_split_path_info splits it, with
 fastcgi_index added to a script name that ends in \"/\"; $request_method,
 $query_string, $args, $uri, $document_uri, $request_uri, $host, $content_type,
-$content_length and $server_* are the request's; a variable set gives a value
-to has that value. When the value uses another
+$content_length, $server_*, $scheme and $https are the request's, https on a
+listen ... ssl address, and $remote_addr is 127.0.0.1, as for proxy_header and
+access; a variable set gives a value to has that value. When the value uses another
 variable, the line says \"unevaluated\" and VALUE is the value as written. A
 parameter with if_not_empty whose value is empty is not sent and has no line.
 The request's headers, which nginx also sends as HTTP_* parameters, are not
@@ -185,7 +186,9 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     if !given_host { head += &format!("Host: {authority}\r\n") }
     ask.headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
     head += "\r\n";
-    let (server, location, r) = crate::http::route(config, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
+    let (server, location, mut r) = crate::http::route(config, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
+    // A connection to a listen ... ssl address is a TLS one, as serving takes it: $scheme is https.
+    if config.servers.iter().any(|s| s.ssl.contains(&listen)) { r.ssl = Some(Default::default()) }
     let mut location = location.map(|i| &server.locations[i]);
     let mut lines = vec![server_line(server), location_line(location)];
     let mut to = std::borrow::Cow::Owned(r);
@@ -337,7 +340,8 @@ fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
         let Ok(t) = crate::vars::Template::parse(&format!("${{{name}}}")) else { return None };
         let [Part::Var(v)] = &t.0[..] else { return None };
         let request = matches!(v, Var::Uri | Var::RequestMethod | Var::Args | Var::IsArgs | Var::RequestUri | Var::Host | Var::Arg(_)
-            | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_))
+            | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_)
+            | Var::Scheme | Var::Https | Var::RemoteAddr)
             || matches!(v, Var::Http(h) if h == "content-type" || h == "content-length")
             // A variable set has given a value to, as serving's script sets it.
             || matches!(v, Var::User(_)) && !later(v, r);
@@ -612,7 +616,7 @@ mod tests {
             format!("fastcgi_param {f}:1 SCRIPT_FILENAME: /srv/www/x/i.php"),
             format!("fastcgi_param {f}:2 QUERY_STRING: a=1"),
             format!("fastcgi_param {f}:3 REQUEST_METHOD: GET"),
-            format!("fastcgi_param {f}:4 unevaluated REMOTE_ADDR: $remote_addr"),
+            format!("fastcgi_param {f}:4 REMOTE_ADDR: 127.0.0.1"),
         ]);
     }
 
