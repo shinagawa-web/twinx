@@ -1364,7 +1364,8 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
     params.splice(0..0, own);
     let file = r.body_file.as_ref().filter(|_| level.fastcgi_pass_request_body).map(|f| std::fs::read(f).unwrap_or_default());
     let body = file.as_deref().unwrap_or(if level.fastcgi_pass_request_body { &r.body } else { &[] });
-    let req = crate::fastcgi::request(&params, body);
+    let req = crate::fastcgi::request(&params, body, level.fastcgi_keep_conn);
+    let tag = level as *const Level as usize;
     let up = match &f.url {
         None => f.upstream.clone(),
         Some(_) => match async { let (host, uri) = upstream_uri(f, r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
@@ -1378,10 +1379,11 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
         let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr), up.held(i));
         tries -= 1;
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
-        let mut s = match connect(&up.peers[i].addr, None, level).await { Ok(s) => s, Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); continue } };
+        let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
+        let mut s = match taken { Some(c) => c, None => match connect(&up.peers[i].addr, None, level).await { Ok(s) => Conn::new(Stream::Tcp(s), Instant::now()), Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); continue } } };
         let (mut buf, mut out, mut chunk, mut caught) = (Vec::new(), Vec::new(), vec![0; 16384], false);
         let read = async {
-            tokio::io::AsyncWriteExt::write_all(&mut s, &req).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req).await?;
             loop {
                 while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
                     if kind == crate::fastcgi::STDOUT { out.extend_from_slice(&buf[content.clone()]); }
@@ -1391,7 +1393,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
                     buf.drain(..total);
                     if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
                 }
-                let n = s.read(&mut chunk).await?;
+                let n = s.stream.read(&mut chunk).await?;
                 if n == 0 { return Ok(false) }
                 buf.extend_from_slice(&chunk[..n]);
             }
@@ -1400,6 +1402,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request) -> Response {
         disabled(false);
         if caught { return special(502) }
         let Some((headers, at)) = crate::fastcgi::head(&out).filter(|_| ended.is_ok()) else { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url); return special(502) };
+        if level.fastcgi_keep_conn && matches!(ended, Ok(true)) && buf.is_empty() && r.method != "HEAD" { up.put(s, up.peers[i].addr.clone(), tag) }
         break (out, headers, at, url);
     };
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
@@ -4302,7 +4305,7 @@ pub(crate) mod tests {
             record(3, &[0; 8]);
             s.write_all(&out).unwrap();
         });
-        let text = format!("http {{ server {{ location /f {{ fastcgi_pass {addr}; fastcgi_pass_request_body off; }} location /g {{ fastcgi_pass 127.0.0.1:1; }} }} }}");
+        let text = format!("http {{ server {{ location /f {{ fastcgi_pass {addr}; fastcgi_pass_request_body off; }} location /g {{ fastcgi_pass 127.0.0.1:1; fastcgi_keep_conn on; }} }} }}");
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let f = exchanged(s, "/f");
@@ -4311,6 +4314,7 @@ pub(crate) mod tests {
         assert_eq!(&told.told.lock().unwrap()[..8], &[1, 1, 0, 1, 0, 8, 0, 0]);
         assert!(exchanged(s, "/g").starts_with("HTTP/1.1 502 "));
         assert!(!s.locations[0].level.fastcgi_pass_request_body && s.locations[1].level.fastcgi_pass_request_body);
+        assert!(!s.locations[0].level.fastcgi_keep_conn && s.locations[1].level.fastcgi_keep_conn);
     }
 
     #[test]
