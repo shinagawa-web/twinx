@@ -180,3 +180,18 @@ files = [
   "ssl_certificate.t", "ssl_store_keys.t", "syslog.t",
   "twinx_limit_req_gone.t",
 ]
+
+# Stage 8: access, fastcgi and stub_status (#520 step 2). Files that need,
+# besides the modules and test client features of stages 1 to 7, only access,
+# fastcgi and stub_status; files that also need grpc or uwsgi wait for stage 9,
+# and stream later.
+[stage8]
+files = [
+  "auth_request.t", "auth_request_satisfy.t", "fastcgi.t", "fastcgi_body.t",
+  "fastcgi_body2.t", "fastcgi_cache.t", "fastcgi_header_params.t",
+  "fastcgi_keepalive.t", "fastcgi_merge_params.t", "fastcgi_merge_params2.t",
+  "fastcgi_request_buffering.t", "fastcgi_request_buffering_chunked.t",
+  "fastcgi_split.t", "fastcgi_variables.t", "h2_fastcgi_request_buffering.t",
+  "http_include.t", "proxy_protocol.t", "proxy_protocol2.t",
+  "ssl_proxy_protocol.t", "stub_status.t",
+]
