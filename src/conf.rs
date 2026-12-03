@@ -1542,7 +1542,7 @@ impl Builder<'_> {
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
                 "ssl_session_cache" => {
-                    if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.starts_with("builtin:") || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
+                    if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
                     let mut zone = None;
                     for (a, (name, n)) in d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))) {
                         let n = size(n).map_err(|_| at(format!("invalid session cache \"{a}\"")))?;
@@ -2142,8 +2142,30 @@ fn expires(args: &[String]) -> Result<Template, String> {
     Ok(t)
 }
 
+/// A time in milliseconds, as nginx's ngx_parse_time(s, 0) reads it: units from weeks down to
+/// "ms", each once and in that order ("10s5ms"), no years or months, and a number without a unit
+/// is seconds.
 fn millis(s: &str) -> Result<Duration, String> {
-    s.strip_suffix("ms").and_then(|ms| ms.parse().ok()).map(Duration::from_millis).map_or_else(|| seconds(s), Ok)
+    let (b, mut i, mut total, mut value, mut valid, mut step, mut unit) = (s.as_bytes(), 0, 0i64, 0i64, false, 0, false);
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_digit() {
+            value = value.checked_mul(10).and_then(|v| v.checked_add(i64::from(c - b'0'))).ok_or("invalid value")?;
+            (valid, unit, i) = (true, false, i + 1);
+            continue;
+        }
+        if c == b' ' && unit { i += 1; continue; }
+        let (len, order, scale) = match c {
+            b'w' => (1, 1, 604_800_000), b'd' => (1, 2, 86_400_000), b'h' => (1, 3, 3_600_000),
+            b'm' if b.get(i + 1) == Some(&b's') => (2, 6, 1), b'm' => (1, 4, 60_000), b's' => (1, 5, 1000),
+            _ => return Err("invalid value".into()),
+        };
+        if order <= step { return Err("invalid value".into()) }
+        total = value.checked_mul(scale).and_then(|v| total.checked_add(v)).ok_or("invalid value")?;
+        (step, value, unit, i) = (order, 0, true, i + len);
+    }
+    let total = value.checked_mul(1000).and_then(|v| total.checked_add(v)).filter(|_| valid).ok_or("invalid value")?;
+    Ok(Duration::from_millis(total as u64))
 }
 
 fn seconds(s: &str) -> Result<Duration, String> {
@@ -2505,7 +2527,8 @@ fn conf_commands(commands: &[(String, String)], options: &mut crate::tls::Option
         match name.as_str() {
             "Options" => for o in value.split(',').map(str::trim) {
                 let (on, option) = o.strip_prefix('-').map_or((true, o), |o| (false, o));
-                match option { "SessionTicket" => options.sessions.tickets = on, "ServerPreference" => options.prefer = on, "KTLS" => {}, _ => return Err(format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed")) }
+                // OpenSSL takes the names in any case.
+                match option.to_ascii_lowercase().as_str() { "sessionticket" => options.sessions.tickets = on, "serverpreference" => options.prefer = on, "ktls" => {}, _ => return Err(format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed")) }
             },
             "Certificate" | "PrivateKey" => files[usize::from(name == "PrivateKey")].push(PathBuf::from(value)), _ => return Err(format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed")),
         }
@@ -2618,7 +2641,7 @@ fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>, i64), Strin
             }
             "inactive" => crate::expires::parse_time(value).map(|t| inactive = t).is_some(),
             "max_size" | "min_free" => offset(value).is_ok(),
-            _ if ["loader_files", "loader_sleep", "loader_threshold", "manager_files", "manager_sleep", "manager_threshold"].contains(&name) => if name.ends_with("files") { value.parse::<u32>().is_ok() } else { millis(value).is_ok() },
+            _ if ["loader_files", "loader_sleep", "loader_threshold", "manager_files", "manager_sleep", "manager_threshold"].contains(&name) => if name.ends_with("files") { atoi(value) } else { millis(value).is_ok() },
             _ => return Err(format!("invalid parameter \"{a}\"")),
         };
         if !ok { return Err(format!("invalid {name} value \"{a}\"")); }
@@ -2840,6 +2863,14 @@ mod tests {
         assert_eq!(refused("proxy_cache_path c keys_zone=A:1k;"), "keys zone \"keys_zone=A:1k\" is too small in t.conf:1");
         assert_eq!(refused("proxy_cache_path c keys_zone=A:1m inactive=x;"), "invalid inactive value \"inactive=x\" in t.conf:1");
         assert_eq!(refused("proxy_cache_path c keys_zone=A:1m manager_files=x;"), "invalid manager_files value \"manager_files=x\" in t.conf:1");
+        assert_eq!(refused("proxy_cache_path c keys_zone=A:1m loader_files=+5;"), "invalid loader_files value \"loader_files=+5\" in t.conf:1");
+        assert_eq!(refused("proxy_cache_path c keys_zone=A:1m loader_sleep=1y;"), "invalid loader_sleep value \"loader_sleep=1y\" in t.conf:1");
+        assert_eq!(refused("proxy_cache_path c keys_zone=A:1m manager_threshold=5ms10s;"), "invalid manager_threshold value \"manager_threshold=5ms10s\" in t.conf:1");
+        assert!(build_text("http { proxy_cache_path c keys_zone=A:1m loader_files=5000000000 loader_threshold=10s5ms manager_sleep=1h; }").is_ok());
+        assert_eq!(millis("10s5ms"), Ok(Duration::from_millis(10_005)));
+        assert_eq!(millis("50"), Ok(Duration::from_secs(50)));
+        assert_eq!(millis("1w1d1h1m1s1ms"), Ok(Duration::from_millis(694_861_001)));
+        assert!(millis("1M").is_err() && millis("ms").is_err() && millis("1s1s").is_err() && millis("").is_err());
         assert_eq!(refused("proxy_cache_path c keys_zone=A:1m nosuch;"), "invalid parameter \"nosuch\" in t.conf:1");
         assert_eq!(refused("proxy_cache_path c keys_zone=A:1m nosuch=1;"), "invalid parameter \"nosuch=1\" in t.conf:1");
         assert_eq!(refused("proxy_cache_path c keys_zone=A:1m; proxy_cache_path d keys_zone=A:1m;"), "duplicate zone \"A\" in t.conf:1");
@@ -3906,6 +3937,9 @@ mod tests {
         assert!(build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; } server { listen 127.0.0.1:8443; ssl_reject_handshake on; } }").is_ok());
         assert_eq!(refused("ssl_session_cache shared:S:1k;"), "session cache \"shared:S:1k\" is too small in t.conf:1");
         assert_eq!(refused("ssl_session_cache shared:S:1x;"), "invalid session cache \"shared:S:1x\" in t.conf:1");
+        assert_eq!(refused("ssl_session_cache builtin:1k;"), "invalid session cache \"builtin:1k\" in t.conf:1");
+        assert_eq!(refused("ssl_session_cache builtin:;"), "invalid session cache \"builtin:\" in t.conf:1");
+        assert!(build_text("http { ssl_session_cache builtin:1000; }").is_ok());
         assert_eq!(refused("ssl_session_cache shared:S:1m; server { ssl_session_cache builtin shared:S:2m; }"), "the size 2097152 of shared memory zone \"S\" conflicts with already declared size 1048576 in t.conf:1");
         assert!(build_text("http { ssl_session_cache shared:S:1m; server { ssl_session_cache shared:S:1m; } }").is_ok());
     }
@@ -4041,6 +4075,9 @@ mod tests {
         assert_eq!(files, [vec![PathBuf::from("/c.crt")], vec![PathBuf::from("/c.key")]]);
         conf_commands(&commands(&[("Options", "SessionTicket,ServerPreference,KTLS")]), &mut options).unwrap();
         assert!(options.sessions.tickets && options.prefer);
+        conf_commands(&commands(&[("Options", "-sessionticket, ktls,-Ktls")]), &mut options).unwrap();
+        assert!(!options.sessions.tickets);
+        assert_eq!(conf_commands(&commands(&[("Options", "KTLS,")]), &mut options).unwrap_err(), "SSL_CONF_cmd(\"Options\", \"KTLS,\") failed");
         assert_eq!(conf_commands(&commands(&[("Options", "Bugs")]), &mut options).unwrap_err(), "SSL_CONF_cmd(\"Options\", \"Bugs\") failed");
         assert_eq!(conf_commands(&commands(&[("Protocol", "TLSv1.2")]), &mut options).unwrap_err(), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.2\") failed");
         let c = build_text("http { ssl_conf_command Options SessionTicket; server { listen 127.0.0.1:8080; ssl_conf_command Certificate c.crt; } }").unwrap();

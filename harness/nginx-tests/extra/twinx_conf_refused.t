@@ -23,7 +23,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(33);
+my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)->plan(37);
 
 ###############################################################################
 
@@ -54,6 +54,13 @@ my @http = (
 	'multipath of a listen given twice' => 'server { listen 127.0.0.1:8080 multipath; }'
 		. ' server { listen 127.0.0.1:8080 multipath; }',
 	'time with units in a wrong order' => 'keepalive_timeout 30s1m;',
+	'proxy_cache_path loader_files with a sign'
+		=> 'proxy_cache_path c keys_zone=A:1m loader_files=+5;',
+	'proxy_cache_path loader_sleep in years'
+		=> 'proxy_cache_path c keys_zone=A:1m loader_sleep=1y;',
+	'proxy_cache_path manager_threshold with units in a wrong order'
+		=> 'proxy_cache_path c keys_zone=A:1m manager_threshold=5ms10s;',
+	'ssl_session_cache builtin: not a number' => 'ssl_session_cache builtin:1k;',
 	'unknown add_header parameter' => 'add_header X-A b c;',
 	'unknown syslog parameter'
 		=> 'error_log syslog:server=127.0.0.1,nosuch;',
