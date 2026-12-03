@@ -1371,9 +1371,16 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
             Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
         }
         (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
-        (None, Some(p), None) => Box::pin(proxy(p, level, r, prefix, client)).await,
-        (None, None, None) => match &level.fastcgi { Some(f) => Box::pin(fastcgi(f, level, r, client)).await, None => file(level, r, prefix) },
+        (None, _, None) => upstream(level, r, prefix, client, || file(level, r, prefix)).await,
     })
+}
+
+async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
+    match (&level.proxy, &level.fastcgi) {
+        (Some(p), _) => Box::pin(proxy(p, level, r, prefix, client)).await,
+        (None, Some(f)) => Box::pin(fastcgi(f, level, r, client)).await,
+        (None, None) => otherwise(),
+    }
 }
 
 const CACHE_HIDDEN: [&str; 6] = ["HTTP_IF_MODIFIED_SINCE", "HTTP_IF_UNMODIFIED_SINCE", "HTTP_IF_NONE_MATCH", "HTTP_IF_MATCH", "HTTP_RANGE", "HTTP_IF_RANGE"];
@@ -1471,13 +1478,8 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
         let path = os_path(&format!("{}{rest}", level.alias.clone().unwrap_or_else(|| root(level, r)).display()));
         if std::fs::metadata(&path).is_ok_and(|m| m.is_dir() == *dir) {
             let to = Request { uri: name, ..r.clone() };
-            return match (&level.proxy, &level.fastcgi) {
-                (Some(p), _) => Box::pin(async move { proxy(p, level, &to, prefix, client).await }).await,
-                // A file found goes to the FastCGI server, as nginx's try_files only sets the URI.
-                (None, Some(f)) => Box::pin(fastcgi(f, level, &to, client)).await,
-                (None, None) if to.uri.ends_with('/') => index(level, &to, &path),
-                (None, None) => file_at(level, &to, path),
-            };
+            // A file found goes to the proxied or FastCGI server, as nginx's try_files only sets the URI.
+            return upstream(level, &to, prefix, client, || if to.uri.ends_with('/') { index(level, &to, &path) } else { file_at(level, &to, path) }).await;
         }
     }
     match &tf.fallback {
