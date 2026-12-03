@@ -13,7 +13,9 @@
 # "fastcgi_param" lines; the if cases compare the upstream an if block proxies
 # through with explain's last "if" line; the limit_except cases compare the
 # upstream a limit_except block proxies through, or a 403, with explain's
-# "limit_except" and "access" lines. Both are
+# "limit_except" and "access" lines; the rewrite cases compare the upstream
+# and URI a recording server got, or the status and Location or body, with
+# explain's "rewrite", "return", "upstream" and "uri" lines. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -37,7 +39,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my @columns = qw/server location headers uri proxy_headers fastcgi if limit_except/;
+my @columns = qw/server location headers uri proxy_headers fastcgi if limit_except rewrite/;
 
 # each: a name, the port, the Host header, the URI, the expected value of
 # each column, and the http block's contents
@@ -3412,6 +3414,656 @@ END
         }
     }
 END
+	['rewrite: break, proxy_pass\'s URI part left out', '8080', 'a.example', '/brk/z?q=1', 'GET', {rewrite => 'up=rb uri=/b/z?q=1'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: last, another location', '8080', 'a.example', '/lst/z', 'GET', {rewrite => 'up=rl uri=/tgt/z'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: permanent', '8080', 'a.example', '/perm/z', 'GET', {rewrite => '301 http://e.example/z'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: redirect', '8080', 'a.example', '/red/z', 'GET', {rewrite => '302 http://e.example/r/z'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: return 302 URL', '8080', 'a.example', '/ret/', 'GET', {rewrite => '302 http://e.example/ret'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: return 200 text', '8080', 'a.example', '/txt/', 'GET', {rewrite => '200 text /txt/'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: set, if on it holds', '8080', 'a.example', '/set/?v=1', 'GET', {rewrite => 'up=r1 uri=/set/?v=1'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: set, if on it does not hold', '8080', 'a.example', '/set/?v=2', 'GET', {rewrite => 'up=none uri=/set/?v=2'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: set, proxy_pass with it', '8080', 'a.example', '/var/a', 'GET', {rewrite => 'up=rv uri=/'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
+	['rewrite: in the server', '8080', 'a.example', '/old/z', 'GET', {rewrite => 'up=rl uri=/tgt/z'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+END
 );
 
 my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
@@ -3512,7 +4164,22 @@ EOF
 		fastcgi => $body =~ /^F:(.*)$/s ? $1 : 'none',
 		if => $body =~ /^H:(.*)$/s ? $1 : 'no answer',
 		limit_except => ($status // '') eq '403' ? '403' : $upstream // 'no answer',
+		rewrite => rewrite_answer($status, $head, $body),
 	);
+}
+
+# The upstream and URI the recording server got, as "up=NAME uri=URI", or the
+# status and Location of a redirect, or the status and body of another answer
+
+sub rewrite_answer {
+	my ($status, $head, $body) = @_;
+	$status //= 'none';
+	return "up=$1 uri=$2" if $body =~ /^R:(\S+) (.*)$/s;
+	if ($status =~ /^30[1278]$/) {
+		my ($location) = $head =~ /^Location: (.*?)\x0d?$/mi;
+		return "$status " . ($location // 'none');
+	}
+	return "$status $body";
 }
 
 # A FastCGI responder: for each connection, reads one request's records and
@@ -3593,6 +4260,7 @@ sub twinx_explain {
 		$got{fastcgi} = fastcgi_params($out);
 		$got{if} = if_taken($out, @lines);
 		$got{limit_except} = limit_taken($out, @lines);
+		$got{rewrite} = rewrite_said($out);
 	}
 	return %got;
 }
@@ -3646,6 +4314,26 @@ sub limit_taken {
 	return "limit_except $taken, upstream " . ($upstream // 'none')
 		unless ($upstream // '') eq $taken;
 	return $taken;
+}
+
+# What answers the request: the last "rewrite" or "return" line when it does,
+# as "STATUS LOCATION" or "STATUS TEXT", or the "upstream" and "uri" lines as
+# "up=NAME uri=URI", or "500" after too many cycles
+
+sub rewrite_said {
+	my ($out) = @_;
+	return '500' if $out =~ /^rewrite cycles status=500$/m;
+	my @said = $out =~ /^((?:if|rewrite|return) .*)$/mg;
+	return 'unevaluated' if grep { /^\S+ \S+ unevaluated / } @said;
+	my $last = $said[-1] // '';
+	return "$1 " . ($2 // '') if $last =~ /^return \S+ (\d+)(?: (.*))?$/;
+	return ($2 eq 'permanent' ? '301' : '302') . " $1"
+		if $last =~ /^rewrite \S+ \S+ -> (\S+) \((redirect|permanent)\)$/;
+	my @upstreams = $out =~ m!^upstream \S+ (.*)$!mg;
+	my @uris = $out =~ /^uri \S+ (.*)$/mg;
+	return 'unevaluated' if grep { /^unevaluated\b/ } @upstreams, @uris;
+	my ($up) = ($upstreams[-1] // '') =~ m!^http://([^/\s]+)!;
+	return 'up=' . ($up // 'none') . ' uri=' . ($uris[-1] // 'none');
 }
 
 # The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the

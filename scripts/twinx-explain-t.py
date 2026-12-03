@@ -35,6 +35,12 @@ recording server adds the header "X-U" with the Host it got, which a HEAD
 answer has too. The column is that name, or "403" when the answer is 403,
 against the tag on the "limit_except" line when it says "applies", "none"
 when it says "not applied", or "403" when an "access status=403" line follows.
+The rewrite cases proxy through upstreams named rN, or "none", to a recording
+server that answers "R:" and the Host and the URI it got; the column is
+"up=NAME uri=URI" from that answer, or "STATUS LOCATION" for a redirect, or
+"STATUS BODY" for any other answer, against explain's last "rewrite" or
+"return" line when it answers the request, or else its "upstream" and "uri"
+lines.
 A value twinx marks
 "unevaluated" is a miss.
 
@@ -51,7 +57,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_explain.t"
 
-COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi", "if", "limit_except"]
+COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi", "if", "limit_except", "rewrite"]
 
 # Lines that open a server or a location; each gets the next tag.
 OPENS = re.compile(r"^\s*(server|location)\b.*\{\s*$")
@@ -437,6 +443,73 @@ LIMITS = r"""
     }
 """
 
+# Port 8082 answers "R:" and the Host and the URI it got: the name of the
+# upstream the request was proxied through, and the URI it was sent.
+REWRITES = r"""
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rb {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rl {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream r1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream rv {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        rewrite ^/old/(.*)$ /tgt/$1;
+        location /brk/ {
+            rewrite ^/brk/(.*)$ /b/$1 break;
+            proxy_pass http://rb/x/;
+        }
+        location /lst/ {
+            rewrite ^/lst/(.*)$ /tgt/$1 last;
+            proxy_pass http://none;
+        }
+        location /tgt/ {
+            proxy_pass http://rl;
+        }
+        location /perm/ {
+            rewrite ^/perm/(.*)$ http://e.example/$1 permanent;
+            proxy_pass http://none;
+        }
+        location /red/ {
+            rewrite ^/red/(.*)$ http://e.example/r/$1 redirect;
+            proxy_pass http://none;
+        }
+        location /ret/ {
+            return 302 http://e.example/ret;
+        }
+        location /txt/ {
+            return 200 "text $uri";
+        }
+        location /set/ {
+            set $x $arg_v;
+            proxy_pass http://none;
+            if ($x = 1) {
+                proxy_pass http://r1;
+            }
+        }
+        location /var/ {
+            set $up rv;
+            proxy_pass http://$up/;
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "R:$http_host $request_uri";
+        }
+    }
+"""
+
 
 def sl(name, conf, port, host, uri, server, location):
     return (name, conf, port, host, uri, {"server": server, "location": location})
@@ -460,6 +533,10 @@ def fi(name, uri, host, taken):
 
 def le(name, method, uri, taken):
     return (name, LIMITS, 8080, "a.example", uri, {"limit_except": taken}, method)
+
+
+def rw(name, uri, answer):
+    return (name, REWRITES, 8080, "a.example", uri, {"rewrite": answer})
 
 
 def fc(name, uri, params):
@@ -555,6 +632,17 @@ CASES = [sl(*c) for c in [
     le("limit_except: GET POST listed, PUT", "PUT", "/getpost/", "e2"),
     le("limit_except: deny all, GET", "GET", "/deny/", "none"),
     le("limit_except: deny all, POST", "POST", "/deny/", "403"),
+] + [
+    rw("rewrite: break, proxy_pass's URI part left out", "/brk/z?q=1", "up=rb uri=/b/z?q=1"),
+    rw("rewrite: last, another location", "/lst/z", "up=rl uri=/tgt/z"),
+    rw("rewrite: permanent", "/perm/z", "301 http://e.example/z"),
+    rw("rewrite: redirect", "/red/z", "302 http://e.example/r/z"),
+    rw("rewrite: return 302 URL", "/ret/", "302 http://e.example/ret"),
+    rw("rewrite: return 200 text", "/txt/", "200 text /txt/"),
+    rw("rewrite: set, if on it holds", "/set/?v=1", "up=r1 uri=/set/?v=1"),
+    rw("rewrite: set, if on it does not hold", "/set/?v=2", "up=none uri=/set/?v=2"),
+    rw("rewrite: set, proxy_pass with it", "/var/a", "up=rv uri=/"),
+    rw("rewrite: in the server", "/old/z", "up=rl uri=/tgt/z"),
 ]
 
 
@@ -607,7 +695,9 @@ HEAD = r"""#!/usr/bin/perl
 # "fastcgi_param" lines; the if cases compare the upstream an if block proxies
 # through with explain's last "if" line; the limit_except cases compare the
 # upstream a limit_except block proxies through, or a 403, with explain's
-# "limit_except" and "access" lines. Both are
+# "limit_except" and "access" lines; the rewrite cases compare the upstream
+# and URI a recording server got, or the status and Location or body, with
+# explain's "rewrite", "return", "upstream" and "uri" lines. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -732,7 +822,22 @@ EOF
 		fastcgi => $body =~ /^F:(.*)$/s ? $1 : 'none',
 		if => $body =~ /^H:(.*)$/s ? $1 : 'no answer',
 		limit_except => ($status // '') eq '403' ? '403' : $upstream // 'no answer',
+		rewrite => rewrite_answer($status, $head, $body),
 	);
+}
+
+# The upstream and URI the recording server got, as "up=NAME uri=URI", or the
+# status and Location of a redirect, or the status and body of another answer
+
+sub rewrite_answer {
+	my ($status, $head, $body) = @_;
+	$status //= 'none';
+	return "up=$1 uri=$2" if $body =~ /^R:(\S+) (.*)$/s;
+	if ($status =~ /^30[1278]$/) {
+		my ($location) = $head =~ /^Location: (.*?)\x0d?$/mi;
+		return "$status " . ($location // 'none');
+	}
+	return "$status $body";
 }
 
 # A FastCGI responder: for each connection, reads one request's records and
@@ -813,6 +918,7 @@ sub twinx_explain {
 		$got{fastcgi} = fastcgi_params($out);
 		$got{if} = if_taken($out, @lines);
 		$got{limit_except} = limit_taken($out, @lines);
+		$got{rewrite} = rewrite_said($out);
 	}
 	return %got;
 }
@@ -866,6 +972,26 @@ sub limit_taken {
 	return "limit_except $taken, upstream " . ($upstream // 'none')
 		unless ($upstream // '') eq $taken;
 	return $taken;
+}
+
+# What answers the request: the last "rewrite" or "return" line when it does,
+# as "STATUS LOCATION" or "STATUS TEXT", or the "upstream" and "uri" lines as
+# "up=NAME uri=URI", or "500" after too many cycles
+
+sub rewrite_said {
+	my ($out) = @_;
+	return '500' if $out =~ /^rewrite cycles status=500$/m;
+	my @said = $out =~ /^((?:if|rewrite|return) .*)$/mg;
+	return 'unevaluated' if grep { /^\S+ \S+ unevaluated / } @said;
+	my $last = $said[-1] // '';
+	return "$1 " . ($2 // '') if $last =~ /^return \S+ (\d+)(?: (.*))?$/;
+	return ($2 eq 'permanent' ? '301' : '302') . " $1"
+		if $last =~ /^rewrite \S+ \S+ -> (\S+) \((redirect|permanent)\)$/;
+	my @upstreams = $out =~ m!^upstream \S+ (.*)$!mg;
+	my @uris = $out =~ /^uri \S+ (.*)$/mg;
+	return 'unevaluated' if grep { /^unevaluated\b/ } @upstreams, @uris;
+	my ($up) = ($upstreams[-1] // '') =~ m!^http://([^/\s]+)!;
+	return 'up=' . ($up // 'none') . ' uri=' . ($uris[-1] // 'none');
 }
 
 # The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the
