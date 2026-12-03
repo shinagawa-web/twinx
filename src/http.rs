@@ -1323,14 +1323,24 @@ fn auth_basic(level: &Level, r: &Request) -> Option<Box<Response>> {
 
 async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {
     let uri = level.auth_request.as_ref()?;
+    let (resp, _, done) = subrequest(server, to, uri).await;
+    for op in &level.auth_request_set {
+        if let Op::Set(name, value) = op { assign(to, name, value.render(&done, &Sent::default())); }
+    }
+    let status = match resp.status { 200..300 => None, 401 | 403 => Some(resp.status), status => { error_log(level, to, &format!("auth request unexpected status: {status}")); Some(500) } };
+    let headers = resp.headers.iter().filter(|h| resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect();
+    status.map(|status| Box::new(Response { headers, ..special(status) }))
+}
+
+async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Response>, &'a Level, Request) {
     let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), ..Default::default() };
     shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
-        method: "GET".into(), uri: uri.clone(), target: uri.clone(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
-        upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..(**to).clone()
+        method: "GET".into(), uri: uri.to_string(), target: uri.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
+        upstream: Vec::new(), captures: Vec::new(), shared: std::sync::Arc::new(shared), ..to.clone()
     };
     sub.set_internal();
-    let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && &l.path == uri);
+    let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == uri);
     let found = named.map_or_else(|| located(server, &sub, &sub.uri), |l| (l.path.as_str(), &l.level, false));
     let (resp, at, moved) = answer(server, &sub, Ok(()), found, None).await;
     let mut done = moved.map_or(sub, |m| *m);
@@ -1341,12 +1351,34 @@ async fn auth_request(server: &Server, level: &Level, to: &mut Cow<'_, Request>)
         let (logged, sent) = (Request { method: to.method.clone(), ..done.clone() }, Sent { status: resp.status, headers: resp.headers.clone(), ..Sent::default() });
         at.access_log.iter().for_each(|log| log.write(at, &logged, &sent));
     }
-    for op in &level.auth_request_set {
-        if let Op::Set(name, value) = op { assign(to, name, value.render(&done, &Sent::default())); }
-    }
-    let status = match resp.status { 200..300 => None, 401 | 403 => Some(resp.status), status => { error_log(level, to, &format!("auth request unexpected status: {status}")); Some(500) } };
-    let headers = resp.headers.iter().filter(|h| resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate")).cloned().collect();
-    status.map(|status| Box::new(Response { headers, ..special(status) }))
+    (resp, at, done)
+}
+
+async fn sub_body(server: &Server, r: &Request, uri: &str) -> Vec<u8> {
+    let (mut resp, at, done) = subrequest(server, r, uri).await;
+    finish(&mut resp, (at, &done)).await;
+    load(&done, at, &mut resp);
+    resp.bytes().to_vec()
+}
+
+fn adds(level: &Level, resp: &Response) -> bool {
+    let ctype = resp.ctype.as_deref().unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    let typed = ctype == "text/html" || level.addition_types.iter().any(|t| t == "*" || *t == ctype);
+    resp.status == 200 && level.addition.iter().any(|u| !u.is_empty()) && typed
+}
+
+async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
+    resp.headers.retain(|h| !h.0.eq_ignore_ascii_case("content-length") && !h.0.eq_ignore_ascii_case("accept-ranges"));
+    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
+    (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
+    if r.method == "HEAD" { return; }
+    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, &level.addition[0]).await };
+    finish(resp, (level, r)).await;
+    load(r, level, resp);
+    let mut body = before;
+    body.extend_from_slice(resp.bytes());
+    if !level.addition[1].is_empty() { body.extend(sub_body(server, r, &level.addition[1]).await); }
+    (resp.body, resp.cached) = (body, None);
 }
 
 fn owned(to: Cow<'_, Request>) -> Option<Request> {
@@ -1383,7 +1415,7 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
         (Some((code, text)), _, _) if REDIRECTS.contains(&code) => redirect(code, text.render(r, &Sent::default())),
         (Some((code, text)), _, _) if text.0.is_empty() && code >= 400 => special(code),
         (Some((code, text)), _, _) => {
-            let (ctype, body) = ((code != 204).then(|| "text/plain".into()), crate::vars::bytes(&text.value(r, &Sent::default())));
+            let (ctype, body) = ((code != 204).then(|| content_type(level, exten(&r.uri))), crate::vars::bytes(&text.value(r, &Sent::default())));
             Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
         }
         (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
@@ -1670,6 +1702,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if ["etag", "last-modified"].contains(&name.to_ascii_lowercase().as_str()) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
         if !value.is_empty() { resp.headers.push((name.clone(), value)); }
     }
+    if adds(level, &resp) { Box::pin(addition(server, level, r, &mut resp)).await; }
+    let streams = streams && resp.rest.is_some();
     if !streams { finish(&mut resp, (level, r)).await; }
     if resp.generated && !level.server_tokens {
         resp.body = String::from_utf8_lossy(&resp.body).replace(&format!("<hr><center>{NAME}</center>"), "<hr><center>twinx</center>").into_bytes();
@@ -2585,13 +2619,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     if r.method == "POST" { return special(405); }
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let modified = expires::http_date(mtime as i64);
-    const TYPES: &[(&str, &str)] = &[("html", "text/html"), ("gif", "image/gif"), ("jpg", "image/jpeg")];
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
-    let ctype = match &level.types {
-        Some(types) => types.get(ext).or_else(|| types.get(&ext.to_ascii_lowercase())).map(|t| t.clone().into()),
-        None => TYPES.iter().find(|t| t.0.eq_ignore_ascii_case(ext)).map(|t| t.1.into()),
-    };
-    let ctype = ctype.unwrap_or_else(|| level.default_type.clone().into());
+    let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
     let mut headers = vec![("Last-Modified".to_string(), modified)];
     headers.extend(gz.as_ref().map(|_| ("Content-Encoding".to_string(), "gzip".to_string())));
     if level.etag {
@@ -2602,6 +2630,19 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
     let file = Some(Box::new(FileBody { file, path: gz.unwrap_or(path), start: 0, len: meta.len(), coder: None }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
+}
+
+fn content_type(level: &Level, ext: &str) -> Cow<'static, str> {
+    const TYPES: &[(&str, &str)] = &[("html", "text/html"), ("gif", "image/gif"), ("jpg", "image/jpeg")];
+    let ctype = match &level.types {
+        Some(types) => types.get(ext).or_else(|| types.get(&ext.to_ascii_lowercase())).map(|t| t.clone().into()),
+        None => TYPES.iter().find(|t| t.0.eq_ignore_ascii_case(ext)).map(|t| t.1.into()),
+    };
+    ctype.filter(|_| !ext.is_empty()).unwrap_or_else(|| level.default_type.clone().into())
+}
+
+fn exten(uri: &str) -> &str {
+    uri.rsplit('/').next().and_then(|last| last.rsplit_once('.')).map_or("", |(_, ext)| ext)
 }
 
 /// nginx's ngx_http_gzip_ok, with the response's headers so far, none for gzip_static.
@@ -3968,6 +4009,30 @@ pub(crate) mod tests {
         let got = exchanged(&config.servers[0], "/a");
         let (head, date) = got.split_once("Date: ").unwrap();
         assert_eq!((head, &date[29..]), (format!("HTTP/1.1 200 OK\r\nServer: {NAME}\r\n").as_str(), "\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"));
+    }
+
+    #[test]
+    fn return_types_by_the_extension_of_the_uri() {
+        assert_eq!([exten("/a.html"), exten("/a.b/c"), exten("/a/b.tar.GZ"), exten("/")], ["html", "", "GZ", ""]);
+        let text = "http { server { location / { return 200 ok; } location /t/ { types { text/x x; } default_type a/b; return 200 ok; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        for (uri, ctype) in [("/a.html", "text/html"), ("/a.HTML", "text/html"), ("/a", "text/plain"), ("/t/a.x", "text/x"), ("/t/a.html", "a/b")] {
+            assert!(exchanged(&config.servers[0], uri).contains(&format!("Content-Type: {ctype}\r\n")), "{uri}");
+        }
+    }
+
+    #[test]
+    fn addition_puts_subrequests_around_the_body() {
+        let text = "http { server { add_before_body /b; location / { add_after_body /a; return 200 body; } location /b { return 200 B; } \
+            location /a { return 404; } location /p/ { addition_types text/plain; add_before_body \"\"; add_after_body /a.html; return 200 body; } \
+            location /c.html { return 202 body; } location /a.html { return 200 A; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let body = |uri: &str| { let got = exchanged(&config.servers[0], uri); (got.contains("Content-Length"), got.split_once("\r\n\r\n").unwrap().1.to_string()) };
+        assert_eq!(body("/x.html"), (false, format!("Bbody{}", page(404))));
+        assert_eq!(body("/x"), (true, "body".to_string()));
+        assert_eq!(body("/p/x"), (false, "bodyA".to_string()));
+        assert_eq!(body("/c.html"), (true, "body".to_string()));
+        assert_eq!(body("/a.html"), (false, "BA".to_string()));
     }
 
     async fn pair() -> (Stream, tokio::net::TcpStream) {

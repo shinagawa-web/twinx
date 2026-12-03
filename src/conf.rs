@@ -293,6 +293,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("auth_basic_user_file", HSL | LMT, 1, 1, false),
     ("auth_delay", HSL, 1, 1, false),
     ("auth_request", HSL, 1, 1, false),
+    ("add_before_body", HSL, 1, 1, false),
+    ("add_after_body", HSL, 1, 1, false),
+    ("addition_types", HSL, 1, usize::MAX, false),
     ("auth_request_set", HSL, 2, 2, false),
 ];
 
@@ -601,6 +604,8 @@ pub struct Level {
     pub auth_delay: Duration,
     pub auth_request: Option<String>,
     pub auth_request_set: Vec<Op>,
+    pub addition: [String; 2],
+    pub addition_types: Vec<String>,
     pub limit_req: Vec<crate::limit::Limit>,
     pub http2_chunk_size: usize,
     pub http2_body_preread_size: i64,
@@ -2002,6 +2007,8 @@ impl Builder<'_> {
                 "auth_basic" => level.auth_basic = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
                 "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
+                "add_before_body" | "add_after_body" => level.addition[usize::from(d.name == "add_after_body")] = d.args[0].clone(),
+                "addition_types" => level.addition_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "auth_request_set" => auth_sets.get_or_insert_default().push(set(&d.args, &d.at).map_err(at)?),
                 "limit_req" => { let l = limits.get_or_insert_default(); l.push(crate::limit::limit(&d.args, l, &self.limit_zones).map_err(at)?) }
                 "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
