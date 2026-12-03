@@ -717,6 +717,7 @@ fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block)?;
                 config.conflicts = conflicting_names(block, &config.servers);
+                config.conflicts.extend(skipped_try_files(block));
             }
             _ => {}
         }
@@ -1835,6 +1836,33 @@ fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, St
     conflicts
 }
 
+/// Finds each `if` in a location with `try_files` that can let the request go on in the `if`'s
+/// own configuration: nginx's try_files module has no merge, so when the `if` matches, the
+/// request is served without the location's `try_files`. An `if` with a `return`, or a `rewrite`
+/// that ends with `last`, `redirect` or `permanent` or redirects to a URL, is left alone.
+fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
+    fn leaves(d: &Directive) -> bool {
+        d.name == "return" || d.name == "rewrite" && d.args.len() >= 2
+            && (matches!(d.args.last().map(String::as_str), Some("last" | "redirect" | "permanent"))
+                || ["http://", "https://", "$scheme"].iter().any(|p| d.args[1].starts_with(p)))
+    }
+    fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            let try_files = inner.iter().find(|d| d.name == "try_files").filter(|_| d.name == "location");
+            if let Some(t) = try_files {
+                for i in inner.iter().filter(|d| d.name == "if" && !d.block.iter().flatten().any(leaves)) {
+                    out.push((i.at.clone(), format!("\"try_files\" of {} is not run when the \"if\" matches", t.at)));
+                }
+            }
+            walk(inner, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(block, &mut out);
+    out
+}
+
 fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -2458,6 +2486,23 @@ mod tests {
         assert_eq!(build_text("worker_rlimit_nofile 32; http { }").unwrap().rlimit_nofile, Some(32));
         assert_eq!(build_text("http { }").unwrap().rlimit_nofile, None);
         assert_eq!(build_text("worker_rlimit_nofile x;").unwrap_err(), "invalid number in t.conf:1");
+    }
+
+    #[test]
+    fn try_files_skipped_by_if() {
+        let warned = |text: &str| crate::config::analysis(|| build_text(text).unwrap().conflicts).0;
+        let warning = |tf: &str, at: &str| (format!("t.conf:{at}"), format!("\"try_files\" of t.conf:{tf} is not run when the \"if\" matches"));
+        assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) {\nset $x 1;\n} } } }"), [warning("2", "3")]);
+        assert_eq!(warned("http { server { location / {\nif ($arg_a) { add_header X-A a; }\ntry_files $uri /f;\n}\nlocation /b { location /b/c {\ntry_files $uri /f;\nif ($arg_b) { rewrite ^ /x break; } } } } }"),
+            [warning("3", "2"), warning("6", "7")]);
+        assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) { rewrite ^/a /x; } } } }"), [warning("2", "3")]);
+        // the if leaves, there is no try_files, or the try_files is in another level
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { return 404; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ /x last; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ /x redirect; } } } }").is_empty());
+        assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ http://a/; } } } }").is_empty());
+        assert!(warned("http { server { location / { if ($arg_a) { set $x 1; } } } }").is_empty());
+        assert!(warned("http { server { try_files $uri /f; if ($arg_a) { set $x 1; } location / { if ($arg_a) { set $x 1; } } } }").is_empty());
     }
 
     #[test]
