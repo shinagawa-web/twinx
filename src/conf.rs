@@ -546,7 +546,8 @@ pub struct Level {
     pub ssl_certificate: Vec<PathBuf>,
     pub ssl_certificate_key: Vec<PathBuf>,
     pub ssl_certificate_compression: bool,
-    pub ssl_ciphers: Option<String>,
+    /// The list and where it is set.
+    pub ssl_ciphers: Option<(String, String)>,
     pub ssl_protocols: [bool; 2],
     pub ssl_prefer_server_ciphers: bool,
     pub ssl_reject_handshake: bool,
@@ -1362,7 +1363,16 @@ impl Builder<'_> {
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
-        let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.clone(), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
+        // nginx reads the list only for a server that does TLS; what twinx does not carry out is
+        // refused there, or only noted when checking.
+        if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
+            match crate::tls::ciphers(list) {
+                Err(e) if e.ends_with("is not implemented by twinx") && crate::config::analyzing() => crate::config::note(at, e),
+                Err(e) if e.ends_with("is not implemented by twinx") => return Err(format!("{e} in {at}")),
+                _ => {}
+            }
+        }
+        let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
         // nginx applies "ssl_conf_command" only to a server that does TLS, so a bad one elsewhere is never seen.
         let extra = match conf_commands(&l.ssl_conf_command, &mut options) {
             Err(_) if l.ssl_certificate.is_empty() && !l.ssl_reject_handshake => [Vec::new(), Vec::new()],
@@ -1511,7 +1521,7 @@ impl Builder<'_> {
                     certs[usize::from(key)].get_or_insert_default().push(if key && d.args[0].starts_with("store:") { PathBuf::from(&d.args[0]) } else { self.path(&d.args[0]) });
                 }
                 "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
-                "ssl_ciphers" => level.ssl_ciphers = Some(d.args[0].clone()),
+                "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_protocols" => level.ssl_protocols = protocols(&d.args).map_err(at)?,
                 "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
                 "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
