@@ -1635,9 +1635,15 @@ impl Builder<'_> {
                 // Only checked: rustls has no DHE suites, so nginx's DH parameters are never used
                 // with the ECDHE clients both answer; the file must still be there, as nginx reads it.
                 "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
-                // Only checked: the TLS record size and 0-RTT do not change what a client gets.
+                // Only checked: the TLS record size does not change what a client gets.
                 "ssl_buffer_size" => { size(&d.args[0]).map_err(|_| invalid())?; }
-                "ssl_early_data" => { flag(d).map_err(at)?; }
+                // rustls takes 0-RTT only with stateful resumption, and nginx takes it with session
+                // tickets too, so twinx does not do it: "on" stops serving, and checking notes it.
+                "ssl_early_data" => if flag(d).map_err(at)? {
+                    let what = "\"ssl_early_data on\" is not implemented by twinx".to_string();
+                    if !crate::config::analyzing() { return Err(format!("{what} in {}", d.at)); }
+                    crate::config::note(&d.at, what);
+                }
                 "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
                 "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
@@ -3497,7 +3503,7 @@ mod tests {
 
     #[test]
     fn tuning() {
-        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data on; ssl_dhparam nosuch.pem; server { listen 80; } }";
+        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; server { listen 80; } }";
         assert!(build_text(ok).is_ok());
         for (conf, err) in [
             ("events { use kqueue; }", "invalid event type \"kqueue\" in t.conf:1"),
@@ -3516,6 +3522,7 @@ mod tests {
             ("events { } http { ssl_buffer_size 1g; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_buffer_size -1; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_early_data yes; }", "invalid value \"yes\" in \"ssl_early_data\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("events { } http { ssl_early_data on; }", "\"ssl_early_data on\" is not implemented by twinx in t.conf:1"),
         ] {
             assert_eq!(build_text(conf).err().as_deref(), Some(err), "{conf}");
         }
