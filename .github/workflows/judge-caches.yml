@@ -1,0 +1,101 @@
+name: judge-caches
+
+# Builds main's dependencies and measures nginx on every push to main, and saves
+# both in the Actions cache under the keys judge.yml restores (harness/judge-keys.sh).
+# judge.yml cannot save them itself: runs on pull_request_target may only read the
+# cache ("Cache mode: read", "cache write denied: token has no writable scopes",
+# #727), and runs on a push to main may write it. A push whose keys are already
+# saved (docs and the like) only looks them up.
+#
+# Only main's code runs here, and as in the judge only in containers
+# (harness/judge.sh); the results are written on the runner, by the harness.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Only the newest main matters to the next judge.
+concurrency:
+  group: judge-caches
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  deps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TWINX_REPO: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Name the caches
+        id: keys
+        run: harness/judge-keys.sh >> "$GITHUB_OUTPUT"
+
+      - name: Look for main's dependencies
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/deps
+          key: ${{ steps.keys.outputs.deps }}
+          lookup-only: true
+
+      - name: Build main's dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cp -r harness "$RUNNER_TEMP/harness"
+          JUDGE_DIR="$RUNNER_TEMP/judge" DEPS_OUT="$RUNNER_TEMP/deps" "$RUNNER_TEMP/harness/judge.sh" deps
+
+      - name: Save main's dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/deps
+          key: ${{ steps.keys.outputs.deps }}
+
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TWINX_REPO: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Name the caches
+        id: keys
+        run: harness/judge-keys.sh >> "$GITHUB_OUTPUT"
+
+      - name: Look for nginx's results
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/judge/out/reference.json
+          key: ${{ steps.keys.outputs.reference }}
+          lookup-only: true
+
+      # As in judge.yml: ssl_ktls.t runs only where the kernel's TLS module is loaded.
+      - name: Load the kernel's TLS module
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sudo modprobe tls && test -r /proc/net/tls_stat
+
+      # From a copy of the harness, as the judge runs it.
+      - name: Run nginx-tests against nginx
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cp -r harness "$RUNNER_TEMP/harness"
+          JUDGE_DIR="$RUNNER_TEMP/judge" "$RUNNER_TEMP/harness/judge.sh" reference
+
+      - name: Save nginx's results
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/judge/out/reference.json
+          key: ${{ steps.keys.outputs.reference }}
