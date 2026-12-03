@@ -25,6 +25,7 @@ mod http;
 mod log;
 mod lua_directives;
 mod mail;
+mod stream_proxy;
 mod mp4;
 // Only the names are read so far, not the contexts and arguments.
 #[allow(dead_code)]
@@ -52,7 +53,7 @@ use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, c_int, pid_t, sig
 
 const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-http_v3_module --without-http_uwsgi_module \
 --with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --with-http_mp4_module --without-http_scgi_module \
---with-mail --with-mail_ssl_module";
+--with-mail --with-mail_ssl_module --with-stream";
 
 /// nginx-tests reads "with OpenSSL <version>" to tell which TLS features there are.
 const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5.7\nTLS SNI support enabled";

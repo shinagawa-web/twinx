@@ -26,6 +26,9 @@ const HSL: u16 = HTTP | SRV | LOC;
 const MAIL: u16 = 512;
 const MSRV: u16 = 1024;
 const MSM: u16 = MAIL | MSRV;
+const STREAM: u16 = 2048;
+const SSRV: u16 = 4096;
+const SSM: u16 = STREAM | SSRV;
 
 pub const LEVELS: &[&str] = &["debug", "info", "notice", "warn", "error", "crit", "alert", "emerg"];
 
@@ -49,6 +52,13 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
     ("http", MAIN, 0, 0, true),
     ("mail", MAIN, 0, 0, true),
+    ("stream", MAIN, 0, 0, true),
+    ("server", STREAM, 0, 0, true),
+    ("listen", SSRV, 1, usize::MAX, false),
+    ("proxy_pass", SSRV, 1, 1, false),
+    ("proxy_protocol", SSM, 1, 1, false),
+    ("proxy_timeout", SSM, 1, 1, false),
+    ("proxy_connect_timeout", SSM, 1, 1, false),
     ("server", MAIL, 0, 0, true),
     ("listen", MSRV, 1, usize::MAX, false),
     ("protocol", MSRV, 1, 1, false),
@@ -905,6 +915,7 @@ pub struct Config {
     pub temp_paths: Vec<PathBuf>,
     pub servers: Vec<Server>,
     pub mail: Vec<Arc<crate::mail::Server>>,
+    pub stream: Vec<Arc<crate::stream_proxy::Server>>,
 }
 
 #[derive(Debug)]
@@ -1013,7 +1024,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new() };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -1086,12 +1097,13 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block)) }
             }
             "mail" => config.mail = b.mail(d.block.as_deref().unwrap_or_default())?,
+            "stream" => config.stream = b.stream(d.block.as_deref().unwrap_or_default())?,
             _ => {}
         }
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
     if root && config.user.is_none() && !crate::config::analyzing() { config.user = Some(default_user()?) }
-    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).collect();
+    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).chain(config.stream.iter().flat_map(|s| &s.listen)).collect();
     listening.sort();
     listening.dedup();
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
@@ -1508,6 +1520,59 @@ impl Builder<'_> {
             servers.push(Arc::new(server));
         }
         Ok(servers)
+    }
+
+    fn stream(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::stream_proxy::Server>>, String> {
+        check_stream_variables(block)?;
+        let top = self.stream_level(block, STREAM, Context::Stream, crate::stream_proxy::Server::default())?;
+        let mut servers = Vec::new();
+        let mut seen: Vec<SocketAddr> = Vec::new();
+        for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
+            let inner = d.block.as_deref().unwrap_or_default();
+            let mut server = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
+            for e in inner.iter().filter(|e| e.name == "listen") {
+                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind") {
+                    let known = ["ssl", "udp", "proxy_protocol", "reuseport", "fastopen", "multipath", "deferred", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "setfib=", "accept_filter="].iter().any(|k| p.starts_with(k));
+                    if !known { return Err(format!("invalid parameter \"{p}\" in {}", e.at)) }
+                    stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
+                    continue;
+                }
+                if e.args[0].starts_with("unix:") { stream_unimplemented(&e.at, "the unix: address of \"listen\" is not implemented by twinx".into())?; continue }
+                let addr = listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
+                if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
+                seen.push(addr);
+                server.listen.push(addr);
+            }
+            if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
+            if server.listen.is_empty() { continue }
+            if server.pass.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
+            servers.push(Arc::new(server));
+        }
+        Ok(servers)
+    }
+
+    fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut s: crate::stream_proxy::Server) -> Result<crate::stream_proxy::Server, String> {
+        for (i, d) in block.iter().enumerate() {
+            if !stream_reads(d, ctx) {
+                check_unread(std::slice::from_ref(d), Some(context))?;
+                if !crate::config::analyzing() { return Err(format!("{} in {}", not_implemented(&d.name), d.at)) }
+                continue;
+            }
+            self.check(d, ctx)?;
+            once(&block[..i], d)?;
+            let at = |m: String| format!("{m} in {}", d.at);
+            match d.name.as_str() {
+                "proxy_pass" => match stream_upstream(&d.args[0]) {
+                    Ok(addr) => s.pass = Some(addr),
+                    Err(m) => stream_unimplemented(&d.at, m)?,
+                },
+                "proxy_protocol" => s.proxy_protocol = flag(d).map_err(at)?,
+                "proxy_timeout" => s.timeout = millis(&d.args[0]).map_err(at)?,
+                "proxy_connect_timeout" => s.connect_timeout = millis(&d.args[0]).map_err(at)?,
+                _ => {}
+            }
+        }
+        Ok(s)
     }
 
     fn session_cache(&mut self, d: &Directive) -> Result<(bool, Option<&'static crate::shm::Zone>), String> {
@@ -3605,6 +3670,24 @@ fn unresolved(name: &str) -> Option<&str> {
     (crate::config::analyzing() && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
 }
 
+fn stream_unimplemented(at: &str, what: String) -> Result<(), String> {
+    if crate::config::analyzing() { crate::config::note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
+}
+
+fn stream_reads(d: &Directive, ctx: u16) -> bool {
+    DIRECTIVES.iter().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
+}
+
+fn stream_upstream(arg: &str) -> Result<SocketAddr, String> {
+    if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
+    let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
+    match port {
+        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => arg.to_socket_addrs().ok().and_then(|mut a| a.next()).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
+        Some(_) => Err(format!("invalid port in upstream \"{arg}\"")),
+        None => Err(format!("\"proxy_pass\" to the upstream \"{arg}\" is not implemented by twinx")),
+    }
+}
+
 fn listen(arg: &str) -> Result<SocketAddr, String> {
     let with_port = if arg.contains(':') { arg.to_string() } else if arg.parse::<u16>().is_ok() { format!("0.0.0.0:{arg}") } else { format!("{arg}:80") };
     let addr = with_port.to_socket_addrs().ok().and_then(|mut a| a.next());
@@ -5111,9 +5194,6 @@ mod tests {
             "t.conf:2: \"perl_set\" directive is not implemented by twinx",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
             "t.conf:6: \"msie_padding\" directive is not implemented by twinx",
-            "t.conf:11: \"stream\" directive is not implemented by twinx",
-            "t.conf:11: \"server\" directive is not implemented by twinx",
-            "t.conf:11: \"listen\" directive is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
@@ -5125,7 +5205,7 @@ mod tests {
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
         assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
-        assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
+        assert_eq!(build_text("stream { server { listen 1; return 1; } }").unwrap_err(), not_implemented("return"));
         assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
         assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
         // A name nginx does not have stays unknown.
@@ -5139,7 +5219,7 @@ mod tests {
         let (built, notes) = analyzed(text);
         assert_eq!(built.unwrap().servers.len(), 1);
         // Skipped directives are noted first, as they are left out before the rest is read.
-        assert_eq!(notes, ["t.conf:6: \"stream\" directive is not implemented by twinx", "t.conf:2: \"charset_map\" to \"utf-8\" is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:2: \"charset_map\" to \"utf-8\" is not implemented by twinx"]);
         // So is a "set" of $proxy_host or $proxy_port.
         let (built, notes) = analyzed("http {\nserver {\nset $proxy_host x;\nlocation / { set $proxy_port 1; }\n}\n}");
         assert!(built.is_ok(), "{built:?}");
@@ -5247,9 +5327,11 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"msie_padding\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
-        let (built, notes) = analyzed("events { } stream { server { listen 1; proxy_timeout 1s; } }");
+        let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_buffer_size 1k; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["stream", "server", "listen", "proxy_timeout"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        let mut expected = ["upstream", "server", "proxy_buffer_size"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
+        expected.push("t.conf:1: \"proxy_pass\" to the upstream \"u\" is not implemented by twinx".into());
+        assert_eq!(notes, expected);
         // Serving is unchanged: it stops at the directive.
         assert_eq!(build_text("msie_padding on;").unwrap_err(), "\"msie_padding\" directive is not implemented by twinx in t.conf:1");
     }
@@ -5273,15 +5355,31 @@ mod tests {
         let text = "events { }\nstream {\nmap $remote_addr $m { default gzip_proxied; }\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         let (built, notes) = analyzed(text);
         let built = built.unwrap();
-        assert_eq!((built.servers.len(), built.mail.len()), (1, 1));
+        assert_eq!((built.servers.len(), built.mail.len(), built.stream.len()), (1, 1, 1));
         let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" directive is not implemented by twinx");
-        assert_eq!(notes, [
-            noted("stream", 2), noted("map", 3), noted("server", 4), noted("listen", 5), noted("proxy_pass", 6),
-        ]);
+        assert_eq!(notes, [noted("map", 3)]);
         // One nginx does not have is noted as unknown, as in http.
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn stream_servers_pass_connections_on() {
+        let c = build_text("stream { proxy_protocol on; proxy_timeout 5s; server { listen 127.0.0.1:9000; listen 9001; proxy_pass [::1]:9002; proxy_connect_timeout 1s; } server { listen 127.0.0.1:9003; proxy_pass 127.0.0.1:9004; proxy_protocol off; } }").unwrap();
+        let s = &c.stream[0];
+        assert_eq!(s.listen, ["127.0.0.1:9000".parse::<SocketAddr>().unwrap(), "0.0.0.0:9001".parse().unwrap()]);
+        assert_eq!((s.pass, s.proxy_protocol, s.timeout, s.connect_timeout), (Some("[::1]:9002".parse().unwrap()), true, Duration::from_secs(5), Duration::from_secs(1)));
+        assert_eq!((c.stream[1].proxy_protocol, c.stream[1].timeout), (false, Duration::from_secs(5)));
+        let err = |t: &str| build_text(t).unwrap_err();
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; } }"), "no handler for server in t.conf:1");
+        assert_eq!(err("stream { server { proxy_pass 127.0.0.1:1; } }"), "no \"listen\" is defined for server in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1; } }"), "\"proxy_pass\" to the upstream \"127.0.0.1\" is not implemented by twinx in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:x; } }"), "invalid port in upstream \"127.0.0.1:x\" in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "the \"udp\" parameter of \"listen\" is not implemented by twinx in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; return 1; } }"), "\"return\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; msie_padding on; } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
     }
 
     #[test]
