@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Write harness/nginx-tests/extra/twinx_directives.t from src/nginx_directives.rs.
 
-The test checks the verdict of the server under test's -t on small
-configurations. Every directive of the table is tried in each context the table
-allows it in (accepted). The directives of MODULES, SAMPLES and OTHER_FLAGS are
-also tried in a context where they are not allowed, with one argument too few
-and with one too many (refused). The verdicts come from the table, which
-scripts/nginx-directives.py generates from nginx's source.
+The test checks the verdict of the server under test's -t (for twinx, of
+"twinx check") on small configurations. Every directive of the table is tried
+in each context the table allows it in (accepted). The directives of MODULES,
+SAMPLES and OTHER_FLAGS are also tried in a context where they are not allowed,
+with one argument too few and with one too many (refused). The verdicts come
+from the table, which scripts/nginx-directives.py generates from nginx's source.
 
 The arguments of an accepted case come from CONTEXT_SAMPLES, else SAMPLES, else
 the table's kind ("on" for a flag, "1" for each argument). PREREQS adds the
@@ -533,17 +533,25 @@ my @cases = (
 
 TAIL = """);
 
+# twinx is measured with "twinx check", not -t; when it fails a case, the
+# first line of what it wrote is noted under the case.
+my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
+my $said;
+
 while (my ($name, $conf, $verdict) = splice @cases, 0, 3) {
-	is(check($t, $conf), $verdict, $name);
+	is(check($t, $conf), $verdict, $name)
+		or $twinx && note("twinx: " . ($said // "read to the end"));
 }
 
 ###############################################################################
 
-# whether -t accepts a configuration: "accepted" or "refused"
+# whether -t, or for twinx "twinx check", accepts a configuration:
+# "accepted" or "refused"
 
 sub check {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
+	$said = undef;
 
 	$t->write_file_expand('nginx.conf', "%%%%TEST_GLOBALS%%%%\\ndaemon off;\\n$conf\\n");
 
@@ -552,14 +560,24 @@ sub check {
 
 	if ($pid == 0) {
 		open STDOUT, '>', '/dev/null';
-		open STDERR, '>', '/dev/null';
+		open STDERR, '>', $twinx ? "$d/check.err" : '/dev/null';
+		chdir $d;
+		exec($Test::Nginx::NGINX, 'check', "$d/nginx.conf") if $twinx;
 		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'nginx.conf', '-e', 'error.log',
 			'-t', '-q')
 			or POSIX::_exit(127);
 	}
 
 	for (1 .. 1000) {
-		return $? == 0 ? 'accepted' : 'refused' if waitpid($pid, WNOHANG) == $pid;
+		if (waitpid($pid, WNOHANG) == $pid) {
+			my $status = $?;
+			if ($twinx && $status != 0) {
+				($said) = split /\\n/, $t->read_file('check.err');
+				$said //= 'exit status ' . ($status >> 8);
+				$said =~ s/\\Q$d\\E/<testdir>/g;
+			}
+			return $status == 0 ? 'accepted' : 'refused';
+		}
 		select undef, undef, undef, 0.01;
 	}
 
