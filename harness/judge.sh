@@ -88,8 +88,9 @@ cargo_in() {
 unit_tests() {
   local tree=$1 out=$2 profiles="$JUDGE_DIR/unit-profiles" seconds
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
-  # -j 2: this compile overlaps nginx-tests on the 4 vCPU, so leave cores to its subtests.
-  cargo_in "$tree" none "$RUSTFLAGS_COVERAGE" test --release --offline --no-run -j 2 || return 1
+  # Every core, though this compile overlaps nginx-tests: it is the longer of the two
+  # (#579), and nginx-tests' files mostly sleep.
+  cargo_in "$tree" none "$RUSTFLAGS_COVERAGE" test --release --offline --no-run || return 1
   seconds=$SECONDS
   UNIT_PROFILES="$profiles" cargo_in "$tree" none "$RUSTFLAGS_COVERAGE" test --release --offline || return 1
   seconds=$((SECONDS - seconds))
