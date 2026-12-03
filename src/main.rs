@@ -7,6 +7,7 @@ mod clock;
 mod coding;
 mod conf;
 mod expires;
+mod explain;
 mod geo;
 mod map;
 mod split;
@@ -310,6 +311,7 @@ async fn next_signal(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> c_i
 fn main() {
     let list: Vec<String> = std::env::args().skip(1).collect();
     if list.first().is_some_and(|c| c == "check") { std::process::exit(check(&list[1..])) }
+    if list.first().is_some_and(|c| c == "explain") { std::process::exit(explain(&list[1..])) }
     let a = args(&list).unwrap_or_else(|e| { eprintln!("twinx: {e}"); std::process::exit(1) });
     if a.version {
         eprintln!("twinx version: {}\n{TLS_LIBRARY}\nconfigure arguments: {CONFIGURE}", http::NAME);
@@ -337,6 +339,19 @@ fn check(list: &[String]) -> i32 {
         config.conflicts.iter().for_each(|(at, w)| println!("warning: {w} in {at}"));
     }
     read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| 0)
+}
+
+/// `twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]`: reads the configuration as
+/// `twinx check` does and says where the request goes; `explain::USAGE` tells the output.
+fn explain(list: &[String]) -> i32 {
+    if list.first().is_none_or(|a| a == "-h" || a == "--help") { println!("{}", explain::USAGE); return if list.is_empty() { 2 } else { 0 } }
+    let file = PathBuf::from(&list[0]);
+    let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { eprintln!("twinx: {e}"); return 2 } };
+    let (read, _) = config::analysis(|| analyze(&file));
+    match read.and_then(|(_, _, config)| explain::explain(&config, &ask)) {
+        Ok(lines) => { lines.iter().for_each(|l| println!("{l}")); 0 }
+        Err(e) => { eprintln!("twinx: {e}"); 1 }
+    }
 }
 
 /// Reads and builds `file`, returning how many files were read and whether the file was taken as

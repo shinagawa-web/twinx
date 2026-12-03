@@ -3245,6 +3245,26 @@ pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) ->
     regex.unwrap_or_else(|| (default_server(config, listen), Vec::new()))
 }
 
+/// Chooses the server and the location for a request head that comes in on `listen`, as serving
+/// does: the head is read with the default server's settings, the server is chosen by the host,
+/// and the location by the URI, with its percent-encoding, double slashes and dot segments
+/// resolved. Gives the index of the location in the server's locations, or None when the request
+/// is answered at server level; an error is the status serving answers the head with.
+pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(&'a Server, Option<usize>), u16> {
+    let default = default_server(config, listen);
+    let mut r = Request {
+        method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
+        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local: listen, started: Instant::now(),
+        pipelined: false, connected: Instant::now(), requests: 1, length: head.len(), body: Vec::new(), body_file: None,
+        upstream_addr: None, upstream_status: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
+    };
+    parse(&mut r, head.as_bytes(), &default.level, false)?;
+    let (server, _) = server(config, listen, r.host.as_deref());
+    let mut search = Search { found: None, regex: None };
+    search.level(&server.locations, &server.children, &r.uri);
+    Ok((server, search.found))
+}
+
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
     server.level.http2 || config.servers.iter().any(|s| s.http2.contains(&listen))
 }
