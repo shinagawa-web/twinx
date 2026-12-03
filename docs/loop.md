@@ -7,7 +7,7 @@ Scheduled Claude Code sessions run the loop as the Fixer, with model `claude-opu
 | Role | Routine | Schedule |
 |---|---|---|
 | Fixer, lane main | `trig_01YX3pTLi2c3KYXT33CabyPp` | every hour at :30 (cron `30 * * * *`) |
-| Fixer, lane stream | second routine | every hour at :00 (cron `0 * * * *`) |
+| Fixer, lane stream | `trig_018G9NbvCct119q82uB3qj6i` | every hour at :02 (cron `2 * * * *`) |
 
 Before twinx started over on nginx-tests (2026-11-20), a second session, the Finder (`trig_01GqFt2a2yGPCmAoq9UnXr3y`), wrote cases of its own; that role is gone. The very first run (`trig_012ER29uuypTqhUEnHtyZfrF`, 2026-11-18T23:30:00Z) was a single session that took both roles.
 
@@ -58,7 +58,7 @@ Each run belongs to one lane, named in its prompt as `Lane: stream` or `Lane: ma
 
 When a run starts, another run of the same lane may still be working. If a Fixer pull request of your lane is open, is neither blocked nor labelled `stalled`, and had a commit, a comment or a judge run in the last 30 minutes, another run is on it: start nothing and end the run. Pull requests of the other lane do not count.
 
-As many iterations as fit before your lane's next run: start one only while the minute (`date +%M`) is, in lane main (runs at :30), 30 or more or less than 15; in lane stream (runs at :00), less than 45. Each one:
+As many iterations as fit before your lane's next run: start one only while the minute (`date +%M`) is, in lane main (runs at :30), 30 or more or less than 15; in lane stream (runs at :02), less than 45. Each one:
 
 1. `git fetch --prune origin` and start from a fresh `origin/main`.
 2. If one of your open pull requests says `Blocked by #<issue>` and that issue is closed, rebase its branch on a fresh `origin/main` as in "Pull requests", remove the line, and wait for the judge as above. Otherwise:
