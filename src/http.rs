@@ -1944,6 +1944,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     if (495..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
     let r = last.as_deref().unwrap_or(base);
+    if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(msie) { refresh(&mut resp); }
     not_modified(r, level, &mut resp);
     let absolute = level.absolute_redirect && !resp.relative;
     if let Some(h) = resp.headers.iter_mut().find(|h| h.0.eq_ignore_ascii_case("location") && h.1.starts_with('/')).filter(|_| absolute) {
@@ -2657,6 +2658,24 @@ fn keeps_alive(r: &Request, level: &Level) -> bool {
     let (post, safari) = (r.method == "POST" && level.keepalive_disable_msie6, level.keepalive_disable_safari);
     let limits = !level.keepalive_timeout.is_zero() && r.requests < level.keepalive_requests && crate::clock::coarse().saturating_duration_since(r.connected) <= level.keepalive_time;
     limits && (!post && !safari || { let is = browser(header(r, "user-agent").unwrap_or_default()); !(post && is.0) && !(safari && is.1) })
+}
+
+fn msie(ua: &str) -> bool {
+    let b = ua.as_bytes();
+    b.windows(5).position(|w| w == b"MSIE ").is_some_and(|i| i + 7 < b.len()) && !b.windows(5).any(|w| w == b"Opera")
+}
+
+fn refresh(resp: &mut Response) {
+    let Some(at) = resp.headers.iter().position(|h| h.0.eq_ignore_ascii_case("location")) else { return };
+    let location = resp.headers.remove(at).1;
+    const ESCAPED: [u32; 8] = [0xffffffff, 0x50000085, 0x50000000, 0xd8000001, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff];
+    let mut body = b"<html><head><meta http-equiv=\"Refresh\" content=\"0; URL=".to_vec();
+    for c in location.bytes() {
+        if ESCAPED[usize::from(c >> 5)] & (1 << (c & 0x1f)) != 0 { body.extend_from_slice(format!("%{c:02X}").as_bytes()) } else { body.push(c) }
+    }
+    body.extend_from_slice(b"\"></head><body></body></html>\r\n");
+    resp.headers.retain(|h| !["accept-ranges", "last-modified", "etag", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n)));
+    (resp.status, resp.ctype, resp.body, resp.cached, resp.status_line) = (200, Some("text/html".into()), body, None, None);
 }
 
 fn browser(ua: &str) -> (bool, bool) {
@@ -4976,6 +4995,16 @@ pub(crate) mod tests {
             assert_eq!(resp.status, status);
             if status == 200 { assert!(resp.body.starts_with(b"Active connections: ") && resp.ctype.as_deref() == Some("text/plain")); }
         }
+    }
+
+    #[test]
+    fn msie_refresh_turns_a_redirect_into_a_page_with_the_escaped_location() {
+        assert!(msie("Mozilla/4.0 (compatible; MSIE 6.0)") && msie("MSIE foo") && !msie("MSIE 6") && !msie("MSIE 6.0 Opera"));
+        let mut resp = redirect(301, "/a b\"%'?x=1".into());
+        resp.headers.push(("ETag".into(), "\"1\"".into()));
+        refresh(&mut resp);
+        assert_eq!((resp.status, resp.headers.len(), resp.ctype.as_deref()), (200, 0, Some("text/html")));
+        assert_eq!(String::from_utf8_lossy(&resp.body), "<html><head><meta http-equiv=\"Refresh\" content=\"0; URL=/a%20b%22%%27?x=1\"></head><body></body></html>\r\n");
     }
 
     #[test]
