@@ -22,7 +22,9 @@ set -euo pipefail
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
-RUSTFLAGS_COVERAGE="-C instrument-coverage -C llvm-args=-runtime-counter-relocation"
+# codegen-units=16 overrides the release profile's 1 (later -C wins), so twinx builds
+# on every core; on this line, since the dependencies' cache key hashes it.
+RUSTFLAGS_COVERAGE="-C instrument-coverage -C llvm-args=-runtime-counter-relocation -C codegen-units=16"
 OUT="$JUDGE_DIR/out"
 mkdir -p "$OUT" "$JUDGE_DIR/cargo"
 cd "$TWINX_REPO"
