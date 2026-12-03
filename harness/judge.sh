@@ -19,6 +19,7 @@
 # PR_REF names a local ref to merge instead of fetching the pull request.
 # DEPS, if set, has main's compiled dependencies; the pr phase moves them away.
 set -euo pipefail
+export NGINX_TESTS_JOBS=12  # run_tests.py's --jobs: the files mostly sleep, so more than the 4 vCPU (#579)
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")

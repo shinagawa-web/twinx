@@ -219,7 +219,7 @@ def main():
     parser.add_argument("--durations", help="earlier results (from --out) whose seconds decide the order files start in")
     parser.add_argument("--check-configs", action="store_true",
                         help="run twinx check on each configuration a test starts twinx with (twinx only)")
-    parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--jobs", type=int, default=int(os.environ.get("NGINX_TESTS_JOBS", 8)))
     args = parser.parse_args()
     if args.check_configs and not args.twinx:
         parser.error("--check-configs needs --twinx")
