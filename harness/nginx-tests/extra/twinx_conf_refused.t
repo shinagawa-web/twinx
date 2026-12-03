@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(72);
+	->has_daemon('openssl')->plan(75);
 
 ###############################################################################
 
@@ -97,6 +97,8 @@ my @http = (
 	'open_file_cache_valid not a time' => 'open_file_cache_valid x;',
 	'open_file_cache_min_uses not a number' => 'open_file_cache_min_uses x;',
 	'open_file_cache_errors not on or off' => 'open_file_cache_errors maybe;',
+	'uninitialized_variable_warn not on or off' => 'uninitialized_variable_warn yes;',
+	'http2_max_requests of two values' => 'http2_max_requests 1 2;',
 	'ssl_dhparam of a missing file, in a server that does TLS'
 		=> 'server { listen 127.0.0.1:8081 ssl; ssl_reject_handshake on;'
 		. ' ssl_dhparam nosuch.pem; }',
@@ -132,6 +134,8 @@ my @server = (
 	'proxy_pass with an uri in if'
 		=> 'location / { if ($uri) { proxy_pass http://127.0.0.1:8081/a; } }',
 	'ssl_buffer_size in a location' => 'location / { ssl_buffer_size 4k; }',
+	'http2_max_field_size in a location'
+		=> 'location / { http2_max_field_size 8k; }',
 );
 
 # files for ssl_dhparam: DH parameters of 1024 bits, which nginx refuses at

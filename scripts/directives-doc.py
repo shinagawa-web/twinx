@@ -128,6 +128,14 @@ NOOPS = [
     ("open_file_cache_valid` / `open_file_cache_min_uses` / `open_file_cache_errors",
      "only tune the cache of `open_file_cache`, which twinx takes only off; with the cache off nginx"
      " answers as without them. twinx checks the values as nginx does."),
+    ("uninitialized_variable_warn",
+     "only decides whether nginx warns in its error log of a variable used before it is set; twinx never"
+     " writes that warning, as nginx with `off`, and the response is the same. twinx checks the value as"
+     " nginx does."),
+    ("http2_max_field_size` / `http2_max_header_size` / `http2_max_requests",
+     "obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for"
+     " `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the"
+     " answers are the same."),
 ]
 
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.

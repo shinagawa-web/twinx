@@ -67,6 +67,10 @@ my @rows = (
 	'open_file_cache_min_uses', 'location', 'open_file_cache_min_uses 3;', 0,
 	'open_file_cache_errors', 'location',
 		'open_file_cache off; open_file_cache_errors on;', 0,
+	'uninitialized_variable_warn', 'location', 'uninitialized_variable_warn off;', 0,
+	'http2_max_requests', 'http', 'http2_max_requests 1;', 0,
+	'http2_max_field_size', 'http', 'http2_max_field_size 64;', 0,
+	'http2_max_header_size', 'http', 'http2_max_header_size 64;', 0,
 );
 
 my %block = (main => '', events => '', http => '');
