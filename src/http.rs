@@ -3041,8 +3041,43 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
         return special(500);
     }
     let path = file_path(level, r, prefix);
-    if r.uri.ends_with('/') { return index(level, r, &path); }
+    if r.uri.ends_with('/') { return random_index(level, r, &path).unwrap_or_else(|| index(level, r, &path)); }
     file_at(level, r, path)
+}
+
+fn random_index(level: &Level, r: &Request, dir: &std::path::Path) -> Option<Response> {
+    if !level.random_index { return None }
+    let dir = std::path::Path::new(dir.as_os_str().to_str().map_or(dir.as_os_str(), |d| std::ffi::OsStr::new(d.trim_end_matches('/'))));
+    let failed = |what: &str, at: &std::path::Path, e: &std::io::Error| log_at(level, r, "crit", &format!("{what} \"{}\" failed {}", at.display(), os_error(e)), "");
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            let (status, at) = match e.raw_os_error() { Some(libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG) => (404, "error"), Some(libc::EACCES) => (403, "error"), _ => (500, "crit") };
+            log_at(level, r, at, &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), "");
+            return Some(special(status));
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return Some(special(500)) };
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") { continue }
+        let path = dir.join(&name);
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(&path) {
+                Ok(_) => continue,
+                Err(e) => { failed("lstat()", &path, &e); return Some(special(500)) }
+            },
+            Err(e) => { failed("stat()", &path, &e); return Some(special(500)) }
+        };
+        if meta.is_file() { names.push(name) }
+    }
+    if names.is_empty() { return None }
+    let mut random = [0u8; 4];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
+    let name = names[u32::from_le_bytes(random) as usize % names.len()].to_string_lossy().into_owned();
+    Some(Response { internal: Some(Box::new((format!("{}{name}{}", r.uri, args(r)), None))), ..Response::default() })
 }
 
 fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
@@ -9092,6 +9127,33 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(log.contains(&format!("open() \"{}/m/localhost\" failed (2: No such file or directory)", dir.display())));
         assert_eq!(log.lines().count(), 3);
         assert_eq!(std::fs::read_to_string(dir.join("c.log")).unwrap(), "");
+    }
+
+    #[test]
+    fn random_index_picks_a_file_of_the_directory() {
+        let dir = std::env::temp_dir().join(format!("twinx-random-index-{}", std::process::id()));
+        for d in ["x/d", "e/d", "n"] { std::fs::create_dir_all(dir.join(d)).unwrap(); }
+        std::fs::write(dir.join("t"), "").unwrap();
+        std::fs::write(dir.join("x/.hidden"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("x/d"), dir.join("x/dl")).unwrap();
+        std::os::unix::fs::symlink(dir.join("t"), dir.join("x/tl")).unwrap();
+        std::os::unix::fs::symlink(dir.join("none"), dir.join("x/gone")).unwrap();
+        std::fs::write(dir.join("e/index.html"), "").unwrap();
+        let text = format!("http {{ server {{ root {d}; error_log {d}/e.log; location / {{ random_index on; location /e/ {{ random_index off; }} }} location /n/ {{ }} }} }}", d = dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let answer = |target: &str| {
+            let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
+            let (resp, _, last) = block_on(answer(s, &r, Ok(()), location(s, &r.uri), None));
+            (resp.status, last.map_or(r.target, |to| to.target))
+        };
+        assert_eq!(answer("/x/?a").1, "/x/tl?a");
+        assert_eq!(answer("/e/").1, "/e/index.html");
+        assert_eq!(answer("/x/d/").0, 403);
+        assert_eq!(answer("/none/").0, 404);
+        assert_eq!(answer("/n/").0, 403);
+        assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains(&format!("[error] {}#0: opendir() \"{}/none\" failed (2: No such file or directory)", std::process::id(), dir.display())));
+        assert!(crate::conf::build(&crate::config::parse("events { } http { server { random_index on; } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).is_err());
     }
 
     #[test]
