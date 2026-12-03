@@ -87,6 +87,7 @@ struct Replies {
     capability: Vec<u8>,
     starttls: Vec<u8>,
     starttls_only: Vec<u8>,
+    methods: Vec<u8>,
 }
 
 impl Server {
@@ -111,6 +112,7 @@ fn replies(protocol: Protocol, name: &str, caps: &[String], auth: u8) -> Replies
                 capability: format!("* CAPABILITY{caps}{methods}\r\n").into_bytes(),
                 starttls: format!("* CAPABILITY{caps}{methods} STARTTLS\r\n").into_bytes(),
                 starttls_only: format!("* CAPABILITY{caps} STARTTLS LOGINDISABLED\r\n").into_bytes(),
+                methods: Vec::new(),
             }
         }
         Protocol::Pop3 => {
@@ -126,6 +128,7 @@ fn replies(protocol: Protocol, name: &str, caps: &[String], auth: u8) -> Replies
                 capability: format!("{HEAD}{lines}{sasl}.\r\n").into_bytes(),
                 starttls: format!("{HEAD}{lines}{sasl}STLS\r\n.\r\n").into_bytes(),
                 starttls_only: format!("{HEAD}{not_user}STLS\r\n.\r\n").into_bytes(),
+                methods: format!("+OK methods supported:\r\n{}.\r\n", methods.iter().map(|m| format!("{m}\r\n")).collect::<String>()).into_bytes(),
             }
         }
         Protocol::Smtp => {
@@ -141,6 +144,7 @@ fn replies(protocol: Protocol, name: &str, caps: &[String], auth: u8) -> Replies
                 capability: ehlo(&lines),
                 starttls: with(lines.clone()),
                 starttls_only: with(plain),
+                methods: Vec::new(),
             }
         }
     }
@@ -624,6 +628,70 @@ async fn imap(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &d
     }
 }
 
+async fn pop3_login(server: &Server, addr: SocketAddr, login: &[u8], passwd: &[u8]) -> Option<(Option<Io>, Vec<u8>)> {
+    let tcp = tokio::time::timeout(server.timeout, TcpStream::connect(addr)).await.ok()?.ok()?;
+    let mut up = Io::new(Stream::Tcp(tcp), server.timeout);
+    if !upstream_line(&mut up).await?.starts_with(b"+OK") { return None }
+    up.send(&[b"USER ", login, b"\r\n"].concat()).await.ok()?;
+    if !upstream_line(&mut up).await?.starts_with(b"+OK") { return None }
+    up.send(&[b"PASS ", passwd, b"\r\n"].concat()).await.ok()?;
+    let line = upstream_line(&mut up).await?;
+    let reply = [line.as_slice(), b"\r\n"].concat();
+    Some((line.starts_with(b"+OK").then_some(up), reply))
+}
+
+async fn pop3(server: &Server, mut io: Io, salt: &str, peer: SocketAddr, log: &dyn Fn(&str)) -> Result<(), Closed> {
+    const INVALID: &[u8] = b"-ERR invalid command\r\n";
+    let (mut attempt, mut errors, mut user) = (0, 0, None);
+    loop {
+        let line = io.line().await?;
+        let words: Vec<Vec<u8>> = line.split(|&b| b == b' ').filter(|w| !w.is_empty()).map(<[u8]>::to_vec).collect();
+        let command = words.first().map(|c| String::from_utf8_lossy(c).to_ascii_uppercase()).unwrap_or_default();
+        let args = words.get(1..).unwrap_or_default();
+        let only = io.ssl.is_none() && server.starttls == Starttls::Only;
+        let credentials = match command.as_str() {
+            "USER" if args.len() == 1 && !only => { user = Some(args[0].clone()); io.send(b"+OK\r\n").await?; continue }
+            "PASS" if args.len() == 1 && !only && user.is_some() => user.take().map(|login| Credentials { login, passwd: args[0].clone(), method: "plain" }),
+            "APOP" if args.len() == 2 && !only && server.auth & APOP != 0 => Some(Credentials { login: args[0].clone(), passwd: args[1].clone(), method: "apop" }),
+            "AUTH" if args.is_empty() && !only => { io.send(&server.replies.methods).await?; continue }
+            "AUTH" if !only => authenticate(server, &mut io, args, salt, "+ ").await?,
+            "USER" | "PASS" | "APOP" | "AUTH" => None,
+            _ => {
+                let (reply, next) = Session { server, tls: io.ssl.is_some() }.command(&line);
+                io.send(&reply).await?;
+                match next {
+                    Next::Stay => continue,
+                    Next::Invalid if !too_many(server, &mut errors) => continue,
+                    Next::Quit | Next::Invalid => { let _ = io.stream.shutdown().await; return Ok(()) }
+                    Next::Tls => { io = io.secure(server).await?; continue }
+                }
+            }
+        };
+        let Some(c) = credentials else { io.send(INVALID).await?; continue };
+        attempt += 1;
+        match auth_http(server, &c, (salt, attempt, peer), io.ssl.as_deref()).await {
+            Auth::Fail { message, wait } => {
+                log(&format!("client login failed: \"{}\"", String::from_utf8_lossy(&message)));
+                let reply = [b"-ERR ", message.as_slice(), b"\r\n"].concat();
+                if wait == 0 { let _ = io.send(&reply).await; return Ok(()) }
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                io.send(&reply).await?;
+            }
+            Auth::Error => { let _ = io.send(POP3_INTERNAL).await; return Ok(()) }
+            Auth::Ok { addr, login, passwd } => {
+                match pop3_login(server, addr, &login, &passwd).await {
+                    Some((Some(up), reply)) => { io.send(&reply).await?; proxy(server, io, up).await; }
+                    Some((None, reply)) if server.pass_error_message => { let _ = io.send(&reply).await; }
+                    _ => { let _ = io.send(POP3_INTERNAL).await; }
+                }
+                return Ok(())
+            }
+        }
+    }
+}
+
+const POP3_INTERNAL: &[u8] = b"-ERR internal server error\r\n";
+
 async fn lines(server: &Server, mut io: Io) -> Result<(), Closed> {
     let mut errors = 0;
     loop {
@@ -651,6 +719,7 @@ pub async fn serve(server: Arc<Server>, tcp: TcpStream, (peer, addr, number): (S
     if io.send(&greeting(&server, &salt)).await.is_err() { return }
     let done = match server.protocol {
         Protocol::Imap => imap(&server, io, &salt, peer, &state).await,
+        Protocol::Pop3 => pop3(&server, io, &salt, peer, &state).await,
         _ => lines(&server, io).await,
     };
     match done {
@@ -806,5 +875,36 @@ mod tests {
         s.max_errors = 2;
         let mut errors = 0;
         assert_eq!([too_many(&s, &mut errors), too_many(&s, &mut errors)], [false, true]);
+    }
+
+    #[test]
+    fn pop3_auth_lists_the_methods_it_takes() {
+        let s = server(Protocol::Pop3, &[], PLAIN | APOP | CRAM_MD5 | EXTERNAL, Starttls::Off);
+        assert_eq!(String::from_utf8(s.replies.methods.clone()).unwrap(), "+OK methods supported:\r\nPLAIN\r\nLOGIN\r\nCRAM-MD5\r\nEXTERNAL\r\n.\r\n");
+    }
+
+    #[tokio::test]
+    async fn pop3_logs_in_to_the_backend_with_user_and_pass() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for last in ["+OK pass ok\r\n", "-ERR bad\r\n"] {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                tcp.write_all(b"+OK ready\r\n").await.unwrap();
+                let mut seen = Vec::new();
+                for reply in ["+OK user ok\r\n", last] {
+                    let mut buf = [0u8; 64];
+                    let n = tcp.read(&mut buf).await.unwrap();
+                    seen.extend_from_slice(&buf[..n]);
+                    tcp.write_all(reply.as_bytes()).await.unwrap();
+                }
+                assert_eq!(seen, b"USER u\r\nPASS p\r\n");
+            }
+        });
+        let s = server(Protocol::Pop3, &[], PLAIN, Starttls::Off);
+        let (up, reply) = pop3_login(&s, addr, b"u", b"p").await.unwrap();
+        assert_eq!((up.is_some(), reply), (true, b"+OK pass ok\r\n".to_vec()));
+        let (up, reply) = pop3_login(&s, addr, b"u", b"p").await.unwrap();
+        assert_eq!((up.is_some(), reply), (false, b"-ERR bad\r\n".to_vec()));
     }
 }
