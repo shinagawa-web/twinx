@@ -50,6 +50,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("accept_mutex", EVENTS, 1, 1, false),
     ("use", EVENTS, 1, 1, false),
     ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
+    ("load_module", MAIN, 1, 1, false),
     ("http", MAIN, 0, 0, true),
     ("mail", MAIN, 0, 0, true),
     ("stream", MAIN, 0, 0, true),
@@ -427,7 +428,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 ];
 
 const REPEATED: &[&str] = &[
-    "error_log", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
+    "error_log", "load_module", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
@@ -1089,6 +1090,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
             // Only checked: it binds workers to CPUs, which changes no answer.
             "worker_cpu_affinity" => cpu_affinity(d)?,
+            "load_module" => load_module(&main[..i], d)?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "user" if crate::config::analyzing() => {}
@@ -1272,6 +1274,8 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
 fn unimplemented(name: &str) -> String {
     if nginx_has(name) {
         not_implemented(name)
+    } else if NOT_BUILT.contains(&name) {
+        format!("unknown directive \"{name}\"")
     } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
         format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
     } else {
@@ -1282,7 +1286,50 @@ fn unimplemented(name: &str) -> String {
 /// The message for a directive nginx has that twinx does not implement, the same in checking
 /// and in serving.
 fn not_implemented(name: &str) -> String {
-    format!("\"{name}\" directive is not implemented by twinx")
+    let lacks = |n: &&str| name == *n || n.strip_suffix('*').is_some_and(|start| name.starts_with(start));
+    match LACKS.iter().find(|l| l.0.iter().any(lacks)) {
+        Some((_, needs)) => format!("\"{name}\" directive is not supported by twinx: it needs {needs}"),
+        None => format!("\"{name}\" directive is not implemented by twinx"),
+    }
+}
+
+/// Directives nginx has that need what twinx does not have, a C library or OpenSSL, with what
+/// each needs (#814). A name ending in `*` stands for every name it starts.
+const LACKS: &[(&[&str], &str)] = &[
+    (&["xslt_*", "xml_entities"], "libxslt"),
+    (&["image_filter*"], "libgd"),
+    (&["ssl_engine"], "an OpenSSL ENGINE"),
+    (&["ssl_ech_file"], "ECH keys"),
+];
+
+/// Directives in nginx's source whose modules the reference nginx 1.30.6 is not built with: perl
+/// and degradation are left out of its build, and the event modules are not of Linux. nginx
+/// answers each as unknown, and so does twinx (#814).
+const NOT_BUILT: &[&str] = &[
+    "acceptex_read", "degradation", "degrade", "devpoll_changes", "devpoll_events", "eventport_events", "iocp_threads",
+    "kqueue_changes", "kqueue_events", "perl", "perl_modules", "perl_require", "perl_set", "post_acceptex",
+];
+
+/// The dynamic modules twinx has built in, by the file name `load_module` gives: loading one
+/// changes nothing, as its directives are there without it.
+const BUILT_IN_MODULES: &[&str] = &["ngx_http_geoip_module.so", "ngx_stream_geoip_module.so"];
+
+/// Checks `load_module`, given the directives of the main context before it: twinx loads no
+/// module, so the one named must be built in. As nginx, it must come before the blocks that use
+/// modules, and names a module once.
+fn load_module(before: &[Directive], d: &Directive) -> Result<(), String> {
+    let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let (path, name) = (&d.args[0], file(&d.args[0]));
+    if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
+        return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
+    }
+    if !BUILT_IN_MODULES.contains(&name.as_str()) {
+        return Err(format!("twinx cannot load dynamic modules: \"{path}\" is not built into twinx in {}", d.at));
+    }
+    if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
+        return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));
+    }
+    Ok(())
 }
 
 /// Reads, for checking and explaining, a block that twinx leaves out as a whole, as stream and
@@ -1451,14 +1498,14 @@ fn inner_context(ctx: Context, name: &str) -> Option<Context> {
 /// Whether nginx allows a directive it has at `ctx`, in any module that has it. One nginx does
 /// not have is left to be noted as unknown.
 fn nginx_allows(name: &str, ctx: Context) -> bool {
-    let mut named = NGINX_DIRECTIVES.iter().filter(|d| d.name == name).peekable();
+    let mut named = nginx_named(name).peekable();
     named.peek().is_none() || named.any(|d| d.contexts.iter().any(|&c| c == ctx || c == Context::Any))
 }
 
 /// Whether nginx takes this number of arguments for a directive, in any module that has it, as
 /// ngx_conf_handler checks it. One nginx does not have takes any number.
 fn nginx_takes(name: &str, n: usize) -> bool {
-    let mut named = NGINX_DIRECTIVES.iter().filter(|d| d.name == name).peekable();
+    let mut named = nginx_named(name).peekable();
     named.peek().is_none() || named.any(|d| match d.args {
         Args::Counts(counts) => counts.iter().any(|&c| usize::from(c) == n),
         Args::Flag => n == 1,
@@ -1480,9 +1527,14 @@ fn defined_variable(d: &Directive) -> Option<&str> {
     (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(name)
 }
 
-/// Whether nginx has a directive of this name, in any module.
+/// Whether nginx has a directive of this name, in any module the reference nginx is built with.
 fn nginx_has(name: &str) -> bool {
-    NGINX_DIRECTIVES.binary_search_by(|d| d.name.cmp(name)).is_ok()
+    !NOT_BUILT.contains(&name) && NGINX_DIRECTIVES.binary_search_by(|d| d.name.cmp(name)).is_ok()
+}
+
+/// nginx's directives of this name, in the modules the reference nginx is built with.
+fn nginx_named(name: &str) -> impl Iterator<Item = &'static crate::nginx_directives::Directive> + '_ {
+    NGINX_DIRECTIVES.iter().filter(move |d| d.name == name && !NOT_BUILT.contains(&name))
 }
 
 impl Builder<'_> {
@@ -5254,7 +5306,7 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         // map and geo are implemented, so they define their variables without a note.
         assert_eq!(notes, [
-            "t.conf:4: \"perl_set\" directive is not implemented by twinx",
+            "t.conf:4: unknown directive \"perl_set\"",
             "t.conf:4: the value of $skipped_split (\"perl_set\") is not known",
         ]);
     }
@@ -5309,7 +5361,7 @@ mod tests {
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
-            "t.conf:2: \"perl_set\" directive is not implemented by twinx",
+            "t.conf:2: unknown directive \"perl_set\"",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
             "t.conf:6: \"msie_padding\" directive is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
@@ -5317,17 +5369,81 @@ mod tests {
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
         let (built, notes) = analyzed("events { worker_aio_requests 32; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { rewrite_log on; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["worker_aio_requests", "hash", "rewrite_log", "rewrite_log", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        let mut expected = ["worker_aio_requests", "hash", "rewrite_log", "rewrite_log"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
+        expected.push("t.conf:1: unknown directive \"perl\"".into());
+        assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
-        assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
         assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; return 1; preread_timeout 1s; } }").unwrap_err(), not_implemented("preread_timeout"));
         assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
-        assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
+    }
+
+    #[test]
+    fn directives_the_reference_nginx_is_not_built_with_are_unknown() {
+        // As the reference nginx answers them, whatever their arguments or context in nginx's source.
+        for name in NOT_BUILT {
+            let (built, notes) = analyzed(&format!("{name} a b c d;\nevents {{ }}\nhttp {{ server {{ listen 127.0.0.1:8080; }} }}"));
+            assert!(built.is_ok(), "{name}: {built:?}");
+            assert_eq!(notes, [format!("t.conf:1: unknown directive \"{name}\"")]);
+            assert_eq!(build_text(&format!("{name} a;\nevents {{ }}")).unwrap_err(), format!("unknown directive \"{name}\" in t.conf:1"));
+        }
+        assert_eq!(build_text("http { server { location / { perl Mod::handler; } } }").unwrap_err(), "unknown directive \"perl\" in t.conf:1");
+        assert_eq!(build_text("events { kqueue_events 512; }").unwrap_err(), "unknown directive \"kqueue_events\" in t.conf:1");
+    }
+
+    #[test]
+    fn directives_that_need_what_twinx_lacks_say_what_it_lacks() {
+        let cases = [
+            ("http { server { location / { xslt_stylesheet a.xslt; } } }", "xslt_stylesheet", "libxslt"),
+            ("http { xslt_types text/xml; }", "xslt_types", "libxslt"),
+            ("http { xml_entities a.dtd; }", "xml_entities", "libxslt"),
+            ("http { server { location / { image_filter resize 10 10; } } }", "image_filter", "libgd"),
+            ("http { image_filter_jpeg_quality 75; }", "image_filter_jpeg_quality", "libgd"),
+            ("ssl_engine pkcs11;", "ssl_engine", "an OpenSSL ENGINE"),
+            ("http { server { ssl_ech_file ech.pem; } }", "ssl_ech_file", "ECH keys"),
+        ];
+        for (text, name, needs) in cases {
+            let message = format!("\"{name}\" directive is not supported by twinx: it needs {needs}");
+            assert_eq!(build_text(text).unwrap_err(), format!("{message} in t.conf:1"));
+            let (built, notes) = analyzed(text);
+            assert!(built.is_ok(), "{name}: {built:?}");
+            assert_eq!(notes, [format!("t.conf:1: {message}")]);
+        }
+        // nginx's own checks still come first.
+        assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
+        // Others nginx has stay not implemented.
+        assert_eq!(build_text("http { msie_padding on; }").unwrap_err(), "\"msie_padding\" directive is not implemented by twinx in t.conf:1");
+    }
+
+    #[test]
+    fn load_module_is_accepted_only_for_a_module_built_in() {
+        // Given before events, which build_text adds first when there is none.
+        let server = "events { }\nhttp { server { listen 127.0.0.1:8080; } }";
+        for path in ["modules/ngx_http_geoip_module.so", "/usr/lib/nginx/modules/ngx_stream_geoip_module.so", "ngx_http_geoip_module.so"] {
+            assert!(build_text(&format!("load_module {path};\n{server}")).is_ok(), "{path}");
+            let (built, notes) = analyzed(&format!("load_module {path};\n{server}"));
+            assert!(built.is_ok(), "{path}: {built:?}");
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+        assert!(build_text(&format!("load_module modules/ngx_http_geoip_module.so;\nload_module modules/ngx_stream_geoip_module.so;\n{server}")).is_ok());
+        let refused = [
+            ("load_module modules/ngx_http_image_filter_module.so;\nevents { }", "twinx cannot load dynamic modules: \"modules/ngx_http_image_filter_module.so\" is not built into twinx in t.conf:1"),
+            ("load_module modules/ngx_http_geoip_module.so.1;\nevents { }", "twinx cannot load dynamic modules: \"modules/ngx_http_geoip_module.so.1\" is not built into twinx in t.conf:1"),
+            ("load_module a.so;\nload_module a.so;\nevents { }", "twinx cannot load dynamic modules: \"a.so\" is not built into twinx in t.conf:1"),
+            ("load_module ngx_http_geoip_module.so;\nload_module modules/ngx_http_geoip_module.so;\nevents { }", "module \"ngx_http_geoip_module\" is already loaded in t.conf:2"),
+            ("events { }\nload_module modules/ngx_http_geoip_module.so;", "\"load_module\" directive is specified too late in t.conf:2"),
+            ("load_module;\nevents { }", "invalid number of arguments in \"load_module\" directive in t.conf:1"),
+            ("load_module a b;\nevents { }", "invalid number of arguments in \"load_module\" directive in t.conf:1"),
+            ("http { load_module modules/ngx_http_geoip_module.so; }\nevents { }", "\"load_module\" directive is not allowed here in t.conf:1"),
+        ];
+        for (text, error) in refused {
+            assert_eq!(build_text(text).unwrap_err(), error, "{text}");
+            assert_eq!(analyzed(text).0.unwrap_err(), error, "{text}");
+        }
     }
 
     #[test]
