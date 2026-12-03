@@ -119,6 +119,14 @@ NOOPS = [
      " the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable"
      " file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security"
      " level asks for."),
+    ("uninitialized_variable_warn",
+     "only decides whether nginx warns in its error log of a variable used before it is set; twinx never"
+     " writes that warning, as nginx with `off`, and the response is the same. twinx checks the value as"
+     " nginx does."),
+    ("http2_max_field_size` / `http2_max_header_size` / `http2_max_requests",
+     "obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for"
+     " `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the"
+     " answers are the same."),
 ]
 
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.

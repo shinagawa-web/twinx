@@ -229,6 +229,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_comp_level", HSL, 1, 1, false),
     ("gzip_buffers", HSL, 2, 2, false),
     ("reset_timedout_connection", HSL, 1, 1, false),
+    ("uninitialized_variable_warn", HSL | SIF | LIF, 1, 1, false),
+    ("http2_max_field_size", HTTP | SRV, 1, 1, false),
+    ("http2_max_header_size", HTTP | SRV, 1, 1, false),
+    ("http2_max_requests", HTTP | SRV, 1, 1, false),
     ("aio", HSL, 1, 1, false),
     ("aio_write", HSL, 1, 1, false),
     ("limit_rate", HSL | LIF, 1, 1, false),
@@ -275,7 +279,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 ];
 
 const REPEATED: &[&str] = &[
-    "error_log", "index", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
+    "error_log", "index", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
@@ -748,6 +752,8 @@ struct Builder<'a> {
     limit_zones: Vec<Arc<crate::limit::Zone>>,
     conn_zones: Vec<Arc<crate::limit::ConnZone>>,
     ignored: Vec<String>,
+    /// nginx's warnings for obsolete directives, in the order they are read.
+    obsolete: Vec<String>,
 }
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
@@ -781,7 +787,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new() };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
@@ -843,6 +849,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block)?;
                 config.ignored = std::mem::take(&mut b.ignored);
+                config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
                 config.warnings.extend(server_names_hash(block, &config.servers)?);
                 config.conflicts.extend(dropped_arrays(block));
@@ -1856,6 +1863,14 @@ impl Builder<'_> {
                 // Only checked: they tune how nginx closes timed-out connections and reads or writes
                 // files, not what a client gets.
                 "reset_timedout_connection" | "aio_write" => { flag(d).map_err(at)?; }
+                // Only checked: it decides whether nginx warns in its error log of a variable used
+                // before it is set, which twinx never does; the response is the same.
+                "uninitialized_variable_warn" => { flag(d).map_err(at)?; }
+                // Obsolete: nginx only warns, whatever the value.
+                "http2_max_field_size" | "http2_max_header_size" | "http2_max_requests" => {
+                    let instead = if d.name == "http2_max_requests" { "keepalive_requests" } else { "large_client_header_buffers" };
+                    self.obsolete.push(format!("the \"{}\" directive is obsolete, use the \"{instead}\" directive instead in {}", d.name, d.at));
+                }
                 "aio" => match d.args[0].as_str() {
                     "on" | "off" | "threads" | "threads=default" => {}
                     // twinx has no thread_pool, so "default" is the only pool there is.
@@ -3497,8 +3512,16 @@ mod tests {
 
     #[test]
     fn tuning() {
-        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data on; ssl_dhparam nosuch.pem; server { listen 80; } }";
+        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data on; ssl_dhparam nosuch.pem; uninitialized_variable_warn off; server { listen 80; location / { if ($uri) { uninitialized_variable_warn on; } } } }";
         assert!(build_text(ok).is_ok());
+        // nginx warns of the obsolete ones, whatever the value, and does not count them as duplicates.
+        let c = build_text("events { } http { http2_max_field_size x; server { http2_max_header_size 1k;\nhttp2_max_requests 1; http2_max_requests 2; } }").unwrap();
+        assert_eq!(c.warnings, [
+            "the \"http2_max_field_size\" directive is obsolete, use the \"large_client_header_buffers\" directive instead in t.conf:1",
+            "the \"http2_max_header_size\" directive is obsolete, use the \"large_client_header_buffers\" directive instead in t.conf:1",
+            "the \"http2_max_requests\" directive is obsolete, use the \"keepalive_requests\" directive instead in t.conf:2",
+            "the \"http2_max_requests\" directive is obsolete, use the \"keepalive_requests\" directive instead in t.conf:2",
+        ]);
         for (conf, err) in [
             ("events { use kqueue; }", "invalid event type \"kqueue\" in t.conf:1"),
             ("events { use epoll; use epoll; }", "\"use\" directive is duplicate in t.conf:1"),
@@ -3516,6 +3539,9 @@ mod tests {
             ("events { } http { ssl_buffer_size 1g; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_buffer_size -1; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_early_data yes; }", "invalid value \"yes\" in \"ssl_early_data\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("events { } http { uninitialized_variable_warn yes; }", "invalid value \"yes\" in \"uninitialized_variable_warn\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("events { } http { http2_max_requests 1 2; }", "invalid number of arguments in \"http2_max_requests\" directive in t.conf:1"),
+            ("events { } http { server { location / { http2_max_field_size 8k; } } }", "\"http2_max_field_size\" directive is not allowed here in t.conf:1"),
         ] {
             assert_eq!(build_text(conf).err().as_deref(), Some(err), "{conf}");
         }
