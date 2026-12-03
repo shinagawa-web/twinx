@@ -121,8 +121,9 @@ NOOPS = [
      " or a file of no DH parameters."),
     ("ssl_early_data",
      "only lets nginx accept TLS 1.3 0-RTT data; the answers to a TLS 1.3 handshake without it are the same."
-     " 0-RTT itself is not exercised: the test clients (IO::Socket::SSL, Net::SSLeay) do not send early"
-     " data, and twinx does not accept it. twinx checks the value as nginx does."),
+     " 0-RTT itself is not exercised by its case, and twinx (rustls with no early data allowed) does not"
+     " accept it: a client sending early data would see it refused where nginx takes it."
+     " twinx checks the value as nginx does."),
 ]
 
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.
