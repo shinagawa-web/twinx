@@ -158,6 +158,10 @@ while :; do
     if [ -n "$finished_at" ] && [ "$status" -eq 0 ]; then
       fall_back "finished without saving results" || true
     fi
+    # The last answer was the rate limit: whether the results are saved is not known.
+    if [ "$status" -eq 2 ]; then
+      not_ready "GitHub's rate limit kept the judge from asking for main's results for \`$SHORT\` at the end of its $((CAP / 60))-minute wait; re-run the judge."
+    fi
     not_ready "main's results for \`$SHORT\` are not ready (baseline.yml did not save them within $((CAP / 60)) minutes); re-run the judge."
   fi
   if [ "$wait" -gt $((deadline - SECONDS)) ]; then
