@@ -173,6 +173,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("fastcgi_keep_conn", HSL, 1, 1, false),
     ("fastcgi_request_buffering", HSL, 1, 1, false),
     ("fastcgi_intercept_errors", HSL, 1, 1, false),
+    ("fastcgi_next_upstream", HSL, 1, usize::MAX, false),
     ("fastcgi_param", HSL, 2, 3, false),
     ("fastcgi_catch_stderr", HSL, 1, 1, false),
     ("fastcgi_split_path_info", HSL, 1, 1, false),
@@ -292,7 +293,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 
 const REPEATED: &[&str] = &[
     "error_log", "index", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
-    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
+    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "types", "auth_request_set", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
@@ -446,6 +447,11 @@ pub struct Level {
     pub log_cache: Option<Arc<Cache>>,
     pub root: PathBuf,
     pub root_vars: Option<Template>,
+    /// The root or alias directive in effect, its name and where it is, as `twinx explain` says it;
+    /// none for nginx's default root.
+    pub root_written: Option<(&'static str, Written)>,
+    /// The index directive in effect, as `twinx explain` says it; none for nginx's default index.html.
+    pub index_written: Option<Written>,
     pub add_header: Vec<(String, Template, bool, Written)>,
     pub add_trailer: Vec<(String, Template, bool, Written)>,
     pub add_inherit: [Inherit; 2],
@@ -500,6 +506,7 @@ pub struct Level {
     pub fastcgi_keep_conn: bool,
     pub fastcgi_request_buffering: bool,
     pub fastcgi_intercept_errors: bool,
+    pub fastcgi_next_upstream: Vec<String>,
     pub fastcgi_param: Vec<(String, Template, bool)>,
     pub fastcgi_catch_stderr: Vec<String>,
     pub fastcgi_split_path_info: Option<regex::Regex>,
@@ -700,6 +707,8 @@ pub struct Server {
     pub ssl: Vec<SocketAddr>,
     pub tls: Option<crate::tls::ServerTls>,
     pub defaults: Vec<SocketAddr>,
+    /// The FILE:LINE of the listen directive that makes the server the default for each of `defaults`.
+    pub defaults_at: Vec<(SocketAddr, String)>,
     pub backlogs: Vec<(SocketAddr, i32)>,
     pub ipv6only_off: Vec<SocketAddr>,
     pub http2: Vec<SocketAddr>,
@@ -1300,7 +1309,7 @@ impl Builder<'_> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -1370,7 +1379,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -1407,7 +1416,7 @@ impl Builder<'_> {
                     if d.args[1..].iter().any(|a| a == "ssl") { s.ssl.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "http2") { s.http2.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend(&addrs); }
-                    if default { s.defaults.extend(&addrs); }
+                    if default { s.defaults.extend(&addrs); s.defaults_at.extend(addrs.iter().map(|a| (*a, d.at.clone()))); }
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("backlog=")) {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
                         s.backlogs.extend(addrs.iter().map(|addr| (*addr, n)));
@@ -1568,11 +1577,13 @@ impl Builder<'_> {
                     let path = self.path(&d.args[0]);
                     let vars = Template::parse(&path.to_string_lossy()).map_err(at)?;
                     (level.root, level.root_vars, level.alias, level.alias_vars) = (path, vars.0.iter().any(|p| matches!(p, Part::Var(_))).then_some(vars), None, None);
+                    level.root_written = Some(("root", Written { value: d.args[0].clone(), at: d.at.clone() }));
                 }
                 "alias" => {
                     let path = self.path(&d.args[0]);
                     level.alias_vars = d.args[0].contains('$').then(|| Template::parse(&path.to_string_lossy())).transpose().map_err(at)?;
                     level.alias = Some(path);
+                    level.root_written = Some(("alias", Written { value: d.args[0].clone(), at: d.at.clone() }));
                 }
                 "try_files" => level.try_files = Some(Arc::new(TryFiles { at: d.at.clone(), written: d.args.join(" "), ..try_files(&d.args).map_err(at)? })),
                 "absolute_redirect" => level.absolute_redirect = flag(d).map_err(at)?,
@@ -1708,7 +1719,10 @@ impl Builder<'_> {
                     }
                 }
                 "max_headers" => level.max_headers = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "index" => level.index = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
+                "index" => {
+                    level.index = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?;
+                    level.index_written = Some(Written { value: d.args.join(" "), at: d.at.clone() });
+                }
                 "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
                 "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
                 "ignore_invalid_headers" => level.ignore_invalid_headers = flag(d).map_err(at)?,
@@ -1813,6 +1827,11 @@ impl Builder<'_> {
                 "fastcgi_keep_conn" => level.fastcgi_keep_conn = flag(d).map_err(at)?,
                 "fastcgi_request_buffering" => level.fastcgi_request_buffering = flag(d).map_err(at)?,
                 "fastcgi_intercept_errors" => level.fastcgi_intercept_errors = flag(d).map_err(at)?,
+                "fastcgi_next_upstream" => {
+                    const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_503", "http_403", "http_404", "http_429", "non_idempotent", "updating", "off"];
+                    if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
+                    level.fastcgi_next_upstream = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                }
                 "fastcgi_param" => {
                     if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
                     // Analysis finds fastcgi_param among the directives it keeps, as it did when twinx left it out.

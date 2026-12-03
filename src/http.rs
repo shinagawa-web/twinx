@@ -1444,13 +1444,15 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
     let key = zone.map(|z| z.resolve(&level.fastcgi_cache_key.as_ref().map_or_else(String::new, |k| k.render(r, &Sent::default())), &r.headers)).unwrap_or_default();
     if let Some(e) = zone.and_then(|z| z.get(&key)) { return Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), upstream: e.upstream, fastcgi: true, ..Response::default() } }
     let (mut tried, mut tries, mut timed) = (vec![false; up.peers.len()], up.tries(), false);
+    let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
+    let next = |cond: &str, sent: bool| listed(cond) && !(sent && (streams || matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") && !listed("non_idempotent")));
     let (mut out, headers, at, url) = loop {
         let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
         let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr), up.held(i));
         tries -= 1;
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
         let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
-        let mut s = match taken { Some(c) => c, None => match connect(&up.peers[i].addr, None, level).await { Ok(s) => Conn::new(Stream::Tcp(s), Instant::now()), Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); continue } } };
+        let mut s = match taken { Some(c) => c, None => match connect(&up.peers[i].addr, None, level).await { Ok(s) => Conn::new(Stream::Tcp(s), Instant::now()), Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); if next("error", false) { continue } return special(502) } } };
         let (mut buf, mut out, mut chunk, mut caught) = (Vec::new(), Vec::new(), vec![0; 16384], false);
         let read = async {
             tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req).await?;
@@ -1469,10 +1471,14 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
                 buf.extend_from_slice(&chunk[..n]);
             }
         };
-        let Ok(ended): Result<std::io::Result<bool>, _> = tokio::time::timeout(level.fastcgi_read_timeout, read).await else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); continue };
-        disabled(false);
-        if caught { return special(502) }
-        let Some((headers, at)) = crate::fastcgi::head(&out).filter(|_| ended.is_ok()) else { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url); return special(502) };
+        let Ok(ended): Result<std::io::Result<bool>, _> = tokio::time::timeout(level.fastcgi_read_timeout, read).await else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); if next("timeout", true) { continue } return special(504) };
+        let head = crate::fastcgi::head(&out).filter(|_| ended.is_ok() && !caught);
+        if head.is_none() && !caught { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url) }
+        let status = head.as_ref().map(|h| crate::fastcgi::status(&h.0));
+        let again = status.filter(|s| tries > 0 && !streams && listed(&format!("http_{s}")));
+        disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
+        if let Some(s) = again { if next(&format!("http_{s}"), true) { continue } return special(s) }
+        let Some((headers, at)) = head else { if next("invalid_header", true) { continue } return special(502) };
         if level.fastcgi_keep_conn && matches!(ended, Ok(true)) && buf.is_empty() && r.method != "HEAD" { up.put(s, up.peers[i].addr.clone(), tag) }
         break (out, headers, at, url);
     };
@@ -2381,13 +2387,20 @@ fn file(level: &Level, r: &Request, prefix: &str) -> Response {
         log_at(level, r, "alert", &format!("\"alias\" cannot be used in location \"{prefix}\" where URI was rewritten"), "");
         return special(500);
     }
-    let path = match &level.alias {
+    let path = file_path(level, r, prefix);
+    if r.uri.ends_with('/') { return index(level, r, &path); }
+    file_at(level, r, path)
+}
+
+/// The path of the file `r` maps to at `level`, in a location that matched `prefix`: root and
+/// the URI, or alias in place of the matched prefix, or the alias of a regex location with its
+/// captures. `twinx explain` says it with this same code.
+pub(crate) fn file_path(level: &Level, r: &Request, prefix: &str) -> PathBuf {
+    match &level.alias {
         Some(_) if let (Some(t), None) = (&level.alias_vars, level.alias_len) => os_path(&t.render(r, &Sent::default())),
         Some(alias) => os_path(&format!("{}{}", alias.display(), r.uri.get(prefix.len()..).unwrap_or_default())),
         None => os_path(&format!("{}{}", root(level, r).display(), r.uri)),
-    };
-    if r.uri.ends_with('/') { return index(level, r, &path); }
-    file_at(level, r, path)
+    }
 }
 
 /// The URI `index` sends `r` to when the first of the level's index files is an absolute URI or
@@ -3475,9 +3488,17 @@ fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
 }
 
 pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> (&'a Server, Vec<(String, String)>) {
+    named(config, listen, host).map_or_else(|| (default_server(config, listen), Vec::new()), |(s, _, c)| (s, c))
+}
+
+/// The server on `listen` that one of its server names gives `host` to, as nginx searches them:
+/// exact names, then the longest leading wildcard, then the longest trailing one, then the
+/// regexes in order. Gives the name that matched and the regex's captures; None when no name
+/// matches and the request goes to the default server.
+pub fn named<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> Option<(&'a Server, &'a ServerName, Vec<(String, String)>)> {
     let on = || config.servers.iter().filter(|s| s.listen.contains(&listen));
     let host = host.unwrap_or_default();
-    let mut best: Option<(u8, std::cmp::Reverse<usize>, &Server)> = None;
+    let mut best: Option<(u8, std::cmp::Reverse<usize>, &Server, &ServerName)> = None;
     for (s, n) in on().flat_map(|s| s.names.iter().map(move |n| (s, n))) {
         let found = match n {
             ServerName::Exact(name) => (name == host).then_some((0, 0)),
@@ -3485,15 +3506,14 @@ pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) ->
             ServerName::Trailing(prefix) => (host.len() > prefix.len() && host.starts_with(prefix.as_str())).then_some((2, prefix.len())),
             ServerName::Regex(_) => None,
         };
-        let found = found.map(|(rank, len)| (rank, std::cmp::Reverse(len), s));
+        let found = found.map(|(rank, len)| (rank, std::cmp::Reverse(len), s, n));
         if found.as_ref().is_some_and(|f| best.as_ref().is_none_or(|b| (f.0, f.1) < (b.0, b.1))) { best = found; }
     }
-    if let Some((_, _, s)) = best { return (s, Vec::new()); }
-    let regex = on().flat_map(|s| s.names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
-        ServerName::Regex(re) => re.captures(host).map(|c| (s, re.capture_names().enumerate().flat_map(|(i, name)| { let v = c.get(i).map_or("", |m| m.as_str()); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect())),
+    if let Some((_, _, s, n)) = best { return Some((s, n, Vec::new())); }
+    on().flat_map(|s| s.names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
+        ServerName::Regex(re) => re.captures(host).map(|c| (s, n, re.capture_names().enumerate().flat_map(|(i, name)| { let v = c.get(i).map_or("", |m| m.as_str()); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect())),
         _ => None,
-    });
-    regex.unwrap_or_else(|| (default_server(config, listen), Vec::new()))
+    })
 }
 
 /// Chooses the server and the location for a request head that comes in on `listen`, as serving
@@ -4420,6 +4440,39 @@ pub(crate) mod tests {
         let i = exchanged(s, "/i");
         assert!(i.starts_with("HTTP/1.1 404 ") && i.ends_with("\r\n\r\ne"), "{i}");
         assert!(s.locations[0].level.fastcgi_request_buffering && !s.locations[2].level.fastcgi_request_buffering);
+    }
+
+    #[test]
+    fn fastcgi_next_upstream_moves_on_as_told() {
+        let answering = |stdout: &'static [u8]| listening(move |_, mut s, _: &Arc<Mutex<()>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 { return }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let mut out = vec![1, 6, 0, 1, 0, stdout.len() as u8, 0, 0];
+            out.extend_from_slice(stdout);
+            out.extend_from_slice(&[1, 6, 0, 1, 0, 0, 0, 0, 1, 3, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            s.write_all(&out).unwrap();
+        });
+        let ((bad, _b), (failing, _f), (good, _g)) = (answering(b"BAD"), answering(b"Status: 500 Oops\r\n\r\nfailed"), answering(b"Good: header\r\n\r\nok"));
+        let text = format!("http {{ upstream b {{ server {bad}; server {good}; }} upstream f {{ server {failing}; server {good}; }} upstream l {{ server {good}; server {failing}; }} upstream c {{ server {bad}; server {good}; }} server {{ \
+                            location /b {{ fastcgi_pass b; fastcgi_next_upstream invalid_header; }} location /c {{ fastcgi_pass c; fastcgi_next_upstream error; }} \
+                            location /f {{ fastcgi_pass f; fastcgi_next_upstream http_500; }} location /l {{ fastcgi_pass l; fastcgi_next_upstream http_500; }} location /o {{ fastcgi_pass {failing}; fastcgi_next_upstream off; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        for (target, want) in [("/b", "Good: header"), ("/f", "Good: header"), ("/f", "Good: header"), ("/o", "HTTP/1.1 500 ")] {
+            let got = exchanged(s, target);
+            assert!(got.contains(want), "{target}: {got}");
+        }
+        let c = [exchanged(s, "/c"), exchanged(s, "/c")];
+        assert!(c.iter().any(|c| c.starts_with("HTTP/1.1 502 ")), "{c:?}");
+        let l = [exchanged(s, "/l"), exchanged(s, "/l")];
+        assert!(l.iter().all(|l| l.contains("Good: header")), "{l:?}");
+        assert!(s.locations[4].level.fastcgi_next_upstream.is_empty() && s.locations[0].level.fastcgi_next_upstream == ["invalid_header"]);
+        let refused = crate::conf::build(&crate::config::parse("events { } http { server { location / { fastcgi_next_upstream http_502; } } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir());
+        assert!(refused.is_err_and(|e| e.contains("invalid value \"http_502\"")));
     }
 
     #[test]

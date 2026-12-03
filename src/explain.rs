@@ -15,6 +15,13 @@ a request goes to, one line each:
   server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...
   location FILE:LINE MATCH
 
+with, between them when no server name matches the host, a line that says the
+server is the default for the address the request comes in on, by the listen
+... default_server directive at FILE:LINE, or as the first server there:
+
+  default_server FILE:LINE ADDR: no server_name matched \"HOST\"
+  default_server implicit ADDR (the first server there): no server_name matched \"HOST\"
+
 then the lines of the rewrite module's script of the server, then of the
 location: one for each if block whose condition holds, or that explain cannot
 evaluate, each rewrite that matches, and the return that ends the run, with a
@@ -57,6 +64,23 @@ FastCGI parameters it sends there:
 
   fastcgi FILE:LINE ADDRESS
   fastcgi_param FILE:LINE[ unevaluated] NAME: VALUE
+
+then, when the location serves files (no proxy_pass, fastcgi_pass, return or
+try_files), the root or alias in effect, inherited as nginx inherits it, with
+FILE:LINE the directive (\"root default PATH\" for nginx's default), and the
+file the URI maps to: root and the URI, or alias in place of the part the
+location matched, or for a regex location the alias with its captures, with
+serving's own code. For a URI that ends in \"/\", the index in effect
+(\"index default index.html\" for nginx's default) and one file line for each
+name it tries; a name that starts with \"/\" is an internal redirect to that
+URI. A method but GET, HEAD and POST says \"file status=405\"; alias after a
+rewrite \"file status=500\"; a root with a variable known only later \"file
+unevaluated\":
+
+  root|alias FILE:LINE PATH
+  index FILE:LINE NAME ...
+  file PATH
+  internal FILE:LINE URI
 
 then one line for each response header that add_header adds:
 
@@ -212,7 +236,9 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     // A connection to a listen ... ssl address is a TLS one, as serving takes it: $scheme is https.
     if config.servers.iter().any(|s| s.ssl.contains(&listen)) { r.ssl = Some(Default::default()) }
     let mut location = location.map(|i| &server.locations[i]);
-    let mut lines = vec![server_line(server), location_line(location)];
+    let mut lines = vec![server_line(server)];
+    lines.extend(default_line(config, listen, r.host.as_deref()));
+    lines.push(location_line(location));
     let mut to = std::borrow::Cow::Owned(r);
     let (mut ended, mut moved) = (false, false);
     // The server's script runs first, and a rewrite there searches the location again.
@@ -298,6 +324,7 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     if !denied {
         lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(l, level, r, moved, tried)));
         lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(level, r)));
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r)));
     }
     lines.extend(header_lines(level.unwrap_or(&server.level), r));
     Ok(lines)
@@ -352,6 +379,35 @@ fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: boo
     let uri = if level.try_files.is_some() && !tried { "unevaluated".to_string() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
     lines.extend(proxy_header_lines(level, r, Some(host)));
+    lines
+}
+
+/// The lines of the file a location that serves files maps `r` to, as serving's `http::file`
+/// maps it with `http::file_path`: the root or alias in effect, then the file, or for a URI
+/// ending in "/" the index in effect and the files it tries. None when the location proxies,
+/// passes to FastCGI or has try_files.
+fn file_lines(l: &Location, level: &Level, r: &crate::vars::Request) -> Vec<String> {
+    if level.proxy.is_some() || level.fastcgi.is_some() || level.try_files.is_some() { return Vec::new() }
+    let mut lines = vec![match &level.root_written {
+        Some((name, w)) => format!("{name} {} {}", w.at, w.value),
+        None => format!("root default {}", level.root.display()),
+    }];
+    let vars = if level.alias.is_some() { &level.alias_vars } else { &level.root_vars };
+    if vars.as_ref().is_some_and(|t| t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
+        lines.push("file unevaluated".into());
+        return lines;
+    }
+    if !matches!(r.method.as_str(), "GET" | "HEAD" | "POST") { lines.push("file status=405".into()); return lines }
+    if level.alias.is_some() && r.rewritten() { lines.push("file status=500 alias where the URI was rewritten".into()); return lines }
+    let path = crate::http::file_path(level, r, &l.path);
+    if !r.uri.ends_with('/') { lines.push(format!("file {}", path.display())); return lines }
+    let at = level.index_written.as_ref().map_or("default", |w| &w.at);
+    lines.push(format!("index {at} {}", level.index_written.as_ref().map_or("index.html", |w| &w.value)));
+    for name in level.index.iter().map(|t| t.render(r, &Sent::default())) {
+        // A name that starts with "/" is a URI the request is redirected to internally, as serving does.
+        if name.starts_with('/') { lines.push(format!("internal {at} {name}")); break }
+        lines.push(format!("file {}", path.join(&name).display()));
+    }
     lines
 }
 
@@ -465,6 +521,15 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
         | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..))
 }
 
+/// When no server name on `listen` matches `host`, says that the server is the default one there,
+/// by the listen ... default_server directive or as the first server on the address.
+fn default_line(config: &Config, listen: SocketAddr, host: Option<&str>) -> Option<String> {
+    if crate::http::named(config, listen, host).is_some() { return None }
+    let server = crate::http::default_server(config, listen);
+    let by = server.defaults_at.iter().find(|(a, _)| *a == listen).map_or_else(|| format!("implicit {listen} (the first server there)"), |(_, at)| format!("{at} {listen}"));
+    Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))
+}
+
 fn server_line(s: &Server) -> String {
     let listen: Vec<String> = s.listen.iter().map(|a| if s.defaults.contains(a) { format!("{a} default_server") } else { a.to_string() }).collect();
     let mut names: Vec<String> = s.names.iter().map(|n| match n {
@@ -482,7 +547,12 @@ fn server_line(s: &Server) -> String {
 mod tests {
     use super::*;
 
+    /// The lines of explain but the default_server line, which the tests of the other lines leave out.
     fn explained(conf: &str, method: &str, url: &str, headers: &[&str]) -> Vec<String> {
+        explained_all(conf, method, url, headers).into_iter().filter(|l| !l.starts_with("default_server ")).collect()
+    }
+
+    fn explained_all(conf: &str, method: &str, url: &str, headers: &[&str]) -> Vec<String> {
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }}\nhttp {{\n{conf}\n}}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let mut list = vec![method.to_string(), url.to_string()];
         headers.iter().for_each(|h| list.extend(["-H".to_string(), h.to_string()]));
@@ -514,7 +584,7 @@ mod tests {
     #[test]
     fn says_the_server_and_location_on_their_lines() {
         let conf = "server { listen 127.0.0.1:8080 default_server; listen 127.0.0.1:8081; server_name a.example *.b.example www.*;\nlocation = /x { }\n}";
-        assert_eq!(explained(conf, "GET", "http://a.example:8080/x", &[]), [
+        assert_eq!(explained(conf, "GET", "http://a.example:8080/x", &[])[..2], [
             "server t:3 listen 127.0.0.1:8080 default_server 127.0.0.1:8081 server_name a.example *.b.example www.*",
             "location t:4 = /x",
         ]);
@@ -538,6 +608,25 @@ mod tests {
         let conf = "server { listen 127.0.0.1:8080; server_name a; }\nserver { listen 127.0.0.1:8080 default_server; server_name b; }";
         assert_eq!(server_at(conf, "http://other:8080/", &[]), "t:4");
         assert_eq!(server_at(conf, "http://a:8080/", &[]), "t:3");
+    }
+
+    #[test]
+    fn says_when_the_server_is_the_default_because_no_name_matches() {
+        let explicit = "server { listen 127.0.0.1:8080; server_name a; }\nserver {\nlisten 127.0.0.1:8080 default_server;\nserver_name _; }";
+        assert_eq!(explained_all(explicit, "GET", "http://other:8080/", &[])[..2], [
+            "server t:4 listen 127.0.0.1:8080 default_server server_name _",
+            "default_server t:5 127.0.0.1:8080: no server_name matched \"other\"",
+        ]);
+        let implicit = "server { listen 127.0.0.1:8080; server_name a; }\nserver { listen 127.0.0.1:8080; server_name b; }";
+        assert_eq!(explained_all(implicit, "GET", "http://other:8080/", &[])[..2], [
+            "server t:3 listen 127.0.0.1:8080 server_name a",
+            "default_server implicit 127.0.0.1:8080 (the first server there): no server_name matched \"other\"",
+        ]);
+        assert_eq!(explained_all(implicit, "GET", "http://127.0.0.1:8080/", &["Host: Other:80"])[1], "default_server implicit 127.0.0.1:8080 (the first server there): no server_name matched \"other\"");
+        // A name that matches, the default server's own too, gives no default_server line.
+        for (conf, host) in [(explicit, "a"), (explicit, "_"), (implicit, "a"), (implicit, "b")] {
+            assert_eq!(explained_all(conf, "GET", &format!("http://{host}:8080/"), &[])[1], "location none");
+        }
     }
 
     #[test]
@@ -799,7 +888,7 @@ mod tests {
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {
-        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, &[])[2..].to_vec()
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, &[]).into_iter().filter(|l| l.starts_with("header ")).collect()
     }
 
     #[test]
@@ -832,5 +921,39 @@ mod tests {
     fn leaves_a_value_known_only_with_the_response_as_written() {
         let conf = "add_header X-U \"$host:$upstream_status\" always;\nadd_header X-S $sent_http_etag;";
         assert_eq!(headers_of(conf, "http://a:8080/"), ["header t:4 always unevaluated X-U: $host:$upstream_status".to_string(), format!("header t:5 {ADDED_FOR} unevaluated X-S: $sent_http_etag")]);
+    }
+
+    fn files_of(conf: &str, method: &str, url: &str) -> Vec<String> {
+        let wanted = ["root ", "alias ", "file ", "index ", "internal "];
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), method, url, &[]).into_iter().filter(|l| wanted.iter().any(|w| l.starts_with(w))).collect()
+    }
+
+    #[test]
+    fn says_the_root_and_the_file_a_location_serves() {
+        let conf = "root /srv;\nlocation / { proxy_pass http://127.0.0.1:9000; }\nlocation /static/ {\nroot /var/www;\n}\nlocation /in/ { }";
+        assert_eq!(files_of(conf, "GET", "http://a:8080/static/logo.png"), ["root t:7 /var/www", "file /var/www/static/logo.png"]);
+        assert_eq!(files_of(conf, "GET", "http://a:8080/in/a%20b.txt?x=1"), ["root t:4 /srv", "file /srv/in/a b.txt"]);
+        assert!(files_of(conf, "GET", "http://a:8080/x").is_empty());
+        assert_eq!(files_of(conf, "PUT", "http://a:8080/static/a"), ["root t:7 /var/www", "file status=405"]);
+        let default = explained("server { listen 127.0.0.1:8080;\nlocation / { }\n}", "GET", "http://a:8080/a", &[]);
+        assert_eq!(default[2..], [format!("root default {}", std::env::temp_dir().join("html").display()), format!("file {}", std::env::temp_dir().join("html/a").display())]);
+    }
+
+    #[test]
+    fn says_the_alias_in_place_of_the_matched_prefix() {
+        let conf = "location /i/ {\nalias /data/img/;\nlocation /i/n/ { }\n}\nlocation ~ ^/r/(.+)$ {\nalias /data/r/$1;\n}\nlocation /s { alias /data/s; }";
+        assert_eq!(files_of(conf, "GET", "http://a:8080/i/a.png"), ["alias t:5 /data/img/", "file /data/img/a.png"]);
+        assert_eq!(files_of(conf, "GET", "http://a:8080/r/x/y.txt"), ["alias t:9 /data/r/$1", "file /data/r/x/y.txt"]);
+        assert_eq!(files_of(conf, "GET", "http://a:8080/s.txt"), ["alias t:11 /data/s", "file /data/s.txt"]);
+    }
+
+    #[test]
+    fn says_the_index_and_the_files_it_tries_for_a_directory() {
+        let conf = "root /usr/share/nginx/html;\nlocation / {\nindex index.html index.htm /fallback;\n}\nlocation /d/ { }";
+        assert_eq!(files_of(conf, "GET", "http://a:8080/"), [
+            "root t:4 /usr/share/nginx/html", "index t:6 index.html index.htm /fallback",
+            "file /usr/share/nginx/html/index.html", "file /usr/share/nginx/html/index.htm", "internal t:6 /fallback",
+        ]);
+        assert_eq!(files_of(conf, "GET", "http://a:8080/d/"), ["root t:4 /usr/share/nginx/html", "index default index.html", "file /usr/share/nginx/html/d/index.html"]);
     }
 }
