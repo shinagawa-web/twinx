@@ -71,6 +71,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_client_certificate", MSM, 1, 1, false),
     ("ssl_trusted_certificate", MSM, 1, 1, false),
     ("auth_http_pass_client_cert", MSM, 1, 1, false),
+    ("max_errors", MSM, 1, 1, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -921,6 +922,7 @@ struct MailLevel {
     client_certificate: Option<PathBuf>,
     trusted_certificate: Option<PathBuf>,
     pass_client_cert: bool,
+    max_errors: u32,
     proxy_timeout: Duration,
     pass_error_message: bool,
     error_log: Option<Vec<(Arc<crate::log::Log>, usize)>>,
@@ -928,7 +930,7 @@ struct MailLevel {
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None }
     }
 }
 
@@ -1427,6 +1429,7 @@ impl Builder<'_> {
             server.timeout = l.timeout;
             server.proxy_timeout = l.proxy_timeout;
             server.pass_error_message = l.pass_error_message;
+            server.max_errors = l.max_errors;
             if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
                 server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
             }
@@ -1502,6 +1505,7 @@ impl Builder<'_> {
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
                 "ssl_trusted_certificate" => l.trusted_certificate = Some(self.path(&d.args[0])),
                 "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
+                "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 _ => {}
             }
         }
@@ -5205,6 +5209,8 @@ mod tests {
         assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_verify_client maybe; }"), "invalid value \"maybe\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; max_errors x; }"), "invalid number in t.conf:1");
+        assert_eq!(build_text("mail { auth_http 127.0.0.1:80; max_errors 2; server { listen 127.0.0.1:8025; protocol smtp; } }").unwrap().mail[0].max_errors, 2);
         assert_eq!(err("mail { auth_http 127.0.0.1:80; auth_http_pass_client_cert maybe; }"), "invalid value \"maybe\" in \"auth_http_pass_client_cert\" directive, it must be \"on\" or \"off\" in t.conf:1");
         let built = build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:8143; protocol imap; } }").unwrap();
         assert_eq!(built.mail.iter().map(|s| s.protocol).collect::<Vec<_>>(), [crate::mail::Protocol::Smtp, crate::mail::Protocol::Imap]);
