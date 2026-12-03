@@ -111,6 +111,18 @@ NOOPS = [
     ("aio_write",
      "only makes nginx write temporary files asynchronously; the answers are the same. twinx checks the"
      " value as nginx does."),
+    ("ssl_buffer_size",
+     "only sizes the TLS records nginx sends; the answers over TLS 1.2 and 1.3 are the same. twinx checks"
+     " the value as nginx does."),
+    ("ssl_dhparam",
+     "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are"
+     " the same. twinx refuses a missing or unreadable file in a server that does TLS, as nginx does,"
+     " but does not read what is in it: nginx also refuses parameters OpenSSL finds too small (1024 bits)"
+     " or a file of no DH parameters."),
+    ("ssl_early_data",
+     "only lets nginx accept TLS 1.3 0-RTT data; the answers to a TLS 1.3 handshake without it are the same."
+     " 0-RTT itself is not exercised: the test clients (IO::Socket::SSL, Net::SSLeay) do not send early"
+     " data, and twinx does not accept it. twinx checks the value as nginx does."),
 ]
 
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.

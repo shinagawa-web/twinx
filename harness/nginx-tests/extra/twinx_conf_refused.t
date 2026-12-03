@@ -23,7 +23,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)->plan(55);
+my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)->plan(62);
 
 ###############################################################################
 
@@ -84,6 +84,14 @@ my @http = (
 	'aio sendfile' => 'aio sendfile;',
 	'aio in a thread pool not defined' => 'aio threads=nosuch;',
 	'aio_write not on or off' => 'aio_write yes;',
+	'ssl_buffer_size not a size' => 'ssl_buffer_size x;',
+	'ssl_buffer_size below 0' => 'ssl_buffer_size -1;',
+	'ssl_buffer_size in gigabytes' => 'ssl_buffer_size 1g;',
+	'ssl_buffer_size of two values' => 'ssl_buffer_size 4k 4k;',
+	'ssl_early_data not on or off' => 'ssl_early_data yes;',
+	'ssl_dhparam of a missing file, in a server that does TLS'
+		=> 'server { listen 127.0.0.1:8081 ssl; ssl_reject_handshake on;'
+		. ' ssl_dhparam nosuch.pem; }',
 	'server name too long for server_names_hash_bucket_size'
 		=> 'server { listen 127.0.0.1:8080; server_name ' . ('a' x 200) . '; }',
 	'server_names_hash_max_size 0'
@@ -106,6 +114,7 @@ my @server = (
 		=> 'location / { limit_except GET { proxy_pass http://127.0.0.1:8081/a; } }',
 	'proxy_pass with an uri in if'
 		=> 'location / { if ($uri) { proxy_pass http://127.0.0.1:8081/a; } }',
+	'ssl_buffer_size in a location' => 'location / { ssl_buffer_size 4k; }',
 );
 
 # each on a port of its own, for what starts may not have closed the last yet
