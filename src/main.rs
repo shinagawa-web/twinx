@@ -47,8 +47,42 @@ const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --without-
 /// nginx-tests reads "with OpenSSL <version>" to tell which TLS features there are.
 const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5.7\nTLS SNI support enabled";
 
+const USAGE: &str = "usage: twinx [-h] [-v|-V] [-t|-T] [-q] [-s signal] [-p prefix] [-c filename] [-e filename] [-g directives]
+       twinx check <file>
+       twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
+
+Commands:
+  check          read a configuration without side effects and say what was read and left out
+  explain        say which server and location a request goes to, and what they do with it
+
+Options, as nginx's:
+  -h, --help     this help
+  -v, -V         show the version and exit
+  -t             test the configuration and exit
+  -T             test the configuration, dump it and exit
+  -q             suppress non-error messages while testing the configuration
+  -s signal      send a signal to the master process: stop, quit, reopen, reload
+  -p prefix      set the prefix path (default: /usr/local/twinx/)
+  -c filename    set the configuration file (default: conf/nginx.conf)
+  -e filename    set the error log file (default: logs/error.log)
+  -g directives  set global directives out of the configuration file
+
+Run \"twinx check -h\" or \"twinx explain -h\" for more.";
+
+const CHECK_USAGE: &str = "usage: twinx check <file>
+
+Reads <file> as nginx 1.30.6 would, without creating, resolving or loading
+anything it names. It stops where nginx would refuse the configuration, with
+nginx's own message, and otherwise says what it read and lists, one line each
+with the file and line, what twinx leaves out. A file without an http or events
+block is read as what an http block holds, as a site file of conf.d is.
+
+The exit status is 0 when it reads to the end, 1 when nginx would refuse the
+configuration or the file cannot be read, and 2 when it is not given one file.";
+
 #[derive(Debug, PartialEq)]
 struct Args {
+    help: bool,
     prefix: PathBuf,
     conf: PathBuf,
     error_log: PathBuf,
@@ -64,10 +98,11 @@ const SIGNALS: [(&str, c_int); 4] = [("stop", SIGTERM), ("quit", SIGQUIT), ("reo
 
 fn args(list: &[String]) -> Result<Args, String> {
     let mut values = [("-p", "/usr/local/twinx/"), ("-c", "conf/nginx.conf"), ("-e", "logs/error.log"), ("-g", "")].map(|(o, v)| (o, v.to_string()));
-    let (mut version, mut test, mut dump, mut quiet, mut signal) = (false, false, false, false, None);
+    let (mut help, mut version, mut test, mut dump, mut quiet, mut signal) = (false, false, false, false, false, None);
     let mut it = list.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "-h" | "-?" | "--help" => help = true,
             "-V" | "-v" => version = true,
             "-t" => test = true,
             "-T" => (test, dump) = (true, true),
@@ -83,7 +118,7 @@ fn args(list: &[String]) -> Result<Args, String> {
         }
     }
     let [p, c, e, g] = values.map(|(_, v)| v);
-    Ok(Args { prefix: p.into(), conf: c.into(), error_log: e.into(), globals: g, version, test, dump, quiet, signal })
+    Ok(Args { help, prefix: p.into(), conf: c.into(), error_log: e.into(), globals: g, version, test, dump, quiet, signal })
 }
 
 fn load(a: &Args) -> Result<conf::Config, String> {
@@ -349,6 +384,7 @@ fn main() {
     if list.first().is_some_and(|c| c == "check") { std::process::exit(check(&list[1..])) }
     if list.first().is_some_and(|c| c == "explain") { std::process::exit(explain(&list[1..])) }
     let a = args(&list).unwrap_or_else(|e| { eprintln!("twinx: {e}"); std::process::exit(1) });
+    if a.help { println!("{USAGE}"); return }
     if a.version {
         eprintln!("twinx version: {}\n{TLS_LIBRARY}\nconfigure arguments: {CONFIGURE}", http::NAME);
         if !a.test { return }
@@ -361,7 +397,8 @@ fn main() {
 /// `twinx check <file>`: reads a configuration for checking and explaining, without creating,
 /// resolving or loading anything it names, and says what it read and what it left out.
 fn check(list: &[String]) -> i32 {
-    let [file] = list else { eprintln!("usage: twinx check <file>"); return 2 };
+    if list.first().is_some_and(|a| a == "-h" || a == "--help") { println!("{CHECK_USAGE}"); return 0 }
+    let [file] = list else { eprintln!("{}\nrun \"twinx check -h\" for more", CHECK_USAGE.lines().next().unwrap_or_default()); return 2 };
     let file = PathBuf::from(file);
     let (read, notes) = config::analysis(|| analyze(&file));
     if let Ok((files, wrapped, _)) = &read {
@@ -380,7 +417,8 @@ fn check(list: &[String]) -> i32 {
 /// `twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]`: reads the configuration as
 /// `twinx check` does and says where the request goes; `explain::USAGE` tells the output.
 fn explain(list: &[String]) -> i32 {
-    if list.first().is_none_or(|a| a == "-h" || a == "--help") { println!("{}", explain::USAGE); return if list.is_empty() { 2 } else { 0 } }
+    if list.first().is_some_and(|a| a == "-h" || a == "--help") { println!("{}", explain::USAGE); return 0 }
+    if list.len() < 3 { eprintln!("{}", explain::missing()); return 2 }
     let file = PathBuf::from(&list[0]);
     let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { eprintln!("twinx: {e}"); return 2 } };
     let (read, _) = config::analysis(|| analyze(&file));
@@ -516,12 +554,27 @@ mod tests {
         let a = args(&strings(&["-p", "/t/", "-c", "nginx.conf", "-e", "error.log", "-g", "pid x;"])).unwrap();
         assert_eq!((a.prefix.to_str(), a.conf.to_str(), a.globals.as_str()), (Some("/t/"), Some("nginx.conf"), "pid x;"));
         assert!(args(&strings(&["-V"])).unwrap().version);
+        assert!(["-h", "-?", "--help"].iter().all(|h| args(&strings(&[h])).unwrap().help));
+        assert!(!args(&strings(&["-t"])).unwrap().help);
+        assert!(USAGE.contains("\n       twinx check <file>\n") && USAGE.contains("\n       twinx explain <config> "));
         let a = args(&strings(&["-T", "-q", "-s", "reopen"])).unwrap();
         assert_eq!((a.test, a.dump, a.quiet, a.signal), (true, true, true, Some(SIGUSR1)));
         assert_eq!(args(&strings(&["-s", "x"])).unwrap_err(), "invalid option: \"-s x\"");
         assert_eq!(args(&strings(&["-s"])).unwrap_err(), "option \"-s\" requires parameter");
         assert_eq!(args(&strings(&["-x"])).unwrap_err(), "invalid option: \"-x\"");
         assert_eq!(args(&strings(&["-p"])).unwrap_err(), "option \"-p\" requires an argument");
+    }
+
+    #[test]
+    fn subcommand_help_and_missing_arguments() {
+        assert_eq!(check(&strings(&["-h"])), 0);
+        assert_eq!(check(&strings(&["--help"])), 0);
+        assert_eq!(check(&[]), 2);
+        assert_eq!(explain(&strings(&["-h"])), 0);
+        assert_eq!(explain(&strings(&["--help"])), 0);
+        assert_eq!(explain(&[]), 2);
+        assert_eq!(explain(&strings(&["t.conf"])), 2);
+        assert_eq!(explain(&strings(&["t.conf", "GET"])), 2);
     }
 
     #[test]

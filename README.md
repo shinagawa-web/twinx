@@ -4,7 +4,7 @@ If you run nginx, twinx gives you two commands for your configuration. `twinx ch
 
 ## What twinx is
 
-twinx is a reverse proxy written in Rust that reads nginx configuration. Its configuration is written as nginx's is, and it does what nginx does as a reverse proxy, without the rest of nginx ([docs/proxy.md](docs/proxy.md)). `check` and `explain` work beside the nginx you already run: you do not have to serve with twinx to use them.
+twinx is a reverse proxy written in Rust that reads nginx configuration. Its configuration is written as nginx's is, and it does what nginx does as a reverse proxy, without the rest of nginx ([docs/proxy.md](docs/proxy.md)). `check` and `explain` work beside the nginx you already run: you do not have to serve with twinx to use them. `twinx --help` lists both commands and the nginx-compatible options.
 
 ## Installing
 

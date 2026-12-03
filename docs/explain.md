@@ -23,7 +23,7 @@ A value is the one for this request. `unevaluated` marks one explain cannot know
 
 ## Exit status
 
-The exit status is 0 when it says where the request goes, 1 when nginx would refuse the configuration, the file cannot be read, the URL is invalid, no server listens on its port or the request would be refused before a server takes it, and 2 when the arguments are wrong.
+The exit status is 0 when it says where the request goes, 1 when nginx would refuse the configuration, the file cannot be read, the URL is invalid, no server listens on its port or the request would be refused before a server takes it, and 2 when the arguments are wrong. With too few arguments it prints only its usage line and `run "twinx explain -h" for more`. The URL must be absolute, with the scheme and the host: given a path, it says `invalid URL "/api/users": give an absolute URL such as http://example.com/api/users`.
 
 ## A FastCGI example
 
