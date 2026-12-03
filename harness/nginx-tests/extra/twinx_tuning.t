@@ -54,6 +54,9 @@ my @rows = (
 	'worker_cpu_affinity', 'main', 'worker_cpu_affinity auto;', 0,
 	'gzip_comp_level', 'location', 'gzip_comp_level 9;', 1,
 	'gzip_buffers', 'location', 'gzip_buffers 16 8k;', 1,
+	'reset_timedout_connection', 'location', 'reset_timedout_connection on;', 0,
+	'aio', 'location', 'aio threads;', 0,
+	'aio_write', 'location', 'aio_write on;', 0,
 );
 
 my %block = (main => '', events => '', http => '');

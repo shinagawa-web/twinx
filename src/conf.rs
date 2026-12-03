@@ -217,6 +217,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_min_length", HSL, 1, 1, false),
     ("gzip_comp_level", HSL, 1, 1, false),
     ("gzip_buffers", HSL, 2, 2, false),
+    ("reset_timedout_connection", HSL, 1, 1, false),
+    ("aio", HSL, 1, 1, false),
+    ("aio_write", HSL, 1, 1, false),
     ("limit_rate", HSL | LIF, 1, 1, false),
     ("proxy_limit_rate", HSL, 1, 1, false),
     ("limit_rate_after", HSL | LIF, 1, 1, false),
@@ -805,8 +808,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                     }
                     // Only checked: they tune how workers accept connections, not what a client gets.
                     "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
-                    // The methods nginx has on Linux; twinx uses its own.
-                    "use" if !["epoll", "poll", "select"].contains(&e.args[0].as_str()) => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
+                    // The only method the reference nginx is built with on Linux (not poll or select); twinx uses its own.
+                    "use" if e.args[0] != "epoll" => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
                     _ => {}
                 }
             },
@@ -1786,6 +1789,15 @@ impl Builder<'_> {
                     let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
                     if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
                 }
+                // Only checked: they tune how nginx closes timed-out connections and reads or writes
+                // files, not what a client gets.
+                "reset_timedout_connection" | "aio_write" => { flag(d).map_err(at)?; }
+                "aio" => match d.args[0].as_str() {
+                    "on" | "off" | "threads" | "threads=default" => {}
+                    // twinx has no thread_pool, so "default" is the only pool there is.
+                    a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
+                    _ => return Err(invalid()),
+                },
                 "sendfile" => level.sendfile = flag(d).map_err(at)?,
                 "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
@@ -3315,11 +3327,12 @@ mod tests {
 
     #[test]
     fn tuning() {
-        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; }";
+        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; }";
         assert!(build_text(ok).is_ok());
         for (conf, err) in [
             ("events { use kqueue; }", "invalid event type \"kqueue\" in t.conf:1"),
             ("events { use epoll; use epoll; }", "\"use\" directive is duplicate in t.conf:1"),
+            ("events { use poll; }", "invalid event type \"poll\" in t.conf:1"),
             ("events { multi_accept yes; }", "invalid value \"yes\" in \"multi_accept\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("worker_cpu_affinity 0102; events { }", "invalid character \"2\" in \"worker_cpu_affinity\" in t.conf:1"),
             ("worker_cpu_affinity auto 01 10; events { }", "invalid number of arguments in \"worker_cpu_affinity\" directive in t.conf:1"),
@@ -3327,6 +3340,9 @@ mod tests {
             ("events { } http { gzip_comp_level x; }", "\"gzip_comp_level\" directive invalid number in t.conf:1"),
             ("events { } http { gzip_buffers 0 8k; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
             ("events { } http { gzip_buffers 16 x; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
+            ("events { } http { aio sendfile; }", "\"aio\" directive invalid value in t.conf:1"),
+            ("events { } http { aio threads=nosuch; }", "unknown thread pool \"nosuch\" in t.conf:1"),
+            ("events { } http { aio_write yes; }", "invalid value \"yes\" in \"aio_write\" directive, it must be \"on\" or \"off\" in t.conf:1"),
         ] {
             assert_eq!(build_text(conf).err().as_deref(), Some(err), "{conf}");
         }
