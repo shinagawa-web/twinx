@@ -552,6 +552,9 @@ pub struct Location {
     pub level: Level,
     pub auto_redirect: bool,
     pub children: Vec<usize>,
+    /// Where the location directive is, FILE:LINE, and its arguments, as `twinx explain` says them.
+    pub at: String,
+    pub args: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -580,6 +583,8 @@ pub struct Server {
     /// Each address listened on, and whether it is QUIC, which is UDP and so apart from TCP.
     pub sockets: Vec<(SocketAddr, bool)>,
     pub named: bool,
+    /// Where the server directive is, FILE:LINE, as `twinx explain` says it.
+    pub at: String,
 }
 
 /// The directives naming a file that TLS loads, which reading for checking and explaining does not;
@@ -963,7 +968,7 @@ impl Builder<'_> {
         self.conn_zones = crate::limit::declare_conn(block, 8 * page_size())?;
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
-        let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level)).collect::<Result<_, _>>()?;
+        let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level).map(|s| Server { at: d.at.clone(), ..s })).collect::<Result<_, _>>()?;
         certified(&servers, &block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect::<Vec<_>>())?;
         let given = |block: &[Directive], name| block.iter().any(|d| d.name == name);
         let default = |name| !given(block, name) && block.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), name));
@@ -975,7 +980,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -1072,7 +1077,7 @@ impl Builder<'_> {
             let name = path.clone();
             let around = match &kind { Match::Exact => Kind::Exact, Match::Named => Kind::Named, Match::Regex(_) => Kind::Regex, _ => Kind::Prefix };
             let index = out.len();
-            out.push(Location { kind, path, level: level.clone(), auto_redirect, children: Vec::new() });
+            out.push(Location { kind, path, level: level.clone(), auto_redirect, children: Vec::new(), at: d.at.clone(), args: d.args.clone() });
             out[index].children = self.locations(inner, Some((around, &name)), &level, out)?;
             children.push(index);
         }
