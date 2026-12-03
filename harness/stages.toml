@@ -154,6 +154,7 @@ files = [
   "twinx_daemon.t",
   "twinx_reopen.t",
   "twinx_log_not_found.t",
+  "twinx_quit_term.t",
 ]
 
 # Stage 7: configurations people write (#520). Files that need, besides the
