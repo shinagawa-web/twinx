@@ -25,6 +25,7 @@ mod http;
 mod log;
 mod lua_directives;
 mod mail;
+mod mp4;
 // Only the names are read so far, not the contexts and arguments.
 #[allow(dead_code)]
 mod nginx_directives;
@@ -50,7 +51,7 @@ use std::sync::Arc;
 use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, c_int, pid_t, sigset_t};
 
 const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-http_v3_module --without-http_uwsgi_module \
---with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --without-http_scgi_module \
+--with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --with-http_mp4_module --without-http_scgi_module \
 --with-mail --with-mail_ssl_module";
 
 /// nginx-tests reads "with OpenSSL <version>" to tell which TLS features there are.
