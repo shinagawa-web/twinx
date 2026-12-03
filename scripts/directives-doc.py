@@ -135,7 +135,8 @@ NOOPS = [
      " answers are the same."),
 ]
 
-# twinx's context flags in src/conf.rs, and the nginx contexts they are.
+# The nginx context of each single context flag of src/conf.rs (a const of one number). The
+# flags made of others (HSL, MSM, SSM, ...) are read from conf.rs.
 FLAGS = {
     "MAIN": "Main",
     "EVENTS": "Events",
@@ -146,6 +147,10 @@ FLAGS = {
     "LIF": "HttpLocationIf",
     "SIF": "HttpServerIf",
     "LMT": "HttpLimitExcept",
+    "MAIL": "Mail",
+    "MSRV": "MailServer",
+    "STREAM": "Stream",
+    "SSRV": "StreamServer",
 }
 
 
@@ -162,11 +167,21 @@ def twinx_directives():
     text = open(CONF).read()
     consts = dict(re.findall(r"^const (\w+): u16 = ([^;]+);", text, re.M))
 
-    def contexts(expr):
-        out = set()
-        for flag in (f.strip() for f in expr.split("|")):
-            out |= {FLAGS[flag]} if flag in FLAGS else contexts(consts[flag])
+    def mask(expr):
+        """The bits of a flag expression such as `HSL | LIF`, by the consts of conf.rs."""
+        out = 0
+        for term in (t.strip() for t in expr.split("|")):
+            out |= int(term, 0) if term[0].isdigit() else mask(consts[term])
         return out
+
+    single = {name: mask(expr) for name, expr in consts.items() if expr.strip()[0].isdigit()}
+    unknown = sorted(set(single) - set(FLAGS))
+    if unknown:
+        raise SystemExit(f"src/conf.rs has context flags with no nginx context here: {unknown}")
+
+    def contexts(expr):
+        bits = mask(expr)
+        return {FLAGS[name] for name, bit in single.items() if bits & bit}
 
     table = re.search(r"^const DIRECTIVES: [^=]+= &\[\n(.*?)^\];", text, re.M | re.S).group(1)
     accepted = defaultdict(set)
