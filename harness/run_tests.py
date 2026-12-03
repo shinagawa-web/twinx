@@ -21,6 +21,11 @@ exit status.
 With --reference, each file is also reported as passing or failing: it fails
 when a subtest that passes on nginx does not pass on twinx.
 
+With --durations, the files start in the order of the seconds each took in
+those earlier results, longest first, and files the results do not have start
+before all of them, since a new file may be slow. A long file that starts late
+otherwise decides when the run ends. The output keeps the order of the files.
+
 Exit status: 0 when it ran, 2 when it could not (no Docker, unknown file).
 """
 
@@ -102,6 +107,22 @@ def stage_files(stage):
     for n in range(1, stage + 1):
         files += stages.get(f"stage{n}", {}).get("files", [])
     return files
+
+
+def longest_first(files, path):
+    """The positions of files, in the order to start them: unknown files first, then longest first.
+
+    The seconds come from earlier results (from --out) at path. Without them, the
+    files keep their order.
+    """
+    try:
+        known = json.loads(Path(path).read_text())["files"] if path else {}
+        seconds = {name: float(r["seconds"]) for name, r in known.items()
+                   if isinstance(r, dict) and isinstance(r.get("seconds"), (int, float))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        seconds = {}
+    # sorted is stable, so files with the same seconds, and unknown files, keep their order.
+    return sorted(range(len(files)), key=lambda i: (files[i] in seconds, -seconds.get(files[i], 0)))
 
 
 def parse_tap(text):
@@ -195,6 +216,7 @@ def main():
     parser.add_argument("--out", help="write the results as JSON to this file")
     parser.add_argument("--profiles", help="a directory twinx writes coverage profiles to")
     parser.add_argument("--reference", help="results for nginx to compare with (from --nginx --out)")
+    parser.add_argument("--durations", help="earlier results (from --out) whose seconds decide the order files start in")
     parser.add_argument("--check-configs", action="store_true",
                         help="run twinx check on each configuration a test starts twinx with (twinx only)")
     parser.add_argument("--jobs", type=int, default=8)
@@ -223,8 +245,14 @@ def main():
         results = [{"file": f, "planned": None, "skip_all": None, "tests": {}, "exit": None,
                     "seconds": 0, "stderr": f"twinx binary not found at {binary}"} for f in files]
     else:
+        # The executor queues one file per task, in the order given, so a worker that
+        # comes free starts the next file in that order.
+        order = longest_first(files, args.durations)
+        results = [None] * len(files)
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
-            results = list(pool.map(lambda f: run_file(tag, f, binary, profiles, args.check_configs), files))
+            for i, result in zip(order, pool.map(
+                    lambda i: run_file(tag, files[i], binary, profiles, args.check_configs), order)):
+                results[i] = result
 
     reference = json.loads(Path(args.reference).read_text())["files"] if args.reference else None
     for r in results:
