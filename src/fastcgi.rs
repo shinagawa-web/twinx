@@ -17,9 +17,9 @@ fn length(n: usize, out: &mut Vec<u8>) {
     if n < 128 { out.push(n as u8) } else { out.extend_from_slice(&(n as u32 | 0x8000_0000).to_be_bytes()) }
 }
 
-pub fn request(params: &[(String, Vec<u8>)], body: &[u8]) -> Vec<u8> {
+pub fn request(params: &[(String, Vec<u8>)], body: &[u8], keep: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 256);
-    record(BEGIN_REQUEST, &[0, RESPONDER, 0, 0, 0, 0, 0, 0], &mut out);
+    record(BEGIN_REQUEST, &[0, RESPONDER, u8::from(keep), 0, 0, 0, 0, 0], &mut out);
     let mut pairs = Vec::new();
     for (name, value) in params {
         length(name.len(), &mut pairs);
@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn records_are_padded_to_eight() {
-        let req = request(&[("HTTP_HOST".into(), b"localhost".to_vec())], b"abc");
+        let req = request(&[("HTTP_HOST".into(), b"localhost".to_vec())], b"abc", false);
         let (kind, content, total) = next(&req).unwrap();
         assert_eq!((kind, &req[content], total), (BEGIN_REQUEST, &[0, 1, 0, 0, 0, 0, 0, 0][..], 16));
         let (kind, content, total) = next(&req[16..]).unwrap();
@@ -75,6 +75,12 @@ mod tests {
         assert_eq!(&req[req.len() - 8..], &[1, STDIN, 0, 1, 0, 0, 0, 0]);
         assert!(next(&req[..10]).is_none());
         assert!(next(&req[..3]).is_none());
+    }
+
+    #[test]
+    fn keep_conn_sets_the_flag() {
+        let req = request(&[], b"", true);
+        assert_eq!(&req[8..16], &[0, RESPONDER, 1, 0, 0, 0, 0, 0]);
     }
 
     #[test]

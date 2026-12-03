@@ -164,6 +164,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_pass_request_body", HSL, 1, 1, false),
     ("fastcgi_pass", LOC | LIF, 1, 1, false),
     ("fastcgi_pass_request_body", HSL, 1, 1, false),
+    ("fastcgi_keep_conn", HSL, 1, 1, false),
     ("fastcgi_param", HSL, 2, 3, false),
     ("fastcgi_catch_stderr", HSL, 1, 1, false),
     ("fastcgi_split_path_info", HSL, 1, 1, false),
@@ -477,6 +478,7 @@ pub struct Level {
     pub proxy_pass_request_body: bool,
     pub fastcgi: Option<Arc<Proxy>>,
     pub fastcgi_pass_request_body: bool,
+    pub fastcgi_keep_conn: bool,
     pub fastcgi_param: Vec<(String, Template, bool)>,
     pub fastcgi_catch_stderr: Vec<String>,
     pub fastcgi_split_path_info: Option<regex::Regex>,
@@ -1774,6 +1776,7 @@ impl Builder<'_> {
                 "proxy_pass_request_headers" => level.proxy_pass_request_headers = flag(d).map_err(at)?,
                 "proxy_pass_request_body" => level.proxy_pass_request_body = flag(d).map_err(at)?,
                 "fastcgi_pass_request_body" => level.fastcgi_pass_request_body = flag(d).map_err(at)?,
+                "fastcgi_keep_conn" => level.fastcgi_keep_conn = flag(d).map_err(at)?,
                 "fastcgi_param" => {
                     if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
                     // Analysis finds fastcgi_param among the directives it keeps, as it did when twinx left it out.
