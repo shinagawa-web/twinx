@@ -32,7 +32,7 @@ select STDOUT; $| = 1;
 eval { require IO::Uncompress::Gunzip; };
 plan(skip_all => "IO::Uncompress::Gunzip not found") if $@;
 
-my $t = Test::Nginx->new()->has(qw/http gzip http_ssl socket_ssl/)
+my $t = Test::Nginx->new()->has(qw/http gzip http_ssl socket_ssl rewrite/)
 	->has_daemon('openssl');
 
 my %files = (
@@ -80,6 +80,50 @@ my @rows = (
 		'map_hash_bucket_size 128; map $uri $tuning { /a 1; }', 0,
 );
 
+# directives that change the answer by the request: each case is a location
+# /a<n>/ of its own with what is set there, the request's headers, besides
+# Accept-Encoding: gzip, and whether nginx answers large.html gzipped and with
+# an ETag
+
+my $msie6 = 'User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)';
+my $msie6_sv1 = 'User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)';
+
+my @answers = (
+	[ 'gzip_proxied', 'gzip on;', '', 1, 1 ],
+	[ 'gzip_proxied', 'gzip on;', 'Via: 1.1 p', 0, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied any;', 'Via: 1.1 p', 1, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied off;', 'Via: 1.1 p', 0, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied auth;',
+		"Via: 1.1 p\x0d\x0aAuthorization: Basic eDp5", 1, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied no_etag;', 'Via: 1.1 p', 0, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied no_etag; etag off;',
+		'Via: 1.1 p', 1, 0 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied no_last_modified;',
+		'Via: 1.1 p', 1, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied expired; expires -1h;',
+		'Via: 1.1 p', 1, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied expired; expires 1h;',
+		'Via: 1.1 p', 0, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied any; expires 1h;',
+		'Via: 1.1 p', 1, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied no-cache private;'
+		. ' add_header Cache-Control "private, max-age=0";', 'Via: 1.1 p', 1, 1 ],
+	[ 'gzip_proxied', 'gzip on; gzip_proxied no-store;'
+		. ' add_header Cache-Control public;', 'Via: 1.1 p', 0, 1 ],
+	[ 'gzip_disable', 'gzip on; gzip_disable msie6;', $msie6, 0, 1 ],
+	[ 'gzip_disable', 'gzip on; gzip_disable msie6;', $msie6_sv1, 1, 1 ],
+	[ 'gzip_disable', 'gzip on; gzip_disable msie6;', 'User-Agent: curl/8', 1, 1 ],
+	[ 'gzip_disable', 'gzip on; gzip_disable "^curl/" bot;', 'User-Agent: CURL/8', 0, 1 ],
+	[ 'gzip_disable', 'gzip on; gzip_disable "^curl/" bot;', 'User-Agent: GoodBot', 0, 1 ],
+	[ 'gzip_disable', 'gzip on; gzip_disable "^curl/" bot;', 'User-Agent: Mozilla', 1, 1 ],
+	[ 'gzip_disable', 'gzip on; gzip_disable "^curl/" bot;', '', 1, 1 ],
+	[ 'gzip_disable', 'gzip on; gzip_disable "^curl/"; gzip_proxied any;',
+		"Via: 1.1 p\x0d\x0aUser-Agent: curl/8", 0, 1 ],
+	[ 'etag', 'etag off;', '', 0, 0 ],
+	[ 'etag', 'etag on;', '', 0, 1 ],
+	[ 'etag', 'etag off; gzip on;', '', 1, 0 ],
+);
+
 my %block = (main => '', events => '', http => '');
 my ($locations, $servers, @cases) = ('', '');
 for (my $n = 0; $n < @rows / 4; $n++) {
@@ -95,6 +139,9 @@ for (my $n = 0; $n < @rows / 4; $n++) {
 		$locations .= "        location /$n/ { $own }\n";
 	}
 	push @cases, [ $name, $n, $gzip, $where eq 'tls' ];
+}
+for my $n (0 .. $#answers) {
+	$locations .= "        location /a$n/ { $answers[$n][1] }\n";
 }
 
 $t->write_file_expand('nginx.conf', <<"END");
@@ -152,11 +199,17 @@ for my $case (@cases) {
 	mkdir "$d/$n";
 	$t->write_file("$n/$_", $files{$_}) for keys %files;
 }
+for my $n (0 .. $#answers) {
+	mkdir "$d/a$n";
+	$t->write_file("a$n/large.html", $files{'large.html'});
+}
 
 # per file, and per TLS version for a tls row: plain (status, Content-Type,
 # Content-Length, ETag, body) and with Accept-Encoding: gzip (status,
-# Content-Type, Content-Encoding, Vary, body)
-$t->plan(keys(%files) * 10 * (map { $_->[3] ? (1, 1) : 1 } @cases));
+# Content-Type, Content-Encoding, Vary, body); per answer case: status,
+# Content-Encoding, ETag, body
+$t->plan(keys(%files) * 10 * (map { $_->[3] ? (1, 1) : 1 } @cases)
+	+ 4 * @answers);
 
 $t->run();
 
@@ -213,8 +266,37 @@ for my $case (@cases) {
 	$passed{$name} = $ok;
 }
 
-diag("$_: " . ($passed{$_} ? 'done' : 'not done')) for map { $_->[0] } @cases;
-diag("tuning: " . (grep { $_ } values %passed) . " of " . @cases);
+my @names = map { $_->[0] } @cases;
+
+for my $n (0 .. $#answers) {
+	my ($name, $conf, $header, $gzip, $etag) = @{$answers[$n]};
+	push @names, $name unless exists $passed{$name};
+	$passed{$name} //= 1;
+	my $what = "$name, $conf, " . ($header =~ s/\x0d\x0a/, /gr || 'no header');
+	my $r = http("GET /a$n/large.html HTTP/1.1" . CRLF . 'Host: localhost' . CRLF
+		. 'Connection: close' . CRLF . 'Accept-Encoding: gzip' . CRLF
+		. ($header ? $header . CRLF : '') . CRLF) // '';
+	my ($head) = split /\x0d\x0a\x0d\x0a/, $r, 2;
+	$head = ($head // '') . "\x0d\x0a";
+	my $body = http_content($r);
+	my $ok = like($head, qr/^HTTP\/1\.1 200 OK\x0d\x0a/, "$what, status");
+	if ($gzip) {
+		$ok &= like($head, qr/\x0d\x0aContent-Encoding: gzip\x0d\x0a/,
+			"$what, gzip");
+		my $plain;
+		IO::Uncompress::Gunzip::gunzip(\$body => \$plain);
+		$body = $plain;
+	} else {
+		$ok &= unlike($head, qr/\x0d\x0aContent-Encoding:/i, "$what, not gzip");
+	}
+	$ok &= $etag ? like($head, qr/\x0d\x0aETag: /, "$what, ETag")
+		: unlike($head, qr/\x0d\x0aETag:/i, "$what, no ETag");
+	$ok &= is($body, $files{'large.html'}, "$what, body");
+	$passed{$name} &&= $ok;
+}
+
+diag("$_: " . ($passed{$_} ? 'done' : 'not done')) for @names;
+diag("tuning: " . (grep { $_ } values %passed) . " of " . @names);
 
 ###############################################################################
 
