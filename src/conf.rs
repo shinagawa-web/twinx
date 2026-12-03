@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::config::Directive;
 use crate::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
+use crate::lua_directives::LUA_DIRECTIVES;
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
 use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
@@ -737,7 +738,7 @@ const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset
 
 /// Read for checking and explaining, leaves out each directive that twinx does not implement,
 /// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
-/// lua-nginx-module has it, and as unknown otherwise. Serving stops at it as unknown.
+/// lua-nginx-module has it (LUA_DIRECTIVES), and as unknown otherwise. Serving stops at it as unknown.
 /// One that nginx has is first refused, as nginx refuses it, where nginx does not allow it.
 /// `ctx` is where `block` is, if it is somewhere nginx reads directives.
 fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<Directive>, String> {
@@ -753,7 +754,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
             }
             let note = if nginx_has(name) {
                 format!("\"{name}\" is not implemented by twinx")
-            } else if ["_by_lua_block", "_by_lua", "_by_lua_file"].iter().any(|s| name.ends_with(s)) {
+            } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
                 format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
             } else {
                 format!("unknown directive \"{name}\", perhaps from a third-party module")
@@ -3395,6 +3396,79 @@ mod tests {
         assert_eq!(build_text("http { more_set_headers \"X: y\"; }").unwrap_err(), "unknown directive \"more_set_headers\" in t.conf:1");
         assert_eq!(build_text("http { server { modsecurity on; } }").unwrap_err(), "unknown directive \"modsecurity\" in t.conf:1");
         assert_eq!(build_text("http { server { location / { access_by_lua_file x.lua; } } }").unwrap_err(), "unknown directive \"access_by_lua_file\" in t.conf:1");
+    }
+
+    /// The data blocks of the checks below, each with entries that look like directives, then a
+    /// location after it. nginx 1.30.6 `nginx -t` accepts each. charset_map takes only hex codes.
+    const DATA_BLOCK_CONFS: [(&str, &str); 5] = [
+        ("types", "types {\ngzip_proxied any;\nproxy_pass x;\nmore_set_headers y;\ncontent_by_lua_block z;\n}"),
+        ("map", "map $uri $data_map {\ngzip_proxied any;\nproxy_pass x;\nmore_set_headers y;\ncontent_by_lua_block z;\n}"),
+        ("geo", "geo $data_geo {\ndefault gzip_proxied;\n10.0.0.0/8 proxy_pass;\n192.168.0.0/16 more_set_headers;\n172.16.0.0/12 content_by_lua_block;\n}"),
+        ("split_clients", "split_clients $remote_addr $data_split {\n10% gzip_proxied;\n20% proxy_pass;\n30% more_set_headers;\n* content_by_lua_block;\n}"),
+        ("charset_map", "charset_map koi8-r windows-1251 {\nC0 FE;\nC1 E0;\nA4 A4;\n}"),
+    ];
+
+    #[test]
+    fn analysis_does_not_take_the_entries_of_a_data_block_as_directives() {
+        let mut passed = 0;
+        for (name, block) in DATA_BLOCK_CONFS {
+            let text = format!("events {{ }}\nhttp {{\n{block}\nserver {{\nlisten 127.0.0.1:8080;\nlocation / {{ }}\nlocation /after {{ }}\n}}\n}}\n");
+            let (built, notes) = analyzed(&text);
+            let config = built.unwrap_or_else(|e| panic!("{name}: {e}"));
+            // Read to the end: the locations after the block are there.
+            assert_eq!(config.servers[0].locations.len(), 2, "{name}");
+            // Nothing inside the block is noted; only split_clients itself, which twinx skips.
+            let expected: Vec<String> = if name == "split_clients" {
+                vec!["t.conf:3: \"split_clients\" is not implemented by twinx".into(), "t.conf:3: the value of $data_split (\"split_clients\") is not known".into()]
+            } else {
+                vec![]
+            };
+            assert_eq!(notes, expected, "{name}");
+            for n in &notes {
+                assert!(!n.contains("unknown directive") && !n.contains("is Lua") && !n.contains("\"gzip_proxied\""), "{name}: {n}");
+            }
+            passed += 1;
+        }
+        assert_eq!((passed, DATA_BLOCKS.len()), (5, 5));
+        assert!(DATA_BLOCK_CONFS.iter().all(|(n, _)| DATA_BLOCKS.contains(n)));
+    }
+
+    #[test]
+    fn analysis_notes_and_skips_every_lua_directive() {
+        // Lua code with braces, quotes, words that are directives and no semicolons, which a
+        // block directive is left out with.
+        let lua = "{\nlocal t = { proxy_pass = 1, gzip_proxied = \"}\" }\nif ngx.var.uri then ngx.say(\"{\") end\nmore_set_headers(t)\n}";
+        let mut passed = 0;
+        for &(name, block) in crate::lua_directives::LUA_DIRECTIVES {
+            let directive = if block { format!("{name} {lua}") } else { format!("{name} 'ngx.say(1)';") };
+            let text = format!("events {{ }}\nhttp {{\nserver {{\nlisten 127.0.0.1:8080;\nlocation / {{\n{directive}\n}}\nlocation /after {{ }}\n}}\n}}\n");
+            let (built, notes) = analyzed(&text);
+            let config = built.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(config.servers[0].locations.len(), 2, "{name}");
+            assert_eq!(notes, [format!("t.conf:6: \"{name}\" is Lua (lua-nginx-module), which twinx does not run")], "{name}");
+            passed += 1;
+        }
+        // lua-nginx-module v0.10.31: 88 directives, 19 of them blocks.
+        assert_eq!(passed, 88);
+        assert_eq!(crate::lua_directives::LUA_DIRECTIVES.iter().filter(|l| l.1).count(), 19);
+        // None of them is a directive nginx has.
+        assert!(crate::lua_directives::LUA_DIRECTIVES.iter().all(|l| !nginx_has(l.0)));
+    }
+
+    #[test]
+    fn analysis_notes_and_skips_a_directive_nginx_does_not_have() {
+        let names = ["more_set_headers \"X: y\";", "vhost_traffic_status_zone;", "brotli on;", "modsecurity on;", "geoip2 /x.mmdb {\n$c country;\nproxy_pass x;\n}"];
+        let mut passed = 0;
+        for directive in names {
+            let name = directive.split([' ', ';']).next().unwrap();
+            let text = format!("events {{ }}\nhttp {{\nserver {{\nlisten 127.0.0.1:8080;\nlocation / {{\n{directive}\n}}\nlocation /after {{ }}\n}}\n}}\n");
+            let (built, notes) = analyzed(&text);
+            let config = built.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(config.servers[0].locations.len(), 2, "{name}");
+            assert_eq!(notes, [format!("t.conf:6: unknown directive \"{name}\", perhaps from a third-party module")], "{name}");
+            passed += 1;
+        }
+        assert_eq!(passed, 5);
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod config;
 mod h2;
 mod http;
 mod log;
+mod lua_directives;
 // Only the names are read so far, not the contexts and arguments.
 #[allow(dead_code)]
 mod nginx_directives;
