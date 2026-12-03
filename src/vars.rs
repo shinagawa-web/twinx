@@ -41,9 +41,21 @@ pub struct Files {
     pub alias_vars: Option<Template>,
     pub alias_len: Option<usize>,
     pub prefix: String,
+    pub fastcgi_split: Option<regex::Regex>,
+    pub fastcgi_index: Option<String>,
 }
 
 impl Files {
+    /// $fastcgi_script_name and $fastcgi_path_info, as ngx_http_fastcgi_split gives them.
+    fn fastcgi_split(&self, r: &Request) -> (String, String) {
+        let (mut script, path_info) = match self.fastcgi_split.as_ref().and_then(|re| re.captures(&r.uri)) {
+            Some(c) if c.len() >= 3 => (c.get(1).map_or("", |m| m.as_str()).to_string(), c.get(2).map_or("", |m| m.as_str()).to_string()),
+            _ => (r.uri.clone(), String::new()),
+        };
+        if script.ends_with('/') && let Some(index) = &self.fastcgi_index { script += index; }
+        (script, path_info)
+    }
+
     fn root(&self, r: &Request, s: &Sent) -> String {
         match &self.alias {
             Some(alias) => self.alias_vars.as_ref().map_or_else(|| alias.display().to_string(), |t| t.render(r, s)),
@@ -330,6 +342,8 @@ pub enum Var {
     SslCurves,
     SslAlpnProtocol,
     DocumentRoot,
+    FastcgiScriptName,
+    FastcgiPathInfo,
     RealpathRoot,
     RequestFilename,
     RequestId,
@@ -392,7 +406,7 @@ impl Var {
             ("ssl_client_v_start", Var::SslClient("v_start")), ("ssl_client_v_end", Var::SslClient("v_end")), ("ssl_client_v_remain", Var::SslClient("v_remain")),
             ("ssl_client_raw_cert", Var::SslClient("raw_cert")), ("ssl_client_cert", Var::SslClient("cert")), ("ssl_client_escaped_cert", Var::SslClient("escaped_cert")),
             ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
-            ("document_root", Var::DocumentRoot), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
+            ("document_root", Var::DocumentRoot), ("fastcgi_script_name", Var::FastcgiScriptName), ("fastcgi_path_info", Var::FastcgiPathInfo), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
             ("request_id", Var::RequestId), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
             ("proxy_protocol_addr", Var::ProxyProtocol(false, false)), ("proxy_protocol_port", Var::ProxyProtocol(false, true)), ("proxy_protocol_server_addr", Var::ProxyProtocol(true, false)),
@@ -410,7 +424,7 @@ impl Var {
         let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user);
         // A changeable variable that "set" assigns somewhere has the value "set" gave it, once set.
         let var = var.map(|v| if kept(&v) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
-        if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
+        if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
     }
 
@@ -463,6 +477,8 @@ impl Var {
             Var::SslAlpnProtocol => r.ssl.as_ref()?.alpn.clone(),
             Var::SslNone => { r.ssl.as_ref()?; String::new() }
             Var::DocumentRoot => r.shared.files.lock().unwrap().clone()?.root(r, s),
+            Var::FastcgiScriptName => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).0,
+            Var::FastcgiPathInfo => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).1,
             Var::RealpathRoot => std::fs::canonicalize(r.shared.files.lock().unwrap().clone()?.root(r, s)).ok()?.display().to_string(),
             Var::RequestFilename => r.shared.files.lock().unwrap().clone()?.filename(r, s)?,
             Var::RequestId => r.shared.id.get_or_init(request_id).clone(),
@@ -759,6 +775,19 @@ pub(crate) mod tests {
         r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
         *r.shared.files.lock().unwrap() = Some(Files { root: "/".into(), ..Files::default() });
         assert_eq!(Template::parse("$realpath_root").unwrap().render(&r, &Sent::default()), "/");
+        // $fastcgi_script_name and $fastcgi_path_info: the URI split, fastcgi_index after a "/".
+        let fcgi = Template::parse("[$fastcgi_script_name][$fastcgi_path_info]").unwrap();
+        assert_eq!(fcgi.render(&r, &Sent::default()), "[/a][]");
+        let split = |uri: &str| {
+            let mut r = r.clone();
+            r.uri = uri.into();
+            *r.shared.files.lock().unwrap() = Some(Files { fastcgi_split: regex::Regex::new(r"^(.+\.php)(/.+)$").ok(), fastcgi_index: Some("index.php".into()), ..Files::default() });
+            fcgi.render(&r, &Sent::default())
+        };
+        assert_eq!(split("/info.php/extra/path"), "[/info.php][/extra/path]");
+        assert_eq!(split("/index.php"), "[/index.php][]");
+        assert_eq!(split("/dir/"), "[/dir/index.php][]");
+        *r.shared.files.lock().unwrap() = Some(Files { root: "/".into(), ..Files::default() });
         let t = Template::parse("$request_id $request_id").unwrap().render(&r, &Sent::default());
         assert!(t.len() == 65 && t[..32] == t[33..] && t[..32] != *request_id(), "{t}");
         let t = Template::parse("$is_args|$document_uri|$query_string|$request_completion|$proxy_protocol_addr|$tcpinfo_rtt").unwrap();
@@ -874,9 +903,9 @@ pub(crate) mod tests {
     fn variables_of_nginx_that_twinx_does_not_provide() {
         let parse = |s: &str| crate::config::analysis(|| (Template::parse(s), take_unprovided())).0;
         // When checking, they are known, each taken once, and have no value.
-        let (t, taken) = parse("$fastcgi_script_name $date_gmt $geoip_country_code $date_gmt");
+        let (t, taken) = parse("$date_local $date_gmt $geoip_country_code $date_gmt");
         assert_eq!(t.unwrap().render(&request(), &Sent::default()), "   ");
-        assert_eq!(taken, ["fastcgi_script_name", "date_gmt", "geoip_country_code"]);
+        assert_eq!(taken, ["date_local", "date_gmt", "geoip_country_code"]);
         // Those twinx provides, and nginx's prefixes twinx provides, are not taken.
         let (t, taken) = parse("$uri $sent_http_x_foo $upstream_http_x");
         assert!(t.is_ok() && taken.is_empty(), "{taken:?}");

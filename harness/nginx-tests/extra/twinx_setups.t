@@ -37,7 +37,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http rewrite proxy map/);
+my $t = Test::Nginx->new()->has(qw/http rewrite proxy map fastcgi/);
 my $d = $t->testdir();
 
 # the headers compared on every answer
@@ -75,8 +75,9 @@ END
 # and the body ("page" gives the body nginx generates for a status, with the
 # server's own name in it); and, if needed, how to send it: { body => the
 # request body } or { websocket => a message sent after the upgrade }. A
-# setup with "app" set runs the recording upstream on port 8081; what it
-# received is in its answers' bodies, so they compare it too.
+# setup with "daemon" set runs that daemon on port 8081: the recording
+# upstream or the FastCGI responder; what it received is in its answers'
+# bodies, so they compare it too.
 
 my @setups = (
 	{
@@ -146,16 +147,76 @@ map $http_upgrade $connection_upgrade {
 }
 
 END
+	# PHP-FPM: a front controller with try_files, the image's fastcgi_params,
+	# SCRIPT_FILENAME and PATH_INFO from fastcgi_split_path_info; the
+	# FastCGI responder on port 8081 stands for PHP-FPM
+	{
+		name => 'php',
+		daemon => \&fpm_daemon,
+		conf => <<'END',
+server {
+    listen       127.0.0.1:%%PORT_8080%%;
+    root         %%TESTDIR%%/php/html;
+    index        index.php index.html;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location ~ \.php$ {
+        try_files $uri =404;
+        fastcgi_split_path_info ^(.+\.php)(/.+)$;
+        fastcgi_pass 127.0.0.1:%%PORT_8081%%;
+        fastcgi_index index.php;
+        include %%TESTDIR%%/fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_param PATH_INFO $fastcgi_path_info;
+    }
+}
+END
+		files => {
+			'html/index.php' => "<?php echo 'index';\n",
+			'html/info.php' => "<?php phpinfo();\n",
+			'html/style.css' => "body { margin: 0; }\n",
+		},
+		requests => sub {
+			my $form = 'application/x-www-form-urlencoded';
+			return (
+				fpm('GET', '/', {}, { DOCUMENT_URI => '/index.php' }),
+				fpm('GET', '/index.php?a=1', {}, { QUERY_STRING => 'a=1' }),
+				# not a .php URI, so location / and its fallback, not the split
+				fpm('GET', '/info.php/extra/path', {},
+					{ DOCUMENT_URI => '/index.php' }),
+				['GET', '/missing.php', {}, '404 Not Found',
+					{ 'Content-Type' => 'text/html' }, page('404 Not Found')],
+				fpm('GET', '/blog/post?x=1&y=2', {},
+					{ DOCUMENT_URI => '/index.php', QUERY_STRING => 'x=1&y=2' }),
+				fpm('POST', '/contact', { 'Content-Type' => $form },
+					{ DOCUMENT_URI => '/index.php', CONTENT_TYPE => $form,
+						CONTENT_LENGTH => 16, HTTP_CONTENT_TYPE => $form,
+						HTTP_CONTENT_LENGTH => 16 },
+					'name=twinx&x=a+b'),
+				fpm('POST', '/index.php', { 'Content-Type' => $form },
+					{ CONTENT_TYPE => $form, CONTENT_LENGTH => 16,
+						HTTP_CONTENT_TYPE => $form, HTTP_CONTENT_LENGTH => 16 },
+					'name=twinx&x=a+b'),
+				['GET', '/style.css', {}, '200 OK',
+					{ 'Content-Type' => 'text/css', file('php/html/style.css') },
+					"body { margin: 0; }\n"],
+			);
+		},
+	},
 );
 
 # a proxy setup: NAME, what comes before its server, the value its location /
 # sets Connection to, and that value for a request without Upgrade. The app
-# is the recording upstream on port 8081 (see "app"); nothing listens on 8082.
+# is the recording upstream on port 8081 (see "app_daemon"); nothing listens
+# on 8082.
 sub proxy_setup {
 	my ($name, $before, $connection, $plain) = @_;
 	return {
 		name => $name,
-		app => 1,
+		daemon => \&app_daemon,
 		conf => $before . <<"END",
 upstream app {
     server 127.0.0.1:%%PORT_8081%%;
@@ -233,6 +294,27 @@ END
 # a request the app answers: what it answers is what it received
 sub app {
 	my ($method, $uri, $extra, $seen, $body) = @_;
+	return [$method, $uri, $extra, '200 OK',
+		{ 'Content-Type' => 'text/plain', 'Content-Length' => length $seen },
+		$seen, defined $body ? { body => $body } : {}];
+}
+
+# a request PHP-FPM answers, to index.php unless PARAMS give SCRIPT_NAME: the
+# responder answers with the params it received and the body
+sub fpm {
+	my ($method, $uri, $extra, $params, $body) = @_;
+	my %env = (SCRIPT_NAME => '/index.php', QUERY_STRING => '',
+		REQUEST_METHOD => $method, CONTENT_TYPE => '', CONTENT_LENGTH => '',
+		REQUEST_URI => $uri, DOCUMENT_ROOT => "$d/php/html",
+		SERVER_PROTOCOL => 'HTTP/1.1', REQUEST_SCHEME => 'http',
+		GATEWAY_INTERFACE => 'CGI/1.1', REMOTE_ADDR => '127.0.0.1',
+		SERVER_ADDR => '127.0.0.1', SERVER_PORT => port(8080),
+		SERVER_NAME => '', REDIRECT_STATUS => 200, PATH_INFO => '',
+		HTTP_HOST => 'localhost', HTTP_CONNECTION => 'close', %$params);
+	$env{DOCUMENT_URI} //= $env{SCRIPT_NAME};
+	$env{SCRIPT_FILENAME} //= "$d/php/html$env{SCRIPT_NAME}";
+	my $seen = join('', map { lc . "=$env{$_}\n" } sort keys %env)
+		. "\n" . ($body // '');
 	return [$method, $uri, $extra, '200 OK',
 		{ 'Content-Type' => 'text/plain', 'Content-Length' => length $seen },
 		$seen, defined $body ? { body => $body } : {}];
@@ -350,6 +432,60 @@ sub app_daemon {
 		close $c;
 	}
 }
+
+# the FastCGI responder, for PHP-FPM: it answers with the params it received,
+# one name=value line each, the name in lower case (a "NAME" in the body
+# would be taken for the server's name), sorted, and after an empty line the
+# body; but REMOTE_PORT, which changes, SERVER_SOFTWARE, which names the
+# server, and FCGI_ROLE, which the FCGI module adds
+sub fpm_daemon {
+	my ($port) = @_;
+	require FCGI;
+	my ($in, $out, $err) = map { IO::Handle->new() } 1 .. 3;
+	my %env;
+	my $socket = FCGI::OpenSocket('127.0.0.1:' . $port, 5);
+	my $request = FCGI::Request($in, $out, $err, \%env, $socket);
+	while ($request->Accept() >= 0) {
+		my $body = '';
+		$in->read($body, $env{CONTENT_LENGTH}) if $env{CONTENT_LENGTH};
+		my $seen = join('', map { lc . "=$env{$_}\n" }
+			grep { !/^(REMOTE_PORT|SERVER_SOFTWARE|FCGI_ROLE)$/ } sort keys %env)
+			. "\n" . $body;
+		print $out "Content-Type: text/plain\x0d\x0a"
+			. 'Content-Length: ' . length($seen) . "\x0d\x0a\x0d\x0a$seen";
+		$request->Finish();
+	}
+	FCGI::CloseSocket($socket);
+}
+
+# the image's fastcgi_params, as shipped
+my $fastcgi_params = <<'END';
+
+fastcgi_param  QUERY_STRING       $query_string;
+fastcgi_param  REQUEST_METHOD     $request_method;
+fastcgi_param  CONTENT_TYPE       $content_type;
+fastcgi_param  CONTENT_LENGTH     $content_length;
+
+fastcgi_param  SCRIPT_NAME        $fastcgi_script_name;
+fastcgi_param  REQUEST_URI        $request_uri;
+fastcgi_param  DOCUMENT_URI       $document_uri;
+fastcgi_param  DOCUMENT_ROOT      $document_root;
+fastcgi_param  SERVER_PROTOCOL    $server_protocol;
+fastcgi_param  REQUEST_SCHEME     $scheme;
+fastcgi_param  HTTPS              $https if_not_empty;
+
+fastcgi_param  GATEWAY_INTERFACE  CGI/1.1;
+fastcgi_param  SERVER_SOFTWARE    nginx/$nginx_version;
+
+fastcgi_param  REMOTE_ADDR        $remote_addr;
+fastcgi_param  REMOTE_PORT        $remote_port;
+fastcgi_param  SERVER_ADDR        $server_addr;
+fastcgi_param  SERVER_PORT        $server_port;
+fastcgi_param  SERVER_NAME        $server_name;
+
+# PHP only, required if PHP was built with --enable-force-cgi-redirect
+fastcgi_param  REDIRECT_STATUS    200;
+END
 
 my $mime = <<'END';
 
@@ -491,6 +627,7 @@ END
 }
 
 $t->write_file('mime.types', $mime);
+$t->write_file('fastcgi_params', $fastcgi_params);
 
 my $planned = 0;
 for my $setup (@setups) {
@@ -520,9 +657,9 @@ my @counts;
 for my $setup (@setups) {
 	my $name = $setup->{name};
 	$t->write_file_expand('nginx.conf', main_conf($name));
-	$t->run_daemon(\&app_daemon, port(8081)) if $setup->{app};
+	$t->run_daemon($setup->{daemon}, port(8081)) if $setup->{daemon};
 	$t->run();
-	$t->waitforsocket('127.0.0.1:' . port(8081)) if $setup->{app};
+	$t->waitforsocket('127.0.0.1:' . port(8081)) if $setup->{daemon};
 
 	my $ok = 0;
 	for my $request (@{$setup->{list}}) {

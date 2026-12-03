@@ -163,6 +163,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("fastcgi_pass_request_body", HSL, 1, 1, false),
     ("fastcgi_param", HSL, 2, 3, false),
     ("fastcgi_catch_stderr", HSL, 1, 1, false),
+    ("fastcgi_split_path_info", HSL, 1, 1, false),
+    ("fastcgi_index", HSL, 1, 1, false),
     ("fastcgi_read_timeout", HSL, 1, 1, false),
     ("fastcgi_cache_path", HTTP, 2, usize::MAX, false),
     ("fastcgi_cache", HSL, 1, 1, false),
@@ -360,7 +362,7 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
-/// An add_header, add_trailer, proxy_set_header, proxy_pass or if directive's value as written and where it is, FILE:LINE, as
+/// An add_header, add_trailer, proxy_set_header, proxy_pass, if or limit_except directive's value as written and where it is, FILE:LINE, as
 /// `twinx explain` says them.
 #[derive(Debug, Clone)]
 pub struct Written {
@@ -474,6 +476,8 @@ pub struct Level {
     pub fastcgi_pass_request_body: bool,
     pub fastcgi_param: Vec<(String, Template, bool)>,
     pub fastcgi_catch_stderr: Vec<String>,
+    pub fastcgi_split_path_info: Option<regex::Regex>,
+    pub fastcgi_index: Option<String>,
     pub fastcgi_read_timeout: Duration,
     pub fastcgi_cache: Option<CacheZone>,
     pub fastcgi_cache_key: Option<Template>,
@@ -580,7 +584,7 @@ pub struct Level {
     pub ssl_ecdh_curve: Option<String>,
     pub ssl_session_ticket_key: Vec<PathBuf>,
     pub ssl_conf_command: Vec<(String, String)>,
-    pub limit_except: Option<(Vec<String>, Arc<Level>)>,
+    pub limit_except: Option<(Vec<String>, Arc<Level>, Written)>,
     pub proxy_ssl_session_reuse: bool,
     pub ssl_sessions: crate::tls::Sessions,
     pub ssl_certificate_cache: Option<Arc<crate::tls::CertCache>>,
@@ -1768,6 +1772,21 @@ impl Builder<'_> {
                     level.skipped_own += 1;
                 }
                 "fastcgi_catch_stderr" => catch_stderr.get_or_insert_default().push(d.args[0].clone()),
+                "fastcgi_split_path_info" | "fastcgi_index" => {
+                    if d.name == "fastcgi_index" {
+                        level.fastcgi_index = Some(d.args[0].clone());
+                    } else {
+                        let re = regex::Regex::new(&d.args[0]).map_err(|e| at(format!("pcre2_compile() failed: {e}")))?;
+                        if re.captures_len() != 3 { return Err(at(format!("pattern \"{}\" must have 2 captures", d.args[0]))); }
+                        level.fastcgi_split_path_info = Some(re);
+                    }
+                    // Analysis finds them among the directives it keeps, as it did when twinx left them out.
+                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
+                    let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
+                    SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
+                    level.skipped.push(kept);
+                    level.skipped_own += 1;
+                }
                 "fastcgi_pass" => {
                     level.fastcgi = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?));
                     // Analysis finds fastcgi_pass among the directives it keeps, as it did when twinx left it out.
@@ -1928,7 +1947,7 @@ impl Builder<'_> {
         if let Some((methods, d)) = limit {
             let mut inner = Level { script: Vec::new(), ..level.clone() };
             self.level(d.block.as_deref().unwrap_or_default(), LMT, &mut inner)?;
-            level.limit_except = Some((methods, Arc::new(inner)));
+            level.limit_except = Some((methods, Arc::new(inner), Written { value: d.args.join(" "), at: d.at.clone() }));
         }
         Ok(())
     }
@@ -3183,7 +3202,7 @@ mod tests {
     fn directives_nginx_allows_in_more_places() {
         let c = build_text("http { server { listen 127.0.0.1:8080; location / { limit_except GET { access_log /dev/null; } if ($uri) { post_action /x; } } } }").unwrap();
         let level = &c.servers[0].locations[0].level;
-        assert!(level.limit_except.as_ref().is_some_and(|(_, l)| l.access_log.len() == 1));
+        assert!(level.limit_except.as_ref().is_some_and(|(_, l, _)| l.access_log.len() == 1));
         let Some(Op::If(_, _, inner, _)) = level.script.first() else { panic!("no if") };
         assert_eq!(inner.post_action.as_deref(), Some("/x"));
         assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver 127.0.0.1; resolver_timeout 5s; } }").is_ok());
@@ -4313,14 +4332,14 @@ mod tests {
 
     #[test]
     fn analysis_knows_the_variables_of_nginx_that_twinx_does_not_provide() {
-        let text = "http {\nlog_format f '$date_gmt $geoip_country_code';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${fastcgi_script_name}.$date_gmt;\nadd_header Y $geoip_country_code;\n}\n}\n";
+        let text = "http {\nlog_format f '$date_gmt $geoip_country_code';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${date_local}.$date_gmt;\nadd_header Y $geoip_country_code;\n}\n}\n";
         let (built, notes) = analyzed(text);
         assert!(built.is_ok(), "{built:?}");
         // Each once, where it is first used.
         assert_eq!(notes, [
             "t.conf:2: the value of $date_gmt is not known: twinx does not provide it",
             "t.conf:2: the value of $geoip_country_code is not known: twinx does not provide it",
-            "t.conf:5: the value of $fastcgi_script_name is not known: twinx does not provide it",
+            "t.conf:5: the value of $date_local is not known: twinx does not provide it",
         ]);
         // An unknown variable still stops the reading, as in nginx.
         let (built, _) = analyzed("http { server { listen 127.0.0.1:8080; add_header X $date_gmt$nope; } }");

@@ -19,6 +19,12 @@ that explain cannot evaluate:
 
   if FILE:LINE[ unevaluated] (CONDITION)
 
+then, when the location has limit_except, whether its level applies to the
+request, and whether allow and deny answer 403:
+
+  limit_except FILE:LINE (METHODS) applies|not applied
+  access status=403|unevaluated
+
 then, when the location has proxy_pass, where it sends the request and the
 request line URI it sends there:
 
@@ -49,6 +55,15 @@ written. A return or break ends the conditions run, as it ends serving's.
 -f, -d, -e and -x, which ask the filesystem, and a condition with a variable
 known only later or after set or rewrite, which explain does not run, are
 \"unevaluated\"; the level is then the one of the conditions before.
+
+The limit_except level applies when the method is not one of METHODS, as
+written; GET lists HEAD too. Its level then replaces the location's, with its
+own proxy_pass, add_header, allow and deny, and the location's if blocks are
+not run. The access line is there when allow and deny of the level taken deny
+every client: the request is then answered with 403 and not passed on, so no
+upstream or fastcgi lines follow. When the first rule names addresses, or
+satisfy is any, the line says \"unevaluated\": the client's address or
+another check decides.
 
 The server is chosen by the port of <URL> and by its host, or by a Host header
 given with -H. The address is the host of <URL> when it is an IP address a
@@ -165,12 +180,21 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
         location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" "))),
     ];
     let level = location.map(|l| {
-        let mut taken = &l.level;
-        if_lines(&l.level.script, &r, &mut taken, &mut lines);
+        let limited = crate::http::limited(&l.level, &r);
+        if let Some((_, _, w)) = &l.level.limit_except {
+            lines.push(format!("limit_except {} ({}) {}", w.at, w.value, if limited.is_some() { "applies" } else { "not applied" }));
+        }
+        let mut taken = limited.unwrap_or(&l.level);
+        if_lines(&taken.script, &r, &mut taken, &mut lines);
         taken
     });
-    lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(server, l, level, &r)));
-    lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(level, &r)));
+    let access = level.and_then(access_line);
+    let denied = access.as_ref().is_some_and(|a| a.ends_with("status=403"));
+    lines.extend(access);
+    if !denied {
+        lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(server, l, level, &r)));
+        lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(level, &r)));
+    }
     lines.extend(header_lines(level.unwrap_or(&server.level), &r));
     Ok(lines)
 }
@@ -205,6 +229,16 @@ fn if_lines<'a>(ops: &'a [Op], r: &crate::vars::Request, taken: &mut &'a Level, 
         if !if_lines(body, r, taken, lines) { return false }
     }
     true
+}
+
+/// The line of what the allow and deny rules of `level` do, as serving's access phase does with
+/// `http::denied`: "access status=403" when they deny every client, "access unevaluated" when the
+/// first names addresses, as the client's address decides then, or satisfy is any, and none when
+/// they allow every client or there are none.
+fn access_line(level: &Level) -> Option<String> {
+    let (net, _) = level.access.first()?;
+    if net.is_some() || level.satisfy_any { return Some("access unevaluated".into()) }
+    crate::http::denied(level, IpAddr::from([127, 0, 0, 1])).then(|| "access status=403".into())
 }
 
 /// The lines of where the location's proxy_pass sends `r` and the URI it sends, as serving builds
@@ -564,6 +598,25 @@ mod tests {
         let conf = "location / {\nfastcgi_param CONTENT_TYPE $content_type if_not_empty;\nfastcgi_param CONTENT_LENGTH $content_length;\nfastcgi_pass 127.0.0.1:9000;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/", &[]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:6 CONTENT_LENGTH: "]);
         assert_eq!(fastcgi_of(conf, "http://a:8080/", &["Content-Type: text/plain"]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:5 CONTENT_TYPE: text/plain", "fastcgi_param t:6 CONTENT_LENGTH: "]);
+    }
+
+    fn limits_of(conf: &str, method: &str) -> Vec<String> {
+        let wanted = ["limit_except ", "if ", "access ", "upstream "];
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), method, "http://a:8080/", &[]).into_iter().filter(|l| wanted.iter().any(|w| l.starts_with(w))).collect()
+    }
+
+    #[test]
+    fn says_whether_limit_except_applies() {
+        let conf = "location / {\nproxy_pass http://127.0.0.1:9000;\nif ($request_method) { }\nlimit_except GET {\nproxy_pass http://127.0.0.1:9001;\n}\n}";
+        assert_eq!(limits_of(conf, "GET"), ["limit_except t:7 (GET) not applied", "if t:6 ($request_method)", "upstream t:5 http://127.0.0.1:9000"]);
+        assert_eq!(limits_of(conf, "HEAD"), ["limit_except t:7 (GET) not applied", "if t:6 ($request_method)", "upstream t:5 http://127.0.0.1:9000"]);
+        // Its level replaces the location's, with no if blocks.
+        assert_eq!(limits_of(conf, "POST"), ["limit_except t:7 (GET) applies", "upstream t:8 http://127.0.0.1:9001"]);
+        let conf = "location / {\nproxy_pass http://127.0.0.1:9000;\nlimit_except GET POST {\ndeny all;\n}\n}";
+        assert_eq!(limits_of(conf, "POST"), ["limit_except t:6 (GET POST) not applied", "upstream t:5 http://127.0.0.1:9000"]);
+        assert_eq!(limits_of(conf, "PUT"), ["limit_except t:6 (GET POST) applies", "access status=403"]);
+        assert_eq!(limits_of("location / {\nallow 127.0.0.1;\ndeny all;\n}", "GET"), ["access unevaluated"]);
+        assert_eq!(limits_of("location / {\nallow all;\ndeny 127.0.0.1;\n}", "GET"), Vec::<String>::new());
     }
 
     fn ifs_of(conf: &str, url: &str, headers: &[&str]) -> Vec<String> {

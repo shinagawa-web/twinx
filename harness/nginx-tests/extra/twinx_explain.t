@@ -11,7 +11,9 @@
 # recording server on port 8082 got with explain's "uri" line; the fastcgi
 # cases compare the params a FastCGI responder on port 8083 got with explain's
 # "fastcgi_param" lines; the if cases compare the upstream an if block proxies
-# through with explain's last "if" line. Both are
+# through with explain's last "if" line; the limit_except cases compare the
+# upstream a limit_except block proxies through, or a 403, with explain's
+# "limit_except" and "access" lines. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -35,13 +37,13 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my @columns = qw/server location headers uri proxy_headers fastcgi if/;
+my @columns = qw/server location headers uri proxy_headers fastcgi if limit_except/;
 
 # each: a name, the port, the Host header, the URI, the expected value of
 # each column, and the http block's contents
 
 my @cases = (
-	['server: exact name', '8080', 'a.example', '/', {server => 's1', location => 'l1'},
+	['server: exact name', '8080', 'a.example', '/', 'GET', {server => 's1', location => 'l1'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -80,7 +82,7 @@ my @cases = (
         }
     }
 END
-	['server: exact name, other case', '8080', 'A.Example', '/', {server => 's1', location => 'l1'},
+	['server: exact name, other case', '8080', 'A.Example', '/', 'GET', {server => 's1', location => 'l1'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -119,7 +121,7 @@ END
         }
     }
 END
-	['server: exact name, trailing dot', '8080', 'a.example.', '/', {server => 's1', location => 'l1'},
+	['server: exact name, trailing dot', '8080', 'a.example.', '/', 'GET', {server => 's1', location => 'l1'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -158,7 +160,7 @@ END
         }
     }
 END
-	['server: wildcard in front', '8080', 'x.w.example', '/', {server => 's2', location => 'l2'},
+	['server: wildcard in front', '8080', 'x.w.example', '/', 'GET', {server => 's2', location => 'l2'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -197,7 +199,7 @@ END
         }
     }
 END
-	['server: wildcard at the back', '8080', 'www.b.org', '/', {server => 's3', location => 'l3'},
+	['server: wildcard at the back', '8080', 'www.b.org', '/', 'GET', {server => 's3', location => 'l3'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -236,7 +238,7 @@ END
         }
     }
 END
-	['server: exact before wildcard', '8080', 'a.w.example', '/', {server => 's3', location => 'l3'},
+	['server: exact before wildcard', '8080', 'a.w.example', '/', 'GET', {server => 's3', location => 'l3'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -275,7 +277,7 @@ END
         }
     }
 END
-	['server: front wildcard before back', '8080', 'www.b.w.example', '/', {server => 's2', location => 'l2'},
+	['server: front wildcard before back', '8080', 'www.b.w.example', '/', 'GET', {server => 's2', location => 'l2'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -314,7 +316,7 @@ END
         }
     }
 END
-	['server: regex', '8080', 'r12.example', '/', {server => 's4', location => 'l4'},
+	['server: regex', '8080', 'r12.example', '/', 'GET', {server => 's4', location => 'l4'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -353,7 +355,7 @@ END
         }
     }
 END
-	['server: no match, first is default', '8080', 'none.example', '/', {server => 's1', location => 'l1'},
+	['server: no match, first is default', '8080', 'none.example', '/', 'GET', {server => 's1', location => 'l1'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -392,7 +394,7 @@ END
         }
     }
 END
-	['server: port', '8081', 'a.example', '/', {server => 's5', location => 'l5'},
+	['server: port', '8081', 'a.example', '/', 'GET', {server => 's5', location => 'l5'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -431,7 +433,7 @@ END
         }
     }
 END
-	['server: no match, default_server', '8081', 'r12.example', '/', {server => 's6', location => 'l6'},
+	['server: no match, default_server', '8081', 'r12.example', '/', 'GET', {server => 's6', location => 'l6'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -470,7 +472,7 @@ END
         }
     }
 END
-	['location: prefix /', '8080', 'a.example', '/a', {server => 's1', location => 'l1'},
+	['location: prefix /', '8080', 'a.example', '/a', 'GET', {server => 's1', location => 'l1'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -495,7 +497,7 @@ END
         }
     }
 END
-	['location: exact', '8080', 'a.example', '/x', {server => 's1', location => 'l2'},
+	['location: exact', '8080', 'a.example', '/x', 'GET', {server => 's1', location => 'l2'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -520,7 +522,7 @@ END
         }
     }
 END
-	['location: exact, not longer', '8080', 'a.example', '/x/', {server => 's1', location => 'l1'},
+	['location: exact, not longer', '8080', 'a.example', '/x/', 'GET', {server => 's1', location => 'l1'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -545,7 +547,7 @@ END
         }
     }
 END
-	['location: longest prefix', '8080', 'a.example', '/p/a', {server => 's1', location => 'l3'},
+	['location: longest prefix', '8080', 'a.example', '/p/a', 'GET', {server => 's1', location => 'l3'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -570,7 +572,7 @@ END
         }
     }
 END
-	['location: longest prefix, deeper', '8080', 'a.example', '/p/q/a', {server => 's1', location => 'l4'},
+	['location: longest prefix, deeper', '8080', 'a.example', '/p/q/a', 'GET', {server => 's1', location => 'l4'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -595,7 +597,7 @@ END
         }
     }
 END
-	['location: ^~ stops regexes', '8080', 'a.example', '/n/a.txt', {server => 's1', location => 'l5'},
+	['location: ^~ stops regexes', '8080', 'a.example', '/n/a.txt', 'GET', {server => 's1', location => 'l5'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -620,7 +622,7 @@ END
         }
     }
 END
-	['location: regex before prefix', '8080', 'a.example', '/p/a.txt', {server => 's1', location => 'l6'},
+	['location: regex before prefix', '8080', 'a.example', '/p/a.txt', 'GET', {server => 's1', location => 'l6'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -645,7 +647,7 @@ END
         }
     }
 END
-	['location: first matching regex', '8080', 'a.example', '/p/a.TXT', {server => 's1', location => 'l7'},
+	['location: first matching regex', '8080', 'a.example', '/p/a.TXT', 'GET', {server => 's1', location => 'l7'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -670,7 +672,7 @@ END
         }
     }
 END
-	['location: nested regex', '8080', 'a.example', '/o/a.php', {server => 's1', location => 'l9'},
+	['location: nested regex', '8080', 'a.example', '/o/a.php', 'GET', {server => 's1', location => 'l9'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -695,7 +697,7 @@ END
         }
     }
 END
-	['location: nested, outer prefix', '8080', 'a.example', '/o/a', {server => 's1', location => 'l8'},
+	['location: nested, outer prefix', '8080', 'a.example', '/o/a', 'GET', {server => 's1', location => 'l8'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -720,7 +722,7 @@ END
         }
     }
 END
-	['location: nested regex, outside', '8080', 'a.example', '/y/a.php', {server => 's1', location => 'l1'},
+	['location: nested regex, outside', '8080', 'a.example', '/y/a.php', 'GET', {server => 's1', location => 'l1'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -745,7 +747,7 @@ END
         }
     }
 END
-	['location: normalized URI', '8080', 'a.example', '/%70/./q//a', {server => 's1', location => 'l4'},
+	['location: normalized URI', '8080', 'a.example', '/%70/./q//a', 'GET', {server => 's1', location => 'l4'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -770,7 +772,7 @@ END
         }
     }
 END
-	['location: normalized dot-dot', '8080', 'a.example', '/p/../x', {server => 's1', location => 'l2'},
+	['location: normalized dot-dot', '8080', 'a.example', '/p/../x', 'GET', {server => 's1', location => 'l2'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -795,7 +797,7 @@ END
         }
     }
 END
-	['location: none', '8080', 'a.example', '/y', {server => 's1', location => 'none'},
+	['location: none', '8080', 'a.example', '/y', 'GET', {server => 's1', location => 'none'},
 		<<'END'],
     server { add_header X-S s1 always; # s1
         listen 127.0.0.1:%%PORT_8080%%;
@@ -804,7 +806,7 @@ END
         }
     }
 END
-	['headers: from http', '8080', 'a.example', '/', {headers => 'X-H: http'},
+	['headers: from http', '8080', 'a.example', '/', 'GET', {headers => 'X-H: http'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -866,7 +868,7 @@ END
         }
     }
 END
-	['headers: location\'s own drop http\'s', '8080', 'a.example', '/own/', {headers => 'X-L: own'},
+	['headers: location\'s own drop http\'s', '8080', 'a.example', '/own/', 'GET', {headers => 'X-L: own'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -928,7 +930,7 @@ END
         }
     }
 END
-	['headers: always and not', '8080', 'a.example', '/always/', {headers => 'X-A: a; X-B: b'},
+	['headers: always and not', '8080', 'a.example', '/always/', 'GET', {headers => 'X-A: a; X-B: b'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -990,7 +992,7 @@ END
         }
     }
 END
-	['headers: variables', '8080', 'a.example', '/var/a', {headers => 'X-Host: a.example; X-Uri: /var/a'},
+	['headers: variables', '8080', 'a.example', '/var/a', 'GET', {headers => 'X-Host: a.example; X-Uri: /var/a'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -1052,7 +1054,7 @@ END
         }
     }
 END
-	['headers: merge with http', '8080', 'a.example', '/merge/', {headers => 'X-H: http; X-L: merged'},
+	['headers: merge with http', '8080', 'a.example', '/merge/', 'GET', {headers => 'X-H: http; X-L: merged'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -1114,7 +1116,7 @@ END
         }
     }
 END
-	['headers: server\'s own drop http\'s', '8080', 'b.example', '/', {headers => 'X-S: b'},
+	['headers: server\'s own drop http\'s', '8080', 'b.example', '/', 'GET', {headers => 'X-S: b'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -1176,7 +1178,7 @@ END
         }
     }
 END
-	['headers: location\'s own drop server\'s', '8080', 'b.example', '/own/', {headers => 'X-L: own'},
+	['headers: location\'s own drop server\'s', '8080', 'b.example', '/own/', 'GET', {headers => 'X-L: own'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -1238,7 +1240,7 @@ END
         }
     }
 END
-	['headers: merge with server', '8080', 'b.example', '/merge/', {headers => 'X-L: merged; X-S: b'},
+	['headers: merge with server', '8080', 'b.example', '/merge/', 'GET', {headers => 'X-L: merged; X-S: b'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -1300,7 +1302,7 @@ END
         }
     }
 END
-	['headers: merge at server and location', '8080', 'c.example', '/', {headers => 'X-H: http; X-L: c; X-S: c'},
+	['headers: merge at server and location', '8080', 'c.example', '/', 'GET', {headers => 'X-H: http; X-L: c; X-S: c'},
 		<<'END'],
     add_header X-H http;
     server {
@@ -1362,7 +1364,7 @@ END
         }
     }
 END
-	['headers: inherit off', '8080', 'c.example', '/off/', {headers => ''},
+	['headers: inherit off', '8080', 'c.example', '/off/', 'GET', {headers => ''},
 		<<'END'],
     add_header X-H http;
     server {
@@ -1424,7 +1426,7 @@ END
         }
     }
 END
-	['uri: no URI part', '8080', 'a.example', '/np/a', {uri => '/np/a'},
+	['uri: no URI part', '8080', 'a.example', '/np/a', 'GET', {uri => '/np/a'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1458,7 +1460,7 @@ END
         }
     }
 END
-	['uri: no URI part, not normalized', '8080', 'a.example', '/np/./a//b', {uri => '/np/./a//b'},
+	['uri: no URI part, not normalized', '8080', 'a.example', '/np/./a//b', 'GET', {uri => '/np/./a//b'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1492,7 +1494,7 @@ END
         }
     }
 END
-	['uri: URI part with trailing slash', '8080', 'a.example', '/api/x/y', {uri => '/v1/x/y'},
+	['uri: URI part with trailing slash', '8080', 'a.example', '/api/x/y', 'GET', {uri => '/v1/x/y'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1526,7 +1528,7 @@ END
         }
     }
 END
-	['uri: URI part without trailing slash', '8080', 'a.example', '/bare/x', {uri => '/v2x'},
+	['uri: URI part without trailing slash', '8080', 'a.example', '/bare/x', 'GET', {uri => '/v2x'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1560,7 +1562,7 @@ END
         }
     }
 END
-	['uri: /apix against location /api', '8080', 'a.example', '/apix', {uri => '/xx'},
+	['uri: /apix against location /api', '8080', 'a.example', '/apix', 'GET', {uri => '/xx'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1594,7 +1596,7 @@ END
         }
     }
 END
-	['uri: query string', '8080', 'a.example', '/api/x?q=1&r=2', {uri => '/v1/x?q=1&r=2'},
+	['uri: query string', '8080', 'a.example', '/api/x?q=1&r=2', 'GET', {uri => '/v1/x?q=1&r=2'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1628,7 +1630,7 @@ END
         }
     }
 END
-	['uri: no URI part, query string', '8080', 'a.example', '/np/a?q=1', {uri => '/np/a?q=1'},
+	['uri: no URI part, query string', '8080', 'a.example', '/np/a?q=1', 'GET', {uri => '/np/a?q=1'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1662,7 +1664,7 @@ END
         }
     }
 END
-	['uri: variable', '8080', 'a.example', '/var/a', {uri => '/w/var/a'},
+	['uri: variable', '8080', 'a.example', '/var/a', 'GET', {uri => '/w/var/a'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1696,7 +1698,7 @@ END
         }
     }
 END
-	['uri: argument variable', '8080', 'a.example', '/arg/?p=z', {uri => '/a/z'},
+	['uri: argument variable', '8080', 'a.example', '/arg/?p=z', 'GET', {uri => '/a/z'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1730,7 +1732,7 @@ END
         }
     }
 END
-	['uri: regex capture', '8080', 'a.example', '/re/a/b', {uri => '/cap/a/b'},
+	['uri: regex capture', '8080', 'a.example', '/re/a/b', 'GET', {uri => '/cap/a/b'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1764,7 +1766,7 @@ END
         }
     }
 END
-	['fastcgi: SCRIPT_FILENAME, location\'s own drop server\'s', '8080', 'a.example', '/own/a.php?x=1', {fastcgi => 'QUERY_STRING=x=1|REQUEST_METHOD=GET|SCRIPT_FILENAME=/srv/www/own/a.php'},
+	['fastcgi: SCRIPT_FILENAME, location\'s own drop server\'s', '8080', 'a.example', '/own/a.php?x=1', 'GET', {fastcgi => 'QUERY_STRING=x=1|REQUEST_METHOD=GET|SCRIPT_FILENAME=/srv/www/own/a.php'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1806,7 +1808,7 @@ END
         }
     }
 END
-	['fastcgi: from the server', '8080', 'a.example', '/inherit/a', {fastcgi => 'X_SERVER=server'},
+	['fastcgi: from the server', '8080', 'a.example', '/inherit/a', 'GET', {fastcgi => 'X_SERVER=server'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1848,7 +1850,7 @@ END
         }
     }
 END
-	['fastcgi: fastcgi_index', '8080', 'a.example', '/index/d/', {fastcgi => 'REQUEST_URI=/index/d/|SCRIPT_NAME=/index/d/index.php'},
+	['fastcgi: fastcgi_index', '8080', 'a.example', '/index/d/', 'GET', {fastcgi => 'REQUEST_URI=/index/d/|SCRIPT_NAME=/index/d/index.php'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1890,7 +1892,7 @@ END
         }
     }
 END
-	['fastcgi: fastcgi_split_path_info', '8080', 'a.example', '/split/a.php/b/c', {fastcgi => 'PATH_INFO=/b/c|SCRIPT_NAME=/split/a.php'},
+	['fastcgi: fastcgi_split_path_info', '8080', 'a.example', '/split/a.php/b/c', 'GET', {fastcgi => 'PATH_INFO=/b/c|SCRIPT_NAME=/split/a.php'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1932,7 +1934,7 @@ END
         }
     }
 END
-	['fastcgi: if_not_empty, empty values', '8080', 'a.example', '/empty/', {fastcgi => 'CONTENT_LENGTH=|SERVER_NAME=a.example|SERVER_PORT=%%PORT_8080%%'},
+	['fastcgi: if_not_empty, empty values', '8080', 'a.example', '/empty/', 'GET', {fastcgi => 'CONTENT_LENGTH=|SERVER_NAME=a.example|SERVER_PORT=%%PORT_8080%%'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -1974,7 +1976,7 @@ END
         }
     }
 END
-	['fastcgi: alias as $document_root', '8080', 'a.example', '/alias/a.php', {fastcgi => 'SCRIPT_FILENAME=/srv/other//alias/a.php'},
+	['fastcgi: alias as $document_root', '8080', 'a.example', '/alias/a.php', 'GET', {fastcgi => 'SCRIPT_FILENAME=/srv/other//alias/a.php'},
 		<<'END'],
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -2016,7 +2018,7 @@ END
         }
     }
 END
-	['proxy_headers: default Host, from http', '8080', 'a.example', '/default/', {proxy_headers => 'X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%'},
+	['proxy_headers: default Host, from http', '8080', 'a.example', '/default/', 'GET', {proxy_headers => 'X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%'},
 		<<'END'],
     proxy_set_header X-A http;
     upstream u {
@@ -2064,7 +2066,7 @@ END
         }
     }
 END
-	['proxy_headers: Host $host, location\'s own drop http\'s', '8080', 'a.example', '/host/', {proxy_headers => 'X-A=|X-B=|Host=a.example'},
+	['proxy_headers: Host $host, location\'s own drop http\'s', '8080', 'a.example', '/host/', 'GET', {proxy_headers => 'X-A=|X-B=|Host=a.example'},
 		<<'END'],
     proxy_set_header X-A http;
     upstream u {
@@ -2112,7 +2114,7 @@ END
         }
     }
 END
-	['proxy_headers: variables', '8080', 'a.example', '/own/x?a=1', {proxy_headers => 'X-A=|X-B=/own/x 1|Host=127.0.0.1:%%PORT_8082%%'},
+	['proxy_headers: variables', '8080', 'a.example', '/own/x?a=1', 'GET', {proxy_headers => 'X-A=|X-B=/own/x 1|Host=127.0.0.1:%%PORT_8082%%'},
 		<<'END'],
     proxy_set_header X-A http;
     upstream u {
@@ -2160,7 +2162,7 @@ END
         }
     }
 END
-	['proxy_headers: empty value', '8080', 'a.example', '/empty/', {proxy_headers => 'X-A=|X-B=b|Host=127.0.0.1:%%PORT_8082%%'},
+	['proxy_headers: empty value', '8080', 'a.example', '/empty/', 'GET', {proxy_headers => 'X-A=|X-B=b|Host=127.0.0.1:%%PORT_8082%%'},
 		<<'END'],
     proxy_set_header X-A http;
     upstream u {
@@ -2208,7 +2210,7 @@ END
         }
     }
 END
-	['proxy_headers: upstream name as Host', '8080', 'a.example', '/name/', {proxy_headers => 'X-A=http|X-B=|Host=u'},
+	['proxy_headers: upstream name as Host', '8080', 'a.example', '/name/', 'GET', {proxy_headers => 'X-A=http|X-B=|Host=u'},
 		<<'END'],
     proxy_set_header X-A http;
     upstream u {
@@ -2256,7 +2258,7 @@ END
         }
     }
 END
-	['proxy_headers: $proxy_host', '8080', 'a.example', '/proxy_host/', {proxy_headers => 'X-A=|X-B=u|Host=u'},
+	['proxy_headers: $proxy_host', '8080', 'a.example', '/proxy_host/', 'GET', {proxy_headers => 'X-A=|X-B=u|Host=u'},
 		<<'END'],
     proxy_set_header X-A http;
     upstream u {
@@ -2304,7 +2306,7 @@ END
         }
     }
 END
-	['proxy_headers: server\'s own drop http\'s', '8080', 'b.example', '/', {proxy_headers => 'X-A=|X-B=server|Host=127.0.0.1:%%PORT_8082%%'},
+	['proxy_headers: server\'s own drop http\'s', '8080', 'b.example', '/', 'GET', {proxy_headers => 'X-A=|X-B=server|Host=127.0.0.1:%%PORT_8082%%'},
 		<<'END'],
     proxy_set_header X-A http;
     upstream u {
@@ -2352,7 +2354,7 @@ END
         }
     }
 END
-	['if: $arg_x equal', '8080', 'a.example', '/eq/?x=1', {if => 'i1'},
+	['if: $arg_x equal', '8080', 'a.example', '/eq/?x=1', 'GET', {if => 'i1'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -2425,7 +2427,7 @@ END
         }
     }
 END
-	['if: $arg_x not equal', '8080', 'a.example', '/eq/?x=2', {if => 'none'},
+	['if: $arg_x not equal', '8080', 'a.example', '/eq/?x=2', 'GET', {if => 'none'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -2498,7 +2500,7 @@ END
         }
     }
 END
-	['if: $arg_x regex', '8080', 'a.example', '/re/?x=a12', {if => 'i2'},
+	['if: $arg_x regex', '8080', 'a.example', '/re/?x=a12', 'GET', {if => 'i2'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -2571,7 +2573,7 @@ END
         }
     }
 END
-	['if: $arg_x regex, no match', '8080', 'a.example', '/re/?x=b', {if => 'none'},
+	['if: $arg_x regex, no match', '8080', 'a.example', '/re/?x=b', 'GET', {if => 'none'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -2644,7 +2646,7 @@ END
         }
     }
 END
-	['if: $http_host regex, case-insensitive', '8080', 'B.example', '/host/', {if => 'i3'},
+	['if: $http_host regex, case-insensitive', '8080', 'B.example', '/host/', 'GET', {if => 'i3'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -2717,7 +2719,7 @@ END
         }
     }
 END
-	['if: $http_host regex, no match', '8080', 'a.example', '/host/', {if => 'none'},
+	['if: $http_host regex, no match', '8080', 'a.example', '/host/', 'GET', {if => 'none'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -2790,7 +2792,7 @@ END
         }
     }
 END
-	['if: $request_method, second of two', '8080', 'a.example', '/method/', {if => 'i5'},
+	['if: $request_method, second of two', '8080', 'a.example', '/method/', 'GET', {if => 'i5'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -2863,7 +2865,7 @@ END
         }
     }
 END
-	['if: first of two', '8080', 'a.example', '/two/?a=1', {if => 'i6'},
+	['if: first of two', '8080', 'a.example', '/two/?a=1', 'GET', {if => 'i6'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -2936,7 +2938,7 @@ END
         }
     }
 END
-	['if: both of two, the last', '8080', 'a.example', '/two/?a=1&b=1', {if => 'i7'},
+	['if: both of two, the last', '8080', 'a.example', '/two/?a=1&b=1', 'GET', {if => 'i7'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -3009,7 +3011,7 @@ END
         }
     }
 END
-	['if: none of two', '8080', 'a.example', '/two/?a=0', {if => 'none'},
+	['if: none of two', '8080', 'a.example', '/two/?a=0', 'GET', {if => 'none'},
 		<<'END'],
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -3078,6 +3080,334 @@ END
     server {
         listen 127.0.0.1:%%PORT_8082%%;
         location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['limit_except: GET listed, GET', '8080', 'a.example', '/get/', 'GET', {limit_except => 'none'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['limit_except: GET listed, HEAD', '8080', 'a.example', '/get/', 'HEAD', {limit_except => 'none'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['limit_except: GET listed, POST', '8080', 'a.example', '/get/', 'POST', {limit_except => 'e1'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['limit_except: GET listed, DELETE', '8080', 'a.example', '/get/', 'DELETE', {limit_except => 'e1'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['limit_except: GET POST listed, POST', '8080', 'a.example', '/getpost/', 'POST', {limit_except => 'none'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['limit_except: GET POST listed, PUT', '8080', 'a.example', '/getpost/', 'PUT', {limit_except => 'e2'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['limit_except: deny all, GET', '8080', 'a.example', '/deny/', 'GET', {limit_except => 'none'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['limit_except: deny all, POST', '8080', 'a.example', '/deny/', 'POST', {limit_except => '403'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream e2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /get/ {
+            proxy_pass http://none;
+            limit_except GET { # e1
+                proxy_pass http://e1;
+            }
+        }
+        location /getpost/ {
+            proxy_pass http://none;
+            limit_except GET POST { # e2
+                proxy_pass http://e2;
+            }
+        }
+        location /deny/ {
+            proxy_pass http://none;
+            limit_except GET { # e3
+                deny all;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            add_header X-U $http_host;
             return 200 "H:$http_host";
         }
     }
@@ -3085,7 +3415,7 @@ END
 );
 
 my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
-	->plan(eval { my $n = 0; $n += keys %{$_->[4]} for @cases; $n });
+	->plan(eval { my $n = 0; $n += keys %{$_->[5]} for @cases; $n });
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
@@ -3110,15 +3440,15 @@ my %all = map { $_ => 0 } @columns;
 my %unevaluated = map { $_ => 0 } @columns;
 
 for my $case (@cases) {
-	my ($name, $port, $host, $uri, $expected, $conf) = @$case;
+	my ($name, $port, $host, $uri, $method, $expected, $conf) = @$case;
 	$t->stop() unless $twinx;
 	$t->write_file_expand('nginx.conf', conf($conf));
 	my %got;
 	if ($twinx) {
-		%got = twinx_explain($t, $port, $host, $uri);
+		%got = twinx_explain($t, $port, $host, $uri, $method);
 	} else {
 		eval { $t->run(); };
-		%got = nginx_answer($port, $host, $uri);
+		%got = nginx_answer($port, $host, $uri, $method);
 	}
 	for my $c (grep { exists $expected->{$_} } @columns) {
 		(my $want = $expected->{$c}) =~ s/%%PORT_(\d+)%%/port($1)/ge;
@@ -3159,16 +3489,19 @@ END
 # READERS: each column's value on nginx, from the answer to the request
 
 sub nginx_answer {
-	my ($port, $host, $uri) = @_;
+	my ($port, $host, $uri, $method) = @_;
+	my $length = $method =~ /^(GET|HEAD)$/ ? '' : "Content-Length: 0\n";
 	my $r = http(<<"EOF", PeerAddr => '127.0.0.1:' . port($port));
-GET $uri HTTP/1.0
+$method $uri HTTP/1.0
 Host: $host
-
+$length
 EOF
 	return map { $_ => 'no answer' } @columns
 		unless defined $r && $r =~ /^(.*?)\x0d\x0a\x0d\x0a(.*)$/s;
 	my ($head, $body) = ($1, $2);
 	my ($server) = $head =~ /^X-S: (\S+)/mi;
+	my ($status) = $head =~ m!^HTTP/\S+ (\d+)!;
+	my ($upstream) = $head =~ /^X-U: (\S+)/mi;
 	my @headers = $head =~ /^(X-[^:]+: .*?)\x0d?$/mg;
 	return (
 		server => $server // 'none',
@@ -3178,6 +3511,7 @@ EOF
 		proxy_headers => $body =~ /^(X-A=.*)$/s ? $1 : 'none',
 		fastcgi => $body =~ /^F:(.*)$/s ? $1 : 'none',
 		if => $body =~ /^H:(.*)$/s ? $1 : 'no answer',
+		limit_except => ($status // '') eq '403' ? '403' : $upstream // 'no answer',
 	);
 }
 
@@ -3235,10 +3569,10 @@ sub fastcgi_read {
 # line each of its lines names
 
 sub twinx_explain {
-	my ($t, $port, $host, $uri) = @_;
+	my ($t, $port, $host, $uri, $method) = @_;
 	my $d = $t->testdir();
 	my $url = 'http://127.0.0.1:' . port($port) . $uri;
-	my $out = `cd $d && $Test::Nginx::NGINX explain $d/nginx.conf GET '$url' -H 'Host: $host' 2>&1`;
+	my $out = `cd $d && $Test::Nginx::NGINX explain $d/nginx.conf $method '$url' -H 'Host: $host' 2>&1`;
 	my @lines = split /\n/, $t->read_file('nginx.conf');
 	my %got = map { $_ => "explain: $out" } @columns;
 	for my $c (qw/server location/) {
@@ -3258,6 +3592,7 @@ sub twinx_explain {
 		$got{proxy_headers} = proxy_headers($out);
 		$got{fastcgi} = fastcgi_params($out);
 		$got{if} = if_taken($out, @lines);
+		$got{limit_except} = limit_taken($out, @lines);
 	}
 	return %got;
 }
@@ -3287,6 +3622,28 @@ sub if_taken {
 	}
 	my ($upstream) = $out =~ m!^upstream \S+ http://(\S+)$!m;
 	return "if $taken, upstream " . ($upstream // 'none')
+		unless ($upstream // '') eq $taken;
+	return $taken;
+}
+
+# The tag on the "limit_except" line when it applies, or "none", or "403" when
+# allow and deny answer 403; the "upstream" line must name the upstream of
+# that tag, and there is none after a 403
+
+sub limit_taken {
+	my ($out, @lines) = @_;
+	my ($at, $applies) = $out =~ /^limit_except \S*:(\d+) \(.*\) (applies|not applied)$/m
+		or return 'no limit_except line';
+	my ($upstream) = $out =~ m!^upstream \S+ http://(\S+)$!m;
+	if ($out =~ /^access (.*)$/m) {
+		return $1 eq 'status=403' && !defined $upstream ? '403' : "access $1";
+	}
+	my $taken = 'none';
+	if ($applies eq 'applies') {
+		my $line = $lines[$at - 1] // '';
+		$taken = $line =~ /# (\w+)$/ ? $1 : "line $at has no tag";
+	}
+	return "limit_except $taken, upstream " . ($upstream // 'none')
 		unless ($upstream // '') eq $taken;
 	return $taken;
 }
