@@ -428,8 +428,20 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let reading = if !reads_body(level, &server.level.script) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
         if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
+        // As nginx discards a body it does not read: answer first, then drop what is still owed.
+        let late = origin.is_none() && reading == Reading::Discarded;
         let parsed = match framing {
             Ok(_) if discarded => Ok(()),
+            Ok(Some(n)) if late && (buf.len() as u64) < n => {
+                r.length += buf.len();
+                *r.shared.unread.lock().unwrap() = Some(Unread { left: n - buf.len() as u64, chunked: None, rest: Vec::new(), cut: false });
+                buf.clear();
+                Ok(())
+            }
+            Ok(None) if late && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
+                *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some((std::mem::take(&mut buf), 0)), rest: Vec::new(), cut: false });
+                Ok(())
+            }
             Err(status) => Err(status),
             Ok(Some(n)) if level.proxy.is_some() && !level.proxy_request_buffering && (buf.len() as u64) < n => {
                 r.length += n as usize;
@@ -492,8 +504,10 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         if let Some(update) = background { let _ = update.await; }
         let unread = r.shared.unread.lock().unwrap().take();
         let (unbuffered, cut) = (unread.is_some(), unread.as_ref().is_some_and(|u| u.cut));
-        if let Some(mut u) = unread.filter(|u| !u.cut) {
-            if pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_err() { return; }
+        let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
+        if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing)) {
+            let drained = if late { discard(&mut u, &mut stream, level.max_body).await } else { pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_ok() };
+            if !drained { return; }
             buf = u.rest;
         }
         if !level.body_in_file_only || level.body_clean { r.body_file.map(std::fs::remove_file); }
@@ -610,6 +624,26 @@ fn chunk_size(line: &str) -> Option<u64> {
     let (hex, rest) = line.split_at(digits);
     let extension = rest.is_empty() || rest.starts_with([';', ' ', '\t']);
     (digits > 0 && extension).then(|| u64::from_str_radix(hex, 16).ok()).flatten().filter(|&n| n <= i64::MAX as u64 / 16)
+}
+
+// nginx's defaults for lingering_timeout and lingering_time, which bound how long it discards a body after the answer.
+const LINGERING_TIMEOUT: Duration = Duration::from_secs(5);
+const LINGERING_TIME: Duration = Duration::from_secs(30);
+
+async fn discard(u: &mut Unread, stream: &mut Stream, max: u64) -> bool {
+    let end = Instant::now() + LINGERING_TIME;
+    if u.chunked.is_some() { return within(Some(LINGERING_TIME), pass_body(u, stream, max, (&mut tokio::io::sink(), None), None)).await.is_some_and(|r| r.is_ok()); }
+    let mut buf = Vec::new();
+    while u.left > 0 {
+        let wait = end.saturating_duration_since(Instant::now()).min(LINGERING_TIMEOUT);
+        buf.clear();
+        let got = if wait.is_zero() { 0 } else { read_into(stream, &mut buf, Some(wait)).await } as u64;
+        if got == 0 { return false }
+        let used = got.min(u.left);
+        u.left -= used;
+        u.rest = buf[used as usize..].to_vec();
+    }
+    true
 }
 
 pub(crate) async fn close(stream: &mut Stream, lingers: bool) {
@@ -3655,6 +3689,39 @@ pub(crate) mod tests {
     fn closing_with_data_on_the_socket_resets_nothing() {
         let body = "b".repeat(1000);
         answered_while_sending(&format!("location / {{ limit_rate 500; return 200 {body}; }}"), "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", (200, &body));
+    }
+
+    #[test]
+    fn answers_before_a_body_it_does_not_read() {
+        let _busy = serving_on();
+        let dir = std::env::temp_dir().join(format!("twinx-discard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f"), "file").unwrap();
+        for target in ["/f", "/r"] {
+            block_on(async {
+                let (mut client, task) = served(&format!("location / {{ root {}; }} location /r {{ return 200 ok; }}", dir.display())).await;
+                client.write_all(format!("GET {target} HTTP/1.0\r\nContent-Length: 10\r\n\r\n").as_bytes()).await.unwrap();
+                let mut text = String::new();
+                within(Some(Duration::from_secs(1)), client.read_to_string(&mut text)).await.expect("no EOF within 1 s").unwrap();
+                assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+                drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            });
+            block_on(async {
+                let (mut client, task) = served(&format!("location / {{ root {}; }} location /r {{ return 200 ok; }}", dir.display())).await;
+                client.write_all(format!("GET {target} HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n").as_bytes()).await.unwrap();
+                let mut got = vec![0; 4096];
+                let n = within(Some(Duration::from_secs(1)), client.read(&mut got)).await.expect("no answer within 1 s").unwrap();
+                assert!(got[..n].starts_with(b"HTTP/1.1 200 "), "{}", String::from_utf8_lossy(&got[..n]));
+                client.write_all(format!("0123456789GET {target} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                let mut text = String::new();
+                within(Some(Duration::from_secs(1)), client.read_to_string(&mut text)).await.unwrap().unwrap();
+                assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+                drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            });
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     async fn timed(name: &str, parts: &[(u64, &str)]) -> (Vec<f64>, Duration) {
