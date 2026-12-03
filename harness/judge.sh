@@ -23,6 +23,11 @@
 # DEPS, if set, has main's compiled dependencies; the pr phase moves them away.
 # DURATIONS, if set, names earlier results of main whose seconds order the pr
 # phase's files, longest first; without them the files keep their order.
+# MAIN_RESULTS, if set, is the main commit whose results are in $OUT; when it is BASE
+# and the pull request changes only paths in SAME_AS_MAIN, the pr phase lets them stand
+# for the pull request's own (#648). With DEFER set and no MAIN_RESULTS, such a pull
+# request is not measured: the pr phase writes deferred=true to $GITHUB_OUTPUT, so that
+# the workflow runs it again once main's results are there.
 # The verdict phase takes BRANCH, PR_HEAD and BASE, and BASELINE_COMMIT, the main
 # commit main's results were measured on, when it is not BASE. The pr phase ends with
 # the verdict phase unless VERDICT_STEP is set, by a workflow that runs it as a step.
@@ -34,6 +39,15 @@ IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests
 # codegen-units=16 overrides the release profile's 1 (later -C wins), so twinx builds
 # on every core; on this line, since the dependencies' cache key hashes it.
 RUSTFLAGS_COVERAGE="-C instrument-coverage -C llvm-args=-runtime-counter-relocation -C codegen-units=16"
+# The paths that nothing the judge builds, runs or reads comes from: a pull request that
+# changes only these has main's binary and main's results (#648). Everything else, and
+# any path not named here, is built and measured: src/, tests/ (the ocsp tests read
+# tests/data), conf/ (include_str!), Cargo.*, rust-toolchain.toml, build.rs, .cargo/,
+# .github/, harness/ (with the nginx-tests pin), status/ (run_tests.py reads the stage
+# from the merged tree), .gitattributes. scripts/ only generates files committed under
+# src/ and harness/, perf/ is perf.yml's and packaging/ release.yml's. When in doubt,
+# leave a path out: it then only costs a full build.
+SAME_AS_MAIN='^(docs/|scripts/|perf/|packaging/|[^/]+\.md$)'
 OUT="$JUDGE_DIR/out"
 mkdir -p "$OUT" "$JUDGE_DIR/cargo"
 cd "$TWINX_REPO"
@@ -198,8 +212,26 @@ fail_merge() {
   exit 1
 }
 
+# Whether the merged tree differs from BASE only in paths SAME_AS_MAIN names.
+same_as_main() {
+  local changed
+  changed=$(git diff --name-only --no-renames "$BASE") || return 1
+  ! grep -qvE "$SAME_AS_MAIN" <<< "$changed"
+}
+
+# Let main's results for BASE stand for the pull request's: its binary and everything
+# the tests read are BASE's. main's unit tests passed (unit-main.json is written only
+# then), and coverage.py finds no line added under src/.
+measured_by_main() {
+  echo "judge: the pull request changes only paths that nothing builds or measures; main's results for $BASE stand for its own"
+  cp "$OUT/baseline.json" "$OUT/results.json"
+  cp "$OUT/unit-main.json" "$OUT/unit.json"
+  rm -f "$OUT/coverage.json" "$OUT/tests.lcov" "$OUT/tests-regions.json"
+  python3 "$HARNESS/coverage.py" --base "$BASE" --out "$OUT/coverage.json" || true
+  printf 'build=success\ntest=success\nmeasured_by=%s\n' "$BASE" > "$OUT/pr-status"
+}
+
 pr() {
-  start_pulls twinx
   git config user.name "twinx-judge"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
   if [ -n "${PR_REF:-}" ]; then
@@ -211,6 +243,24 @@ pr() {
   fi
   [ "$head" = "$PR_HEAD" ] || fail_merge
   git merge -q --no-ff --no-commit "$head" || fail_merge
+
+  if same_as_main; then
+    if [ "${MAIN_RESULTS:-}" = "$BASE" ] && [ -f "$OUT/reference.json" ] \
+      && [ -f "$OUT/baseline.json" ] && [ -f "$OUT/unit-main.json" ]; then
+      measured_by_main
+      # In an if's body, as at the end of this function, so that set -e holds in verdict.
+      if [ -z "${VERDICT_STEP:-}" ]; then
+        verdict
+      fi
+      return
+    elif [ -n "${DEFER:-}" ] && [ -z "${MAIN_RESULTS:-}" ]; then
+      echo "judge: the pull request changes only paths that nothing builds or measures; waiting for main's results for $BASE"
+      git merge --abort
+      echo "deferred=true" >> "${GITHUB_OUTPUT:-/dev/null}"
+      return
+    fi
+  fi
+  start_pulls twinx
 
   # The containers get a copy of the merged tree, never the checkout and its .git.
   local tree="$JUDGE_DIR/pr" binary="$JUDGE_DIR/pr-twinx" build=skipped test=skipped
@@ -280,7 +330,7 @@ pr() {
 }
 
 verdict() {
-  local build test
+  local build test measured_by
   if [ ! -f "$OUT/reference.json" ] || [ ! -f "$OUT/baseline.json" ]; then
     local message="main's results for \`$(printf %.7s "${BASELINE_COMMIT:-$BASE}")\` are not ready; re-run the judge."
     printf '## judge: fail\n\n%s\n' "$message" > "$OUT/comment.md"
@@ -291,14 +341,19 @@ verdict() {
   fi
   build=$(sed -n 's/^build=//p' "$OUT/pr-status")
   test=$(sed -n 's/^test=//p' "$OUT/pr-status")
-  local commit=()
+  measured_by=$(sed -n 's/^measured_by=//p' "$OUT/pr-status")
+  local commit=() status=0
   [ -z "${BASELINE_COMMIT:-}" ] || commit=(--baseline-commit "$BASELINE_COMMIT")
   python3 "$HARNESS/judge.py" \
     --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" "${commit[@]}" \
     --reference "$OUT/reference.json" --baseline "$OUT/baseline.json" \
     --results "$OUT/results.json" --coverage "$OUT/coverage.json" \
     --unit "$OUT/unit.json" --unit-main "$OUT/unit-main.json" \
-    --verdict "$OUT/verdict.json" --comment "$OUT/comment.md"
+    --verdict "$OUT/verdict.json" --comment "$OUT/comment.md" || status=$?
+  if [ -n "$measured_by" ] && [ -f "$OUT/comment.md" ]; then
+    printf '\n%s\n' "Not built or measured: the pull request changes only paths that nothing the judge builds, runs or reads comes from (docs/, scripts/, perf/, packaging/, top-level *.md), so main's results for \`$(printf %.7s "$measured_by")\` stand for its own." >> "$OUT/comment.md"
+  fi
+  return "$status"
 }
 
 "$1"
