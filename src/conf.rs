@@ -345,8 +345,50 @@ pub struct Written {
     pub at: String,
 }
 
+/// A directive nginx has that twinx does not implement, kept when checking so that later checks
+/// can see it. `level` is where it is written: http, server, location, if or limit_except.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skipped {
+    pub name: String,
+    pub args: Vec<String>,
+    pub file: String,
+    pub line: usize,
+    pub level: &'static str,
+}
+
+impl Level {
+    /// The skipped directives of this name written at this level.
+    pub fn skipped_here<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
+        self.skipped[self.skipped.len() - self.skipped_own..].iter().filter(move |s| s.name == name)
+    }
+
+    /// The skipped directives of this name that apply at this level, as nginx merges an array:
+    /// this level's own if it has any, otherwise those of the level around it.
+    pub fn skipped_inherited<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
+        self.skipped.iter().filter(move |s| s.name == name)
+    }
+
+    /// Takes the skipped directives written in `block`, over those inherited.
+    fn take_skipped(&mut self, block: &[Directive]) {
+        let own = SKIPPED.with_borrow(|t| t.get(&(block.as_ptr() as usize)).cloned()).unwrap_or_default();
+        self.skipped.retain(|s| !own.iter().any(|o| o.name == s.name));
+        self.skipped_own = own.len();
+        self.skipped.extend(own);
+    }
+}
+
+thread_local! {
+    /// When checking, the skipped directives of each block, by the address of the block that
+    /// skip_unimplemented returns, until the configuration is built.
+    static SKIPPED: std::cell::RefCell<HashMap<usize, Vec<Skipped>>> = std::cell::RefCell::new(HashMap::new());
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Level {
+    /// When checking, the directives nginx has that twinx skips, as nginx merges an array: those
+    /// of the nearest level that has any of the name. The last `skipped_own` are this level's own.
+    pub skipped: Vec<Skipped>,
+    pub skipped_own: usize,
     pub script: Vec<Op>,
     pub proxy_cookie_domain: Option<Vec<CookieRewrite>>,
     pub proxy_cookie_path: Option<Vec<CookieRewrite>>,
@@ -675,6 +717,12 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
 }
 
 fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
+    let built = build_levels(main, prefix);
+    SKIPPED.with_borrow_mut(HashMap::clear);
+    built
+}
+
+fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let skipped;
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
@@ -783,7 +831,17 @@ const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset
 /// One that nginx has is first refused, as nginx refuses it, where nginx does not allow it.
 /// `ctx` is where `block` is, if it is somewhere nginx reads directives.
 fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<Directive>, String> {
-    let mut out = Vec::new();
+    // Allocated, so that its address names the block among those kept in SKIPPED.
+    let mut out = Vec::with_capacity(block.len());
+    let mut kept = Vec::new();
+    let level = ctx.and_then(|c| Some(match c {
+        Context::Http => "http",
+        Context::HttpServer => "server",
+        Context::HttpLocation => "location",
+        Context::HttpServerIf | Context::HttpLocationIf => "if",
+        Context::HttpLimitExcept => "limit_except",
+        _ => return None,
+    }));
     for d in block {
         if !DIRECTIVES.iter().any(|s| s.0 == d.name) {
             let name = &d.name;
@@ -792,6 +850,12 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
             }
             if !nginx_takes(name, d.args.len()) {
                 return Err(format!("invalid number of arguments in \"{name}\" directive in {}", d.at));
+            }
+            if nginx_has(name) {
+                if let Some(level) = level {
+                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
+                    kept.push(Skipped { name: name.clone(), args: d.args.clone(), file: file.into(), line, level });
+                }
             }
             crate::config::note(&d.at, unimplemented(name));
             // A variable it defines is known, with its value unknown, as in nginx it is defined.
@@ -814,6 +878,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
         let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx)).transpose()?;
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
+    if !kept.is_empty() { SKIPPED.with_borrow_mut(|t| t.insert(out.as_ptr() as usize, kept)); }
     Ok(out)
 }
 
@@ -1278,6 +1343,7 @@ impl Builder<'_> {
     }
 
     fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
+        if crate::config::analyzing() { level.take_skipped(block) }
         let mut logs: Option<Vec<Arc<AccessLog>>> = None;
         let mut errors: Option<Vec<(Arc<File>, usize)>> = None;
         let (mut headers, mut trailers): (Option<Vec<(String, Template, bool, Written)>>, Option<Vec<_>>) = (None, None);
@@ -3892,6 +3958,36 @@ mod tests {
         // Serving still stops at each.
         assert_eq!(build_text("http { charset_map koi8-r utf-8 { C0 D18E; } }").unwrap_err(), "\"charset_map\" to \"utf-8\" is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { server { set $proxy_port 1; } }").unwrap_err(), "\"set\" of the \"$proxy_port\" variable is not implemented by twinx in t.conf:1");
+    }
+
+    #[test]
+    fn analysis_keeps_what_it_skips_at_each_level() {
+        let text = "http {\nfastcgi_param A 1;\nserver {\nfastcgi_param B 2;\nfastcgi_param C 3 if_not_empty;\nfastcgi_index i.php;\nlocation /a {\nfastcgi_param D 4;\nif ($uri) { ssi on; }\n}\nlocation /b {\nlocation /b/c { }\n}\n}\n}\n";
+        let config = analyzed(text).0.unwrap();
+        let (s, a, b, c) = (&config.servers[0], &config.servers[0].locations[0].level, &config.servers[0].locations[1].level, &config.servers[0].locations[2].level);
+        let at = |l: &Level, name: &str, inherited: bool| {
+            let found: Vec<_> = if inherited { l.skipped_inherited(name).collect() } else { l.skipped_here(name).collect() };
+            found.iter().map(|s| format!("{} {} {}:{} {}", s.name, s.args.join(" "), s.file, s.line, s.level)).collect::<Vec<_>>()
+        };
+        // Each is kept with its arguments, file, line and level.
+        assert_eq!(at(&s.level, "fastcgi_param", false), ["fastcgi_param B 2 t.conf:4 server", "fastcgi_param C 3 if_not_empty t.conf:5 server"]);
+        assert_eq!(at(&s.level, "fastcgi_index", false), ["fastcgi_index i.php t.conf:6 server"]);
+        // As nginx merges an array, the inner level's own replace the outer ones, of the same name only.
+        assert_eq!(at(a, "fastcgi_param", true), ["fastcgi_param D 4 t.conf:8 location"]);
+        assert_eq!(at(a, "fastcgi_index", true), ["fastcgi_index i.php t.conf:6 server"]);
+        assert!(at(a, "fastcgi_index", false).is_empty());
+        // A level with none of its own inherits the outer ones, through nested locations too.
+        assert!(at(b, "fastcgi_param", false).is_empty());
+        assert_eq!(at(b, "fastcgi_param", true), at(&s.level, "fastcgi_param", true));
+        assert_eq!(at(c, "fastcgi_param", true), at(&s.level, "fastcgi_param", true));
+        let http = analyzed("http { fastcgi_param A 1; server { } }").0.unwrap();
+        assert_eq!(at(&http.servers[0].level, "fastcgi_param", true), ["fastcgi_param A 1 t.conf:1 http"]);
+        // Inside if.
+        let Some(Op::If(_, _, inner)) = a.script.first() else { panic!("{:?}", a.script) };
+        assert_eq!(at(inner, "ssi", false), ["ssi on t.conf:9 if"]);
+        assert_eq!(at(inner, "fastcgi_param", true), ["fastcgi_param D 4 t.conf:8 location"]);
+        // Nothing is kept when serving.
+        assert!(build_text("http { server { } }").unwrap().servers[0].level.skipped.is_empty());
     }
 
     #[test]
