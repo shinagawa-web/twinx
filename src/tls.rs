@@ -1894,6 +1894,20 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn a_mail_server_takes_its_protocols_and_conf_commands() {
+        let dir = dir();
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let text = format!("mail {{ auth_http 127.0.0.1:1; server {{ listen {addr} ssl; protocol imap; ssl_protocols TLSv1.2; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_conf_command Certificate c.pem; ssl_conf_command PrivateKey k.pem; }} }}");
+            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap();
+            let tls = config.mail[0].tls.clone().unwrap();
+            let accepted = tokio::task::spawn_local(async move { accept_fixed(l.accept().await.unwrap().0, &tls, Duration::from_secs(5)).await.unwrap().1.protocol });
+            drop(connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client((true, false, [true, true]), None, None).unwrap()).await.unwrap());
+            assert_eq!(accepted.await.unwrap(), "TLSv1.2");
+        });
+    }
+
+    #[test]
     fn a_handshake_that_does_not_end_in_time_times_out() {
         crate::stream::block_on(async {
             let (_l, addr) = listener().await;
