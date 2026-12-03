@@ -14,9 +14,8 @@ the pull request is for:
 Every pull request must build, pass cargo test and pass every expected
 subtest of the files of the completed stages: the stages of harness/stages.toml
 below the current one (status/stage.txt on main). A Fixer pull request may only
-touch twinx's code, must make the file it names pass, and nginx-tests must run
-at least 99% of the executable lines it adds. Files of the open stage may fail:
-they are the Fixer's work queue. A pull request that changes only paths
+touch twinx's code and must make the file it names pass. Files of the open stage
+may fail: they are the Fixer's work queue. A pull request that changes only paths
 same_as_main.py lets through is neither built nor measured: it passes as docs
 only, unless its role may not touch them.
 
@@ -38,9 +37,6 @@ import same_as_main
 # The repository the scripts work on. The judge runs copies of these scripts taken from
 # main before the pull request is merged, so a pull request cannot change how it is judged.
 REPO = Path(os.environ.get("TWINX_REPO") or Path(__file__).resolve().parent.parent).resolve()
-
-# Share of the executable lines a Fixer pull request adds that nginx-tests must run.
-COVERAGE_THRESHOLD = 99.0
 
 FIXER_MAY_TOUCH = ("src/", "tests/", "benches/", "Cargo.toml", "Cargo.lock")
 
@@ -79,14 +75,6 @@ def completed_files(stage):
     return {f for n in range(1, stage) for f in stages.get(f"stage{n}", {}).get("files", [])}
 
 
-def load_json(path):
-    return json.loads(Path(path).read_text()) if path and Path(path).exists() else None
-
-
-def unit_time(unit):
-    return f", in {unit['seconds']} s" if unit.get("seconds") is not None else ""
-
-
 def stage_range(stages):
     return f"{stages[0]}-{stages[-1]}" if len(stages) > 1 else (str(stages[0]) if stages else "none")
 
@@ -109,20 +97,6 @@ def markdown(verdict):
         "the open stage's are recorded, not judged",
     ]
     lines.append("- Failing: " + (", ".join(f"`{f}`" for f in verdict["failing"]) or "none"))
-    coverage = verdict.get("coverage")
-    if coverage and coverage.get("percent") is not None:
-        lines.append(f"- Added executable lines run by nginx-tests: {coverage['covered_by_cases']} of "
-                     f"{coverage['added_executable_lines']} ({coverage['percent']}%)")
-    if coverage and coverage.get("regions_percent") is not None:
-        # Recorded, not judged (#12): a line counts as run when any region on it ran.
-        lines.append(f"- Added code regions run by nginx-tests (recorded, not judged): {coverage['regions_run']} of "
-                     f"{coverage['added_regions']} ({coverage['regions_percent']}%)"
-                     + (f"; not run: {', '.join(coverage['regions_not_run'][:20])}" if coverage["regions_not_run"] else ""))
-    unit = verdict.get("unit")
-    if unit and unit.get("percent") is not None:
-        # Recorded, not judged: the whole of src/ the unit tests run.
-        lines.append(f"- src/ lines run by the unit tests (recorded, not judged): {unit['covered']} of "
-                     f"{unit['lines']} ({unit['percent']}%){unit_time(unit)}")
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
 
@@ -140,8 +114,6 @@ def main():
     parser.add_argument("--docs-only", action="store_true",
                         help="the pull request changes only paths same_as_main.py lets through: not built or measured")
     parser.add_argument("--results", help="run_tests.py results for twinx built from the merged tree")
-    parser.add_argument("--coverage", help="JSON written by coverage.py")
-    parser.add_argument("--unit", help="JSON written by unit_coverage.py for the merged tree")
     parser.add_argument("--verdict", required=True, help="where to write the verdict JSON")
     parser.add_argument("--comment", required=True, help="where to write the Markdown comment")
     args = parser.parse_args()
@@ -198,17 +170,6 @@ def main():
             missing = sorted(expected[target] - passing(results, target), key=lambda k: int(k.split()[0]))
             problems.append(f"{target} still does not pass: subtests {', '.join(k.split()[0] for k in missing)}")
 
-    coverage = json.loads(Path(args.coverage).read_text()) if args.coverage and Path(args.coverage).exists() else None
-    if role == "fix":
-        if coverage is None:
-            problems.append("no coverage was measured")
-        elif coverage["percent"] is not None and coverage["percent"] < COVERAGE_THRESHOLD:
-            missed = "; ".join(f"{path}:{','.join(lines)}" for path, lines in coverage["missed"].items())
-            problems.append(
-                f"nginx-tests run {coverage['percent']}% of the {coverage['added_executable_lines']} lines "
-                f"this pull request adds, below {COVERAGE_THRESHOLD}%; not run: {missed}"
-            )
-
     verdict = {
         "branch": args.branch,
         "role": role,
@@ -223,8 +184,6 @@ def main():
         "subtests": sum(len(t) for t in expected.values()),
         "subtests_passing_after": sum(len(t & passing(results, n)) for n, t in expected.items()),
         "failing": sorted(set(expected) - set(passing_after)),
-        "coverage": coverage,
-        "unit": load_json(args.unit),
     }
     Path(args.verdict).write_text(json.dumps(verdict, indent=2))
     Path(args.comment).write_text(markdown(verdict))

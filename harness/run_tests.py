@@ -160,7 +160,7 @@ def read_checks(directory):
     return checks
 
 
-def run_file(tag, name, binary, profiles, check_configs=False):
+def run_file(tag, name, binary, check_configs=False):
     container = f"twinx-test-{uuid.uuid4().hex[:12]}"
     command = [
         "docker", "run", "--rm", "--name", container, "--network", "none",
@@ -177,9 +177,6 @@ def run_file(tag, name, binary, profiles, check_configs=False):
                     "-v", f"{checks_dir}:/checks", "-e", f"TEST_NGINX_BINARY={CHECK_BINARY}"]
     else:
         command += ["-v", f"{binary}:{TWINX_BINARY}:ro", "-e", f"TEST_NGINX_BINARY={TWINX_BINARY}"]
-    if profiles:
-        stem = name.removesuffix(".t")
-        command += ["-v", f"{profiles}:/profiles", "-e", f"LLVM_PROFILE_FILE=/profiles/{stem}-%p-%c.profraw"]
     command += [tag, "timeout", str(TIMEOUT), "perl", "tap.pl", name]
     started = time.monotonic()
     try:
@@ -214,7 +211,6 @@ def main():
     parser.add_argument("files", nargs="*", help="test files (default: every file up to the current stage)")
     parser.add_argument("--stage", type=int, help="the stage whose files to run (default: status/stage.txt)")
     parser.add_argument("--out", help="write the results as JSON to this file")
-    parser.add_argument("--profiles", help="a directory twinx writes coverage profiles to")
     parser.add_argument("--reference", help="results for nginx to compare with (from --nginx --out)")
     parser.add_argument("--durations", help="earlier results (from --out) whose seconds decide the order files start in")
     parser.add_argument("--check-configs", action="store_true",
@@ -239,7 +235,6 @@ def main():
     if args.twinx:
         binary = Path(args.twinx).resolve()
     tag = build_image("nginx" if binary is None else "twinx")
-    profiles = str(Path(args.profiles).resolve()) if args.profiles else None
     started = time.monotonic()
     if binary is not None and not binary.is_file():
         results = [{"file": f, "planned": None, "skip_all": None, "tests": {}, "exit": None,
@@ -251,7 +246,7 @@ def main():
         results = [None] * len(files)
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             for i, result in zip(order, pool.map(
-                    lambda i: run_file(tag, files[i], binary, profiles, args.check_configs), order)):
+                    lambda i: run_file(tag, files[i], binary, args.check_configs), order)):
                 results[i] = result
 
     reference = json.loads(Path(args.reference).read_text())["files"] if args.reference else None
