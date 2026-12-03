@@ -86,6 +86,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_ciphers", MSM, 1, 1, false),
     ("ssl_prefer_server_ciphers", MSM, 1, 1, false),
     ("ssl_session_tickets", MSM, 1, 1, false),
+    ("ssl_session_cache", MSM, 1, 2, false),
+    ("ssl_session_timeout", MSM, 1, 1, false),
     ("ssl_conf_command", MSM, 2, 2, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
@@ -954,13 +956,13 @@ struct MailLevel {
     protocols: [bool; 2],
     ciphers: Option<(String, String)>,
     prefer: bool,
-    tickets: bool,
+    sessions: crate::tls::Sessions,
     conf_commands: Vec<(String, String)>,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, tickets: true, conf_commands: Vec::new() }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), conf_commands: Vec::new() }
     }
 }
 
@@ -1484,8 +1486,7 @@ impl Builder<'_> {
                 let files: Vec<(&Path, &Path)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.as_path(), k.as_path())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
                 let trust: Vec<&Path> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
-                let sessions = crate::tls::Sessions { tickets: l.tickets, ..crate::tls::Sessions::default() };
-                let mut options = crate::tls::Options { verify: l.verify > 0, sessions, compress: false, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: l.client_certificate.clone() };
+                let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: false, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: l.client_certificate.clone() };
                 if let Some((list, at)) = &l.ciphers {
                     crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
@@ -1497,6 +1498,21 @@ impl Builder<'_> {
             servers.push(Arc::new(server));
         }
         Ok(servers)
+    }
+
+    fn session_cache(&mut self, d: &Directive) -> Result<(bool, Option<&'static crate::shm::Zone>), String> {
+        let at = |m: String| format!("{m} in {}", d.at);
+        if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
+        let mut zone = None;
+        for (a, (name, n)) in d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))) {
+            let n = size(n).map_err(|_| at(format!("invalid session cache \"{a}\"")))?;
+            if n < 8 * page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
+            let declared = *self.ssl_zones.entry(name.to_string()).or_insert(n);
+            if declared != n { return Err(at(format!("the size {n} of shared memory zone \"{name}\" conflicts with already declared size {declared}"))); }
+            zone = Some(crate::shm::zone(name, n).map_err(at)?);
+        }
+        let cache = d.args.iter().all(|a| a != "off" && a != "none");
+        Ok((cache, zone.filter(|_| cache)))
     }
 
     fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
@@ -1551,7 +1567,9 @@ impl Builder<'_> {
                 "ssl_protocols" => l.protocols = protocols(&d.args).map_err(at)?,
                 "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
-                "ssl_session_tickets" => l.tickets = flag(d).map_err(at)?,
+                "ssl_session_tickets" => l.sessions.tickets = flag(d).map_err(at)?,
+                "ssl_session_cache" => (l.sessions.cache, l.sessions.zone) = self.session_cache(d)?,
+                "ssl_session_timeout" => l.sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
                 "ssl_conf_command" => {
                     if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
                     let value = if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
@@ -2020,19 +2038,7 @@ impl Builder<'_> {
                 "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
-                "ssl_session_cache" => {
-                    if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
-                    let mut zone = None;
-                    for (a, (name, n)) in d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))) {
-                        let n = size(n).map_err(|_| at(format!("invalid session cache \"{a}\"")))?;
-                        if n < 8 * page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
-                        let declared = *self.ssl_zones.entry(name.to_string()).or_insert(n);
-                        if declared != n { return Err(at(format!("the size {n} of shared memory zone \"{name}\" conflicts with already declared size {declared}"))); }
-                        zone = Some(crate::shm::zone(name, n).map_err(at)?);
-                    }
-                    level.ssl_sessions.cache = d.args.iter().all(|a| a != "off" && a != "none");
-                    level.ssl_sessions.zone = zone.filter(|_| level.ssl_sessions.cache);
-                }
+                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
@@ -5281,6 +5287,8 @@ mod tests {
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_password_file p; ssl_password_file q; }"), "\"ssl_password_file\" directive is duplicate in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command Protocol TLSv1.2; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.2\") failed");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_protocols TLSv9; }"), "invalid value \"TLSv9\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:x; }"), "invalid session cache \"shared:x\" in t.conf:1");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:MAILSSL:1m; server { listen 127.0.0.1:8993; ssl_session_cache shared:MAILSSL:2m; } }"), "the size 2097152 of shared memory zone \"MAILSSL\" conflicts with already declared size 1048576 in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_tickets maybe; }"), "invalid value \"maybe\" in \"ssl_session_tickets\" directive, it must be \"on\" or \"off\" in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_verify_client maybe; }"), "invalid value \"maybe\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\" in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; max_errors x; }"), "invalid number in t.conf:1");
