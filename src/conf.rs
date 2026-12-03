@@ -337,7 +337,7 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
-/// An add_header or add_trailer directive's value as written and where it is, FILE:LINE, as
+/// An add_header, add_trailer or proxy_pass directive's value as written and where it is, FILE:LINE, as
 /// `twinx explain` says them.
 #[derive(Debug, Clone)]
 pub struct Written {
@@ -364,6 +364,8 @@ pub struct Level {
     pub error_log: Vec<(Arc<File>, usize)>,
     pub log_not_found: bool,
     pub proxy: Option<Arc<Proxy>>,
+    /// The proxy_pass directive's URL as written and where it is, as `twinx explain` says them.
+    pub proxy_pass: Option<Written>,
     pub max_body: u64,
     pub max_headers: usize,
     pub header_buffer: usize,
@@ -1368,6 +1370,7 @@ impl Builder<'_> {
                         return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
                     }
                     (level.proxy, own_proxy) = (Some(Arc::new(proxy)), true);
+                    level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
                 }
                 "limit_except" => {
                     const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "OPTIONS", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "PATCH"];

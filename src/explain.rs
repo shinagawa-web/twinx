@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::conf::{Config, Level, Server, ServerName};
+use crate::conf::{Config, Level, Location, Server, ServerName};
 use crate::vars::{Part, Sent, Var};
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
@@ -13,6 +13,12 @@ a request goes to, one line each:
 
   server FILE:LINE listen ADDR[ default_server] ... server_name NAME ...
   location FILE:LINE MATCH
+
+then, when the location has proxy_pass, where it sends the request and the
+request line URI it sends there:
+
+  upstream FILE:LINE URL
+  uri FILE:LINE URI
 
 then one line for each response header that add_header adds:
 
@@ -27,6 +33,16 @@ The server is chosen by the port of <URL> and by its host, or by a Host header
 given with -H. The address is the host of <URL> when it is an IP address a
 server listens on, else the wildcard address on that port, else the first
 address on that port.
+
+FILE:LINE is the proxy_pass directive. URL is its scheme and host, with the
+name of an upstream block or the address as written, or as its variables give
+them. URI is the path and the query string, as serving sends them: the URI as
+received when proxy_pass has no URI part, else its URI part in place of the
+part the location matched. When proxy_pass uses a variable that request
+processing gives, such as one set gives, both lines say \"unevaluated\" and
+the upstream line gives the URL as written. When rewrite, set or try_files is
+run before proxying, which explain does not do, the URI is \"unevaluated\".
+When the URL is invalid, the upstream line says \"status=500\" and why.
 
 The headers are those of the location, or of the server when no location
 takes the request, as add_header and add_header_inherit give them, in the
@@ -101,8 +117,30 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
         server_line(server),
         location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" "))),
     ];
+    lines.extend(location.map_or_else(Vec::new, |l| proxy_lines(server, l, &r)));
     lines.extend(header_lines(location.map_or(&server.level, |l| &l.level), &r));
     Ok(lines)
+}
+
+/// The lines of where the location's proxy_pass sends `r` and the URI it sends, as serving builds
+/// them with `http::upstream_uri`.
+fn proxy_lines(server: &Server, l: &Location, r: &crate::vars::Request) -> Vec<String> {
+    let (Some(p), Some(w)) = (&l.level.proxy, &l.level.proxy_pass) else { return Vec::new() };
+    if p.url.as_ref().is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
+        return vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
+    }
+    let (host, uri) = match crate::http::upstream_uri(p, r, &l.path) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("upstream {} status=500 {e}", w.at)],
+    };
+    let upstream = match &p.url {
+        None => w.value.strip_suffix(p.uri.as_deref().unwrap_or_default()).unwrap_or(&w.value).to_string(),
+        Some(_) => format!("http://{host}"),
+    };
+    // Serving runs rewrite, set and try_files first, which can change the URI.
+    let ran = !server.level.script.is_empty() || !l.level.script.is_empty() || l.level.try_files.is_some();
+    let uri = if ran { "unevaluated".to_string() } else { uri };
+    vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)]
 }
 
 /// The lines of the headers add_header adds at `level`, with their values for `r`.
@@ -220,6 +258,40 @@ mod tests {
         assert_eq!(location_of(conf, "http://a:8080/o/a"), "location t:10 /o/");
         assert_eq!(location_of(conf, "http://a:8080/%70/./q//a"), "location t:7 /p/q/");
         assert_eq!(location_of("location = /x { }", "http://a:8080/y"), "location none");
+    }
+
+    fn proxied(conf: &str, url: &str) -> Vec<String> {
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, &[])[2..].to_vec()
+    }
+
+    #[test]
+    fn says_the_uri_proxy_pass_sends_without_a_uri_part() {
+        // As received, with the query string.
+        assert_eq!(proxied("location /a/ { proxy_pass http://127.0.0.1:9000; }", "http://127.0.0.1:8080/a/b%20c?x=1"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 /a/b%20c?x=1"]);
+        // Not normalized, as nginx sends it, though the location is chosen by the normalized URI.
+        let conf = "upstream u { server 127.0.0.1:9000; }\nserver { listen 127.0.0.1:8080;\nlocation /a/ { proxy_pass http://u; }\n}";
+        assert_eq!(explained(conf, "GET", "http://127.0.0.1:8080/x/../a/b", &[])[2..], ["upstream t:5 http://u", "uri t:5 /x/../a/b"]);
+    }
+
+    #[test]
+    fn says_the_uri_part_in_place_of_the_matched_prefix() {
+        assert_eq!(proxied("location /api/ { proxy_pass http://127.0.0.1:9000/v1/; }", "http://127.0.0.1:8080/api/x/y?q=2"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 /v1/x/y?q=2"]);
+        assert_eq!(proxied("location /apix { proxy_pass http://127.0.0.1:9000/x; }", "http://127.0.0.1:8080/apix"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 /x"]);
+        assert_eq!(proxied("location /apix { proxy_pass http://127.0.0.1:9000/x; }", "http://127.0.0.1:8080/apixyz?a=b"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 /xyz?a=b"]);
+    }
+
+    #[test]
+    fn says_the_uri_of_a_proxy_pass_with_variables() {
+        let conf = "location ~ ^/r/(.*)$ { proxy_pass http://$host:9000/s/$1$is_args$args; }";
+        assert_eq!(proxied(conf, "http://a:8080/r/z?k=v"), ["upstream t:4 http://a:9000", "uri t:4 /s/z?k=v"]);
+        assert_eq!(proxied("location / { proxy_pass http://$arg_h; }", "http://a:8080/p?h=u"), ["upstream t:4 http://u", "uri t:4 /p?h=u"]);
+        // A variable that set gives is not known to explain.
+        assert_eq!(proxied("location / { set $b u; proxy_pass http://$b; }", "http://a:8080/p"), ["upstream t:4 unevaluated http://$b", "uri t:4 unevaluated"]);
+    }
+
+    #[test]
+    fn leaves_the_uri_a_rewrite_changes_unevaluated() {
+        assert_eq!(proxied("location / { rewrite ^/a(.*)$ /b$1 break; proxy_pass http://127.0.0.1:9000; }", "http://a:8080/a1"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 unevaluated"]);
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {
