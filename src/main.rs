@@ -12,6 +12,7 @@ mod fastcgi;
 mod explain;
 mod geo;
 mod map;
+mod memcached;
 mod split;
 mod sub;
 mod ssi;
@@ -47,7 +48,7 @@ use std::sync::Arc;
 use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, c_int, pid_t, sigset_t};
 
 const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-http_v3_module --without-http_uwsgi_module \
---with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --without-http_scgi_module --without-http_memcached_module";
+--with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --without-http_scgi_module";
 
 /// nginx-tests reads "with OpenSSL <version>" to tell which TLS features there are.
 const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5.7\nTLS SNI support enabled";
