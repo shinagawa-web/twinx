@@ -906,6 +906,7 @@ pub struct Server {
     /// The FILE:LINE of the listen directive that makes the server the default for each of `defaults`.
     pub defaults_at: Vec<(SocketAddr, String)>,
     pub backlogs: Vec<(SocketAddr, i32)>,
+    pub buffers: Vec<(SocketAddr, [Option<usize>; 2])>,
     pub ipv6only_off: Vec<SocketAddr>,
     pub http2: Vec<SocketAddr>,
     pub proxy_protocol: Vec<SocketAddr>,
@@ -1899,7 +1900,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -1934,7 +1935,9 @@ impl Builder<'_> {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
                         s.backlogs.extend(addrs.iter().map(|addr| (*addr, n)));
                     }
-                    // twinx sets none of these socket options, but checks their values as nginx does.
+                    let buffer = |name: &str| d.args[1..].iter().rev().find_map(|a| a.strip_prefix(name)).and_then(|v| size(v).ok()).map(|n| n as usize);
+                    if let b @ [Some(_), _] | b @ [_, Some(_)] = [buffer("rcvbuf="), buffer("sndbuf=")] { s.buffers.extend(addrs.iter().map(|addr| (*addr, b))); }
+                    // twinx sets none of the others, but checks their values as nginx does.
                     for a in &d.args[1..] {
                         let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
                         let ok = match name {
@@ -3889,6 +3892,9 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         assert_eq!(c.servers[0].backlogs, vec![(addr, 1024)]);
         assert!(c.servers[1].backlogs.is_empty());
+        let c = build_text("events {} http { server { listen 127.0.0.1:8080 sndbuf=32k; listen 127.0.0.1:8082 rcvbuf=8k sndbuf=1m; } server { listen 127.0.0.1:8081; } }").unwrap();
+        assert_eq!(c.servers[0].buffers, vec![(addr, [None, Some(32768)]), ("127.0.0.1:8082".parse().unwrap(), [Some(8192), Some(1 << 20)])]);
+        assert!(c.servers[1].buffers.is_empty());
         for bad in ["x", "0"] {
             let e = build_text(&format!("events {{}} http {{ server {{ listen 127.0.0.1:8080 backlog={bad}; }} }}")).unwrap_err();
             assert!(e.starts_with(&format!("invalid backlog \"{bad}\" in ")), "{e}");
