@@ -551,7 +551,12 @@ impl Connection {
         let data = &p[usize::from(padding > 0)..p.len() - padding.saturating_sub(1)];
         (s.ended, s.got) = (flags & END_STREAM != 0, s.got + data.len() as u64);
         if s.ended && s.reading.is_none() { s.early = Some(false); }
-        if !s.bad && s.reading != Some(Reading::Discarded) && s.declared.is_some_and(|n| s.got > n || s.ended && s.got < n) { (s.bad, s.body, s.exchange) = (true, None, s.exchange + 1); self.bad.push(sid); }
+        if !s.bad && s.reading != Some(Reading::Discarded) && s.declared.is_some_and(|n| s.got > n || s.ended && s.got < n) {
+            // What follows the whole declared length tells a reader of an unbuffered body that it did not end there.
+            if let Some(body) = s.body.as_ref().filter(|_| s.declared == Some(s.got - data.len() as u64)) { let _ = body.send(data.to_vec()); }
+            (s.bad, s.body, s.exchange) = (true, None, s.exchange + 1);
+            self.bad.push(sid);
+        }
         let mut part = if s.chunked && !data.is_empty() { [format!("{:x}\r\n", data.len()).as_bytes(), data, b"\r\n"].concat() } else { data.to_vec() };
         if s.chunked && s.ended { part.extend_from_slice(b"0\r\n\r\n"); }
         if let Some(body) = &s.body { let _ = body.send(part); }
@@ -2584,6 +2589,19 @@ mod tests {
             c.streams.insert(1, Open { recv: PREREAD, declared: Some(2), reading: Some(Reading::Discarded), ..Open::default() });
             assert_eq!(c.data(flags, 1, data), Ok(()));
             assert!(c.bad.is_empty() && c.streams[&1].exchange == 0);
+        }
+    }
+
+    #[test]
+    fn passes_on_what_follows_the_whole_declared_length() {
+        for (first, then, passed) in [(&b"ab"[..], &b"c"[..], vec![b"ab".to_vec(), b"c".to_vec()]), (b"a", b"bc", vec![b"a".to_vec()])] {
+            let mut c = connection();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            c.streams.insert(1, Open { recv: PREREAD, declared: Some(2), body: Some(tx), ..Open::default() });
+            assert_eq!((c.data(0, 1, first), c.data(0, 1, then)), (Ok(()), Ok(())));
+            let mut got = Vec::new();
+            while let Ok(part) = rx.try_recv() { got.push(part) }
+            assert_eq!((got, c.bad.clone()), (passed, vec![1]));
         }
     }
 
