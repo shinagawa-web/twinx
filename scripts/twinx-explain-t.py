@@ -20,12 +20,15 @@ own headers are left out) against the "header" lines of "twinx explain". The
 upstream URI cases proxy to a recording server on port 8082 that answers with
 the URI of the request line it got, against the "uri" line. The proxy headers
 cases proxy to one that answers with the X-A, X-B and Host headers it got, as
-"X-A=...|X-B=...|Host=...", against the "proxy_header" lines. A value twinx
-marks "unevaluated" is a miss.
+"X-A=...|X-B=...|Host=...", against the "proxy_header" lines. The FastCGI
+cases pass to a FastCGI responder on port 8083, written in the test's Perl,
+that answers with the params it got but the HTTP_* ones, sorted, as
+"NAME=VALUE|...", against the "fastcgi_param" lines. A value twinx marks
+"unevaluated" is a miss.
 
-COLUMNS lists the columns. Adding one (FastCGI) means naming it there, giving
-cases its expected value, and writing its nginx_ and twinx_ readers in the
-test's Perl (see READERS).
+COLUMNS lists the columns. Adding one means naming it there, giving cases its
+expected value, and writing its nginx_ and twinx_ readers in the test's Perl
+(see READERS).
 
   scripts/twinx-explain-t.py
 """
@@ -36,7 +39,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_explain.t"
 
-COLUMNS = ["server", "location", "headers", "uri", "proxy_headers"]
+COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi"]
 
 # Lines that open a server or a location; each gets the next tag.
 OPENS = re.compile(r"^\s*(server|location)\b.*\{\s*$")
@@ -261,6 +264,49 @@ PROXY_HEADERS = r"""
     }
 """
 
+# Port 8083 is the test's FastCGI responder, which answers with the params it got.
+FASTCGI = r"""
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        root /srv/www;
+        fastcgi_param X_SERVER server;
+        location /own/ {
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /inherit/ {
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /index/ {
+            fastcgi_index index.php;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location ~ ^/split/.+\.php(/|$) {
+            fastcgi_split_path_info ^(.+\.php)(/.*)$;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param PATH_INFO $fastcgi_path_info;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /empty/ {
+            fastcgi_param CONTENT_TYPE $content_type if_not_empty;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+        location /alias/ {
+            alias /srv/other/;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass 127.0.0.1:%%PORT_8083%%;
+        }
+    }
+"""
+
 
 def sl(name, conf, port, host, uri, server, location):
     return (name, conf, port, host, uri, {"server": server, "location": location})
@@ -276,6 +322,10 @@ def up(name, uri, upstream_uri):
 
 def ph(name, uri, host, sent):
     return (name, PROXY_HEADERS, 8080, host, uri, {"proxy_headers": sent})
+
+
+def fc(name, uri, params):
+    return (name, FASTCGI, 8080, "a.example", uri, {"fastcgi": "|".join(sorted(params))})
 
 
 # Each: a name, a configuration, the port (8080 or 8081), the Host header, the
@@ -329,6 +379,14 @@ CASES = [sl(*c) for c in [
     up("uri: variable", "/var/a", "/w/var/a"),
     up("uri: argument variable", "/arg/?p=z", "/a/z"),
     up("uri: regex capture", "/re/a/b", "/cap/a/b"),
+] + [
+    fc("fastcgi: SCRIPT_FILENAME, location's own drop server's", "/own/a.php?x=1",
+       ["SCRIPT_FILENAME=/srv/www/own/a.php", "QUERY_STRING=x=1", "REQUEST_METHOD=GET"]),
+    fc("fastcgi: from the server", "/inherit/a", ["X_SERVER=server"]),
+    fc("fastcgi: fastcgi_index", "/index/d/", ["SCRIPT_NAME=/index/d/index.php", "REQUEST_URI=/index/d/"]),
+    fc("fastcgi: fastcgi_split_path_info", "/split/a.php/b/c", ["SCRIPT_NAME=/split/a.php", "PATH_INFO=/b/c"]),
+    fc("fastcgi: if_not_empty, empty values", "/empty/", ["CONTENT_LENGTH=", "SERVER_NAME=a.example", "SERVER_PORT=%%PORT_8080%%"]),
+    fc("fastcgi: alias as $document_root", "/alias/a.php", ["SCRIPT_FILENAME=/srv/other//alias/a.php"]),
 ] + [
     # %%PORT_N%% in an expected value is the port the test gives N.
     ph("proxy_headers: default Host, from http", "/default/", "a.example", "X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%"),
@@ -384,7 +442,9 @@ HEAD = r"""#!/usr/bin/perl
 # took it. On twinx each case runs "twinx explain" and maps the FILE:LINE it
 # names to the tag on that line. The headers cases compare the "X-*" headers
 # of the answer with explain's "header" lines; the uri cases compare the URI a
-# recording server on port 8082 got with explain's "uri" line. Both are
+# recording server on port 8082 got with explain's "uri" line; the fastcgi
+# cases compare the params a FastCGI responder on port 8083 got with explain's
+# "fastcgi_param" lines. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -396,6 +456,9 @@ use strict;
 use Test::More;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
+
+use IO::Socket::INET;
+use POSIX ();
 
 use lib 'lib';
 use Test::Nginx;
@@ -412,6 +475,22 @@ my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
 	->plan(eval { my $n = 0; $n += keys %{$_->[4]} for @cases; $n });
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
+
+# On nginx, the FastCGI responder the fastcgi cases pass to, in a child process
+# of its own; twinx explain does not connect to it
+
+my $fastcgi_pid;
+unless ($twinx) {
+	my $server = IO::Socket::INET->new(Proto => 'tcp', LocalAddr => '127.0.0.1:' . port(8083),
+		Listen => 5, Reuse => 1) or die "Can't listen on port 8083: $!\n";
+	$fastcgi_pid = fork() // die "Can't fork: $!\n";
+	if ($fastcgi_pid == 0) {
+		fastcgi_echo($server);
+		POSIX::_exit(0);
+	}
+	close $server;
+}
+END { kill 'TERM', $fastcgi_pid if $fastcgi_pid; }
 
 my %right = map { $_ => 0 } @columns;
 my %all = map { $_ => 0 } @columns;
@@ -484,7 +563,58 @@ EOF
 		headers => join('; ', sort @headers),
 		uri => $body =~ m!^(/.*)$!s ? $1 : 'none',
 		proxy_headers => $body =~ /^(X-A=.*)$/s ? $1 : 'none',
+		fastcgi => $body =~ /^F:(.*)$/s ? $1 : 'none',
 	);
+}
+
+# A FastCGI responder: for each connection, reads one request's records and
+# answers "F:" and the params it got but the HTTP_* ones, sorted, as
+# "NAME=VALUE|..."
+
+sub fastcgi_echo {
+	my ($server) = @_;
+	while (my $c = $server->accept()) {
+		my ($params, $id) = ('', 1);
+		while (defined(my $h = fastcgi_read($c, 8))) {
+			my (undef, $type, $rid, $len, $pad) = unpack('CCnnC', $h);
+			my $body = fastcgi_read($c, $len + $pad) // last;
+			$id = $rid;
+			$params .= substr($body, 0, $len) if $type == 4;
+			last if $type == 5 && $len == 0;
+		}
+		my @sent;
+		while (length $params) {
+			my @len;
+			for (1, 2) {
+				if (ord($params) & 0x80) {
+					push @len, unpack('N', $params) & 0x7fffffff;
+					substr($params, 0, 4) = '';
+				} else {
+					push @len, ord($params);
+					substr($params, 0, 1) = '';
+				}
+			}
+			my $n = substr($params, 0, $len[0]);
+			my $v = substr($params, $len[0], $len[1]);
+			substr($params, 0, $len[0] + $len[1]) = '';
+			push @sent, "$n=$v" unless $n =~ /^HTTP_/;
+		}
+		my $out = "Content-Type: text/plain\x0d\x0a\x0d\x0aF:" . join('|', sort @sent);
+		print $c pack('CCnnCC', 1, 6, $id, length($out), 0, 0) . $out
+			. pack('CCnnCC', 1, 6, $id, 0, 0, 0)
+			. pack('CCnnCC', 1, 3, $id, 8, 0, 0) . pack('NCCCC', 0, 0, 0, 0, 0);
+		close $c;
+	}
+}
+
+sub fastcgi_read {
+	my ($c, $n) = @_;
+	my $buf = '';
+	while (length($buf) < $n) {
+		my $got = sysread($c, $buf, $n - length($buf), length($buf));
+		return undef unless $got;
+	}
+	return $buf;
 }
 
 # READERS: each column's value on twinx, from "twinx explain": the tag on the
@@ -512,8 +642,20 @@ sub twinx_explain {
 		$got{uri} = $out =~ /^uri \S+ (.*)$/m
 			? ($1 =~ /^unevaluated\b/ ? 'unevaluated' : $1) : 'none';
 		$got{proxy_headers} = proxy_headers($out);
+		$got{fastcgi} = fastcgi_params($out);
 	}
 	return %got;
+}
+
+# The params the "fastcgi_param" lines say are sent, as the FastCGI responder
+# answers them
+
+sub fastcgi_params {
+	my ($out) = @_;
+	return 'none' unless $out =~ /^fastcgi /m;
+	my @params = $out =~ /^fastcgi_param \S+ (.*)$/mg;
+	return 'unevaluated' if grep { /^unevaluated / } @params;
+	return join('|', sort map { s/: /=/r } @params);
 }
 
 # The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the
