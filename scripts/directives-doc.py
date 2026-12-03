@@ -94,12 +94,23 @@ NOOPS = [
      " the value as nginx does."),
     ("use",
      "only chooses nginx's connection processing method; twinx has its own, and the answers are the same."
-     " twinx refuses a method nginx has not on Linux (`kqueue`, `/dev/poll`, `eventport`), as nginx does."),
+     " twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`,"
+     " `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`."),
     ("worker_cpu_affinity",
      "only binds worker processes to CPUs; the answers are the same. twinx checks the masks as nginx does."),
     ("gzip_buffers",
      "only sizes the buffers nginx compresses a response into; twinx compresses in its own, and the body"
      " after decoding is the same. twinx checks the values as nginx does."),
+    ("reset_timedout_connection",
+     "only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx"
+     " checks the value as nginx does."),
+    ("aio",
+     "only makes nginx read files asynchronously or in a thread pool; the answers are the same. twinx"
+     " checks the value as nginx does: `on`, `off`, `threads`, or `threads=default`, since twinx has no"
+     " `thread_pool`."),
+    ("aio_write",
+     "only makes nginx write temporary files asynchronously; the answers are the same. twinx checks the"
+     " value as nginx does."),
 ]
 
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.
