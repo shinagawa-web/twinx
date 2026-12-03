@@ -110,11 +110,17 @@ jobs:
           path: ${{ runner.temp }}/deps
           key: ${{ steps.deps.outputs.key }}
 
+      # A pull request that changes only paths nothing builds or measures (docs and the
+      # like, as harness/same_as_main.py lists them) is not built: main's results for BASE stand
+      # for its own (#648). Until they are there, it is deferred to the second step below.
       - name: Measure the pull request
+        id: measure
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-hit == 'true' && format('{0}/deps', runner.temp) || '' }}
           DURATIONS: ${{ steps.durations.outputs.path }}
+          MAIN_RESULTS: ${{ steps.baseline-cache.outputs.cache-hit == 'true' && steps.base.outputs.sha || '' }}
+          DEFER: 'true'
           # The verdict is the step "Judge the pull request"; without this, pr gives it.
           VERDICT_STEP: 'true'
         run: '"$RUNNER_TEMP/harness/judge.sh" pr'
@@ -143,6 +149,19 @@ jobs:
             ${{ runner.temp }}/judge/out/baseline.json
             ${{ runner.temp }}/judge/out/unit-main.json
           key: nginx-tests-unit-${{ steps.wait.outputs.commit }}
+
+      # The pull request deferred above: main's results for BASE stand for its own if the
+      # wait found them; if it fell back to an older main commit's, it is built and
+      # measured in full.
+      - name: Measure the pull request, deferred until main's results were there
+        if: steps.measure.outputs.deferred == 'true'
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+          DEPS: ${{ steps.deps-cache.outputs.cache-hit == 'true' && format('{0}/deps', runner.temp) || '' }}
+          DURATIONS: ${{ steps.durations.outputs.path }}
+          MAIN_RESULTS: ${{ steps.wait.outputs.commit }}
+          VERDICT_STEP: 'true'
+        run: '"$RUNNER_TEMP/harness/judge.sh" pr'
 
       - name: Judge the pull request
         env:

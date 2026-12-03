@@ -165,6 +165,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("fastcgi_catch_stderr", HSL, 1, 1, false),
     ("fastcgi_split_path_info", HSL, 1, 1, false),
     ("fastcgi_index", HSL, 1, 1, false),
+    ("fastcgi_read_timeout", HSL, 1, 1, false),
+    ("fastcgi_cache_path", HTTP, 2, usize::MAX, false),
+    ("fastcgi_cache", HSL, 1, 1, false),
+    ("fastcgi_cache_key", HSL, 1, 1, false),
+    ("fastcgi_cache_valid", HSL, 1, usize::MAX, false),
     ("proxy_connect_timeout", HSL, 1, 1, false),
     ("proxy_read_timeout", HSL, 1, 1, false),
     ("proxy_send_timeout", HSL, 1, 1, false),
@@ -219,6 +224,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_min_length", HSL, 1, 1, false),
     ("gzip_comp_level", HSL, 1, 1, false),
     ("gzip_buffers", HSL, 2, 2, false),
+    ("reset_timedout_connection", HSL, 1, 1, false),
+    ("aio", HSL, 1, 1, false),
+    ("aio_write", HSL, 1, 1, false),
     ("limit_rate", HSL | LIF, 1, 1, false),
     ("proxy_limit_rate", HSL, 1, 1, false),
     ("limit_rate_after", HSL | LIF, 1, 1, false),
@@ -265,7 +273,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 const REPEATED: &[&str] = &[
     "error_log", "index", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
-    "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
+    "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "types", "auth_request_set", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
 ];
@@ -470,6 +478,10 @@ pub struct Level {
     pub fastcgi_catch_stderr: Vec<String>,
     pub fastcgi_split_path_info: Option<regex::Regex>,
     pub fastcgi_index: Option<String>,
+    pub fastcgi_read_timeout: Duration,
+    pub fastcgi_cache: Option<CacheZone>,
+    pub fastcgi_cache_key: Option<Template>,
+    pub fastcgi_cache_valid: Vec<(Option<u16>, Duration)>,
     pub proxy_request_buffering: bool,
     pub proxy_http_11: bool,
     pub proxy_h2: bool,
@@ -813,8 +825,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                     }
                     // Only checked: they tune how workers accept connections, not what a client gets.
                     "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
-                    // The methods nginx has on Linux; twinx uses its own.
-                    "use" if !["epoll", "poll", "select"].contains(&e.args[0].as_str()) => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
+                    // The only method the reference nginx is built with on Linux (not poll or select); twinx uses its own.
+                    "use" if e.args[0] != "epoll" => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
                     _ => {}
                 }
             },
@@ -1254,7 +1266,7 @@ impl Builder<'_> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -1278,7 +1290,7 @@ impl Builder<'_> {
             self.upstreams.insert(d.args[0].clone(), Arc::new(upstream));
         }
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
-        for d in block.iter().filter(|d| d.name == "proxy_cache_path") {
+        for d in block.iter().filter(|d| d.name == "proxy_cache_path" || d.name == "fastcgi_cache_path") {
             self.check(d, HTTP)?;
             let ((name, size), levels, inactive, limits) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
@@ -1660,14 +1672,19 @@ impl Builder<'_> {
                 "proxy_buffering" => level.proxy_buffering = flag(d).map_err(at)?,
                 "proxy_ignore_client_abort" => level.proxy_ignore_client_abort = flag(d).map_err(at)?,
                 "proxy_socket_keepalive" => level.proxy_socket_keepalive = flag(d).map_err(at)?,
-                "proxy_cache" => level.proxy_cache = match Template::parse(&d.args[0]).map_err(at)? {
+                "proxy_cache" | "fastcgi_cache" => {
+                    let zone = match Template::parse(&d.args[0]).map_err(at)? {
                     t if t.fixed().is_none() => Some(CacheZone::Named(t, Arc::new(self.zones.clone()))),
-                    _ => (d.args[0] != "off").then(|| self.zones.get(&d.args[0]).cloned().map(CacheZone::Fixed).ok_or_else(|| at(format!("\"proxy_cache\" zone \"{}\" is unknown", d.args[0])))).transpose()?,
-                },
-                "proxy_cache_valid" => {
-                    let valid = block.iter().filter(|v| v.name == "proxy_cache_valid").map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
-                    level.proxy_cache_valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
+                    _ => (d.args[0] != "off").then(|| self.zones.get(&d.args[0]).cloned().map(CacheZone::Fixed).ok_or_else(|| at(format!("\"{}\" zone \"{}\" is unknown", d.name, d.args[0])))).transpose()?,
+                    };
+                    if d.name == "proxy_cache" { level.proxy_cache = zone } else { level.fastcgi_cache = zone }
                 }
+                "proxy_cache_valid" | "fastcgi_cache_valid" => {
+                    let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
+                    let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
+                    if d.name == "proxy_cache_valid" { level.proxy_cache_valid = valid } else { level.fastcgi_cache_valid = valid }
+                }
+                "fastcgi_cache_key" => level.fastcgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "proxy_cache_lock" => level.proxy_cache_lock = flag(d).map_err(at)?,
                 "proxy_cache_lock_timeout" => level.proxy_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_cache_lock_age" => level.proxy_cache_lock_age = millis(&d.args[0]).map_err(at)?,
@@ -1737,6 +1754,7 @@ impl Builder<'_> {
                 "proxy_connect_timeout" => level.proxy_connect_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_read_timeout" => level.proxy_read_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_send_timeout" => level.proxy_send_timeout = millis(&d.args[0]).map_err(at)?,
+                "fastcgi_read_timeout" => level.fastcgi_read_timeout = millis(&d.args[0]).map_err(at)?,
                 "send_timeout" => level.send_timeout = seconds(&d.args[0]).map_err(at)?,
                 "proxy_intercept_errors" => level.proxy_intercept_errors = flag(d).map_err(at)?,
                 "proxy_pass_request_headers" => level.proxy_pass_request_headers = flag(d).map_err(at)?,
@@ -1815,6 +1833,15 @@ impl Builder<'_> {
                     let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
                     if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
                 }
+                // Only checked: they tune how nginx closes timed-out connections and reads or writes
+                // files, not what a client gets.
+                "reset_timedout_connection" | "aio_write" => { flag(d).map_err(at)?; }
+                "aio" => match d.args[0].as_str() {
+                    "on" | "off" | "threads" | "threads=default" => {}
+                    // twinx has no thread_pool, so "default" is the only pool there is.
+                    a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
+                    _ => return Err(invalid()),
+                },
                 "sendfile" => level.sendfile = flag(d).map_err(at)?,
                 "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
@@ -3419,11 +3446,12 @@ mod tests {
 
     #[test]
     fn tuning() {
-        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; }";
+        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; }";
         assert!(build_text(ok).is_ok());
         for (conf, err) in [
             ("events { use kqueue; }", "invalid event type \"kqueue\" in t.conf:1"),
             ("events { use epoll; use epoll; }", "\"use\" directive is duplicate in t.conf:1"),
+            ("events { use poll; }", "invalid event type \"poll\" in t.conf:1"),
             ("events { multi_accept yes; }", "invalid value \"yes\" in \"multi_accept\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("worker_cpu_affinity 0102; events { }", "invalid character \"2\" in \"worker_cpu_affinity\" in t.conf:1"),
             ("worker_cpu_affinity auto 01 10; events { }", "invalid number of arguments in \"worker_cpu_affinity\" directive in t.conf:1"),
@@ -3431,6 +3459,9 @@ mod tests {
             ("events { } http { gzip_comp_level x; }", "\"gzip_comp_level\" directive invalid number in t.conf:1"),
             ("events { } http { gzip_buffers 0 8k; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
             ("events { } http { gzip_buffers 16 x; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
+            ("events { } http { aio sendfile; }", "\"aio\" directive invalid value in t.conf:1"),
+            ("events { } http { aio threads=nosuch; }", "unknown thread pool \"nosuch\" in t.conf:1"),
+            ("events { } http { aio_write yes; }", "invalid value \"yes\" in \"aio_write\" directive, it must be \"on\" or \"off\" in t.conf:1"),
         ] {
             assert_eq!(build_text(conf).err().as_deref(), Some(err), "{conf}");
         }
