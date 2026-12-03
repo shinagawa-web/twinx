@@ -10,7 +10,8 @@
 # of the answer with explain's "header" lines; the uri cases compare the URI a
 # recording server on port 8082 got with explain's "uri" line; the fastcgi
 # cases compare the params a FastCGI responder on port 8083 got with explain's
-# "fastcgi_param" lines. Both are
+# "fastcgi_param" lines; the if cases compare the upstream an if block proxies
+# through with explain's last "if" line. Both are
 # compared with what the case expects, in each column the case gives.
 # Checked against nginx 1.30.6.
 
@@ -34,7 +35,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my @columns = qw/server location headers uri proxy_headers fastcgi/;
+my @columns = qw/server location headers uri proxy_headers fastcgi if/;
 
 # each: a name, the port, the Host header, the URI, the expected value of
 # each column, and the http block's contents
@@ -2351,6 +2352,736 @@ END
         }
     }
 END
+	['if: $arg_x equal', '8080', 'a.example', '/eq/?x=1', {if => 'i1'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: $arg_x not equal', '8080', 'a.example', '/eq/?x=2', {if => 'none'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: $arg_x regex', '8080', 'a.example', '/re/?x=a12', {if => 'i2'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: $arg_x regex, no match', '8080', 'a.example', '/re/?x=b', {if => 'none'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: $http_host regex, case-insensitive', '8080', 'B.example', '/host/', {if => 'i3'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: $http_host regex, no match', '8080', 'a.example', '/host/', {if => 'none'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: $request_method, second of two', '8080', 'a.example', '/method/', {if => 'i5'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: first of two', '8080', 'a.example', '/two/?a=1', {if => 'i6'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: both of two, the last', '8080', 'a.example', '/two/?a=1&b=1', {if => 'i7'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
+	['if: none of two', '8080', 'a.example', '/two/?a=0', {if => 'none'},
+		<<'END'],
+    upstream none {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i1 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i2 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i3 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i4 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i5 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i6 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    upstream i7 {
+        server 127.0.0.1:%%PORT_8082%%;
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8080%%;
+        server_name a.example;
+        location /eq/ {
+            proxy_pass http://none;
+            if ($arg_x = 1) { # i1
+                proxy_pass http://i1;
+            }
+        }
+        location /re/ {
+            proxy_pass http://none;
+            if ($arg_x ~ ^a\d+$) { # i2
+                proxy_pass http://i2;
+            }
+        }
+        location /host/ {
+            proxy_pass http://none;
+            if ($http_host ~* ^b\.) { # i3
+                proxy_pass http://i3;
+            }
+        }
+        location /method/ {
+            proxy_pass http://none;
+            if ($request_method = POST) { # i4
+                proxy_pass http://i4;
+            }
+            if ($request_method = GET) { # i5
+                proxy_pass http://i5;
+            }
+        }
+        location /two/ {
+            proxy_pass http://none;
+            if ($arg_a) { # i6
+                proxy_pass http://i6;
+            }
+            if ($arg_b) { # i7
+                proxy_pass http://i7;
+            }
+        }
+    }
+    server {
+        listen 127.0.0.1:%%PORT_8082%%;
+        location / {
+            return 200 "H:$http_host";
+        }
+    }
+END
 );
 
 my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
@@ -2446,6 +3177,7 @@ EOF
 		uri => $body =~ m!^(/.*)$!s ? $1 : 'none',
 		proxy_headers => $body =~ /^(X-A=.*)$/s ? $1 : 'none',
 		fastcgi => $body =~ /^F:(.*)$/s ? $1 : 'none',
+		if => $body =~ /^H:(.*)$/s ? $1 : 'no answer',
 	);
 }
 
@@ -2525,6 +3257,7 @@ sub twinx_explain {
 			? ($1 =~ /^unevaluated\b/ ? 'unevaluated' : $1) : 'none';
 		$got{proxy_headers} = proxy_headers($out);
 		$got{fastcgi} = fastcgi_params($out);
+		$got{if} = if_taken($out, @lines);
 	}
 	return %got;
 }
@@ -2538,6 +3271,24 @@ sub fastcgi_params {
 	my @params = $out =~ /^fastcgi_param \S+ (.*)$/mg;
 	return 'unevaluated' if grep { /^unevaluated / } @params;
 	return join('|', sort map { s/: /=/r } @params);
+}
+
+# The tag on the line of the last "if" line, the level the request takes, or
+# "none"; the "upstream" line must name the upstream of that tag
+
+sub if_taken {
+	my ($out, @lines) = @_;
+	my @ifs = $out =~ /^if \S*:(\d+) (.*)$/mg;
+	return 'unevaluated' if grep { /^unevaluated / } @ifs;
+	my $taken = 'none';
+	if (@ifs) {
+		my $line = $lines[$ifs[-2] - 1] // '';
+		$taken = $line =~ /# (\w+)$/ ? $1 : "line $ifs[-2] has no tag";
+	}
+	my ($upstream) = $out =~ m!^upstream \S+ http://(\S+)$!m;
+	return "if $taken, upstream " . ($upstream // 'none')
+		unless ($upstream // '') eq $taken;
+	return $taken;
 }
 
 # The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the
