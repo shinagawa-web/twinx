@@ -46,14 +46,17 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     crate::h3::bind(config)?;
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map_or(crate::conf::LISTEN_BACKLOG, |b| b.1);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
-    let get = |addr| open.iter().find(|o| o.1 == addr).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr)), |o| o.0.try_clone());
+    let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or([None; 2], |b| b.1);
+    let get = |addr| open.iter().find(|o| o.1 == addr).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr)), |o| o.0.try_clone());
     addrs.into_iter().map(|addr| get(addr).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
 }
 
-fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool) -> std::io::Result<TcpListener> {
+fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2]) -> std::io::Result<TcpListener> {
     if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
     socket.set_reuse_address(true)?;
+    if let Some(n) = rcvbuf { socket.set_recv_buffer_size(n)?; }
+    if let Some(n) = sndbuf { socket.set_send_buffer_size(n)?; }
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
     socket.bind(&addr.into())?;
     socket.listen(backlog)?;
@@ -1033,10 +1036,36 @@ async fn finish(resp: &mut Response, (level, r): (&Level, &Request)) {
         let any = t.take(&mut rest.conn.stream, Some(rest.wait.unwrap_or_default())).await;
         resp.unknown_length |= any && rest.length.is_none();
     }
+    if resp.cut.is_none() && resp.proxied && rest.sizes.is_ok() && rest.slot.is_none() { hold(resp, (level, r), (&rest.url(), rest.length)); }
     if let Some(store) = rest.store.take().filter(|_| resp.cut.is_none()) { store.put(resp.body.clone()); }
     note(resp, &rest, read);
     if !why.is_empty() { log_at(level, r, "error", &why, &rest.url()); }
     rest.give_back(ended, resp.cut.is_none());
+}
+
+fn hold(resp: &mut Response, (level, r): (&Level, &Request), (url, length): (&str, Option<usize>)) {
+    let memory = level.proxy_buffers.0 * level.proxy_buffers.1;
+    if resp.body.len() <= memory || level.proxy_max_temp_file_size == 0 { return }
+    let mut spool = crate::spool::Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffers.1));
+    let end = memory + (spool.room() as usize).min(resp.body.len() - memory);
+    let failed = match spool.write(&resp.body[memory..end], 1) {
+        Ok(path) => {
+            if let Some(path) = path { log_at(level, r, "warn", &format!("an upstream response is buffered to a temporary file {} while reading upstream", path.display()), url); }
+            let (mut at, mut piece) = (memory, Vec::new());
+            loop {
+                if let Err(msg) = spool.read(&mut piece) { break Some(msg) }
+                if piece.is_empty() { break None }
+                resp.body[at..at + piece.len()].copy_from_slice(&piece);
+                at += piece.len();
+            }
+        }
+        Err(msg) => Some(msg),
+    };
+    if let Some(msg) = failed {
+        log_at(level, r, "crit", &format!("{msg} while reading upstream"), url);
+        resp.body.truncate(memory);
+        resp.cut = Some(Box::new(Cut { length, malformed: false, failed: None }));
+    }
 }
 
 fn note(resp: &mut Response, rest: &Rest, read: usize) {
@@ -4430,6 +4459,30 @@ pub(crate) mod tests {
     use std::thread;
 
     #[test]
+    fn bodies_held_whole_go_to_the_temporary_file_beyond_the_buffers() {
+        let dir = std::env::temp_dir().join(format!("twinx-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = request("GET / HTTP/1.1\n\n").1;
+        let body: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        let level = Level { proxy_buffers: (4, 1024), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: dir.join("t"), proxy_temp_levels: vec![1], ..Level::default() };
+        let mut resp = Response { body: body.clone(), proxied: true, ..Response::default() };
+        hold(&mut resp, (&level, &r), ("", None));
+        assert!(resp.body == body && resp.cut.is_none());
+        std::fs::write(dir.join("f"), "").unwrap();
+        let unwritable = Level { proxy_temp_path: dir.join("f"), ..level.clone() };
+        hold(&mut resp, (&unwritable, &r), ("", Some(100_000)));
+        assert!(resp.body == body[..4096] && resp.cut.as_ref().is_some_and(|c| c.length == Some(100_000)));
+        let mut small = Response { body: body[..4096].to_vec(), proxied: true, ..Response::default() };
+        hold(&mut small, (&unwritable, &r), ("", None));
+        assert!(small.cut.is_none() && small.body.len() == 4096);
+        let mut kept = Response { body: body.clone(), proxied: true, ..Response::default() };
+        hold(&mut kept, (&Level { proxy_max_temp_file_size: 0, ..unwritable }, &r), ("", None));
+        assert!(kept.cut.is_none() && kept.body == body);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn stored_files_are_moved_into_place_from_the_temporary_directory() {
         let dir = std::env::temp_dir().join(format!("twinx-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4543,11 +4596,13 @@ pub(crate) mod tests {
 
     #[test]
     fn listens_with_the_backlog() {
-        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true).unwrap();
+        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true, [None; 2]).unwrap();
         let addr = l.local_addr().unwrap();
         let _client = TcpStream::connect(addr).unwrap();
         assert_eq!(l.accept().unwrap().1.ip(), addr.ip());
-        assert!(listen(addr, 511, true).is_err());
+        assert!(listen(addr, 511, true, [None; 2]).is_err());
+        let sized = socket2::Socket::from(listen("127.0.0.1:0".parse().unwrap(), 511, true, [Some(16384), Some(32768)]).unwrap());
+        assert_eq!((sized.recv_buffer_size().unwrap(), sized.send_buffer_size().unwrap()), (32768, 65536));
     }
 
     #[test]
