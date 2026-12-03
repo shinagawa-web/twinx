@@ -16,7 +16,7 @@ It also prints nginx's warnings, such as a server name that two servers have on 
 
 ## Exit status
 
-The exit status is 0 when it reads to the end, notes and warnings or not, 1 when nginx would refuse the configuration or the file cannot be read, and 2 when it is not given one file.
+The exit status is 0 when it reads to the end, notes and warnings or not, 1 when nginx would refuse the configuration or the file cannot be read, and 2 when it is not given one file, after its usage line and `run "twinx check -h" for more` on standard error. `twinx check -h` (or `--help`) prints its usage and exits 0.
 
 ## How it is tested
 

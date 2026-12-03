@@ -158,8 +158,13 @@ pub struct Ask {
     pub headers: Vec<(String, String)>,
 }
 
+/// What `twinx explain` says when arguments are missing: the usage line and where the rest is.
+pub fn missing() -> String {
+    format!("{}\nrun \"twinx explain -h\" for more", USAGE.lines().next().unwrap_or_default())
+}
+
 pub fn ask(list: &[String]) -> Result<Ask, String> {
-    let [method, url, rest @ ..] = list else { return Err(USAGE.into()) };
+    let [method, url, rest @ ..] = list else { return Err(missing()) };
     let mut headers = Vec::new();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -172,7 +177,8 @@ pub fn ask(list: &[String]) -> Result<Ask, String> {
 
 /// Splits an http or https URL into its authority, host, port and target.
 fn url(u: &str) -> Result<(&str, &str, u16, String), String> {
-    let invalid = || format!("invalid URL \"{u}\"");
+    let example = if u.starts_with('/') { format!("http://example.com{u}") } else if !u.contains("://") { format!("http://{u}") } else { "http://example.com/".into() };
+    let invalid = || format!("invalid URL \"{u}\": give an absolute URL such as {example}");
     let (scheme, rest) = u.split_once("://").ok_or_else(invalid)?;
     let port = match scheme.to_ascii_lowercase().as_str() { "http" => 80, "https" => 443, _ => return Err(invalid()) };
     let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
@@ -495,11 +501,14 @@ mod tests {
     fn reads_the_command_line() {
         let list: Vec<String> = ["GET", "http://a/", "-H", "Host: b", "-H", "X-A:1"].map(String::from).to_vec();
         assert_eq!(ask(&list).unwrap(), Ask { method: "GET".into(), url: "http://a/".into(), headers: vec![("Host".into(), "b".into()), ("X-A".into(), "1".into())] });
-        assert!(ask(&["GET".to_string()]).is_err());
+        assert_eq!(ask(&["GET".to_string()]).unwrap_err(), missing());
+        assert_eq!(missing(), "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]\nrun \"twinx explain -h\" for more");
         assert!(ask(&["GET", "http://a/", "-X"].map(String::from)).is_err());
         assert_eq!(url("http://a.b:8080/x?y").unwrap(), ("a.b:8080", "a.b", 8080, "/x?y".to_string()));
         assert_eq!(url("https://[::1]?y").unwrap(), ("[::1]", "[::1]", 443, "/?y".to_string()));
-        assert!(url("ftp://a/").is_err());
+        assert_eq!(url("ftp://a/").unwrap_err(), "invalid URL \"ftp://a/\": give an absolute URL such as http://example.com/");
+        assert_eq!(url("/api/users").unwrap_err(), "invalid URL \"/api/users\": give an absolute URL such as http://example.com/api/users");
+        assert_eq!(url("a.b/x").unwrap_err(), "invalid URL \"a.b/x\": give an absolute URL such as http://a.b/x");
     }
 
     #[test]
