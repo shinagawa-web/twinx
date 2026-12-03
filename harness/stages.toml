@@ -251,9 +251,8 @@ files = [
   "http_disable_symlinks.t", "random_index.t", "range_flv.t", "referer.t",
   # mp4, which the image runs with ffmpeg since #734 (4)
   "mp4.t", "mp4_ssi.t", "mp4_start_key_frame.t", "range_mp4.t",
-  # group B extra tests (#736) (2)
-  "twinx_gzip_options.t",
-  "twinx_core_answers.t",
+  # group B extra tests (#736) (3)
+  "twinx_core_answers.t", "twinx_fastcgi_buffering.t", "twinx_gzip_options.t",
   # stream (85)
   "proxy_protocol_ipv6.t", "proxy_protocol_unix.t", "stream_access.t",
   "stream_access_log.t", "stream_access_log_escape.t",
