@@ -7779,6 +7779,22 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     #[test]
+    fn grpc_urls_with_variables() {
+        let (_, r) = request("GET /a?b HTTP/1.0\n\n");
+        let group = Arc::new(Upstream::new(Vec::new()));
+        let p = |url: &str| Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: Some(Template(vec![Part::Text(url.into())])), grpc: true, groups: [("u".to_string(), group.clone())].into(), implicit: Default::default() };
+        let to = |url: &str| upstream_uri(&p(url), &r, "").unwrap();
+        assert_eq!(to("grpc://u"), ("u".into(), "/a?b".into(), false));
+        assert_eq!(to("GRPCS://127.0.0.1:1"), ("127.0.0.1:1".into(), "/a?b".into(), true));
+        assert_eq!(to("127.0.0.1:2"), ("127.0.0.1:2".into(), "/a?b".into(), false));
+        assert_eq!(to("grpc://unix:/s.sock").0, "unix:/s.sock");
+        let ssl = Proxy { ssl: true, ..p("grpcs://127.0.0.2") };
+        let (host, uri, _) = upstream_uri(&ssl, &r, "").unwrap();
+        assert_eq!(block_on(resolved(&host, uri, &ssl, &Level::default())).unwrap().2.peers[0].addr.to_string(), "127.0.0.2:443");
+        assert_eq!(block_on(resolved("u", "/".into(), &p("u"), &Level::default())).unwrap().0, "u");
+    }
+
+    #[test]
     fn keeps_large_bodies_in_files() {
         let dir = std::env::temp_dir().join(format!("twinx-body-{}", std::process::id()));
         let level = Level { body_buffer: 4, body_temp_path: dir, ..Level::default() };
