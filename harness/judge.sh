@@ -24,7 +24,8 @@
 # DURATIONS, if set, names earlier results of main whose seconds order the pr
 # phase's files, longest first; without them the files keep their order.
 # The verdict phase takes BRANCH, PR_HEAD and BASE, and BASELINE_COMMIT, the main
-# commit main's results were measured on, when it is not BASE.
+# commit main's results were measured on, when it is not BASE. The pr phase ends with
+# the verdict phase unless VERDICT_STEP is set, by a workflow that runs it as a step.
 set -euo pipefail
 export NGINX_TESTS_JOBS=12  # run_tests.py's --jobs: the files mostly sleep, so more than the 4 vCPU (#579)
 
@@ -249,6 +250,14 @@ pr() {
     echo "judge: the llvm export of nginx-tests' coverage failed; no coverage measured" >&2
   fi
   printf 'build=%s\ntest=%s\n' "$build" "$test" > "$OUT/pr-status"
+  # judge.yml runs verdict in a step of its own and says so with VERDICT_STEP. A
+  # workflow without that step, such as a re-run of a run from before #614 (a re-run
+  # takes its run's workflow but main's harness), would end here green with no
+  # verdict (#634): give the verdict here, so that the step fails unless it passes.
+  # (In an if's body, not after ||, so that set -e holds inside verdict.)
+  if [ -z "${VERDICT_STEP:-}" ]; then
+    verdict
+  fi
 }
 
 verdict() {

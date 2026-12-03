@@ -115,6 +115,8 @@ jobs:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-hit == 'true' && format('{0}/deps', runner.temp) || '' }}
           DURATIONS: ${{ steps.durations.outputs.path }}
+          # The verdict is the step "Judge the pull request"; without this, pr gives it.
+          VERDICT_STEP: 'true'
         run: '"$RUNNER_TEMP/harness/judge.sh" pr'
 
       # baseline.yml started on BASE when it was pushed, before this run; it takes
@@ -147,6 +149,19 @@ jobs:
           BASE: ${{ steps.base.outputs.sha }}
           BASELINE_COMMIT: ${{ steps.wait.outputs.commit }}
         run: '"$RUNNER_TEMP/harness/judge.sh" verdict'
+
+      # This job is the required check, so it is green only with a verdict that says
+      # pass. A failed verdict has already failed the step above; this catches a run
+      # that ends without one, as a re-run with another workflow did (#634).
+      - name: Require a verdict that passes
+        run: |
+          python3 -I -c '
+          import json, sys
+          try:
+              passed = json.load(open(sys.argv[1])).get("passed") is True
+          except (OSError, ValueError, AttributeError) as e:
+              sys.exit(f"judge: no verdict ({e})")
+          sys.exit(0 if passed else "judge: the verdict does not pass")' "$JUDGE_DIR/out/verdict.json"
 
       - name: Summary
         if: always()
