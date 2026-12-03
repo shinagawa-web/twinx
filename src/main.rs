@@ -22,6 +22,7 @@ mod lua_directives;
 // Only the names are read so far, not the contexts and arguments.
 #[allow(dead_code)]
 mod nginx_directives;
+mod ofc;
 #[allow(dead_code)]
 mod nginx_variables;
 mod ocsp;

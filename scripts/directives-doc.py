@@ -132,15 +132,6 @@ NOOPS = [
      " sessions in the `ssl_session_cache` zone, or in memory when there is none, and its TLS 1.3"
      " tickets only name the kept session, even with `ssl_session_tickets on`; the client resumes"
      " either way."),
-    ("open_file_cache off",
-     "the default. Any other value is refused as not implemented by twinx: within"
-     " `open_file_cache_valid`, nginx serves a file changed, replaced or deleted on disk as it was"
-     " (body, Content-Length, Last-Modified, ETag), and with `open_file_cache_errors on` still answers"
-     " 404 for a file created since, where twinx opens the file each time. twinx checks the parameters"
-     " as nginx does."),
-    ("open_file_cache_valid` / `open_file_cache_min_uses` / `open_file_cache_errors",
-     "only tune the cache of `open_file_cache`, which twinx takes only off; with the cache off nginx"
-     " answers as without them. twinx checks the values as nginx does."),
     ("uninitialized_variable_warn",
      "only decides whether nginx warns in its error log of a variable used before it is set; twinx never"
      " writes that warning, as nginx with `off`, and the response is the same. twinx checks the value as"

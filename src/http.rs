@@ -2513,7 +2513,12 @@ fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str)
 
 fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     // Without waiting for the other end of a named pipe.
-    let open = |p: &std::path::Path| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m)));
+    let plain = |p: &std::path::Path| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m)));
+    // With open_file_cache, the file as the cache has it: its size is the length served.
+    let open = |p: &std::path::Path| match &level.open_file_cache {
+        None => plain(p),
+        Some(cache) => cache.open(p, level.open_file_cache_use, crate::clock::seconds() as u64, plain),
+    };
     let gz = level.gzip_static.filter(|_| r.method != "POST").and_then(|always| {
         let path = path.with_added_extension("gz");
         open(&path).ok().filter(|f| f.1.is_file()).map(|open| (always, open, path))
