@@ -351,9 +351,10 @@ impl Rotated {
 }
 
 /// Servers with other certificates or client CAs keep their sessions apart in a zone or ticket keys they share.
-fn context(keys: &[Arc<rustls::sign::CertifiedKey>], cas: &[DistinguishedName]) -> [u8; 32] {
+fn context(keys: &[Arc<rustls::sign::CertifiedKey>], names: &[&Path], cas: &[DistinguishedName]) -> [u8; 32] {
     let mut c = ring::digest::Context::new(&ring::digest::SHA256);
     keys.iter().flat_map(|k| &k.cert).for_each(|d| c.update(d));
+    names.iter().for_each(|n| c.update(n.as_os_str().as_encoded_bytes()));
     cas.iter().for_each(|n| c.update(n.as_ref()));
     c.finish().as_ref().try_into().unwrap_or_default()
 }
@@ -635,7 +636,8 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let builder = if options.verify { builder.with_client_cert_verifier(Arc::new(AnyClient(provider().signature_verification_algorithms, cas.clone()))) } else { builder.with_no_client_auth() };
     let mut fixed = Fixed::new(fixed);
     if let Some(stapling) = &options.stapling { fixed.1 = fixed.0.iter().map(|k| Staple::new(k, stapling, &trusted)).collect::<Result<_, _>>()?; }
-    let context = context(&fixed.0, &cas);
+    let names: Vec<&Path> = files.iter().filter(|_| named.is_some()).map(|(c, _)| *c).collect();
+    let context = context(&fixed.0, &names, &cas);
     let mut config = builder.with_cert_resolver(Arc::new(fixed));
     config.ignore_client_order = options.prefer;
     config.cert_compressors = if options.compress { vec![rustls::compress::ZLIB_COMPRESSOR] } else { Vec::new() };
@@ -1315,8 +1317,11 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(*was.lock().unwrap(), None);
         assert_eq!([b"\x02".to_vec(), b"\x01\x05a".to_vec(), Vec::new()].map(|v| renamed(None).rename(v)), [None, None, None]);
         let cas = |n: &[u8]| vec![DistinguishedName::from(n.to_vec())];
-        assert_eq!(context(&[], &cas(b"a")), context(&[], &cas(b"a")));
-        assert_ne!(context(&[], &cas(b"a")), context(&[], &cas(b"b")));
+        assert_eq!(context(&[], &[], &cas(b"a")), context(&[], &[], &cas(b"a")));
+        assert_ne!(context(&[], &[], &cas(b"a")), context(&[], &[], &cas(b"b")));
+        let (one, two) = (Path::new("$one.crt"), Path::new("$two.crt"));
+        assert_eq!(context(&[], &[one], &[]), context(&[], &[one], &[]));
+        assert_ne!(context(&[], &[one], &[]), context(&[], &[two], &[]));
     }
 
     #[test]
