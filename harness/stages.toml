@@ -232,12 +232,17 @@ files = [
   "upstream_sticky_learn_header.t", "upstream_sticky_next.t",
   "upstream_sticky_resolve.t", "upstream_sticky_route.t", "upstream_zone.t",
   "upstream_zone_ssl.t",
-  # grpc (5)
-  "grpc.t", "grpc_next_upstream.t", "grpc_pass.t", "grpc_ssl.t",
-  "proxy_ssl_conf_command.t",
-  # fastcgi, proxy, memcached and uwsgi leftovers (3)
-  "memcached_fake_extra.t", "uwsgi_ssl_certificate.t",
-  "uwsgi_ssl_certificate_vars.t",
+  # grpc (7)
+  "grpc.t", "grpc_early_hints.t", "grpc_next_upstream.t", "grpc_pass.t",
+  "grpc_ssl.t", "grpc_trailers.t", "proxy_ssl_conf_command.t",
+  # fastcgi, proxy, memcached, scgi and uwsgi leftovers (19)
+  "gunzip_memcached.t", "memcached.t", "memcached_fake_extra.t",
+  "memcached_keepalive.t", "memcached_keepalive_stale.t", "scgi.t",
+  "scgi_body.t", "scgi_cache.t", "scgi_extra_data.t", "scgi_gzip.t",
+  "scgi_merge_params.t", "scgi_request_buffering.t",
+  "upstream_hash_memcached.t", "uwsgi.t", "uwsgi_body.t", "uwsgi_ssl.t",
+  "uwsgi_ssl_certificate.t", "uwsgi_ssl_certificate_vars.t",
+  "uwsgi_ssl_verify.t",
   # referer, random_index, flv and disable_symlinks (4)
   "http_disable_symlinks.t", "random_index.t", "range_flv.t", "referer.t",
 ]
