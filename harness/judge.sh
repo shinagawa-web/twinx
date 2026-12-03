@@ -26,8 +26,54 @@ IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests
 # on every core; on this line, since the dependencies' cache key hashes it.
 RUSTFLAGS_COVERAGE="-C instrument-coverage -C llvm-args=-runtime-counter-relocation -C codegen-units=16"
 OUT="$JUDGE_DIR/out"
+# llvm-profdata and llvm-cov, installed once per run by install_llvm_tools.
+LLVM_TOOLS="$JUDGE_DIR/llvm-tools"
 mkdir -p "$OUT" "$JUDGE_DIR/cargo"
 cd "$TWINX_REPO"
+
+# Run a command in the background, its output in $JUDGE_DIR/<name>.log, so that pulls
+# and installs overlap the build; await_job <name> waits for it and ends the run if it failed.
+declare -A job_pids
+start_job() {
+  local name=$1
+  shift
+  "$@" > "$JUDGE_DIR/$name.log" 2>&1 &
+  job_pids[$name]=$!
+}
+await_job() {
+  local status=0
+  wait "${job_pids[$1]}" || status=$?
+  if [ "$status" -ne 0 ]; then
+    cat "$JUDGE_DIR/$1.log" >&2
+    echo "judge: $1 failed ($status)" >&2
+    exit 1
+  fi
+}
+
+# Pull the rust image, and make the nginx-tests images of the targets given ready
+# as run_tests.py would (it then finds them here).
+start_pulls() {
+  start_job rust-image docker pull -q "$IMAGE"
+  start_job tests-image python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import run_tests
+for target in sys.argv[2:]: run_tests.build_image(target)" "$HARNESS" "$@"
+}
+
+# Install llvm-tools-preview once, and keep llvm-profdata and llvm-cov in $LLVM_TOOLS;
+# the coverage containers mount them where rustup puts them, in place of installing them again.
+install_llvm_tools() {
+  rm -rf "$LLVM_TOOLS" && mkdir -p "$LLVM_TOOLS" && chmod 0777 "$LLVM_TOOLS"
+  docker run --rm --cap-drop ALL --security-opt no-new-privileges -v "$LLVM_TOOLS:/llvm-tools" "$IMAGE" sh -c '
+    rustup component add llvm-tools-preview >/dev/null || exit 1
+    bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
+    cp "$bin/llvm-profdata" "$bin/llvm-cov" /llvm-tools/ && echo "$bin"' > "$JUDGE_DIR/llvm-tools-bin"
+}
+
+# Wait for install_llvm_tools; then llvm_mount has the docker run options that give a
+# container its tools.
+await_llvm_tools() {
+  await_job llvm-tools
+  llvm_mount=(-v "$LLVM_TOOLS:$(cat "$JUDGE_DIR/llvm-tools-bin"):ro")
+}
 
 # Run a cargo command in the tree at $1, as this user, with the network only if $2 is "net".
 cargo_in() {
@@ -60,9 +106,8 @@ for line in sys.stdin:
     if m.get("reason") == "compiler-artifact" and m.get("executable") and m.get("profile", {}).get("test"):
         print(m["executable"])')
   if ls "$profiles"/*.profraw >/dev/null 2>&1 && [ ${#objects[@]} -gt 0 ]; then
-    docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+    docker run --rm --cap-drop ALL --security-opt no-new-privileges "${llvm_mount[@]}" \
       -v "$tree:$tree:ro" -v "$profiles:/profiles:ro" "$IMAGE" sh -c '
-        rustup component add llvm-tools-preview >/dev/null 2>&1
         bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
         "$bin/llvm-profdata" merge -sparse /profiles/*.profraw -o /tmp/merged.profdata
         first=$1; shift
@@ -103,11 +148,16 @@ build() {
 
 baseline() {
   local tree="$JUDGE_DIR/main" binary="$JUDGE_DIR/main-twinx"
+  start_pulls nginx twinx
   rm -rf "$tree" && mkdir -p "$tree"
   git archive HEAD | tar -x -C "$tree"
+  await_job rust-image
+  start_job llvm-tools install_llvm_tools
   if [ -f "$tree/Cargo.toml" ]; then
     build "$tree" "$RUSTFLAGS_COVERAGE" "$binary" || true
   fi
+  await_job tests-image
+  await_llvm_tools
   python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
   # Nothing reads these profiles: main is built and run as a pull request is.
   local profiles="$JUDGE_DIR/main-profiles" status=0
@@ -128,6 +178,7 @@ fail_merge() {
 }
 
 pr() {
+  start_pulls twinx
   git config user.name "twinx-judge"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
   if [ -n "${PR_REF:-}" ]; then
@@ -149,6 +200,8 @@ pr() {
     mv -T "$DEPS/target" "$tree/target" || true
     mv -T "$DEPS/cargo/registry" "$JUDGE_DIR/cargo/registry" || true
   fi
+  await_job rust-image
+  start_job llvm-tools install_llvm_tools
   if [ -f "$tree/Cargo.toml" ]; then
     if build "$tree" "$RUSTFLAGS_COVERAGE" "$binary"; then
       build=success
@@ -159,6 +212,8 @@ pr() {
 
   local profiles="$JUDGE_DIR/profiles"
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
+  await_job tests-image
+  await_llvm_tools
   [ "$build" != success ] || start_unit_tests "$tree" "$OUT/unit.json"
   # --durations: longest first, by the seconds each file took against main.
   python3 "$HARNESS/run_tests.py" --profiles "$profiles" \
@@ -169,9 +224,8 @@ pr() {
 
   local lcov=()
   if ls "$profiles"/*.profraw >/dev/null 2>&1 && [ -x "$binary" ]; then
-    docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+    docker run --rm --cap-drop ALL --security-opt no-new-privileges "${llvm_mount[@]}" \
       -v "$binary:$binary:ro" -v "$profiles:/profiles:ro" "$IMAGE" sh -c '
-        rustup component add llvm-tools-preview >/dev/null 2>&1
         bin=$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n "s/^host: //p")/bin
         "$bin/llvm-profdata" merge -sparse /profiles/*.profraw -o /tmp/merged.profdata
         "$bin/llvm-cov" export "$0" -instr-profile=/tmp/merged.profdata -format=lcov \
