@@ -773,18 +773,17 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
             if !nginx_takes(name, d.args.len()) {
                 return Err(format!("invalid number of arguments in \"{name}\" directive in {}", d.at));
             }
-            let note = if nginx_has(name) {
-                format!("\"{name}\" is not implemented by twinx")
-            } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
-                format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
-            } else {
-                format!("unknown directive \"{name}\", perhaps from a third-party module")
-            };
-            crate::config::note(&d.at, note);
+            crate::config::note(&d.at, unimplemented(name));
             // A variable it defines is known, with its value unknown, as in nginx it is defined.
             if let Some(var) = defined_variable(d) {
                 crate::vars::add_user(var);
                 crate::config::note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
+            }
+            // What is inside a block twinx does not read, as stream and mail, is still refused
+            // where nginx refuses it, and noted.
+            // Only a block nginx reads directives in: one from a third-party module may hold data.
+            if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
+                check_unread(inner, Some(inner_ctx))?;
             }
             continue;
         }
@@ -793,6 +792,40 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
     Ok(out)
+}
+
+/// The note for a directive twinx leaves out: as not implemented if nginx has it, as Lua if
+/// lua-nginx-module has it (LUA_DIRECTIVES), and as unknown otherwise.
+fn unimplemented(name: &str) -> String {
+    if nginx_has(name) {
+        format!("\"{name}\" is not implemented by twinx")
+    } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
+        format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
+    } else {
+        format!("unknown directive \"{name}\", perhaps from a third-party module")
+    }
+}
+
+/// Reads, for checking and explaining, a block that twinx leaves out as a whole, as stream and
+/// mail: each directive in it is refused where nginx does not allow it or by its argument count,
+/// as nginx refuses it, and is noted, whether or not twinx has one of that name in http. Only the
+/// blocks nginx reads directives in are looked into, not the entries of a data block. `ctx` is
+/// where `block` is, if nginx reads directives there.
+fn check_unread(block: &[Directive], ctx: Option<Context>) -> Result<(), String> {
+    for d in block {
+        let name = &d.name;
+        if ctx.is_some_and(|c| !nginx_allows(name, c)) {
+            return Err(format!("\"{name}\" directive is not allowed here in {}", d.at));
+        }
+        if !nginx_takes(name, d.args.len()) {
+            return Err(format!("invalid number of arguments in \"{name}\" directive in {}", d.at));
+        }
+        crate::config::note(&d.at, unimplemented(name));
+        if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
+            check_unread(inner, Some(inner_ctx))?;
+        }
+    }
+    Ok(())
 }
 
 /// Where the directives in the block of `name` are, for a block at `ctx`, as nginx 1.30.6 sets
@@ -3387,6 +3420,8 @@ mod tests {
             "t.conf:2: the value of $b (\"perl_set\") is not known",
             "t.conf:6: \"gzip_proxied\" is not implemented by twinx",
             "t.conf:11: \"stream\" is not implemented by twinx",
+            "t.conf:11: \"server\" is not implemented by twinx",
+            "t.conf:11: \"listen\" is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
@@ -3414,12 +3449,42 @@ mod tests {
         let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_types text/x;\nserver {\nlocation / {\ngzip_proxied any;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:4: \"ssi_types\" is not implemented by twinx", "t.conf:7: \"gzip_proxied\" is not implemented by twinx"]);
-        // What is inside a skipped block is not looked at yet.
+        // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { server { listen 1; proxy_timeout 1s; } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:1: \"stream\" is not implemented by twinx"]);
+        assert_eq!(notes, ["stream", "server", "listen", "proxy_timeout"].map(|n| format!("t.conf:1: \"{n}\" is not implemented by twinx")));
         // Serving is unchanged: it stops at the directive as unknown.
         assert_eq!(build_text("gzip_proxied any;").unwrap_err(), "unknown directive \"gzip_proxied\" in t.conf:1");
+    }
+
+    #[test]
+    fn analysis_reads_stream_and_mail_with_the_table() {
+        // As nginx 1.30.6 refuses each, though twinx serves neither.
+        let refused = |text: &str| analyzed(text).0.unwrap_err();
+        let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
+        let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
+        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\ngzip_proxied any;\n}\n}"), not_allowed("gzip_proxied", 5));
+        assert_eq!(refused("events { }\nstream {\ngzip_proxied any;\n}"), not_allowed("gzip_proxied", 3));
+        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"), invalid("proxy_timeout", 5));
+        assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
+        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\ngzip_proxied any;\n}\n}"), not_allowed("gzip_proxied", 5));
+        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
+        // A stream directive in http is refused there too.
+        assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
+        // Each directive is noted as not implemented, the entries of a data block are not read,
+        // and what comes after is read to the end.
+        let text = "events { }\nstream {\nmap $remote_addr $m { default gzip_proxied; }\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
+        let (built, notes) = analyzed(text);
+        assert_eq!(built.unwrap().servers.len(), 1);
+        let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" is not implemented by twinx");
+        assert_eq!(notes, [
+            noted("stream", 2), noted("map", 3), noted("server", 4), noted("listen", 5), noted("proxy_pass", 6),
+            noted("mail", 9), noted("auth_http", 10), noted("server", 11), noted("listen", 12), noted("protocol", 13),
+        ]);
+        // One nginx does not have is noted as unknown, as in http.
+        let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
     }
 
     #[test]
