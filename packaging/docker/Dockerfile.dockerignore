@@ -1,4 +1,5 @@
 *
 !conf/mime.types
+!conf/fastcgi_params
 !dist/twinx-*-linux-gnu
 !packaging/docker/
