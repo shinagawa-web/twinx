@@ -3327,8 +3327,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some(e) = stale.clone().filter(|e| matches!(refresh, Some(None)) && updating(e)) { noted("UPDATING"); return hit(e) }
     if let Some(e) = stale.clone().filter(|e| level.proxy_cache_background_update && !r.shared.updater && updating(e)) {
         noted("STALE");
-        let (p, level, mut update, prefix) = (p.clone(), level.clone(), r.clone(), prefix.to_string());
-        update.shared = Arc::new(crate::vars::Shared { number: r.shared.number, updater: true, ..Default::default() });
+        let (p, level, update, prefix) = (p.clone(), level.clone(), updater(r), prefix.to_string());
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
         let (zone, key) = (cache.cloned(), key.clone());
         *r.shared.background.lock().unwrap() = Some(tokio::task::spawn_local(async move {
@@ -3554,6 +3553,11 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         allow_ranges(&mut resp, true, true);
     }
     resp
+}
+
+fn updater(r: &Request) -> Request {
+    let shared = crate::vars::Shared { number: r.shared.number, updater: true, vars: r.shared.vars.lock().unwrap().clone().into(), ..Default::default() };
+    Request { shared: Arc::new(shared), ..r.clone() }
 }
 
 fn location_headers(r: &Request, level: &Level, resp: &mut Response) {
@@ -4392,6 +4396,18 @@ pub(crate) mod tests {
         let mut to = Cow::Borrowed(&r);
         realip(&untrusted, &mut to);
         assert!(matches!(to, Cow::Borrowed(_)) && to.shared.realip.get().is_none());
+    }
+
+    #[test]
+    fn a_background_update_keeps_the_captures_and_variables() {
+        let r = crate::vars::tests::request();
+        let re = regex::Regex::new("/(reg)(?P<name>exp)").unwrap();
+        r.set_captures(&re, &re.captures("/regexp.html").unwrap());
+        r.set_var("v", "1".to_string());
+        let u = updater(&r);
+        assert!(u.shared.updater && !Arc::ptr_eq(&u.shared, &r.shared));
+        let vars = u.shared.vars.lock().unwrap().clone();
+        for (n, v) in [("1", "reg"), ("name", "exp"), ("v", "1")] { assert!(vars.contains(&(n.to_string(), v.to_string())), "{n}"); }
     }
 
     /// What tests run under that count in BUSY: meanwhile nothing is shutting down.
