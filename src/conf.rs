@@ -724,6 +724,8 @@ fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.conflicts = conflicting_names(block, &config.servers);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
+                // Not an error or a warning of nginx: only "twinx check" says it.
+                if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
             }
             _ => {}
         }
@@ -1954,6 +1956,102 @@ fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
+/// The regexes that always match a URI, as each one starts with "/".
+const CATCH_ALL: [&str; 13] = ["", ".", "/", "^", "^/", ".*", "^.*", ".*$", "^.*$", "(.*)", "^(.*)$", "^/.*", "^/(.*)"];
+
+/// Finds where nginx's order of picking a location surprises: a regex location that answers a
+/// URI under a prefix location without `^~` (the first regex that matches wins over the longest
+/// prefix), and a regex location that an earlier one always answers before it. Only the locations
+/// at a server's own level are compared, and a prefix with nested locations or `location /` is
+/// left out. Each warning on a prefix names a URI checked against the real regexes.
+fn location_order(block: &[Directive]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for server in block.iter().filter(|d| d.name == "server") {
+        let locations: Vec<(&Directive, Match, String)> = server.block.iter().flatten().filter(|d| d.name == "location")
+            .filter_map(|d| location(&d.args).ok().map(|(kind, path)| (d, kind, path))).collect();
+        let regexes: Vec<(&Directive, &regex::bytes::Regex, &String)> = locations.iter()
+            .filter_map(|(d, kind, path)| if let Match::Regex(re) = kind { Some((*d, re, path)) } else { None }).collect();
+        let name = |d: &Directive| d.args.join(" ");
+        for (i, (b, _, path)) in regexes.iter().enumerate() {
+            let caseless = b.args[0] == "~*";
+            let earlier = regexes[..i].iter().find(|(a, _, p)| CATCH_ALL.contains(&p.as_str()) || *p == *path && (a.args[0] == "~*" || !caseless));
+            if let Some((a, _, p)) = earlier {
+                let what = if CATCH_ALL.contains(&p.as_str()) { "every URI" } else { "every URI it matches" };
+                out.push((b.at.clone(), format!("location \"{}\" is never used: location \"{}\" of {} before it matches {what}", name(b), name(a), a.at)));
+            }
+        }
+        for (d, kind, path) in &locations {
+            if !matches!(kind, Match::Prefix) || path == "/" || d.block.iter().flatten().any(|d| d.name == "location") { continue }
+            let longest = |uri: &str| locations.iter().filter(|(_, k, p)| matches!(k, Match::Prefix | Match::NoRegex) && uri.starts_with(p.as_str())).map(|(_, _, p)| p.len()).max();
+            let exact = |uri: &str| locations.iter().any(|(_, k, p)| matches!(k, Match::Exact) && p == uri);
+            let found = regexes.iter().find_map(|(_, _, p)| {
+                let s = regex_sample(p);
+                [format!("{path}a{s}"), format!("{path}{s}"), s.clone(), path.clone()].into_iter().find(|u| {
+                    u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c))
+                        && longest(u) == Some(path.len()) && !exact(u) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes()))
+                })
+            });
+            if let Some(uri) = found {
+                let (r, _, _) = regexes.iter().find(|(_, re, _)| re.is_match(uri.as_bytes())).unwrap();
+                out.push((d.at.clone(), format!("location \"{}\" of {} answers \"{uri}\" instead of location \"{path}\": nginx tries the regexes before a prefix without \"^~\"", name(r), r.at)));
+            }
+        }
+    }
+    out
+}
+
+/// A string that a regex is likely to match, taking the first branch of each alternation and
+/// each repeated item once. It is a guess: the caller checks it against the regex.
+fn regex_sample(p: &str) -> String {
+    let (mut out, mut chars, mut skip, mut depth) = (String::new(), p.chars().peekable(), 0usize, 0usize);
+    while let Some(c) = chars.next() {
+        if skip > 0 {
+            match c {
+                '\\' => { chars.next(); }
+                '(' => skip += 1,
+                ')' => { skip -= 1; if skip == 0 { depth -= 1 } }
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '^' | '$' | '*' | '+' | '?' => {}
+            '{' => { for c in chars.by_ref() { if c == '}' { break } } }
+            '(' => {
+                depth += 1;
+                if chars.peek() == Some(&'?') {
+                    chars.next();
+                    if let Some('<' | 'P' | '\'') = chars.next() { for c in chars.by_ref() { if c == '>' || c == '\'' { break } } }
+                }
+            }
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth > 0 => skip = 1,
+            '|' => break,
+            '.' => out.push('a'),
+            '[' => {
+                let mut first = None;
+                if chars.peek() == Some(&'^') { chars.next(); first = Some('a') }
+                let mut start = true;
+                while let Some(c) = chars.next() {
+                    if c == ']' && !start { break }
+                    start = false;
+                    let c = if c == '\\' { chars.next().unwrap_or('a') } else { c };
+                    first.get_or_insert(c);
+                }
+                out.push(first.unwrap_or('a'));
+            }
+            '\\' => match chars.next() {
+                Some('d') => out.push('0'),
+                Some('w') => out.push('a'),
+                Some('s' | 'b' | 'B' | 'A' | 'z' | 'Z') | None => {}
+                Some(c) => out.push(c),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -2617,6 +2715,32 @@ mod tests {
             "location /api/ { proxy_pass http://b/v1$request_uri; }", "location /api/ { rewrite ^ /x break; proxy_pass http://b/v1; }"] {
             assert!(found(text).is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn location_order_traps() {
+        let warned = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+        let at = |line: u32| format!("t.conf:{line}");
+        assert_eq!(warned("location /static/ { }\nlocation ~ \\.(js|css)$ { }"),
+            [(at(2), "location \"~ \\.(js|css)$\" of t.conf:3 answers \"/static/a.js\" instead of location \"/static/\": nginx tries the regexes before a prefix without \"^~\"".to_string())]);
+        assert!(warned("location ~ ^/api/v2 { }\nlocation /api/ { }")[0].1.contains(" answers \"/api/v2\" "));
+        assert_eq!(warned("location ~* \\.png$ { }\nlocation /images/ { }").len(), 1);
+        assert_eq!(warned("location ~ \\.php$ { }\nlocation ~ \\.php$ { }"),
+            [(at(3), "location \"~ \\.php$\" is never used: location \"~ \\.php$\" of t.conf:2 before it matches every URI it matches".to_string())]);
+        assert_eq!(warned("location ~ . { }\nlocation ~ \\.js$ { }"),
+            [(at(3), "location \"~ \\.js$\" is never used: location \"~ .\" of t.conf:2 before it matches every URI".to_string())]);
+        assert_eq!(warned("location ~* \\.JPG$ { }\nlocation ~ \\.JPG$ { }").len(), 1);
+        // ^~, an unrelated regex, a longer ^~ prefix, location /, nested locations, ~ before ~*
+        assert!(warned("location ^~ /static/ { }\nlocation ~ \\.js$ { }").is_empty());
+        assert!(warned("location /static/ { }\nlocation ~ ^/api/ { }").is_empty());
+        assert!(warned("location /static/ { }\nlocation ^~ /static/a { }\nlocation ~ ^/static/a { }").is_empty());
+        assert!(warned("location / { }\nlocation ~ \\.php$ { }").is_empty());
+        assert!(warned("location /a/ { location ~ \\.js$ { } }\nlocation ~ \\.css$ { }").is_empty());
+        assert!(warned("location ~ \\.JPG$ { }\nlocation ~* \\.JPG$ { }").is_empty());
+        assert!(warned("location ~ \\.js$ { }\nlocation ~ \\.css$ { }").is_empty());
+        assert_eq!(regex_sample("^/(?<x>a|b)[0-9]+\\.(js|css)$"), "/a0.js");
+        // only "twinx check" says it
+        assert!(build_text("http { server { location /s/ { } location ~ \\.js$ { } } }").unwrap().conflicts.is_empty());
     }
 
     #[test]
