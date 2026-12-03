@@ -11,7 +11,8 @@
 # right.
 #
 # To add a setup, push one more entry onto @setups: its name, its conf.d
-# server (listening on 127.0.0.1:%%PORT_8080%%, the setup's files under
+# server (listening on 127.0.0.1:%%PORT_8080%%, and for TLS on
+# 127.0.0.1:%%PORT_8443%% with %%TESTDIR%%/localhost.crt, the setup's files under
 # %%TESTDIR%%/<name>/), its files, and a sub giving its requests. Each setup
 # runs on its own, with a fresh start of the server.
 # Checked against nginx 1.30.6.
@@ -27,23 +28,27 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use IO::Select;
 use IO::Socket::INET;
+use MIME::Base64 qw/encode_base64/;
 use POSIX ();
 
 use lib 'lib';
 use Test::Nginx;
+use Test::Nginx::HTTP2;
 
 ###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http rewrite proxy map fastcgi gzip/);
+my $t = Test::Nginx->new()
+	->has(qw/http rewrite proxy map fastcgi gzip auth_basic http_ssl http_v2/)
+	->has_daemon('openssl');
 my $d = $t->testdir();
 
 # the headers compared on every answer
 my @compared = qw/Content-Type Content-Length Location Last-Modified ETag
 	Accept-Ranges Connection Upgrade Sec-WebSocket-Accept Expires Cache-Control
-	Content-Encoding Vary/;
+	Content-Encoding Vary WWW-Authenticate/;
 
 # the official image's index.html and 50x.html
 my $welcome = <<'END';
@@ -77,8 +82,9 @@ END
 # the time), and the body ("page" gives the body nginx generates for a
 # status, with the server's own name in it); and, if needed, how to send it
 # and read it: { body => the request body }, { websocket => a message sent
-# after the upgrade } or { gunzip => 1 } to compare the body unchunked and
-# uncompressed. A
+# after the upgrade }, { gunzip => 1 } to compare the body unchunked and
+# uncompressed, { tls => the TLS version } to send it over TLS to port 8443,
+# or { h2 => 1 } to send it as HTTP/2 over TLS to port 8443. A
 # setup with "daemon" set runs that daemon on port 8081: the recording
 # upstream or the FastCGI responder; what it received is in its answers'
 # bodies, so they compare it too.
@@ -300,6 +306,116 @@ END
 			);
 		},
 	},
+	# basic auth on an admin path in front of an app, the users' passwords
+	# in each scheme htpasswd writes: SHA-1, Apache MD5 and crypt; the
+	# recording upstream on port 8081 stands for the app
+	{
+		name => 'auth',
+		daemon => \&app_daemon,
+		conf => <<'END',
+upstream app {
+    server 127.0.0.1:%%PORT_8081%%;
+}
+
+server {
+    listen       127.0.0.1:%%PORT_8080%%;
+    server_name  localhost;
+    root         %%TESTDIR%%/auth/html;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location /admin/ {
+        auth_basic           "Restricted";
+        auth_basic_user_file %%TESTDIR%%/auth/.htpasswd;
+        proxy_pass http://app/;
+    }
+}
+END
+		files => {
+			'html/index.html' => $welcome,
+			# htpasswd -s, -m and -d; each password is "secret"
+			'.htpasswd' => "sha:{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=\n"
+				. "apr:\$apr1\$Twinx123\$IsWD.Gn8Hot00ztZBMWJp1\n"
+				. "des:twLE2xEVaX.vw\n",
+		},
+		requests => sub {
+			my %index = file('auth/html/index.html');
+			my $denied = ['401 Unauthorized',
+				{ 'Content-Type' => 'text/html',
+					'WWW-Authenticate' => 'Basic realm="Restricted"' },
+				page('401 Authorization Required')];
+			my $basic = sub { 'Basic ' . encode_base64($_[0], '') };
+			my $as = sub {
+				my ($user) = @_;
+				my $auth = $basic->("$user:secret");
+				return app('GET', '/admin/users?x=1', { Authorization => $auth },
+					"GET /users?x=1 HTTP/1.1\x0d\x0aHost: app\x0d\x0a"
+					. "Authorization: $auth\x0d\x0a\x0d\x0a");
+			};
+			return (
+				['GET', '/', {}, '200 OK', { 'Content-Type' => 'text/html', %index },
+					$welcome],
+				['GET', '/admin/', {}, @$denied],
+				['GET', '/admin/', { Authorization => $basic->('sha:wrong') },
+					@$denied],
+				['GET', '/admin/', { Authorization => $basic->('nobody:secret') },
+					@$denied],
+				$as->('sha'),
+				$as->('apr'),
+				$as->('des'),
+			);
+		},
+	},
+	# TLS with HTTP/2 in front of an app, and a redirect from plain HTTP; the
+	# recording upstream on port 8081 stands for the app
+	{
+		name => 'tls',
+		daemon => \&app_daemon,
+		conf => <<'END',
+upstream app {
+    server 127.0.0.1:%%PORT_8081%%;
+}
+
+server {
+    listen       127.0.0.1:%%PORT_8443%% ssl;
+    http2        on;
+    server_name  localhost;
+
+    ssl_certificate     %%TESTDIR%%/localhost.crt;
+    ssl_certificate_key %%TESTDIR%%/localhost.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://app;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen       127.0.0.1:%%PORT_8080%%;
+    server_name  localhost;
+    return 301 https://$host$request_uri;
+}
+END
+		files => {},
+		requests => sub {
+			my $seen = "GET /path?q=1 HTTP/1.1\x0d\x0a"
+				. "X-Forwarded-Proto: https\x0d\x0aHost: app\x0d\x0a\x0d\x0a";
+			my $app = app('GET', '/path?q=1', {}, $seen);
+			return (
+				['GET', '/path?q=1', {}, '301 Moved Permanently',
+					{ 'Content-Type' => 'text/html',
+						'Location' => 'https://localhost/path?q=1' },
+					page('301 Moved Permanently')],
+				[@$app[0 .. 5], { tls => 'TLSv1_2' }],
+				[@$app[0 .. 5], { tls => 'TLSv1_3' }],
+				[@$app[0 .. 3], { %{$app->[4]}, Connection => undef }, $app->[5],
+					{ h2 => 1 }],
+			);
+		},
+	},
 );
 
 # a proxy setup: NAME, what comes before its server, the value its location /
@@ -462,6 +578,27 @@ sub gunzip {
 	my $out;
 	IO::Uncompress::Gunzip::gunzip(\$body => \$out) or return "not gzip: $body";
 	return $out;
+}
+
+# METHOD URI as HTTP/2 over TLS to port 8443, its answer written as an
+# HTTP/1.1 head, with STATUS's reason if the code is STATUS's, and the body
+sub h2 {
+	my ($method, $uri, $status) = @_;
+	my $s = Test::Nginx::HTTP2->new(port(8443), SSL => 1, alpn => 'h2')
+		or return '';
+	my $sid = $s->new_stream({ headers => [
+		{ name => ':method', value => $method, mode => 0 },
+		{ name => ':scheme', value => 'https', mode => 0 },
+		{ name => ':path', value => $uri, mode => 2 },
+		{ name => ':authority', value => 'localhost', mode => 1 } ]});
+	my $frames = $s->read(all => [{ sid => $sid, fin => 1 }]);
+	my ($headers) = grep { $_->{type} eq 'HEADERS' } @$frames;
+	my %h = %{$headers->{headers} || {}};
+	my $code = delete $h{':status'} // '';
+	my $line = $status =~ /^\Q$code\E / ? $status : $code;
+	return "HTTP/1.1 $line\x0d\x0a"
+		. join('', map { "$_: $h{$_}\x0d\x0a" } sort keys %h) . "\x0d\x0a"
+		. join('', map { $_->{data} } grep { $_->{type} eq 'DATA' } @$frames);
 }
 
 # the page nginx generates for a status; NAME is the server's name
@@ -757,6 +894,18 @@ END
 }
 
 $t->write_file('mime.types', $mime);
+$t->write_file('openssl.conf', <<'END');
+[ req ]
+default_bits = 2048
+encrypt_key = no
+distinguished_name = req_distinguished_name
+[ req_distinguished_name ]
+END
+system('openssl req -x509 -new '
+	. "-config $d/openssl.conf -subj /CN=localhost/ "
+	. "-out $d/localhost.crt -keyout $d/localhost.key "
+	. ">>$d/openssl.out 2>&1") == 0
+	or die "Can't create certificate for localhost: $!\n";
 $t->write_file('fastcgi_params', $fastcgi_params);
 
 my $planned = 0;
@@ -766,7 +915,7 @@ for my $setup (@setups) {
 	mkdir "$d/$name/conf.d";
 	for my $path (sort keys %{$setup->{files}}) {
 		my $dir = "$d/$name";
-		for my $part (split m!/!, $path =~ s!/[^/]*$!!r) {
+		for my $part (split m!/!, $path =~ m!^(.*)/! ? $1 : q//) {
 			$dir .= "/$part";
 			mkdir $dir;
 		}
@@ -796,14 +945,19 @@ for my $setup (@setups) {
 		my ($method, $uri, $extra, $status, $headers, $body, $how) = @$request;
 		$how //= {};
 		my $what = "$name, $method $uri"
-			. join('', map { ", $_" } sort keys %$extra);
+			. join('', map { ", $_" } sort keys %$extra)
+			. ($how->{tls} ? ", $how->{tls}" : '') . ($how->{h2} ? ', h2' : '');
 		my $sent = $how->{body} // '';
 		my %fields = (%$extra,
 			length $sent ? ('Content-Length' => length $sent) : ());
-		my $r = defined $how->{websocket} ? websocket($uri, $how->{websocket})
-			: http("$method $uri HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a"
+		my $raw = "$method $uri HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a"
 			. join('', map { "$_: $fields{$_}\x0d\x0a" } sort keys %fields)
-			. "Connection: close\x0d\x0a\x0d\x0a$sent");
+			. "Connection: close\x0d\x0a\x0d\x0a$sent";
+		my $r = defined $how->{websocket} ? websocket($uri, $how->{websocket})
+			: $how->{h2} ? h2($method, $uri, $status)
+			: $how->{tls} ? http($raw, PeerAddr => '127.0.0.1:' . port(8443),
+				SSL => 1, SSL_version => $how->{tls})
+			: http($raw);
 		my ($head, $got) = split /\x0d\x0a\x0d\x0a/, $r // '', 2;
 		$head //= '';
 		$got //= '';
