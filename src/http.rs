@@ -21,7 +21,7 @@ use crate::shm::{Counted, Phase, Stat};
 use crate::upstream::{Addr, Conn, Held, Peer, Upstream};
 use crate::vars::{Request, Sent};
 use crate::spool::{Spool, open_new};
-use crate::stream::{Flush, Stream, Writing, at_once, buffer, read_into, read_more, read_until, recycle, unless_closed, within, write_all};
+use crate::stream::{Flush, Pipe, Stream, Writing, at_once, buffer, read_into, read_more, read_until, recycle, unless_closed, within, write_all};
 
 pub const NAME: &str = concat!("twinx/", env!("CARGO_PKG_VERSION"));
 
@@ -40,7 +40,8 @@ const REASONS: &[(u16, &str)] = &[
 
 pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
     let mut addrs: Vec<SocketAddr> = Vec::new();
-    for addr in config.servers.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    crate::h3::bind(config)?;
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map_or(crate::conf::LISTEN_BACKLOG, |b| b.1);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
     let get = |addr| open.iter().find(|o| o.1 == addr).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr)), |o| o.0.try_clone());
@@ -176,7 +177,8 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
     PLACES.with_borrow_mut(|p| (p.total, p.free, p.logs) = (config.connections, config.connections.saturating_sub(listeners.len() + 1), config.warn_logs.clone()));
     let mut listening = Listening::new(listeners).map_err(|e| e.to_string())?;
     let addrs: Vec<(SocketAddr, bool)> = listeners.iter().map(|(_, a)| (*a, config.servers.iter().any(|s| s.ssl.contains(a)))).collect();
-    Ok(vec![tokio::task::spawn_local(async move {
+    let quic = crate::h3::serve(&config);
+    Ok(quic.into_iter().chain([tokio::task::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
             let (addr, tls) = addrs[i];
@@ -192,7 +194,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
             let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
             tokio::task::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
         }
-    })])
+    })]).collect())
 }
 
 /// The listening sockets in an epoll of this worker's own, so that the kernel wakes one worker for each new connection.
@@ -427,7 +429,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if to_https { Err(497) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if misdirected(r.ssl.as_deref(), r.host.as_deref(), server.level.ssl_verify_client) { Err(421) } else { Ok(()) });
-        let parsed = parsed.and_then(|()| if matches!(stream, Stream::Pipe(_)) && !http2(config, listen, server) { Err(421) } else { Ok(()) });
+        let parsed = parsed.and_then(|()| if matches!(stream, Stream::Pipe(_)) && !r.line.ends_with(" HTTP/3.0") && !http2(config, listen, server) { Err(421) } else { Ok(()) });
         let parsed = parsed.and_then(|()| cert_error(server.level.ssl_verify_client, r.ssl.as_deref()));
         r.server_name = server.name.clone();
         let found = located(server, &r, &r.uri);
@@ -565,7 +567,7 @@ fn framing(r: &Request) -> Result<Option<u64>, u16> {
     let length = header(r, "content-length");
     let digits = |v: &str| v.bytes().all(|c| c.is_ascii_digit()).then(|| v.parse::<i64>().ok()).flatten().map(|n| n as u64);
     if te.is_empty() { return length.map_or(Ok(Some(0)), |v| digits(v).map(Some).ok_or(400)); }
-    if te.len() > 1 || length.is_some() || !(http11(&r.line) || r.line.ends_with("HTTP/2.0")) { return Err(400); }
+    if te.len() > 1 || length.is_some() || !(http11(&r.line) || multiplexed(&r.line)) { return Err(400); }
     if te[0].eq_ignore_ascii_case("chunked") { Ok(None) } else { Err(501) }
 }
 
@@ -1534,7 +1536,7 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
         proxy_h2: true, proxy_http_11: true, proxy_set_header: headers, proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
         proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
         proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: Vec::new(), proxy_pass_header: Vec::new(), proxy_intercept_errors: false,
-        early_hints: Vec::new(), ..level.clone()
+        ..level.clone()
     })
 }
 
@@ -1904,7 +1906,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let trailing = level.add_trailer.iter().any(|t| t.2 || added) && r.method != "HEAD" && ![204, 304].contains(&status);
     let upgraded = resp.tunnel.is_some();
     let passed = resp.proxied && (!r.shared.trailers.lock().unwrap().is_empty() || resp.rest.as_ref().is_some_and(|rest| rest.trailers.is_some() || rest.slot.is_some())) && r.method != "HEAD" && ![204, 304].contains(&status);
-    let h2 = (unknown || trailing || passed) && !upgraded && r.line.ends_with("HTTP/2.0");
+    let h2 = (unknown || trailing || passed) && !upgraded && multiplexed(&r.line);
     let chunked = (unknown || trailing) && http11(&r.line) && level.chunked && !upgraded && !resp.http09 && status >= 200 || h2;
     let keepalive = parsed.is_ok() && keepalive(r) && keeps_alive(r, level) && !shutting() && ![400, 413, 414, 500, 501].contains(&status) && (chunked || !unknown) && !upgraded;
     let mut out = buffer();
@@ -1920,7 +1922,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if !passes("date") { crate::clock::date(|date| add(&["Date: ", date, "\r\n"])); }
         if let Some(ctype) = &resp.ctype { add(&["Content-Type: ", ctype, "\r\n"]); }
         if chunked { add(&["Transfer-Encoding: chunked\r\n"]); }
-        if let Some(n) = length.filter(|_| (!chunked || h2) && (![204, 304].contains(&status) || resp.told.is_some() && (status == 304 || !r.line.ends_with("HTTP/2.0"))) && !upgraded) { add(&["Content-Length: ", decimal(&mut [0; 20], n as u64), "\r\n"]); }
+        if let Some(n) = length.filter(|_| (!chunked || h2) && (![204, 304].contains(&status) || resp.told.is_some() && (status == 304 || !multiplexed(&r.line))) && !upgraded) { add(&["Content-Length: ", decimal(&mut [0; 20], n as u64), "\r\n"]); }
         add(&["Connection: ", if upgraded || status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" }, "\r\n"]);
         if let Some(t) = level.keepalive_header.filter(|_| keepalive) { add(&["Keep-Alive: timeout=", decimal(&mut [0; 20], t), "\r\n"]); }
         if resp.vary && level.gzip_vary { add(&["Vary: Accept-Encoding\r\n"]); }
@@ -2962,7 +2964,7 @@ fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
     let accepts = header(r, "accept-encoding").is_some_and(|v| v.split(',').any(gzip));
     let ua = header(r, "user-agent");
     if !accepts || level.gzip_disable_msie6 && ua.is_some_and(|ua| browser(ua).0) { return false; }
-    if !(http11(&r.line) || r.line.ends_with("HTTP/2.0") || !level.gzip_http_11) { return false; }
+    if !(http11(&r.line) || multiplexed(&r.line) || !level.gzip_http_11) { return false; }
     let disabled = || ua.is_some_and(|ua| level.gzip_disable.iter().any(|re| re.is_match(ua)));
     if header(r, "via").is_none() { return !disabled(); }
     let p = |name: &str| crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == name).is_some_and(|m| level.gzip_proxied & m.1 != 0);
@@ -3145,7 +3147,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let (mut tries, next) = (if limit > 0 { up.tries().min(limit) } else { up.tries() }, |cond: &str| level.proxy_next_upstream.iter().any(|c| c == cond));
     let resend = !(pass_body && unread.is_some()) && (!matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") || next("non_idempotent"));
     let upgrade = r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("upgrade"));
-    let hints = http11(&r.line) && level.early_hints.iter().any(|t| !matches!(t.render(r, &sent).as_str(), "" | "0"));
+    let hints = (http11(&r.line) || multiplexed(&r.line)) && level.early_hints.iter().any(|t| !matches!(t.render(r, &sent).as_str(), "" | "0"));
     let name = ((level.proxy_ssl_verify || level.proxy_ssl_server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl_name.as_ref().map_or_else(|| host.clone(), |t| t.render(r, &sent))).to_string());
     // What tells the location from others in the cache of connections: its settings live as long as the worker.
     let tag = level as *const Level as usize;
@@ -3595,7 +3597,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         if first.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
         let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
         let lines: String = fields.iter().filter(|(n, _)| !hidden(&level.proxy_hide_header, &level.proxy_pass_header, n)).map(|(n, v)| format!("{n}: {v}\r\n")).collect();
-        if let Some(c) = client.as_deref_mut().filter(|c| hints && !lines.is_empty() && !matches!(c, Stream::Pipe(_))) {
+        if let Some(c) = client.as_deref_mut().filter(|c| hints && !lines.is_empty() && !matches!(c, Stream::Pipe(Pipe { reader: None, .. }))) {
             write_all(c, format!("HTTP/1.1 103 Early Hints\r\n{lines}\r\n").as_bytes(), send_timeout(level)).await;
         }
         answer.drain(..end);
@@ -3812,6 +3814,10 @@ fn http_version(version: &str) -> Result<(u32, u32), u16> {
     Ok((major, minor))
 }
 
+fn multiplexed(line: &str) -> bool {
+    line.ends_with(" HTTP/2.0") || line.ends_with(" HTTP/3.0")
+}
+
 fn http11(line: &str) -> bool {
     line.rsplit(' ').next().and_then(|v| http_version(v).ok()).is_some_and(|v| v.1 >= 1)
 }
@@ -3826,7 +3832,7 @@ fn parse(r: &mut Request, head: &[u8], level: &Level, h2: bool) -> Result<(), u1
     let valid_method = method.bytes().all(|c| c.is_ascii_uppercase() || c == b'_' || c == b'-');
     if !valid_method { return Err(400); }
     if method != "CONNECT" && !target.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic()) { return Err(400); }
-    if !(h2 && version == "HTTP/2.0" || version.is_empty()) { http_version(version)?; }
+    if !(h2 && ["HTTP/2.0", "HTTP/3.0"].contains(&version) || version.is_empty()) { http_version(version)?; }
     for line in lines.filter(|l| !l.is_empty()) {
         let Some((name, value)) = header_line(line, level)? else { continue };
         r.headers.push((name.to_string(), value.trim_matches(' ').to_string()));

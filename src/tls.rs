@@ -732,6 +732,16 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
 }
 
 impl ServerTls {
+    pub fn quic(&self) -> Option<ServerConfig> {
+        if self.named.is_some() { return None }
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![b"h3".to_vec()];
+        config.max_early_data_size = 0;
+        // QUIC resends a ticket the client has not acknowledged yet, and nginx-tests' client takes a ticket sent again for a different one.
+        config.send_tls13_tickets = 0;
+        Some(config)
+    }
+
     fn for_connection(&self, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Arc<ServerConfig>> {
         let Some(n) = &self.named else { return Some(self.config.clone()) };
         let r = crate::vars::Request::connection(peer, local, Some(Arc::new(Session { server_name: name.to_string(), ..Session::default() })));
