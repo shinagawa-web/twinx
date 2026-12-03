@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 
 JUDGE = Path(__file__).resolve().parent / "judge.py"
+sys.path.insert(0, str(JUDGE.parent))
+import same_as_main  # noqa: E402
 UNKNOWN = 'unknown directive "unknown_directive", perhaps from a third-party module'
 
 
@@ -110,6 +112,80 @@ class Judge(unittest.TestCase):
         self.assertFalse(verdict["passed"])
         self.assertIn("subtests that pass on main no longer pass: a.t (1)", comment)
         self.assertIn("compared with main `2222222`", comment)
+
+    def test_measured_by_main_is_recorded(self):
+        verdict, comment = self.judge(files([check()]), files([check()]), ["--measured-by-main", "0" * 40])
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["measured_by_main"], "0" * 40)
+        self.assertIn(f"Not built or measured: the pull request changes only {same_as_main.DESCRIPTION}, "
+                      "so main's results for `0000000` stand for its own", comment)
+
+    def test_measured_pull_request_says_nothing_of_main(self):
+        verdict, comment = self.judge(files([check()]), files([check()]))
+        self.assertIsNone(verdict["measured_by_main"])
+        self.assertNotIn("Not built or measured", comment)
+
+
+class SameAsMain(unittest.TestCase):
+    """Which changed paths let main's results stand for a pull request's (#648)."""
+
+    def test_table(self):
+        cases = [
+            ([], False),  # an empty diff is measured
+            (["docs/loop.md"], True),
+            (["docs/a/b/c.png"], True),
+            (["README.md", "CLAUDE.md"], True),
+            (["scripts/run.sh", "perf/run.sh", "packaging/docker/Dockerfile"], True),
+            (["docs/a b.md", "docs/é\n.md"], True),  # names git would quote
+            (["harness/README.md"], False),  # Markdown below the top level
+            (["src/README.md"], False),
+            (["tests/data/x.md"], False),
+            (["Docs/a"], False),
+            (["docsx/a"], False),
+            (["docs"], False),  # a file named docs, not the directory
+            ([".md"], False),
+            (["x.MD"], False),
+            (["README.mdx"], False),
+            ([".gitattributes"], False),
+            (["Cargo.lock"], False),
+            (["status/stage.txt"], False),
+            (["docs/loop.md", "src/main.rs"], False),  # a mix
+            (["src/x.rs\ndocs/a.md"], False),  # a newline in a name does not split it
+        ]
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                self.assertEqual(same_as_main.same_as_main(paths), expected)
+
+    def git(self, repo, *args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    def test_changed_lists_renames_deletions_and_quoted_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self.git(repo, "init", "-q")
+            (repo / "docs").mkdir()
+            (repo / "src").mkdir()
+            (repo / "docs/old.md").write_text("same text\n" * 20)
+            (repo / "src/gone.rs").write_text("fn main() {}\n")
+            self.git(repo, "add", "-A")
+            self.git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+            self.git(repo, "mv", "docs/old.md", "src/new.md")  # a rename out of docs/
+            self.git(repo, "rm", "-q", "src/gone.rs")
+            (repo / "docs/a \"b\"é.md").write_text("x\n")
+            self.git(repo, "add", "-A")
+            paths = same_as_main.changed("HEAD", cwd=repo)
+            self.assertEqual(sorted(paths), sorted(["docs/old.md", "src/new.md", "src/gone.rs",
+                                                    "docs/a \"b\"é.md"]))
+            self.assertFalse(same_as_main.same_as_main(paths))
+            self.assertTrue(same_as_main.same_as_main(["docs/old.md", "docs/a \"b\"é.md"]))
+
+    def test_script_fails_closed(self):
+        # A base git does not know is an error: not exit 0, so the pull request is built.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.git(Path(tmp), "init", "-q")
+            run = subprocess.run([sys.executable, str(JUDGE.parent / "same_as_main.py"), "--base", "f" * 40],
+                                 cwd=tmp, capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
 
 
 if __name__ == "__main__":
