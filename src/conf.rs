@@ -1235,12 +1235,12 @@ impl Builder<'_> {
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
         for d in block.iter().filter(|d| d.name == "proxy_cache_path") {
             self.check(d, HTTP)?;
-            let ((name, size), levels) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
+            let ((name, size), levels, inactive) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
             if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {at} in {at}", path.display(), at = d.at)); }
             cache_paths.push((path.clone(), d.at.clone()));
-            let zone = crate::cache::Zone::at(path, &levels, (&name, size))?;
+            let zone = crate::cache::Zone::at(path, &levels, (&name, size), inactive)?;
             self.zones.insert(name, Arc::new(zone));
         }
         // Named captures of server names are variables everywhere, so they are known first.
@@ -2562,8 +2562,8 @@ fn check_proxy_buffers(l: &Level) -> Result<(), String> {
     Ok(())
 }
 
-fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>), String> {
-    let (mut zone, mut levels) = (None, Vec::new());
+fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>, i64), String> {
+    let (mut zone, mut levels, mut inactive) = (None, Vec::new(), 600);
     for a in args {
         let Some((name, value)) = a.split_once('=') else { return Err(format!("invalid parameter \"{a}\"")) };
         let ok = match name {
@@ -2580,14 +2580,14 @@ fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>), String> {
                 zone = Some((n.to_string(), s)).filter(|z| !z.0.is_empty());
                 true
             }
-            "inactive" => crate::expires::parse_time(value).is_some(),
+            "inactive" => crate::expires::parse_time(value).map(|t| inactive = t).is_some(),
             "max_size" | "min_free" => offset(value).is_ok(),
             _ if ["loader_files", "loader_sleep", "loader_threshold", "manager_files", "manager_sleep", "manager_threshold"].contains(&name) => if name.ends_with("files") { value.parse::<u32>().is_ok() } else { millis(value).is_ok() },
             _ => return Err(format!("invalid parameter \"{a}\"")),
         };
         if !ok { return Err(format!("invalid {name} value \"{a}\"")); }
     }
-    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels))
+    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive))
 }
 
 fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
