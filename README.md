@@ -29,6 +29,8 @@ docker run --rm --entrypoint twinx -v "$PWD/site.conf:/site.conf:ro" ghcr.io/shi
 
 `--entrypoint twinx` skips the image's `/docker-entrypoint.sh`, which would otherwise print its setup lines and edit `default.conf` before running the command. File names in the output are those inside the container, such as `/site.conf:9`; to have them read `site.conf:9`, mount the directory and set the working directory with `-w`, as in [docs/container.md](docs/container.md#checking-and-explaining-a-configuration).
 
+**In place of nginx in docker-compose.** The image has its files where the official `nginx` image has them, so a compose file for `nginx:1.30.6` runs twinx when its `image:` line names `ghcr.io/shinagawa-web/twinx:<tag>` instead, with the same volumes. [docs/compose.md](docs/compose.md) has three such files, a static site, a proxy to an app and PHP-FPM, and how to run `twinx explain` in the running container. `<tag>` is the next release; until then the page shows how to build the image from main.
+
 **From source**, on Linux: `cargo build --release --locked` in a clone of this repository builds `target/release/twinx`. `rust-toolchain.toml` pins Rust 1.100.0, which rustup installs on the first build.
 
 ## Checking a configuration
@@ -110,6 +112,7 @@ twinx is built by an automated loop: a scheduled Claude Code session changes the
 - [docs/check.md](docs/check.md): what `twinx check` reports, its exit status, and how it is held to nginx's `-t`
 - [docs/explain.md](docs/explain.md): the output of `twinx explain`, line by line, and how it is tested
 - [docs/container.md](docs/container.md): the container image, and running `check` and `explain` in it
+- [docs/compose.md](docs/compose.md): docker-compose files for nginx 1.30.6 that run twinx with one line changed
 - [docs/directives.md](docs/directives.md): the directives twinx accepts when serving, per nginx module
 - [docs/proxy.md](docs/proxy.md): what twinx has as a reverse proxy, what it does not have yet, and what is out of scope
 - [docs/experiment.md](docs/experiment.md): the approach, the stages and the automated loop

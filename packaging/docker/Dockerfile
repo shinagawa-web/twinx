@@ -37,6 +37,7 @@ RUN set -x \
 COPY packaging/docker/nginx/nginx.conf /etc/nginx/nginx.conf
 COPY packaging/docker/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY conf/mime.types /etc/nginx/mime.types
+COPY conf/fastcgi_params /etc/nginx/fastcgi_params
 COPY packaging/docker/html/ /usr/share/nginx/html/
 COPY packaging/docker/nginx/LICENSE /usr/share/doc/twinx/pkg-oss.LICENSE
 COPY packaging/docker/entrypoint/LICENSE /usr/share/doc/twinx/docker-nginx.LICENSE
