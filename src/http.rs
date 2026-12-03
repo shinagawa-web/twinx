@@ -1593,7 +1593,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if level.gunzip && gzipped {
         resp.vary = true;
         if !streams { finish(&mut resp, (level, r)).await; }
-        if !gzip_ok(r, level) {
+        if !gzip_ok(r, level, Some(&resp)) {
             if streams || resp.told.is_some() || resp.file.is_some() { coded(&mut resp, Coder::gunzip()); }
             else if !gunzip(&mut resp) && r.method != "HEAD" && ![204, 304].contains(&resp.status) { unended(level, r, &mut resp); }
         }
@@ -1631,7 +1631,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     match resp.rest.as_ref().map(|rest| rest.length).or(resp.told) {
         Some(length) => if length.is_none_or(|n| n as u64 >= level.gzip_min_length) && gzips(level, &resp) {
             resp.vary = true;
-            if gzip_ok(r, level) {
+            if gzip_ok(r, level, Some(&resp)) {
                 coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)));
                 resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
             }
@@ -1639,7 +1639,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         None => {
             if resp.file.as_ref().is_some_and(|f| f.len >= level.gzip_min_length) && gzips(level, &resp) {
                 resp.vary = true;
-                if gzip_ok(r, level) {
+                if gzip_ok(r, level, Some(&resp)) {
                     if resp.len() as u64 > PIECE || r.method == "HEAD" {
                         coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)));
                         resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
@@ -2518,7 +2518,7 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         open(&path).ok().filter(|f| f.1.is_file()).map(|open| (always, open, path))
     });
     let vary = gz.is_some();
-    let (opened, gz) = match gz.filter(|(always, ..)| *always || gzip_ok(r, level)) {
+    let (opened, gz) = match gz.filter(|(always, ..)| *always || gzip_ok(r, level, None)) {
         Some((_, open, path)) => (Ok(open), Some(path)),
         None => (open(&path), None),
     };
@@ -2548,21 +2548,47 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     let ctype = ctype.unwrap_or_else(|| level.default_type.clone().into());
     let mut headers = vec![("Last-Modified".to_string(), modified)];
     headers.extend(gz.as_ref().map(|_| ("Content-Encoding".to_string(), "gzip".to_string())));
-    let mut etag = String::with_capacity(36);
-    let _ = std::fmt::Write::write_fmt(&mut etag, format_args!("\"{mtime:x}-{:x}\"", meta.len()));
-    headers.push(("ETag".to_string(), etag));
+    if level.etag {
+        let mut etag = String::with_capacity(36);
+        let _ = std::fmt::Write::write_fmt(&mut etag, format_args!("\"{mtime:x}-{:x}\"", meta.len()));
+        headers.push(("ETag".to_string(), etag));
+    }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
     let file = Some(Box::new(FileBody { file, path: gz.unwrap_or(path), start: 0, len: meta.len(), coder: None }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
 }
 
-fn gzip_ok(r: &Request, level: &Level) -> bool {
+/// nginx's ngx_http_gzip_ok, with the response's headers so far, none for gzip_static.
+fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
     let gzip = |c: &str| {
         let (name, q) = c.split_once(';').unwrap_or((c, ""));
         name.trim().eq_ignore_ascii_case("gzip") && q.trim().strip_prefix("q=").is_none_or(|q| q.parse::<f64>() != Ok(0.0))
     };
     let accepts = header(r, "accept-encoding").is_some_and(|v| v.split(',').any(gzip));
-    accepts && (http11(&r.line) || r.line.ends_with("HTTP/2.0") || !level.gzip_http_11) && header(r, "via").is_none()
+    let ua = header(r, "user-agent");
+    if !accepts || level.gzip_disable_msie6 && ua.is_some_and(|ua| browser(ua).0) { return false; }
+    if !(http11(&r.line) || r.line.ends_with("HTTP/2.0") || !level.gzip_http_11) { return false; }
+    let disabled = || ua.is_some_and(|ua| level.gzip_disable.iter().any(|re| re.is_match(ua)));
+    if header(r, "via").is_none() { return !disabled(); }
+    let p = |name: &str| crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == name).is_some_and(|m| level.gzip_proxied & m.1 != 0);
+    if p("off") { return false; }
+    if p("any") || header(r, "authorization").is_some() && p("auth") { return !disabled(); }
+    let sent = |name: &str| resp.and_then(|resp| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case(name))).map(|h| h.1.as_str());
+    if let Some(e) = sent("expires") {
+        if !p("expired") { return false; }
+        let Some(expires) = expires::http_time(e) else { return false };
+        let date = match sent("date") { Some(d) => match expires::http_time(d) { Some(d) => d, None => return false }, None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) };
+        return expires < date && !disabled();
+    }
+    let controls = resp.map(|resp| resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("cache-control")).collect::<Vec<_>>()).unwrap_or_default();
+    if !controls.is_empty() {
+        let has = |token: &str| controls.iter().any(|h| h.1.split([',', ';']).any(|t| t.trim().split('=').next().is_some_and(|t| t.trim().eq_ignore_ascii_case(token))));
+        return ["no-cache", "no-store", "private"].iter().any(|t| p(t) && has(t)) && !disabled();
+    }
+    // nginx has a static file's Last-Modified only as a time until the header is written.
+    if p("no_last_modified") && resp.is_some_and(|resp| resp.proxied) && sent("last-modified").is_some() { return false; }
+    if p("no_etag") && sent("etag").is_some() { return false; }
+    !disabled()
 }
 
 fn recoded(resp: &mut Response) {
@@ -2573,7 +2599,7 @@ fn recoded(resp: &mut Response) {
 fn gzip(r: &Request, level: &Level, resp: &mut Response) {
     if (resp.bytes().len() as u64) < level.gzip_min_length || !gzips(level, resp) { return; }
     resp.vary = true;
-    if !gzip_ok(r, level) { return; }
+    if !gzip_ok(r, level, Some(resp)) { return; }
     recoded(resp);
     resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
     let (mut coder, mut body) = (Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)), Vec::new());
@@ -7837,14 +7863,22 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     #[test]
     fn gzip_ok_and_gunzip() {
-        let level = Level { gzip_http_11: true, ..Level::default() };
-        let ok = |head: &str, level: &Level| gzip_ok(&request(head).1, level);
+        let level = Level { gzip_http_11: true, gzip_proxied: crate::conf::GZIP_PROXIED[0].1, ..Level::default() };
+        let ok = |head: &str, level: &Level| gzip_ok(&request(head).1, level, None);
+        let proxied = |p: &str| Level { gzip_proxied: crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == p).unwrap().1, ..level.clone() };
+        assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &proxied("any")));
+        // Without Expires, Cache-Control, Last-Modified or ETag, nginx gzips for any value.
+        assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &proxied("expired")));
+        let disabled = Level { gzip_disable: vec![regex::Regex::new("(?i)^curl/").unwrap()], gzip_disable_msie6: true, ..level.clone() };
+        assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: CURL/8\n\n", &disabled));
+        assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)\n\n", &disabled));
+        assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)\n\n", &disabled));
         assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: deflate, GZIP;q=0.5\n\n", &level));
         assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip;q=0\n\n", &level));
         assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &level));
         assert!(!ok("GET / HTTP/1.0\nAccept-Encoding: gzip\n\n", &level));
         assert!(ok("GET / HTTP/1.0\nAccept-Encoding: gzip\n\n", &Level::default()));
-        assert!(gzip_ok(&Request { line: "GET / HTTP/2.0".to_string(), ..request("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n").1 }, &level));
+        assert!(gzip_ok(&Request { line: "GET / HTTP/2.0".to_string(), ..request("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\n\n").1 }, &level, None));
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(b"abc").unwrap();
         let member = gz.finish().unwrap();

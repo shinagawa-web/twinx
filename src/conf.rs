@@ -237,6 +237,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_min_length", HSL, 1, 1, false),
     ("gzip_comp_level", HSL, 1, 1, false),
     ("gzip_buffers", HSL, 2, 2, false),
+    ("gzip_proxied", HSL, 1, usize::MAX, false),
+    ("gzip_disable", HSL, 1, usize::MAX, false),
+    ("etag", HSL, 1, 1, false),
     ("reset_timedout_connection", HSL, 1, 1, false),
     ("uninitialized_variable_warn", HSL | SIF | LIF, 1, 1, false),
     ("http2_max_field_size", HTTP | SRV, 1, 1, false),
@@ -557,6 +560,12 @@ pub struct Level {
     /// 0 is nginx's default, 1.
     pub gzip_comp_level: u32,
     pub gzip_http_11: bool,
+    /// gzip_proxied as nginx's bits of GZIP_PROXIED, for requests with Via.
+    pub gzip_proxied: u16,
+    /// gzip_disable: the caseless regexes of the User-Agent, and "msie6".
+    pub gzip_disable: Vec<regex::Regex>,
+    pub gzip_disable_msie6: bool,
+    pub etag: bool,
     pub resolver: Option<Arc<Resolver>>,
     pub resolver_timeout: Duration,
     pub proxy_connect_timeout: Duration,
@@ -1307,7 +1316,7 @@ impl Builder<'_> {
 
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -1532,6 +1541,7 @@ impl Builder<'_> {
         let mut proxy_headers: Option<Vec<(String, Template, Written)>> = None;
         let (mut fastcgi_params, mut catch_stderr): (Option<Vec<(String, Template, bool)>>, Option<Vec<String>>) = (None, None);
         let mut auth_sets: Option<Vec<Op>> = None;
+        let mut disables: Option<Vec<regex::Regex>> = None;
         let mut limits: Option<Vec<crate::limit::Limit>> = None;
         let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
         let mut real_from: Option<Vec<crate::geo::Net>> = None;
@@ -1895,6 +1905,19 @@ impl Builder<'_> {
                 }
                 "gzip_types" => level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "gzip_vary" => level.gzip_vary = flag(d).map_err(at)?,
+                "etag" => level.etag = flag(d).map_err(at)?,
+                "gzip_proxied" => level.gzip_proxied = d.args.iter().try_fold(0, |mask, a| {
+                    GZIP_PROXIED.iter().find(|m| m.0 == a).map(|m| mask | m.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
+                })?,
+                // nginx keeps the regexes of the block's own gzip_disable, or else the parent's,
+                // and "msie6" once set in the block or a parent.
+                "gzip_disable" => {
+                    let regexes = disables.get_or_insert_default();
+                    for a in &d.args {
+                        if a == "msie6" { level.gzip_disable_msie6 = true; continue; }
+                        regexes.push(regex::Regex::new(&format!("(?i){}", pcre(a))).map_err(|e| at(format!("pcre2_compile() failed: {e} in \"{a}\"")))?);
+                    }
+                }
                 "gzip_min_length" => level.gzip_min_length = size(&d.args[0]).map_err(at)?,
                 "gzip_comp_level" => {
                     let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
@@ -2027,6 +2050,7 @@ impl Builder<'_> {
         if let Some(params) = fastcgi_params { level.fastcgi_param = params; }
         if let Some(c) = catch_stderr { level.fastcgi_catch_stderr = c; }
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
+        if let Some(d) = disables { level.gzip_disable = d; }
         if let Some(limits) = limits { level.limit_req = limits; }
         if let Some(conns) = conns { level.limit_conn = conns; }
         if let Some(from) = real_from { level.real_ip_from = from; }
@@ -2836,6 +2860,9 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<regex::bytes::Regex, regex
     }
     regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" }))
 }
+
+/// gzip_proxied's values and nginx's bits for them.
+pub const GZIP_PROXIED: [(&str, u16); 9] = [("off", 1 << 1), ("expired", 1 << 2), ("no-cache", 1 << 3), ("no-store", 1 << 4), ("private", 1 << 5), ("no_last_modified", 1 << 6), ("no_etag", 1 << 7), ("auth", 1 << 8), ("any", 1 << 9)];
 
 pub(crate) fn pcre(p: &str) -> String {
     let (mut out, mut rest) = (String::new(), p);
@@ -4544,7 +4571,7 @@ mod tests {
 
     #[test]
     fn analysis_reads_the_variable_each_skipped_directive_defines() {
-        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "gzip_proxied any;"];
+        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "log_subrequest on;"];
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
         assert_eq!(vars, [None, None, None, None, Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
@@ -4552,14 +4579,14 @@ mod tests {
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ngzip_proxied any;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nlog_subrequest on;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: \"perl_set\" directive is not implemented by twinx",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
-            "t.conf:6: \"gzip_proxied\" directive is not implemented by twinx",
+            "t.conf:6: \"log_subrequest\" directive is not implemented by twinx",
             "t.conf:11: \"stream\" directive is not implemented by twinx",
             "t.conf:11: \"server\" directive is not implemented by twinx",
             "t.conf:11: \"listen\" directive is not implemented by twinx",
@@ -4572,7 +4599,7 @@ mod tests {
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
-        assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), not_implemented("gzip_proxied"));
+        assert_eq!(build_text("http { server { location / { log_subrequest on; } } }").unwrap_err(), not_implemented("log_subrequest"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
         assert_eq!(build_text("mail { server { listen 1; } }").unwrap_err(), not_implemented("mail"));
@@ -4685,23 +4712,23 @@ mod tests {
     fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
         // As nginx 1.30.6 refuses each.
         let refused = |text: &str| analyzed(text).0.unwrap_err();
-        assert_eq!(refused("gzip_proxied any;\nevents { }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("log_subrequest on;\nevents { }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"), "\"map\" directive is not allowed here in t.conf:5");
-        assert_eq!(refused("events { gzip_proxied any; }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { if ($uri) { gzip_proxied any; } } }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { if ($uri) { gzip_proxied any; } } } }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { limit_except GET { gzip_proxied any; } } } }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; gzip_proxied any; } }"), "\"gzip_proxied\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { log_subrequest on; }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { if ($uri) { log_subrequest on; } } }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { if ($uri) { log_subrequest on; } } } }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { limit_except GET { log_subrequest on; } } } }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; log_subrequest on; } }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
         // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_types text/x;\nserver {\nlocation / {\ngzip_proxied any;\n}\n}\n}");
+        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_types text/x;\nserver {\nlocation / {\nlog_subrequest on;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"ssi_types\" directive is not implemented by twinx", "t.conf:7: \"gzip_proxied\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:4: \"ssi_types\" directive is not implemented by twinx", "t.conf:7: \"log_subrequest\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { server { listen 1; proxy_timeout 1s; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["stream", "server", "listen", "proxy_timeout"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
         // Serving is unchanged: it stops at the directive.
-        assert_eq!(build_text("gzip_proxied any;").unwrap_err(), "\"gzip_proxied\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("log_subrequest on;").unwrap_err(), "\"log_subrequest\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -4710,11 +4737,11 @@ mod tests {
         let refused = |text: &str| analyzed(text).0.unwrap_err();
         let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
         let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
-        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\ngzip_proxied any;\n}\n}"), not_allowed("gzip_proxied", 5));
-        assert_eq!(refused("events { }\nstream {\ngzip_proxied any;\n}"), not_allowed("gzip_proxied", 3));
+        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nlog_subrequest on;\n}\n}"), not_allowed("log_subrequest", 5));
+        assert_eq!(refused("events { }\nstream {\nlog_subrequest on;\n}"), not_allowed("log_subrequest", 3));
         assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"), invalid("proxy_timeout", 5));
         assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
-        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\ngzip_proxied any;\n}\n}"), not_allowed("gzip_proxied", 5));
+        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nlog_subrequest on;\n}\n}"), not_allowed("log_subrequest", 5));
         assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
@@ -4774,7 +4801,7 @@ mod tests {
         assert_eq!(build_text("http { gzip_proxied; }").unwrap_err(), invalid("gzip_proxied", 1));
         assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), invalid("break", 1));
         // A valid count is accepted: a block, NGX_CONF_1MORE and NGX_CONF_2MORE, and skipped ones.
-        let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\ngzip_proxied expired no-cache;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");
+        let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\nlog_subrequest on;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
         let (built, _) = analyzed("events { } http { log_format f '$uri' '$host' '$status'; server { listen 127.0.0.1:8080; location / { proxy_set_header A b; } } }");
         assert!(built.is_ok(), "{built:?}");

@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(88);
+	->has_daemon('openssl')->plan(91);
 
 ###############################################################################
 
@@ -77,6 +77,9 @@ my @http = (
 	'gzip_comp_level not a number' => 'gzip_comp_level x;',
 	'gzip_buffers of no buffers' => 'gzip_buffers 0 8k;',
 	'gzip_buffers size not a size' => 'gzip_buffers 16 x;',
+	'unknown gzip_proxied value' => 'gzip_proxied no_cache;',
+	'gzip_disable of an invalid regex' => 'gzip_disable "MSIE [";',
+	'etag not on or off' => 'etag yes;',
 	'use poll, which the reference nginx is built without'
 		=> '{ events { use poll; } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; } }}',
 	'use select, which the reference nginx is built without'
