@@ -29,9 +29,10 @@ OUT = os.path.join(ROOT, "docs", "directives.md")
 PARSER = {"include"}
 
 # Options twinx accepts but does not carry out, with the reason each changes
-# nothing a client sees. Each is a row of harness/nginx-tests/extra/twinx_noop.t,
-# which shows nginx and twinx give the same response with it set (#651 2.1):
-# add a row there and an entry here together.
+# nothing a client sees. Each is a row of harness/nginx-tests/extra/twinx_noop.t
+# (#651 2.1) or, for the tuning directives of #652 (#651 2.2), of
+# harness/nginx-tests/extra/twinx_tuning.t, which show nginx and twinx give the
+# same response with it set: add a row there and an entry here together.
 NOOPS = [
     ("access_log ... buffer=` / `flush=",
      "twinx writes each line when its request ends, so lines appear earlier than with nginx, never later;"
@@ -85,6 +86,20 @@ NOOPS = [
     ("listen ... bind",
      "only gives an address a socket of its own beside a wildcard listen on the port; twinx always"
      " does, and the server chosen is the same."),
+    ("multi_accept",
+     "only decides whether a worker accepts all new connections at once or one at a time; the answers are"
+     " the same. twinx checks the value as nginx does."),
+    ("accept_mutex",
+     "only makes nginx's workers take turns accepting connections; the answers are the same. twinx checks"
+     " the value as nginx does."),
+    ("use",
+     "only chooses nginx's connection processing method; twinx has its own, and the answers are the same."
+     " twinx refuses a method nginx has not on Linux (`kqueue`, `/dev/poll`, `eventport`), as nginx does."),
+    ("worker_cpu_affinity",
+     "only binds worker processes to CPUs; the answers are the same. twinx checks the masks as nginx does."),
+    ("gzip_buffers",
+     "only sizes the buffers nginx compresses a response into; twinx compresses in its own, and the body"
+     " after decoding is the same. twinx checks the values as nginx does."),
 ]
 
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.

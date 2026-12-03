@@ -109,6 +109,8 @@ pub struct Zone {
     dir: Option<std::path::PathBuf>,
     levels: Vec<usize>,
     inactive: i64,
+    /// max_size= and min_free=, in bytes: past them the least recently used entries are removed.
+    limits: (u64, u64),
     entries: Mutex<HashMap<String, Entry>>,
     keys: Keys,
 }
@@ -122,6 +124,8 @@ struct Slot {
     since: i64,
     refreshing: bool,
     accessed: i64,
+    /// What the entry's file takes on disk, in blocks of the file system.
+    blocks: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,13 +156,28 @@ impl Keys {
         Ok(Keys { lock: crate::shm::shared(AtomicBool::new(false))?, slots: crate::shm::zeroed(n.saturating_mul(size_of::<Slot>()))?.cast(), n })
     }
 
+    fn lock(self) -> &'static mut [Slot] {
+        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
+        // SAFETY: zeroed memory is a table of free slots, and the lock gives this thread the only access to it.
+        unsafe { std::slice::from_raw_parts_mut(self.slots, self.n) }
+    }
+
+    /// If past says the cache's total blocks are too many, forgets the least recently used
+    /// entry other than keep's and gives its name and blocks.
+    fn oldest(self, keep: &[u8; 16], past: impl FnOnce(u64) -> bool) -> Option<([u8; 16], u64)> {
+        let slots = self.lock();
+        let total = slots.iter().map(|s| s.blocks).sum();
+        let victim = if past(total) { slots.iter_mut().filter(|s| s.blocks > 0 && s.md5 != *keep).min_by_key(|s| s.accessed) } else { None };
+        let r = victim.map(|s| (s.md5, std::mem::take(&mut s.blocks)));
+        self.lock.store(false, Ordering::Release);
+        r
+    }
+
     fn with<R>(self, key: &str, f: impl FnOnce(&mut Slot) -> R) -> R {
         use md5::Digest;
         let md5: [u8; 16] = md5::Md5::digest(key.as_bytes()).into();
         let home = (u64::from_le_bytes(md5[..8].try_into().unwrap()) % self.n as u64) as usize;
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
-        // SAFETY: zeroed memory is a table of free slots, and the lock gives this thread the only access to it.
-        let slots = unsafe { std::slice::from_raw_parts_mut(self.slots, self.n) };
+        let slots = self.lock();
         let at = (0..self.n.min(64)).map(|i| (home + i) % self.n).find(|&i| !slots[i].taken || slots[i].md5 == md5).unwrap_or(home);
         if !slots[at].taken || slots[at].md5 != md5 { slots[at] = Slot { taken: true, md5, ..Slot::default() } }
         let r = f(&mut slots[at]);
@@ -193,8 +212,8 @@ impl Refresh<'_> {
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Zone {
-    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64) -> Result<Zone, String> {
-        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, entries: Mutex::default() })
+    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64)) -> Result<Zone, String> {
+        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, entries: Mutex::default() })
     }
 
     /// Notes a use of the key, and whether it was used within inactive before: as nginx's
@@ -207,7 +226,11 @@ impl Zone {
 
     fn file(&self, dir: &std::path::Path, key: &str) -> std::path::PathBuf {
         use md5::Digest;
-        let name = md5::Md5::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        self.named(dir, &md5::Md5::digest(key.as_bytes()).into())
+    }
+
+    fn named(&self, dir: &std::path::Path, md5: &[u8; 16]) -> std::path::PathBuf {
+        let name = md5.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let (mut path, mut end) = (dir.to_path_buf(), name.len());
         for &l in &self.levels { path.push(&name[end - l..end]); end -= l; }
         path.join(name)
@@ -216,6 +239,7 @@ impl Zone {
     fn kept<'a>(&self, entries: &'a mut HashMap<String, Entry>, key: &str) -> Option<&'a Entry> {
         if !self.touched(key) {
             entries.remove(key);
+            self.keys.with(key, |s| s.blocks = 0);
             if let Some(dir) = &self.dir { let _ = std::fs::remove_file(self.file(dir, key)); }
             return None;
         }
@@ -279,6 +303,26 @@ impl Zone {
         self.save(key, &e);
         self.touched(key);
         self.entries.lock().unwrap().insert(key.to_string(), e);
+        self.trim(key);
+    }
+
+    /// Notes what the key's file takes, and, as nginx's cache manager does, removes the
+    /// least recently used entries while the cache is past max_size or the file system
+    /// has less than min_free left. The entry just stored stays.
+    fn trim(&self, key: &str) {
+        let Some(dir) = self.dir.as_ref().filter(|_| self.limits != (u64::MAX, 0)) else { return };
+        let Some((bsize, free)) = fs(dir) else { return };
+        let blocks = std::fs::metadata(self.file(dir, key)).map_or(0, |m| {
+            let on_disk = m.blocks() * 512;
+            let size = if on_disk > m.len() && on_disk < m.len() + 8 * m.blksize() { on_disk } else { m.len() };
+            size.div_ceil(bsize)
+        });
+        let md5 = self.keys.with(key, |s| { s.blocks = blocks; s.md5 });
+        let (max, mut free) = (self.limits.0 / bsize, free);
+        while let Some(victim) = self.keys.oldest(&md5, |total| total >= max || free < self.limits.1) {
+            let _ = std::fs::remove_file(self.named(dir, &victim.0));
+            free = free.saturating_add(victim.1 * bsize);
+        }
     }
 
     pub async fn lock(&self, key: &str, wait: Duration, age: Duration) -> Option<Option<Held>> {
@@ -300,6 +344,19 @@ impl Zone {
             tokio::time::sleep(aged.min(deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(500))).await;
         }
     }
+}
+
+/// The block size of the file system that holds dir, and the bytes left on it, as nginx counts them.
+#[allow(clippy::unnecessary_cast)] // the types of statvfs differ between systems
+fn fs(dir: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs fills the zeroed struct it is given, and path is a C string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 { return None }
+    let bsize = st.f_bsize as u64;
+    let bsize = if bsize == 0 || bsize % 512 != 0 || bsize > crate::conf::page_size() { 512 } else { bsize };
+    Some((bsize, (st.f_bavail as u64).saturating_mul(st.f_bsize as u64)))
 }
 
 fn encode(key: &str, e: &Entry) -> Vec<u8> {
@@ -344,7 +401,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
         }
     }
 
@@ -491,14 +548,14 @@ mod tests {
     fn kept_in_files() {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600).unwrap();
+        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0)).unwrap();
         let valid = (crate::clock::seconds() + 60, 5, 7);
         let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
         z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), b"body".to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])));
         z.put(("n", "n"), (404, None, Vec::new(), Vec::new()), (Some(3), Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")])), valid, (Vec::new(), &[]));
         z.renew("n", (valid.0 + 1, 0), None);
         std::fs::write(dir.join("junk"), b"x").unwrap();
-        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600).unwrap();
+        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0)).unwrap();
         let e = again.get("k").unwrap();
         assert_eq!((e.status, e.ctype.as_deref(), e.headers.clone(), (*e.body).clone(), e.updating, e.error), (200, Some("text/plain"), headers, b"body".to_vec(), 5, 7));
         assert_eq!(again.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");

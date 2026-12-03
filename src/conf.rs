@@ -40,6 +40,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("index", HSL, 1, usize::MAX, false),
     ("events", MAIN, 0, 0, true),
     ("worker_connections", EVENTS, 1, 1, false),
+    ("multi_accept", EVENTS, 1, 1, false),
+    ("accept_mutex", EVENTS, 1, 1, false),
+    ("use", EVENTS, 1, 1, false),
+    ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
     ("http", MAIN, 0, 0, true),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
@@ -157,6 +161,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_pass_request_body", HSL, 1, 1, false),
     ("fastcgi_pass", LOC | LIF, 1, 1, false),
     ("fastcgi_pass_request_body", HSL, 1, 1, false),
+    ("fastcgi_param", HSL, 2, 3, false),
+    ("fastcgi_catch_stderr", HSL, 1, 1, false),
     ("proxy_connect_timeout", HSL, 1, 1, false),
     ("proxy_read_timeout", HSL, 1, 1, false),
     ("proxy_send_timeout", HSL, 1, 1, false),
@@ -209,6 +215,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_http_version", HSL, 1, 1, false),
     ("gzip_types", HSL, 1, usize::MAX, false),
     ("gzip_min_length", HSL, 1, 1, false),
+    ("gzip_comp_level", HSL, 1, 1, false),
+    ("gzip_buffers", HSL, 2, 2, false),
     ("limit_rate", HSL | LIF, 1, 1, false),
     ("proxy_limit_rate", HSL, 1, 1, false),
     ("limit_rate_after", HSL | LIF, 1, 1, false),
@@ -254,7 +262,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 
 const REPEATED: &[&str] = &[
     "error_log", "index", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
-    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
+    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "ssl_conf_command", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "types", "auth_request_set", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
@@ -455,6 +463,8 @@ pub struct Level {
     pub proxy_pass_request_body: bool,
     pub fastcgi: Option<Arc<Proxy>>,
     pub fastcgi_pass_request_body: bool,
+    pub fastcgi_param: Vec<(String, Template, bool)>,
+    pub fastcgi_catch_stderr: Vec<String>,
     pub proxy_request_buffering: bool,
     pub proxy_http_11: bool,
     pub proxy_h2: bool,
@@ -494,6 +504,8 @@ pub struct Level {
     pub gunzip: bool,
     pub gzip_vary: bool,
     pub gzip_min_length: u64,
+    /// 0 is nginx's default, 1.
+    pub gzip_comp_level: u32,
     pub gzip_http_11: bool,
     pub resolver: Option<Arc<Resolver>>,
     pub resolver_timeout: Duration,
@@ -768,6 +780,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             // SAFETY: sysconf() only reads a system value.
             "worker_processes" if d.args[0] == "auto" => config.workers = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize,
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
+            // Only checked: it binds workers to CPUs, which changes no answer.
+            "worker_cpu_affinity" => cpu_affinity(d)?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "user" if crate::config::analyzing() => {}
@@ -784,9 +798,16 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "events" => for (j, e) in d.block.iter().flatten().enumerate() {
                 b.check(e, EVENTS)?;
                 once(&d.block.as_deref().unwrap_or_default()[..j], e)?;
-                if e.name == "worker_connections" {
-                    let n = Some(&e.args[0]).filter(|v| v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse().ok());
-                    config.connections = n.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
+                match e.name.as_str() {
+                    "worker_connections" => {
+                        let n = Some(&e.args[0]).filter(|v| v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse().ok());
+                        config.connections = n.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
+                    }
+                    // Only checked: they tune how workers accept connections, not what a client gets.
+                    "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
+                    // The methods nginx has on Linux; twinx uses its own.
+                    "use" if !["epoll", "poll", "select"].contains(&e.args[0].as_str()) => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
+                    _ => {}
                 }
             },
             "http" => {
@@ -1249,12 +1270,12 @@ impl Builder<'_> {
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
         for d in block.iter().filter(|d| d.name == "proxy_cache_path") {
             self.check(d, HTTP)?;
-            let ((name, size), levels, inactive) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
+            let ((name, size), levels, inactive, limits) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
             if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {at} in {at}", path.display(), at = d.at)); }
             cache_paths.push((path.clone(), d.at.clone()));
-            let zone = crate::cache::Zone::at(path, &levels, (&name, size), inactive)?;
+            let zone = crate::cache::Zone::at(path, &levels, (&name, size), inactive, limits)?;
             self.zones.insert(name, Arc::new(zone));
         }
         // Named captures of server names are variables everywhere, so they are known first.
@@ -1436,6 +1457,7 @@ impl Builder<'_> {
         let mut commands: Option<Vec<(String, String)>> = None;
         let mut ticket_keys: Option<Vec<PathBuf>> = None;
         let mut proxy_headers: Option<Vec<(String, Template, Written)>> = None;
+        let (mut fastcgi_params, mut catch_stderr): (Option<Vec<(String, Template, bool)>>, Option<Vec<String>>) = (None, None);
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut limits: Option<Vec<crate::limit::Limit>> = None;
         let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
@@ -1706,6 +1728,18 @@ impl Builder<'_> {
                 "proxy_pass_request_headers" => level.proxy_pass_request_headers = flag(d).map_err(at)?,
                 "proxy_pass_request_body" => level.proxy_pass_request_body = flag(d).map_err(at)?,
                 "fastcgi_pass_request_body" => level.fastcgi_pass_request_body = flag(d).map_err(at)?,
+                "fastcgi_param" => {
+                    if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
+                    // Analysis finds fastcgi_param among the directives it keeps, as it did when twinx left it out.
+                    if fastcgi_params.is_none() { level.skipped.retain(|s| s.name != "fastcgi_param"); }
+                    fastcgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
+                    let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
+                    SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
+                    level.skipped.push(kept);
+                    level.skipped_own += 1;
+                }
+                "fastcgi_catch_stderr" => catch_stderr.get_or_insert_default().push(d.args[0].clone()),
                 "fastcgi_pass" => {
                     level.fastcgi = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?));
                     // Analysis finds fastcgi_pass among the directives it keeps, as it did when twinx left it out.
@@ -1743,6 +1777,15 @@ impl Builder<'_> {
                 "gzip_types" => level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "gzip_vary" => level.gzip_vary = flag(d).map_err(at)?,
                 "gzip_min_length" => level.gzip_min_length = size(&d.args[0]).map_err(at)?,
+                "gzip_comp_level" => {
+                    let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
+                    level.gzip_comp_level = n.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| at("value must be between 1 and 9".into()))?;
+                }
+                // Only checked: twinx compresses in buffers of its own, and the body is the same.
+                "gzip_buffers" => {
+                    let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
+                    if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
+                }
                 "sendfile" => level.sendfile = flag(d).map_err(at)?,
                 "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
@@ -1811,6 +1854,8 @@ impl Builder<'_> {
         if let Some(c) = commands { level.ssl_conf_command = c; }
         if let Some(k) = ticket_keys { level.ssl_session_ticket_key = k; }
         if let Some(headers) = proxy_headers { level.proxy_set_header = headers; }
+        if let Some(params) = fastcgi_params { level.fastcgi_param = params; }
+        if let Some(c) = catch_stderr { level.fastcgi_catch_stderr = c; }
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
         if let Some(limits) = limits { level.limit_req = limits; }
         if let Some(conns) = conns { level.limit_conn = conns; }
@@ -1948,6 +1993,17 @@ fn account(user: &str, group: &str, at: &str) -> Result<User, String> {
     if grp.is_null() { return Err(failed("getgrnam", group)) }
     // SAFETY: grp is not null.
     Ok(User { name, uid, gid: unsafe { (*grp).gr_gid } })
+}
+
+/// nginx's checks of the masks: "auto" with at most one mask after it, each of 0, 1 and spaces.
+fn cpu_affinity(d: &Directive) -> Result<(), String> {
+    let masks = if d.args[0] == "auto" { &d.args[1..] } else { &d.args[..] };
+    if d.args[0] == "auto" && masks.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
+    for m in masks {
+        if m.len() > 1024 { return Err(format!("\"worker_cpu_affinity\" supports up to 1024 CPUs only in {}", d.at)) }
+        if let Some(c) = m.chars().rev().find(|c| !matches!(c, '0' | '1' | ' ')) { return Err(format!("invalid character \"{c}\" in \"worker_cpu_affinity\" in {}", d.at)) }
+    }
+    Ok(())
 }
 
 fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
@@ -2621,8 +2677,8 @@ fn check_proxy_buffers(l: &Level) -> Result<(), String> {
     Ok(())
 }
 
-fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>, i64), String> {
-    let (mut zone, mut levels, mut inactive) = (None, Vec::new(), 600);
+fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>, i64, (u64, u64)), String> {
+    let (mut zone, mut levels, mut inactive, mut limits) = (None, Vec::new(), 600, (u64::MAX, 0));
     for a in args {
         let Some((name, value)) = a.split_once('=') else { return Err(format!("invalid parameter \"{a}\"")) };
         let ok = match name {
@@ -2640,13 +2696,14 @@ fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>, i64), Strin
                 true
             }
             "inactive" => crate::expires::parse_time(value).map(|t| inactive = t).is_some(),
-            "max_size" | "min_free" => offset(value).is_ok(),
+            "max_size" => offset(value).map(|n| limits.0 = n).is_ok(),
+            "min_free" => offset(value).map(|n| limits.1 = n).is_ok(),
             _ if ["loader_files", "loader_sleep", "loader_threshold", "manager_files", "manager_sleep", "manager_threshold"].contains(&name) => if name.ends_with("files") { atoi(value) } else { millis(value).is_ok() },
             _ => return Err(format!("invalid parameter \"{a}\"")),
         };
         if !ok { return Err(format!("invalid {name} value \"{a}\"")); }
     }
-    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive))
+    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits))
 }
 
 fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
@@ -2654,7 +2711,7 @@ fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
     (levels.iter().sum::<usize>() <= 10).then_some(levels)
 }
 
-fn page_size() -> u64 {
+pub(crate) fn page_size() -> u64 {
     // SAFETY: sysconf only reads a value of the system.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
@@ -3160,7 +3217,8 @@ mod tests {
         assert_eq!(w[0].0, "t.conf:2");
         assert!(w[0].1.starts_with("no \"fastcgi_param SCRIPT_FILENAME\" applies"), "{}", w[0].1);
         assert_eq!(warned("location /x { fastcgi_param QUERY_STRING $query_string; fastcgi_pass 127.0.0.1:9000; }").len(), 1);
-        assert_eq!(warned(&format!("{script}\nlocation /x {{ fastcgi_param A b; fastcgi_pass 127.0.0.1:9000; }}")).len(), 1);
+        let w = warned(&format!("{script}\nlocation /x {{ fastcgi_param A b; fastcgi_pass 127.0.0.1:9000; }}"));
+        assert_eq!(w.iter().map(|w| w.1.split_once(':').map_or("", |s| s.0)).collect::<Vec<_>>(), ["\"fastcgi_param SCRIPT_FILENAME\" of t.conf", "no \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\""]);
         // Inherited from the server, or set in the location.
         assert!(warned(&format!("{script}\nlocation /x {{ fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
         assert!(warned(&format!("location /x {{ {script} fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
@@ -3284,6 +3342,25 @@ mod tests {
         assert_eq!(build_text("worker_processes 2; events { }").unwrap().workers, 2);
         assert!(build_text("worker_processes auto; events { }").unwrap().workers >= 1);
         assert_eq!(build_text("worker_processes x;").unwrap_err(), "invalid value \"x\" in \"worker_processes\" directive in t.conf:1");
+    }
+
+    #[test]
+    fn tuning() {
+        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; }";
+        assert!(build_text(ok).is_ok());
+        for (conf, err) in [
+            ("events { use kqueue; }", "invalid event type \"kqueue\" in t.conf:1"),
+            ("events { use epoll; use epoll; }", "\"use\" directive is duplicate in t.conf:1"),
+            ("events { multi_accept yes; }", "invalid value \"yes\" in \"multi_accept\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("worker_cpu_affinity 0102; events { }", "invalid character \"2\" in \"worker_cpu_affinity\" in t.conf:1"),
+            ("worker_cpu_affinity auto 01 10; events { }", "invalid number of arguments in \"worker_cpu_affinity\" directive in t.conf:1"),
+            ("events { } http { gzip_comp_level 10; }", "value must be between 1 and 9 in t.conf:1"),
+            ("events { } http { gzip_comp_level x; }", "\"gzip_comp_level\" directive invalid number in t.conf:1"),
+            ("events { } http { gzip_buffers 0 8k; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
+            ("events { } http { gzip_buffers 16 x; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
+        ] {
+            assert_eq!(build_text(conf).err().as_deref(), Some(err), "{conf}");
+        }
     }
 
     #[test]
@@ -4168,14 +4245,14 @@ mod tests {
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { accept_mutex on; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { perl a; } } } }");
+        let (built, notes) = analyzed("events { worker_aio_requests 32; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { ssi on; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["accept_mutex", "hash", "rewrite_log", "ssi", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
+        assert_eq!(notes, ["worker_aio_requests", "hash", "rewrite_log", "ssi", "perl"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
         assert_eq!(build_text("http { server { location / { gzip_proxied any; } } }").unwrap_err(), not_implemented("gzip_proxied"));
-        assert_eq!(build_text("events { accept_mutex on; }").unwrap_err(), not_implemented("accept_mutex"));
+        assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
         assert_eq!(build_text("mail { server { listen 1; } }").unwrap_err(), not_implemented("mail"));
         assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
