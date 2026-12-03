@@ -1356,15 +1356,41 @@ async fn subrequest<'a>(server: &'a Server, to: &Request, uri: &str) -> (Box<Res
 
 async fn sub_body(server: &Server, r: &Request, uri: &str) -> Vec<u8> {
     let (mut resp, at, done) = subrequest(server, r, uri).await;
+    let subbing = subs(at, &done, &resp);
     finish(&mut resp, (at, &done)).await;
     load(&done, at, &mut resp);
-    resp.bytes().to_vec()
+    match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() }
+}
+
+fn typed(types: &[String], resp: &Response) -> bool {
+    let ctype = resp.ctype.as_deref().unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    ctype == "text/html" || types.iter().any(|t| t == "*" || *t == ctype)
 }
 
 fn adds(level: &Level, resp: &Response) -> bool {
-    let ctype = resp.ctype.as_deref().unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-    let typed = ctype == "text/html" || level.addition_types.iter().any(|t| t == "*" || *t == ctype);
-    resp.status == 200 && level.addition.iter().any(|u| !u.is_empty()) && typed
+    resp.status == 200 && level.addition.iter().any(|u| !u.is_empty()) && typed(&level.addition_types, resp)
+}
+
+fn subs(level: &Level, r: &Request, resp: &Response) -> Option<Box<crate::sub::Matches>> {
+    let empty = match (&resp.rest, &resp.file) {
+        (Some(rest), _) => rest.length == Some(0),
+        (_, Some(file)) => file.len == 0,
+        _ => resp.told.map_or(resp.bytes().is_empty(), |told| told == Some(0)),
+    };
+    if level.sub_filter.is_empty() || empty || !typed(&level.sub_filter_types, resp) { return None; }
+    let pattern = |(i, (m, _)): (usize, &(Template, Template))| Some((crate::vars::bytes(&m.render(r, &Sent::default())).to_ascii_lowercase(), i)).filter(|p| !p.0.is_empty());
+    crate::sub::Matches::new(level.sub_filter.iter().enumerate().filter_map(pattern).collect()).map(Box::new)
+}
+
+fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: &crate::sub::Matches) {
+    let proxied = resp.proxied;
+    let dropped = |name: &str| name.eq_ignore_ascii_case("content-length") || !proxied && name.eq_ignore_ascii_case("accept-ranges")
+        || !level.sub_filter_last_modified && (name.eq_ignore_ascii_case("last-modified") || name.eq_ignore_ascii_case("etag"));
+    resp.headers.retain(|h| !dropped(&h.0));
+    resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
+    (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
+    if r.method == "HEAD" { return; }
+    (resp.body, resp.cached) = (m.replace(resp.bytes(), level.sub_filter_once, |i| crate::vars::bytes(&level.sub_filter[i].1.render(r, &Sent::default()))), None);
 }
 
 async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
@@ -1666,6 +1692,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let port = if level.port_in_redirect && local.port() != default { format!(":{}", local.port()) } else { String::new() };
         h.1 = format!("{scheme}://{host}{port}{}", h.1);
     }
+    let (adding, subbing) = (adds(level, &resp), subs(level, r, &resp));
+    if (adding || subbing.is_some()) && r.method != "HEAD" {
+        finish(&mut resp, (level, r)).await;
+        load(r, level, &mut resp);
+    }
     let gzipped = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip"));
     let streams = streams(r, &resp);
     if level.gunzip && gzipped {
@@ -1702,8 +1733,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if ["etag", "last-modified"].contains(&name.to_ascii_lowercase().as_str()) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
         if !value.is_empty() { resp.headers.push((name.clone(), value)); }
     }
-    if adds(level, &resp) { Box::pin(addition(server, level, r, &mut resp)).await; }
-    let streams = streams && resp.rest.is_some();
+    if let Some(m) = &subbing { sub_filter(level, r, &mut resp, m); }
+    if adding { Box::pin(addition(server, level, r, &mut resp)).await; }
     if !streams { finish(&mut resp, (level, r)).await; }
     if resp.generated && !level.server_tokens {
         resp.body = String::from_utf8_lossy(&resp.body).replace(&format!("<hr><center>{NAME}</center>"), "<hr><center>twinx</center>").into_bytes();
@@ -4033,6 +4064,22 @@ pub(crate) mod tests {
         assert_eq!(body("/p/x"), (false, "bodyA".to_string()));
         assert_eq!(body("/c.html"), (true, "body".to_string()));
         assert_eq!(body("/a.html"), (false, "BA".to_string()));
+    }
+
+    #[test]
+    fn sub_filter_replaces_in_the_body_and_in_added_bodies_by_their_own_locations() {
+        let text = "http { server { sub_filter_types text/plain; location / { sub_filter $arg_a X; sub_filter b $arg_b; sub_filter_once off; return 200 aAbB; } \
+            location /add.html { sub_filter a Y; add_before_body /in; add_after_body /out.html; return 200 a; } location /in { return 200 a; } \
+            location /out.html { sub_filter a Z; return 200 a; } location /e { sub_filter a Z; return 200 \"\"; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let body = |uri: &str| { let got = exchanged(&config.servers[0], uri); (got.contains("Content-Length"), got.split_once("\r\n\r\n").unwrap().1.to_string()) };
+        assert_eq!(body("/?a=A&b=-"), (false, "XX--".to_string()));
+        assert_eq!(body("/?b="), (false, "aA".to_string()));
+        assert_eq!(body("/add.html"), (false, "aYZ".to_string()));
+        assert_eq!(body("/e"), (true, String::new()));
+        let built = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).err();
+        assert_eq!(built("http { sub_filter \"\" x; }").as_deref(), Some("empty search pattern in t:1"));
+        assert!(built("http { sub_filter_once on; sub_filter_once on; }").is_some());
     }
 
     async fn pair() -> (Stream, tokio::net::TcpStream) {
