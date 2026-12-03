@@ -93,7 +93,7 @@ struct Places {
     free: usize,
     waiting: std::collections::VecDeque<std::rc::Rc<Place>>,
     warned: i64,
-    logs: Vec<Arc<std::fs::File>>,
+    logs: Vec<Arc<crate::log::Log>>,
 }
 
 #[derive(Debug, Default)]

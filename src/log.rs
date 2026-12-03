@@ -16,9 +16,54 @@ pub struct Format {
     pub escape: Escape,
 }
 
+/// Where log lines go: a file, or a syslog server the socket in `file` is connected to.
+#[derive(Debug)]
+pub struct Log {
+    pub file: File,
+    pub syslog: Option<Syslog>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Syslog {
+    pub facility: usize,
+    pub severity: Option<usize>,
+    pub tag: String,
+    pub hostname: Option<String>,
+}
+
+impl Log {
+    pub fn file(file: File) -> Log {
+        Log { file, syslog: None }
+    }
+}
+
+impl Syslog {
+    fn message(&self, line: &[u8]) -> Vec<u8> {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let level = || std::str::from_utf8(line.get(20..)?).ok()?.strip_prefix('[')?.split(']').next();
+        let severity = self.severity.or_else(|| Some(7 - crate::conf::LEVELS.iter().position(|l| Some(*l) == level())?)).unwrap_or(3);
+        let host = self.hostname.as_ref().map(|h| format!("{h} ")).unwrap_or_default();
+        let head = format!("<{}>{} {host}{}: ", self.facility * 8 + severity, chrono::Local::now().format("%b %e %H:%M:%S"), self.tag);
+        [head.as_bytes(), line].concat()
+    }
+}
+
+impl Write for &Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match &self.syslog {
+            Some(s) => (&self.file).write(&s.message(buf)).map(|_| buf.len()),
+            None => (&self.file).write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&self.file).flush()
+    }
+}
+
 #[derive(Debug)]
 pub enum Target {
-    File(Arc<File>),
+    File(Arc<Log>),
     Path(Template),
 }
 
@@ -102,6 +147,28 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sends_syslog_messages_with_the_level_of_the_line() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        out.connect(socket.local_addr().unwrap()).unwrap();
+        let syslog = |severity, hostname: Option<&str>| Syslog { facility: 1, severity, tag: "t".into(), hostname: hostname.map(str::to_string) };
+        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())), syslog: Some(syslog(None, Some("h"))) };
+        let mut buf = [0u8; 512];
+        for (line, pri) in [("2026/12/03 01:00:00 [warn] 1#0: x\n", "<12>"), ("2026/12/03 01:00:00 [bogus] 1#0: x\n", "<11>"), ("short", "<11>")] {
+            (&log).write_all(line.as_bytes()).unwrap();
+            let n = socket.recv(&mut buf).unwrap();
+            let got = String::from_utf8(buf[..n].to_vec()).unwrap();
+            assert!(got.starts_with(pri) && got.ends_with(&format!(" h t: {}", line.trim_end())), "{got}");
+        }
+        assert!(String::from_utf8(syslog(Some(6), None).message(b"a\n")).unwrap().starts_with("<14>"));
+        let bare = String::from_utf8(syslog(Some(6), None).message(b"a\n")).unwrap();
+        assert!(bare.ends_with(" t: a") && bare.len() == "<14>Dec  3 01:00:00 t: a".len(), "{bare}");
+        let file = Log::file(OpenOptions::new().write(true).open("/dev/null").unwrap());
+        (&file).write_all(b"line\n").unwrap();
+        (&file).flush().unwrap();
+    }
 
     #[test]
     fn cache_keeps_descriptors_of_paths_used_often() {

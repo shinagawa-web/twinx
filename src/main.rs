@@ -305,7 +305,7 @@ fn reopen(config: &conf::Config, owner: Option<libc::uid_t>) {
             if let Err(e) = owned { log(&config.emerg_logs, "emerg", &e); continue }
         }
         // SAFETY: both are open descriptors of this process; the one every holder of the file writes to now names the new file.
-        unsafe { libc::dup3(new.as_raw_fd(), file.as_raw_fd(), libc::O_CLOEXEC) };
+        unsafe { libc::dup3(new.as_raw_fd(), file.file.as_raw_fd(), libc::O_CLOEXEC) };
     }
 }
 
@@ -463,7 +463,7 @@ fn alert(config: &conf::Config, msg: &str) {
     log(&config.alert_logs, "alert", msg)
 }
 
-fn log(logs: &[Arc<std::fs::File>], level: &str, msg: &str) {
+fn log(logs: &[Arc<crate::log::Log>], level: &str, msg: &str) {
     let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
     let line = format!("{time} [{level}] {}#0: {msg}\n", std::process::id());
     logs.iter().for_each(|f| { let _ = (&**f).write_all(line.as_bytes()); });

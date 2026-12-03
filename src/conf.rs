@@ -403,7 +403,7 @@ pub struct Level {
     pub add_inherit: [Inherit; 2],
     pub error_page: Vec<ErrorPage>,
     pub index: Vec<Template>,
-    pub error_log: Vec<(Arc<File>, usize)>,
+    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
     pub log_not_found: bool,
     pub proxy: Option<Arc<Proxy>>,
     /// The proxy_pass directive's URL as written and where it is, as `twinx explain` says them.
@@ -661,11 +661,11 @@ pub struct Config {
     /// Server names that an earlier server has on the same address: the place of the server whose
     /// name is ignored, and nginx's warning for it.
     pub conflicts: Vec<(String, String)>,
-    pub emerg_logs: Vec<Arc<File>>,
-    pub alert_logs: Vec<Arc<File>>,
-    pub notice_logs: Vec<Arc<File>>,
-    pub warn_logs: Vec<Arc<File>>,
-    pub logs: Vec<(PathBuf, Arc<File>)>,
+    pub emerg_logs: Vec<Arc<crate::log::Log>>,
+    pub alert_logs: Vec<Arc<crate::log::Log>>,
+    pub notice_logs: Vec<Arc<crate::log::Log>>,
+    pub warn_logs: Vec<Arc<crate::log::Log>>,
+    pub logs: Vec<(PathBuf, Arc<crate::log::Log>)>,
     pub connections: usize,
     pub workers: usize,
     pub temp_paths: Vec<PathBuf>,
@@ -682,11 +682,11 @@ pub struct User {
 struct Builder<'a> {
     prefix: &'a Path,
     formats: HashMap<String, Arc<Format>>,
-    logs: HashMap<PathBuf, Arc<File>>,
+    logs: HashMap<PathBuf, Arc<crate::log::Log>>,
     upstreams: HashMap<String, Arc<Upstream>>,
     zones: HashMap<String, Arc<crate::cache::Zone>>,
     implicit: Implicit,
-    errors: Vec<(Arc<File>, usize)>,
+    errors: Vec<(Arc<crate::log::Log>, usize)>,
     temp_paths: Vec<(PathBuf, Vec<usize>, Option<String>)>,
     location: String,
     location_no_uri: bool,
@@ -799,6 +799,42 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     config.temp_paths = b.temp_paths.into_iter().map(|t| t.0).collect();
     config.logs = b.logs.into_iter().collect();
     Ok(config)
+}
+
+const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
+
+/// A syslog target: severity= counts only for access logs, an error log line goes with its own level.
+fn syslog(params: &str, access: bool) -> Result<Arc<crate::log::Log>, String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is writable and its length is given.
+    let host = (unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0).then(|| String::from_utf8_lossy(buf.split(|&b| b == 0).next().unwrap_or_default()).to_lowercase());
+    let mut s = crate::log::Syslog { facility: 23, severity: access.then_some(6), tag: "nginx".into(), hostname: host };
+    let mut server = None;
+    for p in params.split_terminator(',') {
+        let (name, value) = p.split_once('=').unwrap_or((p, ""));
+        match name {
+            "server" => server = Some(value),
+            "facility" => s.facility = FACILITIES.iter().position(|f| *f == value).ok_or_else(|| format!("unknown syslog facility \"{value}\""))?,
+            "severity" => s.severity = Some(LEVELS.iter().position(|l| *l == value).map(|i| 7 - i).ok_or_else(|| format!("unknown syslog severity \"{value}\""))?).filter(|_| access).or(s.severity),
+            "tag" if value.len() > 32 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => return Err(format!("syslog \"tag\" {}", if value.len() > 32 { "length exceeds 32" } else { "only allows alphanumeric characters and underscore" })),
+            "tag" => s.tag = value.to_string(),
+            "nohostname" => s.hostname = None,
+            _ => return Err(format!("unknown syslog parameter \"{p}\"")),
+        }
+    }
+    let server = server.ok_or("no syslog server specified")?;
+    let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
+    // Read for checking and explaining, nothing is resolved and the log goes nowhere.
+    let file = if crate::config::analyzing() { File::open("/dev/null").map_err(|e| e.to_string())? } else { connect(&named).ok_or_else(|| format!("host not found in \"{server}\""))? };
+    Ok(Arc::new(crate::log::Log { file, syslog: Some(s) }))
+}
+
+fn connect(server: &str) -> Option<File> {
+    use std::net::ToSocketAddrs;
+    let addr = server.to_socket_addrs().ok()?.next()?;
+    let socket = std::net::UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
+    socket.connect(addr).ok()?;
+    Some(File::from(std::os::fd::OwnedFd::from(socket)))
 }
 
 /// The level an error_log directive names, if any. A debug_* word, which only a build with
@@ -1126,41 +1162,32 @@ impl Builder<'_> {
         })
     }
 
-    fn open(&mut self, p: &str) -> Result<Arc<File>, String> {
+    fn open(&mut self, p: &str) -> Result<Arc<crate::log::Log>, String> {
         let path = self.path(p);
         if let Some(f) = self.logs.get(&path) { return Ok(f.clone()); }
         // Read for checking and explaining, a log goes nowhere and no file is made.
         let target = if crate::config::analyzing() { Path::new("/dev/null") } else { path.as_path() };
         let file = OpenOptions::new().create(true).append(true).open(target);
-        let file = Arc::new(file.map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))?);
+        let file = Arc::new(crate::log::Log::file(file.map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))?));
         self.logs.insert(path, file.clone());
         Ok(file)
     }
 
-    /// Where an error log goes: standard error, or a file under the prefix. A syslog server
-    /// is not implemented: serving stops at it, checking notes it and writes nowhere.
-    fn error_log_file(&mut self, d: &Directive) -> Result<Arc<File>, String> {
+    /// Where an error log goes: standard error, a syslog server, or a file under the prefix.
+    fn error_log_file(&mut self, d: &Directive) -> Result<Arc<crate::log::Log>, String> {
         let p = &d.args[0];
         if p == "stderr" {
             use std::os::fd::AsFd;
             let fd = std::io::stderr().as_fd().try_clone_to_owned().map_err(|e| format!("dup() failed ({e}) in {}", d.at))?;
-            return Ok(Arc::new(File::from(fd)));
+            return Ok(Arc::new(crate::log::Log::file(File::from(fd))));
         }
         // nginx 1.30.6 as built for the reference has no debug support.
         if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {}", d.at)); }
-        if p.starts_with("syslog:") { return self.syslog("error_log", &d.at).map_err(|e| format!("{e} in {}", d.at)); }
+        if let Some(params) = p.strip_prefix("syslog:") { return syslog(params, false).map_err(|e| format!("{e} in {}", d.at)); }
         self.open(p).map_err(|e| format!("{e} in {}", d.at))
     }
 
-    /// Fails without saying where, as the other errors of `access_log` do.
-    fn syslog(&mut self, name: &str, at: &str) -> Result<Arc<File>, String> {
-        let what = format!("\"{name}\" to syslog is not implemented by twinx");
-        if !crate::config::analyzing() { return Err(what); }
-        crate::config::note(at, what);
-        self.open("/dev/null")
-    }
-
-    fn error_log(&mut self, d: &Directive) -> Result<(Arc<File>, usize), String> {
+    fn error_log(&mut self, d: &Directive) -> Result<(Arc<crate::log::Log>, usize), String> {
         let level = log_level(d)?;
         let file = self.error_log_file(d)?;
         Ok((file, level.unwrap_or(4)))
@@ -1346,7 +1373,7 @@ impl Builder<'_> {
     fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
         if crate::config::analyzing() { level.take_skipped(block) }
         let mut logs: Option<Vec<Arc<AccessLog>>> = None;
-        let mut errors: Option<Vec<(Arc<File>, usize)>> = None;
+        let mut errors: Option<Vec<(Arc<crate::log::Log>, usize)>> = None;
         let (mut headers, mut trailers): (Option<Vec<(String, Template, bool, Written)>>, Option<Vec<_>>) = (None, None);
         let mut pages: Option<Vec<ErrorPage>> = None;
         let mut certs: [Option<Vec<PathBuf>>; 2] = [None, None];
@@ -1776,7 +1803,7 @@ impl Builder<'_> {
         if flush && !buffer && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
         let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
-        let target = if args[0].starts_with("syslog:") { Target::File(self.syslog("access_log", at)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
+        let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(syslog(params, true)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
         Ok(Some(Arc::new(AccessLog { target, format, condition, gzip })))
     }
 
@@ -2943,14 +2970,16 @@ mod tests {
         assert_eq!((c.warn_logs.len(), c.servers.len()), (1, 0));
         assert_eq!(build_text("error_log memory:1m;").unwrap_err(), "nginx was built without debug support in t.conf:1");
         assert_eq!(build_text("http { server { error_log memory:1m; } }").unwrap_err(), "nginx was built without debug support in t.conf:1");
-        for (text, name) in [("error_log syslog:server=127.0.0.1 warn;", "error_log"), ("http {\nerror_log syslog:server=127.0.0.1; }", "error_log"), ("http {\n\nserver { access_log syslog:server=127.0.0.1; } }", "access_log")] {
-            let line = text.matches('\n').count() + 1;
-            let what = format!("\"{name}\" to syslog is not implemented by twinx");
-            assert_eq!(build_text(text).unwrap_err(), format!("{what} in t.conf:{line}"));
-            let (built, notes) = analyzed(text);
-            assert!(built.is_ok() && !dir.join(text.split_whitespace().find(|w| w.starts_with("syslog:")).unwrap()).exists(), "{text}");
-            assert!(notes.contains(&format!("t.conf:{line}: {what}")), "{notes:?}");
+        let c = build_text("error_log syslog:server=127.0.0.1:5140,facility=user,severity=alert,tag=t_1 warn; http { server { access_log syslog:severity=alert,server=localhost,nohostname; } }").unwrap();
+        let syslog = c.warn_logs[0].syslog.as_ref().unwrap();
+        assert_eq!((syslog.facility, syslog.severity, syslog.tag.as_str(), syslog.hostname.is_some()), (1, None, "t_1", true));
+        let Target::File(log) = &c.servers[0].level.access_log[0].target else { panic!() };
+        assert_eq!(log.syslog, Some(crate::log::Syslog { facility: 23, severity: Some(1), tag: "nginx".into(), hostname: None }));
+        for (params, e) in [("", "no syslog server specified"), ("server=a,b", "unknown syslog parameter \"b\""), ("server=a,facility=x", "unknown syslog facility \"x\""), ("server=a,severity=x", "unknown syslog severity \"x\""), ("server=a,tag=a-b", "syslog \"tag\" only allows alphanumeric characters and underscore"), (&format!("server=a,tag={}", "a".repeat(33)), "syslog \"tag\" length exceeds 32"), ("server=host.invalid", "host not found in \"host.invalid\"")] {
+            assert_eq!(build_text(&format!("error_log syslog:{params};")).unwrap_err(), format!("{e} in t.conf:1"));
         }
+        let (built, notes) = analyzed("error_log syslog:server=host.invalid;");
+        assert!(built.is_ok() && notes.is_empty(), "{notes:?}");
     }
 
     #[test]
