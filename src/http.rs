@@ -2209,7 +2209,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if written && level.post_action.is_some() { Box::pin(post_action(server, r, level, Some(stream))).await; }
     if !level.access_log.is_empty() {
         let status = if resp.http09 { 9 } else { resp.status };
-        let sent = Sent { status, bytes, body, complete: written && !cut, ..so_far(*resp, trailers) };
+        let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
+        let sent = Sent { status, bytes, body, complete: written && !cut, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
     recycle(out);
