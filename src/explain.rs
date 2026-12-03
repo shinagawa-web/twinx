@@ -367,13 +367,13 @@ fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: boo
     // After a rewrite, serving sends the URI as rewritten, without proxy_pass's URI part.
     let unparted = Proxy { uri: None, ..(**p).clone() };
     let sent = if moved && p.uri.is_some() && level.try_files.is_none() { &unparted } else { &**p };
-    let (host, uri) = match crate::http::upstream_uri(sent, r, &l.path) {
+    let (host, uri, ssl) = match crate::http::upstream_uri(sent, r, &l.path) {
         Ok(t) => t,
         Err(e) => return vec![format!("upstream {} status=500 {e}", w.at)],
     };
     let upstream = match &p.url {
         None => w.value.strip_suffix(p.uri.as_deref().unwrap_or_default()).unwrap_or(&w.value).to_string(),
-        Some(_) => format!("http://{host}"),
+        Some(_) => format!("{}://{host}", if ssl { "https" } else { "http" }),
     };
     // try_files, which asks the filesystem, can change the URI; it is not run when its directory is not here.
     let uri = if level.try_files.is_some() && !tried { "unevaluated".to_string() } else { uri };

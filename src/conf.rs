@@ -341,6 +341,7 @@ pub struct Proxy {
     pub upstream: Arc<Upstream>,
     pub uri: Option<String>,
     pub url: Option<Template>,
+    pub grpc: bool,
     pub groups: HashMap<String, Arc<Upstream>>,
     pub implicit: Implicit,
 }
@@ -1684,7 +1685,8 @@ impl Builder<'_> {
                 "grpc_pass" => {
                     let a = &d.args[0];
                     let url = match (a.strip_prefix("grpc://"), a.strip_prefix("grpcs://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
-                    let proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
+                    let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
+                    if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(Template::parse(a).map_err(at)?), true); }
                     if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
                     (level.proxy, own_proxy, level.grpc) = (Some(Arc::new(proxy)), true, true);
                 }
@@ -2213,12 +2215,12 @@ impl Builder<'_> {
     fn proxy(&self, url: &str) -> Result<Proxy, String> {
         let template = Template::parse(url)?;
         if template.0.iter().any(|p| matches!(p, Part::Var(_))) {
-            return Ok(Proxy { host: String::new(), ssl: false, upstream: Arc::new(Upstream::new(Vec::new())), uri: None, url: Some(template), groups: self.upstreams.clone(), implicit: self.implicit.clone() });
+            return Ok(Proxy { host: String::new(), ssl: false, upstream: Arc::new(Upstream::new(Vec::new())), uri: None, url: Some(template), grpc: false, groups: self.upstreams.clone(), implicit: self.implicit.clone() });
         }
         let (rest, ssl) = url.strip_prefix("http://").map(|r| (r, false)).or_else(|| Some((url.strip_prefix("https://")?, true))).ok_or_else(|| format!("invalid URL prefix in \"{url}\""))?;
         if let Some((path, uri)) = unix_url(rest) {
             let upstream = Arc::new(Upstream::new(vec![Peer::new(Addr::Unix(Path::new(path).into()))]));
-            return Ok(Proxy { host: "localhost".into(), ssl, upstream, uri, url: None, groups: HashMap::new(), implicit: Implicit::default() });
+            return Ok(Proxy { host: "localhost".into(), ssl, upstream, uri, url: None, grpc: false, groups: HashMap::new(), implicit: Implicit::default() });
         }
         let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
         if host_port(host, 80).is_some_and(|(_, port)| port == 0) { return Err(format!("invalid port in upstream \"{rest}\"")); }
@@ -2238,7 +2240,7 @@ impl Builder<'_> {
         };
         let upstream = self.upstreams.get(host).cloned().map_or_else(implicit, Ok);
         let upstream = upstream.map_err(|_| format!("host not found in upstream \"{host}\""))?;
-        Ok(Proxy { host: host.to_string(), ssl, upstream, uri, url: None, groups: HashMap::new(), implicit: Implicit::default() })
+        Ok(Proxy { host: host.to_string(), ssl, upstream, uri, url: None, grpc: false, groups: HashMap::new(), implicit: Implicit::default() })
     }
 }
 
@@ -4329,6 +4331,9 @@ mod tests {
         assert!(!p.grpc && p.proxy.is_some());
         assert!(build_text("http { server { location / { grpc_pass grpc://127.0.0.1:1/x; } } }").is_err());
         assert!(build_text("http { server { grpc_pass 127.0.0.1:1; } }").is_err());
+        let c = build_text("http { server { location / { grpc_pass $arg_b; } } }").unwrap();
+        let p = c.servers[0].locations[0].level.proxy.clone().unwrap();
+        assert!(p.grpc && p.url.as_ref().unwrap().0.len() == 1);
     }
 
     #[test]
