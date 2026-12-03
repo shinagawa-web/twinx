@@ -23,7 +23,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(33);
+my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(43);
 
 ###############################################################################
 
@@ -56,7 +56,19 @@ my @http = (
 	'time with units in a wrong order' => 'keepalive_timeout 30s1m;',
 	'unknown add_header parameter' => 'add_header X-A b c;',
 	'unknown syslog parameter'
-		=> 'error_log syslog:server=127.0.0.1,nosuch;',
+		=> 'error_log syslog:server=127.0.0.1,nosuch;',	'use of a method Linux has not'
+		=> '{ events { use kqueue; } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; } }}',
+	'use given twice' => '{ events { use epoll; use epoll; } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; } }}',
+	'multi_accept not on or off' => '{ events { multi_accept yes; } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; } }}',
+	'accept_mutex not on or off' => '{ events { accept_mutex 1; } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; } }}',
+	'worker_cpu_affinity mask not of 0 and 1'
+		=> '{ worker_cpu_affinity 0102; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; } }}',
+	'worker_cpu_affinity auto with two masks'
+		=> '{ worker_cpu_affinity auto 01 10; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; } }}',
+	'gzip_comp_level above 9' => 'gzip_comp_level 10;',
+	'gzip_comp_level not a number' => 'gzip_comp_level x;',
+	'gzip_buffers of no buffers' => 'gzip_buffers 0 8k;',
+	'gzip_buffers size not a size' => 'gzip_buffers 16 x;',
 );
 
 my @server = (
