@@ -23,7 +23,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(26);
+my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(27);
 
 ###############################################################################
 
@@ -44,6 +44,8 @@ my @http = (
 		. ' server { listen 127.0.0.1:8080 backlog=10; }',
 	'listen with port 0' => 'server { listen 127.0.0.1:0; }',
 	'unknown listen parameter' => 'server { listen 127.0.0.1:8080 nosuch; }',
+	'listen setfib, which Linux has not'
+		=> 'server { listen 127.0.0.1:8080 setfib=1; }',
 	'time with units in a wrong order' => 'keepalive_timeout 30s1m;',
 	'unknown add_header parameter' => 'add_header X-A b c;',
 	'unknown syslog parameter'
