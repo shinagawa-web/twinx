@@ -24,6 +24,7 @@ Among the open failing files (see `docs/loop.md`), take the one in the lowest st
 5. Add Rust unit tests in `src/` or `tests/` for the parts you write.
 6. Write no comments, except one that says why when the code cannot. Never say what nginx or the code does. Comment lines stay at most 1% of the lines of `src/`.
 7. Before pushing, build, run `cargo test` without `--release` and run the file and the files the change may touch. The judge runs every file and rejects the pull request if a subtest that passes on main fails. A file your environment skips is checked only by the judge.
+8. Do not make the configuration of a file that passes land in a skip. The judge runs `twinx check` on the configurations of the files that pass, and rejects the pull request if the check gives a note that it skipped something (`is not implemented by twinx`, `unknown directive`, `is Lua`) or a non-zero exit that main's check of the same file did not give.
 
 ## What to open
 

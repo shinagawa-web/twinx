@@ -66,12 +66,15 @@ pull request into main
   │     anything not under claude/: a human, no limit
   ├─ build and cargo test pass?
   ├─ every subtest that passes on main still passes?
+  ├─ on files that pass, twinx check gives no skip note or refusal main's does not?
   ├─ (Fixer) the file it names now passes?
   ├─ (Fixer) nginx-tests run at least 99% of the lines it adds?
   │
   ├─ yes → judge passes, auto-merge merges it
   └─ no  → judge fails with the reasons in a comment; the pull request stays open
 ```
+
+While nginx-tests run, the judge also runs `twinx check` on every configuration a file starts the server with (`harness/check-configs.sh`). On the files that pass on main and with the pull request, it fails the pull request when the check gives a note that it skipped something (`is not implemented by twinx`, `unknown directive`, `is Lua`) or a non-zero exit that main's check of the same file did not give: twinx would run such a configuration while dropping part of it, or `twinx check` would refuse a configuration that works (#572). Starts are matched by order and notes by text without line numbers. Findings main's check also has, such as the `unknown directive` of configurations written that way on purpose, are listed as recorded, not judged. Where main's results were measured before they recorded the checks, nothing is judged and the findings are only listed. `python3 harness/test_judge.py` tests these rules on hand-written results.
 
 Files that fail on main are allowed: they are the Fixer's work queue. A green `judge` on main means main did not get worse, not that every file passes.
 
