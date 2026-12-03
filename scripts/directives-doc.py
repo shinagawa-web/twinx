@@ -65,7 +65,7 @@ NOOPS = [
     ("server_names_hash_bucket_size` / `server_names_hash_max_size",
      "only size the hash nginx finds a server name in; servers are found by the same names. nginx refuses"
      " to start when the names do not fit (two or more servers on one address, a name longer than the"
-     " bucket), and twinx does not refuse that yet."),
+     " bucket), and twinx refuses them as nginx does."),
     ("listen ... reuseport",
      "only spreads connections over the workers, each with a socket of its own; twinx's workers share"
      " one socket, and the answers are the same."),
@@ -116,14 +116,9 @@ NOOPS = [
      " the value as nginx does."),
     ("ssl_dhparam",
      "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are"
-     " the same. twinx refuses a missing or unreadable file in a server that does TLS, as nginx does,"
-     " but does not read what is in it: nginx also refuses parameters OpenSSL finds too small (1024 bits)"
-     " or a file of no DH parameters."),
-    ("ssl_early_data",
-     "only lets nginx accept TLS 1.3 0-RTT data; the answers to a TLS 1.3 handshake without it are the same."
-     " 0-RTT itself is not exercised by its case, and twinx (rustls with no early data allowed) does not"
-     " accept it: a client sending early data would see it refused where nginx takes it."
-     " twinx checks the value as nginx does."),
+     " the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable"
+     " file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security"
+     " level asks for."),
 ]
 
 # twinx's context flags in src/conf.rs, and the nginx contexts they are.

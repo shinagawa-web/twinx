@@ -63,7 +63,6 @@ my @rows = (
 	'aio_write', 'location', 'aio_write on;', 0,
 	'ssl_buffer_size', 'tls', 'ssl_buffer_size 4k;', 0,
 	'ssl_dhparam', 'tls', 'ssl_dhparam dhparam.pem;', 0,
-	'ssl_early_data', 'tls', 'ssl_early_data on;', 0,
 );
 
 my %block = (main => '', events => '', http => '');

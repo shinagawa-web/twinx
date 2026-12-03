@@ -1425,8 +1425,8 @@ impl Builder<'_> {
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
             if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
             // nginx reads the DH parameters of a server that does TLS when it starts.
-            if let Some(file) = l.ssl_dhparam.as_ref().filter(|f| !crate::config::analyzing() && std::fs::File::open(f).is_err()) {
-                return Err(format!("BIO_new_file(\"{}\") failed", file.display()));
+            if let Some(file) = l.ssl_dhparam.as_ref().filter(|_| !crate::config::analyzing()) {
+                crate::tls::dhparam(file)?;
             }
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
