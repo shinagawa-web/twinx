@@ -387,7 +387,7 @@ fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: boo
 /// ending in "/" the index in effect and the files it tries. None when the location proxies,
 /// passes to FastCGI or has try_files.
 fn file_lines(l: &Location, level: &Level, r: &crate::vars::Request) -> Vec<String> {
-    if level.proxy.is_some() || level.fastcgi.is_some() || level.try_files.is_some() { return Vec::new() }
+    if level.proxy.is_some() || level.fastcgi.is_some() || level.memcached.is_some() || level.try_files.is_some() { return Vec::new() }
     let mut lines = vec![match &level.root_written {
         Some((name, w)) => format!("{name} {} {}", w.at, w.value),
         None => format!("root default {}", level.root.display()),

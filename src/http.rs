@@ -1551,12 +1551,13 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
 }
 
 async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
-    match (&level.proxy, &level.fastcgi) {
-        (Some(p), _) => Box::pin(proxy(p, &grpc_level(level, r), r, prefix, client)).await,
-        (None, Some(f)) => Box::pin(fastcgi(f, level, r, client)).await,
-        (None, None) if level.stub_status => stub_status(r),
-        (None, None) if level.empty_gif => empty_gif(r),
-        (None, None) => otherwise(),
+    match (&level.proxy, &level.fastcgi, &level.memcached) {
+        (Some(p), ..) => Box::pin(proxy(p, &grpc_level(level, r), r, prefix, client)).await,
+        (None, Some(f), _) => Box::pin(fastcgi(f, level, r, client)).await,
+        (None, None, Some(m)) => Box::pin(memcached(m, level, r)).await,
+        _ if level.stub_status => stub_status(r),
+        _ if level.empty_gif => empty_gif(r),
+        _ => otherwise(),
     }
 }
 
@@ -1720,6 +1721,84 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
     let cut = short.map(|n| Box::new(Cut { length: Some(n), malformed: false, failed: None }));
     if let (Some(z), Some(valid), None) = (zone, crate::cache::validity(&level.fastcgi_cache_valid, status), &cut) { z.put((&key, &key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (crate::clock::seconds() + valid.as_secs() as i64, 0, 0), (Vec::new(), &r.headers)); }
     Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, cut, upstream_addr, fastcgi: true, ..Response::default() }
+}
+
+async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
+    let set = r.shared.vars.lock().unwrap().iter().find(|v| v.0 == "memcached_key").map(|v| crate::vars::bytes(&v.1));
+    let Some(key) = set else { error_log(level, r, "the \"$memcached_key\" variable is not set"); return special(500) };
+    let key = crate::memcached::escape(&key);
+    let req = crate::memcached::request(&key);
+    let (up, tag) = (m.upstream.clone(), level as *const Level as usize);
+    let (mut tried, mut tries, mut timed) = (vec![false; up.peers.len()], up.tries(), false);
+    let next = |cond: &str| level.memcached_next_upstream.iter().any(|c| c == cond);
+    loop {
+        let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
+        let (addr, _held) = (up.peers[i].addr.clone(), up.held(i));
+        let url = format!("memcached://{addr}");
+        tries -= 1;
+        let more = tries > 0;
+        let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
+        let mut s = match up.take_for(&addr, tag, false) {
+            Some(c) => c,
+            None => match connect(&addr, None, level).await {
+                Ok(s) => Conn::new(Stream::Tcp(s), Instant::now()),
+                Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); if more && next("error") { continue } return special(502) }
+            },
+        };
+        let (mut buf, mut chunk) = (Vec::new(), vec![0; 16384]);
+        let read = async {
+            tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req).await?;
+            loop {
+                let wanted = match crate::memcached::head(&buf, &key) {
+                    Some(crate::memcached::Head::Value { at, .. }) if r.method == "HEAD" => at,
+                    Some(crate::memcached::Head::Value { length, at, .. }) => at + length + crate::memcached::TRAILER.len(),
+                    Some(_) => 0,
+                    None => usize::MAX,
+                };
+                if buf.len() >= wanted { return Ok(true) }
+                let n = s.stream.read(&mut chunk).await?;
+                if n == 0 { return Ok::<bool, std::io::Error>(false) }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        };
+        let ended = match tokio::time::timeout(level.proxy_read_timeout, read).await {
+            Ok(Ok(ended)) => ended,
+            Ok(Err(_)) => false,
+            Err(_) => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); if more && next("timeout") { continue } return special(504) }
+        };
+        match crate::memcached::head(&buf, &key) {
+            None => { log_at(level, r, "error", "upstream prematurely closed connection while reading response header from upstream", &url); disabled(true); if more && next("error") { continue } return special(502) }
+            Some(crate::memcached::Head::Invalid(e)) => { log_at(level, r, "error", &e, &url); disabled(true); if more && next("invalid_response") { continue } return special(502) }
+            Some(crate::memcached::Head::NotFound { at }) => {
+                log_at(level, r, "info", &format!("key: \"{}\" was not found by memcached while {READING_HEAD}", String::from_utf8_lossy(&key)), &url);
+                disabled(false);
+                if buf.len() == at && r.method != "HEAD" { up.put(s, addr, tag) }
+                if more && next("not_found") { continue }
+                return special(404);
+            }
+            Some(crate::memcached::Head::Value { flags, length, at }) => {
+                disabled(false);
+                let mut headers = Vec::new();
+                if flags & level.memcached_gzip_flag != 0 { headers.push(("Content-Encoding".to_string(), "gzip".to_string())) }
+                let ctype = Some(content_type(level, exten(&r.uri)));
+                let body = buf.get(at..at + length).map(<[u8]>::to_vec);
+                let upstream_addr = Some(addr.to_string());
+                if r.method == "HEAD" { return Response { status: 200, ctype, headers, told: Some(Some(length)), upstream_addr, ..Response::default() } }
+                let Some(body) = body else {
+                    log_at(level, r, "error", &format!("{PREMATURE} while reading upstream"), &url);
+                    let have = buf[at..].to_vec();
+                    return Response { status: 200, ctype, headers, body: have, cut: Some(Box::new(Cut { length: Some(length), malformed: false, failed: None })), upstream_addr, ..Response::default() };
+                };
+                let trailer = &buf[at + length..];
+                match (ended, trailer == crate::memcached::TRAILER) {
+                    (true, true) => up.put(s, addr, tag),
+                    (true, false) => log_at(level, r, "error", "memcached sent invalid trailer while reading upstream", &url),
+                    (false, _) => log_at(level, r, "error", &format!("{PREMATURE} while reading upstream"), &url),
+                }
+                return Response { status: 200, ctype, headers, body, upstream_addr, ..Response::default() };
+            }
+        }
+    }
 }
 
 async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::DuplexStream, wait: Duration) {
