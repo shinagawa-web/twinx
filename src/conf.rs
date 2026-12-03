@@ -58,6 +58,12 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("server_name", SRV, 1, usize::MAX, false),
     ("server_names_hash_bucket_size", HTTP, 1, 1, false),
     ("server_names_hash_max_size", HTTP, 1, 1, false),
+    ("types_hash_max_size", HSL, 1, 1, false),
+    ("proxy_headers_hash_bucket_size", HSL, 1, 1, false),
+    ("proxy_headers_hash_max_size", HSL, 1, 1, false),
+    ("variables_hash_bucket_size", HTTP, 1, 1, false),
+    ("variables_hash_max_size", HTTP, 1, 1, false),
+    ("map_hash_bucket_size", HTTP, 1, 1, false),
     ("location", SRV | LOC, 1, 2, true),
     ("try_files", SRV | LOC, 2, usize::MAX, false),
     ("return", SRV | LOC | SIF | LIF, 1, 2, false),
@@ -856,6 +862,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
                 config.warnings.extend(server_names_hash(block, &config.servers)?);
+                hash_sizes(block)?;
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
                 // Not an error or a warning of nginx: only "twinx check" says it.
@@ -2440,6 +2447,48 @@ fn server_names_hash(block: &[Directive], servers: &[Server]) -> Result<Vec<Stri
         }
     }
     Ok(warnings)
+}
+
+/// Checks the sizes of the types, proxy headers, variables and map hashes set in the http block, as
+/// nginx's ngx_hash_init() does when it builds them: a maximum size of 0, or a bucket too small
+/// for a key (each hash has keys, a map those of its exact names), makes nginx refuse to start.
+/// Only the sizes, for twinx finds these keys in its own way.
+fn hash_sizes(block: &[Directive]) -> Result<(), String> {
+    let line = cacheline();
+    let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
+    let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map").collect();
+    let map_keys: Vec<usize> = maps.iter().flat_map(|d| d.block.iter().flatten())
+        .filter(|e| !e.name.starts_with('~') && !matches!(e.name.as_str(), "default" | "hostnames" | "include" | "volatile"))
+        .map(|e| e.name.strip_prefix('\\').unwrap_or(&e.name).len()).collect();
+    for d in block {
+        let (hash, max) = match d.name.as_str() {
+            "types_hash_max_size" | "proxy_headers_hash_max_size" | "variables_hash_max_size" => (&d.name[..d.name.len() - 9], true),
+            "proxy_headers_hash_bucket_size" | "variables_hash_bucket_size" | "map_hash_bucket_size" => (&d.name[..d.name.len() - 12], false),
+            _ => continue,
+        };
+        if max {
+            let n = d.args[0].parse::<u64>().ok().filter(|&n| n <= i64::MAX as u64)
+                .ok_or_else(|| format!("\"{}\" directive invalid number in {}", d.name, d.at))?;
+            if n == 0 { return Err(format!("could not build {hash}, you should increase {}: 0", d.name)) }
+            continue;
+        }
+        let bucket = size(&d.args[0]).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at))?.div_ceil(line) * line;
+        // A map's bucket is checked below, against its keys, and only when there is a map.
+        if hash == "map_hash" { continue }
+        if bucket > 65536 - line { return Err(format!("could not build {hash}, too large {}: {bucket}", d.name)) }
+        // Every key of the types, proxy headers and variables hashes fits in a bucket of one cache line.
+        if bucket == 0 { return Err(format!("could not build {hash}, you should increase {}: 0", d.name)) }
+    }
+    if maps.is_empty() { return Ok(()) }
+    let bucket = match block.iter().rfind(|d| d.name == "map_hash_bucket_size") {
+        Some(d) => size(&d.args[0]).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at))?,
+        None => line,
+    }.div_ceil(line) * line;
+    if bucket > 65536 - line { return Err(format!("could not build map_hash, too large map_hash_bucket_size: {bucket}")) }
+    if map_keys.iter().any(|&n| bucket < elt(n) + 8) {
+        return Err(format!("could not build map_hash, you should increase map_hash_bucket_size: {bucket}"));
+    }
+    Ok(())
 }
 
 /// The array directives that a level takes from the one around it only when it has none of its

@@ -67,6 +67,13 @@ my @rows = (
 	'http2_max_requests', 'http', 'http2_max_requests 1;', 0,
 	'http2_max_field_size', 'http', 'http2_max_field_size 64;', 0,
 	'http2_max_header_size', 'http', 'http2_max_header_size 64;', 0,
+	'types_hash_max_size', 'http', 'types_hash_max_size 2048;', 0,
+	'proxy_headers_hash_max_size', 'location', 'proxy_headers_hash_max_size 1024;', 0,
+	'proxy_headers_hash_bucket_size', 'location', 'proxy_headers_hash_bucket_size 128;', 0,
+	'variables_hash_max_size', 'http', 'variables_hash_max_size 2048;', 0,
+	'variables_hash_bucket_size', 'http', 'variables_hash_bucket_size 128;', 0,
+	'map_hash_bucket_size', 'http',
+		'map_hash_bucket_size 128; map $uri $tuning { /a 1; }', 0,
 );
 
 my %block = (main => '', events => '', http => '');

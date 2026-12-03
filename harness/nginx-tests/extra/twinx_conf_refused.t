@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(68);
+	->has_daemon('openssl')->plan(81);
 
 ###############################################################################
 
@@ -109,6 +109,20 @@ my @http = (
 	'server_names_hash_max_size 0'
 		=> 'server_names_hash_max_size 0;'
 		. ' server { listen 127.0.0.1:8080; server_name a; }',
+	'types_hash_max_size 0' => 'types_hash_max_size 0;',
+	'types_hash_max_size not a number' => 'types_hash_max_size x;',
+	'proxy_headers_hash_max_size 0' => 'proxy_headers_hash_max_size 0;',
+	'proxy_headers_hash_max_size not a number' => 'proxy_headers_hash_max_size x;',
+	'proxy_headers_hash_bucket_size 0' => 'proxy_headers_hash_bucket_size 0;',
+	'proxy_headers_hash_bucket_size not a size' => 'proxy_headers_hash_bucket_size x;',
+	'variables_hash_max_size 0' => 'variables_hash_max_size 0;',
+	'variables_hash_max_size not a number' => 'variables_hash_max_size x;',
+	'variables_hash_bucket_size 0' => 'variables_hash_bucket_size 0;',
+	'variables_hash_bucket_size not a size' => 'variables_hash_bucket_size x;',
+	'map_hash_bucket_size 0' => 'map_hash_bucket_size 0; map $uri $m { /a 1; }',
+	'map_hash_bucket_size not a size' => 'map_hash_bucket_size x;',
+	'map key too long for map_hash_bucket_size'
+		=> 'map $uri $m { /' . ('a' x 100) . ' 1; }',
 );
 
 my @server = (
