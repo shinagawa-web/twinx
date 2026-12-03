@@ -261,79 +261,61 @@ SAMPLES = {
     "uwsgi_store_access": ("user:rw", None),
     "uwsgi_temp_file_write_size": ("16k", None),
     "zone": ("z 64k", None),
+    # directives that need a file of FILES or a prerequisite of PREREQS
+    "grpc_ssl_password_file": ("password", None),
+    "include": ("empty.conf", None),
+    "limit_req": ("zone=rz", None),
+    "load_module": ("/usr/lib/nginx/modules/ngx_http_image_filter_module.so", None),
+    "modern_browser": ("gecko 1.0", None),
+    "pass": ("127.0.0.1:8091", None),
+    "pid": ("nginx.pid", None),
+    "proxy_ssl_certificate": ("localhost.crt", None),
+    "proxy_ssl_certificate_key": ("localhost.key", None),
+    "proxy_ssl_conf_command": ("Ciphersuites TLS_AES_128_GCM_SHA256", None),
+    "proxy_ssl_crl": ("localhost.crl", None),
+    "proxy_ssl_password_file": ("password", None),
+    "proxy_ssl_trusted_certificate": ("localhost.crt", None),
+    "quic_host_key": ("quic.key", None),
+    "ssl_certificate": ("localhost.crt", None),
+    "ssl_password_file": ("password", None),
+    "sticky": ("cookie srv_id", None),
+    "thread_pool": ("tp threads=2", None),
+    "uwsgi_ssl_password_file": ("password", None),
+    "xml_entities": ("entities.dtd", None),
+    "xslt_stylesheet": ("test.xslt", None),
 }
 
 # Directives left out: no sample argument that is valid without
 # more set up than one directive.
 LEFT_OUT = {
-    "proxy_ssl_certificate": "needs a certificate file",
-    "proxy_ssl_certificate_key": "needs a key file",
-    "proxy_ssl_crl": "needs a CRL file",
-    "proxy_ssl_trusted_certificate": "needs a certificate file",
-    "proxy_ssl_password_file": "reads a password file while parsing",
-    "proxy_ssl_conf_command": "valid commands depend on the OpenSSL build",
+    "ssl_engine": "needs an OpenSSL engine, which the reference image lacks",
 }
 
 # (directive, context) left out of the accepted cases, and why; "*" for every context.
 # NO_SAMPLE: nginx 1.30.6 refuses the arguments the table's kind gives (or the
 # skeleton lacks a prerequisite), and no hand-written sample is there yet.
 NO_SAMPLE = "no valid sample yet"
+NO_GEOIP = "needs a GeoIP database, which the reference image lacks"
 LEFT_OUT_CASES = {
     ("client_body_temp_path", "Http"): NO_SAMPLE,
-    ("daemon", "Main"): NO_SAMPLE,
-    ("events", "Main"): NO_SAMPLE,
     ("fastcgi_temp_path", "Http"): NO_SAMPLE,
-    ("geoip_city", "Http"): NO_SAMPLE,
-    ("geoip_city", "Stream"): NO_SAMPLE,
-    ("geoip_country", "Http"): NO_SAMPLE,
-    ("geoip_country", "Stream"): NO_SAMPLE,
-    ("geoip_org", "Http"): NO_SAMPLE,
-    ("geoip_org", "Stream"): NO_SAMPLE,
-    ("geoip_proxy", "Http"): NO_SAMPLE,
-    ("grpc_ssl_password_file", "Http"): NO_SAMPLE,
-    ("grpc_ssl_password_file", "HttpLocation"): NO_SAMPLE,
-    ("grpc_ssl_password_file", "HttpServer"): NO_SAMPLE,
-    ("limit_req", "Http"): NO_SAMPLE,
-    ("limit_req", "HttpLocation"): NO_SAMPLE,
-    ("limit_req", "HttpServer"): NO_SAMPLE,
-    ("load_module", "Main"): NO_SAMPLE,
+    ("geoip_city", "Http"): NO_GEOIP,
+    ("geoip_city", "Stream"): NO_GEOIP,
+    ("geoip_country", "Http"): NO_GEOIP,
+    ("geoip_country", "Stream"): NO_GEOIP,
+    ("geoip_org", "Http"): NO_GEOIP,
+    ("geoip_org", "Stream"): NO_GEOIP,
+    ("geoip_proxy", "Http"): NO_GEOIP,
     ("log_format", "Stream"): NO_SAMPLE,
-    ("modern_browser", "Http"): NO_SAMPLE,
-    ("modern_browser", "HttpLocation"): NO_SAMPLE,
-    ("modern_browser", "HttpServer"): NO_SAMPLE,
-    ("pass", "StreamServer"): NO_SAMPLE,
-    ("pid", "Main"): NO_SAMPLE,
     ("proxy_ssl_name", "Stream"): NO_SAMPLE,
     ("proxy_ssl_name", "StreamServer"): NO_SAMPLE,
     ("proxy_temp_path", "Http"): NO_SAMPLE,
-    ("quic_host_key", "Http"): NO_SAMPLE,
-    ("quic_host_key", "HttpServer"): NO_SAMPLE,
     ("root", "Http"): NO_SAMPLE,
     ("scgi_temp_path", "Http"): NO_SAMPLE,
     ("server", "Http"): NO_SAMPLE,
     ("server", "Mail"): NO_SAMPLE,
     ("server", "Stream"): NO_SAMPLE,
-    ("ssl_certificate", "Http"): NO_SAMPLE,
-    ("ssl_certificate", "HttpServer"): NO_SAMPLE,
-    ("ssl_certificate", "Stream"): NO_SAMPLE,
-    ("ssl_certificate", "StreamServer"): NO_SAMPLE,
-    ("ssl_engine", "Main"): NO_SAMPLE,
-    ("ssl_password_file", "Http"): NO_SAMPLE,
-    ("ssl_password_file", "HttpServer"): NO_SAMPLE,
-    ("ssl_password_file", "Mail"): NO_SAMPLE,
-    ("ssl_password_file", "MailServer"): NO_SAMPLE,
-    ("ssl_password_file", "Stream"): NO_SAMPLE,
-    ("ssl_password_file", "StreamServer"): NO_SAMPLE,
-    ("sticky", "HttpUpstream"): NO_SAMPLE,
-    ("thread_pool", "Main"): NO_SAMPLE,
-    ("uwsgi_ssl_password_file", "Http"): NO_SAMPLE,
-    ("uwsgi_ssl_password_file", "HttpLocation"): NO_SAMPLE,
-    ("uwsgi_ssl_password_file", "HttpServer"): NO_SAMPLE,
     ("uwsgi_temp_path", "Http"): NO_SAMPLE,
-    ("xml_entities", "Http"): NO_SAMPLE,
-    ("xml_entities", "HttpLocation"): NO_SAMPLE,
-    ("xml_entities", "HttpServer"): NO_SAMPLE,
-    ("xslt_stylesheet", "HttpLocation"): NO_SAMPLE,
 }
 
 # Arguments for a directive in one context: (arguments, block body).
@@ -364,6 +346,48 @@ PREREQS = {
     "scgi_cache": {("*", HTTP): "scgi_cache_path scache keys_zone=sz:1m; "},
     "uwsgi_cache": {("*", HTTP): "uwsgi_cache_path ucache keys_zone=uz:1m; "},
     "memcached_pass": {("*", "location / { "): "set $memcached_key $uri; "},
+    "limit_req": {("*", HTTP): "limit_req_zone $remote_addr zone=rz:1m rate=1r/s; "},
+    "ssl_certificate": {("*", HTTP): "ssl_certificate_key localhost.key; ",
+                        ("*", "stream { "): "ssl_certificate_key localhost.key; "},
+    "proxy_ssl_certificate": {("*", HTTP): "proxy_ssl_certificate_key localhost.key; ",
+                              ("*", "stream { "): "proxy_ssl_certificate_key localhost.key; "},
+}
+
+# Files written into the test directory first, for the directives that read one
+# while parsing: name -> contents.
+FILES = {
+    "empty.conf": "",
+    "password": "secret\n",
+    "quic.key": "0123456789abcdef0123456789abcdef\n",
+    "entities.dtd": '<!ENTITY nbsp "&#xa0;">\n',
+    "test.xslt": '<xsl:stylesheet version="1.0"'
+    ' xmlns:xsl="http://www.w3.org/1999/XSL/Transform"/>\n',
+    # made once with openssl: a self-signed prime256v1 certificate valid for
+    # 100 years, its key, and an empty CRL it signed
+    "localhost.crt": """-----BEGIN CERTIFICATE-----
+MIIBXTCCAQSgAwIBAgIUNng08szpRcQUArN6J35EuyTKmoYwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMzAwNDAyNloYDzIxMjYxMTA5
+MDA0MDI2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAASoNBz0cVWZNvalm9nlDoUAB5Py8z4CZscZPex+ljdWuMf4J4jZcysO
+f583wSPoh/BgoVaS1UQrm0RmsvFacx3PozIwMDAdBgNVHQ4EFgQUiTSSTAH/4TDK
+deuqLWGRIG3rOKUwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiA+
+WFZqOOyFlOloGlFoTtAywoqOxcl556SEXoDd60lsmgIgZhy7aoaA+u3N3uIVjy0P
+0fR2HGMYR/77Bf9QKkXwxVo=
+-----END CERTIFICATE-----
+""",
+    "localhost.key": """-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKmLz4PiCxGGOHaYP
+rOt8BPJTUeJPvWZ4OVrP38DqDS6hRANCAASoNBz0cVWZNvalm9nlDoUAB5Py8z4C
+ZscZPex+ljdWuMf4J4jZcysOf583wSPoh/BgoVaS1UQrm0RmsvFacx3P
+-----END PRIVATE KEY-----
+""",
+    "localhost.crl": """-----BEGIN X509 CRL-----
+MIGsMFUCAQEwCgYIKoZIzj0EAwIwFDESMBAGA1UEAwwJbG9jYWxob3N0Fw0yNjEy
+MDMwMDQwMjZaGA8yMTI2MTEwOTAwNDAyNlqgDjAMMAoGA1UdFAQDAgEBMAoGCCqG
+SM49BAMCA0cAMEQCIHNd5bG/RIUtihqdZ3Qe5OAL2T0L2j4HU5y0upFf0DRlAiBh
+OlbSjxDzIDvcooHV7j0oO/AUrpIYd2pqCX0Wt+C9CA==
+-----END X509 CRL-----
+""",
 }
 
 # Where a directive is put: each context's configuration, with X for it.
@@ -391,12 +415,14 @@ WRAP = {
     "MailServer": "events { } mail { server { listen 127.0.0.1:8025; protocol imap;"
     " auth_http 127.0.0.1:8081; X } }",
 }
+# include is allowed in every context: it is tried in http.
+WRAP["Any"] = WRAP["Http"]
 
 # A line of a skeleton that the directive under test replaces: a stream server
 # has one handler, a mail server one protocol.
 REPLACES = {
     "return": "return x; ", "proxy_pass": "return x; ", "pass": "return x; ",
-    "protocol": "protocol imap; ", "events": "events { } ",
+    "protocol": "protocol imap; ", "events": "events { }",
 }
 
 # Modules the reference image has as dynamic modules, loaded first.
@@ -451,13 +477,13 @@ def cases(name, entries, samples):
     in a context it is not allowed in, and with too few and too many arguments,
     built on the accepted case of samples, {context: (module, kind, counts, args, body)}."""
     allowed = sorted({c for e in entries for c in e[1]})
-    if "Any" in allowed or not samples:
+    if not samples:
         return []
     where = next((c for c in ALLOWED_ORDER if c in samples), next(iter(samples)))
     module, kind, counts, args, body = samples[where]
     out = []
 
-    wrong = next((c for c in REFUSED_ORDER if c not in allowed), None)
+    wrong = None if "Any" in allowed else next((c for c in REFUSED_ORDER if c not in allowed), None)
     if wrong:
         out.append((f"{name} in {wrong}", wrap(wrong, directive(name, args, body), name, module),
                     "refused", NOT_ALLOWED % name))
@@ -511,6 +537,8 @@ use POSIX qw/ WNOHANG /;
 my $t = Test::Nginx->new()->has(qw/http proxy rewrite gzip upstream_keepalive/)
 	->plan(%d);
 
+# the files the directives under test read
+%s
 ###############################################################################
 
 # each: a name, a configuration, the verdict of -t, and for a refused case
@@ -552,7 +580,10 @@ sub check {
 	my $d = $t->testdir();
 	$said = undef;
 
-	$t->write_file_expand('nginx.conf', "%%%%TEST_GLOBALS%%%%\\ndaemon off;\\n$conf\\n");
+	# the case of pid sets it instead of TEST_GLOBALS; a daemon is never started
+	my $globals = $t->test_globals();
+	$globals =~ s/^pid .*\\n//m if $conf =~ /^pid /;
+	$t->write_file_expand('nginx.conf', "$globals\\n$conf\\n");
 
 	my $pid = fork();
 	die "Unable to fork(): $!\\n" unless defined $pid;
@@ -669,7 +700,8 @@ def main():
     all_cases = accepted_cases + refused_cases
     body = "".join(f"\t{perl_string(n)},\n\t\t{perl_string(c)},\n\t\t'{v}', {perl_string(t)},\n"
                    for n, c, v, t in all_cases)
-    OUT.write_text(HEAD % len(all_cases) + body + TAIL % ())
+    files = "".join(f"$t->write_file({perl_string(n)}, {perl_string(c)});\n" for n, c in FILES.items())
+    OUT.write_text(HEAD % (len(all_cases), files) + body + TAIL % ())
     reasons = {}
     for _, _, why in left:
         reasons[why] = reasons.get(why, 0) + 1
