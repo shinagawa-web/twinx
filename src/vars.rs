@@ -246,7 +246,7 @@ pub fn changeable(name: &str) -> bool {
 fn kept(var: &Var) -> bool {
     matches!(var, Var::Geo(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
         | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslClientSigalg
-        | Var::SslAlpnProtocol | Var::SslNone | Var::SslClient(_))
+        | Var::SslAlpnProtocol | Var::SslNone | Var::SslEarlyData | Var::SslClient(_))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -354,6 +354,7 @@ pub enum Var {
     RequestCompletion,
     ProxyProtocolTlv(String),
     SslNone,
+    SslEarlyData,
     SslClient(&'static str),
     LimitRate,
     Capture(String),
@@ -369,6 +370,7 @@ pub enum Var {
     GzipRatio,
     LimitReq,
     LimitConn,
+    Stat(crate::shm::Stat),
     ProxyProtocol(bool, bool),
     RealipRemote(bool),
     Geo(std::sync::Arc<crate::geo::Geo>),
@@ -400,7 +402,7 @@ impl Var {
             ("ssl_client_verify", Var::SslClientVerify), ("ssl_client_s_dn", Var::SslClientSDn),
             ("ssl_session_id", Var::SslSessionId), ("ssl_cipher", Var::SslCipher), ("ssl_ciphers", Var::SslCiphers),
             ("ssl_curve", Var::SslCurve), ("ssl_curves", Var::SslCurves), ("ssl_sigalg", Var::SslSigalg), ("ssl_client_sigalg", Var::SslClientSigalg),
-            ("ssl_alpn_protocol", Var::SslAlpnProtocol), ("ssl_early_data", Var::SslNone), ("ssl_ech_status", Var::SslNone), ("ssl_ech_outer_server_name", Var::SslNone),
+            ("ssl_alpn_protocol", Var::SslAlpnProtocol), ("ssl_early_data", Var::SslEarlyData), ("ssl_ech_status", Var::SslNone), ("ssl_ech_outer_server_name", Var::SslNone),
             ("ssl_client_serial", Var::SslClient("serial")), ("ssl_client_fingerprint", Var::SslClient("fingerprint")),
             ("ssl_client_i_dn", Var::SslClient("i_dn")), ("ssl_client_s_dn_legacy", Var::SslClient("s_dn_legacy")), ("ssl_client_i_dn_legacy", Var::SslClient("i_dn_legacy")),
             ("ssl_client_v_start", Var::SslClient("v_start")), ("ssl_client_v_end", Var::SslClient("v_end")), ("ssl_client_v_remain", Var::SslClient("v_remain")),
@@ -408,6 +410,8 @@ impl Var {
             ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
             ("document_root", Var::DocumentRoot), ("fastcgi_script_name", Var::FastcgiScriptName), ("fastcgi_path_info", Var::FastcgiPathInfo), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
             ("request_id", Var::RequestId), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
+            ("connections_active", Var::Stat(crate::shm::Stat::Active)), ("connections_reading", Var::Stat(crate::shm::Stat::Reading)),
+            ("connections_writing", Var::Stat(crate::shm::Stat::Writing)), ("connections_waiting", Var::Stat(crate::shm::Stat::Waiting)),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
             ("proxy_protocol_addr", Var::ProxyProtocol(false, false)), ("proxy_protocol_port", Var::ProxyProtocol(false, true)), ("proxy_protocol_server_addr", Var::ProxyProtocol(true, false)),
             ("proxy_protocol_server_port", Var::ProxyProtocol(true, true)), ("realip_remote_addr", Var::RealipRemote(false)), ("realip_remote_port", Var::RealipRemote(true)),
@@ -457,6 +461,7 @@ impl Var {
             Var::RequestPort => request_port(r).to_string(),
             Var::IsRequestPort => (if request_port(r).is_empty() { "" } else { ":" }).to_string(),
             Var::Pid => std::process::id().to_string(),
+            Var::Stat(s) => crate::shm::stat(*s).to_string(),
             Var::ServerName => r.server_name.to_string(),
             Var::Scheme => (if r.ssl.is_some() { "https" } else { "http" }).to_string(),
             Var::Https => (if r.ssl.is_some() { "on" } else { "" }).to_string(),
@@ -476,6 +481,9 @@ impl Var {
             Var::SslCurves => r.ssl.as_ref()?.curves.clone(),
             Var::SslAlpnProtocol => r.ssl.as_ref()?.alpn.clone(),
             Var::SslNone => { r.ssl.as_ref()?; String::new() }
+            // nginx gives "1" while the handshake is not complete, that is for a request read from
+            // early data: only the first one on the connection.
+            Var::SslEarlyData => if r.ssl.as_ref()?.early && r.requests == 1 { "1".to_string() } else { String::new() },
             Var::DocumentRoot => r.shared.files.lock().unwrap().clone()?.root(r, s),
             Var::FastcgiScriptName => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).0,
             Var::FastcgiPathInfo => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).1,
@@ -745,6 +753,12 @@ pub(crate) mod tests {
             shared: Default::default(),
             ssl: None,
         }
+    }
+
+    #[test]
+    fn connections_variables() {
+        let t = Template::parse("$connections_active $connections_reading $connections_writing $connections_waiting").unwrap();
+        assert!(t.render(&request(), &Sent::default()).split(' ').all(|n| n.parse::<u64>().is_ok()));
     }
 
     #[test]

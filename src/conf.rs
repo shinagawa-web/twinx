@@ -240,6 +240,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_proxied", HSL, 1, usize::MAX, false),
     ("gzip_disable", HSL, 1, usize::MAX, false),
     ("etag", HSL, 1, 1, false),
+    ("log_subrequest", HSL, 1, 1, false),
     ("reset_timedout_connection", HSL, 1, 1, false),
     ("uninitialized_variable_warn", HSL | SIF | LIF, 1, 1, false),
     ("http2_max_field_size", HTTP | SRV, 1, 1, false),
@@ -260,6 +261,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("deny", HSL | LMT, 1, 1, false),
     ("satisfy", HSL, 1, 1, false),
     ("autoindex", HSL, 1, 1, false),
+    ("stub_status", SRV | LOC, 0, 1, false),
     ("autoindex_format", HSL, 1, 1, false),
     ("charset", HSL | LIF, 1, 1, false),
     ("source_charset", HSL | LIF, 1, 1, false),
@@ -566,6 +568,8 @@ pub struct Level {
     pub gzip_disable: Vec<regex::Regex>,
     pub gzip_disable_msie6: bool,
     pub etag: bool,
+    /// log_subrequest: a subrequest answered at this level is also written to its access logs.
+    pub log_subrequest: bool,
     pub resolver: Option<Arc<Resolver>>,
     pub resolver_timeout: Duration,
     pub proxy_connect_timeout: Duration,
@@ -586,6 +590,7 @@ pub struct Level {
     pub proxy_set_body: Option<Template>,
     pub auth_basic: Option<Template>,
     pub autoindex: bool,
+    pub stub_status: bool,
     pub autoindex_format: crate::autoindex::Format,
     pub charset: Option<Template>,
     pub source_charset: Option<Template>,
@@ -1512,7 +1517,7 @@ impl Builder<'_> {
     fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, fastcgi: None, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy: None, fastcgi: None, stub_status: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
@@ -1685,13 +1690,7 @@ impl Builder<'_> {
                 "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
                 // Only checked: the TLS record size does not change what a client gets.
                 "ssl_buffer_size" => { size(&d.args[0]).map_err(|_| invalid())?; }
-                // rustls takes 0-RTT only with stateful resumption, and nginx takes it with session
-                // tickets too, so twinx does not do it: "on" stops serving, and checking notes it.
-                "ssl_early_data" => if flag(d).map_err(at)? {
-                    let what = "\"ssl_early_data on\" is not implemented by twinx".to_string();
-                    if !crate::config::analyzing() { return Err(format!("{what} in {}", d.at)); }
-                    crate::config::note(&d.at, what);
-                }
+                "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
                 "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
                 "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
@@ -1908,6 +1907,7 @@ impl Builder<'_> {
                 "gzip_types" => level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "gzip_vary" => level.gzip_vary = flag(d).map_err(at)?,
                 "etag" => level.etag = flag(d).map_err(at)?,
+                "log_subrequest" => level.log_subrequest = flag(d).map_err(at)?,
                 "gzip_proxied" => level.gzip_proxied = d.args.iter().try_fold(0, |mask, a| {
                     GZIP_PROXIED.iter().find(|m| m.0 == a).map(|m| mask | m.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
                 })?,
@@ -1988,6 +1988,7 @@ impl Builder<'_> {
                 "early_hints" => level.early_hints = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
                 "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "autoindex" => level.autoindex = flag(d).map_err(at)?,
+                "stub_status" => level.stub_status = true,
                 "autoindex_format" => level.autoindex_format = crate::autoindex::Format::parse(&d.args[0]).map_err(at)?,
                 "charset" => level.charset = (d.args[0] != "off").then(|| Template::parse(&d.args[0])).transpose().map_err(at)?,
                 "source_charset" => level.source_charset = Some(Template::parse(&d.args[0]).map_err(at)?),
@@ -3692,7 +3693,6 @@ mod tests {
             ("events { } http { ssl_buffer_size 1g; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_buffer_size -1; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_early_data yes; }", "invalid value \"yes\" in \"ssl_early_data\" directive, it must be \"on\" or \"off\" in t.conf:1"),
-            ("events { } http { ssl_early_data on; }", "\"ssl_early_data on\" is not implemented by twinx in t.conf:1"),
             ("events { } http { open_file_cache max=0; }", "invalid \"open_file_cache\" parameter \"max=0\" in t.conf:1"),
             ("events { } http { open_file_cache max=+5; }", "invalid \"open_file_cache\" parameter \"max=+5\" in t.conf:1"),
             ("events { } http { open_file_cache inactive=10s; }", "\"open_file_cache\" must have the \"max\" parameter in t.conf:1"),
@@ -4224,6 +4224,15 @@ mod tests {
     }
 
     #[test]
+    fn stub_status_is_not_inherited() {
+        let c = build_text("http { server { stub_status; location / { } location /s { stub_status on; } } }").unwrap();
+        let s = &c.servers[0];
+        assert_eq!((s.level.stub_status, s.locations[0].level.stub_status, s.locations[1].level.stub_status), (true, false, true));
+        assert!(build_text("http { stub_status; }").is_err());
+        assert!(build_text("http { server { stub_status a b; } }").is_err());
+    }
+
+    #[test]
     fn header_buffers() {
         let c = build_text("http { connection_pool_size 128; client_header_buffer_size 128; server { large_client_header_buffers 5 256; } }").unwrap();
         assert_eq!((c.servers[0].level.header_buffer, c.servers[0].level.large_header_buffers), (128, (5, 256)));
@@ -4570,7 +4579,7 @@ mod tests {
 
     #[test]
     fn analysis_reads_the_variable_each_skipped_directive_defines() {
-        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "log_subrequest on;"];
+        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "msie_padding on;"];
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
         assert_eq!(vars, [None, None, None, None, Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
@@ -4578,14 +4587,14 @@ mod tests {
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nlog_subrequest on;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nmsie_padding on;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: \"perl_set\" directive is not implemented by twinx",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
-            "t.conf:6: \"log_subrequest\" directive is not implemented by twinx",
+            "t.conf:6: \"msie_padding\" directive is not implemented by twinx",
             "t.conf:11: \"stream\" directive is not implemented by twinx",
             "t.conf:11: \"server\" directive is not implemented by twinx",
             "t.conf:11: \"listen\" directive is not implemented by twinx",
@@ -4598,7 +4607,7 @@ mod tests {
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
-        assert_eq!(build_text("http { server { location / { log_subrequest on; } } }").unwrap_err(), not_implemented("log_subrequest"));
+        assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; } }").unwrap_err(), not_implemented("stream"));
         assert_eq!(build_text("mail { server { listen 1; } }").unwrap_err(), not_implemented("mail"));
@@ -4711,23 +4720,23 @@ mod tests {
     fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
         // As nginx 1.30.6 refuses each.
         let refused = |text: &str| analyzed(text).0.unwrap_err();
-        assert_eq!(refused("log_subrequest on;\nevents { }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("msie_padding on;\nevents { }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"), "\"map\" directive is not allowed here in t.conf:5");
-        assert_eq!(refused("events { log_subrequest on; }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { if ($uri) { log_subrequest on; } } }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { if ($uri) { log_subrequest on; } } } }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { limit_except GET { log_subrequest on; } } } }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; log_subrequest on; } }"), "\"log_subrequest\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { msie_padding on; }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { if ($uri) { msie_padding on; } } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { if ($uri) { msie_padding on; } } } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { limit_except GET { msie_padding on; } } } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; msie_padding on; } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
         // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_types text/x;\nserver {\nlocation / {\nlog_subrequest on;\n}\n}\n}");
+        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_types text/x;\nserver {\nlocation / {\nmsie_padding on;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"ssi_types\" directive is not implemented by twinx", "t.conf:7: \"log_subrequest\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:4: \"ssi_types\" directive is not implemented by twinx", "t.conf:7: \"msie_padding\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { server { listen 1; proxy_timeout 1s; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["stream", "server", "listen", "proxy_timeout"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")));
         // Serving is unchanged: it stops at the directive.
-        assert_eq!(build_text("log_subrequest on;").unwrap_err(), "\"log_subrequest\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("msie_padding on;").unwrap_err(), "\"msie_padding\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -4736,11 +4745,11 @@ mod tests {
         let refused = |text: &str| analyzed(text).0.unwrap_err();
         let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
         let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
-        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nlog_subrequest on;\n}\n}"), not_allowed("log_subrequest", 5));
-        assert_eq!(refused("events { }\nstream {\nlog_subrequest on;\n}"), not_allowed("log_subrequest", 3));
+        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nmsie_padding on;\n}\n}"), not_allowed("msie_padding", 5));
+        assert_eq!(refused("events { }\nstream {\nmsie_padding on;\n}"), not_allowed("msie_padding", 3));
         assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"), invalid("proxy_timeout", 5));
         assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
-        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nlog_subrequest on;\n}\n}"), not_allowed("log_subrequest", 5));
+        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nmsie_padding on;\n}\n}"), not_allowed("msie_padding", 5));
         assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
@@ -4800,7 +4809,7 @@ mod tests {
         assert_eq!(build_text("http { gzip_proxied; }").unwrap_err(), invalid("gzip_proxied", 1));
         assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), invalid("break", 1));
         // A valid count is accepted: a block, NGX_CONF_1MORE and NGX_CONF_2MORE, and skipped ones.
-        let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\nlog_subrequest on;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");
+        let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\nmsie_padding on;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
         let (built, _) = analyzed("events { } http { log_format f '$uri' '$host' '$status'; server { listen 127.0.0.1:8080; location / { proxy_set_header A b; } } }");
         assert!(built.is_ok(), "{built:?}");

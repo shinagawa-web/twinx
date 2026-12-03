@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 struct Counters {
     connections: AtomicU64,
     temp_numbers: AtomicU64,
+    stats: [AtomicU64; 7],
 }
 
 static COUNTERS: OnceLock<&'static Counters> = OnceLock::new();
@@ -25,7 +26,7 @@ pub fn zeroed(size: usize) -> Result<*mut libc::c_void, String> {
 }
 
 fn fresh() -> Counters {
-    Counters { connections: AtomicU64::new(1), temp_numbers: AtomicU64::new(0) }
+    Counters { connections: AtomicU64::new(1), temp_numbers: AtomicU64::new(0), stats: Default::default() }
 }
 
 pub fn share_counters() -> Result<(), String> {
@@ -43,6 +44,54 @@ pub fn connection_number() -> u64 {
 
 pub fn temp_number(add: u64) -> u64 {
     counters().temp_numbers.fetch_add(add, Ordering::Relaxed) + add
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stat { Accepted, Handled, Requests, Active, Reading, Writing, Waiting }
+
+pub fn stat(s: Stat) -> u64 {
+    counters().stats[s as usize].load(Ordering::Relaxed)
+}
+
+pub fn count(s: Stat) {
+    counters().stats[s as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+pub struct Counted(Stat);
+
+impl Counted {
+    pub fn new(s: Stat) -> Counted {
+        count(s);
+        Counted(s)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        counters().stats[self.0 as usize].fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+pub struct Phase(Option<Counted>);
+
+impl Phase {
+    pub fn reading(&mut self) {
+        if self.0.is_none() {
+            count(Stat::Requests);
+            self.0 = Some(Counted::new(Stat::Reading));
+        }
+    }
+
+    pub fn writing(&mut self) {
+        self.reading();
+        if self.0.as_ref().is_some_and(|h| h.0 == Stat::Reading) { self.0 = Some(Counted::new(Stat::Writing)) }
+    }
+}
+
+pub fn status_page() -> String {
+    let [accepted, handled, requests, active, reading, writing, waiting] = [Stat::Accepted, Stat::Handled, Stat::Requests, Stat::Active, Stat::Reading, Stat::Writing, Stat::Waiting].map(stat);
+    format!("Active connections: {active} \nserver accepts handled requests\n {accepted} {handled} {requests} \nReading: {reading} Writing: {writing} Waiting: {waiting} \n")
 }
 
 #[cfg(test)]
@@ -189,5 +238,37 @@ impl Zone {
             k[0].expire = k[0].expire.max(expire);
             Some(k.map(|k| k.bytes))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_reads_then_writes() {
+        let mut phase = Phase::default();
+        let state = |p: &Phase| p.0.as_ref().map(|c| c.0);
+        assert_eq!(state(&phase), None);
+        phase.reading();
+        assert_eq!(state(&phase), Some(Stat::Reading));
+        phase.reading();
+        phase.writing();
+        assert_eq!(state(&phase), Some(Stat::Writing));
+        let mut direct = Phase::default();
+        direct.writing();
+        assert_eq!(state(&direct), Some(Stat::Writing));
+    }
+
+    #[test]
+    fn status_page_lists_every_counter() {
+        let page = status_page();
+        let lines: Vec<&str> = page.split_inclusive('\n').collect();
+        assert_eq!(lines.len(), 4, "{page:?}");
+        assert!(lines[0].starts_with("Active connections: ") && lines[0].ends_with(" \n"));
+        assert_eq!(lines[1], "server accepts handled requests\n");
+        assert_eq!(lines[2].split(' ').filter(|n| n.parse::<u64>().is_ok()).count(), 3);
+        let words: Vec<&str> = lines[3].split(' ').collect();
+        assert_eq!((words[0], words[2], words[4], words[6]), ("Reading:", "Writing:", "Waiting:", "\n"));
     }
 }

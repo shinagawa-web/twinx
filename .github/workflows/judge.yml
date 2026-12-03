@@ -56,42 +56,28 @@ jobs:
       - name: Load the kernel's TLS module
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
-      # From main's files: the pull request is merged only in the measuring step. Where
-      # the key finds nothing, the last steps build main's and save them under it.
-      - name: Name main's dependencies
-        id: deps
+      # From main's files: the pull request is merged only in the measuring step. Runs on
+      # pull_request_target may only read the cache ("Cache mode: read"), so
+      # judge-caches.yml builds and measures main on every push and saves both under
+      # these keys (harness/judge-keys.sh); a miss here is only slower.
+      - name: Name main's dependencies and nginx's results
+        id: keys
         shell: bash
-        run: |
-          hash=$({ cat Cargo.lock Cargo.toml rust-toolchain.toml \
-            && PYTHONPATH=harness python3 -c 'import run_tests; print(run_tests.RUST_IMAGE)' \
-            && grep '^TWINX_PROFILE=' harness/judge.sh; } | sha256sum | cut -d ' ' -f 1)
-          echo "key=deps-$hash" >> "$GITHUB_OUTPUT"
+        run: harness/judge-keys.sh >> "$GITHUB_OUTPUT"
 
       - name: Restore main's dependencies
         id: deps-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/deps
-          key: ${{ steps.deps.outputs.key }}
-
-      # nginx 1.30.6's results change only with the image the tests run in (its tag is
-      # the hash of harness/nginx-tests, as nginx-tests-image.yml names it), the files
-      # that run (stages.toml, main's stage.txt) and run_tests.py. Runs on
-      # pull_request_target save caches in main's scope, so a later judge finds them.
-      - name: Name nginx's results
-        id: reference
-        shell: bash
-        run: |
-          image=$(PYTHONPATH=harness python3 -c 'import run_tests; print(run_tests.image("nginx").split(":")[1])')
-          files=$(cat harness/stages.toml status/stage.txt harness/run_tests.py | sha256sum | cut -c 1-12)
-          echo "key=nginx-reference-$image-$files" >> "$GITHUB_OUTPUT"
+          key: ${{ steps.keys.outputs.deps }}
 
       - name: Restore nginx's results
         id: reference-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/judge/out/reference.json
-          key: ${{ steps.reference.outputs.key }}
+          key: ${{ steps.keys.outputs.reference }}
 
       # nginx-tests against the merged tree, and against nginx where they were not
       # restored; main is not measured. A pull request that changes only docs and the
@@ -104,13 +90,6 @@ jobs:
           # The verdict is the step "Judge the pull request"; without this, pr gives it.
           VERDICT_STEP: 'true'
         run: '"$RUNNER_TEMP/harness/judge.sh" pr'
-
-      - name: Save nginx's results
-        if: steps.measure.outputs.reference == 'measured'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/judge/out/reference.json
-          key: ${{ steps.reference.outputs.key }}
 
       # Every subtest nginx passes in the files of the completed stages must pass.
       - name: Judge the pull request
@@ -145,21 +124,6 @@ jobs:
             ${{ runner.temp }}/judge/out/verdict.json
             ${{ runner.temp }}/judge/out/comment.md
           if-no-files-found: ignore
-
-      # Where main's dependencies were not in the cache: main built apart from the pull
-      # request (its own JUDGE_DIR, so nothing the pull request's code wrote gets in) and
-      # saved, once per key. Not for a pull request that was not built.
-      - name: Build main's dependencies
-        id: deps-build
-        if: ${{ !cancelled() && steps.deps-cache.outputs.cache-hit != 'true' && steps.measure.outputs.docs_only != 'true' }}
-        run: JUDGE_DIR="$RUNNER_TEMP/judge-deps" DEPS_OUT="$RUNNER_TEMP/deps" "$RUNNER_TEMP/harness/judge.sh" deps
-
-      - name: Save main's dependencies
-        if: ${{ !cancelled() && steps.deps-build.outcome == 'success' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/deps
-          key: ${{ steps.deps.outputs.key }}
 
   comment:
     needs: judge

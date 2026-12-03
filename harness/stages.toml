@@ -185,8 +185,10 @@ files = [
 
 # Stage 8: access, fastcgi and stub_status (#520 step 2). Files that need,
 # besides the modules and test client features of stages 1 to 7, only access,
-# fastcgi and stub_status; files that also need grpc or uwsgi wait for stage 9,
-# and stream later.
+# fastcgi and stub_status. Then the files that use directives twinx did not
+# accept yet (#724, group A), grouped by module, that the image can really run:
+# files that need SCGI, memcached, uwsgi, ffmpeg, CryptX, softhsm2-util, an
+# nginx built --with-debug, or perl, xslt, image_filter or geoip are left out.
 [stage8]
 files = [
   "auth_request.t", "auth_request_satisfy.t", "fastcgi.t", "fastcgi_body.t",
@@ -196,4 +198,51 @@ files = [
   "fastcgi_split.t", "fastcgi_variables.t", "h2_fastcgi_request_buffering.t",
   "http_include.t", "proxy_protocol.t", "proxy_protocol2.t",
   "ssl_proxy_protocol.t", "stub_status.t",
+  # ssi (21)
+  "fastcgi_buffering.t", "gunzip_ssi.t", "memcached_fake.t", "msie_refresh.t",
+  "proxy_cache_lock_ssi.t", "proxy_cache_use_stale.t", "proxy_chunked.t",
+  "proxy_h2_body.t", "proxy_h2_keepalive.t", "proxy_keepalive.t",
+  "proxy_ssi_body.t", "proxy_store.t", "proxy_upgrade.t", "request_id.t",
+  "rewrite_set.t", "ssi.t", "ssi_delayed.t", "ssi_if.t", "ssi_include_big.t",
+  "ssi_waited.t", "subrequest_output_buffer_size.t",
+  # sub (8)
+  "addition_buffered.t", "proxy_unfinished.t", "sub_filter.t",
+  "sub_filter_buffering.t", "sub_filter_merge.t", "sub_filter_multi.t",
+  "sub_filter_multi2.t", "sub_filter_slice.t",
+  # addition (3)
+  "addition.t", "fastcgi_extra_data.t", "proxy_extra_data.t",
+  # mirror (4)
+  "grpc_request_buffering.t", "h2_priority_update.t", "mirror.t",
+  "mirror_proxy.t",
+  # userid (2)
+  "userid.t", "userid_flags.t",
+  # secure_link (1)
+  "secure_link.t",
+  # empty_gif (1)
+  "empty_gif.t",
+  # dav (3)
+  "dav.t", "dav_chunked.t", "dav_utf8.t",
+  # slice (1)
+  "slice.t",
+  # upstream zone, hash, random and sticky (18)
+  "upstream_hash.t", "upstream_max_conns.t", "upstream_max_conns_sticky.t",
+  "upstream_random.t", "upstream_resolve.t", "upstream_resolve_reload.t",
+  "upstream_resolver.t", "upstream_service.t", "upstream_service_reload.t",
+  "upstream_sticky.t", "upstream_sticky_drain.t", "upstream_sticky_learn.t",
+  "upstream_sticky_learn_header.t", "upstream_sticky_next.t",
+  "upstream_sticky_resolve.t", "upstream_sticky_route.t", "upstream_zone.t",
+  "upstream_zone_ssl.t",
+  # grpc (7)
+  "grpc.t", "grpc_early_hints.t", "grpc_next_upstream.t", "grpc_pass.t",
+  "grpc_ssl.t", "grpc_trailers.t", "proxy_ssl_conf_command.t",
+  # fastcgi, proxy, memcached, scgi and uwsgi leftovers (19)
+  "gunzip_memcached.t", "memcached.t", "memcached_fake_extra.t",
+  "memcached_keepalive.t", "memcached_keepalive_stale.t", "scgi.t",
+  "scgi_body.t", "scgi_cache.t", "scgi_extra_data.t", "scgi_gzip.t",
+  "scgi_merge_params.t", "scgi_request_buffering.t",
+  "upstream_hash_memcached.t", "uwsgi.t", "uwsgi_body.t", "uwsgi_ssl.t",
+  "uwsgi_ssl_certificate.t", "uwsgi_ssl_certificate_vars.t",
+  "uwsgi_ssl_verify.t",
+  # referer, random_index, flv and disable_symlinks (4)
+  "http_disable_symlinks.t", "random_index.t", "range_flv.t", "referer.t",
 ]
