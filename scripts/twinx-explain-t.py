@@ -559,7 +559,8 @@ REWRITES = r"""
 # its own path. %%TESTDIR%% is the test's directory; %%TEST_GLOBALS_HTTP%% gives
 # the http level "root %%TESTDIR%%;".
 FILE_PATHS = ["h.txt", "s/inh/a.txt", "s/inh/a b.txt", "o/own/a.txt", "o/own/n/a.txt",
-              "a/b.txt", "a/f.txt", "c/x/y.txt", "s/ix/i2.html", "s/dx/index.html"]
+              "a/b.txt", "a/f.txt", "c/x/y.txt", "s/ix/i2.html", "s/dx/index.html",
+              "d/n/b.txt"]
 
 FILES = r"""
     server {
@@ -581,6 +582,14 @@ FILES = r"""
         }
         location ~ ^/re/(\w+)/(.*)$ {
             alias %%TESTDIR%%/c/$1/$2;
+        }
+        location ~ ^/rf/ {
+            alias %%TESTDIR%%/a/f.txt;
+        }
+        location /i/ {
+            alias %%TESTDIR%%/d/;
+            location /i/n/ {
+            }
         }
         location /ix/ {
             index none.html i2.html;
@@ -750,6 +759,8 @@ CASES = [sl(*c) for c in [
     fl("file: alias for a prefix", "/al/b.txt", "a.example", "a/b.txt"),
     fl("file: alias for an exact location, a file", "/alf", "a.example", "a/f.txt"),
     fl("file: alias for a regex, with captures", "/re/x/y.txt", "a.example", "c/x/y.txt"),
+    fl("file: alias for a regex, no variables, a file", "/rf/x/y.txt", "a.example", "a/f.txt"),
+    fl("file: alias from the outer prefix location", "/i/n/b.txt", "a.example", "d/n/b.txt"),
     fl("file: index, the first that exists", "/ix/", "a.example", "s/ix/i2.html"),
     fl("file: default index", "/dx/", "a.example", "s/dx/index.html"),
 ]
