@@ -182,7 +182,11 @@ jobs:
 
   comment:
     needs: judge
-    if: always() && needs.judge.result != 'skipped'
+    # Not when the run itself is cancelled, as a newer push to the pull request does
+    # (concurrency above): that run's verdict comes later, and a "did not finish" here
+    # would read as a fail (#637). A judge job that fails or times out still comments,
+    # since the run is not cancelled then.
+    if: ${{ !cancelled() && needs.judge.result != 'skipped' }}
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: write
