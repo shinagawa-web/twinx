@@ -7,11 +7,11 @@
 #
 #   - Results for BASE in the cache: BASE.
 #   - Every baseline.yml run on BASE finished without saving them (one failed; or they
-#     succeeded, were cancelled, timed out or did not start, and nothing is saved after
-#     GRACE more polls), so they never come: the newest older main commit (first
+#     succeeded, were cancelled, timed out or did not start, and nothing is saved
+#     GRACE_SECONDS later), so they never come: the newest older main commit (first
 #     parent) that has results, so that a pull request that fixes such a main can
 #     still pass. The comment names it.
-#   - Nothing after WAIT_CAP seconds, or MAX_ERRORS failed calls to GitHub in a row:
+#   - Nothing after WAIT_CAP seconds, or ERROR_SECONDS of failed calls to GitHub in a row:
 #     a failed verdict, "re-run the judge".
 #
 # Environment: BASE, JUDGE_DIR, GH_TOKEN (actions: read), GH_REPO; WAIT_CAP and
@@ -20,10 +20,13 @@ set -euo pipefail
 
 OUT="$JUDGE_DIR/out"
 CAP=${WAIT_CAP:-600}
-INTERVAL=${WAIT_INTERVAL:-25}
+INTERVAL=${WAIT_INTERVAL:-5}
 PREFIX=nginx-tests-unit-
-GRACE=2
-MAX_ERRORS=5
+# In seconds, so that they hold whatever the interval; counted below in polls.
+GRACE_SECONDS=50
+ERROR_SECONDS=125
+GRACE=$(((GRACE_SECONDS + INTERVAL - 1) / INTERVAL))
+MAX_ERRORS=$(((ERROR_SECONDS + INTERVAL - 1) / INTERVAL))
 SHORT=${BASE:0:7}
 
 # The commits main's results are saved for; only main's caches, which the judge may restore.
