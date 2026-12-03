@@ -18,6 +18,8 @@ pub struct Shared {
     pub cache_status: std::sync::Mutex<Option<&'static str>>,
     pub updater: bool,
     pub background: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pub mirrors: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    pub config: std::sync::OnceLock<std::sync::Arc<crate::conf::Config>>,
     pub err_status: std::sync::atomic::AtomicU16,
     pub files: std::sync::Mutex<Option<Files>>,
     pub id: std::sync::OnceLock<String>,
@@ -518,7 +520,7 @@ impl Var {
             Var::ProxyPort => s.proxy_host.as_ref()?.rsplit_once(':').map_or("80", |(_, p)| p).to_string(),
             Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.ip().to_string(), |x| format!("{x}, {}", r.peer.ip())),
             Var::Args => r.target.get(r.args_at()? + 1..).filter(|a| !a.is_empty() || r.shared.unparsed.get().is_some())?.to_string(),
-            Var::RequestBody => String::from_utf8_lossy(&r.body).into_owned(),
+            Var::RequestBody => (!r.body.is_empty() && r.body_file.is_none()).then(|| String::from_utf8_lossy(&r.body).into_owned())?,
             Var::RequestBodyFile => r.body_file.as_ref()?.display().to_string(),
             Var::Arg(name) => {
                 let args = r.target.get(r.args_at()? + 1..)?.split('&');
