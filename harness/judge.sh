@@ -2,14 +2,12 @@
 # Judge a pull request into main. Run by .github/workflows/judge.yml from a copy
 # of main's harness, in a checkout of main ($TWINX_REPO), in phases:
 #
-#   judge.sh baseline   run nginx-tests against nginx (the reference) and
-#                       against twinx built from main as it is; run by
-#                       baseline.yml, which saves the results for judge.yml
-#   judge.sh pr         merge the pull request without committing, build and test
-#                       it, run nginx-tests against it and measure coverage
-#   judge.sh verdict    compare the pull request's results with main's
-#                       (reference.json, baseline.json, unit-main.json in
-#                       $JUDGE_DIR/out) and write the verdict
+#   judge.sh pr         merge the pull request without committing, run nginx-tests
+#                       against nginx (the reference) while it builds and tests
+#                       the merged tree, run nginx-tests against it and measure
+#                       coverage
+#   judge.sh verdict    judge the pull request's results by nginx's (reference.json
+#                       in $JUDGE_DIR/out) on the completed stages, and write the verdict
 #
 # Everything that comes from the pull request (cargo build with its build
 # scripts, cargo test, twinx) runs in a container that sees only a copy of the
@@ -21,16 +19,9 @@
 # and for the pr phase BRANCH, PR_NUMBER, PR_HEAD and BASE (main's commit).
 # PR_REF names a local ref to merge instead of fetching the pull request.
 # DEPS, if set, has main's compiled dependencies; the pr phase moves them away.
-# DURATIONS, if set, names earlier results of main whose seconds order the pr
-# phase's files, longest first; without them the files keep their order.
-# MAIN_RESULTS, if set, is the main commit whose results are in $OUT; when it is BASE
-# and the pull request changes only paths that same_as_main.py lets through, the pr
-# phase lets them stand for the pull request's own (#648). With DEFER set and no MAIN_RESULTS, such a pull
-# request is not measured: the pr phase writes deferred=true to $GITHUB_OUTPUT, so that
-# the workflow runs it again once main's results are there.
-# The verdict phase takes BRANCH, PR_HEAD and BASE, and BASELINE_COMMIT, the main
-# commit main's results were measured on, when it is not BASE. The pr phase ends with
-# the verdict phase unless VERDICT_STEP is set, by a workflow that runs it as a step.
+# The verdict phase takes BRANCH, PR_HEAD and BASE; the completed stages are those below
+# BASE's status/stage.txt. The pr phase ends with the verdict phase unless VERDICT_STEP
+# is set, by a workflow that runs it as a step.
 set -euo pipefail
 export NGINX_TESTS_JOBS=12  # run_tests.py's --jobs: the files mostly sleep, so more than the 4 vCPU (#579)
 
@@ -174,54 +165,10 @@ export_tests_coverage() {
     && sed '1,/^=====REGIONS=====$/d' "$OUT/coverage.raw" > "$OUT/tests-regions.json"
 }
 
-baseline() {
-  local tree="$JUDGE_DIR/main" binary="$JUDGE_DIR/main-twinx"
-  start_pulls nginx twinx
-  rm -rf "$tree" && mkdir -p "$tree"
-  git archive HEAD | tar -x -C "$tree"
-  await_job rust-image
-  if [ -f "$tree/Cargo.toml" ]; then
-    build "$tree" "$RUSTFLAGS_COVERAGE" "$binary" || true
-  fi
-  await_job tests-image
-  python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
-  # Nothing reads these profiles: main is built and run as a pull request is.
-  local profiles="$JUDGE_DIR/main-profiles" status=0
-  rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
-  start_unit_tests "$tree" "$OUT/unit-main.json"
-  # --check-configs: "twinx check" on each configuration, which judge.py compares with the pull request's.
-  # --durations: longest first, by nginx's seconds, the only earlier ones here.
-  python3 "$HARNESS/run_tests.py" --profiles "$profiles" --twinx "$binary" --check-configs \
-    --durations "$OUT/reference.json" --out "$OUT/baseline.json" || status=$?
-  finish_unit_tests || true
-  return "$status"
-}
-
 fail_merge() {
   printf '## judge: fail\n\nThe pull request does not merge cleanly into main. Update the branch.\n' > "$OUT/comment.md"
   echo '{"passed": false, "problems": ["does not merge cleanly into main"]}' > "$OUT/verdict.json"
   exit 1
-}
-
-# Whether the merged tree differs from BASE only in paths that nothing the judge builds,
-# runs or reads comes from (harness/same_as_main.py). Fails closed: only its exit 0, never
-# an error, lets main's results stand in.
-same_as_main() {
-  local status=0
-  python3 "$HARNESS/same_as_main.py" --base "$BASE" || status=$?
-  [ "$status" -eq 0 ]
-}
-
-# Let main's results for BASE stand for the pull request's: its binary and everything
-# the tests read are BASE's. main's unit tests passed (unit-main.json is written only
-# then), and coverage.py finds no line added under src/.
-measured_by_main() {
-  echo "judge: the pull request changes only paths that nothing builds or measures; main's results for $BASE stand for its own"
-  cp "$OUT/baseline.json" "$OUT/results.json"
-  cp "$OUT/unit-main.json" "$OUT/unit.json"
-  rm -f "$OUT/coverage.json" "$OUT/tests.lcov" "$OUT/tests-regions.json"
-  python3 "$HARNESS/coverage.py" --base "$BASE" --out "$OUT/coverage.json" || true
-  printf 'build=success\ntest=success\nmeasured_by=%s\n' "$BASE" > "$OUT/pr-status"
 }
 
 pr() {
@@ -237,22 +184,10 @@ pr() {
   [ "$head" = "$PR_HEAD" ] || fail_merge
   git merge -q --no-ff --no-commit "$head" || fail_merge
 
-  if same_as_main; then
-    if [ "${MAIN_RESULTS:-}" = "$BASE" ] && [ -f "$OUT/reference.json" ] \
-      && [ -f "$OUT/baseline.json" ] && [ -f "$OUT/unit-main.json" ]; then
-      measured_by_main
-      # In an if's body, as at the end of this function, so that set -e holds in verdict.
-      if [ -z "${VERDICT_STEP:-}" ]; then
-        verdict
-      fi
-      return
-    elif [ -n "${DEFER:-}" ] && [ -z "${MAIN_RESULTS:-}" ]; then
-      echo "judge: the pull request changes only paths that nothing builds or measures; waiting for main's results for $BASE"
-      git merge --abort
-      echo "deferred=true" >> "${GITHUB_OUTPUT:-/dev/null}"
-      return
-    fi
-  fi
+  # nginx's results, the reference, while the merged tree builds; run_tests.py makes the
+  # nginx image ready itself. The files it runs are those of the merged tree's stage.
+  rm -f "$OUT/reference.json"
+  start_job reference python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
   start_pulls twinx
 
   # The containers get a copy of the merged tree, never the checkout and its .git.
@@ -276,11 +211,11 @@ pr() {
   local profiles="$JUDGE_DIR/profiles"
   rm -rf "$profiles" && mkdir -p "$profiles" && chmod 0777 "$profiles"
   await_job tests-image
+  await_job reference
   [ "$build" != success ] || start_unit_tests "$tree" "$OUT/unit.json"
-  # --durations: longest first, by the seconds each file took against a main commit,
-  # if any are at hand; main's results for BASE are only needed by the verdict.
+  # --durations: longest first, by the seconds each file took against nginx just now.
   python3 "$HARNESS/run_tests.py" --profiles "$profiles" \
-    --twinx "$binary" --check-configs --durations "${DURATIONS:-}" --out "$OUT/results.json" || true
+    --twinx "$binary" --check-configs --durations "$OUT/reference.json" --out "$OUT/results.json" || true
 
   # Without profiles twinx never ran, and coverage.py counts every added line as missed.
   # With profiles but a failed llvm export, nothing was measured: coverage.json stays
@@ -323,26 +258,15 @@ pr() {
 }
 
 verdict() {
-  local build test measured_by
-  if [ ! -f "$OUT/reference.json" ] || [ ! -f "$OUT/baseline.json" ]; then
-    local message="main's results for \`$(printf %.7s "${BASELINE_COMMIT:-$BASE}")\` are not ready; re-run the judge."
-    printf '## judge: fail\n\n%s\n' "$message" > "$OUT/comment.md"
-    python3 -I -c 'import json, sys; print(json.dumps({"passed": False, "problems": [sys.argv[1]]}))' \
-      "$message" > "$OUT/verdict.json"
-    echo "$message" >&2
-    exit 1
-  fi
+  local build test stage
   build=$(sed -n 's/^build=//p' "$OUT/pr-status")
   test=$(sed -n 's/^test=//p' "$OUT/pr-status")
-  measured_by=$(sed -n 's/^measured_by=//p' "$OUT/pr-status")
-  local extra=()
-  [ -z "${BASELINE_COMMIT:-}" ] || extra=(--baseline-commit "$BASELINE_COMMIT")
-  [ -z "$measured_by" ] || extra+=(--measured-by-main "$measured_by")
+  # main's stage, not the pull request's: a pull request cannot shrink the completed stages.
+  stage=$(git -C "$TWINX_REPO" show "$BASE:status/stage.txt")
   python3 "$HARNESS/judge.py" \
-    --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" "${extra[@]}" \
-    --reference "$OUT/reference.json" --baseline "$OUT/baseline.json" \
-    --results "$OUT/results.json" --coverage "$OUT/coverage.json" \
-    --unit "$OUT/unit.json" --unit-main "$OUT/unit-main.json" \
+    --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" \
+    --stage "$stage" --reference "$OUT/reference.json" \
+    --results "$OUT/results.json" --coverage "$OUT/coverage.json" --unit "$OUT/unit.json" \
     --verdict "$OUT/verdict.json" --comment "$OUT/comment.md"
 }
 
