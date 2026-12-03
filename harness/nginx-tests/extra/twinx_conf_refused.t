@@ -23,7 +23,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(27);
+my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(29);
 
 ###############################################################################
 
@@ -50,6 +50,11 @@ my @http = (
 	'unknown add_header parameter' => 'add_header X-A b c;',
 	'unknown syslog parameter'
 		=> 'error_log syslog:server=127.0.0.1,nosuch;',
+	'server name too long for server_names_hash_bucket_size'
+		=> 'server { listen 127.0.0.1:8080; server_name ' . ('a' x 200) . '; }',
+	'server_names_hash_max_size 0'
+		=> 'server_names_hash_max_size 0;'
+		. ' server { listen 127.0.0.1:8080; server_name a; }',
 );
 
 my @server = (
