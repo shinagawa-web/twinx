@@ -3533,7 +3533,13 @@ impl Search {
 }
 
 fn page(status: u16) -> String {
-    page_with(status, reason(status), "")
+    page_with(status, page_reason(status), "")
+}
+
+/// The reason a generated page shows: the status line's, but for 401, whose
+/// page nginx titles "Authorization Required".
+fn page_reason(status: u16) -> &'static str {
+    if status == 401 { "Authorization Required" } else { reason(status) }
 }
 
 fn reason(status: u16) -> &'static str {
@@ -3541,7 +3547,7 @@ fn reason(status: u16) -> &'static str {
 }
 
 fn page_with(status: u16, title: &str, more: &str) -> String {
-    let reason = reason(status);
+    let reason = page_reason(status);
     format!(
         "<html>\r\n<head><title>{status} {title}</title></head>\r\n<body>\r\n\
          <center><h1>{status} {reason}</h1></center>\r\n{more}<hr><center>{NAME}</center>\r\n</body>\r\n</html>\r\n"
@@ -8286,6 +8292,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn error_page() {
         assert!(page(404).contains("<title>404 Not Found</title>"));
+        assert!(page(401).contains("<title>401 Authorization Required</title></head>\r\n<body>\r\n<center><h1>401 Authorization Required</h1>"));
+        assert_eq!(reason(401), "Unauthorized");
         for (status, title) in [(402, "402 Payment Required"), (407, "407 Proxy Authentication Required"), (507, "507 Insufficient Storage"), (498, "404 Not Found")] {
             let resp = special(status);
             assert_eq!((resp.status, resp.ctype.as_deref()), (status, Some("text/html")));
