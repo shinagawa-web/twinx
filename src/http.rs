@@ -425,7 +425,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
-        let reading = if !reads_body(level, &server.level.script) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !reads_body(level, &server.level.script) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering || level.fastcgi.is_some() && !level.fastcgi_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
         if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
@@ -443,13 +443,13 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 Ok(())
             }
             Err(status) => Err(status),
-            Ok(Some(n)) if (level.proxy.is_some() && !level.proxy_request_buffering || level.fastcgi.is_some() && !level.fastcgi_request_buffering && origin.is_none()) && (buf.len() as u64) < n => {
+            Ok(Some(n)) if level.proxy.is_some() && !level.proxy_request_buffering && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false });
                 Ok(())
             }
-            Ok(None) if (level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_http_11 || level.fastcgi.is_some() && !level.fastcgi_request_buffering && origin.is_none()) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
+            Ok(None) if (level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_http_11 || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 r.body = decode_chunked(&buf, level.max_body).unwrap_or_default().0;
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some((std::mem::take(&mut buf), r.body.len())), rest: Vec::new(), cut: false });
                 Ok(())
@@ -1400,15 +1400,23 @@ async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream, max:
             raw.extend_from_slice(&buf[..got]);
         }
     }
-    while u.left > 0 {
-        let got = client.read(&mut buf[..u.left.min(16384) as usize]).await?;
-        if got == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()) }
+    // An HTTP/2 body ends with the stream, which may come after the declared length.
+    let (streamed, mut out) = (matches!(client, Stream::Pipe(_)), Vec::new());
+    while u.left > 0 || streamed {
+        let waiting = u.left == 0 && !out.is_empty();
+        let got = tokio::select! {
+            biased;
+            got = client.read(&mut buf[..u.left.clamp(1, 16384) as usize]) => got?,
+            () = std::future::ready(()), if waiting => { tokio::io::AsyncWriteExt::write_all(to, &std::mem::take(&mut out)).await?; continue }
+        };
+        if got == 0 && u.left == 0 { break }
+        if got == 0 || u.left == 0 { return Err(std::io::ErrorKind::InvalidData.into()) }
         u.left -= got as u64;
-        let mut out = Vec::with_capacity(got + 16);
-        crate::fastcgi::stdin(&buf[..got], u.left == 0, &mut out);
-        tokio::io::AsyncWriteExt::write_all(to, &out).await?;
+        crate::fastcgi::stdin(&buf[..got], u.left == 0 && !streamed, &mut out);
+        if u.left > 0 || !streamed { tokio::io::AsyncWriteExt::write_all(to, &std::mem::take(&mut out)).await? }
     }
-    Ok(())
+    crate::fastcgi::stdin(&[], streamed, &mut out);
+    tokio::io::AsyncWriteExt::write_all(to, &out).await
 }
 
 fn header_params(headers: &[(String, String)], hidden: &[&str]) -> Vec<(String, Vec<u8>)> {
@@ -7692,6 +7700,31 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!((got, u.rest.as_slice(), u.chunked.is_none()), (want, &b"NEXT"[..], true));
             let mut u = Unread { left: 0, chunked: Some((b"zz\r\n".to_vec(), 0)), rest: Vec::new(), cut: false };
             assert!(stream_stdin(&mut u, &mut client, &mut pair().await.0, 100).await.is_err());
+        });
+    }
+
+    #[test]
+    fn ends_fastcgi_stdin_of_an_http2_body_with_the_stream() {
+        block_on(async {
+            let stdin = |data: &[u8], ended: bool| { let mut out = Vec::new(); crate::fastcgi::stdin(data, ended, &mut out); out };
+            for (sent, slow, more, ok) in [(&b"abc"[..], false, &b""[..], true), (b"abc", true, b"", true), (b"abc", true, b"d", false)] {
+                let ((ours, theirs), (mut to, mut up)) = (tokio::io::duplex(64), pair().await);
+                let (mut client, mut u) = (Stream::Pipe(theirs.into()), Unread { left: 3, chunked: None, rest: Vec::new(), cut: false });
+                let mut ours = Some(ours);
+                let writes = async {
+                    let mut o = ours.take().unwrap();
+                    o.write_all(sent).await.unwrap();
+                    if slow { tokio::time::sleep(Duration::from_millis(50)).await }
+                    o.write_all(more).await.unwrap();
+                    drop(o);
+                };
+                let (done, ()) = tokio::join!(stream_stdin(&mut u, &mut client, &mut to, 100), writes);
+                drop(to);
+                let mut got = Vec::new();
+                up.read_to_end(&mut got).await.unwrap();
+                assert_eq!(done.is_ok(), ok);
+                assert_eq!(got, if ok { [stdin(b"abc", false), stdin(b"", true)].concat() } else { stdin(b"abc", false) });
+            }
         });
     }
 
