@@ -214,7 +214,12 @@ def main():
         "",
         "\"Accepted\" means that twinx reads the directive and uses it when serving. It does not mean that"
         " every argument and option of it is implemented. A configuration with a directive that is"
-        " not accepted does not start: twinx stops with \"directive is not implemented by twinx\".",
+        " not accepted does not start: twinx stops with \"directive is not implemented by twinx\"; with"
+        " \"directive is not supported by twinx\" and what it needs for one that needs a library or OpenSSL"
+        " twinx has not (xslt, image_filter, `ssl_engine`, `ssl_ech_file`); and with nginx's own"
+        " \"unknown directive\" for one whose module the reference nginx is not built with (perl,"
+        " degradation, and the event modules of other systems than Linux). `load_module` is accepted only for"
+        " a module twinx has built in: `ngx_http_geoip_module.so` and `ngx_stream_geoip_module.so`.",
         "",
         "A directive is counted once for each module that has it, in that module's contexts:"
         " `server` of `ngx_http_upstream_module` is accepted, `server` of `ngx_stream_upstream_module` is not."
