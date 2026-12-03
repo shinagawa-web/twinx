@@ -435,7 +435,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if level.proxy.is_some() && !level.proxy_request_buffering || level.fastcgi.is_some() && !level.fastcgi_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering) || level.fastcgi.is_some() && !level.fastcgi_request_buffering { Reading::Unbuffered } else { Reading::Buffered };
         if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
@@ -453,13 +453,13 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 Ok(())
             }
             Err(status) => Err(status),
-            Ok(Some(n)) if level.proxy.is_some() && !level.proxy_request_buffering && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n) => {
+            Ok(Some(n)) if level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false });
                 Ok(())
             }
-            Ok(None) if (level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_http_11 || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
+            Ok(None) if (level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering && level.proxy_http_11) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 r.body = decode_chunked(&buf, level.max_body).unwrap_or_default().0;
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some((std::mem::take(&mut buf), r.body.len())), rest: Vec::new(), cut: false });
                 Ok(())
@@ -1192,7 +1192,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         return (resp, level, owned(to));
     }
     let resp = match level.proxy.as_deref().filter(|p| moved && p.uri.is_some() && level.try_files.is_none()) {
-        Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, level, &to, prefix, client).await }).await),
+        Some(p) => Box::new(Box::pin(async { proxy(&Proxy { uri: None, ..p.clone() }, &grpc_level(level, &to), &to, prefix, client).await }).await),
         None => serve(&to, level, prefix, None, client).await,
     };
     (resp, level, owned(to))
@@ -1516,12 +1516,26 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
 
 async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
     match (&level.proxy, &level.fastcgi) {
-        (Some(p), _) => Box::pin(proxy(p, level, r, prefix, client)).await,
+        (Some(p), _) => Box::pin(proxy(p, &grpc_level(level, r), r, prefix, client)).await,
         (None, Some(f)) => Box::pin(fastcgi(f, level, r, client)).await,
         (None, None) if level.stub_status => stub_status(r),
         (None, None) if level.empty_gif => empty_gif(r),
         (None, None) => otherwise(),
     }
+}
+
+fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
+    if !level.grpc { return Cow::Borrowed(level) }
+    let mut headers = level.grpc_set_header.clone();
+    let trailers = header(r, "te").is_some_and(|te| te.split(',').any(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("trailers")));
+    if trailers && !headers.iter().any(|h| h.0.eq_ignore_ascii_case("te")) { headers.push(("TE".into(), Template(vec![Part::Text("trailers".into())]), crate::conf::Written::default())) }
+    let [connect, read, send] = level.grpc_timeouts;
+    Cow::Owned(Level {
+        proxy_h2: true, proxy_http_11: true, proxy_set_header: headers, proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
+        proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
+        proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: Vec::new(), proxy_pass_header: Vec::new(), proxy_intercept_errors: false,
+        early_hints: Vec::new(), ..level.clone()
+    })
 }
 
 fn stub_status(r: &Request) -> Response {
@@ -3530,6 +3544,7 @@ fn invalid_length(headers: &[(String, String)]) -> String {
 async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std::fs::File, u64, bool)>), level: &Level, mut client: Option<&mut Stream>, (time, bytes): (&mut [Option<u128>; 3], &mut [u64; 3]), rate: &dyn Fn(&Response) -> u64, unread: Option<&mut Unread>, max: u64, (upgrade, hints, watch): (bool, bool, bool)) -> Result<(Response, Option<Conn>), NoAnswer> {
     use NoAnswer::{Closed, Gone, Other, TimedOut};
     let invalid = |msg: &str| Other(format!("{msg} while {READING_HEAD}"));
+    let ended = conn.slot.as_ref().map(|slot| slot.lock().unwrap().ended.clone());
     let s = &mut conn.stream;
     let (wait, send) = (Some(level.proxy_read_timeout).filter(|t| !t.is_zero()), Some(level.proxy_send_timeout).filter(|t| !t.is_zero()));
     let unsent = || conn.slot.as_ref().and_then(|slot| { let e = slot.lock().unwrap(); (!e.sent).then(|| e.moved.unwrap_or(start)) });
@@ -3538,7 +3553,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let mut cut = false;
     if let Some(u) = unread {
         let answered = match s { Stream::Tcp(tcp) => std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned().ok().and_then(|fd| TcpStream::from_std(fd.into()).ok()), _ => None };
-        bytes[2] += pass_body(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), answered.as_ref()).await?;
+        bytes[2] += pass_body(u, client.as_deref_mut().ok_or(Other(String::new()))?, max, (s, send), answered.as_ref().map(Answered::Tcp).or(ended.map(Answered::Ended))).await?;
         cut = u.cut;
     }
     let (head, end, status) = loop {
@@ -3609,8 +3624,9 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let skipped = accel && !no_body && length != Some(0);
     let keep = status >= 200 && !closes(version, &values("connection")) && !skipped && !cut;
     let told = no_body.then_some(length);
-    let (length, chunked) = if no_body || accel { (Some(0), false) } else { (length, chunked) };
-    if length == Some(0) && (no_body || accel || !level.proxy_h2) {
+    let headers_only = level.proxy_h2 && conn.slot.as_ref().is_some_and(|s| s.lock().unwrap().bodiless);
+    let (length, chunked) = if no_body || accel || headers_only { (Some(0), false) } else { (length, chunked) };
+    if length == Some(0) && (no_body || accel || headers_only || !level.proxy_h2) {
         (bytes[0], bytes[1]) = ((answer.len() - end) as u64, answer.len() as u64);
         return Ok((Response { told, ..resp }, Some(conn).filter(|_| keep && answer.len() == end)));
     }
@@ -3751,10 +3767,12 @@ async fn send_up<W: AsyncWrite + Unpin>(to: &mut W, mut data: &[u8], send: Optio
     within(send, tokio::io::AsyncWriteExt::flush(to)).await.ok_or(NoAnswer::TimedOut(SENDING))?.map_err(failed)
 }
 
-async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, max: u64, (to, send): (&mut W, Option<Duration>), answered: Option<&TcpStream>) -> Result<u64, NoAnswer> {
+enum Answered<'a> { Tcp(&'a TcpStream), Ended(Arc<tokio::sync::Notify>) }
+
+async fn pass_body<C: AsyncRead + Unpin, W: AsyncWrite + Unpin>(u: &mut Unread, client: &mut C, max: u64, (to, send): (&mut W, Option<Duration>), answered: Option<Answered<'_>>) -> Result<u64, NoAnswer> {
     let (mut buf, mut written) = (vec![0u8; 4096], 0);
     let quiet = |e: NoAnswer| if matches!(e, NoAnswer::TimedOut(_)) { e } else { NoAnswer::Other(String::new()) };
-    let early = || async { match answered { Some(s) => drop(s.readable().await), None => std::future::pending().await } };
+    let early = || async { match &answered { Some(Answered::Tcp(s)) => drop(s.readable().await), Some(Answered::Ended(n)) => n.notified().await, None => std::future::pending().await } };
     let Some((raw, sent)) = &mut u.chunked else {
         while u.left > 0 {
             let got = tokio::select! { biased; got = client.read(&mut buf[..u.left.min(4096) as usize]) => got, () = early() => { u.cut = true; return Ok(written) } };
@@ -4338,6 +4356,33 @@ pub(crate) mod tests {
         assert_eq!(body("/s.html"), (false, "[i1]&lt;b&gt;<b>(none)i[an error occurred while processing the directive]".to_string()));
         assert_eq!(body("/s.txt"), (true, page.to_string()));
         assert_eq!(body("/q.html"), (false, "q".to_string()));
+    }
+
+    #[test]
+    fn grpc_proxies_over_http2_with_its_own_settings() {
+        let c = crate::conf::build(&crate::config::parse("events { } http { proxy_set_header X a; server { location / { grpc_pass 127.0.0.1:1; grpc_set_header Y b; grpc_buffer_size 8k; } location /p { proxy_pass http://127.0.0.1:1; } } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let (grpc, plain) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+        let mut r = crate::vars::tests::request();
+        r.headers = vec![("TE".into(), "deflate, trailers".into())];
+        let l = grpc_level(grpc, &r);
+        assert!(l.proxy_h2 && !l.proxy_buffering && !l.proxy_request_buffering && l.proxy_pass_trailers && l.proxy_buffer_size == 8 << 10);
+        assert_eq!(l.proxy_set_header.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), ["Y", "TE"]);
+        r.headers.clear();
+        assert_eq!(grpc_level(grpc, &r).proxy_set_header.len(), 1);
+        assert!(matches!(grpc_level(plain, &r), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_body_stops_when_the_http2_answer_has_ended() {
+        crate::stream::block_on(async {
+            let (mut client, mut from) = tokio::io::duplex(64);
+            let ended = Arc::new(tokio::sync::Notify::new());
+            ended.notify_one();
+            let mut u = Unread { left: 10, chunked: None, rest: Vec::new(), cut: false };
+            tokio::io::AsyncWriteExt::write_all(&mut client, b"ab").await.unwrap();
+            let sent = pass_body(&mut u, &mut from, 100, (&mut tokio::io::sink(), None), Some(Answered::Ended(ended))).await;
+            assert!(sent.is_ok() && u.cut);
+        });
     }
 
     #[test]
@@ -8318,10 +8363,10 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let ((mut client, _out), (server, mut answer)) = (pair().await, pair().await);
             answer.write_all(b"HTTP/1.1 200 OK\r\n").await.unwrap();
             let mut u = unread(5, None);
-            assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), server.tcp()).await.ok(), Some(0));
+            assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), server.tcp().map(Answered::Tcp)).await.ok(), Some(0));
             assert!(u.cut && u.left == 5);
             let mut u = unread(0, Some(b"3\r\nx"));
-            assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), server.tcp()).await.ok(), Some(0));
+            assert_eq!(pass_body(&mut u, &mut client, 100, (&mut to, None), server.tcp().map(Answered::Tcp)).await.ok(), Some(0));
             assert!(u.cut && u.chunked.is_some());
             let ((mut client, mut out), (mut up, _held)) = (pair().await, tokio::io::duplex(2));
             out.write_all(b"abcd").await.unwrap();

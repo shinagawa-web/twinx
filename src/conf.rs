@@ -268,6 +268,12 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssi_last_modified", HSL, 1, 1, false),
     ("ssi_silent_errors", HSL, 1, 1, false),
     ("fastcgi_buffering", HSL, 1, 1, false),
+    ("grpc_pass", LOC | LIF, 1, 1, false),
+    ("grpc_set_header", HSL, 2, 2, false),
+    ("grpc_buffer_size", HSL, 1, 1, false),
+    ("grpc_connect_timeout", HSL, 1, 1, false),
+    ("grpc_read_timeout", HSL, 1, 1, false),
+    ("grpc_send_timeout", HSL, 1, 1, false),
     ("autoindex_format", HSL, 1, 1, false),
     ("charset", HSL | LIF, 1, 1, false),
     ("source_charset", HSL | LIF, 1, 1, false),
@@ -614,6 +620,10 @@ pub struct Level {
     pub ssi_last_modified: bool,
     pub ssi_silent_errors: bool,
     pub fastcgi_buffering: bool,
+    pub grpc: bool,
+    pub grpc_set_header: Vec<(String, Template, Written)>,
+    pub grpc_buffer_size: usize,
+    pub grpc_timeouts: [Duration; 3],
     pub autoindex_format: crate::autoindex::Format,
     pub charset: Option<Template>,
     pub source_charset: Option<Template>,
@@ -1358,7 +1368,7 @@ impl Builder<'_> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -1550,7 +1560,7 @@ impl Builder<'_> {
     fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, fastcgi: None, stub_status: false, empty_gif: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy: None, grpc: false, fastcgi: None, stub_status: false, empty_gif: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
@@ -1579,6 +1589,7 @@ impl Builder<'_> {
         let mut commands: Option<Vec<(String, String)>> = None;
         let mut ticket_keys: Option<Vec<PathBuf>> = None;
         let mut proxy_headers: Option<Vec<(String, Template, Written)>> = None;
+        let mut grpc_headers: Option<Vec<(String, Template, Written)>> = None;
         let (mut fastcgi_params, mut catch_stderr): (Option<Vec<(String, Template, bool)>>, Option<Vec<String>>) = (None, None);
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut subs: Option<Vec<(Template, Template)>> = None;
@@ -1668,8 +1679,15 @@ impl Builder<'_> {
                     if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
                         return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
                     }
-                    (level.proxy, own_proxy) = (Some(Arc::new(proxy)), true);
+                    (level.proxy, own_proxy, level.grpc) = (Some(Arc::new(proxy)), true, false);
                     level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
+                }
+                "grpc_pass" => {
+                    let a = &d.args[0];
+                    let url = match (a.strip_prefix("grpc://"), a.strip_prefix("grpcs://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
+                    let proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
+                    if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
+                    (level.proxy, own_proxy, level.grpc) = (Some(Arc::new(proxy)), true, true);
                 }
                 "limit_except" => {
                     const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "OPTIONS", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "PATCH"];
@@ -1857,6 +1875,9 @@ impl Builder<'_> {
                         types.extend(t.args.iter().map(|ext| (ext.to_ascii_lowercase(), t.name.clone())));
                     }
                 }
+                "grpc_set_header" => grpc_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
+                "grpc_buffer_size" => level.grpc_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
+                "grpc_connect_timeout" | "grpc_read_timeout" | "grpc_send_timeout" => level.grpc_timeouts[["grpc_connect_timeout", "grpc_read_timeout", "grpc_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
                 "proxy_set_header" => proxy_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
                 "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => level.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
@@ -2100,6 +2121,7 @@ impl Builder<'_> {
         if let Some(c) = commands { level.ssl_conf_command = c; }
         if let Some(k) = ticket_keys { level.ssl_session_ticket_key = k; }
         if let Some(headers) = proxy_headers { level.proxy_set_header = headers; }
+        if let Some(headers) = grpc_headers { level.grpc_set_header = headers; }
         if let Some(params) = fastcgi_params { level.fastcgi_param = params; }
         if let Some(c) = catch_stderr { level.fastcgi_catch_stderr = c; }
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
@@ -4280,6 +4302,21 @@ mod tests {
         assert_eq!((server.autoindex, server.autoindex_format, server.charset.is_some()), (true, crate::autoindex::Format::Xml, true));
         assert_eq!((location.autoindex, location.autoindex_format, location.charset.is_some()), (false, crate::autoindex::Format::Xml, false));
         assert!(build_text("http { autoindex_format yaml; }").unwrap_err().starts_with("invalid value \"yaml\""));
+    }
+
+    #[test]
+    fn grpc_pass_takes_grpc_urls_and_its_own_headers() {
+        let c = build_text("http { grpc_set_header X a; proxy_set_header Y b; server { location /a { grpc_pass grpc://127.0.0.1:1; location /a/b { } } \
+            location /s { grpc_pass grpcs://127.0.0.1:2; grpc_set_header Z c; grpc_buffer_size 8k; grpc_read_timeout 5s; } location /p { grpc_pass 127.0.0.1:3; proxy_pass http://127.0.0.1:4; } } }").unwrap();
+        let l = &c.servers[0].locations;
+        let (a, nested, s, p) = (&l[0].level, &l[l[0].children[0]].level, &l[2].level, &l[3].level);
+        assert!(a.grpc && !a.proxy.as_ref().unwrap().ssl && a.grpc_set_header[0].0 == "X");
+        assert!(!nested.grpc && nested.proxy.is_none());
+        assert!(s.grpc && s.proxy.as_ref().unwrap().ssl && s.grpc_set_header.len() == 1 && s.grpc_set_header[0].0 == "Z");
+        assert_eq!((s.grpc_buffer_size, s.grpc_timeouts[1], a.grpc_buffer_size), (8 << 10, Duration::from_secs(5), 4 << 10));
+        assert!(!p.grpc && p.proxy.is_some());
+        assert!(build_text("http { server { location / { grpc_pass grpc://127.0.0.1:1/x; } } }").is_err());
+        assert!(build_text("http { server { grpc_pass 127.0.0.1:1; } }").is_err());
     }
 
     #[test]
