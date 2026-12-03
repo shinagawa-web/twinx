@@ -581,3 +581,5 @@ mod tests {
         });
     }
 }
+
+// #648 experiment: a source change; this pull request is closed unmerged.
