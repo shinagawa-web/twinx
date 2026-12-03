@@ -337,7 +337,7 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
-/// An add_header, add_trailer or proxy_pass directive's value as written and where it is, FILE:LINE, as
+/// An add_header, add_trailer, proxy_set_header or proxy_pass directive's value as written and where it is, FILE:LINE, as
 /// `twinx explain` says them.
 #[derive(Debug, Clone)]
 pub struct Written {
@@ -441,7 +441,7 @@ pub struct Level {
     pub lingering_close: Option<bool>,
     pub default_type: String,
     pub types: Option<Arc<HashMap<String, String>>>,
-    pub proxy_set_header: Vec<(String, Template)>,
+    pub proxy_set_header: Vec<(String, Template, Written)>,
     pub proxy_hide_header: Vec<String>,
     pub proxy_pass_header: Vec<String>,
     pub proxy_intercept_errors: bool,
@@ -1352,7 +1352,7 @@ impl Builder<'_> {
         let mut certs: [Option<Vec<PathBuf>>; 2] = [None, None];
         let mut commands: Option<Vec<(String, String)>> = None;
         let mut ticket_keys: Option<Vec<PathBuf>> = None;
-        let mut proxy_headers: Option<Vec<(String, Template)>> = None;
+        let mut proxy_headers: Option<Vec<(String, Template, Written)>> = None;
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut limits: Option<Vec<crate::limit::Limit>> = None;
         let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
@@ -1610,7 +1610,7 @@ impl Builder<'_> {
                         types.extend(t.args.iter().map(|ext| (ext.to_ascii_lowercase(), t.name.clone())));
                     }
                 }
-                "proxy_set_header" => proxy_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?)),
+                "proxy_set_header" => proxy_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
                 "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => level.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
                 "proxy_connect_timeout" => level.proxy_connect_timeout = millis(&d.args[0]).map_err(at)?,

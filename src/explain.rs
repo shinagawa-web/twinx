@@ -19,6 +19,7 @@ request line URI it sends there:
 
   upstream FILE:LINE URL
   uri FILE:LINE URI
+  proxy_header FILE:LINE[ unevaluated] NAME: VALUE
 
 then one line for each response header that add_header adds:
 
@@ -43,6 +44,17 @@ processing gives, such as one set gives, both lines say \"unevaluated\" and
 the upstream line gives the URL as written. When rewrite, set or try_files is
 run before proxying, which explain does not do, the URI is \"unevaluated\".
 When the URL is invalid, the upstream line says \"status=500\" and why.
+
+The proxy_header lines are the request headers sent upstream, in order: one
+for each proxy_set_header of the location, or the ones it inherits when it has
+none, with FILE:LINE the directive; an empty VALUE means the header is not
+sent, nor the request's own of that name. Then, unless proxy_set_header sets
+Host, \"proxy_header default Host: \" and the value of $proxy_host. Then, when
+proxy_pass_request_headers is on, \"proxy_header default *:\" and the request's
+headers that are not passed on, besides those set above. VALUE is the value
+for this request, or as written with \"unevaluated\", as for add_header.
+Content-Length, Transfer-Encoding and the conditions of cache revalidation,
+which depend on the body and the cache, are not said.
 
 The headers are those of the location, or of the server when no location
 takes the request, as add_header and add_header_inherit give them, in the
@@ -127,7 +139,9 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
 fn proxy_lines(server: &Server, l: &Location, r: &crate::vars::Request) -> Vec<String> {
     let (Some(p), Some(w)) = (&l.level.proxy, &l.level.proxy_pass) else { return Vec::new() };
     if p.url.as_ref().is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
-        return vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
+        let mut lines = vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
+        lines.extend(proxy_header_lines(&l.level, r, None));
+        return lines;
     }
     let (host, uri) = match crate::http::upstream_uri(p, r, &l.path) {
         Ok(t) => t,
@@ -140,7 +154,31 @@ fn proxy_lines(server: &Server, l: &Location, r: &crate::vars::Request) -> Vec<S
     // Serving runs rewrite, set and try_files first, which can change the URI.
     let ran = !server.level.script.is_empty() || !l.level.script.is_empty() || l.level.try_files.is_some();
     let uri = if ran { "unevaluated".to_string() } else { uri };
-    vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)]
+    let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
+    lines.extend(proxy_header_lines(&l.level, r, Some(host)));
+    lines
+}
+
+/// The lines of the request headers serving sends upstream at `level`, as `http::proxy` builds
+/// them, with `host`, the value of $proxy_host, when it is known.
+fn proxy_header_lines(level: &Level, r: &crate::vars::Request, host: Option<String>) -> Vec<String> {
+    let known = host.is_some();
+    let sent = Sent { proxy_host: host.clone(), ..Sent::default() };
+    let values = crate::http::proxy_set_headers(level, r, &sent);
+    let mut lines: Vec<String> = level.proxy_set_header.iter().zip(values).map(|((name, value, written), (_, rendered))| {
+        let unknown = value.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r) && !(known && matches!(v, Var::ProxyHost | Var::ProxyPort))));
+        match unknown {
+            true => format!("proxy_header {} unevaluated {name}: {}", written.at, written.value),
+            false => format!("proxy_header {} {name}: {rendered}", written.at),
+        }
+    }).collect();
+    if !level.proxy_set_header.iter().any(|h| h.0.eq_ignore_ascii_case("host")) {
+        lines.push(host.map_or_else(|| "proxy_header default unevaluated Host: $proxy_host".to_string(), |h| format!("proxy_header default Host: {h}")));
+    }
+    if level.proxy_pass_request_headers {
+        lines.push(format!("proxy_header default *: the request's other headers but {}", crate::http::PROXY_DROPPED.join(", ")));
+    }
+    lines
 }
 
 /// The lines of the headers add_header adds at `level`, with their values for `r`.
@@ -261,7 +299,7 @@ mod tests {
     }
 
     fn proxied(conf: &str, url: &str) -> Vec<String> {
-        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, &[])[2..].to_vec()
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, &[])[2..].iter().filter(|l| !l.starts_with("proxy_header ")).cloned().collect()
     }
 
     #[test]
@@ -270,7 +308,7 @@ mod tests {
         assert_eq!(proxied("location /a/ { proxy_pass http://127.0.0.1:9000; }", "http://127.0.0.1:8080/a/b%20c?x=1"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 /a/b%20c?x=1"]);
         // Not normalized, as nginx sends it, though the location is chosen by the normalized URI.
         let conf = "upstream u { server 127.0.0.1:9000; }\nserver { listen 127.0.0.1:8080;\nlocation /a/ { proxy_pass http://u; }\n}";
-        assert_eq!(explained(conf, "GET", "http://127.0.0.1:8080/x/../a/b", &[])[2..], ["upstream t:5 http://u", "uri t:5 /x/../a/b"]);
+        assert_eq!(explained(conf, "GET", "http://127.0.0.1:8080/x/../a/b", &[])[2..4], ["upstream t:5 http://u", "uri t:5 /x/../a/b"]);
     }
 
     #[test]
@@ -292,6 +330,46 @@ mod tests {
     #[test]
     fn leaves_the_uri_a_rewrite_changes_unevaluated() {
         assert_eq!(proxied("location / { rewrite ^/a(.*)$ /b$1 break; proxy_pass http://127.0.0.1:9000; }", "http://a:8080/a1"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 unevaluated"]);
+    }
+
+    fn proxy_headers_of(conf: &str, url: &str) -> Vec<String> {
+        explained(&format!("server {{ listen 127.0.0.1:8080;\n{conf}\n}}"), "GET", url, &[]).into_iter().filter(|l| l.starts_with("proxy_header ")).collect()
+    }
+
+    const PASSED: &str = "proxy_header default *: the request's other headers but host, connection, content-length, transfer-encoding, keep-alive, te, expect, upgrade";
+
+    #[test]
+    fn says_the_default_host_and_the_passed_headers() {
+        assert_eq!(proxy_headers_of("location / { proxy_pass http://127.0.0.1:9000; }", "http://a:8080/"), ["proxy_header default Host: 127.0.0.1:9000", PASSED]);
+        let conf = "upstream u { server 127.0.0.1:9000; }\nserver { listen 127.0.0.1:8080;\nlocation / { proxy_pass http://u; proxy_pass_request_headers off; }\n}";
+        let lines: Vec<String> = explained(conf, "GET", "http://a:8080/", &[])[4..].to_vec();
+        assert_eq!(lines, ["proxy_header default Host: u"]);
+        // Not known when the upstream is not.
+        assert_eq!(proxy_headers_of("location / { set $b u; proxy_pass http://$b; }", "http://a:8080/"), ["proxy_header default unevaluated Host: $proxy_host", PASSED]);
+    }
+
+    #[test]
+    fn says_a_host_proxy_set_header_sets_in_place_of_the_default() {
+        let conf = "location / {\nproxy_set_header Host $host;\nproxy_set_header X-P $proxy_host:$proxy_port;\nproxy_pass http://127.0.0.1:9000;\n}";
+        assert_eq!(proxy_headers_of(conf, "http://A.example:8080/"), ["proxy_header t:5 Host: a.example", "proxy_header t:6 X-P: 127.0.0.1:9000:9000", PASSED]);
+    }
+
+    #[test]
+    fn says_the_proxy_set_headers_a_location_inherits_from_its_server() {
+        let conf = "proxy_set_header X-A \"$uri $arg_a\";\nlocation / {\nproxy_pass http://127.0.0.1:9000;\n}";
+        assert_eq!(proxy_headers_of(conf, "http://a:8080/x?a=1"), ["proxy_header t:4 X-A: /x 1", "proxy_header default Host: 127.0.0.1:9000", PASSED]);
+    }
+
+    #[test]
+    fn says_only_the_proxy_set_headers_of_a_location_with_its_own() {
+        let conf = "proxy_set_header X-A a;\nlocation / {\nproxy_set_header X-B b;\nproxy_pass http://127.0.0.1:9000;\n}";
+        assert_eq!(proxy_headers_of(conf, "http://a:8080/"), ["proxy_header t:6 X-B: b", "proxy_header default Host: 127.0.0.1:9000", PASSED]);
+    }
+
+    #[test]
+    fn says_a_header_an_empty_value_removes() {
+        let conf = "location / {\nproxy_set_header Accept \"\";\nproxy_set_header X-S $status;\nproxy_pass http://127.0.0.1:9000;\n}";
+        assert_eq!(proxy_headers_of(conf, "http://a:8080/"), ["proxy_header t:5 Accept: ", "proxy_header t:6 unevaluated X-S: $status", "proxy_header default Host: 127.0.0.1:9000", PASSED]);
     }
 
     fn headers_of(conf: &str, url: &str) -> Vec<String> {

@@ -2468,7 +2468,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         None if pass_body && r.body_file.is_none() => r.body.clone(),
         None => Vec::new(),
     };
-    let set: Vec<(&String, String)> = level.proxy_set_header.iter().map(|(n, v)| (n, v.render(r, &sent))).collect();
+    let set = proxy_set_headers(level, r, &sent);
     let is_set = |name: &str| set.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
     let method = level.proxy_method.as_ref().map_or_else(|| if cache.is_some() && level.proxy_cache_convert_head && r.method == "HEAD" { "GET".to_string() } else { r.method.clone() }, |m| m.render(r, &sent));
     let room = method.len() + uri.len() + host.len() + body.len() + 128 + set.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>() + r.headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum::<usize>();
@@ -2491,10 +2491,9 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some(n) = length.filter(|_| !is_set("content-length")) { req += &format!("Content-Length: {n}\r\n"); }
     let sending = crate::h2::Framing { authority: !is_set("host"), chunked: pass_body && chunked, length: length.unwrap_or(0) };
     let body = if pass_body && chunked && !body.is_empty() { chunk(&body) } else { body };
-    const DROPPED: &[&str] = &["host", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "expect", "upgrade"];
     const WHOLE: &[&str] = &["if-modified-since", "if-unmodified-since", "if-none-match", "if-match", "range", "if-range"];
     let among = |names: &[&str], n: &str| names.iter().any(|d| d.eq_ignore_ascii_case(n));
-    let dropped = |n: &str| among(DROPPED, n) || cache.is_some() && !scarce && !far && among(WHOLE, n);
+    let dropped = |n: &str| among(PROXY_DROPPED, n) || cache.is_some() && !scarce && !far && among(WHOLE, n);
     let passed = r.headers.iter().filter(|_| level.proxy_pass_request_headers).filter(|(n, _)| !dropped(n) && !is_set(n));
     passed.for_each(|(n, v)| req.extend([n.as_str(), ": ", v.as_str(), "\r\n"]));
     req.push_str("\r\n");
@@ -2769,6 +2768,16 @@ fn cookie_value(r: &Request, rw: &CookieRewrite, value: &str, domain: bool) -> O
 /// `prefix`, the part of the URI the location matched, then the arguments. A host from variables
 /// is all between "http://" and the URI part, "unix:PATH" for a socket. An error is what serving
 /// logs before it answers 500. `twinx explain` says these too.
+/// The request's headers proxy_pass does not pass on.
+pub const PROXY_DROPPED: &[&str] = &["host", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "expect", "upgrade"];
+
+/// The headers proxy_set_header sets at `level`, with their values for `r`, in order; serving
+/// sends those with a value and leaves out the request's own headers of these names. `twinx
+/// explain` says them.
+pub fn proxy_set_headers<'a>(level: &'a Level, r: &Request, sent: &Sent) -> Vec<(&'a String, String)> {
+    level.proxy_set_header.iter().map(|(n, v, _)| (n, v.render(r, sent))).collect()
+}
+
 pub fn upstream_uri(p: &Proxy, r: &Request, prefix: &str) -> Result<(String, String), String> {
     let Some(url) = &p.url else {
         let rest = escape_uri(r.uri.get(prefix.len()..).unwrap_or_default());
@@ -7219,7 +7228,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let (_, mut r) = request("POST /a?a=1 HTTP/1.0\nContent-Length: 3\n\n");
         r.body = b"xyz".to_vec();
         assert_eq!(block_on(proxy(&p, &level, &r, "", None)).status, 204);
-        let level = Level { proxy_set_body: None, proxy_pass_request_body: true, proxy_set_header: vec![("Content-Length".into(), Template::parse("7").unwrap())], ..level };
+        let level = Level { proxy_set_body: None, proxy_pass_request_body: true, proxy_set_header: vec![("Content-Length".into(), Template::parse("7").unwrap(), crate::conf::Written { value: "7".into(), at: "t:1".into() })], ..level };
         assert_eq!(block_on(proxy(&p, &level, &r, "", None)).status, 204);
         let level = Level { proxy_pass_request_body: false, proxy_set_header: Vec::new(), ..level };
         assert_eq!(block_on(proxy(&p, &level, &r, "", None)).status, 204);
