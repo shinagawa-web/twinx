@@ -574,6 +574,8 @@ pub struct Level {
     pub send_timeout: Duration,
     pub sendfile: bool,
     pub sendfile_max_chunk: u64,
+    pub open_file_cache: Option<Arc<crate::ofc::Cache>>,
+    pub open_file_cache_use: crate::ofc::Use,
     pub tcp_nopush: bool,
     pub tcp_nodelay: bool,
     pub proxy_bind: Option<(Template, bool)>,
@@ -1318,7 +1320,7 @@ impl Builder<'_> {
         let (temp, proxy_temp) = (self.path("client_body_temp"), self.path("proxy_temp"));
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, proxy_request_buffering: true, proxy_redirect: Some(Vec::new()), proxy_ssl_session_reuse: true, proxy_ssl_verify_depth: 1, ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl_protocols: [true, true], proxy_tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -1945,40 +1947,32 @@ impl Builder<'_> {
                     a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                     _ => return Err(invalid()),
                 },
-                // nginx's cache keeps a file's descriptor and metadata for open_file_cache_valid, so
-                // a file changed, replaced or deleted on disk is still served as it was, and with
-                // open_file_cache_errors a file created since is still not found. twinx opens the
-                // file each time, so only "off" is taken; any other value stops serving, and
-                // checking notes it.
+                // nginx's cache keeps a file's descriptor and metadata for open_file_cache_valid
+                // (src/ofc.rs). A location shares the cache of the level it inherits it from.
                 "open_file_cache" => {
-                    let (mut off, mut max) = (false, 0);
+                    let (mut off, mut max, mut inactive) = (false, 0, 60);
                     for a in &d.args {
                         let bad = || at(format!("invalid \"open_file_cache\" parameter \"{a}\""));
                         let digits = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
                         if let Some(v) = a.strip_prefix("max=") {
                             max = Some(v).filter(|v| digits(v)).and_then(|v| v.parse::<i64>().ok()).filter(|&n| n > 0).ok_or_else(bad)?;
                         } else if let Some(v) = a.strip_prefix("inactive=") {
-                            crate::expires::parse_time(v).filter(|&t| t >= 0).ok_or_else(bad)?;
+                            inactive = crate::expires::parse_time(v).filter(|&t| t >= 0).ok_or_else(bad)?;
                         } else if a == "off" {
                             off = true;
                         } else {
                             return Err(bad());
                         }
                     }
-                    if !off {
+                    level.open_file_cache = if off { None } else {
                         if max == 0 { return Err(at("\"open_file_cache\" must have the \"max\" parameter".into())); }
-                        let what = not_implemented("open_file_cache");
-                        if !crate::config::analyzing() { return Err(at(what)); }
-                        crate::config::note(&d.at, what);
-                    }
+                        Some(Arc::new(crate::ofc::Cache::new(max as usize, inactive as u64)))
+                    };
                 }
-                // Only checked: they tune the cache of open_file_cache, which twinx takes only off,
-                // and with the cache off nginx answers as without them.
-                "open_file_cache_valid" => { seconds(&d.args[0]).map_err(|_| invalid())?; }
-                "open_file_cache_min_uses" => if !(!d.args[0].is_empty() && d.args[0].bytes().all(|c| c.is_ascii_digit()) && d.args[0].parse::<i64>().is_ok()) {
-                    return Err(at("\"open_file_cache_min_uses\" directive invalid number".into()));
-                },
-                "open_file_cache_errors" => { flag(d).map_err(at)?; }
+                "open_file_cache_valid" => level.open_file_cache_use.valid = seconds(&d.args[0]).map_err(|_| invalid())?.as_secs(),
+                "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
+                    .ok_or_else(|| at("\"open_file_cache_min_uses\" directive invalid number".into()))? as u64,
+                "open_file_cache_errors" => level.open_file_cache_use.errors = flag(d).map_err(at)?,
                 "sendfile" => level.sendfile = flag(d).map_err(at)?,
                 "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
@@ -3662,9 +3656,15 @@ mod tests {
     fn tuning() {
         let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; open_file_cache off; open_file_cache_valid 60s; open_file_cache_min_uses 3; open_file_cache_errors on; server { listen 80; location / { open_file_cache max=10 off; } } }";
         assert!(build_text(ok).is_ok());
-        let (built, notes) = analyzed("events { } http { open_file_cache max=10 inactive=60s; server { listen 127.0.0.1:8080; } }");
-        assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:1: \"open_file_cache\" directive is not implemented by twinx"]);
+        let config = build_text("events { } http { open_file_cache max=10 inactive=30s; open_file_cache_valid 2m; open_file_cache_min_uses 3; open_file_cache_errors on; server { listen 127.0.0.1:8080; location / { } location /off/ { open_file_cache off; } } }").unwrap();
+        let server = &config.servers[0];
+        let u = server.level.open_file_cache_use;
+        assert_eq!((u.valid, u.min_uses, u.errors), (120, 3, true));
+        assert!(server.level.open_file_cache.is_some());
+        let of = |at: usize| server.locations[at].level.open_file_cache.clone();
+        let shared = server.locations.iter().position(|l| l.level.open_file_cache.is_some()).expect("a location with the cache");
+        assert!(Arc::ptr_eq(&of(shared).unwrap(), server.level.open_file_cache.as_ref().unwrap()), "a location shares the cache it inherits");
+        assert!(server.locations.iter().any(|l| l.level.open_file_cache.is_none()));
         let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; uninitialized_variable_warn off; server { listen 80; location / { if ($uri) { uninitialized_variable_warn on; } } } }";
         assert!(build_text(ok).is_ok());
         // nginx warns of the obsolete ones, whatever the value, and does not count them as duplicates.
@@ -3693,7 +3693,6 @@ mod tests {
             ("events { } http { ssl_buffer_size -1; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_early_data yes; }", "invalid value \"yes\" in \"ssl_early_data\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("events { } http { ssl_early_data on; }", "\"ssl_early_data on\" is not implemented by twinx in t.conf:1"),
-            ("events { } http { open_file_cache max=10 inactive=60s; }", "\"open_file_cache\" directive is not implemented by twinx in t.conf:1"),
             ("events { } http { open_file_cache max=0; }", "invalid \"open_file_cache\" parameter \"max=0\" in t.conf:1"),
             ("events { } http { open_file_cache max=+5; }", "invalid \"open_file_cache\" parameter \"max=+5\" in t.conf:1"),
             ("events { } http { open_file_cache inactive=10s; }", "\"open_file_cache\" must have the \"max\" parameter in t.conf:1"),
