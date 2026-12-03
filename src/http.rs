@@ -1123,7 +1123,7 @@ pub(crate) fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Scrip
                 if let Some(said) = &mut s.said {
                     if crate::explain::unknown(cond, to) { said.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
                 }
-                if !holds(to, cond) { continue }
+                if !holds(to, cond, s.level) { continue }
                 if let Some(said) = &mut s.said { said.push(format!("if {} {}", written.at, written.value)) }
                 s.level = level;
                 s.proxied |= level.proxy.is_some();
@@ -1845,7 +1845,7 @@ pub(crate) fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(S
         let name = name.render(r, &Sent::default());
         let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(r.uri.get(..n)?)).unwrap_or(&name);
         let path = os_path(&format!("{}{rest}", try_files_dir(level, r).display()));
-        tested(level, &path).is_ok_and(|m| m.is_dir() == *dir).then(|| (name.to_string(), path))
+        tested(level, r, &path).is_ok_and(|m| m.is_dir() == *dir).then(|| (name.to_string(), path))
     })
 }
 
@@ -1855,7 +1855,8 @@ fn nonblocking(p: &std::path::Path) -> crate::ofc::Opened {
 }
 
 /// The file at p, through the level's open_file_cache when it has one.
-fn opened(level: &Level, p: &std::path::Path) -> crate::ofc::Opened {
+fn opened(level: &Level, r: &Request, p: &std::path::Path) -> crate::ofc::Opened {
+    unlinked(level, r, p, libc::O_RDONLY | libc::O_NONBLOCK)?;
     match &level.open_file_cache {
         None => nonblocking(p),
         Some(cache) => cache.open(p, level.open_file_cache_use, crate::clock::seconds() as u64, nonblocking),
@@ -1866,11 +1867,22 @@ fn opened(level: &Level, p: &std::path::Path) -> crate::ofc::Opened {
 /// with open_file_cache, the file as the cache has it (opened and kept, so within
 /// open_file_cache_valid a file deleted since is still found, and with open_file_cache_errors a
 /// file created since is not); without it, a stat.
-pub(crate) fn tested(level: &Level, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+pub(crate) fn tested(level: &Level, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+    unlinked(level, r, p, libc::O_PATH)?;
     match level.open_file_cache {
         None => std::fs::metadata(p),
-        Some(_) => opened(level, p).map(|o| o.1),
+        Some(_) => opened(level, r, p).map(|o| o.1),
     }
+}
+
+fn unlinked(level: &Level, r: &Request, p: &std::path::Path, last: i32) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let (mode, from) = &level.disable_symlinks;
+    if *mode == crate::symlinks::OFF { return Ok(()) }
+    let b = p.as_os_str().as_bytes();
+    let from = from.as_ref().and_then(|t| crate::symlinks::from(b, &crate::vars::bytes(&t.render(r, &Sent::default()))));
+    if from == Some(b.len()) { return Ok(()) }
+    crate::symlinks::open(p, *mode, from, last).map(drop)
 }
 
 fn unescape_redirect(url: &str) -> String {
@@ -2717,7 +2729,7 @@ async fn ended(to: &Request, level: &Level, prefix: &str, stop: Stop<'_>, client
 }
 
 /// Whether `cond` of an `if` holds for `r`; a regex sets the captures, as nginx's does.
-pub fn holds(r: &Request, cond: &Condition) -> bool {
+pub fn holds(r: &Request, cond: &Condition, level: &Level) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let value = |t: &Template| t.render(r, &Sent::default());
     match cond {
@@ -2728,7 +2740,8 @@ pub fn holds(r: &Request, cond: &Condition) -> bool {
             None => { r.clear_captures(); *not }
         },
         Condition::File(path, test, not) => {
-            let meta = std::fs::metadata(value(path));
+            let path = value(path);
+            let meta = unlinked(level, r, std::path::Path::new(&path), libc::O_PATH).and_then(|()| std::fs::metadata(&path));
             let is = meta.is_ok_and(|m| match test { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o111 != 0, _ => true });
             is != *not
         }
@@ -2926,7 +2939,7 @@ pub(crate) fn file_path(level: &Level, r: &Request, prefix: &str) -> PathBuf {
 /// The URI `index` sends `r` to when the first of the level's index files is an absolute URI or
 /// is in `dir`, for explain; None when serving would answer otherwise.
 pub(crate) fn index_target(level: &Level, r: &Request, dir: &std::path::Path) -> Option<String> {
-    let name = level.index.iter().map(|t| t.render(r, &Sent::default())).find(|n| n.starts_with('/') || tested(level, &dir.join(n)).is_ok())?;
+    let name = level.index.iter().map(|t| t.render(r, &Sent::default())).find(|n| n.starts_with('/') || tested(level, r, &dir.join(n)).is_ok())?;
     Some(if name.starts_with('/') { format!("{name}{}", args(r)) } else { format!("{}{name}{}", r.uri, args(r)) })
 }
 
@@ -2936,12 +2949,12 @@ fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     for name in level.index.iter().map(|t| t.render(r, &Sent::default())) {
         if name.starts_with('/') { return Response { internal: Some(Box::new((format!("{name}{}", args(r)), None))), ..Response::default() }; }
         let file = dir.join(&name);
-        let err = match tested(level, &file) {
+        let err = match tested(level, r, &file) {
             Ok(_) => return Response { internal: Some(Box::new((format!("{}{name}{}", r.uri, args(r)), None))), ..Response::default() },
             Err(e) => e,
         };
         if matches!(err.kind(), NotADirectory | InvalidFilename | PermissionDenied) { return index_error(level, r, &file, &err); }
-        let skipped = err.kind() == NotFound && (dir_tested || tested(level, dir).is_ok_and(|m| m.is_dir()));
+        let skipped = err.kind() == NotFound && (dir_tested || tested(level, r, dir).is_ok_and(|m| m.is_dir()));
         if !skipped { return if err.kind() == NotFound { index_error(level, r, &file, &err) } else { special(500) }; }
         dir_tested = true;
     }
@@ -3021,7 +3034,7 @@ fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str)
 
 fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     // With open_file_cache, the file as the cache has it: its size is the length served.
-    let open = |p: &std::path::Path| opened(level, p);
+    let open = |p: &std::path::Path| opened(level, r, p);
     let gz = level.gzip_static.filter(|_| r.method != "POST").and_then(|always| {
         let path = path.with_added_extension("gz");
         open(&path).ok().filter(|f| f.1.is_file()).map(|open| (always, open, path))

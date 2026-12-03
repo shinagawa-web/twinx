@@ -170,6 +170,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_pass_request_body", HSL, 1, 1, false),
     ("fastcgi_pass", LOC | LIF, 1, 1, false),
     ("memcached_pass", LOC | LIF, 1, 1, false),
+    ("disable_symlinks", HSL, 1, 2, false),
     ("memcached_gzip_flag", HSL, 1, 1, false),
     ("memcached_next_upstream", HSL, 1, usize::MAX, false),
     ("fastcgi_pass_request_body", HSL, 1, 1, false),
@@ -553,6 +554,7 @@ pub struct Level {
     pub proxy_pass_request_body: bool,
     pub fastcgi: Option<Arc<Proxy>>,
     pub memcached: Option<Arc<Proxy>>,
+    pub disable_symlinks: (u8, Option<Template>),
     pub memcached_gzip_flag: u32,
     pub memcached_next_upstream: Vec<String>,
     pub fastcgi_pass_request_body: bool,
@@ -1990,6 +1992,20 @@ impl Builder<'_> {
                     SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
                     level.skipped.push(kept);
                     level.skipped_own += 1;
+                }
+                "disable_symlinks" => {
+                    const VALUES: [(&str, u8); 3] = [("off", crate::symlinks::OFF), ("on", crate::symlinks::ON), ("if_not_owner", crate::symlinks::IF_NOT_OWNER)];
+                    let mut set = (None, None);
+                    for a in &d.args {
+                        match (a.strip_prefix("from="), VALUES.iter().find(|v| v.0 == a)) {
+                            (Some(f), _) if set.1.is_none() => set.1 = Some(Template::parse(f).map_err(at)?),
+                            (None, Some(v)) if set.0.is_none() => set.0 = Some(v.1),
+                            _ => return Err(at(format!("invalid parameter \"{a}\""))),
+                        }
+                    }
+                    let Some(mode) = set.0 else { return Err(at("\"off\", \"on\" or \"if_not_owner\" parameter expected".into())) };
+                    if mode == crate::symlinks::OFF && set.1.is_some() { return Err(at("\"from=\" cannot be used with \"off\" parameter".into())) }
+                    level.disable_symlinks = (mode, set.1);
                 }
                 "memcached_pass" => level.memcached = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?)),
                 "memcached_gzip_flag" => level.memcached_gzip_flag = d.args[0].parse().map_err(|_| invalid())?,
@@ -4566,6 +4582,17 @@ mod tests {
         assert!(build_text("http { ssl_session_cache builtin:1000; }").is_ok());
         assert_eq!(refused("ssl_session_cache shared:S:1m; server { ssl_session_cache builtin shared:S:2m; }"), "the size 2097152 of shared memory zone \"S\" conflicts with already declared size 1048576 in t.conf:1");
         assert!(build_text("http { ssl_session_cache shared:S:1m; server { ssl_session_cache shared:S:1m; } }").is_ok());
+    }
+
+    #[test]
+    fn disable_symlinks() {
+        let c = build_text("http { disable_symlinks on from=$document_root; server { location / { disable_symlinks if_not_owner; } location /a { } } }").unwrap();
+        let (l, a) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+        assert_eq!((l.disable_symlinks.0, l.disable_symlinks.1.is_some()), (crate::symlinks::IF_NOT_OWNER, false));
+        assert_eq!((a.disable_symlinks.0, a.disable_symlinks.1.is_some()), (crate::symlinks::ON, true));
+        assert!(build_text("http { disable_symlinks off from=/x; }").unwrap_err().contains("\"from=\" cannot be used with \"off\" parameter"));
+        assert!(build_text("http { disable_symlinks yes; }").unwrap_err().contains("invalid parameter \"yes\""));
+        assert!(build_text("http { disable_symlinks from=/x; }").unwrap_err().contains("parameter expected"));
     }
 
     #[test]
