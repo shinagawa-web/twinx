@@ -115,6 +115,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_password_file", HTTP | SRV, 1, 1, false),
     ("ssl_verify_client", HTTP | SRV, 1, 1, false),
     ("ssl_trusted_certificate", HTTP | SRV, 1, 1, false),
+    ("ssl_buffer_size", HTTP | SRV, 1, 1, false),
+    ("ssl_dhparam", HTTP | SRV, 1, 1, false),
+    ("ssl_early_data", HTTP | SRV, 1, 1, false),
     ("ssl_client_certificate", HTTP | SRV, 1, 1, false),
     ("ssl_crl", HTTP | SRV, 1, 1, false),
     ("ssl_ocsp", HTTP | SRV, 1, 1, false),
@@ -591,6 +594,7 @@ pub struct Level {
     pub ssl_password_file: Option<PathBuf>,
     pub ssl_verify_client: u8,
     pub ssl_trusted_certificate: Option<PathBuf>,
+    pub ssl_dhparam: Option<PathBuf>,
     pub ssl_client_certificate: Option<PathBuf>,
     pub ssl_crl: Option<PathBuf>,
     pub ssl_verify_depth: usize,
@@ -683,7 +687,7 @@ pub struct Server {
 
 /// The directives naming a file that TLS loads, which reading for checking and explaining does not;
 /// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
-const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl"];
+const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl"];
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
 // setfib= is left out: nginx has it only where SO_SETFIB exists, and on Linux it says
 // "invalid parameter".
@@ -1420,6 +1424,10 @@ impl Builder<'_> {
             if [1, 2].contains(&l.ssl_verify_client) && l.ssl_client_certificate.is_none() && l.ssl_trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
             if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
+            // nginx reads the DH parameters of a server that does TLS when it starts.
+            if let Some(file) = l.ssl_dhparam.as_ref().filter(|f| !crate::config::analyzing() && std::fs::File::open(f).is_err()) {
+                return Err(format!("BIO_new_file(\"{}\") failed", file.display()));
+            }
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
@@ -1619,6 +1627,12 @@ impl Builder<'_> {
                 "ssl_stapling_file" => level.ssl_stapling_file = Some(self.path(&d.args[0])),
                 "ssl_ocsp_cache" => level.ssl_ocsp_cache = ocsp_cache(&d.args[0]).map_err(at)?,
                 "ssl_trusted_certificate" => level.ssl_trusted_certificate = Some(self.path(&d.args[0])),
+                // Only checked: rustls has no DHE suites, so nginx's DH parameters are never used
+                // with the ECDHE clients both answer; the file must still be there, as nginx reads it.
+                "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
+                // Only checked: the TLS record size and 0-RTT do not change what a client gets.
+                "ssl_buffer_size" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                "ssl_early_data" => { flag(d).map_err(at)?; }
                 "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
                 "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
@@ -3477,7 +3491,7 @@ mod tests {
 
     #[test]
     fn tuning() {
-        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; }";
+        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data on; ssl_dhparam nosuch.pem; server { listen 80; } }";
         assert!(build_text(ok).is_ok());
         for (conf, err) in [
             ("events { use kqueue; }", "invalid event type \"kqueue\" in t.conf:1"),
@@ -3493,6 +3507,9 @@ mod tests {
             ("events { } http { aio sendfile; }", "\"aio\" directive invalid value in t.conf:1"),
             ("events { } http { aio threads=nosuch; }", "unknown thread pool \"nosuch\" in t.conf:1"),
             ("events { } http { aio_write yes; }", "invalid value \"yes\" in \"aio_write\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("events { } http { ssl_buffer_size 1g; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
+            ("events { } http { ssl_buffer_size -1; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
+            ("events { } http { ssl_early_data yes; }", "invalid value \"yes\" in \"ssl_early_data\" directive, it must be \"on\" or \"off\" in t.conf:1"),
         ] {
             assert_eq!(build_text(conf).err().as_deref(), Some(err), "{conf}");
         }
