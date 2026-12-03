@@ -59,6 +59,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_protocol", SSM, 1, 1, false),
     ("proxy_timeout", SSM, 1, 1, false),
     ("proxy_connect_timeout", SSM, 1, 1, false),
+    ("return", SSRV, 1, 1, false),
+    ("set_real_ip_from", SSM, 1, 1, false),
     ("server", MAIL, 0, 0, true),
     ("listen", MSRV, 1, usize::MAX, false),
     ("protocol", MSRV, 1, 1, false),
@@ -1531,21 +1533,24 @@ impl Builder<'_> {
             let inner = d.block.as_deref().unwrap_or_default();
             let mut server = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
             for e in inner.iter().filter(|e| e.name == "listen") {
-                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind") {
+                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind" && *p != "proxy_protocol") {
                     let known = ["ssl", "udp", "proxy_protocol", "reuseport", "fastopen", "multipath", "deferred", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "setfib=", "accept_filter="].iter().any(|k| p.starts_with(k));
                     if !known { return Err(format!("invalid parameter \"{p}\" in {}", e.at)) }
                     stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
                     continue;
                 }
-                if e.args[0].starts_with("unix:") { stream_unimplemented(&e.at, "the unix: address of \"listen\" is not implemented by twinx".into())?; continue }
-                let addr = listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
-                if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
+                let addr = match e.args[0].strip_prefix("unix:") {
+                    Some(path) => crate::unix::addr(Path::new(path)),
+                    None => listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
+                };
+                if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
                 seen.push(addr);
                 server.listen.push(addr);
+                if e.args[1..].iter().any(|p| p == "proxy_protocol") { server.proxy_protocol_listen.push(addr) }
             }
             if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
             if server.listen.is_empty() { continue }
-            if server.pass.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
+            if server.pass.is_none() && server.ret.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
             servers.push(Arc::new(server));
         }
         Ok(servers)
@@ -1566,6 +1571,11 @@ impl Builder<'_> {
                     Ok(addr) => s.pass = Some(addr),
                     Err(m) => stream_unimplemented(&d.at, m)?,
                 },
+                "return" => match crate::stream_proxy::template(&d.args[0]) {
+                    Ok(pieces) => s.ret = Some(pieces),
+                    Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                },
+                "set_real_ip_from" => s.real_ip_from.extend(real_ip_from(&d.args[0]).map_err(at)?),
                 "proxy_protocol" => s.proxy_protocol = flag(d).map_err(at)?,
                 "proxy_timeout" => s.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_connect_timeout" => s.connect_timeout = millis(&d.args[0]).map_err(at)?,
@@ -3387,6 +3397,7 @@ fn protocols(args: &[String]) -> Result<[bool; 2], String> {
 /// Like nginx, what is not an address or a network is a host name, resolved once when reading:
 /// so "1" is 0.0.0.1, as inet_aton() reads it.
 fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
+    if arg == "unix:" { return Ok(crate::geo::net(&crate::unix::PEER.ip().to_string()).into_iter().collect()) }
     if let Some(net) = crate::geo::net(arg) { return Ok(vec![net]) }
     let not_found = || format!("host not found in set_real_ip_from \"{arg}\"");
     if arg.contains('/') { return Err(not_found()) }
@@ -3631,6 +3642,7 @@ fn ret(args: &[String]) -> Result<(u16, Template), String> {
 }
 
 fn listen_ports(arg: &str) -> Result<Vec<SocketAddr>, String> {
+    if let Some(path) = arg.strip_prefix("unix:") { return Ok(vec![crate::unix::addr(Path::new(path))]) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
     let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
         let addr = listen_addr(arg)?;
@@ -3656,6 +3668,7 @@ fn listen_addr(arg: &str) -> Result<SocketAddr, String> {
 
 /// The host name in the address of a listen directive, when it is neither an address, nor "*", nor only a port.
 fn listen_name(arg: &str) -> Option<&str> {
+    if arg.starts_with("unix:") { return None }
     let host = match arg.rsplit_once(':') {
         Some((host, port)) if !port.contains(']') => host,
         _ if arg.bytes().all(|b| b.is_ascii_digit() || b == b'-') => return None,
@@ -3679,6 +3692,7 @@ fn stream_reads(d: &Directive, ctx: u16) -> bool {
 }
 
 fn stream_upstream(arg: &str) -> Result<SocketAddr, String> {
+    if let Some(path) = arg.strip_prefix("unix:").filter(|p| !p.contains('$')) { return Ok(crate::unix::addr(Path::new(path))) }
     if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
     match port {
@@ -5205,7 +5219,7 @@ mod tests {
         assert_eq!(build_text("http { perl_set $b 'sub { }'; }").unwrap_err(), not_implemented("perl_set"));
         assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
-        assert_eq!(build_text("stream { server { listen 1; return 1; } }").unwrap_err(), not_implemented("return"));
+        assert_eq!(build_text("stream { server { listen 1; return 1; preread_timeout 1s; } }").unwrap_err(), not_implemented("preread_timeout"));
         assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
         assert_eq!(build_text("load_module modules/ngx_http_geoip_module.so;").unwrap_err(), not_implemented("load_module"));
         // A name nginx does not have stays unknown.
@@ -5377,9 +5391,25 @@ mod tests {
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1; } }"), "\"proxy_pass\" to the upstream \"127.0.0.1\" is not implemented by twinx in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:x; } }"), "invalid port in upstream \"127.0.0.1:x\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "the \"udp\" parameter of \"listen\" is not implemented by twinx in t.conf:1");
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000; return 1; } }"), "\"return\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $hostname; } }"), "the value of $hostname is not known: twinx does not provide it in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; msie_padding on; } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
+    }
+
+    #[test]
+    fn unix_sockets_are_listened_on_and_passed_to() {
+        use crate::stream_proxy::Piece;
+        let c = build_text("stream { set_real_ip_from unix:; server { listen unix:/tmp/a.sock proxy_protocol; listen 127.0.0.1:9000; return \"$remote_addr:${proxy_protocol_addr}\"; } server { listen 127.0.0.1:9001; proxy_pass unix:/tmp/b.sock; } } http { server { listen unix:/tmp/c.sock proxy_protocol; set_real_ip_from unix:; } }").unwrap();
+        let (a, b, h) = (crate::unix::addr(Path::new("/tmp/a.sock")), crate::unix::addr(Path::new("/tmp/b.sock")), crate::unix::addr(Path::new("/tmp/c.sock")));
+        let s = &c.stream[0];
+        assert_eq!((s.listen.clone(), s.proxy_protocol_listen.clone()), (vec![a, "127.0.0.1:9000".parse().unwrap()], vec![a]));
+        assert_eq!(s.ret.as_deref().unwrap(), [Piece::Var("remote_addr".into()), Piece::Text(":".into()), Piece::Var("proxy_protocol_addr".into())]);
+        assert!(s.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(crate::unix::PEER.ip()))));
+        assert_eq!(c.stream[1].pass, Some(b));
+        assert_eq!((c.servers[0].listen.clone(), c.servers[0].proxy_protocol.clone()), (vec![h], vec![h]));
+        assert!(c.servers[0].level.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(crate::unix::PEER.ip()))));
+        assert_eq!(listen_name("unix:/tmp/d.sock"), None);
+        assert_eq!(build_text("stream { server { listen unix:/tmp/d.sock; listen unix:/tmp/d.sock; return x; } }").unwrap_err(), "duplicate \"unix:/tmp/d.sock\" address and port pair in t.conf:1");
     }
 
     #[test]

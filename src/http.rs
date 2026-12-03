@@ -51,6 +51,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
 }
 
 fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool) -> std::io::Result<TcpListener> {
+    if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
     socket.set_reuse_address(true)?;
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
@@ -198,7 +199,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
             }
             if let Some(server) = config.stream.iter().find(|s| s.listen.contains(&addr)) {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
-                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve(server.clone(), stream, (peer, local))));
+                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve(server.clone(), stream, (addr, peer, local))));
                 continue
             }
             let (config, fresh) = (config.clone(), Busy::new());
@@ -211,7 +212,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
 /// The listening sockets in an epoll of this worker's own, so that the kernel wakes one worker for each new connection.
 struct Listening {
     epoll: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
-    sockets: Vec<(TcpListener, u64)>,
+    sockets: Vec<(TcpListener, u64, bool)>,
 }
 
 impl Listening {
@@ -223,8 +224,8 @@ impl Listening {
         // SAFETY: fd is a new descriptor of this process.
         let epoll = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
         // The socket keeps the options it was opened with; the event loop needs it non-blocking.
-        let sockets = listeners.iter().map(|(l, _)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (l, 0)))).collect::<std::io::Result<Vec<_>>>()?;
-        for (i, (l, _)) in sockets.iter().enumerate() { watch(&epoll, l, i, libc::EPOLL_CTL_ADD)? }
+        let sockets = listeners.iter().map(|(l, a)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (l, 0, crate::unix::is(a))))).collect::<std::io::Result<Vec<_>>>()?;
+        for (i, (l, ..)) in sockets.iter().enumerate() { watch(&epoll, l, i, libc::EPOLL_CTL_ADD)? }
         // SAFETY: the AsyncFd owns the descriptor and closes it.
         let epoll = unsafe { tokio::io::unix::AsyncFd::register_with_interest(epoll, tokio::io::Interest::READABLE) }.map_err(|e| e.into_parts().1)?;
         Ok(Self { epoll, sockets })
@@ -238,8 +239,8 @@ impl Listening {
             // SAFETY: event has room for the one event asked for.
             if unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), &mut event, 1, 0) } < 1 { ready.clear_ready(); continue }
             let i = event.u64 as usize;
-            let (listener, accepts) = &mut self.sockets[i];
-            match listener.accept() {
+            let (listener, accepts, unix) = &mut self.sockets[i];
+            match if *unix { crate::unix::accept(listener) } else { listener.accept() } {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(e) => return (i, Err(e)),
                 Ok(got) => {
