@@ -237,6 +237,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("http2_max_requests", HTTP | SRV, 1, 1, false),
     ("aio", HSL, 1, 1, false),
     ("aio_write", HSL, 1, 1, false),
+    ("open_file_cache", HSL, 1, 2, false),
+    ("open_file_cache_valid", HSL, 1, 1, false),
+    ("open_file_cache_min_uses", HSL, 1, 1, false),
+    ("open_file_cache_errors", HSL, 1, 1, false),
     ("limit_rate", HSL | LIF, 1, 1, false),
     ("proxy_limit_rate", HSL, 1, 1, false),
     ("limit_rate_after", HSL | LIF, 1, 1, false),
@@ -1889,6 +1893,40 @@ impl Builder<'_> {
                     a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                     _ => return Err(invalid()),
                 },
+                // nginx's cache keeps a file's descriptor and metadata for open_file_cache_valid, so
+                // a file changed, replaced or deleted on disk is still served as it was, and with
+                // open_file_cache_errors a file created since is still not found. twinx opens the
+                // file each time, so only "off" is taken; any other value stops serving, and
+                // checking notes it.
+                "open_file_cache" => {
+                    let (mut off, mut max) = (false, 0);
+                    for a in &d.args {
+                        let bad = || at(format!("invalid \"open_file_cache\" parameter \"{a}\""));
+                        let digits = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
+                        if let Some(v) = a.strip_prefix("max=") {
+                            max = Some(v).filter(|v| digits(v)).and_then(|v| v.parse::<i64>().ok()).filter(|&n| n > 0).ok_or_else(bad)?;
+                        } else if let Some(v) = a.strip_prefix("inactive=") {
+                            crate::expires::parse_time(v).filter(|&t| t >= 0).ok_or_else(bad)?;
+                        } else if a == "off" {
+                            off = true;
+                        } else {
+                            return Err(bad());
+                        }
+                    }
+                    if !off {
+                        if max == 0 { return Err(at("\"open_file_cache\" must have the \"max\" parameter".into())); }
+                        let what = not_implemented("open_file_cache");
+                        if !crate::config::analyzing() { return Err(at(what)); }
+                        crate::config::note(&d.at, what);
+                    }
+                }
+                // Only checked: they tune the cache of open_file_cache, which twinx takes only off,
+                // and with the cache off nginx answers as without them.
+                "open_file_cache_valid" => { seconds(&d.args[0]).map_err(|_| invalid())?; }
+                "open_file_cache_min_uses" => if !(!d.args[0].is_empty() && d.args[0].bytes().all(|c| c.is_ascii_digit()) && d.args[0].parse::<i64>().is_ok()) {
+                    return Err(at("\"open_file_cache_min_uses\" directive invalid number".into()));
+                },
+                "open_file_cache_errors" => { flag(d).map_err(at)?; }
                 "sendfile" => level.sendfile = flag(d).map_err(at)?,
                 "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
@@ -3524,6 +3562,11 @@ mod tests {
 
     #[test]
     fn tuning() {
+        let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; open_file_cache off; open_file_cache_valid 60s; open_file_cache_min_uses 3; open_file_cache_errors on; server { listen 80; location / { open_file_cache max=10 off; } } }";
+        assert!(build_text(ok).is_ok());
+        let (built, notes) = analyzed("events { } http { open_file_cache max=10 inactive=60s; server { listen 127.0.0.1:8080; } }");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["t.conf:1: \"open_file_cache\" directive is not implemented by twinx"]);
         let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; uninitialized_variable_warn off; server { listen 80; location / { if ($uri) { uninitialized_variable_warn on; } } } }";
         assert!(build_text(ok).is_ok());
         // nginx warns of the obsolete ones, whatever the value, and does not count them as duplicates.
@@ -3552,6 +3595,16 @@ mod tests {
             ("events { } http { ssl_buffer_size -1; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
             ("events { } http { ssl_early_data yes; }", "invalid value \"yes\" in \"ssl_early_data\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("events { } http { ssl_early_data on; }", "\"ssl_early_data on\" is not implemented by twinx in t.conf:1"),
+            ("events { } http { open_file_cache max=10 inactive=60s; }", "\"open_file_cache\" directive is not implemented by twinx in t.conf:1"),
+            ("events { } http { open_file_cache max=0; }", "invalid \"open_file_cache\" parameter \"max=0\" in t.conf:1"),
+            ("events { } http { open_file_cache max=+5; }", "invalid \"open_file_cache\" parameter \"max=+5\" in t.conf:1"),
+            ("events { } http { open_file_cache inactive=10s; }", "\"open_file_cache\" must have the \"max\" parameter in t.conf:1"),
+            ("events { } http { open_file_cache max=10 foo=1; }", "invalid \"open_file_cache\" parameter \"foo=1\" in t.conf:1"),
+            ("events { } http { open_file_cache off inactive=x; }", "invalid \"open_file_cache\" parameter \"inactive=x\" in t.conf:1"),
+            ("events { } http { open_file_cache off; open_file_cache off; }", "\"open_file_cache\" directive is duplicate in t.conf:1"),
+            ("events { } http { open_file_cache_valid x; }", "\"open_file_cache_valid\" directive invalid value in t.conf:1"),
+            ("events { } http { open_file_cache_min_uses x; }", "\"open_file_cache_min_uses\" directive invalid number in t.conf:1"),
+            ("events { } http { open_file_cache_errors maybe; }", "invalid value \"maybe\" in \"open_file_cache_errors\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("events { } http { uninitialized_variable_warn yes; }", "invalid value \"yes\" in \"uninitialized_variable_warn\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("events { } http { http2_max_requests 1 2; }", "invalid number of arguments in \"http2_max_requests\" directive in t.conf:1"),
             ("events { } http { server { location / { http2_max_field_size 8k; } } }", "\"http2_max_field_size\" directive is not allowed here in t.conf:1"),
