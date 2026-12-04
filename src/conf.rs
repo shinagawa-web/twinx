@@ -312,6 +312,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_pass_request_headers", HSL, 1, 1, false),
     ("proxy_pass_request_body", HSL, 1, 1, false),
     ("fastcgi_pass", LOC | LIF, 1, 1, false),
+    ("geoip_country", HTTP, 1, 2, false),
+    ("geoip_city", HTTP, 1, 2, false),
+    ("geoip_org", HTTP, 1, 2, false),
+    ("geoip_proxy", HTTP, 1, 1, false),
+    ("geoip_proxy_recursive", HTTP, 1, 1, false),
     ("memcached_pass", LOC | LIF, 1, 1, false),
     ("disable_symlinks", HSL, 1, 2, false),
     ("memcached_gzip_flag", HSL, 1, 1, false),
@@ -582,7 +587,7 @@ const REPEATED: &[&str] = &[
     "error_log", "load_module", "thread_pool", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid",
-    "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header",
+    "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "geoip_proxy",
     "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny", "modern_browser", "ancient_browser", "modern_browser_value", "ancient_browser_value",
 ];
@@ -2550,6 +2555,7 @@ impl Builder<'_> {
                 declare(d.block.as_deref().unwrap_or_default());
             }
         }
+        crate::geoip::configure(block)?;
         for d in block.iter().filter(|d| d.name == "geo") {
             let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
             crate::geo::declare(name, geo);
@@ -4330,7 +4336,7 @@ fn ocsp_cache(value: &str) -> Result<Option<String>, String> {
     Ok(Some(name.to_string()))
 }
 
-fn flag(d: &Directive) -> Result<bool, String> {
+pub(crate) fn flag(d: &Directive) -> Result<bool, String> {
     let (value, name) = (&d.args[0], &d.name);
     let found = [("on", true), ("off", false)].into_iter().find(|f| f.0 == value.to_ascii_lowercase()).map(|f| f.1);
     found.ok_or_else(|| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\""))
@@ -6317,20 +6323,20 @@ mod tests {
 
     #[test]
     fn analysis_knows_the_variables_of_nginx_that_twinx_does_not_provide() {
-        let text = "http {\nlog_format f '$geoip_area_code $geoip_country_code';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${geoip_city}.$geoip_area_code;\nadd_header Y $geoip_country_code;\n}\n}\n";
+        let text = "http {\nlog_format f '$upstream_cache_etag $uid_got';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${upstream_cache_last_modified}.$upstream_cache_etag;\nadd_header Y $uid_got;\n}\n}\n";
         let (built, notes) = analyzed(text);
         assert!(built.is_ok(), "{built:?}");
         // Each once, where it is first used.
         assert_eq!(notes, [
-            "t.conf:2: the value of $geoip_area_code is not known: twinx does not provide it",
-            "t.conf:2: the value of $geoip_country_code is not known: twinx does not provide it",
-            "t.conf:5: the value of $geoip_city is not known: twinx does not provide it",
+            "t.conf:2: the value of $upstream_cache_etag is not known: twinx does not provide it",
+            "t.conf:2: the value of $uid_got is not known: twinx does not provide it",
+            "t.conf:5: the value of $upstream_cache_last_modified is not known: twinx does not provide it",
         ]);
         // An unknown variable still stops the reading, as in nginx.
-        let (built, _) = analyzed("http { server { listen 127.0.0.1:8080; add_header X $geoip_area_code$nope; } }");
+        let (built, _) = analyzed("http { server { listen 127.0.0.1:8080; add_header X $upstream_cache_etag$nope; } }");
         assert!(built.unwrap_err().starts_with("unknown \"nope\" variable"));
         // When serving, nothing changes.
-        assert!(build_text("http { server { listen 127.0.0.1:8080; add_header X $geoip_area_code; } }").unwrap_err().starts_with("unknown \"geoip_area_code\" variable"));
+        assert!(build_text("http { server { listen 127.0.0.1:8080; add_header X $upstream_cache_etag; } }").unwrap_err().starts_with("unknown \"upstream_cache_etag\" variable"));
     }
 
     #[test]

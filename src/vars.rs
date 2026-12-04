@@ -253,7 +253,7 @@ pub fn changeable(name: &str) -> bool {
 /// Whether nginx keeps the value "set" gives the variable for the rest of the request: it is
 /// cacheable, so the value stored for the request is read back instead of the variable's own.
 fn kept(var: &Var) -> bool {
-    matches!(var, Var::Geo(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
+    matches!(var, Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
         | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslClientSigalg
         | Var::SslAlpnProtocol | Var::SslNone | Var::SslEarlyData | Var::SslClient(_))
 }
@@ -393,6 +393,7 @@ pub enum Var {
     ProxyProtocol(bool, bool),
     RealipRemote(bool),
     Geo(std::sync::Arc<crate::geo::Geo>),
+    Geoip(&'static str),
     Map(crate::map::Slot),
     Split(crate::split::Slot),
     /// A changeable variable that "set" assigns: the value "set" gave it, else the variable's own.
@@ -445,7 +446,7 @@ impl Var {
         let is_prefixed = found.is_some();
         let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user);
+        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user);
         // A changeable variable that "set" assigns somewhere has the value "set" gave it, once set.
         let var = var.map(|v| if (kept(&v) || is_prefixed) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -567,6 +568,7 @@ impl Var {
             Var::UpstreamCookie(name) => set_cookie(if s.upstream.is_empty() { &r.upstream } else { &s.upstream }, name)?,
             Var::UpstreamTrailer(name) => joined(&r.shared.trailers.lock().unwrap(), name, ", ")?,
             Var::Geo(geo) => geo.cached(r, s),
+            Var::Geoip(name) => return crate::geoip::value(name, r),
             Var::Map(map) => map.value(r, s)?,
             Var::Split(split) => split.value(r, s)?,
             Var::Set(name, var) => match r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name) { Some(v) => v.1.clone(), None => return var.value(r, s, now) },
@@ -967,16 +969,16 @@ pub(crate) mod tests {
     fn variables_of_nginx_that_twinx_does_not_provide() {
         let parse = |s: &str| crate::config::analysis(|| (Template::parse(s), take_unprovided())).0;
         // When checking, they are known, each taken once, and have no value.
-        let (t, taken) = parse("$geoip_city $geoip_area_code $geoip_country_code $geoip_area_code");
+        let (t, taken) = parse("$upstream_cache_last_modified $upstream_cache_etag $uid_got $upstream_cache_etag");
         assert_eq!(t.unwrap().render(&request(), &Sent::default()), "   ");
-        assert_eq!(taken, ["geoip_city", "geoip_area_code", "geoip_country_code"]);
+        assert_eq!(taken, ["upstream_cache_last_modified", "upstream_cache_etag", "uid_got"]);
         // Those twinx provides, and nginx's prefixes twinx provides, are not taken.
         let (t, taken) = parse("$uri $sent_http_x_foo $upstream_http_x");
         assert!(t.is_ok() && taken.is_empty(), "{taken:?}");
         // A variable nginx does not have is refused as nginx refuses it.
-        assert_eq!(parse("$geoip_city$nope").0.unwrap_err(), "unknown \"nope\" variable");
+        assert_eq!(parse("$upstream_cache_last_modified$nope").0.unwrap_err(), "unknown \"nope\" variable");
         // When serving, nothing changes.
-        assert_eq!(Template::parse("$geoip_city").unwrap_err(), "unknown \"geoip_city\" variable");
+        assert_eq!(Template::parse("$upstream_cache_last_modified").unwrap_err(), "unknown \"upstream_cache_last_modified\" variable");
         assert!(take_unprovided().is_empty());
     }
 
