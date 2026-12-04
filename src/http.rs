@@ -1241,6 +1241,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
         Ok(()) => {}
     }
     r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
+    r.shared.referers.lock().unwrap().clone_from(&level.referers);
     if crate::vars::files_used() {
         let files = crate::vars::Files {
             root: level.root.clone(), root_vars: level.root_vars.clone(), alias: level.alias.clone(), alias_vars: level.alias_vars.clone(),
@@ -2834,6 +2835,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
 
 async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Found<'a>, client: Option<&mut Stream>) -> Result<Found<'a>, (Box<Response>, &'a Level)> {
     if server.level.script.is_empty() { return Ok(found); }
+    to.shared.referers.lock().unwrap().clone_from(&server.level.referers);
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
     match ended(to, s.level, "", stop, client).await {
