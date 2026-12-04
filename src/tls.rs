@@ -877,7 +877,7 @@ fn curves(list: &str) -> Result<Vec<&'static dyn rustls::crypto::SupportedKxGrou
     list.split(':').map(|n| named(n).ok_or_else(|| format!("SSL_CTX_set1_curves_list(\"{list}\") failed"))).collect()
 }
 
-fn cipher(id: u16) -> String {
+pub(crate) fn cipher(id: u16) -> String {
     CIPHERS.iter().find(|c| c.0 == id).map_or_else(|| format!("0x{id:04x}"), |c| c.1.to_string())
 }
 
@@ -1059,6 +1059,15 @@ pub fn sni(records: &[u8]) -> Option<String> {
         rest = &more[len..];
     }
     hello_name(&msg)
+}
+
+/// The cipher suites of a ClientHello handshake message, or the one of a ServerHello.
+pub fn hello_ciphers(msg: &[u8]) -> Option<Vec<u16>> {
+    let at = 4 + 2 + 32;
+    let at = at + 1 + usize::from(*msg.get(at)?);
+    if msg.first() == Some(&2) { return Some(vec![u16::from_be_bytes([*msg.get(at)?, *msg.get(at + 1)?])]) }
+    let n = usize::from(u16::from_be_bytes([*msg.get(at)?, *msg.get(at + 1)?]));
+    Some(msg.get(at + 2..at + 2 + n)?.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
 }
 
 pub fn hello_name(msg: &[u8]) -> Option<String> {
@@ -1345,6 +1354,19 @@ pub async fn connect(tcp: TcpStream, (peer, name): (IpAddr, Option<&str>), timeo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_cipher_suites_of_hellos() {
+        let mut client = vec![1, 0, 0, 0, 3, 3];
+        client.extend_from_slice(&[0; 32]);
+        client.extend_from_slice(&[1, 9, 0, 4, 0x13, 0x02, 0x13, 0x01, 1, 0]);
+        assert_eq!(hello_ciphers(&client), Some(vec![0x1302, 0x1301]));
+        let mut server = vec![2, 0, 0, 0, 3, 3];
+        server.extend_from_slice(&[0; 32]);
+        server.extend_from_slice(&[0, 0x13, 0x03, 0]);
+        assert_eq!(hello_ciphers(&server), Some(vec![0x1303]));
+        assert_eq!(hello_ciphers(&server[..39]), None);
+    }
 
     #[test]
     fn a_session_found_for_a_handshake_is_noted_once() {

@@ -136,15 +136,15 @@ impl quinn::crypto::ServerConfig for Crypto {
 
     fn start_session(self: Arc<Self>, version: u32, params: &quinn_proto::transport_parameters::TransportParameters) -> Box<dyn quinn::crypto::Session> {
         let inner = self.default.0.clone().start_session(version, params);
-        Box::new(Tracked { inner, reused: false, early_data: self.default.1, hello: Some((self.clone(), version, *params, Vec::new())) })
+        Box::new(Tracked { inner, reused: false, early_data: self.default.1, hello: Some((self.clone(), version, *params, Vec::new())), cipher: None, ciphers: Vec::new() })
     }
 }
 
-struct Handshake { server_name: Option<String>, reused: bool, early: bool }
+struct Handshake { server_name: Option<String>, reused: bool, early: bool, cipher: String, ciphers: String }
 
 type Hello = (Arc<Crypto>, u32, quinn_proto::transport_parameters::TransportParameters, Vec<u8>);
 
-struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool, hello: Option<Hello> }
+struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool, hello: Option<Hello>, cipher: Option<u16>, ciphers: Vec<u16> }
 
 impl quinn::crypto::Session for Tracked {
     fn initial_keys(&self, dst_cid: &quinn::ConnectionId, side: quinn::Side) -> quinn::crypto::Keys {
@@ -153,7 +153,9 @@ impl quinn::crypto::Session for Tracked {
 
     fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
         let data = self.inner.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?;
-        Some(Box::new(Handshake { server_name: data.server_name, reused: self.reused, early: self.early_data }))
+        let names = |ids: &[u16]| ids.iter().map(|&c| crate::tls::cipher(c)).collect::<Vec<_>>().join(":");
+        let cipher = self.cipher.map(|c| crate::tls::cipher(c)).unwrap_or_default();
+        Some(Box::new(Handshake { server_name: data.server_name, reused: self.reused, early: self.early_data, cipher, ciphers: names(&self.ciphers) }))
     }
 
     fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
@@ -178,6 +180,7 @@ impl quinn::crypto::Session for Tracked {
             let length = hello.get(1..4).map(|l| usize::from(l[0]) << 16 | usize::from(l[1]) << 8 | usize::from(l[2]));
             if length.is_none_or(|l| hello.len() < 4 + l) { return Ok(false) }
             let Some((crypto, version, params, hello)) = self.hello.take() else { return Ok(false) };
+            self.ciphers = crate::tls::hello_ciphers(&hello).unwrap_or_default();
             let (chosen, early_data) = crypto.chosen(&hello)?;
             if !Arc::ptr_eq(chosen, &crypto.default.0) { self.inner = quinn::crypto::ServerConfig::start_session(chosen.clone(), version, &params); }
             self.early_data = *early_data;
@@ -194,7 +197,10 @@ impl quinn::crypto::Session for Tracked {
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<quinn::crypto::Keys> {
-        self.inner.write_handshake(buf)
+        let start = buf.len();
+        let keys = self.inner.write_handshake(buf);
+        if self.cipher.is_none() && buf.get(start) == Some(&2) { self.cipher = crate::tls::hello_ciphers(&buf[start..]).and_then(|c| c.first().copied()); }
+        keys
     }
 
     fn next_1rtt_keys(&mut self) -> Option<quinn::crypto::KeyPair<Box<dyn quinn::crypto::PacketKey>>> {
@@ -240,7 +246,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     };
     let peer = conn.remote_address();
     let local = conn.local_ip().filter(|_| listen.ip().is_unspecified()).map_or(listen, |ip| SocketAddr::new(ip, listen.port()));
-    let session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: "h3".into(), ..crate::tls::Session::default() };
+    let session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: "h3".into(), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
     let early = Arc::new(crate::tls::Session { early: true, ..session.clone() });
     let addrs: crate::h2::Addrs = (listen, local, (peer, crate::shm::connection_number()), Some(Arc::new(session)));
     let session_for = move |addrs: &crate::h2::Addrs| if handshaking.get() { (addrs.0, addrs.1, addrs.2, Some(early.clone())) } else { addrs.clone() };
