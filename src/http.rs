@@ -1694,8 +1694,9 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
     if level.scgi {
         return Cow::Owned(Level {
-            proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_cache: None, proxy_method: None, proxy_set_body: None, proxy_redirect: None,
+            proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_method: None, proxy_set_body: None, proxy_redirect: None,
             proxy_pass_request_headers: level.scgi_pass_request_headers, proxy_pass_request_body: level.scgi_pass_request_body, proxy_store: None,
+            proxy_cache: level.scgi_cache.clone(), proxy_cache_key: level.scgi_cache_key.clone(), proxy_cache_valid: level.scgi_cache_valid.clone(),
             ..level.clone()
         })
     }

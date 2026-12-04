@@ -433,6 +433,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("scgi_pass_request_headers", HSL, 1, 1, false),
     ("scgi_pass_request_body", HSL, 1, 1, false),
     ("scgi_temp_path", HTTP | SRV | LOC, 1, 4, false),
+    ("scgi_cache_path", HTTP, 2, usize::MAX, false),
+    ("scgi_cache", HSL, 1, 1, false),
+    ("scgi_cache_key", HSL, 1, 1, false),
+    ("scgi_cache_valid", HSL, 1, usize::MAX, false),
     ("uwsgi_pass", LOC | LIF, 1, 1, false),
     ("uwsgi_param", HSL, 2, 3, false),
     ("uwsgi_pass_request_headers", HSL, 1, 1, false),
@@ -505,7 +509,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 const REPEATED: &[&str] = &[
     "error_log", "load_module", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
-    "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
+    "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny",
@@ -908,6 +912,9 @@ pub struct Level {
     pub scgi_param: Vec<(String, Template, bool)>,
     pub scgi_pass_request_headers: bool,
     pub scgi_pass_request_body: bool,
+    pub scgi_cache: Option<CacheZone>,
+    pub scgi_cache_key: Option<Template>,
+    pub scgi_cache_valid: Vec<(Option<u16>, Duration)>,
     pub uwsgi_param: Vec<(String, Template, bool)>,
     pub uwsgi_pass_request_headers: bool,
     pub uwsgi_pass_request_body: bool,
@@ -2276,7 +2283,7 @@ impl Builder<'_> {
             self.upstreams.insert(d.args[0].clone(), Arc::new(upstream));
         }
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
-        for d in block.iter().filter(|d| d.name == "proxy_cache_path" || d.name == "fastcgi_cache_path") {
+        for d in block.iter().filter(|d| ["proxy_cache_path", "fastcgi_cache_path", "scgi_cache_path"].contains(&d.name.as_str())) {
             self.check(d, HTTP)?;
             let ((name, size), levels, inactive, limits) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
@@ -2703,18 +2710,19 @@ impl Builder<'_> {
                 "proxy_buffering" => level.proxy_buffering = flag(d).map_err(at)?,
                 "proxy_ignore_client_abort" => level.proxy_ignore_client_abort = flag(d).map_err(at)?,
                 "proxy_socket_keepalive" => level.proxy_socket_keepalive = flag(d).map_err(at)?,
-                "proxy_cache" | "fastcgi_cache" => {
+                "proxy_cache" | "fastcgi_cache" | "scgi_cache" => {
                     let zone = match Template::parse(&d.args[0]).map_err(at)? {
                     t if t.fixed().is_none() => Some(CacheZone::Named(t, Arc::new(self.zones.clone()))),
                     _ => (d.args[0] != "off").then(|| self.zones.get(&d.args[0]).cloned().map(CacheZone::Fixed).ok_or_else(|| at(format!("\"{}\" zone \"{}\" is unknown", d.name, d.args[0])))).transpose()?,
                     };
-                    if d.name == "proxy_cache" { level.proxy_cache = zone } else { level.fastcgi_cache = zone }
+                    match d.name.as_str() { "proxy_cache" => level.proxy_cache = zone, "scgi_cache" => level.scgi_cache = zone, _ => level.fastcgi_cache = zone }
                 }
-                "proxy_cache_valid" | "fastcgi_cache_valid" => {
+                "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" => {
                     let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
                     let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
-                    if d.name == "proxy_cache_valid" { level.proxy_cache_valid = valid } else { level.fastcgi_cache_valid = valid }
+                    match d.name.as_str() { "proxy_cache_valid" => level.proxy_cache_valid = valid, "scgi_cache_valid" => level.scgi_cache_valid = valid, _ => level.fastcgi_cache_valid = valid }
                 }
+                "scgi_cache_key" => level.scgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "fastcgi_cache_key" => level.fastcgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "proxy_cache_lock" => level.proxy_cache_lock = flag(d).map_err(at)?,
                 "proxy_cache_lock_timeout" => level.proxy_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
@@ -5595,6 +5603,18 @@ mod tests {
         assert!(own.proxy_ssl.conf_commands[0].0 == "PrivateKey" && own.proxy_ssl.conf_commands[0].1.ends_with("/k.key"));
         assert_eq!(inherited.proxy_ssl.conf_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
         assert!(inherited.uwsgi_ssl.conf_commands[0].1.ends_with("/c.crt") && inherited.grpc_ssl.conf_commands.is_empty());
+    }
+
+    #[test]
+    fn scgi_cache_takes_its_own_zone_key_and_validity() {
+        let dir = std::env::temp_dir().join(format!("twinx-scgi-cache-{}", std::process::id()));
+        let c = build_text(&format!("http {{ scgi_cache_path {} keys_zone=one:1m; scgi_cache_key $uri; server {{ listen 127.0.0.1:8080; \
+            location /a {{ scgi_pass 127.0.0.1:8081; scgi_cache one; scgi_cache_valid 200 1m; }} location /b {{ scgi_pass 127.0.0.1:8081; }} }} }}", dir.display())).unwrap();
+        let [a, b] = [0, 1].map(|i| &c.servers[0].locations[i].level);
+        assert!(a.scgi_cache.is_some() && a.scgi_cache_key.is_some() && a.scgi_cache_valid.len() == 1 && a.proxy_cache.is_none());
+        assert!(b.scgi_cache.is_none() && b.scgi_cache_key.is_some());
+        assert!(build_text("http { server { listen 127.0.0.1:8080; scgi_cache two; } }").unwrap_err().contains("\"scgi_cache\" zone \"two\" is unknown"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
