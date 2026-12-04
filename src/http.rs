@@ -360,6 +360,7 @@ pub(crate) struct Origin {
     pub length: usize,
     pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize, bool)>>,
     pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
+    pub refuse: Option<u16>,
 }
 
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
@@ -440,6 +441,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         phase.writing();
         buf.drain(..end);
         let parsed = overflowed.map_or(parsed, Err);
+        let parsed = origin.as_ref().and_then(|o| o.refuse).map_or(parsed, Err);
         let (server, captures) = server(config, listen, r.host.as_deref());
         name_captures(&mut r, captures);
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
