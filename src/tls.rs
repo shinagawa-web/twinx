@@ -799,10 +799,10 @@ impl ServerTls {
         self
     }
 
-    pub fn quic(&self) -> Option<ServerConfig> {
+    pub fn quic(&self, alpn: Vec<Vec<u8>>) -> Option<ServerConfig> {
         if self.named.is_some() { return None }
         let mut config = (*self.config).clone();
-        config.alpn_protocols = vec![b"h3".to_vec()];
+        config.alpn_protocols = alpn;
         if config.max_early_data_size > 0 {
             config.max_early_data_size = u32::MAX;
         }

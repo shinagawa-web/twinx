@@ -568,6 +568,12 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("http2_max_concurrent_streams", HTTP | SRV, 1, 1, false),
     ("http3_stream_buffer_size", HTTP | SRV, 1, 1, false),
     ("quic_retry", HTTP | SRV, 1, 1, false),
+    ("http3", HTTP | SRV, 1, 1, false),
+    ("http3_hq", HTTP | SRV, 1, 1, false),
+    ("http3_max_concurrent_streams", HTTP | SRV, 1, 1, false),
+    ("quic_active_connection_id_limit", HTTP | SRV, 1, 1, false),
+    ("quic_gso", HTTP | SRV, 1, 1, false),
+    ("quic_host_key", HTTP | SRV, 1, 1, false),
     ("client_header_timeout", HTTP | SRV, 1, 1, false),
     ("client_body_timeout", HSL, 1, 1, false),
     ("limit_req_zone", HTTP, 3, 3, false),
@@ -1009,6 +1015,10 @@ pub struct Level {
     pub http2_max_concurrent_streams: usize,
     pub http3_stream_buffer_size: u64,
     pub quic_retry: bool,
+    pub http3: bool,
+    pub http3_hq: bool,
+    pub http3_max_concurrent_streams: u64,
+    pub quic_active_connection_id_limit: u64,
     pub client_header_timeout: Duration,
     pub client_body_timeout: Duration,
     pub limit_req_log_level: usize,
@@ -2555,7 +2565,7 @@ impl Builder<'_> {
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp, fastcgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"));
         let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -2946,6 +2956,17 @@ impl Builder<'_> {
                 "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
                 "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
                 "quic_retry" => level.quic_retry = flag(d).map_err(at)?,
+                "http3" => level.http3 = flag(d).map_err(at)?,
+                "http3_hq" => level.http3_hq = flag(d).map_err(at)?,
+                "http3_max_concurrent_streams" => level.http3_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                "quic_active_connection_id_limit" => level.quic_active_connection_id_limit = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                // Only checked: segmentation offload changes how datagrams are sent, not what a client gets.
+                "quic_gso" => { flag(d).map_err(at)?; }
+                "quic_host_key" => {
+                    let path = self.path(&d.args[0]);
+                    let key = std::fs::read(&path).map_err(|e| at(crate::spool::failed("open()", &path, &e)))?;
+                    if key.is_empty() { return Err(at(format!("\"{}\" zero key size", path.display()))) }
+                }
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
                 "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
@@ -7380,6 +7401,39 @@ mod tests {
         let e = build_text("http { http3_stream_buffer_size 1x; }").unwrap_err();
         assert!(e.contains("\"http3_stream_buffer_size\" directive invalid value"), "{e}");
         assert!(build_text("http { server { location / { http3_stream_buffer_size 1k; } } }").is_err());
+    }
+
+    #[test]
+    fn http3_and_quic_options_are_inherited_by_servers() {
+        let c = build_text("http { http3 off; http3_hq on; http3_max_concurrent_streams 10; quic_active_connection_id_limit 5; quic_gso on; server { } server { http3 on; http3_hq off; http3_max_concurrent_streams 1; quic_active_connection_id_limit 3; } }").unwrap();
+        let options = |l: &Level| (l.http3, l.http3_hq, l.http3_max_concurrent_streams, l.quic_active_connection_id_limit);
+        assert_eq!(options(&c.servers[0].level), (false, true, 10, 5));
+        assert_eq!(options(&c.servers[1].level), (true, false, 1, 3));
+        assert_eq!(options(&build_text("http { server { } }").unwrap().servers[0].level), (true, false, 128, 2));
+        for (conf, err) in [
+            ("http3 yes;", "invalid value \"yes\" in \"http3\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("http3_max_concurrent_streams x;", "invalid number in t.conf:1"),
+            ("quic_active_connection_id_limit x;", "invalid number in t.conf:1"),
+            ("quic_gso on; quic_gso on;", "\"quic_gso\" directive is duplicate in t.conf:1"),
+            ("server { location / { http3_hq on; } }", "\"http3_hq\" directive is not allowed here in t.conf:1"),
+        ] {
+            assert_eq!(build_text(&format!("http {{ {conf} }}")).unwrap_err(), err, "{conf}");
+        }
+    }
+
+    #[test]
+    fn quic_host_key_must_be_a_file_with_a_key() {
+        let dir = std::env::temp_dir().join(format!("twinx-quic-host-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("host.key"), "x".repeat(32)).unwrap();
+        std::fs::write(dir.join("empty.key"), "").unwrap();
+        let built = |name: &str| build(&crate::config::parse(&format!("events {{ }} http {{ server {{ quic_host_key {name}; }} }}"), Path::new("t.conf")).unwrap(), &dir);
+        assert!(built("host.key").is_ok());
+        let empty = dir.join("empty.key");
+        assert_eq!(built("empty.key").unwrap_err(), format!("\"{}\" zero key size in t.conf:1", empty.display()));
+        let missing = dir.join("missing.key");
+        assert_eq!(built("missing.key").unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", missing.display()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
