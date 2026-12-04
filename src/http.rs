@@ -2108,6 +2108,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let ignored = |name: &str| level.fastcgi_ignore_headers.iter().any(|i| i == name);
     let unbuffered = |head: &[(String, String)]| head.iter().rev().filter(|_| !ignored("x-accel-buffering")).find(|h| h.0.eq_ignore_ascii_case("x-accel-buffering")).and_then(|h| match h.1.to_ascii_lowercase().as_str() { "yes" => Some(false), "no" => Some(true), _ => None }).unwrap_or(!level.fastcgi_buffering);
     let rate = crate::conf::size(&level.fastcgi_limit_rate.render(r, &Sent::default())).unwrap_or(0);
+    let watch = !level.fastcgi_ignore_client_abort && stored.is_none();
+    let (mut feeding, watching) = if streams { (client.as_deref_mut(), None) } else { (None, client.as_deref().filter(|_| watch)) };
     let (mut out, headers, at, url, streamed) = loop {
         let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { if timed { fail("timeout") } return gave(if timed { 504 } else { 502 }, &addrs) };
         let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr), up.held(i));
@@ -2134,7 +2136,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let (started, mut received) = (Instant::now(), 0usize);
         let read = async {
             send_within(&mut s.stream, &req, level.fastcgi_send_timeout).await?;
-            if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), client.as_deref_mut()) { stream_stdin(u, c, &mut s.stream, level.max_body).await? }
+            if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), feeding.as_deref_mut()) { stream_stdin(u, c, &mut s.stream, level.max_body).await? }
             loop {
                 while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
                     if kind == crate::fastcgi::STDOUT { out.extend_from_slice(&buf[content.clone()]); }
@@ -2156,7 +2158,13 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
                 if rate > 0 { tokio::time::sleep_until((started + Duration::from_millis((received as u64).saturating_mul(1000) / rate)).into()).await }
             }
         };
-        let Ok(ended): Result<std::io::Result<bool>, _> = tokio::time::timeout(level.fastcgi_read_timeout, read).await else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) };
+        let gone = async { match watching { Some(c) => crate::stream::gone(c).await, None => std::future::pending().await } };
+        let read = tokio::time::timeout(level.fastcgi_read_timeout, read);
+        let Some(read) = (tokio::select! { biased; () = gone => None, read = read => Some(read) }) else {
+            if let Some(why) = watching.and_then(|c| client_gone(c, READING_HEAD)) { log_at(level, r, "info", &why, &url) }
+            return Response { status: 499, upstream_addr: Some(addrs.join(", ")), ..Response::default() };
+        };
+        let Ok(ended): Result<std::io::Result<bool>, _> = read else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) };
         if ended.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut) { log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &url); timed = true; disabled(true); fail("timeout"); if next("timeout", true) { continue } return gave(504, &addrs) }
         let big = big || crate::fastcgi::head(&out).is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
         let head = crate::fastcgi::head(&out).filter(|_| ended.is_ok() && !caught && !big);
