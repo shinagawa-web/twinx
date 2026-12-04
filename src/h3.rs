@@ -97,9 +97,16 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let choice = |s: &crate::conf::Server| Choice { names: s.names.clone(), reject: s.level.ssl_reject_handshake, quic: s.tls.as_ref().and_then(|t| quic(t.quic()?)) };
     let servers = config.servers.iter().filter(|s| s.listen.contains(&addr)).map(choice).collect();
     let crypto = Crypto { default, servers, fallback: Some(choice(default_server)) };
-    let server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    server.transport_config(Arc::new(transport(default_server.level.http3_stream_buffer_size)));
     socket.set_nonblocking(true).ok()?;
     quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+}
+
+fn transport(stream_buffer_size: u64) -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(quinn::VarInt::from_u64(stream_buffer_size).unwrap_or(quinn::VarInt::MAX));
+    transport
 }
 
 type Quic = (Arc<quinn::crypto::rustls::QuicServerConfig>, bool);
@@ -746,6 +753,13 @@ fn literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stream_receive_window_is_the_stream_buffer_size() {
+        let shown = |size| format!("{:?}", transport(size));
+        assert!(shown(64 << 10).contains("stream_receive_window: 65536"), "{}", shown(64 << 10));
+        assert!(shown(u64::MAX).contains(&format!("stream_receive_window: {}", quinn::VarInt::MAX)));
+    }
 
     #[test]
     fn a_stream_reset_while_its_body_waits_on_limit_req_ends_it_with_499() {
