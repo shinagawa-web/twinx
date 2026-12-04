@@ -3,7 +3,7 @@
 Upstream: quinn-proto 0.11.19 from crates.io
 (sha256 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`).
 Every file here but this one is the published crate, byte for byte, except the
-two changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
+changes below. twinx uses it through `[patch.crates-io]` in the root `Cargo.toml`.
 
 ## Change 1: no early key update (#880)
 
@@ -50,6 +50,49 @@ ack-eliciting, and a PING is enough when the sender has nothing new to send.
 With the patch twinx sends TLS 1.3 session tickets over QUIC always, as nginx
 does.
 
+## Change 3: the address of an unvalidated migration is not reported (#906)
+
+`src/connection/mod.rs`, `Connection::remote_address`: while the current path
+is not validated and a previous path is kept (`prev_path`), the previous
+path's remote address is returned. Sending is unchanged: `poll_transmit` uses
+`self.path.remote` directly. The test `path_changes_unblock_oversized_datagrams`
+in `src/tests/mod.rs`, which reads the address right after an unvalidated
+migration, now expects the old address. Both places carry a comment naming
+#906.
+
+### Why
+
+nginx handles a packet's frames first, a new stream copying the connection's
+address, and moves to the new address only after them, so a request carried by
+the packet that moves the client sees the old address, and a request after the
+new path is validated sees the new one (`quic_migration.t`). quinn also
+migrates after the frames, but wakes `accept_bi()` only after the whole
+datagram is handled, when upstream `remote_address()` already returns the new
+address, and no public API gives the path's validation state, so twinx could
+not tell the two cases apart. With the patch twinx reads `remote_address()`
+for each accepted stream: a stream opened by the migrating packet finds the
+new path unvalidated and gets the old address.
+
+## Change 4: an undecryptable token is refused (#906)
+
+`src/token.rs`, `IncomingToken::from_header`: a token in an Initial packet that
+cannot be decrypted with the server's token key yields `InvalidRetryTokenError`
+instead of being treated as no token, so `Endpoint::handle_first_packet` closes
+with INVALID_TOKEN before any connection exists. The test `undecryptable_token`
+in `src/tests/token.rs` covers it. Both places carry a comment naming #906.
+
+### Why
+
+nginx (`ngx_quic_validate_token` returning NGX_ABORT, "cannot decrypt token")
+answers such a token with an early CONNECTION_CLOSE INVALID_TOKEN, whether it
+came from a Retry or from NEW_TOKEN; `quic_retry.t` ("retry token decrypt
+error") expects that. Upstream follows the SHOULD of RFC 9000 section 8.1.3 and
+proceeds as if there were no token. As in nginx without `quic_host_key`, a
+token issued before a restart (twinx makes a new token key per start) or by
+another server is refused, and the client has to connect again without it. A
+token that decrypts but is expired, from another address or reused keeps
+upstream's handling.
+
 ## Re-applying on an upgrade
 
 1. Download the new version's `.crate` from
@@ -61,7 +104,10 @@ does.
    remove this directory.
 3. Check that `maybe_queue_probe` still resends in-flight data in the Data
    space; if upstream gained a setting for PING-only probes, use it instead.
-4. Re-apply the block in `upgrade_crypto` (`git show` the patch commit of #880)
-   and the probe change (`git show` the patch commit of #890), each in its own
+4. Check whether upstream gained a way to read a path's validation state or to
+   refuse undecryptable tokens; if so, use it instead of changes 3 and 4.
+5. Re-apply the block in `upgrade_crypto` (`git show` the patch commit of #880),
+   the probe change (`git show` the patch commit of #890) and the address and
+   token changes (`git show` the patch commit of #906), each in its own
    commit, then update this file's version and checksum. `diff -r` against the
-   unpacked crate must show only these two changes and this file.
+   unpacked crate must show only these changes and this file.

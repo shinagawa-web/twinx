@@ -1387,7 +1387,12 @@ impl Connection {
 
     /// The latest socket address for this connection's peer
     pub fn remote_address(&self) -> SocketAddr {
-        self.path.remote
+        // twinx patch (#906): while a migration is not validated, report the last validated
+        // address, as nginx does; sending still goes to `self.path.remote`.
+        match &self.prev_path {
+            Some((_, prev)) if !self.path.validated => prev.remote,
+            _ => self.path.remote,
+        }
     }
 
     /// The local IP address which was used when the peer established
