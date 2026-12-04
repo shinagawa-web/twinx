@@ -48,6 +48,11 @@ fn percent(s: &str) -> Option<u32> {
 
 fn parse(source: &str, block: &[Directive], at: &str) -> Result<Split, String> {
     let source = Template::parse(source).map_err(|e| format!("{e} in {at}"))?;
+    Ok(Split { source, parts: parts(block, at)? })
+}
+
+/// The upper bound of the hash of each value, 0 for the one of "*", in the order given.
+pub fn parts(block: &[Directive], at: &str) -> Result<Vec<(u32, String)>, String> {
     let (mut parts, mut sum, mut last) = (Vec::new(), 0u32, 0u32);
     for d in block {
         let share = if d.name == "*" { Some(0) } else { percent(&d.name) };
@@ -57,7 +62,11 @@ fn parse(source: &str, block: &[Directive], at: &str) -> Result<Split, String> {
         if share != 0 { last = last.wrapping_add((u64::from(share) * 0xffff_ffff / 10000) as u32) }
         parts.push((if share == 0 { 0 } else { last }, d.args[0].clone()));
     }
-    Ok(Split { source, parts })
+    Ok(parts)
+}
+
+pub fn pick(parts: &[(u32, String)], hash: u32) -> &str {
+    parts.iter().find(|p| hash < p.0 || p.0 == 0).map_or("", |p| p.1.as_str())
 }
 
 pub fn murmur2(data: &[u8]) -> u32 {
@@ -87,7 +96,7 @@ impl Split {
     }
 
     fn find(&self, hash: u32) -> &str {
-        self.parts.iter().find(|p| hash < p.0 || p.0 == 0).map_or("", |p| p.1.as_str())
+        pick(&self.parts, hash)
     }
 }
 

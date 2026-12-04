@@ -20,11 +20,11 @@ pub enum Piece {
 }
 
 #[derive(Default)]
-pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>);
+pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>, pub Vec<(String, Vec<Piece>, Vec<(u32, String)>)>);
 
 impl std::fmt::Debug for Maps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.0.iter().map(|m| &m.0).chain(self.1.iter().map(|g| &g.0))).finish()
+        f.debug_list().entries(self.0.iter().map(|m| &m.0).chain(self.1.iter().map(|g| &g.0)).chain(self.2.iter().map(|g| &g.0))).finish()
     }
 }
 
@@ -264,10 +264,12 @@ impl Session<'_> {
                 if let Some(v) = self.sets.borrow().iter().rev().find(|v| v.0 == name) { return Some(v.1.clone()) }
                 let map = self.maps.0.iter().rev().find(|m| m.0 == name).map(|m| &m.1);
                 let geo = self.maps.1.iter().rev().find(|g| g.0 == name);
-                if map.is_none() && geo.is_none() { return self.captures.borrow().iter().rev().find(|c| c.0 == name).map(|c| c.1.clone()) }
+                let split = self.maps.2.iter().rev().find(|g| g.0 == name);
+                if map.is_none() && geo.is_none() && split.is_none() { return self.captures.borrow().iter().rev().find(|c| c.0 == name).map(|c| c.1.clone()) }
                 if self.evaluating.borrow().iter().any(|n| n == name) { return None }
                 self.evaluating.borrow_mut().push(name.to_string());
                 let value = match (map, geo) {
+                    _ if let Some((_, source, parts)) = split => crate::split::pick(parts, crate::split::murmur2(&self.eval(source, now))).as_bytes().to_vec(),
                     (Some(map), _) => {
                         let key = self.eval(&map.source, now);
                         match map.lookup(&String::from_utf8_lossy(&key)) {
@@ -969,7 +971,7 @@ mod tests {
         let port = crate::map::parse("$server_port", &crate::config::parse("9000 192.0.2.1;", std::path::Path::new("t")).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let peer = geo(&["$peer"], "default d; 127.0.0.0/8 lo; 255.255.255.255 none;");
         let from = geo(&["$from"], "ranges; default d; 192.0.2.0-192.0.2.255 test;");
-        let maps = Maps(vec![("port".into(), port)], vec![("peer".into(), None, peer), ("from".into(), Some(template_with("$port", &names).unwrap()), from)]);
+        let maps = Maps(vec![("port".into(), port)], vec![("peer".into(), None, peer), ("from".into(), Some(template_with("$port", &names).unwrap()), from)], Vec::new());
         let mut s = session(&maps);
         let now = crate::vars::Now::default();
         let get = |s: &Session, n: &str| String::from_utf8(s.value(n, &now).unwrap()).unwrap();
@@ -981,10 +983,25 @@ mod tests {
     }
 
     #[test]
+    fn a_split_clients_value_is_chosen_by_the_murmur2_hash_of_its_source() {
+        let block = crate::config::parse("51.2% first; 10% second; * third;", std::path::Path::new("t")).unwrap();
+        let parts = crate::split::parts(&block, "t:0").unwrap();
+        let maps = Maps(Vec::new(), Vec::new(), vec![("v".into(), template_with("$connection", &[]).unwrap(), parts)]);
+        let mut s = session(&maps);
+        let now = crate::vars::Now::default();
+        let mut seen = std::collections::BTreeMap::new();
+        for n in 1..=20 {
+            s.number = n;
+            *seen.entry(String::from_utf8(s.value("v", &now).unwrap()).unwrap()).or_insert(0) += 1;
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), [("first".into(), 12), ("second".into(), 2), ("third".into(), 6)]);
+    }
+
+    #[test]
     fn a_set_variable_takes_the_place_of_a_map_and_is_not_found_until_set() {
         let names = ["m".to_string(), "v".to_string()];
         let m = crate::map::parse("0", &crate::config::parse("default original;", std::path::Path::new("t")).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
-        let maps = Maps(vec![("m".into(), m)], Vec::new());
+        let maps = Maps(vec![("m".into(), m)], Vec::new(), Vec::new());
         let s = session(&maps);
         let now = crate::vars::Now::default();
         assert_eq!(s.value("v", &now), None);
@@ -999,7 +1016,7 @@ mod tests {
         let names = ["x".to_string(), "ncap".to_string()];
         let block = crate::config::parse("~^(9)0(?P<ncap>0)0$ $1-$ncap-$10; default d;", std::path::Path::new("t")).unwrap();
         let x = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
-        let maps = Maps(vec![("x".into(), x)], Vec::new());
+        let maps = Maps(vec![("x".into(), x)], Vec::new(), Vec::new());
         let s = session(&maps);
         let now = crate::vars::Now::default();
         assert_eq!(s.eval(&template_with("$x:${x}:$1", &names).unwrap(), &now), b"9-0-90:9-0-90:9");
@@ -1012,7 +1029,7 @@ mod tests {
         let block = crate::config::parse("9000 yes; default no;", std::path::Path::new("t")).unwrap();
         let port = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let itself = crate::map::parse("$self", &[], &|v| Ok(template_with(v, &names).unwrap())).unwrap();
-        let maps = Maps(vec![("port".into(), port), ("self".into(), itself)], Vec::new());
+        let maps = Maps(vec![("port".into(), port), ("self".into(), itself)], Vec::new(), Vec::new());
         let s = session(&maps);
         s.traffic.received.set(8);
         let format = |t: &str, escape| Format { line: template_with(t, &names).unwrap(), escape };

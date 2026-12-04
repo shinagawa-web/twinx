@@ -96,6 +96,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("allow", SSM, 1, 1, false),
     ("deny", SSM, 1, 1, false),
     ("map", STREAM, 2, 2, true),
+    ("split_clients", STREAM, 2, 2, true),
     ("geo", STREAM, 1, 2, true),
     ("limit_conn_zone", STREAM, 2, 2, false),
     ("limit_conn", SSM, 2, 2, false),
@@ -1674,8 +1675,10 @@ impl Builder<'_> {
         check_stream_variables(block)?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
         let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
+        let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
         let geo_names = geos.iter().filter_map(|d| d.args.last()?.strip_prefix('$'));
-        self.stream_maps = maps.iter().filter_map(|d| d.args.get(1)?.strip_prefix('$')).chain(geo_names).map(str::to_ascii_lowercase).collect();
+        let split_names = splits.iter().filter_map(|d| d.args.get(1)?.strip_prefix('$'));
+        self.stream_maps = maps.iter().filter_map(|d| d.args.get(1)?.strip_prefix('$')).chain(geo_names).chain(split_names).map(str::to_ascii_lowercase).collect();
         for e in maps.iter().flat_map(|d| d.block.iter().flatten()) {
             if let Some(r) = e.name.strip_prefix('~') { named_captures(r, &mut self.stream_maps) }
         }
@@ -1700,6 +1703,14 @@ impl Builder<'_> {
                 _ => None,
             };
             parsed.1.push((name.to_ascii_lowercase(), source, geo));
+        }
+        for d in splits {
+            let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
+            let parts = crate::split::parts(d.block.as_deref().unwrap_or_default(), &d.at)?;
+            match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                Ok(source) => parsed.2.push((name.to_ascii_lowercase(), source, parts)),
+                Err(n) => stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
+            }
         }
         for d in maps {
             let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
@@ -5960,18 +5971,28 @@ mod tests {
         assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
-        // Each directive is noted as not implemented, the entries of a data block are not read,
-        // and what comes after is read to the end.
-        let text = "events { }\nstream {\nsplit_clients $remote_addr $m { * gzip_proxied; }\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
+        // Each directive is noted as not implemented, and what comes after is read to the end.
+        let text = "events { }\nstream {\npreread_timeout 1s;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         let (built, notes) = analyzed(text);
         let built = built.unwrap();
         assert_eq!((built.servers.len(), built.mail.len(), built.stream.len()), (1, 1, 1));
         let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" directive is not implemented by twinx");
-        assert_eq!(notes, [noted("split_clients", 3)]);
+        assert_eq!(notes, [noted("preread_timeout", 3)]);
         // One nginx does not have is noted as unknown, as in http.
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn stream_split_clients_is_read_into_the_maps_of_every_server() {
+        let c = build_text("stream { split_clients $connection $Variant { 51.2% first; 10% second; * third; } server { listen 9000; return $variant; } }").unwrap();
+        let splits = &c.stream[0].maps.2;
+        assert_eq!(splits.len(), 1);
+        assert_eq!((splits[0].0.as_str(), &splits[0].1), ("variant", &vec![crate::stream_proxy::Piece::Var("connection".into())]));
+        assert_eq!(splits[0].2.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+        assert_eq!(build_text("stream { split_clients $connection v { * a; } server { listen 9000; return 1; } }").unwrap_err(), "invalid variable name \"v\" in t.conf:1");
+        assert_eq!(build_text("stream { split_clients $connection $v { 60% a; 50% b; } server { listen 9000; return 1; } }").unwrap_err(), "\"split_clients\" directive percent total is greater than 100% in t.conf:1");
     }
 
     #[test]
