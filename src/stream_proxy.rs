@@ -112,11 +112,12 @@ pub struct Server {
     pub bind: Option<(Vec<Piece>, bool)>,
     pub pass_var: Option<Vec<Piece>>,
     pub groups: Arc<Vec<Arc<Group>>>,
+    pub half_close: bool,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false }
     }
 }
 
@@ -481,11 +482,11 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     let upstream_ended = match &mut up {
         Up::Tcp(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
-            pipe(&mut client, s, server.timeout, rates, traffic).await
+            pipe(&mut client, s, server.timeout, rates, traffic, server.half_close).await
         }
         Up::Unix(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
-            pipe(&mut client, s, server.timeout, rates, traffic).await
+            pipe(&mut client, s, server.timeout, rates, traffic, server.half_close).await
         }
     };
     let t = traffic;
@@ -611,14 +612,15 @@ impl Pace {
     }
 }
 
-pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic) -> bool {
+pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, half_close: bool) -> bool {
     let (mut a, mut b) = (vec![0u8; BUFFER], vec![0u8; BUFFER]);
     let (mut upward, mut downward) = (Pace::new(upload), Pace::new(download));
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
+    let (mut client_open, mut up_open) = (true, true);
     loop {
         let moved = tokio::time::timeout(timeout, async {
             tokio::select! {
-                r = async { let n = upward.allow(a.len()).await; client.read(&mut a[..n]).await } => match r {
+                r = async { let n = upward.allow(a.len()).await; client.read(&mut a[..n]).await }, if client_open => match r {
                     Ok(n @ 1..) => {
                         upward.read(n);
                         add(&traffic.received, n);
@@ -626,9 +628,10 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                         if ok { add(&traffic.upstream_sent, n) }
                         if ok { None } else { Some(true) }
                     }
+                    Ok(0) if half_close && up_open => { client_open = false; let _ = up.shutdown().await; None }
                     _ => Some(false),
                 },
-                r = async { let n = downward.allow(b.len()).await; up.read(&mut b[..n]).await } => match r {
+                r = async { let n = downward.allow(b.len()).await; up.read(&mut b[..n]).await }, if up_open => match r {
                     Ok(n @ 1..) => {
                         downward.read(n);
                         add(&traffic.upstream_received, n);
@@ -637,6 +640,7 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                         if ok { add(&traffic.sent, n) }
                         if ok { None } else { Some(false) }
                     }
+                    Ok(0) if half_close && client_open => { up_open = false; let _ = client.shutdown().await; None }
                     _ => Some(true),
                 },
             }
@@ -683,6 +687,23 @@ mod tests {
             assert_eq!(session.upstream.borrow().addr, Some(backends[1].local_addr().unwrap()));
             let server = Server { pass_var: Some(vec![Piece::Text("localhost:1".into())]), ..Server::default() };
             assert!(connect(&server, &session).await.is_none());
+        });
+    }
+
+    #[test]
+    fn a_half_closed_side_is_shut_down_on_the_other_and_the_rest_still_flows() {
+        crate::stream::block_on(async {
+            let ((mut client, mut client_end), (mut up, mut up_end)) = (tokio::io::duplex(64), tokio::io::duplex(64));
+            let piping = tokio::task::spawn_local(async move { pipe(&mut client, &mut up, Duration::from_secs(5), (0, 0), &Traffic::default(), true).await });
+            client_end.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            assert_eq!(up_end.read_to_end(&mut got).await.unwrap(), 0);
+            up_end.write_all(b"SEE").await.unwrap();
+            let mut seen = [0; 3];
+            client_end.read_exact(&mut seen).await.unwrap();
+            assert_eq!(&seen, b"SEE");
+            drop(up_end);
+            assert!(piping.await.unwrap());
         });
     }
 
@@ -934,7 +955,7 @@ mod tests {
             let (mut client, _ours) = tokio::io::duplex(64);
             let (mut up, _theirs) = tokio::io::duplex(64);
             let started = Instant::now();
-            pipe(&mut client, &mut up, Duration::from_millis(50), (0, 0), &Traffic::default()).await;
+            pipe(&mut client, &mut up, Duration::from_millis(50), (0, 0), &Traffic::default(), false).await;
             assert!(started.elapsed() < Duration::from_secs(5));
         });
     }
