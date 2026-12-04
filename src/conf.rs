@@ -68,6 +68,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("deny", SSM, 1, 1, false),
     ("map", STREAM, 2, 2, true),
     ("geo", STREAM, 1, 2, true),
+    ("limit_conn_zone", STREAM, 2, 2, false),
+    ("limit_conn", SSM, 2, 2, false),
+    ("limit_conn_dry_run", SSM, 1, 1, false),
+    ("limit_conn_log_level", SSM, 1, 1, false),
     ("log_format", STREAM, 2, usize::MAX, false),
     ("access_log", SSM, 1, usize::MAX, false),
     ("proxy_download_rate", SSM, 1, 1, false),
@@ -1004,6 +1008,7 @@ struct Builder<'a> {
     stream_formats: HashMap<String, Arc<crate::stream_proxy::Format>>,
     stream_maps: Vec<String>,
     stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
+    stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
 }
 
 #[derive(Clone)]
@@ -1084,7 +1089,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new() };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
@@ -1665,6 +1670,12 @@ impl Builder<'_> {
                 Err(e) => return Err(if e.contains(" in ") { e } else { format!("{e} in {}", d.at) }),
             }
         }
+        for d in block.iter().filter(|d| d.name == "limit_conn_zone" && stream_reads(d, STREAM)) {
+            self.check(d, STREAM)?;
+            if let Err(n) = crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) { stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))? }
+        }
+        let names = self.stream_maps.clone();
+        self.stream_conn_zones = crate::limit::declare_conn_with(block, 8 * page_size(), "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()))?;
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
             if self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
@@ -1721,6 +1732,7 @@ impl Builder<'_> {
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
         let mut logs: Option<Vec<Arc<crate::stream_proxy::AccessLog>>> = None;
         let mut errors: Option<Vec<(Arc<crate::log::Log>, usize)>> = None;
+        let mut conns: Option<Vec<crate::limit::ConnLimit<Vec<crate::stream_proxy::Piece>>>> = None;
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 check_unread(std::slice::from_ref(d), Some(context))?;
@@ -1751,7 +1763,10 @@ impl Builder<'_> {
                 "allow" | "deny" => access.get_or_insert_default().push((stream_access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
                 "proxy_download_rate" => s.download_rate = size(&d.args[0]).map_err(at)?,
                 "proxy_upload_rate" => s.upload_rate = size(&d.args[0]).map_err(at)?,
-                "map" | "geo" => {}
+                "map" | "geo" | "limit_conn_zone" => {}
+                "limit_conn" => { let l = conns.get_or_insert_default(); l.push(crate::limit::conn_limit(&d.args, l, &self.stream_conn_zones).map_err(at)?) }
+                "limit_conn_dry_run" => s.conn_dry_run = flag(d).map_err(at)?,
+                "limit_conn_log_level" => s.conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
                 "log_format" => {
                     if self.stream_formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
                     let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
@@ -1770,6 +1785,7 @@ impl Builder<'_> {
             }
         }
         if let Some(access) = access { s.access = access }
+        if let Some(conns) = conns { s.conn_limits = conns }
         if let Some(logs) = logs { s.logs = logs }
         if let Some(errors) = errors { s.error_log = errors }
         Ok(s)

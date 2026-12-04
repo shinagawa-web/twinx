@@ -19,27 +19,33 @@ pub struct Limit {
 }
 
 #[derive(Debug)]
-pub struct ConnZone {
+pub struct ConnZone<K = Template> {
     name: String,
-    key: Template,
+    key: K,
     shm: &'static crate::shm::Zone,
 }
 
-#[derive(Debug, Clone)]
-pub struct ConnLimit {
-    zone: Arc<ConnZone>,
+#[derive(Debug)]
+pub struct ConnLimit<K = Template> {
+    zone: Arc<ConnZone<K>>,
     max: u32,
+}
+
+impl<K> Clone for ConnLimit<K> {
+    fn clone(&self) -> Self {
+        ConnLimit { zone: self.zone.clone(), max: self.max }
+    }
 }
 
 #[derive(Debug)]
 pub struct Held {
-    zone: Arc<ConnZone>,
+    shm: &'static crate::shm::Zone,
     key: Vec<u8>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.zone.shm.count(&self.key, false, 0);
+        self.shm.count(&self.key, false, 0);
     }
 }
 
@@ -70,13 +76,17 @@ pub fn declare(block: &[Directive], min_size: u64) -> Result<Vec<Arc<Zone>>, Str
 }
 
 pub fn declare_conn(block: &[Directive], min_size: u64) -> Result<Vec<Arc<ConnZone>>, String> {
-    let mut zones: Vec<Arc<ConnZone>> = Vec::new();
+    declare_conn_with(block, min_size, "limit_conn", Template::parse)
+}
+
+pub fn declare_conn_with<K>(block: &[Directive], min_size: u64, tag: &str, key: impl Fn(&str) -> Result<K, String>) -> Result<Vec<Arc<ConnZone<K>>>, String> {
+    let mut zones: Vec<Arc<ConnZone<K>>> = Vec::new();
     for d in block.iter().filter(|d| d.name == "limit_conn_zone") {
         let (at, value) = (|e: String| format!("{e} in {}", d.at), &d.args[1]);
         let (name, size) = value.strip_prefix("zone=").ok_or_else(|| format!("invalid parameter \"{value}\"")).and_then(|z| sized(value, z, min_size)).map_err(at)?;
         if zones.iter().any(|z| z.name == name) { return Err(at(format!("duplicate zone \"{name}\""))) }
-        let shm = crate::shm::zone(&format!("limit_conn {name}"), size).map_err(at)?;
-        zones.push(Arc::new(ConnZone { name, key: Template::parse(&d.args[0]).map_err(at)?, shm }));
+        let shm = crate::shm::zone(&format!("{tag} {name}"), size).map_err(at)?;
+        zones.push(Arc::new(ConnZone { name, key: key(&d.args[0]).map_err(at)?, shm }));
     }
     Ok(zones)
 }
@@ -87,7 +97,7 @@ fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
     Some((name.to_string(), size)).filter(|_| size >= min_size).ok_or_else(|| format!("zone \"{a}\" is too small"))
 }
 
-pub fn conn_limit(args: &[String], limits: &[ConnLimit], zones: &[Arc<ConnZone>]) -> Result<ConnLimit, String> {
+pub fn conn_limit<K>(args: &[String], limits: &[ConnLimit<K>], zones: &[Arc<ConnZone<K>>]) -> Result<ConnLimit<K>, String> {
     let zone = zones.iter().find(|z| z.name == args[0]).cloned().ok_or_else(|| format!("zero size shared memory zone \"{}\"", args[0]))?;
     let max = args[1].parse::<u32>().ok().filter(|n| (1..65536).contains(n)).ok_or_else(|| format!("invalid number of connections \"{}\"", args[1]))?;
     if limits.iter().any(|l| Arc::ptr_eq(&l.zone, &zone)) { return Err("\"limit_conn\" directive is duplicate".into()) }
@@ -95,13 +105,17 @@ pub fn conn_limit(args: &[String], limits: &[ConnLimit], zones: &[Arc<ConnZone>]
 }
 
 pub fn hold<'a>(limits: &'a [ConnLimit], r: &Request) -> Option<Result<Vec<Held>, &'a str>> {
+    hold_with(limits, |k| crate::vars::bytes(&k.render(r, &Sent::default())))
+}
+
+pub fn hold_with<'a, K>(limits: &'a [ConnLimit<K>], key: impl Fn(&K) -> Vec<u8>) -> Option<Result<Vec<Held>, &'a str>> {
     let (mut held, mut any) = (Vec::new(), false);
     for limit in limits {
-        let key = crate::vars::bytes(&limit.zone.key.render(r, &Sent::default()));
+        let key = key(&limit.zone.key);
         if key.is_empty() || key.len() > 255 { continue }
         any = true;
         if !limit.zone.shm.count(&key, true, limit.max) { return Some(Err(&limit.zone.name)) }
-        held.push(Held { zone: limit.zone.clone(), key });
+        held.push(Held { shm: limit.zone.shm, key });
     }
     any.then_some(Ok(held))
 }
@@ -199,6 +213,24 @@ mod tests {
         let third = hold(&limits, &r).unwrap().unwrap();
         drop((second, third));
         assert_eq!(hold(&limits, &r).unwrap().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn zones_take_keys_of_any_kind_and_a_rejection_lets_go_of_what_was_held() {
+        let zone = |name: &str, key: &str| Directive { name: "limit_conn_zone".into(), args: vec![key.into(), format!("zone={name}:64k")], block: None, at: "t.conf:1".into() };
+        let zones = declare_conn_with(&[zone("a", "x"), zone("b", "")], 32 << 10, "conn_with test", |k| Ok(k.as_bytes().to_vec())).unwrap();
+        assert_eq!(declare_conn_with(&[zone("a", "x"), zone("a", "y")], 32 << 10, "conn_with test", |k| Ok(k.to_string())).unwrap_err(), "duplicate zone \"a\" in t.conf:1");
+        let a = conn_limit(&["a".into(), "1".into()], &[], &zones).unwrap();
+        let empty = conn_limit(&["b".into(), "1".into()], &[], &zones).unwrap();
+        assert!(hold_with(std::slice::from_ref(&empty), |k| k.clone()).is_none());
+        let held = hold_with(std::slice::from_ref(&a), |k| k.clone()).unwrap().unwrap();
+        let other = conn_limit(&["a".into(), "2".into()], &[], &zones).unwrap();
+        assert_eq!(hold_with(&[other.clone(), a.clone()], |k| k.clone()).unwrap().unwrap_err(), "a");
+        drop(held);
+        let both = [other, a.clone()];
+        assert_eq!(hold_with(&both, |k| k.clone()).unwrap().unwrap_err(), "a");
+        let held = hold_with(std::slice::from_ref(&a), |k| k.clone()).unwrap().unwrap();
+        assert_eq!(held.len(), 1);
     }
 
     #[test]
