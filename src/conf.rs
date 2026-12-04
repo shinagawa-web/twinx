@@ -68,6 +68,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_half_close", SSM, 1, 1, false),
     ("proxy_next_upstream", SSM, 1, 1, false),
     ("proxy_ssl", SSM, 1, 1, false),
+    ("proxy_ssl_session_reuse", SSM, 1, 1, false),
+    ("ssl_session_cache", SSM, 1, 2, false),
     ("proxy_next_upstream_tries", SSM, 1, 1, false),
     ("proxy_next_upstream_timeout", SSM, 1, 1, false),
     ("server_name", SSRV, 1, usize::MAX, false),
@@ -1744,7 +1746,7 @@ impl Builder<'_> {
             if !server.certificates.is_empty() && !crate::config::analyzing() {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).map(|(c, k)| (c.as_path(), k.as_path())).collect();
-                let options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+                let options = crate::tls::Options { verify: false, sessions: server.sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
                 server.tls = Some(Arc::new(crate::tls::server((&files, None), None, &[], options)?));
             }
             servers.push(Arc::new(server));
@@ -1758,6 +1760,7 @@ impl Builder<'_> {
         let mut errors: Option<Vec<(Arc<crate::log::Log>, usize)>> = None;
         let mut conns: Option<Vec<crate::limit::ConnLimit<Vec<crate::stream_proxy::Piece>>>> = None;
         let (mut certificates, mut keys): (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>) = (None, None);
+        let mut proxy_ssl = None;
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 check_unread(std::slice::from_ref(d), Some(context))?;
@@ -1798,7 +1801,9 @@ impl Builder<'_> {
                 "ssl_preread" => s.preread = flag(d).map_err(at)?,
                 "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
                 "proxy_next_upstream" => s.next_upstream = flag(d).map_err(at)?,
-                "proxy_ssl" => s.proxy_ssl = if flag(d).map_err(at)? { Some(crate::tls::client((true, false, [true, true]), None, None).map_err(at)?) } else { None },
+                "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
+                "proxy_ssl_session_reuse" => { s.proxy_ssl_reuse = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "ssl_session_cache" => (s.sessions.cache, s.sessions.zone) = self.session_cache(d)?,
                 "proxy_next_upstream_tries" => s.next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "proxy_next_upstream_timeout" => s.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_bind" => {
@@ -1859,6 +1864,7 @@ impl Builder<'_> {
         if let Some(errors) = errors { s.error_log = errors }
         if let Some(certificates) = certificates { s.certificates = certificates }
         if let Some(keys) = keys { s.keys = keys }
+        if let Some(on) = proxy_ssl { s.proxy_ssl = if on { Some(crate::tls::client((s.proxy_ssl_reuse, false, [true, true]), None, None)?) } else { None } }
         Ok(s)
     }
 
@@ -5888,6 +5894,10 @@ mod tests {
         assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream_tries x; } }").unwrap_err().starts_with("invalid number"));
         let c = build_text("stream { proxy_ssl on; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_ssl off; } }").unwrap();
         assert_eq!((c.stream[0].proxy_ssl.is_some(), c.stream[1].proxy_ssl.is_some()), (true, false));
+        let c = build_text("stream { proxy_ssl on; proxy_ssl_session_reuse off; ssl_session_cache builtin; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_ssl_session_reuse on; ssl_session_cache off; } }").unwrap();
+        let ssl = |i: usize| (c.stream[i].proxy_ssl.is_some(), c.stream[i].proxy_ssl_reuse, c.stream[i].sessions.cache);
+        assert_eq!((ssl(0), ssl(1)), ((true, false, true), (true, true, false)));
+        assert!(!Arc::ptr_eq(c.stream[0].proxy_ssl.as_ref().unwrap(), c.stream[1].proxy_ssl.as_ref().unwrap()));
         assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream error; } }").unwrap_err().starts_with("invalid value \"error\""));
     }
 
