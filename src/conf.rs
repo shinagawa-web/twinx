@@ -64,6 +64,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_connect_timeout", SSM, 1, 1, false),
     ("return", SSRV, 1, 1, false),
     ("pass", SSRV, 1, 1, false),
+    ("set", SSRV, 2, 2, false),
     ("proxy_bind", SSM, 1, 2, false),
     ("proxy_half_close", SSM, 1, 1, false),
     ("proxy_next_upstream", SSM, 1, 1, false),
@@ -1682,6 +1683,11 @@ impl Builder<'_> {
         for n in servers.filter(|e| e.name == "server_name").flat_map(|e| &e.args) {
             if let Some(r) = n.strip_prefix('~') { named_captures(r, &mut self.stream_maps) }
         }
+        for d in block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|e| e.name == "set" && e.args.len() == 2) {
+            let name = d.args[0].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[0], d.at))?;
+            if crate::stream_proxy::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
+            self.stream_maps.push(name.to_string());
+        }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
         let mut parsed = crate::stream_proxy::Maps::default();
         for d in geos {
@@ -1882,6 +1888,10 @@ impl Builder<'_> {
                 }
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_certificate_key" => keys.get_or_insert_default().push(self.path(&d.args[0])),
+                "set" => match crate::stream_proxy::template_with(&d.args[1], &self.stream_maps) {
+                    Ok(pieces) => s.sets.push((d.args[0][1..].to_ascii_lowercase(), pieces)),
+                    Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                },
                 "return" => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => s.ret = Some(pieces),
                     Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
@@ -5962,6 +5972,18 @@ mod tests {
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn stream_set_is_read_per_server_and_its_variables_are_known_in_every_server() {
+        let c = build_text("stream { map 0 $m { default o; } server { listen 9000; return $m:$v; set $v $m; set $M new; } server { listen 9001; return $v; } }").unwrap();
+        let var = |n: &str| vec![crate::stream_proxy::Piece::Var(n.into())];
+        assert_eq!(c.stream[0].sets, [("v".to_string(), var("m")), ("m".to_string(), vec![crate::stream_proxy::Piece::Text("new".into())])]);
+        assert_eq!(c.stream[1].ret, Some(var("v")));
+        assert!(c.stream[1].sets.is_empty());
+        assert_eq!(build_text("stream { server { listen 9000; return 1; set v 1; } }").unwrap_err(), "invalid variable name \"v\" in t.conf:1");
+        assert_eq!(build_text("stream { server { listen 9000; return 1; set $Remote_Addr 1; } }").unwrap_err(), "the duplicate \"Remote_Addr\" variable in t.conf:1");
+        assert!(build_text("stream { set $v 1; server { listen 9000; return 1; } }").is_err());
     }
 
     #[test]
