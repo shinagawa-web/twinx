@@ -1680,7 +1680,7 @@ fn subs(level: &Level, r: &Request, resp: &Response) -> Option<Box<crate::sub::M
     crate::sub::Matches::new(level.sub_filter.iter().enumerate().filter_map(pattern).collect()).map(Box::new)
 }
 
-fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: &crate::sub::Matches) {
+fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: Box<crate::sub::Matches>, streamed: bool) {
     let proxied = resp.proxied;
     let dropped = |name: &str| name.eq_ignore_ascii_case("content-length") || !proxied && name.eq_ignore_ascii_case("accept-ranges")
         || !level.sub_filter_last_modified && (name.eq_ignore_ascii_case("last-modified") || name.eq_ignore_ascii_case("etag"));
@@ -1688,6 +1688,10 @@ fn sub_filter(level: &Level, r: &Request, resp: &mut Response, m: &crate::sub::M
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
+    if streamed {
+        let values = level.sub_filter.iter().map(|(_, v)| crate::vars::bytes(&v.render(r, &Sent::default()))).collect();
+        return coded(resp, Coder::sub(crate::sub::Streaming::new(m, values, level.sub_filter_once)));
+    }
     (resp.body, resp.cached) = (m.replace(resp.bytes(), level.sub_filter_once, |i| crate::vars::bytes(&level.sub_filter[i].1.render(r, &Sent::default()))), None);
 }
 
@@ -2262,8 +2266,12 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let port = if level.port_in_redirect && local.port() != default { format!(":{}", local.port()) } else { String::new() };
         h.1 = format!("{scheme}://{host}{port}{}", h.1);
     }
-    let (adding, subbing, including) = (adds(level, &resp), subs(level, r, &resp), ssis(level, &resp));
-    if (adding || subbing.is_some() || including) && r.method != "HEAD" {
+    let (adding, mut subbing, including) = (adds(level, &resp), subs(level, r, &resp), ssis(level, &resp));
+    let encoded = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && !h.1.is_empty());
+    let recharsets = resp.ctype.as_deref().and_then(|t| overriding(level, r, &resp.upstream).unwrap_or_else(|| destination(level, r, t))).is_some();
+    let unbuffered = resp.rest.as_ref().is_some_and(|rest| rest.sizes.is_err());
+    let streamed_sub = subbing.is_some() && !adding && !including && unbuffered && streams(r, &resp) && !encoded && !recharsets && !gzips(level, &resp);
+    if (adding || subbing.is_some() && !streamed_sub || including) && r.method != "HEAD" {
         finish(&mut resp, (level, r)).await;
         load(r, level, &mut resp);
     }
@@ -2303,7 +2311,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if ["etag", "last-modified"].contains(&name.to_ascii_lowercase().as_str()) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
         if !value.is_empty() { resp.headers.push((name.clone(), value)); }
     }
-    if let Some(m) = &subbing { sub_filter(level, r, &mut resp, m); }
+    if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }
     if adding { Box::pin(addition(server, level, r, &mut resp)).await; }
     if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
     if !streams { finish(&mut resp, (level, r)).await; }

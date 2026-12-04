@@ -7,7 +7,7 @@ const ALL: usize = 32 * BUFFER;
 pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, begun: bool, flush: bool, to: Option<std::sync::Arc<crate::vars::Shared>> }
 
 #[derive(Debug)]
-enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>) }
+enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>) }
 
 #[derive(Debug)]
 struct Gzip { deflate: Compress, crc: Crc, held: bool, filled: bool }
@@ -39,6 +39,10 @@ impl Coder {
         Coder::new(Coding::Recode(Box::new(*table)), Vec::new())
     }
 
+    pub fn sub(streaming: crate::sub::Streaming) -> Coder {
+        Coder::new(Coding::Sub(Box::new(streaming)), Vec::new())
+    }
+
     fn new(coding: Coding, out: Vec<u8>) -> Coder {
         Coder { coding, out, ready: 0, taken: 0, begun: false, flush: false, to: None }
     }
@@ -63,6 +67,11 @@ impl Coder {
                 self.ready = self.out.len();
                 true
             }
+            Coding::Sub(streaming) => {
+                streaming.push(data, &mut self.out);
+                self.ready = self.out.len();
+                true
+            }
         };
         if all { (self.taken, self.begun) = (0, false); }
         Ok(all)
@@ -78,6 +87,7 @@ impl Coder {
             }
             Coding::Gunzip(gunzip) => if gunzip.at != At::End { return Err("inflate() returned -5 on response end".to_string()) },
             Coding::Recode(_) => {}
+            Coding::Sub(streaming) => streaming.end(&mut self.out),
         }
         self.ready = self.out.len();
         Ok(())
