@@ -44,6 +44,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     for addr in config.mail.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     crate::h3::bind(config)?;
+    crate::stream_udp::bind(config)?;
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map_or(crate::conf::LISTEN_BACKLOG, |b| b.1);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
     let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or([None; 2], |b| b.1);
@@ -183,7 +184,8 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
     PLACES.with_borrow_mut(|p| (p.total, p.free, p.logs) = (config.connections, config.connections.saturating_sub(listeners.len() + 1), config.warn_logs.clone()));
     let mut listening = Listening::new(listeners).map_err(|e| e.to_string())?;
     let addrs: Vec<(SocketAddr, bool)> = listeners.iter().map(|(_, a)| (*a, config.servers.iter().any(|s| s.ssl.contains(a)))).collect();
-    let quic = crate::h3::serve(&config);
+    let mut quic = crate::h3::serve(&config);
+    quic.extend(crate::stream_udp::serve(&config));
     Ok(quic.into_iter().chain([tokio::task::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;

@@ -42,6 +42,7 @@ mod resolver;
 mod shm;
 mod spool;
 mod stream;
+mod stream_udp;
 mod symlinks;
 mod tls;
 mod unix;

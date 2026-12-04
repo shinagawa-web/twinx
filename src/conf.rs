@@ -61,6 +61,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_pass", SSRV, 1, 1, false),
     ("proxy_protocol", SSM, 1, 1, false),
     ("proxy_timeout", SSM, 1, 1, false),
+    ("proxy_requests", SSM, 1, 1, false),
+    ("proxy_responses", SSM, 1, 1, false),
     ("proxy_connect_timeout", SSM, 1, 1, false),
     ("return", SSRV, 1, 1, false),
     ("pass", SSRV, 1, 1, false),
@@ -1262,6 +1264,10 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).chain(config.stream.iter().flat_map(|s| &s.listen)).collect();
     listening.sort();
     listening.dedup();
+    let mut udp: Vec<&SocketAddr> = config.stream.iter().flat_map(|s| &s.udp_listen).collect();
+    udp.sort();
+    udp.dedup();
+    listening.extend(udp);
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
     config.temp_paths = b.temp_paths.into_iter().map(|t| t.0).collect();
     config.logs = b.logs.into_iter().collect();
@@ -1814,9 +1820,11 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
             let mut server = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
-            let mut seen: Vec<SocketAddr> = Vec::new();
+            let mut seen: Vec<(SocketAddr, bool)> = Vec::new();
             for e in inner.iter().filter(|e| e.name == "listen") {
-                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "proxy_protocol", "ssl", "default_server"].contains(&p.as_str())) {
+                let udp = e.args[1..].iter().any(|p| p == "udp");
+                if let Some(p) = e.args[1..].iter().find(|p| udp && ["ssl", "proxy_protocol"].contains(&p.as_str())) { return Err(format!("\"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
+                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "proxy_protocol", "ssl", "default_server", "udp"].contains(&p.as_str()) || (udp && e.args[0].starts_with("unix:"))) {
                     let known = ["ssl", "udp", "proxy_protocol", "reuseport", "fastopen", "multipath", "deferred", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "setfib=", "accept_filter="].iter().any(|k| p.starts_with(k));
                     if !known { return Err(format!("invalid parameter \"{p}\" in {}", e.at)) }
                     stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
@@ -1826,9 +1834,9 @@ impl Builder<'_> {
                     Some(path) => crate::unix::addr(Path::new(path)),
                     None => listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
                 };
-                if seen.contains(&addr) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
-                seen.push(addr);
-                server.listen.push(addr);
+                if seen.contains(&(addr, udp)) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
+                seen.push((addr, udp));
+                if udp { server.udp_listen.push(addr) } else { server.listen.push(addr) }
                 if e.args[1..].iter().any(|p| p == "proxy_protocol") { server.proxy_protocol_listen.push(addr) }
                 if e.args[1..].iter().any(|p| p == "ssl") { server.ssl_listen.push(addr) }
                 if e.args[1..].iter().any(|p| p == "default_server") {
@@ -1837,7 +1845,7 @@ impl Builder<'_> {
                 }
             }
             if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
-            if server.listen.is_empty() { continue }
+            if server.listen.is_empty() && server.udp_listen.is_empty() { continue }
             if !server.certificates.is_empty() {
                 if [1, 2].contains(&server.verify) && server.client_certificate.is_none() && server.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
                 if server.ocsp.is_some() && server.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
@@ -2037,6 +2045,8 @@ impl Builder<'_> {
                 "set_real_ip_from" => s.real_ip_from.extend(real_ip_from(&d.args[0]).map_err(at)?),
                 "proxy_protocol" => s.proxy_protocol = flag(d).map_err(at)?,
                 "proxy_timeout" => s.timeout = millis(&d.args[0]).map_err(at)?,
+                "proxy_requests" => s.requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                "proxy_responses" => s.responses = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
                 "proxy_connect_timeout" => s.connect_timeout = millis(&d.args[0]).map_err(at)?,
                 "allow" | "deny" => access.get_or_insert_default().push((stream_access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
                 "proxy_download_rate" | "proxy_upload_rate" => {
@@ -6333,8 +6343,11 @@ mod tests {
         assert_eq!(err("stream { server { proxy_pass 127.0.0.1:1; } }"), "no \"listen\" is defined for server in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1; } }"), "\"proxy_pass\" to the upstream \"127.0.0.1\" is not implemented by twinx in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:x; } }"), "invalid port in upstream \"127.0.0.1:x\" in t.conf:1");
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "the \"udp\" parameter of \"listen\" is not implemented by twinx in t.conf:1");
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $protocol; } }"), "the value of $protocol is not known: twinx does not provide it in t.conf:1");
+        let c = build_text("stream { proxy_responses 1; server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_requests 2; } }").unwrap();
+        assert_eq!((c.stream[0].udp_listen.as_slice(), c.stream[0].listen.as_slice(), c.stream[0].requests, c.stream[0].responses), (&["127.0.0.1:9000".parse::<SocketAddr>().unwrap()][..], &["127.0.0.1:9000".parse::<SocketAddr>().unwrap()][..], 2, Some(1)));
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl; proxy_pass 127.0.0.1:1; } }"), "\"ssl\" parameter is incompatible with \"udp\" in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $ssl_curve; } }"), "the value of $ssl_curve is not known: twinx does not provide it in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; msie_padding on; } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
     }
