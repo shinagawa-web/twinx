@@ -449,6 +449,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("output_buffers", HSL, 2, 2, false),
     ("http2_max_concurrent_streams", HTTP | SRV, 1, 1, false),
     ("http3_stream_buffer_size", HTTP | SRV, 1, 1, false),
+    ("quic_retry", HTTP | SRV, 1, 1, false),
     ("client_header_timeout", HTTP | SRV, 1, 1, false),
     ("client_body_timeout", HSL, 1, 1, false),
     ("limit_req_zone", HTTP, 3, 3, false),
@@ -833,6 +834,7 @@ pub struct Level {
     pub http2_body_preread_size: i64,
     pub http2_max_concurrent_streams: usize,
     pub http3_stream_buffer_size: u64,
+    pub quic_retry: bool,
     pub client_header_timeout: Duration,
     pub client_body_timeout: Duration,
     pub limit_req_log_level: usize,
@@ -2554,6 +2556,7 @@ impl Builder<'_> {
                 "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
                 "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
                 "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
+                "quic_retry" => level.quic_retry = flag(d).map_err(at)?,
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
                 "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
@@ -6548,6 +6551,15 @@ mod tests {
         let e = build_text("http { http3_stream_buffer_size 1x; }").unwrap_err();
         assert!(e.contains("\"http3_stream_buffer_size\" directive invalid value"), "{e}");
         assert!(build_text("http { server { location / { http3_stream_buffer_size 1k; } } }").is_err());
+    }
+
+    #[test]
+    fn quic_retry_is_a_flag_inherited_by_servers() {
+        let c = build_text("http { quic_retry on; server { } server { quic_retry off; } }").unwrap();
+        assert_eq!((c.servers[0].level.quic_retry, c.servers[1].level.quic_retry), (true, false));
+        assert!(!build_text("http { server { } }").unwrap().servers[0].level.quic_retry);
+        assert!(build_text("http { quic_retry yes; }").is_err());
+        assert!(build_text("http { server { location / { quic_retry on; } } }").is_err());
     }
 
     #[test]
