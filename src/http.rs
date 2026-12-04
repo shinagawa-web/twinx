@@ -1494,7 +1494,12 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
 }
 
 async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
+    sub_answer(server, r, (uri, target), vars).await.0
+}
+
+async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> (Vec<u8>, bool) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    let failed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
     if at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) {
         finish(&mut resp, (at, &done)).await;
         load(&done, at, &mut resp);
@@ -1504,7 +1509,7 @@ async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), var
     finish(&mut resp, (at, &done)).await;
     load(&done, at, &mut resp);
     let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() };
-    if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { body }
+    (if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { body }, failed)
 }
 
 fn ssis(level: &Level, resp: &Response) -> bool {
@@ -1531,9 +1536,12 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
     let (mut out, mut pending) = (Vec::new(), Vec::new());
     let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
+    let (mut blocks, mut block) = (std::collections::HashMap::new(), None::<(String, Vec<u8>)>);
     for piece in crate::ssi::parse(&body) {
+        let in_block = block.is_some();
+        let sink = match &mut block { Some((_, b)) => b, None => &mut out };
         let done = match piece {
-            crate::ssi::Piece::Text(t) => { if state.output { out.extend(t) } Ok(()) }
+            crate::ssi::Piece::Text(t) => { if state.output { sink.extend(t) } Ok(()) }
             crate::ssi::Piece::Invalid if !state.output => Ok(()),
             crate::ssi::Piece::Invalid => Err(()),
             crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
@@ -1547,7 +1555,19 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
                 "timefmt" => { timefmt = v; Ok(()) }
                 _ => Err(()),
             }),
-            crate::ssi::Piece::Command(name, params) => match ssi_command(server, r, (&name, &params), (vars, &timefmt), &mut out) {
+            crate::ssi::Piece::Command(name, params) if name == "block" => match &params[..] {
+                [(k, v)] if k == "name" && !in_block => { block = Some((v.clone(), Vec::new())); Ok(()) }
+                _ => Err(()),
+            },
+            crate::ssi::Piece::Command(name, params) if name == "endblock" => match block.take() {
+                Some((name, body)) if params.is_empty() => { blocks.insert(name, body); Ok(()) }
+                _ => Err(()),
+            },
+            crate::ssi::Piece::Command(name, params) if in_block => match name.as_str() {
+                "echo" | "set" => ssi_command(server, r, (&name, &params), (vars, &timefmt, &blocks), sink).map(drop),
+                _ => Err(()),
+            },
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, r, (&name, &params), (vars, &timefmt, &blocks), &mut out) {
                 Ok(Some(Include { body, set: None, wait: false })) => { pending.push((out.len(), body)); Ok(()) }
                 Ok(Some(Include { body, set, .. })) => {
                     pending.push((usize::MAX, body));
@@ -1559,7 +1579,7 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
                 Err(()) => Err(()),
             },
         };
-        if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(&errmsg) }
+        if done.is_err() && !level.ssi_silent_errors { block.as_mut().map_or(&mut out, |b| &mut b.1).extend_from_slice(&errmsg) }
     }
     settle(&mut out, pending).await;
     out
@@ -1606,7 +1626,7 @@ fn ssi_variable(r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str, timef
     })
 }
 
-fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[(String, String)]), (vars, timefmt): (&'a RefCell<crate::ssi::Vars>, &str), out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
+fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[(String, String)]), (vars, timefmt, blocks): (&'a RefCell<crate::ssi::Vars>, &str, &std::collections::HashMap<String, Vec<u8>>), out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
@@ -1626,7 +1646,11 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
             let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
             let (uri, args) = unsafe_uri(&target).ok_or(())?;
             let target = args.map_or_else(|| uri.clone(), |a| format!("{uri}?{a}"));
-            let body = Box::pin(async move { sub_body(server, r, (&uri, &target), vars).await });
+            let stub = param("stub").map(|name| blocks.get(name).cloned().ok_or(())).transpose()?;
+            let body = Box::pin(async move {
+                let (body, failed) = sub_answer(server, r, (&uri, &target), vars).await;
+                stub.filter(|_| failed).unwrap_or(body)
+            });
             return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
         }
     }
@@ -5069,6 +5093,16 @@ pub(crate) mod tests {
         assert_eq!(body("/s.html"), (false, "[i1]&lt;b&gt;<b>(none)i[an error occurred while processing the directive]".to_string()));
         assert_eq!(body("/s.txt"), (true, page.to_string()));
         assert_eq!(body("/q.html"), (false, "q".to_string()));
+    }
+
+    #[test]
+    fn ssi_stubs_stand_for_failed_includes() {
+        let page = |e: &str| format!(r#"<!--#block name="one" --><!--#if expr="{e}" -->A<!--#else -->B<!--#endif --><!--#endblock -->[<!--#include virtual="/404" stub="one" -->][<!--#include virtual="/i" stub="one" -->]<!--#include virtual="/i" stub="two" -->"#);
+        let text = format!("http {{ server {{ location /s {{ ssi on; return 200 '{}'; }} location /t {{ ssi on; return 200 '{}'; }} location /i {{ return 200 'i'; }} location /404 {{ return 404; }} }} }}", page("a = a"), page("a != a"));
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let body = |uri: &str| exchanged(&config.servers[0], uri).split_once("\r\n\r\n").unwrap().1.to_string();
+        assert_eq!(body("/s.html"), "[A][i][an error occurred while processing the directive]");
+        assert_eq!(body("/t.html"), "[B][i][an error occurred while processing the directive]");
     }
 
     #[test]
