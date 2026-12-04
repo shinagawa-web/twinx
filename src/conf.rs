@@ -63,6 +63,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_timeout", SSM, 1, 1, false),
     ("proxy_connect_timeout", SSM, 1, 1, false),
     ("return", SSRV, 1, 1, false),
+    ("pass", SSRV, 1, 1, false),
+    ("server_name", SSRV, 1, usize::MAX, false),
+    ("ssl_preread", SSM, 1, 1, false),
+    ("ssl_certificate", SSM, 1, 1, false),
+    ("ssl_certificate_key", SSM, 1, 1, false),
     ("set_real_ip_from", SSM, 1, 1, false),
     ("allow", SSM, 1, 1, false),
     ("deny", SSM, 1, 1, false),
@@ -1703,13 +1708,13 @@ impl Builder<'_> {
         }
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
-        let mut servers = Vec::new();
-        let mut seen: Vec<SocketAddr> = Vec::new();
+        let mut servers: Vec<Arc<crate::stream_proxy::Server>> = Vec::new();
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
             let mut server = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
+            let mut seen: Vec<SocketAddr> = Vec::new();
             for e in inner.iter().filter(|e| e.name == "listen") {
-                if let Some(p) = e.args[1..].iter().find(|p| *p != "bind" && *p != "proxy_protocol") {
+                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "proxy_protocol", "ssl"].contains(&p.as_str())) {
                     let known = ["ssl", "udp", "proxy_protocol", "reuseport", "fastopen", "multipath", "deferred", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "setfib=", "accept_filter="].iter().any(|k| p.starts_with(k));
                     if !known { return Err(format!("invalid parameter \"{p}\" in {}", e.at)) }
                     stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
@@ -1723,10 +1728,19 @@ impl Builder<'_> {
                 seen.push(addr);
                 server.listen.push(addr);
                 if e.args[1..].iter().any(|p| p == "proxy_protocol") { server.proxy_protocol_listen.push(addr) }
+                if e.args[1..].iter().any(|p| p == "ssl") { server.ssl_listen.push(addr) }
             }
             if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
             if server.listen.is_empty() { continue }
-            if server.pass.is_none() && server.group.is_none() && server.ret.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
+            if server.pass.is_none() && server.group.is_none() && server.ret.is_none() && server.pass_to.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
+            let default_ssl = server.ssl_listen.iter().any(|a| !servers.iter().any(|s| s.listen.contains(a)));
+            if default_ssl && server.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", d.at)) }
+            if !server.certificates.is_empty() && !crate::config::analyzing() {
+                if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
+                let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).map(|(c, k)| (c.as_path(), k.as_path())).collect();
+                let options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+                server.tls = Some(Arc::new(crate::tls::server((&files, None), None, &[], options)?));
+            }
             servers.push(Arc::new(server));
         }
         Ok(servers)
@@ -1737,6 +1751,7 @@ impl Builder<'_> {
         let mut logs: Option<Vec<Arc<crate::stream_proxy::AccessLog>>> = None;
         let mut errors: Option<Vec<(Arc<crate::log::Log>, usize)>> = None;
         let mut conns: Option<Vec<crate::limit::ConnLimit<Vec<crate::stream_proxy::Piece>>>> = None;
+        let (mut certificates, mut keys): (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>) = (None, None);
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 check_unread(std::slice::from_ref(d), Some(context))?;
@@ -1756,6 +1771,23 @@ impl Builder<'_> {
                 },
                 "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
                 "upstream" => {}
+                "pass" => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                    Ok(pieces) if pieces.iter().any(|p| matches!(p, crate::stream_proxy::Piece::Var(_))) => s.pass_to = Some(pieces),
+                    Ok(_) => match crate::stream_proxy::pass_addr(&d.args[0]) {
+                        Some(addr) => s.pass_to = Some(vec![crate::stream_proxy::Piece::Text(crate::unix::show(&addr))]),
+                        None => return Err(at(format!("invalid address \"{}\"", d.args[0]))),
+                    },
+                    Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                },
+                "server_name" => {
+                    for n in &d.args {
+                        if n.starts_with('~') { stream_unimplemented(&d.at, format!("the regular expression server name \"{n}\" is not implemented by twinx"))?; continue }
+                        s.names.push(n.to_ascii_lowercase());
+                    }
+                }
+                "ssl_preread" => s.preread = flag(d).map_err(at)?,
+                "ssl_certificate" => certificates.get_or_insert_default().push(self.path(&d.args[0])),
+                "ssl_certificate_key" => keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "return" => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => s.ret = Some(pieces),
                     Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
@@ -1798,6 +1830,8 @@ impl Builder<'_> {
         if let Some(conns) = conns { s.conn_limits = conns }
         if let Some(logs) = logs { s.logs = logs }
         if let Some(errors) = errors { s.error_log = errors }
+        if let Some(certificates) = certificates { s.certificates = certificates }
+        if let Some(keys) = keys { s.keys = keys }
         Ok(s)
     }
 
@@ -5830,7 +5864,20 @@ mod tests {
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "the \"udp\" parameter of \"listen\" is not implemented by twinx in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $protocol; } }"), "the value of $protocol is not known: twinx does not provide it in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; msie_padding on; } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
+    }
+
+    #[test]
+    fn stream_servers_share_addresses_by_name_and_pass_connections_to_listening_ports() {
+        let c = build_text("stream { ssl_preread on; server { listen 127.0.0.1:9000; server_name Default *.example.com; pass 127.0.0.1:9001; } server { listen 127.0.0.1:9000; server_name sni; pass unix:/tmp/x; ssl_preread off; } geo $to { default 127.0.0.1:1; } server { listen 127.0.0.1:9002; pass $to; } }").unwrap();
+        let text = |p: &str| vec![crate::stream_proxy::Piece::Text(p.into())];
+        assert_eq!((&c.stream[0].names, &c.stream[0].pass_to, c.stream[0].preread), (&vec!["default".to_string(), "*.example.com".into()], &Some(text("127.0.0.1:9001")), true));
+        assert_eq!((&c.stream[1].pass_to, c.stream[1].preread, &c.stream[1].listen), (&Some(text("unix:/tmp/x")), false, &c.stream[0].listen));
+        assert_eq!(c.stream[2].pass_to, Some(vec![crate::stream_proxy::Piece::Var("to".into())]));
+        let err = |t: &str| build_text(t).unwrap_err();
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1; } }"), "invalid address \"127.0.0.1\" in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; pass 127.0.0.1:1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1:1; ssl_preread maybe; } }"), "invalid value \"maybe\" in \"ssl_preread\" directive, it must be \"on\" or \"off\" in t.conf:1");
     }
 
     #[test]

@@ -200,9 +200,9 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
                 tokio::task::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
                 continue
             }
-            if let Some(server) = config.stream.iter().find(|s| s.listen.contains(&addr)) {
+            if config.stream.iter().any(|s| s.listen.contains(&addr)) {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
-                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve(server.clone(), stream, (addr, peer, local))));
+                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve_in(config.clone(), stream, (addr, peer, local))));
                 continue
             }
             let (config, fresh) = (config.clone(), Busy::new());
@@ -210,6 +210,22 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
             tokio::task::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
         }
     })]).collect())
+}
+
+pub fn listener(config: &Config, to: SocketAddr) -> Option<SocketAddr> {
+    let sockets = || config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1).map(|a| a.0);
+    sockets().find(|a| *a == to).or_else(|| sockets().find(|a| a.ip().is_unspecified() && a.port() == to.port() && a.is_ipv4() == to.is_ipv4() && !crate::unix::is(a)))
+}
+
+pub async fn handed(config: Arc<Config>, client: Stream, addr: SocketAddr, (local, peer, number): (SocketAddr, SocketAddr, u64)) {
+    let tls = config.servers.iter().any(|s| s.ssl.contains(&addr));
+    match client {
+        Stream::Tcp(tcp) => serving(config, tcp, tls, (addr, local, (peer, number)), Busy::new()).await,
+        stream => {
+            let _active = Counted::new(Stat::Active);
+            connection(&config, stream, (addr, local, (peer, number), None), Busy::new(), None, Vec::new()).await
+        }
+    }
 }
 
 /// The listening sockets in an epoll of this worker's own, so that the kernel wakes one worker for each new connection.

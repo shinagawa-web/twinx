@@ -991,7 +991,7 @@ pub async fn accept_fixed(tcp: TcpStream, tls: &ServerTls, timeout: Duration) ->
     Some((Stream::Server(Box::new(stream)), session))
 }
 
-fn sni(records: &[u8]) -> Option<String> {
+pub fn sni(records: &[u8]) -> Option<String> {
     let (mut msg, mut rest) = (Vec::new(), records);
     while let [0x16, _, _, hi, lo, more @ ..] = rest {
         let len = usize::from(u16::from_be_bytes([*hi, *lo]));
@@ -1011,6 +1011,44 @@ fn sni(records: &[u8]) -> Option<String> {
         if let (0, [_, _, 0, hi, lo, name @ ..]) = (kind, ext) { return name.get(..u16_at(&[*hi, *lo])).map(|n| String::from_utf8_lossy(n).into_owned()) }
     }
     None
+}
+
+pub fn preread(data: &[u8]) -> Option<Option<String>> {
+    let (mut msg, mut rest) = (Vec::new(), data);
+    loop {
+        match rest {
+            [] => return None,
+            [0x16, _, _, hi, lo, more @ ..] => {
+                let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+                msg.extend_from_slice(&more[..len.min(more.len())]);
+                rest = more.get(len..).unwrap_or_default();
+            }
+            [0x16, ..] => return None,
+            _ => return Some(None),
+        }
+        match msg.as_slice() {
+            [1, a, b, c, body @ ..] if body.len() >= usize::from(*a) << 16 | usize::from(*b) << 8 | usize::from(*c) => return Some(sni(data)),
+            [1, ..] | [] => {}
+            [_, ..] => return Some(None),
+        }
+    }
+}
+
+pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<(Arc<ServerConfig>, T)>) -> Option<(Stream, T)> {
+    let handshake = async {
+        let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
+        let accepted = loop {
+            buf.clear();
+            if crate::stream::read_into(&mut tcp, &mut buf, None).await == 0 { return None }
+            let mut data = &buf[..];
+            while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
+            if let Some(accepted) = acceptor.accept().ok()? { break accepted }
+        };
+        let (config, chosen) = choose(accepted.client_hello().server_name())?;
+        let stream = tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream(config).await.ok()?;
+        Some((Stream::Server(Box::new(stream)), chosen))
+    };
+    tokio::time::timeout(timeout, handshake).await.ok().flatten()
 }
 
 async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAddr, addrs: (SocketAddr, SocketAddr)) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, &'a ServerTls, Session)> {
@@ -1243,6 +1281,29 @@ pub async fn connect(tcp: TcpStream, (peer, name): (IpAddr, Option<&str>), timeo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hello(name: &str) -> Vec<u8> {
+        let host = [&[0u8][..], &(name.len() as u16).to_be_bytes(), name.as_bytes()].concat();
+        let list = [&(host.len() as u16).to_be_bytes()[..], &host].concat();
+        let ext = [&[0u8, 0][..], &(list.len() as u16).to_be_bytes(), &list].concat();
+        let body = [&[3u8, 3][..], &[0; 32], &[0], &[0, 2, 0x13, 1], &[1, 0], &(ext.len() as u16).to_be_bytes(), &ext].concat();
+        let msg = [&[1u8][..], &(body.len() as u32).to_be_bytes()[1..], &body].concat();
+        [&[0x16u8, 3, 1][..], &(msg.len() as u16).to_be_bytes(), &msg].concat()
+    }
+
+    #[test]
+    fn preread_waits_for_the_whole_client_hello() {
+        let full = hello("sni.example");
+        assert_eq!(preread(&full), Some(Some("sni.example".into())));
+        assert_eq!(preread(&full[..3]), None);
+        assert_eq!(preread(&full[..full.len() - 1]), None);
+        assert_eq!(preread(b""), None);
+        assert_eq!(preread(b"GET / HTTP/1.0\r\n"), Some(None));
+        assert_eq!(preread(&[0x16, 3, 1, 0, 4, 2, 0, 0, 0]), Some(None));
+        let (one, two) = full[9..].split_at(20);
+        let split = [&[0x16u8, 3, 1][..], &(one.len() as u16 + 4).to_be_bytes(), &full[5..9], one, &[0x16, 3, 1], &(two.len() as u16).to_be_bytes(), two].concat();
+        assert_eq!(preread(&split), Some(Some("sni.example".into())));
+    }
 
     #[test]
     fn names_of_client_hellos() {
