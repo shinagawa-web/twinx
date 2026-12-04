@@ -1800,7 +1800,7 @@ impl Builder<'_> {
             let mut server = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
             let mut seen: Vec<SocketAddr> = Vec::new();
             for e in inner.iter().filter(|e| e.name == "listen") {
-                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "proxy_protocol", "ssl"].contains(&p.as_str())) {
+                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "proxy_protocol", "ssl", "default_server"].contains(&p.as_str())) {
                     let known = ["ssl", "udp", "proxy_protocol", "reuseport", "fastopen", "multipath", "deferred", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "setfib=", "accept_filter="].iter().any(|k| p.starts_with(k));
                     if !known { return Err(format!("invalid parameter \"{p}\" in {}", e.at)) }
                     stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
@@ -1815,11 +1815,13 @@ impl Builder<'_> {
                 server.listen.push(addr);
                 if e.args[1..].iter().any(|p| p == "proxy_protocol") { server.proxy_protocol_listen.push(addr) }
                 if e.args[1..].iter().any(|p| p == "ssl") { server.ssl_listen.push(addr) }
+                if e.args[1..].iter().any(|p| p == "default_server") {
+                    if servers.iter().any(|s| s.defaults.contains(&addr)) { return Err(format!("a duplicate default server for {} in {}", crate::unix::show(&addr), e.at)) }
+                    server.defaults.push(addr);
+                }
             }
             if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
             if server.listen.is_empty() { continue }
-            let default_ssl = server.ssl_listen.iter().any(|a| !servers.iter().any(|s| s.listen.contains(a)));
-            if default_ssl && server.certificates.is_empty() && !server.reject_handshake { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", d.at)) }
             if !server.certificates.is_empty() {
                 if [1, 2].contains(&server.verify) && server.client_certificate.is_none() && server.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
                 if server.ocsp.is_some() && server.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
@@ -1848,9 +1850,18 @@ impl Builder<'_> {
             servers.push(Arc::new(server));
             ats.push(&d.at);
         }
-        for addr in servers.iter().flat_map(|s| &s.ssl_listen) {
-            let mut on = servers.iter().zip(&ats).filter(|(s, _)| s.listen.contains(addr));
-            let Some(default) = on.next().filter(|(s, _)| s.certificates.is_empty()) else { continue };
+        let ssl: Vec<SocketAddr> = servers.iter().flat_map(|s| s.ssl_listen.clone()).collect();
+        let proxied: Vec<SocketAddr> = servers.iter().flat_map(|s| s.proxy_protocol_listen.clone()).collect();
+        for server in &mut servers {
+            let Some(s) = Arc::get_mut(server) else { continue };
+            s.ssl_listen = s.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
+            s.proxy_protocol_listen = s.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
+        }
+        for addr in &ssl {
+            let on: Vec<_> = servers.iter().zip(&ats).filter(|(s, _)| s.listen.contains(addr)).collect();
+            let default = on.iter().find(|(s, _)| s.defaults.contains(addr)).unwrap_or(&on[0]);
+            let mut on = on.iter().copied();
+            let Some(default) = Some(*default).filter(|(s, _)| s.certificates.is_empty()) else { continue };
             if let Some((_, at)) = if default.0.reject_handshake { on.find(|(s, _)| s.certificates.is_empty() && !s.reject_handshake) } else { Some(default) } {
                 return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}"))
             }
@@ -6277,6 +6288,11 @@ mod tests {
         let err = |t: &str| build_text(t).unwrap_err();
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1; } }"), "invalid address \"127.0.0.1\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; pass 127.0.0.1:1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+        let c = build_text("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9001 proxy_protocol; return 1; } server { listen 127.0.0.1:9000 default_server; listen 127.0.0.1:9001; server_name b; return 1; } }").unwrap();
+        assert_eq!((&c.stream[0].defaults, &c.stream[1].defaults), (&vec![], &vec!["127.0.0.1:9000".parse().unwrap()]));
+        assert_eq!(c.stream[1].proxy_protocol_listen, ["127.0.0.1:9001".parse().unwrap()]);
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000 default_server; return 1; }\nserver { listen 127.0.0.1:9000 default_server; server_name b; return 1; } }"), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; ssl_reject_handshake on; return 1; }\nserver { listen 127.0.0.1:9000 default_server; server_name b; return 1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:2");
         let c = build_text("stream { server { listen 127.0.0.1:9000 ssl; ssl_reject_handshake on; return 1; }\nserver { listen 127.0.0.1:9000; server_name v; ssl_reject_handshake on; return 1; } }").unwrap();
         assert!(c.stream.iter().all(|s| s.reject_handshake && s.tls.is_none()));
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; ssl_reject_handshake on; return 1; }\nserver { listen 127.0.0.1:9000; server_name v; return 1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:2");
