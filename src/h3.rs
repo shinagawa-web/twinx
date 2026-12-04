@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -8,7 +9,7 @@ use quinn::{Connection, RecvStream, SendStream};
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::conf::Config;
-use crate::h2::{Ended, Fields, Part, integer, unhuffman, write_integer};
+use crate::h2::{Ended, Fields, Part, unhuffman, write_integer, write_prefixed};
 use crate::http::{Busy, Origin};
 
 const DATA: u64 = 0;
@@ -16,10 +17,17 @@ const HEADERS: u64 = 1;
 const SETTINGS: u64 = 4;
 const GOAWAY: u64 = 7;
 const CONTROL: u8 = 0;
+const ENCODER: u64 = 2;
+const DECODER: u8 = 3;
 const NO_ERROR: u32 = 0x100;
+const GENERAL_PROTOCOL_ERROR: u32 = 0x101;
 const INTERNAL_ERROR: u32 = 0x102;
 const FRAME_UNEXPECTED: u32 = 0x105;
+const EXCESSIVE_LOAD: u32 = 0x107;
 const DECOMPRESSION_FAILED: u32 = 0x200;
+const ENCODER_STREAM_ERROR: u32 = 0x201;
+const MAX_TABLE_CAPACITY: usize = 4096;
+const MAX_BLOCKED_STREAMS: usize = 16;
 
 static SOCKETS: Mutex<Vec<(UdpSocket, SocketAddr)>> = Mutex::new(Vec::new());
 
@@ -82,10 +90,85 @@ pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
 
 fn endpoint(config: &Config, socket: UdpSocket, addr: SocketAddr) -> Option<quinn::Endpoint> {
     let tls = config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).find_map(|s| s.tls.as_ref()?.quic())?;
+    let early_data = tls.max_early_data_size > 0;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).ok()?;
-    let server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto(Arc::new(crypto), early_data)));
     socket.set_nonblocking(true).ok()?;
     quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+}
+
+struct Crypto(Arc<quinn::crypto::rustls::QuicServerConfig>, bool);
+
+impl quinn::crypto::ServerConfig for Crypto {
+    fn initial_keys(&self, version: u32, dst_cid: &quinn::ConnectionId) -> Result<quinn::crypto::Keys, quinn::crypto::UnsupportedVersion> {
+        self.0.initial_keys(version, dst_cid)
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: &quinn::ConnectionId, packet: &[u8]) -> [u8; 16] {
+        self.0.retry_tag(version, orig_dst_cid, packet)
+    }
+
+    fn start_session(self: Arc<Self>, version: u32, params: &quinn_proto::transport_parameters::TransportParameters) -> Box<dyn quinn::crypto::Session> {
+        Box::new(Tracked { inner: self.0.clone().start_session(version, params), reused: false, early_data: self.1 })
+    }
+}
+
+struct Handshake { server_name: Option<String>, reused: bool, early: bool }
+
+struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool }
+
+impl quinn::crypto::Session for Tracked {
+    fn initial_keys(&self, dst_cid: &quinn::ConnectionId, side: quinn::Side) -> quinn::crypto::Keys {
+        self.inner.initial_keys(dst_cid, side)
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn std::any::Any>> {
+        let data = self.inner.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?;
+        Some(Box::new(Handshake { server_name: data.server_name, reused: self.reused, early: self.early_data }))
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn std::any::Any>> {
+        self.inner.peer_identity()
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn quinn::crypto::HeaderKey>, Box<dyn quinn::crypto::PacketKey>)> {
+        self.inner.early_crypto()
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.inner.early_data_accepted()
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+        crate::tls::take_resumed();
+        let read = self.inner.read_handshake(buf);
+        self.reused |= crate::tls::take_resumed();
+        read
+    }
+
+    fn transport_parameters(&self) -> Result<Option<quinn_proto::transport_parameters::TransportParameters>, quinn_proto::TransportError> {
+        self.inner.transport_parameters()
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<quinn::crypto::Keys> {
+        self.inner.write_handshake(buf)
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<quinn::crypto::KeyPair<Box<dyn quinn::crypto::PacketKey>>> {
+        self.inner.next_1rtt_keys()
+    }
+
+    fn is_valid_retry(&self, orig_dst_cid: &quinn::ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        self.inner.is_valid_retry(orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(&self, output: &mut [u8], label: &[u8], context: &[u8]) -> Result<(), quinn::crypto::ExportKeyingMaterialError> {
+        self.inner.export_keying_material(output, label, context)
+    }
 }
 
 async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr) {
@@ -99,24 +182,46 @@ async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr
 struct Active { count: Cell<usize>, done: Notify }
 
 async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: SocketAddr, _busy: Busy) {
-    let Ok(conn) = incoming.await else { return };
+    let Ok(mut connecting) = incoming.accept() else { return };
+    let Ok(data) = connecting.handshake_data().await else { return };
+    let Ok(data) = data.downcast::<Handshake>() else { return };
+    let handshaking = Rc::new(Cell::new(false));
+    let conn = if data.early {
+        let Ok((conn, accepted)) = connecting.into_0rtt() else { return };
+        handshaking.set(true);
+        let done = handshaking.clone();
+        tokio::task::spawn_local(async move {
+            accepted.await;
+            done.set(false);
+        });
+        conn
+    } else {
+        let Ok(conn) = connecting.await else { return };
+        conn
+    };
     let peer = conn.remote_address();
     let local = conn.local_ip().filter(|_| listen.ip().is_unspecified()).map_or(listen, |ip| SocketAddr::new(ip, listen.port()));
-    let server_name = conn.handshake_data().and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok()).and_then(|d| d.server_name).unwrap_or_default();
-    let session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name, alpn: "h3".into(), ..crate::tls::Session::default() };
+    let session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: "h3".into(), ..crate::tls::Session::default() };
+    let early = Arc::new(crate::tls::Session { early: true, ..session.clone() });
     let addrs: crate::h2::Addrs = (listen, local, (peer, crate::shm::connection_number()), Some(Arc::new(session)));
+    let session_for = move |addrs: &crate::h2::Addrs| if handshaking.get() { (addrs.0, addrs.1, addrs.2, Some(early.clone())) } else { addrs.clone() };
     let Ok(mut control) = conn.open_uni().await else { return };
     let mut settings = vec![CONTROL];
-    frame(&mut settings, SETTINGS, &[]);
+    let mut values = Vec::new();
+    for v in [1, MAX_TABLE_CAPACITY as u64, 7, MAX_BLOCKED_STREAMS as u64] { varint(&mut values, v); }
+    frame(&mut settings, SETTINGS, &values);
     if control.write_all(&settings).await.is_err() { return }
-    let peers = conn.clone();
+    let level = &crate::http::default_server(&config, listen).level;
+    let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, timeout: level.client_header_timeout, conn: conn.clone() });
+    let (peers, uni_session) = (conn.clone(), session.clone());
     tokio::task::spawn_local(async move {
-        while let Ok(mut uni) = peers.accept_uni().await {
-            tokio::task::spawn_local(async move { while let Ok(Some(_)) = uni.read_chunk(usize::MAX, true).await {} });
+        while let Ok(uni) = peers.accept_uni().await {
+            tokio::task::spawn_local(unidirectional(uni_session.clone(), uni));
         }
     });
     let (connected, active) = (Instant::now(), Rc::new(Active { count: Cell::new(0), done: Notify::new() }));
-    let mut number = 0;
+    let (mut number, mut next) = (0, 0);
+    let (requests, time) = (level.keepalive_requests, level.keepalive_time);
     loop {
         let accepted = tokio::select! {
             s = conn.accept_bi(), if !crate::http::shutting() => s,
@@ -125,37 +230,62 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         };
         let Ok((send, recv)) = accepted else { return };
         number += 1;
+        let index = u64::from(recv.id()) >> 2;
+        next = next.max(index + 1);
+        let last = closing(index, requests, connected.elapsed(), time);
         active.count.set(active.count.get() + 1);
-        let (config, addrs, conn, active) = (config.clone(), addrs.clone(), conn.clone(), active.clone());
+        let (config, addrs, session, active) = (config.clone(), session_for(&addrs), session.clone(), active.clone());
         tokio::task::spawn_local(async move {
-            request(config, (send, recv), addrs, &conn, (connected, number)).await;
+            request(config, (send, recv), addrs, &session, (connected, number)).await;
             active.count.set(active.count.get() - 1);
             active.done.notify_one();
         });
+        if last { break }
     }
-    let mut goaway = Vec::new();
-    let mut id = Vec::new();
-    varint(&mut id, number * 4);
-    frame(&mut goaway, GOAWAY, &id);
-    let _ = control.write_all(&goaway).await;
+    let _ = control.write_all(&goaway(next)).await;
     while active.count.get() > 0 { active.done.notified().await; }
+    // Closing discards stream data not yet acknowledged, the GOAWAY among it.
+    let grace = conn.rtt() * 3 + std::time::Duration::from_millis(100);
+    let _ = tokio::time::timeout(grace, conn.closed()).await;
     conn.close(NO_ERROR.into(), b"");
 }
 
-async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStream), addrs: crate::h2::Addrs, conn: &Connection, (connected, number): (Instant, u64)) {
+fn closing(index: u64, requests: u64, elapsed: std::time::Duration, time: std::time::Duration) -> bool {
+    index + 1 >= requests || elapsed > time
+}
+
+fn goaway(next: u64) -> Vec<u8> {
+    let (mut out, mut id) = (Vec::new(), Vec::new());
+    varint(&mut id, next * 4);
+    frame(&mut out, GOAWAY, &id);
+    out
+}
+
+async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStream), addrs: crate::h2::Addrs, session: &Session, (connected, number): (Instant, u64)) {
+    let conn = &session.conn;
+    let sid = u64::from(recv.id());
     let mut buf = Vec::new();
     let block = loop {
         match read_frame(&mut recv, &mut buf).await {
             Some(Ok((HEADERS, block))) => break block,
             Some(Ok((DATA, _))) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             Some(Ok(_)) => {}
-            Some(Err(())) => return conn.close(FRAME_UNEXPECTED.into(), b""),
+            Some(Err(_)) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             None => return,
         }
     };
-    let Ok(fields) = decode(&block) else { return conn.close(DECOMPRESSION_FAILED.into(), b"") };
-    let ended = buf.is_empty() && finished(&mut recv, &mut buf).await;
-    let head = crate::h2::request(fields.iter().map(|(n, v)| (&n[..], &v[..])), ended, b"HTTP/3.0");
+    let fields = match session.fields(&block, sid, &mut recv).await {
+        Ok(Some(fields)) => fields,
+        Ok(None) => Vec::new(),
+        Err(code) => {
+            let _ = send.reset(code.into());
+            return session.cancel(sid);
+        }
+    };
+    let ended = fields.is_empty() || buf.is_empty() && finished(&mut recv, &mut buf).await;
+    let (number_of, size) = session.limits;
+    let large = fields.iter().try_fold(number_of * size, |left, (n, v)| left.checked_sub(n.len() + v.len())).is_none();
+    let head = if large || fields.is_empty() { None } else { crate::h2::request(fields.iter().map(|(n, v)| (&n[..], &v[..])), ended, b"HTTP/3.0") };
     let (request, made, chunked) = match head {
         Some((mut head, length, made)) => {
             let chunked = !length && !ended;
@@ -166,25 +296,72 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
         None => (b"-\r\n\r\n".to_vec(), 0, false),
     };
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
-    let origin = Origin { connected, number, made, length: block.len(), reading: None, held: Arc::default() };
+    let declared: Option<u64> = fields.iter().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
+    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: None, held: Arc::default(), refuse };
     let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
     let (taken, sent) = watch::channel(0);
-    let exchanging = crate::h2::exchange(config, (request, encode), taker, addrs, origin, move |part| { let _ = tx.send(part); }, sent);
+    let (reset, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let (wrong, bad) = tokio::sync::oneshot::channel::<()>();
+    let (answered, done) = tokio::sync::oneshot::channel::<()>();
+    let (current, started) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+    let telling = |at: u8| { let (tx, current) = (tx.clone(), current.clone()); move |part| if current.get() == at { let _ = tx.send(part); } };
+    let first = crate::h2::exchange(config.clone(), (request, encode), taker, addrs.clone(), origin(made, large.then_some(494)), telling(0), sent.clone());
+    let (again, writing_started, refused) = (telling(1), started.clone(), current.clone());
+    let exchanging = async move {
+        tokio::select! {
+            biased;
+            Ok(()) = bad => {
+                if writing_started.get() { return drop(tx.send(Part { ended: Some(Ended::Cut), ..Part::default() })) }
+                drop(tx);
+                crate::h2::exchange(config, (b"-\r\n\r\n".to_vec(), encode), None, addrs, origin(0, None), again, sent).await;
+            }
+            () = first => {}
+        }
+    };
     let reading = async move {
         let Some(body) = body else { return };
+        let (mut done, mut got) = (done, 0u64);
         loop {
-            match read_frame(&mut recv, &mut buf).await {
-                Some(Ok((DATA, data))) if chunked && !data.is_empty() => { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); }
-                Some(Ok((DATA, data))) => { let _ = body.send(data); }
+            let frame = tokio::select! {
+                biased;
+                frame = read_frame(&mut recv, &mut buf) => frame,
+                _ = &mut done => {
+                    let _ = recv.stop(NO_ERROR.into());
+                    return session.cancel(sid);
+                }
+            };
+            match frame {
+                Some(Ok((DATA, data))) => {
+                    got += data.len() as u64;
+                    if declared.is_some_and(|n| got > n) { refused.set(1); let _ = wrong.send(()); return }
+                    if chunked && !data.is_empty() { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); } else { let _ = body.send(data); }
+                }
                 Some(Ok(_)) => {}
-                Some(Err(())) => return,
+                Some(Err(Broken::Reset)) => {
+                    session.cancel(sid);
+                    let _ = reset.send(());
+                    return;
+                }
+                Some(Err(Broken::Bad)) => return,
                 None => break,
             }
         }
+        if declared.is_some_and(|n| got < n) { refused.set(1); let _ = wrong.send(()); return }
         if chunked { let _ = body.send(b"0\r\n\r\n".to_vec()); }
     };
     let writing = async move {
-        while let Some(part) = rx.recv().await {
+        let (mut cancelled, mut watching, _answered) = (cancelled, true, answered);
+        loop {
+            let part = tokio::select! {
+                part = rx.recv() => part,
+                gone = &mut cancelled, if watching => match gone {
+                    Ok(()) => { let _ = send.reset(NO_ERROR.into()); return }
+                    Err(_) => { watching = false; continue }
+                },
+                _ = send.stopped() => return,
+            };
+            let Some(part) = part else { return };
+            started.set(true);
             let mut out = Vec::new();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
             if let Some((block, _)) = &part.head { frame(&mut out, HEADERS, block); }
@@ -218,11 +395,13 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
     }
 }
 
-async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(u64, Vec<u8>), ()>> {
+enum Broken { Reset, Bad }
+
+async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(u64, Vec<u8>), Broken>> {
     loop {
         let mut at = 0;
         if let Some((kind, len)) = read_varint(buf, &mut at).zip(read_varint(buf, &mut at)) {
-            let len = usize::try_from(len).map_err(|_| ()).ok()?;
+            let len = usize::try_from(len).ok()?;
             if buf.len() >= at + len {
                 let payload = buf[at..at + len].to_vec();
                 buf.drain(..at + len);
@@ -232,7 +411,8 @@ async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(
         match recv.read_chunk(usize::MAX, true).await {
             Ok(Some(chunk)) => buf.extend_from_slice(&chunk.bytes),
             Ok(None) if buf.is_empty() => return None,
-            _ => return Some(Err(())),
+            Err(quinn::ReadError::Reset(_)) => return Some(Err(Broken::Reset)),
+            _ => return Some(Err(Broken::Bad)),
         }
     }
 }
@@ -260,38 +440,249 @@ fn frame(out: &mut Vec<u8>, kind: u64, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-fn decode(block: &[u8]) -> Result<Fields, ()> {
-    let length = block.len();
-    let int = |at: &mut usize, bits: u8| if *at < length { integer(block, at, bits, length).map_err(|_| ()) } else { Err(()) };
-    let string = |at: &mut usize, bits: u8, to: &mut Vec<u8>| -> Result<(), ()> {
-        let huff = *block.get(*at).ok_or(())? & (1 << bits) != 0;
-        let len = int(at, bits)?;
-        let raw = block.get(*at..*at + len).ok_or(())?;
-        *at += len;
-        if !huff { to.extend_from_slice(raw); Ok(()) } else if unhuffman(raw, to) { Ok(()) } else { Err(()) }
-    };
-    let mut at = 0;
-    if int(&mut at, 8)? != 0 { return Err(()) }
-    int(&mut at, 7)?;
-    let mut fields = Vec::new();
-    while at < length {
-        let first = block[at];
-        let (mut name, mut value) = (Vec::new(), Vec::new());
-        if first & 0xc0 == 0xc0 {
-            let (n, v) = STATIC.get(int(&mut at, 6)?).ok_or(())?;
-            (name, value) = (n.as_bytes().to_vec(), v.as_bytes().to_vec());
-        } else if first & 0xd0 == 0x50 {
-            name = STATIC.get(int(&mut at, 4)?).ok_or(())?.0.as_bytes().to_vec();
-            string(&mut at, 7, &mut value)?;
-        } else if first & 0xe0 == 0x20 {
-            string(&mut at, 3, &mut name)?;
-            string(&mut at, 7, &mut value)?;
-        } else {
-            return Err(());
-        }
-        fields.push((name, value));
+struct Session {
+    table: RefCell<Table>,
+    grew: Notify,
+    decoder: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    blocked: Cell<usize>,
+    limits: (usize, usize),
+    timeout: std::time::Duration,
+    conn: Connection,
+}
+
+impl Session {
+    fn instruct(&self, bytes: Vec<u8>) {
+        let mut decoder = self.decoder.borrow_mut();
+        let tx = decoder.get_or_insert_with(|| {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let conn = self.conn.clone();
+            tokio::task::spawn_local(async move {
+                let Ok(mut stream) = conn.open_uni().await else { return };
+                let mut out = vec![DECODER];
+                while let Some(bytes) = rx.recv().await {
+                    out.extend_from_slice(&bytes);
+                    if stream.write_all(&out).await.is_err() { return }
+                    out.clear();
+                }
+            });
+            tx
+        });
+        let _ = tx.send(bytes);
     }
-    Ok(fields)
+
+    fn cancel(&self, sid: u64) {
+        let mut out = Vec::new();
+        write_integer(&mut out, 0x40, 6, sid as usize);
+        self.instruct(out);
+    }
+
+    fn inserted(&self) {
+        let mut table = self.table.borrow_mut();
+        let count = table.inserted() - table.acked;
+        if count == 0 { return }
+        table.acked = table.inserted();
+        drop(table);
+        let mut out = Vec::new();
+        write_integer(&mut out, 0, 6, count as usize);
+        self.instruct(out);
+        self.grew.notify_waiters();
+    }
+
+    async fn fields(&self, block: &[u8], sid: u64, recv: &mut RecvStream) -> Result<Option<Fields>, u32> {
+        let (required, base, at) = self.table.borrow().prefix(block)?;
+        if required > self.table.borrow().inserted() {
+            if self.blocked.get() == MAX_BLOCKED_STREAMS {
+                self.conn.close(DECOMPRESSION_FAILED.into(), b"too many blocked streams");
+                return Err(DECOMPRESSION_FAILED);
+            }
+            self.blocked.set(self.blocked.get() + 1);
+            let deadline = tokio::time::Instant::now() + self.timeout;
+            let mut open = true;
+            let waited = loop {
+                let grew = self.grew.notified();
+                if required <= self.table.borrow().inserted() { break Ok(true) }
+                tokio::select! {
+                    () = grew => {}
+                    reset = recv.received_reset(), if open => if reset.is_ok_and(|r| r.is_some()) { break Ok(false) } else { open = false },
+                    () = tokio::time::sleep_until(deadline) => break Err(GENERAL_PROTOCOL_ERROR),
+                }
+            };
+            self.blocked.set(self.blocked.get() - 1);
+            if !waited? { return Ok(None) }
+        }
+        let fields = self.table.borrow().fields(block, at, base, self.limits.1)?;
+        if required > 0 {
+            let mut out = Vec::new();
+            write_integer(&mut out, 0x80, 7, sid as usize);
+            self.instruct(out);
+            let mut table = self.table.borrow_mut();
+            table.acked = table.acked.max(required);
+        }
+        Ok(Some(fields))
+    }
+}
+
+async fn unidirectional(session: Rc<Session>, mut uni: RecvStream) {
+    let mut buf = Vec::new();
+    let mut kind = None;
+    while let Ok(Some(chunk)) = uni.read_chunk(usize::MAX, true).await {
+        if kind.is_some_and(|k| k != ENCODER) { continue }
+        buf.extend_from_slice(&chunk.bytes);
+        let mut at = 0;
+        if kind.is_none() {
+            let Some(k) = read_varint(&buf, &mut at) else { continue };
+            kind = Some(k);
+            buf.drain(..at);
+            if k != ENCODER { continue }
+        }
+        loop {
+            let mut at = 0;
+            match session.table.borrow_mut().instruction(&buf, &mut at, session.limits.1) {
+                Ok(()) => { buf.drain(..at); }
+                Err(Short::More) => break,
+                Err(Short::Bad(code)) => return session.conn.close(code.into(), b"stream error"),
+            }
+        }
+        session.inserted();
+    }
+}
+
+enum Short { More, Bad(u32) }
+
+#[derive(Default)]
+struct Table { entries: VecDeque<(Vec<u8>, Vec<u8>)>, dropped: u64, size: usize, capacity: usize, acked: u64 }
+
+impl Table {
+    fn inserted(&self) -> u64 { self.dropped + self.entries.len() as u64 }
+
+    fn get(&self, index: u64) -> Option<&(Vec<u8>, Vec<u8>)> {
+        self.entries.get(usize::try_from(index.checked_sub(self.dropped)?).ok()?)
+    }
+
+    fn evict(&mut self, target: usize) {
+        while self.size > target && let Some((n, v)) = self.entries.pop_front() {
+            self.size -= n.len() + v.len() + 32;
+            self.dropped += 1;
+        }
+    }
+
+    fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) -> Result<(), Short> {
+        let size = name.len() + value.len() + 32;
+        if size > self.capacity { return Err(Short::Bad(ENCODER_STREAM_ERROR)) }
+        self.entries.push_back((name, value));
+        self.size += size;
+        self.evict(self.capacity);
+        Ok(())
+    }
+
+    fn relative(&self, index: u64) -> Result<&(Vec<u8>, Vec<u8>), Short> {
+        self.inserted().checked_sub(index + 1).and_then(|i| self.get(i)).ok_or(Short::Bad(ENCODER_STREAM_ERROR))
+    }
+
+    fn instruction(&mut self, buf: &[u8], at: &mut usize, limit: usize) -> Result<(), Short> {
+        let first = *buf.first().ok_or(Short::More)?;
+        if first & 0x80 != 0 {
+            let index = prefixed(buf, at, 6)?;
+            let name = if first & 0x40 != 0 {
+                STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).ok_or(Short::Bad(ENCODER_STREAM_ERROR))?.0.as_bytes().to_vec()
+            } else {
+                self.relative(index)?.0.clone()
+            };
+            let value = string(buf, at, 7, limit)?;
+            self.insert(name, value)
+        } else if first & 0x40 != 0 {
+            let name = string(buf, at, 5, limit)?;
+            let value = string(buf, at, 7, limit)?;
+            self.insert(name, value)
+        } else if first & 0x20 != 0 {
+            let capacity = usize::try_from(prefixed(buf, at, 5)?).unwrap_or(usize::MAX);
+            if capacity > MAX_TABLE_CAPACITY { return Err(Short::Bad(ENCODER_STREAM_ERROR)) }
+            self.evict(capacity);
+            self.capacity = capacity;
+            Ok(())
+        } else {
+            let index = prefixed(buf, at, 5)?;
+            let (name, value) = self.relative(index)?.clone();
+            self.insert(name, value)
+        }
+    }
+
+    fn prefix(&self, block: &[u8]) -> Result<(u64, u64, usize), u32> {
+        let at = &mut 0;
+        let encoded = prefixed(block, at, 8).map_err(|_| DECOMPRESSION_FAILED)?;
+        let negative = block.get(*at).is_some_and(|b| b & 0x80 != 0);
+        let delta = prefixed(block, at, 7).map_err(|_| DECOMPRESSION_FAILED)?;
+        let required = self.required(encoded).ok_or(DECOMPRESSION_FAILED)?;
+        let base = if negative { required.checked_sub(delta + 1).ok_or(DECOMPRESSION_FAILED)? } else { required + delta };
+        Ok((required, base, *at))
+    }
+
+    fn required(&self, encoded: u64) -> Option<u64> {
+        if encoded == 0 { return Some(0) }
+        let entries = (MAX_TABLE_CAPACITY / 32) as u64;
+        let full = 2 * entries;
+        if encoded > full { return None }
+        let most = self.inserted() + entries;
+        let mut required = most / full * full + encoded - 1;
+        if required > most {
+            if required <= full { return None }
+            required -= full;
+        }
+        (required != 0).then_some(required)
+    }
+
+    fn fields(&self, block: &[u8], mut at: usize, base: u64, limit: usize) -> Result<Fields, u32> {
+        let failed = |short: Short| match short { Short::Bad(code) => code, Short::More => DECOMPRESSION_FAILED };
+        let field = |index: Option<u64>| index.and_then(|i| self.get(i)).cloned().ok_or(DECOMPRESSION_FAILED);
+        let fixed = |index: u64| STATIC.get(usize::try_from(index).unwrap_or(usize::MAX)).map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec())).ok_or(DECOMPRESSION_FAILED);
+        let mut fields = Vec::new();
+        while at < block.len() {
+            let first = block[at];
+            let pair = if first & 0x80 != 0 {
+                let index = prefixed(block, &mut at, 6).map_err(failed)?;
+                if first & 0x40 != 0 { fixed(index)? } else { field(base.checked_sub(index + 1))? }
+            } else if first & 0x40 != 0 {
+                let index = prefixed(block, &mut at, 4).map_err(failed)?;
+                let name = if first & 0x10 != 0 { fixed(index)?.0 } else { field(base.checked_sub(index + 1))?.0 };
+                (name, string(block, &mut at, 7, limit).map_err(failed)?)
+            } else if first & 0x20 != 0 {
+                let name = string(block, &mut at, 3, limit).map_err(failed)?;
+                (name, string(block, &mut at, 7, limit).map_err(failed)?)
+            } else if first & 0x10 != 0 {
+                field(base.checked_add(prefixed(block, &mut at, 4).map_err(failed)?))?
+            } else {
+                let name = field(base.checked_add(prefixed(block, &mut at, 3).map_err(failed)?))?.0;
+                (name, string(block, &mut at, 7, limit).map_err(failed)?)
+            };
+            fields.push(pair);
+        }
+        Ok(fields)
+    }
+}
+
+fn prefixed(buf: &[u8], at: &mut usize, bits: u8) -> Result<u64, Short> {
+    let most = (1u64 << bits) - 1;
+    let mut value = u64::from(*buf.get(*at).ok_or(Short::More)?) & most;
+    *at += 1;
+    if value < most { return Ok(value) }
+    for shift in (0..63).step_by(7) {
+        let octet = *buf.get(*at).ok_or(Short::More)?;
+        *at += 1;
+        value = value.checked_add(u64::from(octet & 0x7f) << shift).ok_or(Short::Bad(DECOMPRESSION_FAILED))?;
+        if octet & 0x80 == 0 { return Ok(value) }
+    }
+    Err(Short::Bad(DECOMPRESSION_FAILED))
+}
+
+fn string(buf: &[u8], at: &mut usize, bits: u8, limit: usize) -> Result<Vec<u8>, Short> {
+    let huffman = *buf.get(*at).ok_or(Short::More)? & 1 << bits != 0;
+    let len = usize::try_from(prefixed(buf, at, bits)?).unwrap_or(usize::MAX);
+    if len > limit { return Err(Short::Bad(EXCESSIVE_LOAD)) }
+    let raw = buf.get(*at..*at + len).ok_or(Short::More)?;
+    *at += len;
+    let mut out = Vec::with_capacity(len);
+    if !huffman { out.extend_from_slice(raw) } else if !unhuffman(raw, &mut out) { return Err(Short::Bad(INTERNAL_ERROR)) }
+    Ok(out)
 }
 
 fn encode(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
@@ -302,15 +693,206 @@ fn encode(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
 }
 
 fn literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    write_integer(out, 0x20, 3, name.len());
-    out.extend(name.iter().map(u8::to_ascii_lowercase));
-    write_integer(out, 0, 7, value.len());
-    out.extend_from_slice(value);
+    write_prefixed(out, name, true, (0x20, 0x08, 3));
+    write_prefixed(out, value, false, (0, 0x80, 7));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_reset_while_its_body_waits_on_limit_req_ends_it_with_499() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-limit-req-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("access.log");
+        let text = format!("events {{ }} http {{ limit_req_zone $binary_remote_addr zone=h3_reset:1m rate=1r/m; log_format s '$status $limit_req_status'; server {{ listen 127.0.0.1:1; access_log {} s; location / {{ limit_req zone=h3_reset burst=2; root {}; dav_methods PUT; }} }} }}", log.display(), dir.display());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &dir).unwrap());
+        let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Arc::default(), refuse: None };
+        let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+        crate::stream::block_on(async {
+            let (_taken, sent) = watch::channel(0);
+            let (body, taker) = mpsc::unbounded_channel();
+            let _ = body.send(b"0\r\n\r\n".to_vec());
+            drop(body);
+            crate::h2::exchange(config.clone(), (head.clone(), encode), Some(taker), addrs.clone(), origin(), |_| {}, sent).await;
+            let (taken, sent) = watch::channel(0);
+            let (body, taker) = mpsc::unbounded_channel::<Vec<u8>>();
+            let reset = async { tokio::time::sleep(std::time::Duration::from_millis(200)).await; drop((taken, body)) };
+            let started = Instant::now();
+            tokio::join!(crate::h2::exchange(config, (head, encode), Some(taker), addrs, origin(), |_| {}, sent), reset);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        });
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(logged, "201 PASSED\n499 DELAYED\n");
+    }
+
+    fn over_quic<F: std::future::Future<Output = ()>>(config: Arc<Config>, user: impl FnOnce(Connection) -> F) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let _busy = crate::http::tests::serving_on();
+        crate::stream::block_on(async {
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()), false)));
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            let serving = endpoint.clone();
+            tokio::task::spawn_local(async move {
+                let incoming = serving.accept().await.unwrap();
+                connection(config, incoming, "127.0.0.1:1".parse().unwrap(), Busy::new()).await;
+            });
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let conn = endpoint.connect(at, "localhost").unwrap().await.unwrap();
+            user(conn.clone()).await;
+            conn.close(0u32.into(), b"");
+        });
+    }
+
+    #[test]
+    fn a_resumed_quic_session_is_reused_and_takes_early_data() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        tls.session_storage = rustls::server::ServerSessionMemoryCache::new(16);
+        tls.max_early_data_size = u32::MAX;
+        crate::tls::noting(&mut tls);
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        client.enable_early_data = true;
+        client.resumption = rustls::client::Resumption::in_memory_sessions(8);
+        let seen = crate::stream::block_on(async {
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()), true)));
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            let (tell, mut told) = mpsc::unbounded_channel();
+            tokio::task::spawn_local(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    let mut connecting = incoming.accept().unwrap();
+                    let data = connecting.handshake_data().await.unwrap().downcast::<Handshake>().unwrap();
+                    let (conn, _) = connecting.into_0rtt().ok().unwrap();
+                    let _ = tell.send((data.reused, data.early, data.server_name));
+                    tokio::task::spawn_local(async move { conn.closed().await });
+                }
+            });
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let first = endpoint.connect(at, "localhost").unwrap().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            first.close(0u32.into(), b"");
+            let (second, accepted) = endpoint.connect(at, "localhost").unwrap().into_0rtt().ok().unwrap();
+            let early = accepted.await;
+            second.close(0u32.into(), b"");
+            (told.recv().await.unwrap(), told.recv().await.unwrap(), early)
+        });
+        assert_eq!(seen, ((false, true, None), (true, true, None), true));
+    }
+
+    fn configured(dir: &std::path::Path, server: &str) -> Arc<Config> {
+        std::fs::create_dir_all(dir).unwrap();
+        let text = format!("events {{ }} http {{ log_format s '$uri:$status:$request_completion'; server {{ listen 127.0.0.1:1; access_log {} s; {server} }} }}", dir.join("access.log").display());
+        Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), dir).unwrap())
+    }
+
+    fn head(path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+        let mut block = vec![0, 0];
+        for (n, v) in [(":method", "GET"), (":scheme", "https"), (":path", path), (":authority", "localhost")].iter().chain(extra) { literal(&mut block, n.as_bytes(), v.as_bytes()); }
+        let mut out = Vec::new();
+        frame(&mut out, HEADERS, &block);
+        out
+    }
+
+    async fn status(recv: &mut RecvStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let Some(Ok((HEADERS, block))) = read_frame(recv, &mut buf).await else { return None };
+        let fields = decode(&Table::default(), &block).ok()?;
+        fields.into_iter().find(|f| f.0 == b":status").map(|f| String::from_utf8(f.1).unwrap())
+    }
+
+    #[test]
+    fn a_stream_stopped_while_its_answer_waits_on_the_upstream_ends_it_with_499() {
+        let (upstream, _held) = crate::http::tests::listening(|_, s, held: &Arc<Mutex<Vec<std::net::TcpStream>>>| held.lock().unwrap().push(s));
+        let dir = std::env::temp_dir().join(format!("twinx-h3-stopped-{}", std::process::id()));
+        let log = dir.join("access.log");
+        let watched = log.clone();
+        over_quic(configured(&dir, &format!("location / {{ proxy_pass http://{upstream}; }}")), |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&head("/x", &[])).await.unwrap();
+            send.finish().unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            recv.stop(0x10c_u32.into()).unwrap();
+            for _ in 0..500 {
+                if std::fs::read_to_string(&watched).is_ok_and(|l| !l.is_empty()) { break }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(logged, "/x:499:\n");
+    }
+
+    #[test]
+    fn a_body_unlike_its_declared_length_is_a_bad_request() {
+        use std::io::{Read, Write};
+        let (upstream, _told) = crate::http::tests::listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let _ = s.read(&mut [0; 4096]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let dir = std::env::temp_dir().join(format!("twinx-h3-declared-{}", std::process::id()));
+        let statuses = Rc::new(RefCell::new(Vec::new()));
+        let seen = statuses.clone();
+        over_quic(configured(&dir, &format!("location / {{ proxy_pass http://{upstream}; }}")), |conn| async move {
+            for (length, body) in [("5", "TEST"), ("3", "TEST"), ("4", "TEST")] {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                let mut out = head("/", &[("content-length", length)]);
+                frame(&mut out, DATA, body.as_bytes());
+                send.write_all(&out).await.unwrap();
+                send.finish().unwrap();
+                seen.borrow_mut().push(status(&mut recv).await);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(*statuses.borrow(), [Some("400".to_string()), Some("400".to_string()), Some("200".to_string())]);
+    }
+
+    #[test]
+    fn a_body_left_unread_after_the_answer_is_stopped_and_cancelled() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-unread-{}", std::process::id()));
+        let got = Rc::new(RefCell::new(None));
+        let seen = got.clone();
+        over_quic(configured(&dir, "location / { return 200 ok; }"), |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let mut out = head("/", &[]);
+            frame(&mut out, DATA, b"more");
+            send.write_all(&out).await.unwrap();
+            let answered = status(&mut recv).await;
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), send.stopped()).await.ok().and_then(|s| s.ok().flatten()).map(u64::from);
+            let mut cancelled = Vec::new();
+            while cancelled.len() < 2 {
+                let Ok(Ok(mut uni)) = tokio::time::timeout(std::time::Duration::from_secs(5), conn.accept_uni()).await else { break };
+                let mut kind = [0];
+                if uni.read_exact(&mut kind).await.is_ok() && kind[0] == DECODER {
+                    cancelled.resize(2, 0);
+                    let _ = uni.read_exact(&mut cancelled[1..]).await;
+                    cancelled[0] = kind[0];
+                }
+            }
+            *seen.borrow_mut() = Some((answered, stopped, cancelled));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.borrow().clone(), Some((Some("200".to_string()), Some(u64::from(NO_ERROR)), vec![DECODER, 0x40])));
+    }
 
     #[test]
     fn varints() {
@@ -325,20 +907,98 @@ mod tests {
         assert_eq!(read_varint(&[0x40], &mut 0), None);
     }
 
+    fn decode(table: &Table, block: &[u8]) -> Result<Fields, u32> {
+        let (_, base, at) = table.prefix(block)?;
+        table.fields(block, at, base, 8192)
+    }
+
+    fn texts(fields: &Fields) -> Vec<String> {
+        fields.iter().map(|(n, v)| format!("{}: {}", String::from_utf8_lossy(n), String::from_utf8_lossy(v))).collect()
+    }
+
     #[test]
     fn field_sections() {
+        let table = Table::default();
         let block = [&[0x00, 0x00, 0xd1, 0xd7, 0x51, 0x02, b'/', b'a', 0x50, 0x01, b'h'][..], &[0x23, b'x', b'-', b'a', 0x01, b'b'], &[0x2f, 0x05, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff, 0x01, b'1']].concat();
-        let fields = decode(&block).unwrap();
-        let text: Vec<String> = fields.iter().map(|(n, v)| format!("{}: {}", String::from_utf8_lossy(n), String::from_utf8_lossy(v))).collect();
-        assert_eq!(text, [":method: GET", ":scheme: https", ":path: /a", ":authority: h", "x-a: b", "www.example.com: 1"]);
-        assert!(decode(&[0x01, 0x00]).is_err());
-        assert!(decode(&[0x00, 0x00, 0xff, 0x7f]).is_err());
-        assert!(decode(&[0x00, 0x00, 0x10]).is_err());
-        assert!(decode(&[0x00, 0x00, 0x51, 0x05, b'/']).is_err());
+        let fields = decode(&table, &block).unwrap();
+        assert_eq!(texts(&fields), [":method: GET", ":scheme: https", ":path: /a", ":authority: h", "x-a: b", "www.example.com: 1"]);
+        assert!(decode(&table, &[0x01, 0x00]).is_err());
+        assert!(decode(&table, &[0x00, 0x00, 0xff, 0x7f]).is_err());
+        assert!(decode(&table, &[0x00, 0x00, 0x10]).is_err());
+        assert!(decode(&table, &[0x00, 0x00, 0x51, 0x05, b'/']).is_err());
+        assert_eq!(table.fields(&[0x23, b'x', b'-', b'a', 0x01, b'b'], 0, 0, 2).unwrap_err(), EXCESSIVE_LOAD);
         let answer = encode(103, &[(b"Link", b"</a>")]);
-        assert_eq!(decode(&answer).unwrap(), [(b":status".to_vec(), b"103".to_vec()), (b"link".to_vec(), b"</a>".to_vec())]);
+        assert_eq!(decode(&table, &answer).unwrap(), [(b":status".to_vec(), b"103".to_vec()), (b"link".to_vec(), b"</a>".to_vec())]);
         let long = encode(200, &[(b"x-a-long-name", &[b'v'; 200])]);
-        assert_eq!(decode(&long).unwrap()[1], (b"x-a-long-name".to_vec(), vec![b'v'; 200]));
+        assert_eq!(decode(&table, &long).unwrap()[1], (b"x-a-long-name".to_vec(), vec![b'v'; 200]));
+        let rare = encode(200, &[(b"X-A", b"{{{{{")]);
+        assert!(rare.ends_with(b"\x05{{{{{"));
+        let mut huffman = Vec::new();
+        literal(&mut huffman, b"x-a", b"aaaaa");
+        assert_eq!(huffman, [0x23, b'x', b'-', b'a', 0x84, 0x18, 0xc6, 0x31, 0xff]);
+    }
+
+    fn instruct(table: &mut Table, bytes: &[u8]) -> Result<usize, u32> {
+        let mut at = 0;
+        while at < bytes.len() {
+            let mut used = 0;
+            match table.instruction(&bytes[at..], &mut used, 512) {
+                Ok(()) => at += used,
+                Err(Short::More) => break,
+                Err(Short::Bad(code)) => return Err(code),
+            }
+        }
+        Ok(at)
+    }
+
+    #[test]
+    fn encoder_instructions() {
+        let mut table = Table::default();
+        assert_eq!(instruct(&mut table, &[0x3f, 0xe1, 0x1f]), Ok(3));
+        assert_eq!(table.capacity, 4096);
+        assert_eq!(instruct(&mut table, &[0x3f, 0xe2, 0x1f]), Err(ENCODER_STREAM_ERROR));
+        assert_eq!(instruct(&mut table, &[0x43, b'x', b'-', b'a', 0x01]), Ok(0));
+        assert_eq!(instruct(&mut table, &[0x43, b'x', b'-', b'a', 0x01, b'b', 0xc1, 0x02, b'/', b'q', 0x81, 0x01, b'c', 0x01]), Ok(14));
+        assert_eq!((table.inserted(), table.size), (4, 36 + 39 + 36 + 39));
+        assert_eq!(table.get(3), Some(&(b":path".to_vec(), b"/q".to_vec())));
+        assert_eq!(table.get(2), Some(&(b"x-a".to_vec(), b"c".to_vec())));
+        assert_eq!(instruct(&mut table, &[0x05]), Err(ENCODER_STREAM_ERROR));
+        assert_eq!(instruct(&mut table, &[0x20 | 31, 30]), Ok(2));
+        assert_eq!((table.dropped, table.entries.len(), table.size), (3, 1, 39));
+        assert_eq!(instruct(&mut table, &[0x01]), Err(ENCODER_STREAM_ERROR));
+        assert_eq!(instruct(&mut table, &[0x00]), Ok(1));
+        assert_eq!((table.dropped, table.get(4)), (4, Some(&(b":path".to_vec(), b"/q".to_vec()))));
+        assert_eq!(instruct(&mut table, &[0x5f, 0xe2, 0x03]), Err(EXCESSIVE_LOAD));
+        assert_eq!(instruct(&mut table, &[&[0x41, b'n', 0x1e][..], &[b'v'; 30]].concat()), Err(ENCODER_STREAM_ERROR));
+        assert_eq!(instruct(&mut table, &[0x41, b'n', 0x1e, b'v']), Ok(0));
+    }
+
+    #[test]
+    fn dynamic_references() {
+        let mut table = Table::default();
+        instruct(&mut table, &[0x3f, 0xe1, 0x1f, 0x43, b'x', b'-', b'a', 0x01, b'b', 0x43, b'x', b'-', b'b', 0x01, b'c']).unwrap();
+        assert_eq!(table.required(3), Some(2));
+        assert_eq!(table.required(0), Some(0));
+        assert_eq!(table.required(1), None);
+        assert_eq!(table.required(257), None);
+        assert_eq!(texts(&decode(&table, &[0x03, 0x00, 0x80, 0x81]).unwrap()), ["x-b: c", "x-a: b"]);
+        assert_eq!(texts(&decode(&table, &[0x03, 0x81, 0x11, 0x00, 0x01, b'd']).unwrap()), ["x-b: c", "x-a: d"]);
+        assert_eq!(texts(&decode(&table, &[0x03, 0x00, 0x41, 0x01, b'e']).unwrap()), ["x-a: e"]);
+        assert_eq!(decode(&table, &[0x03, 0x00, 0x82]), Err(DECOMPRESSION_FAILED));
+        assert_eq!(decode(&table, &[0x03, 0x82]), Err(DECOMPRESSION_FAILED));
+        assert_eq!(table.prefix(&[0x05, 0x00]), Ok((4, 4, 2)));
+        table.evict(34);
+        assert_eq!(decode(&table, &[0x03, 0x00, 0x81]), Err(DECOMPRESSION_FAILED));
+    }
+
+    #[test]
+    fn last_requests() {
+        let second = std::time::Duration::from_secs(1);
+        assert!(!closing(0, 2, second / 2, second));
+        assert!(closing(1, 2, second / 2, second));
+        assert!(closing(0, 1000, second * 2, second));
+        assert_eq!(goaway(2), [0x07, 0x01, 0x08]);
+        assert_eq!(goaway(0), [0x07, 0x01, 0x00]);
     }
 
     #[test]

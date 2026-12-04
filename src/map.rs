@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::config::Directive;
 use crate::vars::{Request, Sent, Template};
 
-pub struct Map {
-    source: Template,
-    volatile: bool,
+pub struct Map<T = Template> {
+    pub source: T,
+    pub volatile: bool,
     hostnames: bool,
-    default: Option<Template>,
-    exact: Vec<(String, Template)>,
-    heads: Vec<(String, bool, Template)>,
-    tails: Vec<(String, Template)>,
-    regexes: Vec<(regex::Regex, Template)>,
+    default: Option<T>,
+    exact: Vec<(String, T)>,
+    heads: Vec<(String, bool, T)>,
+    tails: Vec<(String, T)>,
+    regexes: Vec<(regex::Regex, T)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,20 +38,20 @@ pub fn declare(block: &[Directive]) -> Result<(), String> {
         slots.push(slot);
     }
     for (d, slot) in maps.into_iter().zip(slots) {
-        let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default())?);
+        let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &Template::parse)?);
     }
     Ok(())
 }
 
-fn parse(source: &str, block: &[Directive]) -> Result<Map, String> {
-    let source = Template::parse(source)?;
+pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Result<T, String>) -> Result<Map<T>, String> {
+    let source = template(source)?;
     let hostnames = block.iter().any(|d| d.name == "hostnames" && d.args.is_empty());
     let mut map = Map { source, volatile: false, hostnames, default: None, exact: Vec::new(), heads: Vec::new(), tails: Vec::new(), regexes: Vec::new() };
     for d in block {
         let at = &d.at;
         if d.args.is_empty() && matches!(d.name.as_str(), "hostnames" | "volatile") { map.volatile |= d.name == "volatile"; continue }
         if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the map parameters in {at}")) }
-        let value = Template::parse(&d.args[0]).map_err(|e| format!("{e} in {at}"))?;
+        let value = template(&d.args[0]).map_err(|e| format!("{e} in {at}"))?;
         let key = d.name.strip_prefix('\\').unwrap_or(&d.name);
         if d.name == "default" { map.default.get_or_insert(value); continue }
         if let Some(re) = key.strip_prefix('~') {
@@ -92,15 +92,26 @@ impl Map {
         if !self.volatile { r.shared.geo.lock().unwrap().push((key, value.clone())) }
         value
     }
+}
 
-    fn find(&self, key: &str) -> Option<&Template> {
+impl<T> Map<T> {
+    pub fn find(&self, key: &str) -> Option<&T> {
+        self.lookup(key).map(|found| found.0)
+    }
+
+    pub fn lookup(&self, key: &str) -> Option<(&T, Vec<(String, String)>)> {
         let low = key.to_ascii_lowercase();
         let name = if self.hostnames { low.strip_suffix('.').unwrap_or(&low) } else { &low };
         let exact = self.exact.iter().find(|e| e.0 == name).map(|e| &e.1);
         let head = || self.heads.iter().filter(|h| name.strip_suffix(h.0.as_str()).is_some_and(|rest| rest.ends_with('.') || h.1 && rest.is_empty())).max_by_key(|h| h.0.len()).map(|h| &h.2);
         let tail = || self.tails.iter().filter(|t| name.len() > t.0.len() && name.starts_with(t.0.as_str())).max_by_key(|t| t.0.len()).map(|t| &t.1);
-        let regex = || self.regexes.iter().find(|e| e.0.is_match(key)).map(|e| &e.1);
-        exact.or_else(head).or_else(tail).or_else(regex).or(self.default.as_ref())
+        let regex = || self.regexes.iter().find_map(|e| {
+            let caps = e.0.captures(key)?;
+            let text = |i: usize| caps.get(i).map_or("", |m| m.as_str()).to_string();
+            let named = e.0.capture_names().enumerate().filter_map(|(i, n)| Some((n?.to_ascii_lowercase(), text(i))));
+            Some((&e.1, (0..caps.len()).map(|i| (i.to_string(), text(i))).chain(named).collect()))
+        });
+        exact.or_else(head).or_else(tail).map(|v| (v, Vec::new())).or_else(regex).or_else(|| self.default.as_ref().map(|v| (v, Vec::new())))
     }
 }
 
@@ -127,6 +138,16 @@ mod tests {
         assert_eq!(got, ["0", "bar", "re", "0", "ci", "d", ":v", ""]);
         let got = ["example.com.", "EXAMPLE.org", "x.example.com", "dot.example.com", "x.dot.example.com", "y.a.example.com", "a.example.com", "example."].map(|a| get("map_b", a));
         assert_eq!(got, ["e", "tail", "head", "dot", "dot", "longer", "head", ""]);
+    }
+
+    #[test]
+    fn a_regex_gives_its_captures_by_number_and_name() {
+        let block = crate::config::parse("x exact; ~^(a)(?P<Rest>.*)$ re; default d;", std::path::Path::new("t")).unwrap();
+        let map = parse("$k", &block, &|v: &str| Ok(v.to_string())).unwrap();
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(n, c)| (n.to_string(), c.to_string())).collect::<Vec<_>>();
+        assert_eq!(map.lookup("abc"), Some((&"re".to_string(), pairs(&[("0", "abc"), ("1", "a"), ("2", "bc"), ("rest", "bc")]))));
+        assert_eq!(map.lookup("x"), Some((&"exact".to_string(), Vec::new())));
+        assert_eq!(map.lookup("z"), Some((&"d".to_string(), Vec::new())));
     }
 
     #[test]

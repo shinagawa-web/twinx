@@ -19,6 +19,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 x509-parser = { version = "0.18.1", features = ["verify"] }
 pwhash = "1"
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
+quinn-proto = { version = "0.11", default-features = false }
+
+# quinn-proto with a patch so that twinx never starts a QUIC key update on its own
+# before the confidentiality limit (#880); see vendor/quinn-proto/PATCH.md.
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }
 
 [profile.release]
 # One unit: the functions a request goes through are inlined across modules.

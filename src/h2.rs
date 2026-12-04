@@ -120,13 +120,17 @@ fn symbols() -> &'static [(u32, u32, u32, Vec<u8>)] {
 }
 
 fn write_string(out: &mut Vec<u8>, s: &[u8], lower: bool) {
+    write_prefixed(out, s, lower, (0, 0x80, 7));
+}
+
+pub(crate) fn write_prefixed(out: &mut Vec<u8>, s: &[u8], lower: bool, (first, huffman, bits): (u8, u8, u8)) {
     let octet = |c: u8| if lower { c.to_ascii_lowercase() } else { c };
     let len = s.iter().map(|&c| usize::from(HUFFMAN[usize::from(octet(c))].1)).sum::<usize>().div_ceil(8);
     if len >= s.len() {
-        write_integer(out, 0, 7, s.len());
+        write_integer(out, first, bits, s.len());
         return out.extend(s.iter().map(|&c| octet(c)));
     }
-    write_integer(out, 0x80, 7, len);
+    write_integer(out, first | huffman, bits, len);
     let (mut acc, mut bits) = (0u64, 0);
     for &c in s {
         let (code, len) = HUFFMAN[usize::from(octet(c))];
@@ -722,7 +726,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             };
             let (tx, config, addrs, number) = (tx.clone(), config.clone(), addrs.clone(), s.exchange);
             let told = tx.clone();
-            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); })), held: s.held.clone() };
+            let origin = Origin { connected: c.started, number: s.number, made, length: s.block, reading: Some(Box::new(move |r, timeout, chunk, at_once| { let _ = told.send((sid, number, Told::Reading(r, timeout, chunk, at_once))); })), held: s.held.clone(), refuse: None };
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };

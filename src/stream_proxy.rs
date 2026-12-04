@@ -1,13 +1,17 @@
+use std::cell::{Cell, RefCell};
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::vars::Escape;
+
 const BUFFER: usize = 16384;
 
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port"];
+pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -15,27 +19,117 @@ pub enum Piece {
     Var(String),
 }
 
+#[derive(Default)]
+pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>);
+
+impl std::fmt::Debug for Maps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|m| &m.0).chain(self.1.iter().map(|g| &g.0))).finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum Target {
+    File(Arc<crate::log::Log>),
+    Path(Vec<Piece>),
+}
+
+#[derive(Debug)]
+pub struct Format {
+    pub line: Vec<Piece>,
+    pub escape: Escape,
+}
+
+#[derive(Debug)]
+pub struct AccessLog {
+    pub target: Target,
+    pub format: Arc<Format>,
+    pub condition: Option<Vec<Piece>>,
+    pub gzip: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Peer {
+    pub addr: SocketAddr,
+    pub weight: u64,
+    pub down: bool,
+    pub backup: bool,
+}
+
+#[derive(Debug)]
+pub struct Group {
+    pub name: String,
+    pub peers: Vec<Peer>,
+    current: std::sync::Mutex<Vec<i64>>,
+}
+
+impl Group {
+    pub fn new(name: String, peers: Vec<Peer>) -> Group {
+        let current = std::sync::Mutex::new(vec![0; peers.len()]);
+        Group { name, peers, current }
+    }
+
+    fn pick(&self, tried: &[usize]) -> Option<usize> {
+        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i)).collect::<Vec<_>>();
+        let primary = usable(false);
+        let live = if primary.is_empty() { usable(true) } else { primary };
+        let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
+        live.iter().for_each(|&i| current[i] += weight(i));
+        let best = *live.iter().rev().max_by_key(|&&i| current[i])?;
+        current[best] -= live.iter().map(|&i| weight(i)).sum::<i64>();
+        Some(best)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Server {
     pub listen: Vec<SocketAddr>,
     pub proxy_protocol_listen: Vec<SocketAddr>,
     pub pass: Option<SocketAddr>,
+    pub group: Option<Arc<Group>>,
+    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
     pub ret: Option<Vec<Piece>>,
     pub real_ip_from: Vec<crate::geo::Net>,
     pub proxy_protocol: bool,
     pub connect_timeout: Duration,
     pub timeout: Duration,
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
+    pub maps: Arc<Maps>,
+    pub logs: Vec<Arc<AccessLog>>,
+    pub download_rate: Vec<Piece>,
+    pub upload_rate: Vec<Piece>,
+    pub conn_limits: Vec<crate::limit::ConnLimit<Vec<Piece>>>,
+    pub conn_dry_run: bool,
+    pub conn_log_level: usize,
+    pub names: Vec<String>,
+    pub ssl_listen: Vec<SocketAddr>,
+    pub certificates: Vec<std::path::PathBuf>,
+    pub keys: Vec<std::path::PathBuf>,
+    pub tls: Option<Arc<crate::tls::ServerTls>>,
+    pub preread: bool,
+    pub pass_to: Option<Vec<Piece>>,
+    pub bind: Option<(Vec<Piece>, bool)>,
+    pub pass_var: Option<Vec<Piece>>,
+    pub groups: Arc<Vec<Arc<Group>>>,
+    pub half_close: bool,
+    pub next_upstream: bool,
+    pub next_upstream_tries: usize,
+    pub next_upstream_timeout: Duration,
+    pub proxy_ssl: Option<Arc<rustls::ClientConfig>>,
+    pub proxy_ssl_reuse: bool,
+    pub proxy_ssl_files: (Option<std::path::PathBuf>, Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+    pub sessions: crate::tls::Sessions,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), sessions: crate::tls::Sessions::default() }
     }
 }
 
 /// The pieces of a value with variables, or the name of the first variable twinx does not provide.
-pub fn template(value: &str) -> Result<Vec<Piece>, String> {
+pub fn template_with(value: &str, maps: &[String]) -> Result<Vec<Piece>, String> {
     let (mut pieces, mut rest) = (Vec::new(), value);
     while let Some(i) = rest.find('$') {
         if i > 0 { pieces.push(Piece::Text(rest[..i].into())) }
@@ -43,12 +137,13 @@ pub fn template(value: &str) -> Result<Vec<Piece>, String> {
         let (name, next) = match after.strip_prefix('{') {
             Some(inner) => match inner.find('}') { Some(j) => (&inner[..j], &inner[j + 1..]), None => (inner, "") },
             None => {
-                let j = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+                let j = if after.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len()) };
                 (&after[..j], &after[j..])
             }
         };
         let lower = name.to_ascii_lowercase();
-        if !VARIABLES.contains(&lower.as_str()) { return Err(lower) }
+        let capture = !lower.is_empty() && lower.bytes().all(|c| c.is_ascii_digit());
+        if !capture && !VARIABLES.contains(&lower.as_str()) && !maps.contains(&lower) && !lower.starts_with("proxy_protocol_tlv_") { return Err(lower) }
         pieces.push(Piece::Var(lower));
         rest = next;
     }
@@ -56,21 +151,70 @@ pub fn template(value: &str) -> Result<Vec<Piece>, String> {
     Ok(pieces)
 }
 
-struct Session {
+#[derive(Default)]
+struct Upstream {
+    addr: Option<SocketAddr>,
+    connect: Option<Duration>,
+    first_byte: Option<Duration>,
+    session: Option<Duration>,
+}
+
+#[derive(Default)]
+pub struct Traffic {
+    pub received: Cell<u64>,
+    pub sent: Cell<u64>,
+    pub upstream_sent: Cell<u64>,
+    pub upstream_received: Cell<u64>,
+    pub first_byte: Cell<Option<Instant>>,
+}
+
+struct Session<'a> {
     remote: SocketAddr,
     peer: SocketAddr,
     local: SocketAddr,
     proxied: Option<crate::proxy_protocol::Proxied>,
+    number: u64,
+    start: Instant,
+    maps: &'a Maps,
+    traffic: Traffic,
+    upstream: RefCell<Upstream>,
+    evaluating: RefCell<Vec<String>>,
+    listen: SocketAddr,
+    upstream_name: RefCell<Option<String>>,
+    conn_status: Cell<Option<&'static str>>,
+    captures: RefCell<Vec<(String, Vec<u8>)>>,
+    status: Cell<u16>,
+    ssl_reused: Cell<bool>,
 }
 
-impl Session {
-    fn value(&self, name: &str) -> Vec<u8> {
+fn seconds(d: Duration) -> String {
+    format!("{}.{:03}", d.as_secs(), d.subsec_millis())
+}
+
+impl Session<'_> {
+    fn error(&self, logs: &[(Arc<crate::log::Log>, usize)], level: usize, text: &str, context: bool) {
+        if !logs.iter().any(|l| l.1 <= level) { return }
+        let mut line = format!("{} [{}] {}#0: *{} {text}", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), crate::conf::LEVELS[level], std::process::id(), self.number);
+        if context {
+            line += &format!(", client: {}, server: {}", crate::unix::ip(&self.remote), crate::unix::show(&self.listen));
+            if let Some(name) = &*self.upstream_name.borrow() {
+                let t = &self.traffic;
+                line += &format!(", upstream: \"{name}\", bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
+            }
+        }
+        line.push('\n');
+        logs.iter().filter(|l| l.1 <= level).for_each(|l| drop(l.0.write_all(line.as_bytes())));
+    }
+
+    fn value(&self, name: &str, now: &crate::vars::Now) -> Option<Vec<u8>> {
         let port = |a: &SocketAddr| if a.port() == 0 { String::new() } else { a.port().to_string() };
         let pp = self.proxied.as_ref();
-        match name {
+        let up = self.upstream.borrow();
+        Some(match name {
             "remote_addr" => crate::unix::ip(&self.remote),
             "remote_port" => port(&self.remote),
-            "binary_remote_addr" => return match self.remote.ip() { _ if crate::unix::is(&self.remote) => Vec::new(), IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() },
+            "status" => format!("{:03}", self.status.get()),
+            "binary_remote_addr" => return Some(match self.remote.ip() { _ if crate::unix::is(&self.remote) => Vec::new(), IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
             "server_addr" => crate::unix::ip(&self.local),
             "server_port" => port(&self.local),
             "proxy_protocol_addr" => pp.and_then(|p| p.src).map(|a| a.ip().to_string()).unwrap_or_default(),
@@ -79,43 +223,391 @@ impl Session {
             "proxy_protocol_server_port" => pp.and_then(|p| p.dst).map(|a| a.port().to_string()).unwrap_or_default(),
             "realip_remote_addr" => crate::unix::ip(&self.peer),
             "realip_remote_port" => port(&self.peer),
-            _ => String::new(),
-        }.into_bytes()
+            "connection" => self.number.to_string(),
+            "nginx_version" => env!("CARGO_PKG_VERSION").to_string(),
+            "hostname" => crate::vars::hostname().to_string(),
+            "pid" => std::process::id().to_string(),
+            "msec" => { let t = now.get(); format!("{}.{:03}", t.timestamp(), t.timestamp_subsec_millis()) }
+            "time_local" => return Some(now.text(false)),
+            "time_iso8601" => return Some(now.text(true)),
+            "bytes_received" => self.traffic.received.get().to_string(),
+            "bytes_sent" => self.traffic.sent.get().to_string(),
+            "session_time" => seconds(self.start.elapsed()),
+            "upstream_addr" => crate::unix::show(&up.addr?),
+            "upstream_bytes_sent" => { up.addr?; self.traffic.upstream_sent.get().to_string() }
+            "upstream_bytes_received" => { up.addr?; self.traffic.upstream_received.get().to_string() }
+            "upstream_connect_time" => { up.addr?; up.connect.map_or_else(|| "-".into(), seconds) }
+            "upstream_first_byte_time" => { up.addr?; up.first_byte.map_or_else(|| "-".into(), seconds) }
+            "upstream_session_time" => { up.addr?; seconds(up.session?) }
+            "limit_conn_status" => self.conn_status.get()?.to_string(),
+            "ssl_session_reused" => if self.ssl_reused.get() { "r" } else { "." }.to_string(),
+            _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
+            _ => {
+                drop(up);
+                let map = self.maps.0.iter().rev().find(|m| m.0 == name).map(|m| &m.1);
+                let geo = self.maps.1.iter().rev().find(|g| g.0 == name);
+                if map.is_none() && geo.is_none() { return self.captures.borrow().iter().rev().find(|c| c.0 == name).map(|c| c.1.clone()) }
+                if self.evaluating.borrow().iter().any(|n| n == name) { return None }
+                self.evaluating.borrow_mut().push(name.to_string());
+                let value = match (map, geo) {
+                    (Some(map), _) => {
+                        let key = self.eval(&map.source, now);
+                        match map.lookup(&String::from_utf8_lossy(&key)) {
+                            Some((v, captures)) => {
+                                if !captures.is_empty() { *self.captures.borrow_mut() = captures.into_iter().map(|(n, c)| (n, c.into_bytes())).collect() }
+                                self.eval(v, now)
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    (None, Some((_, source, geo))) => geo.lookup(self.geo_addr(source.as_deref(), now)).into_bytes(),
+                    (None, None) => Vec::new(),
+                };
+                self.evaluating.borrow_mut().retain(|n| n != name);
+                return Some(value)
+            }
+        }.into_bytes())
     }
 
-    fn eval(&self, pieces: &[Piece]) -> Vec<u8> {
-        pieces.iter().flat_map(|p| match p { Piece::Text(t) => t.as_bytes().to_vec(), Piece::Var(v) => self.value(v) }).collect()
+    fn geo_addr(&self, source: Option<&[Piece]>, now: &crate::vars::Now) -> u128 {
+        match source {
+            Some(source) => crate::geo::addr(&String::from_utf8_lossy(&self.eval(source, now))),
+            None if crate::unix::is(&self.remote) => crate::geo::addr(""),
+            None => crate::geo::mapped(self.remote.ip()),
+        }
+    }
+
+    fn eval(&self, pieces: &[Piece], now: &crate::vars::Now) -> Vec<u8> {
+        pieces.iter().flat_map(|p| match p { Piece::Text(t) => t.as_bytes().to_vec(), Piece::Var(v) => self.value(v, now).unwrap_or_default() }).collect()
+    }
+
+    fn line(&self, format: &Format, now: &crate::vars::Now) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in &format.line {
+            let value = match p { Piece::Text(t) => { out.extend_from_slice(t.as_bytes()); continue } Piece::Var(v) => self.value(v, now) };
+            match (value, format.escape) {
+                (None, Escape::Default) => out.push(b'-'),
+                (None, _) => {}
+                (Some(v), Escape::Default) => v.iter().for_each(|&b| crate::vars::escape_default(b, &mut out)),
+                (Some(v), Escape::Json) => v.iter().for_each(|&b| crate::vars::escape_json(b, &mut out)),
+                (Some(v), Escape::None) => out.extend(v),
+            }
+        }
+        out.push(b'\n');
+        out
+    }
+
+    fn log(&self, logs: &[Arc<AccessLog>]) {
+        let now = crate::vars::Now::default();
+        for log in logs {
+            let skip = log.condition.as_ref().map(|c| self.eval(c, &now)).is_some_and(|c| c.is_empty() || c == b"0");
+            if skip { continue }
+            let mut line = self.line(&log.format, &now);
+            if let Some(level) = log.gzip {
+                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
+                line = gz.write_all(&line).and_then(|()| gz.finish()).unwrap_or_default();
+            }
+            match &log.target {
+                Target::File(file) => drop(file.write_all(&line)),
+                Target::Path(path) => {
+                    let path = std::path::PathBuf::from(String::from_utf8_lossy(&self.eval(path, &now)).into_owned());
+                    drop(std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(&line)));
+                }
+            }
+        }
     }
 }
 
-pub async fn serve(server: Arc<Server>, mut client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
-    let mut session = Session { remote: peer, peer, local, proxied: None };
+pub fn pass_addr(value: &str) -> Option<SocketAddr> {
+    use std::net::ToSocketAddrs;
+    if let Some(path) = value.strip_prefix("unix:") { return Some(crate::unix::addr(std::path::Path::new(path))) }
+    value.to_socket_addrs().ok()?.next()
+}
+
+fn named<'a>(servers: &'a [Arc<Server>], name: &str) -> Option<&'a Arc<Server>> {
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let rank = |n: &str| -> Option<(u8, std::cmp::Reverse<usize>)> {
+        if n == name { return Some((0, std::cmp::Reverse(0))) }
+        if let Some(suffix) = n.strip_prefix('*').or_else(|| n.starts_with('.').then_some(n)) {
+            let whole = n.starts_with('.') && name == n[1..];
+            return (whole || name.len() > suffix.len() && name.ends_with(suffix)).then_some((1, std::cmp::Reverse(suffix.len())))
+        }
+        let prefix = n.strip_suffix('*')?;
+        (name.len() > prefix.len() && name.starts_with(prefix)).then_some((2, std::cmp::Reverse(prefix.len())))
+    };
+    servers.iter().flat_map(|s| s.names.iter().filter_map(move |n| Some((rank(n)?, s)))).min_by_key(|(r, _)| *r).map(|(_, s)| s)
+}
+
+#[cfg(test)]
+pub async fn serve(server: Arc<Server>, client: TcpStream, addrs: (SocketAddr, SocketAddr, SocketAddr)) {
+    serve_with(vec![server], None, client, addrs).await
+}
+
+pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs: (SocketAddr, SocketAddr, SocketAddr)) {
+    let servers = config.stream.iter().filter(|s| s.listen.contains(&addrs.0)).cloned().collect();
+    serve_with(servers, Some(config), client, addrs).await
+}
+
+async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
+    let Some(first) = servers.first() else { return };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false) };
+    session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
+    let mut server = first.clone();
+    let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
+    if let End::Pass(to) = end && let (Some(stream), Some(config)) = (client.take(), config) {
+        let number = session.number;
+        drop(session);
+        Box::pin(crate::http::handed(config, stream, to, (local, peer, number))).await;
+        return
+    }
+    session.log(&server.logs);
+    if let End::Up(mut up) = end { let _ = up.shutdown().await; }
+    if let Some(mut client) = client { let _ = client.shutdown().await; }
+}
+
+enum End {
+    Up(Up),
+    Pass(SocketAddr),
+    Done,
+}
+
+enum Up {
+    Tcp(TcpStream),
+    Unix(tokio::net::UnixStream),
+    Tls(Box<crate::stream::Stream>),
+}
+
+impl Up {
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        match self { Up::Tcp(s) => s.shutdown().await, Up::Unix(s) => s.shutdown().await, Up::Tls(s) => s.shutdown().await }
+    }
+}
+
+const PREREAD_TIMEOUT: Duration = Duration::from_secs(30);
+const PREREAD_BUFFER: usize = 16384;
+
+async fn preread(client: &mut crate::stream::Stream) -> (Vec<u8>, Option<String>) {
+    let deadline = Instant::now() + PREREAD_TIMEOUT;
+    let mut buf = Vec::new();
+    loop {
+        let more = match &mut *client {
+            crate::stream::Stream::Tcp(tcp) => {
+                let mut peeked = vec![0; PREREAD_BUFFER];
+                let before = buf.len();
+                let n = loop {
+                    match tokio::time::timeout_at(deadline.into(), tcp.peek(&mut peeked)).await {
+                        Ok(Ok(n)) if n > before || n == 0 => break n,
+                        Ok(Ok(_)) => tokio::time::sleep(Duration::from_millis(5)).await,
+                        _ => break 0,
+                    }
+                };
+                peeked.truncate(n);
+                let more = n > before;
+                buf = peeked;
+                if let Some(found) = crate::tls::preread(&buf) { return (Vec::new(), found) }
+                more
+            }
+            other => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                crate::stream::read_more_within(other, &mut buf, PREREAD_BUFFER, left).await > 0
+            }
+        };
+        let read = if matches!(*client, crate::stream::Stream::Tcp(_)) { Vec::new() } else { buf.clone() };
+        if let Some(found) = crate::tls::preread(&buf) { return (read, found) }
+        if !more || buf.len() >= PREREAD_BUFFER { return (read, None) }
+    }
+}
+
+async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Config>, server: &mut Arc<Server>, mut tcp: TcpStream, addr: SocketAddr, session: &mut Session<'_>) -> (Option<crate::stream::Stream>, End) {
     if server.proxy_protocol_listen.contains(&addr) {
-        let Ok(Ok(proxied)) = tokio::time::timeout(Duration::from_secs(30), crate::proxy_protocol::read(&mut client)).await else { return };
-        let trusted = server.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(peer.ip())));
+        let Ok(Ok(proxied)) = tokio::time::timeout(Duration::from_secs(30), crate::proxy_protocol::read(&mut tcp)).await else { return (Some(crate::stream::Stream::Tcp(tcp)), End::Done) };
+        let trusted = server.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(session.peer.ip())));
         if let Some(src) = proxied.src.filter(|_| trusted) { session.remote = src }
         session.proxied = Some(proxied);
     }
-    if denied(&server.access, session.remote) { return }
-    if let Some(ret) = &server.ret {
-        let _ = client.write_all(&session.eval(ret)).await;
-        let _ = client.shutdown().await;
-        return
-    }
-    let Some(pass) = server.pass else { return };
-    let head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, local));
-    let _ = client.set_nodelay(true);
-    match crate::unix::path(&pass) {
-        Some(path) => {
-            let Ok(Ok(mut up)) = tokio::time::timeout(server.connect_timeout, tokio::net::UnixStream::connect(path)).await else { return };
-            if let Some(head) = head && up.write_all(&head).await.is_err() { return }
-            relay(client, up, server.timeout).await;
+    let _held = match crate::limit::hold_with(&server.conn_limits, |key| session.eval(key, &crate::vars::Now::default())) {
+        None => None,
+        Some(Ok(held)) => { session.conn_status.set(Some("PASSED")); Some(held) }
+        Some(Err(zone)) => {
+            let dry = if server.conn_dry_run { ", dry run," } else { "" };
+            session.error(&server.error_log, server.conn_log_level, &format!("limiting connections{dry} by zone \"{zone}\""), true);
+            if !server.conn_dry_run { session.conn_status.set(Some("REJECTED")); session.status.set(503); return (Some(crate::stream::Stream::Tcp(tcp)), End::Done) }
+            session.conn_status.set(Some("REJECTED_DRY_RUN"));
+            None
         }
-        None => {
-            let Ok(Ok(mut up)) = tokio::time::timeout(server.connect_timeout, TcpStream::connect(pass)).await else { return };
-            let _ = up.set_nodelay(true);
-            if let Some(head) = head && up.write_all(&head).await.is_err() { return }
-            relay(client, up, server.timeout).await;
+    };
+    if denied(&server.access, session.remote) {
+        session.error(&server.error_log, ERROR, "access forbidden by rule", true);
+        session.status.set(403);
+        return (Some(crate::stream::Stream::Tcp(tcp)), End::Done)
+    }
+    let mut client = if server.ssl_listen.contains(&addr) {
+        let choose = |name: Option<&str>| {
+            let chosen = name.and_then(|n| named(servers, n)).unwrap_or(&servers[0]);
+            let tls = chosen.tls.as_ref().or(servers[0].tls.as_ref())?;
+            Some((tls.config.clone(), chosen.clone()))
+        };
+        match crate::tls::accept_choosing(tcp, Duration::from_secs(60), choose).await {
+            Some((stream, chosen)) => {
+                if let crate::stream::Stream::Server(s) = &stream { session.ssl_reused.set(s.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed)) }
+                *server = chosen;
+                stream
+            }
+            None => { session.status.set(400); return (None, End::Done) }
+        }
+    } else { crate::stream::Stream::Tcp(tcp) };
+    let mut read = Vec::new();
+    if server.preread {
+        let (got, name) = preread(&mut client).await;
+        read = got;
+        if let Some(chosen) = name.and_then(|n| named(servers, &n)) { *server = chosen.clone() }
+    }
+    let server = &**server;
+    if let Some(to) = &server.pass_to {
+        session.status.set(500);
+        if !read.is_empty() {
+            session.error(&server.error_log, ERROR, "cannot pass connection with preread data while passing connection to port", true);
+            return (Some(client), End::Done)
+        }
+        let value = String::from_utf8_lossy(&session.eval(to, &crate::vars::Now::default())).into_owned();
+        let Some(target) = pass_addr(&value) else {
+            session.error(&server.error_log, ERROR, &format!("invalid address \"{value}\" while passing connection to port"), true);
+            return (Some(client), End::Done)
+        };
+        let Some(listen) = config.and_then(|c| crate::http::listener(c, target)) else {
+            session.error(&server.error_log, ERROR, &format!("port not found for \"{value}\" while passing connection to port"), true);
+            return (Some(client), End::Done)
+        };
+        session.status.set(200);
+        return (Some(client), End::Pass(listen))
+    }
+    if let Some(ret) = &server.ret {
+        let text = session.eval(ret, &crate::vars::Now::default());
+        if crate::stream::write_all(&mut client, &text, None).await { session.traffic.sent.set(text.len() as u64) }
+        return (Some(client), End::Done)
+    }
+    let mut head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, session.local));
+    if let Some(tcp) = client.tcp() { let _ = tcp.set_nodelay(true); }
+    let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0);
+    let rates = (rate(&server.upload_rate), rate(&server.download_rate));
+    let Some((mut up, started)) = connect(server, session).await else { session.status.set(502); return (Some(client), End::Done) };
+    up = match (up, &server.proxy_ssl) {
+        (up, None) | (up @ (Up::Unix(_) | Up::Tls(_)), _) => up,
+        (Up::Tcp(mut s), Some(tls)) => {
+            if let Some(h) = head.take() && s.write_all(&h).await.is_err() { session.status.set(502); return (Some(client), End::Done) }
+            let ip = session.upstream.borrow().addr.map_or([127, 0, 0, 1].into(), |a| a.ip());
+        match crate::tls::connect(s, (ip, None), server.connect_timeout, tls).await {
+            Ok(s) => Up::Tls(Box::new(s)),
+            Err(e) => {
+                let text = match e.kind() {
+                    std::io::ErrorKind::WouldBlock => "upstream timed out (110: Connection timed out) while SSL handshaking to upstream".to_string(),
+                    std::io::ErrorKind::UnexpectedEof => "peer closed connection in SSL handshake while SSL handshaking to upstream".to_string(),
+                    _ if e.raw_os_error().is_some() => format!("peer closed connection in SSL handshake {} while SSL handshaking to upstream", crate::http::os_error(&e)),
+                    _ => format!("SSL_do_handshake() failed (SSL: {e}) while SSL handshaking to upstream"),
+                };
+                session.error(&server.error_log, ERROR, &text, true);
+                session.status.set(502);
+                return (Some(client), End::Done)
+            }
+        }
+        }
+    };
+    session.upstream.borrow_mut().connect = Some(started.elapsed());
+    let first = [head.unwrap_or_default(), read].concat();
+    let traffic = &session.traffic;
+    let upstream_ended = match &mut up {
+        Up::Tcp(s) => {
+            if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
+            pipe(&mut client, s, server.timeout, rates, traffic, server.half_close).await
+        }
+        Up::Unix(s) => {
+            if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
+            pipe(&mut client, s, server.timeout, rates, traffic, server.half_close).await
+        }
+        Up::Tls(s) => {
+            if !first.is_empty() && (s.write_all(&first).await.is_err() || s.flush().await.is_err()) { return (Some(client), End::Up(up)) }
+            pipe(&mut client, &mut **s, server.timeout, rates, traffic, server.half_close).await
+        }
+    };
+    let t = traffic;
+    let text = format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream_ended { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
+    session.error(&server.error_log, INFO, &text, false);
+    let mut u = session.upstream.borrow_mut();
+    u.first_byte = traffic.first_byte.get().map(|t| t - started);
+    u.session = Some(started.elapsed());
+    (Some(client), End::Up(up))
+}
+
+const INFO: usize = 1;
+const ERROR: usize = 4;
+
+async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)> {
+    let (group, pass) = match &server.pass_var {
+        None => (server.group.clone(), server.pass),
+        Some(pieces) => {
+            let value = String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned();
+            match server.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&value)) {
+                Some(group) => (Some(group.clone()), None),
+                None => match value.strip_prefix("unix:").map(|p| crate::unix::addr(std::path::Path::new(p))).or_else(|| value.parse().ok()) {
+                    Some(addr) => (None, Some(addr)),
+                    None => {
+                        let host = value.rsplit_once(':').map_or(value.as_str(), |h| h.0);
+                        session.error(&server.error_log, ERROR, &format!("no resolver defined to resolve {host}"), true);
+                        return None
+                    }
+                },
+            }
+        }
+    };
+    let mut tried = Vec::new();
+    let first = Instant::now();
+    loop {
+        if !tried.is_empty() && (!server.next_upstream || tried.len() == server.next_upstream_tries || (!server.next_upstream_timeout.is_zero() && first.elapsed() >= server.next_upstream_timeout)) { return None }
+        let addr = match &group {
+            Some(group) => match group.pick(&tried) {
+                Some(i) => { tried.push(i); group.peers[i].addr }
+                None => {
+                    if tried.is_empty() {
+                        *session.upstream_name.borrow_mut() = Some(group.name.clone());
+                        session.error(&server.error_log, ERROR, "no live upstreams while connecting to upstream", true);
+                    }
+                    return None
+                }
+            },
+            None if tried.is_empty() => { tried.push(0); pass? }
+            None => return None,
+        };
+        session.upstream.borrow_mut().addr = Some(addr);
+        *session.upstream_name.borrow_mut() = Some(crate::unix::show(&addr));
+        let started = Instant::now();
+        let bind = server.bind.as_ref().map(|(pieces, transparent)| (String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned(), *transparent)).filter(|(a, _)| !a.is_empty());
+        let socket = match bind.filter(|_| crate::unix::path(&addr).is_none()) {
+            None => None,
+            Some((a, transparent)) => match crate::conf::local_addr(&a).and_then(|local| crate::http::bound(&addr, (local, transparent))) {
+                Some(socket) => Some(socket),
+                None => { session.error(&server.error_log, ERROR, &format!("bind({a}) failed while connecting to upstream"), true); return None }
+            },
+        };
+        let tcp = async {
+            match socket {
+                Some(socket) => { socket.set_nonblocking(true)?; tokio::net::TcpSocket::from_std_stream(socket.into()).connect(addr).await }
+                None => TcpStream::connect(addr).await,
+            }
+        };
+        let up = match crate::unix::path(&addr) {
+            Some(path) if server.proxy_ssl.is_some() => tokio::time::timeout(server.connect_timeout, crate::http::unix(&path)).await.map(|r| r.map(Up::Tcp)),
+            Some(path) => tokio::time::timeout(server.connect_timeout, tokio::net::UnixStream::connect(path)).await.map(|r| r.map(Up::Unix)),
+            None => tokio::time::timeout(server.connect_timeout, tcp).await.map(|r| r.map(|s| { let _ = s.set_nodelay(true); Up::Tcp(s) })),
+        };
+        match up {
+            Ok(Ok(up)) => {
+                session.upstream.borrow_mut().connect = Some(started.elapsed());
+                let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) => "unix:".into() };
+                session.error(&server.error_log, INFO, &format!("proxy {local} connected to {}", crate::unix::show(&addr)), true);
+                return Some((up, started))
+            }
+            Ok(Err(e)) => session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true),
+            Err(_) => session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while connecting to upstream", true),
         }
     }
 }
@@ -125,24 +617,189 @@ fn denied(access: &[(Option<crate::geo::Net>, bool)], remote: SocketAddr) -> boo
     access.iter().find(|(net, _)| net.is_none_or(|n| n.holds(ip))).is_some_and(|(_, allow)| !*allow)
 }
 
-pub async fn relay(mut client: impl AsyncRead + AsyncWrite + Unpin, mut up: impl AsyncRead + AsyncWrite + Unpin, timeout: Duration) {
+struct Pace {
+    rate: u64,
+    start: u64,
+    done: u64,
+    ready: Option<tokio::time::Instant>,
+}
+
+fn wall_seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Pace {
+    fn new(rate: u64) -> Pace {
+        Pace { rate, start: wall_seconds(), done: 0, ready: None }
+    }
+
+    async fn allow(&mut self, want: usize) -> usize {
+        if self.rate == 0 { return want }
+        loop {
+            if let Some(at) = self.ready {
+                tokio::time::sleep_until(at).await;
+                self.ready = None;
+            }
+            let limit = i128::from(self.rate) * i128::from(wall_seconds() - self.start + 1) - i128::from(self.done);
+            if limit > 0 { return want.min(usize::try_from(limit).unwrap_or(usize::MAX)) }
+            let wait = u64::try_from(-limit * 1000 / i128::from(self.rate) + 1).unwrap_or(u64::MAX);
+            self.ready = Some(tokio::time::Instant::now() + Duration::from_millis(wait));
+        }
+    }
+
+    fn read(&mut self, n: usize) {
+        self.done += n as u64;
+        if self.rate == 0 { return }
+        let wait = n as u64 * 1000 / self.rate;
+        if wait > 0 { self.ready = Some(tokio::time::Instant::now() + Duration::from_millis(wait)) }
+    }
+}
+
+pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, half_close: bool) -> bool {
     let (mut a, mut b) = (vec![0u8; BUFFER], vec![0u8; BUFFER]);
+    let (mut upward, mut downward) = (Pace::new(upload), Pace::new(download));
+    let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
+    let (mut client_open, mut up_open) = (true, true);
     loop {
         let moved = tokio::time::timeout(timeout, async {
             tokio::select! {
-                r = client.read(&mut a) => match r { Ok(n @ 1..) => up.write_all(&a[..n]).await.is_ok(), _ => false },
-                r = up.read(&mut b) => match r { Ok(n @ 1..) => client.write_all(&b[..n]).await.is_ok(), _ => false },
+                r = async { let n = upward.allow(a.len()).await; client.read(&mut a[..n]).await }, if client_open => match r {
+                    Ok(n @ 1..) => {
+                        upward.read(n);
+                        add(&traffic.received, n);
+                        let ok = up.write_all(&a[..n]).await.is_ok();
+                        if ok { add(&traffic.upstream_sent, n) }
+                        if ok { None } else { Some(true) }
+                    }
+                    Ok(0) if half_close && up_open => { client_open = false; let _ = up.shutdown().await; None }
+                    _ => Some(false),
+                },
+                r = async { let n = downward.allow(b.len()).await; up.read(&mut b[..n]).await }, if up_open => match r {
+                    Ok(n @ 1..) => {
+                        downward.read(n);
+                        add(&traffic.upstream_received, n);
+                        if traffic.first_byte.get().is_none() { traffic.first_byte.set(Some(Instant::now())) }
+                        let ok = client.write_all(&b[..n]).await.is_ok() && client.flush().await.is_ok();
+                        if ok { add(&traffic.sent, n) }
+                        if ok { None } else { Some(false) }
+                    }
+                    Ok(0) if half_close && client_open => { up_open = false; let _ = client.shutdown().await; None }
+                    _ => Some(true),
+                },
             }
         }).await;
-        if moved != Ok(true) { break }
+        match moved {
+            Ok(None) => {}
+            Ok(Some(upstream)) => return upstream,
+            Err(_) => return false,
+        }
     }
-    let _ = up.shutdown().await;
-    let _ = client.shutdown().await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_is_named_exactly_then_by_the_longest_wildcard() {
+        let server = |names: &[&str]| Arc::new(Server { names: names.iter().map(|n| n.to_string()).collect(), ..Server::default() });
+        let servers = [server(&["default"]), server(&["*.example.com", "www.*"]), server(&["*.b.example.com", "a.example.com"]), server(&[".example.org"])];
+        let found = |name: &str| named(&servers, name).map(|s| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap());
+        assert_eq!([found("Default."), found("a.example.com"), found("x.b.example.com"), found("c.example.com"), found("www.x.net"), found("example.org"), found("x.example.org"), found("other")], [Some(0), Some(2), Some(2), Some(1), Some(1), Some(3), Some(3), None]);
+        assert_eq!(pass_addr("127.0.0.1:8080"), Some("127.0.0.1:8080".parse().unwrap()));
+        assert_eq!(pass_addr("unix:/tmp/s"), Some(crate::unix::addr(std::path::Path::new("/tmp/s"))));
+        assert_eq!(pass_addr("127.0.0.1"), None);
+    }
+
+    #[test]
+    fn a_proxy_pass_with_variables_names_a_group_or_an_address() {
+        crate::stream::block_on(async {
+            let backends = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
+            let peers = backends.iter().map(|b| Peer { addr: b.local_addr().unwrap(), weight: 1, down: false, backup: false }).collect();
+            let groups = Arc::new(vec![Arc::new(Group::new("Twins".into(), peers))]);
+            let maps = Maps::default();
+            let mut session = session(&maps);
+            let server = Server { pass_var: Some(vec![Piece::Text("twins".into())]), groups: groups.clone(), ..Server::default() };
+            for b in [&backends[0], &backends[1]] {
+                assert!(connect(&server, &session).await.is_some());
+                assert_eq!(session.upstream.borrow().addr, Some(b.local_addr().unwrap()));
+            }
+            let server = Server { pass_var: Some(vec![Piece::Var("server_addr".into()), Piece::Text(format!(":{}", backends[1].local_addr().unwrap().port()))]), ..Server::default() };
+            session.local = "127.0.0.1:1".parse().unwrap();
+            assert!(connect(&server, &session).await.is_some());
+            assert_eq!(session.upstream.borrow().addr, Some(backends[1].local_addr().unwrap()));
+            let server = Server { pass_var: Some(vec![Piece::Text("localhost:1".into())]), ..Server::default() };
+            assert!(connect(&server, &session).await.is_none());
+        });
+    }
+
+    #[test]
+    fn the_next_upstream_is_tried_only_when_on_and_within_the_tries_and_the_timeout() {
+        crate::stream::block_on(async {
+            let closed = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = |addr, backup| Peer { addr, weight: 1, down: false, backup };
+            let group = Arc::new(Group::new("u".into(), vec![peer(closed(), false), peer(closed(), false), peer(live.local_addr().unwrap(), true)]));
+            let maps = Maps::default();
+            let session = session(&maps);
+            let server = |next_upstream, next_upstream_tries, next_upstream_timeout| Server { group: Some(group.clone()), next_upstream, next_upstream_tries, next_upstream_timeout, ..Server::default() };
+            assert!(connect(&server(true, 0, Duration::ZERO), &session).await.is_some());
+            assert!(connect(&server(true, 3, Duration::ZERO), &session).await.is_some());
+            assert!(connect(&server(false, 0, Duration::ZERO), &session).await.is_none());
+            assert!(connect(&server(true, 2, Duration::ZERO), &session).await.is_none());
+            assert!(connect(&server(true, 0, Duration::from_nanos(1)), &session).await.is_none());
+        });
+    }
+
+    #[test]
+    fn a_half_closed_side_is_shut_down_on_the_other_and_the_rest_still_flows() {
+        crate::stream::block_on(async {
+            let ((mut client, mut client_end), (mut up, mut up_end)) = (tokio::io::duplex(64), tokio::io::duplex(64));
+            let piping = tokio::task::spawn_local(async move { pipe(&mut client, &mut up, Duration::from_secs(5), (0, 0), &Traffic::default(), true).await });
+            client_end.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            assert_eq!(up_end.read_to_end(&mut got).await.unwrap(), 0);
+            up_end.write_all(b"SEE").await.unwrap();
+            let mut seen = [0; 3];
+            client_end.read_exact(&mut seen).await.unwrap();
+            assert_eq!(&seen, b"SEE");
+            drop(up_end);
+            assert!(piping.await.unwrap());
+        });
+    }
+
+    #[test]
+    fn a_connection_is_passed_on_from_the_bound_address() {
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = front.local_addr().unwrap();
+            let bind = Some((vec![Piece::Text("127.0.0.2".into())], false));
+            let server = Arc::new(Server { listen: vec![local], pass: Some(backend.local_addr().unwrap()), bind, ..Server::default() });
+            let _client = TcpStream::connect(local).await.unwrap();
+            let (accepted, peer) = front.accept().await.unwrap();
+            tokio::task::spawn_local(serve(server, accepted, (local, peer, local)));
+            assert_eq!(backend.accept().await.unwrap().1.ip().to_string(), "127.0.0.2");
+        });
+    }
+
+    #[test]
+    fn preread_peeks_at_a_plain_connection_and_reads_from_one_in_tls() {
+        crate::stream::block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut other = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+            let mut s = crate::stream::Stream::Tcp(l.accept().await.unwrap().0);
+            other.write_all(b"GET / HTTP/1.0\r\n").await.unwrap();
+            assert_eq!(preread(&mut s).await, (Vec::new(), None));
+            let mut got = [0; 3];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"GET");
+            let (a, mut b) = tokio::io::duplex(64);
+            let mut s = crate::stream::Stream::Pipe(a.into());
+            b.write_all(b"plain").await.unwrap();
+            assert_eq!(preread(&mut s).await, (b"plain".to_vec(), None));
+        });
+    }
 
     #[test]
     fn a_connection_is_passed_on_with_a_proxy_protocol_header() {
@@ -170,6 +827,41 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_is_passed_on_in_tls_after_a_plain_proxy_protocol_header() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let tls = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (pass, local) = (backend.local_addr().unwrap(), front.local_addr().unwrap());
+            let proxy_ssl = Some(crate::tls::client((true, false, [true, true]), None, None).unwrap());
+            let server = Arc::new(Server { listen: vec![local], pass: Some(pass), proxy_protocol: true, proxy_ssl, ..Server::default() });
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (accepted, peer) = front.accept().await.unwrap();
+            tokio::task::spawn_local(serve(server, accepted, (local, peer, local)));
+            let (mut theirs, _) = backend.accept().await.unwrap();
+            let head = format!("PROXY TCP4 127.0.0.1 127.0.0.1 {} {}\r\n", peer.port(), local.port());
+            let mut got = vec![0; head.len()];
+            theirs.read_exact(&mut got).await.unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), head);
+            let mut theirs = tokio_rustls::TlsAcceptor::from(tls).accept(theirs).await.unwrap();
+            client.write_all(b"ping").await.unwrap();
+            let mut got = [0; 4];
+            theirs.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+            theirs.write_all(b"pong").await.unwrap();
+            theirs.shutdown().await.unwrap();
+            drop(theirs);
+            let mut back = Vec::new();
+            client.read_to_end(&mut back).await.unwrap();
+            assert_eq!(back, b"pong");
+        });
+    }
+
+    #[test]
     fn the_first_rule_that_holds_the_client_decides() {
         let rules = |r: &[(&str, bool)]| r.iter().map(|(n, a)| (crate::geo::net(n), *a)).collect::<Vec<_>>();
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
@@ -188,12 +880,131 @@ mod tests {
         assert!(!denied(&[], at("10.0.0.2:1")));
     }
 
+    fn session<'a>(maps: &'a Maps) -> Session<'a> {
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false) }
+    }
+
+    #[test]
+    fn geo_looks_up_the_client_or_its_source_and_unix_clients_as_the_broadcast_address() {
+        let names = ["peer".to_string(), "from".to_string(), "port".to_string()];
+        let geo = |args: &[&str], text: &str| {
+            let block = crate::config::parse(text, std::path::Path::new("t")).unwrap();
+            crate::geo::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &block, "t:0", true).unwrap().1
+        };
+        let port = crate::map::parse("$server_port", &crate::config::parse("9000 192.0.2.1;", std::path::Path::new("t")).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let peer = geo(&["$peer"], "default d; 127.0.0.0/8 lo; 255.255.255.255 none;");
+        let from = geo(&["$from"], "ranges; default d; 192.0.2.0-192.0.2.255 test;");
+        let maps = Maps(vec![("port".into(), port)], vec![("peer".into(), None, peer), ("from".into(), Some(template_with("$port", &names).unwrap()), from)]);
+        let mut s = session(&maps);
+        let now = crate::vars::Now::default();
+        let get = |s: &Session, n: &str| String::from_utf8(s.value(n, &now).unwrap()).unwrap();
+        assert_eq!((get(&s, "peer"), get(&s, "from")), ("lo".into(), "test".into()));
+        s.remote = crate::unix::PEER;
+        assert_eq!(get(&s, "peer"), "none");
+        let block = crate::config::parse("proxy 127.0.0.1;", std::path::Path::new("t")).unwrap();
+        assert_eq!(crate::geo::parse(&["$g".to_string()], &block, "t:0", true).unwrap_err(), "invalid network \"proxy\" in t:1");
+    }
+
+    #[test]
+    fn a_map_value_reads_the_captures_of_its_regex() {
+        let names = ["x".to_string(), "ncap".to_string()];
+        let block = crate::config::parse("~^(9)0(?P<ncap>0)0$ $1-$ncap-$10; default d;", std::path::Path::new("t")).unwrap();
+        let x = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let maps = Maps(vec![("x".into(), x)], Vec::new());
+        let s = session(&maps);
+        let now = crate::vars::Now::default();
+        assert_eq!(s.eval(&template_with("$x:${x}:$1", &names).unwrap(), &now), b"9-0-90:9-0-90:9");
+        assert_eq!(template_with("$12", &[]).unwrap(), [Piece::Var("1".into()), Piece::Text("2".into())]);
+    }
+
+    #[test]
+    fn a_log_line_is_escaped_and_upstream_values_are_missing_without_one() {
+        let names = ["port".to_string(), "self".to_string()];
+        let block = crate::config::parse("9000 yes; default no;", std::path::Path::new("t")).unwrap();
+        let port = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let itself = crate::map::parse("$self", &[], &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let maps = Maps(vec![("port".into(), port), ("self".into(), itself)], Vec::new());
+        let s = session(&maps);
+        s.traffic.received.set(8);
+        let format = |t: &str, escape| Format { line: template_with(t, &names).unwrap(), escape };
+        let now = crate::vars::Now::default();
+        let line = |t: &str| String::from_utf8(s.line(&format(t, Escape::Default), &now)).unwrap();
+        assert_eq!(line("$binary_remote_addr|$connection|$bytes_received|$upstream_addr|$port|$self|"), "\\x7F\\x00\\x00\\x01|7|8|-|yes||\n");
+        assert_eq!(String::from_utf8(s.line(&format("$upstream_addr$binary_remote_addr", Escape::None), &now)).unwrap(), "\x7f\0\0\x01\n");
+        s.upstream.borrow_mut().addr = Some("127.0.0.1:8080".parse().unwrap());
+        assert_eq!(line("$upstream_addr $upstream_bytes_sent $upstream_connect_time $upstream_session_time"), "127.0.0.1:8080 0 - -\n");
+    }
+
+    #[test]
+    fn a_paced_direction_reads_its_rate_each_second() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut pace = Pace::new(2);
+            assert_eq!(pace.allow(10).await, 2);
+            let wait = |pace: &Pace| pace.ready.unwrap().duration_since(tokio::time::Instant::now()).as_millis();
+            pace.read(2);
+            assert!((900..=1000).contains(&wait(&pace)));
+            pace.read(1);
+            assert!((400..=500).contains(&wait(&pace)) && pace.done == 3);
+            assert_eq!(Pace::new(0).allow(10).await, 10);
+        });
+    }
+
+    #[test]
+    fn peers_are_picked_by_weight_and_backups_only_when_no_primary_is_left() {
+        let peer = |port: u16, weight, down, backup| Peer { addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down, backup };
+        let g = Group::new("u".into(), vec![peer(1, 2, false, false), peer(2, 1, false, false), peer(3, 5, true, false), peer(4, 1, false, true)]);
+        let picks: Vec<usize> = (0..6).map(|_| g.pick(&[]).unwrap()).collect();
+        assert_eq!(picks, [0, 1, 0, 0, 1, 0]);
+        assert_eq!(g.pick(&[0, 1]), Some(3));
+        assert_eq!(g.pick(&[0, 1, 3]), None);
+        assert_eq!(Group::new("d".into(), vec![peer(1, 1, true, false)]).pick(&[]), None);
+    }
+
+    #[test]
+    fn errors_go_to_the_logs_of_their_level_with_the_session_context() {
+        let dir = std::env::temp_dir().join(format!("twinx-stream-error-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| Arc::new(crate::log::Log::file(std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap()));
+        let logs = [(open("info.log"), INFO), (open("error.log"), ERROR)];
+        let maps = Maps::default();
+        let s = session(&maps);
+        s.error(&logs, INFO, "client disconnected", false);
+        *s.upstream_name.borrow_mut() = Some("u".into());
+        s.traffic.received.set(5);
+        s.error(&logs, ERROR, "no live upstreams while connecting to upstream", true);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let (info, error) = (read("info.log"), read("error.log"));
+        assert_eq!(info.lines().count(), 2);
+        assert!(info.contains(" [info] ") && info.contains(": *7 client disconnected\n"));
+        assert_eq!(error.lines().count(), 1);
+        assert!(error.contains(&format!("[error] {}#0: *7 no live upstreams while connecting to upstream, client: 127.0.0.1, server: 127.0.0.1:9000, upstream: \"u\", bytes from/to client:5/0, bytes from/to upstream:0/0\n", std::process::id())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn values_are_read_into_pieces() {
-        assert_eq!(template("a$remote_addr-${SERVER_PORT}b$").unwrap_err(), "");
-        assert_eq!(template("a$remote_addr-${SERVER_PORT}b").unwrap(), [Piece::Text("a".into()), Piece::Var("remote_addr".into()), Piece::Text("-".into()), Piece::Var("server_port".into()), Piece::Text("b".into())]);
-        assert_eq!(template("$hostname").unwrap_err(), "hostname");
-        assert_eq!(template("plain").unwrap(), [Piece::Text("plain".into())]);
+        assert_eq!(template_with("a$remote_addr-${SERVER_PORT}b$", &[]).unwrap_err(), "");
+        assert_eq!(template_with("a$remote_addr-${SERVER_PORT}b", &[]).unwrap(), [Piece::Text("a".into()), Piece::Var("remote_addr".into()), Piece::Text("-".into()), Piece::Var("server_port".into()), Piece::Text("b".into())]);
+        assert_eq!(template_with("$nosuch", &[]).unwrap_err(), "nosuch");
+        assert_eq!(template_with("plain", &[]).unwrap(), [Piece::Text("plain".into())]);
+    }
+
+    #[test]
+    fn proxy_protocol_tlvs_are_read_by_name_or_type() {
+        let pieces = template_with("$proxy_protocol_tlv_alpn|$proxy_protocol_tlv_0x0ae|$proxy_protocol_tlv_ssl_cn|$proxy_protocol_tlv_ssl_verify|$proxy_protocol_tlv_netns", &[]).unwrap();
+        let maps = Maps::default();
+        let mut s = session(&maps);
+        assert_eq!(s.eval(&pieces, &crate::vars::Now::default()), b"||||");
+        let reused = template_with("$ssl_session_reused", &[]).unwrap();
+        assert_eq!(s.eval(&reused, &crate::vars::Now::default()), b".");
+        s.ssl_reused.set(true);
+        assert_eq!(s.eval(&reused, &crate::vars::Now::default()), b"r");
+        let ssl = [&[1, 0, 0, 0, 7][..], &[0x22, 0, 2], b"cn"].concat();
+        let tlvs = [&[1, 0, 2][..], b"h2", &[0xae, 0, 1], b"x", &[0x20, 0, u8::try_from(ssl.len()).unwrap()], &ssl].concat();
+        s.proxied = Some(crate::proxy_protocol::Proxied { src: None, dst: None, tlvs });
+        assert_eq!(s.eval(&pieces, &crate::vars::Now::default()), b"h2|x|cn|7|");
     }
 
     #[test]
@@ -206,7 +1017,7 @@ mod tests {
             let addr = crate::unix::addr(&path);
             let listener = crate::unix::bind(&path, 16).unwrap();
             let answer = |trusted: bool| {
-                let ret = Some(template("$remote_addr:$proxy_protocol_addr:$realip_remote_addr:$server_port").unwrap());
+                let ret = Some(template_with("$remote_addr:$proxy_protocol_addr:$realip_remote_addr:$server_port", &[]).unwrap());
                 let real_ip_from = if trusted { crate::geo::net("100::").into_iter().collect() } else { Vec::new() };
                 Arc::new(Server { listen: vec![addr], proxy_protocol_listen: vec![addr], ret, real_ip_from, ..Server::default() })
             };
@@ -253,12 +1064,11 @@ mod tests {
     fn a_silent_connection_is_closed_after_the_timeout() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let (client, mut ours) = tokio::io::duplex(64);
-            let (up, _theirs) = tokio::io::duplex(64);
-            relay(client, up, Duration::from_millis(50)).await;
-            let mut rest = Vec::new();
-            ours.read_to_end(&mut rest).await.unwrap();
-            assert!(rest.is_empty());
+            let (mut client, _ours) = tokio::io::duplex(64);
+            let (mut up, _theirs) = tokio::io::duplex(64);
+            let started = Instant::now();
+            pipe(&mut client, &mut up, Duration::from_millis(50), (0, 0), &Traffic::default(), false).await;
+            assert!(started.elapsed() < Duration::from_secs(5));
         });
     }
 }

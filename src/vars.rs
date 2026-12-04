@@ -30,6 +30,7 @@ pub struct Shared {
     pub rewritten: std::sync::atomic::AtomicBool,
     pub internal: std::sync::atomic::AtomicBool,
     pub limit_req: std::sync::OnceLock<&'static str>,
+    pub limited: std::sync::Mutex<Option<Box<crate::http::Response>>>,
     pub limit_conn: std::sync::OnceLock<&'static str>,
     pub realip: std::sync::OnceLock<(SocketAddr, SocketAddr)>,
     pub held: std::sync::Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
@@ -86,7 +87,7 @@ pub(crate) fn hostname() -> &'static str {
         let mut buf = [0u8; 256];
         // SAFETY: the buffer is as long as the length given.
         let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
-        if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]).into_owned() } else { String::new() }
+        if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]).to_ascii_lowercase() } else { String::new() }
     })
 }
 
@@ -273,9 +274,9 @@ pub struct Sent {
 pub struct Now(OnceCell<DateTime<Local>>);
 
 impl Now {
-    fn get(&self) -> &DateTime<Local> { self.0.get_or_init(Local::now) }
+    pub fn get(&self) -> &DateTime<Local> { self.0.get_or_init(Local::now) }
 
-    fn text(&self, iso: bool) -> Vec<u8> {
+    pub fn text(&self, iso: bool) -> Vec<u8> {
         thread_local! { static TEXT: RefCell<[(i64, String); 2]> = const { RefCell::new([(i64::MIN, String::new()), (i64::MIN, String::new())]) } }
         let now = self.get();
         TEXT.with_borrow_mut(|texts| {
@@ -721,7 +722,7 @@ pub enum Escape {
     None,
 }
 
-fn escape_default(b: u8, out: &mut Vec<u8>) {
+pub(crate) fn escape_default(b: u8, out: &mut Vec<u8>) {
     let plain = (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\';
     if plain { out.push(b) } else { out.extend(format!("\\x{b:02X}").bytes()) }
 }

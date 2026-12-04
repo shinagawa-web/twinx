@@ -200,9 +200,9 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
                 tokio::task::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
                 continue
             }
-            if let Some(server) = config.stream.iter().find(|s| s.listen.contains(&addr)) {
+            if config.stream.iter().any(|s| s.listen.contains(&addr)) {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
-                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve(server.clone(), stream, (addr, peer, local))));
+                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve_in(config.clone(), stream, (addr, peer, local))));
                 continue
             }
             let (config, fresh) = (config.clone(), Busy::new());
@@ -210,6 +210,22 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
             tokio::task::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
         }
     })]).collect())
+}
+
+pub fn listener(config: &Config, to: SocketAddr) -> Option<SocketAddr> {
+    let sockets = || config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1).map(|a| a.0);
+    sockets().find(|a| *a == to).or_else(|| sockets().find(|a| a.ip().is_unspecified() && a.port() == to.port() && a.is_ipv4() == to.is_ipv4() && !crate::unix::is(a)))
+}
+
+pub async fn handed(config: Arc<Config>, client: Stream, addr: SocketAddr, (local, peer, number): (SocketAddr, SocketAddr, u64)) {
+    let tls = config.servers.iter().any(|s| s.ssl.contains(&addr));
+    match client {
+        Stream::Tcp(tcp) => serving(config, tcp, tls, (addr, local, (peer, number)), Busy::new()).await,
+        stream => {
+            let _active = Counted::new(Stat::Active);
+            connection(&config, stream, (addr, local, (peer, number), None), Busy::new(), None, Vec::new()).await
+        }
+    }
 }
 
 /// The listening sockets in an epoll of this worker's own, so that the kernel wakes one worker for each new connection.
@@ -360,6 +376,7 @@ pub(crate) struct Origin {
     pub length: usize,
     pub reading: Option<Box<dyn FnOnce(Reading, Duration, usize, bool)>>,
     pub held: Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
+    pub refuse: Option<u16>,
 }
 
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
@@ -440,6 +457,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         phase.writing();
         buf.drain(..end);
         let parsed = overflowed.map_or(parsed, Err);
+        let parsed = origin.as_ref().and_then(|o| o.refuse).map_or(parsed, Err);
         let (server, captures) = server(config, listen, r.host.as_deref());
         name_captures(&mut r, captures);
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
@@ -458,8 +476,9 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
         let late = origin.is_none() && reading == Reading::Discarded;
+        let limited = framing.is_ok_and(|n| origin.is_some() && matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
         let parsed = match framing {
-            Ok(_) if discarded => Ok(()),
+            Ok(_) if discarded || limited => Ok(()),
             Ok(Some(n)) if late && (buf.len() as u64) < n => {
                 r.length += buf.len();
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - buf.len() as u64, chunked: None, rest: Vec::new(), cut: false });
@@ -1300,8 +1319,17 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
     (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
+async fn preaccess(server: &Server, (_, level, auto): Found<'_>, r: &Request, client: &Stream) -> bool {
+    if auto || level.limit_req.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
+    let mut to = Cow::Borrowed(r);
+    realip(level, &mut to);
+    let Some(resp) = limit_req(level, &to, Some(client)).await else { return false };
+    *r.shared.limited.lock().unwrap() = Some(resp);
+    true
+}
+
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
-    if r.shared.limit_req.get().is_some() { return None }
+    if r.shared.limit_req.get().is_some() { return r.shared.limited.lock().unwrap().take() }
     let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
     let excess = |e: u64| format!("{}.{:03}", e / 1000, e % 1000);
     let status = match crate::limit::verdict(&level.limit_req, r)? {
@@ -2211,7 +2239,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if !level.access_log.is_empty() {
         let status = if resp.http09 { 9 } else { resp.status };
         let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
-        let sent = Sent { status, bytes, body, complete: written && !cut, connection, ..so_far(*resp, trailers) };
+        let sent = Sent { status, bytes, body, complete: written && !cut && !silent, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
     recycle(out);
@@ -3263,7 +3291,7 @@ fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io
     special(404)
 }
 
-fn os_error(err: &std::io::Error) -> String {
+pub(crate) fn os_error(err: &std::io::Error) -> String {
     format!("({}: {})", err.raw_os_error().unwrap_or(0), err.to_string().split(" (os error").next().unwrap_or_default())
 }
 
@@ -3874,7 +3902,7 @@ async fn connect(peer: &Addr, socket: Option<socket2::Socket>, level: &Level) ->
     })
 }
 
-async fn unix(path: &std::path::Path) -> std::io::Result<TcpStream> {
+pub async fn unix(path: &std::path::Path) -> std::io::Result<TcpStream> {
     use std::os::fd::{FromRawFd, IntoRawFd};
     let s = tokio::net::UnixStream::connect(path).await?.into_std()?;
     // SAFETY: the descriptor is the connected socket's own, given over to the TcpStream, which closes it.
@@ -4129,7 +4157,7 @@ fn closes(version: &str, connection: &[&str]) -> bool {
     !matches!(version.strip_prefix("HTTP/1.").map(str::as_bytes), Some([b'1'..=b'9'])) || connection.iter().any(|v| v.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"close")))
 }
 
-fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Option<socket2::Socket> {
+pub fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Option<socket2::Socket> {
     use std::os::fd::AsRawFd;
     let s = socket2::Socket::new(socket2::Domain::for_address(*peer), socket2::Type::STREAM, None).ok()?;
     let set = |level: i32, name: i32| {
@@ -7844,8 +7872,8 @@ pub(crate) mod tests {
         });
     }
 
-    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIABI8p3dtZAQNO9IIpddv0KdrpTZgBtF07GcXXMRAqlr\n-----END PRIVATE KEY-----\n";
-    const CERT: &str = "-----BEGIN CERTIFICATE-----
+    pub(crate) const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIABI8p3dtZAQNO9IIpddv0KdrpTZgBtF07GcXXMRAqlr\n-----END PRIVATE KEY-----\n";
+    pub(crate) const CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIBMDCB46ADAgECAhQw6INwvSpRntD3tYuScAjkJthNEDAFBgMrZXAwDTELMAkG
 A1UEAwwCZWQwIBcNMjYxMTIyMTE0MTE3WhgPMjEyNjEwMjkxMTQxMTdaMA0xCzAJ
 BgNVBAMMAmVkMCowBQYDK2VwAyEAL8XKbEjgrlhEUcjM4UHN6toe66wfOnYQD/ra
