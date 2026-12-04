@@ -497,7 +497,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, level.scgi && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, (level.scgi || level.uwsgi) && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
         if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.auth_request.is_none()); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
@@ -817,13 +817,14 @@ fn mirrored(level: &Level) -> bool {
 }
 
 fn unbuffered(level: &Level, chunked: bool) -> bool {
-    let pass_body = if level.scgi { level.scgi_pass_request_body } else { level.proxy_pass_request_body };
+    let pass_body = if level.scgi { level.scgi_pass_request_body } else if level.uwsgi { level.uwsgi_pass_request_body } else { level.proxy_pass_request_body };
     !mirrored(level) && level.proxy.is_some() && pass_body && level.proxy_set_body.is_none() && streams_body(level, chunked)
 }
 
 fn streams_body(level: &Level, chunked: bool) -> bool {
     if level.scgi { return !level.scgi_request_buffering && !chunked }
-    !level.uwsgi && !level.proxy_request_buffering && (!chunked || level.proxy_http_11)
+    if level.uwsgi { return !level.uwsgi_request_buffering && !chunked }
+    !level.proxy_request_buffering && (!chunked || level.proxy_http_11)
 }
 
 fn bad_method(buf: &[u8]) -> bool {
@@ -1132,6 +1133,7 @@ fn buffering<'a>(level: &'a Level, resp: &Response) -> Buffering<'a> {
     match (resp.fastcgi, level.scgi) {
         (true, _) => (level.fastcgi_buffers, level.fastcgi_max_temp_file_size, level.fastcgi_temp_file_write_size, (&level.fastcgi_temp_path, &level.fastcgi_temp_levels)),
         (_, true) => (level.scgi_buffers, level.scgi_max_temp_file_size, level.scgi_temp_file_write_size, (&level.scgi_temp_path, &level.scgi_temp_levels)),
+        _ if level.uwsgi => (level.uwsgi_buffers, level.uwsgi_max_temp_file_size, level.uwsgi_temp_file_write_size, (&level.uwsgi_temp_path, &level.uwsgi_temp_levels)),
         _ => (level.proxy_buffers, level.proxy_max_temp_file_size, level.proxy_temp_file_write_size, (&level.proxy_temp_path, &level.proxy_temp_levels)),
     }
 }
@@ -1968,6 +1970,9 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
         return Cow::Owned(Level {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_cache: None, proxy_method: None, proxy_set_body: None, proxy_redirect: None,
             proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: None,
+            proxy_buffering: level.uwsgi_buffering, proxy_request_buffering: level.uwsgi_request_buffering,
+            proxy_buffer_size: level.uwsgi_buffer_size, proxy_buffers: level.uwsgi_buffers, proxy_busy_buffers_size: level.uwsgi_busy_buffers_size, proxy_temp_file_write_size: level.uwsgi_temp_file_write_size,
+            proxy_max_temp_file_size: level.uwsgi_max_temp_file_size, proxy_temp_path: level.uwsgi_temp_path.clone(), proxy_temp_levels: level.uwsgi_temp_levels.clone(), proxy_limit_rate: level.uwsgi_limit_rate.clone(),
             ..level.clone()
         })
     }
@@ -3008,9 +3013,10 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     *read = from.answer.len() - from.end;
     buffers.late = rate > 0;
     buffers.take(&from.answer[from.end..]);
-    let spool = match level.scgi {
-        true => Spool::new((&level.scgi_temp_path, &level.scgi_temp_levels), level.scgi_max_temp_file_size, level.scgi_temp_file_write_size.unwrap_or(2 * level.scgi_buffer_size.max(level.scgi_buffers.1))),
-        false => Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffer_size.max(level.proxy_buffers.1))),
+    let spool = match (level.scgi, level.uwsgi) {
+        (true, _) => Spool::new((&level.scgi_temp_path, &level.scgi_temp_levels), level.scgi_max_temp_file_size, level.scgi_temp_file_write_size.unwrap_or(2 * level.scgi_buffer_size.max(level.scgi_buffers.1))),
+        (_, true) => Spool::new((&level.uwsgi_temp_path, &level.uwsgi_temp_levels), level.uwsgi_max_temp_file_size, level.uwsgi_temp_file_write_size.unwrap_or(2 * level.uwsgi_buffer_size.max(level.uwsgi_buffers.1))),
+        _ => Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffer_size.max(level.proxy_buffers.1))),
     };
     let intake = Intake::new(rate, *read);
     let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, why: String::new() };
@@ -5424,6 +5430,21 @@ pub(crate) mod tests {
         let c = crate::conf::build(&crate::config::parse("events { } http { proxy_ssl_server_name on; grpc_ssl_name n; server { location / { grpc_pass grpcs://127.0.0.1:1; } } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert!(!l.proxy_ssl.server_name && l.proxy_ssl.name.is_some());
+    }
+
+    #[test]
+    fn uwsgi_buffering_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_buffers 16 8k; proxy_buffering off; uwsgi_temp_path /u 1 2; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_buffer_size 2k; uwsgi_buffers 4 4k; uwsgi_busy_buffers_size 8k; uwsgi_temp_file_write_size 16k; uwsgi_max_temp_file_size 0; uwsgi_limit_rate 40k; uwsgi_request_buffering off; } location /p { proxy_pass http://127.0.0.1:1; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let level = &c.servers[0].locations[0].level;
+        let l = grpc_level(level, &r);
+        assert_eq!((l.proxy_buffer_size, l.proxy_buffers, l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size), (2 << 10, (4, 4 << 10), Some(8 << 10), Some(16 << 10), 0));
+        assert_eq!((l.proxy_temp_path.as_path(), l.proxy_temp_levels.as_slice()), (std::path::Path::new("/u"), &[1, 2][..]));
+        assert_eq!((l.proxy_limit_rate.fixed().as_deref(), l.proxy_buffering, l.proxy_request_buffering), (Some("40k"), true, false));
+        assert!(streams_body(level, false) && !streams_body(level, true));
+        let other = &c.servers[0].locations[1].level;
+        assert_eq!((other.proxy_buffers, other.proxy_buffering, other.uwsgi_buffers, other.uwsgi_buffering, other.uwsgi_request_buffering), ((16, 8 << 10), false, (8, 4 << 10), true, true));
     }
 
     #[test]
