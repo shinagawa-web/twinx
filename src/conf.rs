@@ -98,6 +98,14 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_ciphers", SSM, 1, 1, false),
     ("ssl_prefer_server_ciphers", SSM, 1, 1, false),
     ("ssl_conf_command", SSM, 2, 2, false),
+    ("ssl_verify_client", SSM, 1, 1, false),
+    ("ssl_verify_depth", SSM, 1, 1, false),
+    ("ssl_client_certificate", SSM, 1, 1, false),
+    ("ssl_trusted_certificate", SSM, 1, 1, false),
+    ("ssl_crl", SSM, 1, 1, false),
+    ("ssl_ocsp", SSM, 1, 1, false),
+    ("ssl_ocsp_responder", SSM, 1, 1, false),
+    ("ssl_ocsp_cache", SSM, 1, 1, false),
     ("ssl_alpn", SSM, 1, usize::MAX, false),
     ("ssl_session_tickets", SSM, 1, 1, false),
     ("set_real_ip_from", SSM, 1, 1, false),
@@ -1790,9 +1798,17 @@ impl Builder<'_> {
             if server.listen.is_empty() { continue }
             let default_ssl = server.ssl_listen.iter().any(|a| !servers.iter().any(|s| s.listen.contains(a)));
             if default_ssl && server.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", d.at)) }
+            if !server.certificates.is_empty() {
+                if [1, 2].contains(&server.verify) && server.client_certificate.is_none() && server.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
+                if server.ocsp.is_some() && server.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
+                if let Some(url) = server.ocsp_responder.as_ref().filter(|u| server.ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
+            }
             if !server.certificates.is_empty() && !crate::config::analyzing() {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
-                let mut options = crate::tls::Options { verify: false, sessions: server.sessions, compress: false, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+                let ocsp = server.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: server.ocsp_responder.clone(), cache: server.ocsp_cache.clone() });
+                let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: false, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: None, crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: Vec::new(), stapling: None, client_ca: server.client_certificate.clone() };
+                let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
+                let trust: Vec<&Path> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
                 if let Some((list, at)) = &server.ciphers {
                     crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
@@ -1805,7 +1821,7 @@ impl Builder<'_> {
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| server.certificate_cache.clone()), &[], options)?.with_alpns(server.alpn.clone())));
+                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| server.certificate_cache.clone()), &trust, options)?.with_alpns(server.alpn.clone())));
             }
             servers.push(Arc::new(server));
         }
@@ -1928,6 +1944,14 @@ impl Builder<'_> {
                 "ssl_protocols" => s.protocols = protocols(&d.args).map_err(at)?,
                 "ssl_ciphers" => s.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => s.prefer = flag(d).map_err(at)?,
+                "ssl_verify_client" => s.verify = verify_client(&d.args[0]).map_err(at)?,
+                "ssl_verify_depth" => s.verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
+                "ssl_client_certificate" => s.client_certificate = Some(self.path(&d.args[0])),
+                "ssl_trusted_certificate" => s.trusted_certificate = Some(self.path(&d.args[0])),
+                "ssl_crl" => s.crl = Some(self.path(&d.args[0])),
+                "ssl_ocsp" => s.ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
+                "ssl_ocsp_responder" => s.ocsp_responder = Some(d.args[0].clone()),
+                "ssl_ocsp_cache" => s.ocsp_cache = ocsp_cache(&d.args[0]).map_err(at)?,
                 "ssl_conf_command" => {
                     let value = if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     ssl_commands.get_or_insert_default().push((d.args[0].clone(), value));
@@ -6053,6 +6077,18 @@ mod tests {
         assert_eq!(c.stream[0].conf_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
         assert!(c.stream[1].conf_commands.len() == 2 && c.stream[1].conf_commands[1].1.ends_with("/c.crt"));
         assert_eq!(build_text("stream { server { listen 9000; return 1; ssl_protocols TLSv9; } }").unwrap_err(), "invalid value \"TLSv9\" in t.conf:1");
+    }
+
+    #[test]
+    fn stream_ssl_client_verification_is_read_and_checked() {
+        let c = build_text("stream { ssl_verify_client on; ssl_verify_depth 2; ssl_client_certificate ca.crt; ssl_ocsp leaf; server { listen 9000; return 1; ssl_ocsp_responder http://127.0.0.1:1; ssl_ocsp_cache off; } }").unwrap();
+        let s = &c.stream[0];
+        assert_eq!((s.verify, s.verify_depth, s.ocsp, s.ocsp_responder.as_deref(), s.ocsp_cache.as_deref()), (1, 2, Some(true), Some("http://127.0.0.1:1"), None));
+        assert!(s.client_certificate.as_ref().is_some_and(|p| p.ends_with("ca.crt")));
+        let refused = |text: &str| build_text(&format!("stream {{ server {{ listen 127.0.0.1:9000 ssl; return 1; ssl_certificate c.crt; ssl_certificate_key c.key; {text} }} }}")).unwrap_err();
+        assert_eq!(refused("ssl_verify_client on;"), "no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client");
+        assert_eq!(refused("ssl_verify_client optional_no_ca; ssl_ocsp on;"), "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"");
+        assert_eq!(refused("ssl_verify_client optional_no_ca; ssl_ocsp_responder https://a; ssl_ocsp_cache off; ssl_ocsp yes;"), "invalid value \"yes\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\" in t.conf:1");
     }
 
     #[test]
