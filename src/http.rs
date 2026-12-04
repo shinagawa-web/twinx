@@ -1264,7 +1264,13 @@ pub(crate) fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Scrip
             Op::Break => { s.changed = false; return Stop::Yes }
             Op::Rewrite(rw) => rw,
         };
-        let Some(caps) = rw.regex.captures(&to.uri) else { to.clear_captures(); continue };
+        let notice = |to: &Request, msg: String| if s.level.rewrite_log { log_at(s.level, to, "notice", &msg, "") };
+        let Some(caps) = rw.regex.captures(&to.uri) else {
+            notice(to, format!("\"{}\" does not match \"{}\"", rw.regex.as_str(), to.uri));
+            to.clear_captures();
+            continue
+        };
+        notice(to, format!("\"{}\" matches \"{}\"", rw.regex.as_str(), to.uri));
         to.set_captures(&rw.regex, &caps);
         let (uri, new_args) = replacement(rw, to);
         let uri = if rw.redirect { unescape_redirect(&uri) } else { uri };
@@ -1283,7 +1289,11 @@ pub(crate) fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Scrip
             };
             said.push(format!("rewrite {} {} -> {uri}{args} ({flag})", rw.written.at, to.uri));
         }
-        if rw.redirect { return Stop::Answer(Box::new(redirect(rw.status, format!("{uri}{args}")))); }
+        if rw.redirect {
+            notice(to, format!("rewritten redirect: \"{uri}{args}\""));
+            return Stop::Answer(Box::new(redirect(rw.status, format!("{uri}{args}"))));
+        }
+        notice(to, format!("rewritten data: \"{uri}\", args: \"{}\"", args.get(1..).unwrap_or_default()));
         if uri.is_empty() { error_log(s.level, to, "the rewritten URI has a zero length"); return Stop::Answer(Box::new(special(500))); }
         let target = format!("{uri}{args}");
         to.to_mut().redirect(uri, target);
@@ -9808,6 +9818,33 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("unknown charset \"D\" to override"));
         let ignoring = crate::conf::build(&crate::config::parse("events { } http { charset_map B A { } proxy_ignore_headers X-Accel-Charset; server { } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         assert_eq!(overriding(&ignoring.servers[0].level, &r, &accel("A")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rewrite_log_writes_each_rewrite_at_notice() {
+        let dir = std::env::temp_dir().join(format!("twinx-rewrite-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("http {{ server {{ location /on/ {{ error_log {d}/on.log notice; rewrite_log on; rewrite ^/on/x(.*)$ /on/y$1?a=1; rewrite ^/on/q /on/z; rewrite ^/on/y(.*) http://h/r$1 permanent; }} \
+                            location /off/ {{ error_log {d}/off.log notice; rewrite ^/off/x(.*)$ /off/y$1; }} }} }}", d = dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        for target in ["/on/x/b?c=2", "/off/x/b"] {
+            let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
+            let level = location(s, &r.uri).1;
+            let mut to = Cow::Borrowed(&r);
+            let _ = script(&mut to, &level.script, &mut Script::new(level, false));
+        }
+        let on = std::fs::read_to_string(dir.join("on.log")).unwrap();
+        let notices: Vec<&str> = on.lines().map(|l| l.split_once("[notice] ").unwrap().1.split_once(": ").unwrap().1.split(", client:").next().unwrap()).collect();
+        assert_eq!(notices, [
+            "\"^/on/x(.*)$\" matches \"/on/x/b\"",
+            "rewritten data: \"/on/y/b\", args: \"a=1&c=2\"",
+            "\"^/on/q\" does not match \"/on/y/b\"",
+            "\"^/on/y(.*)\" matches \"/on/y/b\"",
+            "rewritten redirect: \"http://h/r/b?a=1&c=2\"",
+        ]);
+        assert_eq!(std::fs::read_to_string(dir.join("off.log")).unwrap_or_default(), "");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

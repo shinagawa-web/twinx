@@ -204,6 +204,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("server_names_hash_bucket_size", HTTP, 1, 1, false),
     ("server_names_hash_max_size", HTTP, 1, 1, false),
     ("types_hash_max_size", HSL, 1, 1, false),
+    ("types_hash_bucket_size", HSL, 1, 1, false),
+    ("map_hash_max_size", HTTP, 1, 1, false),
+    ("proxy_send_lowat", HSL, 1, 1, false),
+    ("proxy_ssl_ciphers", HSL, 1, 1, false),
+    ("rewrite_log", HSL | SIF | LIF, 1, 1, false),
     ("proxy_headers_hash_bucket_size", HSL, 1, 1, false),
     ("proxy_headers_hash_max_size", HSL, 1, 1, false),
     ("variables_hash_bucket_size", HTTP, 1, 1, false),
@@ -799,6 +804,7 @@ pub struct Level {
     pub index: Vec<Template>,
     pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
     pub log_not_found: bool,
+    pub rewrite_log: bool,
     pub proxy: Option<Arc<Proxy>>,
     /// The proxy_pass directive's URL as written and where it is, as `twinx explain` says them.
     pub proxy_pass: Option<Written>,
@@ -1440,6 +1446,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.conflicts = conflicting_names(block, &config.servers);
                 config.warnings.extend(server_names_hash(block, &config.servers)?);
                 hash_sizes(block)?;
+                config.warnings.extend(level_hashes(block)?);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
                 // Not an error or a warning of nginx: only "twinx check" says it.
@@ -3080,6 +3087,7 @@ impl Builder<'_> {
                     level.index_written = Some(Written { value: d.args.join(" "), at: d.at.clone() });
                 }
                 "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
+                "rewrite_log" => level.rewrite_log = flag(d).map_err(at)?,
                 "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
                 "ignore_invalid_headers" => level.ignore_invalid_headers = flag(d).map_err(at)?,
                 "underscores_in_headers" => level.underscores_in_headers = flag(d).map_err(at)?,
@@ -3172,9 +3180,9 @@ impl Builder<'_> {
                 "fastcgi_connect_timeout" => level.fastcgi_connect_timeout = millis(&d.args[0]).map_err(at)?,
                 "fastcgi_socket_keepalive" => level.fastcgi_socket_keepalive = flag(d).map_err(at)?,
                 "grpc_socket_keepalive" => level.grpc_socket_keepalive = flag(d).map_err(at)?,
-                "fastcgi_send_lowat" => {
+                "fastcgi_send_lowat" | "proxy_send_lowat" => {
                     size(&d.args[0]).map_err(|_| invalid())?;
-                    self.obsolete.push(format!("\"fastcgi_send_lowat\" is not supported, ignored in {}", d.at));
+                    self.obsolete.push(format!("\"{}\" is not supported, ignored in {}", d.name, d.at));
                 }
                 "proxy_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
                     (Ok(n @ 1..), Ok(size @ 1..)) => level.proxy_buffers = (n as usize, size as usize),
@@ -4084,20 +4092,90 @@ fn server_names_hash(block: &[Directive], servers: &[Server]) -> Result<Vec<Stri
         if bucket > 65536 - line { return Err(format!("could not build server_names_hash, too large server_names_hash_bucket_size: {bucket}")) }
         if exact.iter().chain(&labels).any(|n| bucket < elt(n.len()) + 8) { return Err(refuse()) }
         if exact.is_empty() { continue }
-        // The smallest number of buckets that hold every name, from where nginx starts looking.
-        let hashes: Vec<(u64, u64)> = exact.iter().map(|n| (n.bytes().fold(0u64, |k, c| k.wrapping_mul(31).wrapping_add(c as u64)), elt(n.len()))).collect();
-        let room = bucket - 8;
-        let mut start = (hashes.len() as u64 / (room / 16)).max(1);
-        if max > 10000 && max / (hashes.len() as u64) < 100 { start = max - 1000 }
-        let fits = |size: u64| {
-            let mut test = vec![0u64; size as usize];
-            hashes.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
-        };
-        if !(start..=max).any(fits) {
-            warnings.push(format!("could not build optimal server_names_hash, you should increase either server_names_hash_max_size: {max} or server_names_hash_bucket_size: {bucket}; ignoring server_names_hash_bucket_size"));
-        }
+        warnings.extend(optimal("server_names_hash", &exact, max, bucket));
     }
     Ok(warnings)
+}
+
+fn optimal(name: &str, keys: &[&str], max: u64, bucket: u64) -> Option<String> {
+    if keys.is_empty() { return None }
+    let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
+    let hashes: Vec<(u64, u64)> = keys.iter().map(|n| (n.bytes().fold(0u64, |k, c| k.wrapping_mul(31).wrapping_add(c as u64)), elt(n.len()))).collect();
+    let room = bucket - 8;
+    let mut start = (hashes.len() as u64 / (room / 16)).max(1);
+    if max > 10000 && max / (hashes.len() as u64) < 100 { start = max - 1000 }
+    let fits = |size: u64| {
+        let mut test = vec![0u64; size as usize];
+        hashes.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
+    };
+    (!(start..=max).any(fits)).then(|| format!("could not build optimal {name}, you should increase either {name}_max_size: {max} or {name}_bucket_size: {bucket}; ignoring {name}_bucket_size"))
+}
+
+fn built(name: &str, keys: &[String], max: u64, bucket: u64) -> Result<Option<String>, String> {
+    let line = cacheline();
+    let mut unique: Vec<&str> = Vec::new();
+    for k in keys { if !unique.contains(&k.as_str()) { unique.push(k) } }
+    if unique.is_empty() { return Ok(None) }
+    if max == 0 { return Err(format!("could not build {name}, you should increase {name}_max_size: 0")) }
+    if bucket > 65536 - line { return Err(format!("could not build {name}, too large {name}_bucket_size: {bucket}")) }
+    if unique.iter().any(|k| bucket < 16 + (k.len() as u64 + 2).div_ceil(8) * 8) {
+        return Err(format!("could not build {name}, you should increase {name}_bucket_size: {bucket}"));
+    }
+    Ok(optimal(name, &unique, max, bucket))
+}
+
+fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
+    #[derive(Clone, Copy)]
+    struct Sizes { types: (u64, u64), referer: (u64, u64) }
+    fn walk(block: &[Directive], mut sizes: Sizes, http: bool, out: &mut Vec<String>) -> Result<(), String> {
+        let line = cacheline();
+        let bucket = |d: &Directive| size(&d.args[0]).map(|b| b.div_ceil(line) * line).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at));
+        let max = |d: &Directive| d.args[0].parse::<u64>().map_err(|_| format!("\"{}\" directive invalid number in {}", d.name, d.at));
+        for d in block {
+            match d.name.as_str() {
+                "types_hash_bucket_size" => sizes.types.1 = bucket(d)?,
+                "types_hash_max_size" => sizes.types.0 = max(d)?,
+                "referer_hash_bucket_size" => sizes.referer.1 = bucket(d)?,
+                "referer_hash_max_size" => sizes.referer.0 = max(d)?,
+                _ => {}
+            }
+        }
+        let servers = block.iter().any(|d| d.name == "server");
+        let types: Vec<String> = block.iter().filter(|d| d.name == "types").flat_map(|d| d.block.iter().flatten()).flat_map(|t| &t.args).map(|e| e.to_ascii_lowercase()).collect();
+        if !types.is_empty() && (!http || servers) { out.extend(built("types_hash", &types, sizes.types.0, sizes.types.1)?) }
+        let referers: Vec<String> = block.iter().filter(|d| d.name == "valid_referers").flat_map(|d| &d.args)
+            .filter(|a| !a.starts_with('~') && !["none", "blocked", "server_names"].contains(&a.as_str()))
+            .map(|a| a.split('/').next().unwrap_or_default().to_ascii_lowercase())
+            .filter_map(|h| match h.strip_prefix('.') { Some(rest) => Some(rest.to_string()), None => (!h.starts_with("*.") && !h.ends_with(".*")).then_some(h) })
+            .filter(|h| !h.is_empty()).collect();
+        out.extend(built("referer_hash", &referers, sizes.referer.0, sizes.referer.1)?);
+        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
+            walk(d.block.as_deref().unwrap_or_default(), sizes, false, out)?;
+        }
+        Ok(())
+    }
+    let line = cacheline();
+    let mut out = Vec::new();
+    walk(block, Sizes { types: (1024, 64usize.div_ceil(line as usize) as u64 * line), referer: (2048, 64usize.div_ceil(line as usize) as u64 * line) }, true, &mut out)?;
+    let bucket = match block.iter().rfind(|d| d.name == "map_hash_bucket_size") {
+        Some(d) => size(&d.args[0]).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at))?,
+        None => line,
+    }.div_ceil(line) * line;
+    let max = match block.iter().rfind(|d| d.name == "map_hash_max_size") {
+        Some(d) => d.args[0].parse::<u64>().map_err(|_| format!("\"{}\" directive invalid number in {}", d.name, d.at))?,
+        None => 2048,
+    };
+    for map in block.iter().filter(|d| d.name == "map") {
+        let entries = map.block.as_deref().unwrap_or_default();
+        let hostnames = entries.iter().any(|e| e.name == "hostnames" && e.args.is_empty());
+        let keys: Vec<String> = entries.iter()
+            .filter(|e| !e.name.starts_with('~') && !matches!(e.name.as_str(), "default" | "hostnames" | "include" | "volatile"))
+            .map(|e| e.name.strip_prefix('\\').unwrap_or(&e.name).to_lowercase())
+            .filter(|k| !hostnames || !(k.starts_with('.') || k.starts_with("*.") || k.ends_with(".*")))
+            .collect();
+        out.extend(built("map_hash", &keys, max, bucket)?);
+    }
+    Ok(out)
 }
 
 /// Checks the sizes of the types, proxy headers, variables and map hashes set in the http block, as
@@ -6577,7 +6655,7 @@ mod tests {
 
     #[test]
     fn analysis_reads_the_variable_each_skipped_directive_defines() {
-        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "types_hash_bucket_size 0;"];
+        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "ssi_min_file_chunk 0;"];
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
         assert_eq!(vars, [None, None, None, None, Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
@@ -6585,25 +6663,25 @@ mod tests {
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ntypes_hash_bucket_size 0;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nssi_min_file_chunk 0;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: unknown directive \"perl_set\"",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
-            "t.conf:6: \"types_hash_bucket_size\" directive is not implemented by twinx",
+            "t.conf:6: \"ssi_min_file_chunk\" directive is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { debug_connection 127.0.0.1; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { rewrite_log on; } limit_except GET { perl a; } } } }");
+        let (built, notes) = analyzed("events { debug_connection 127.0.0.1; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        let mut expected = ["debug_connection", "hash", "rewrite_log", "rewrite_log"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
-        expected.push("t.conf:1: unknown directive \"perl\"".into());
+        let mut expected = ["debug_connection", "hash"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
+        expected.extend(["t.conf:1: unknown directive \"perl\""; 3].map(String::from));
         assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
-        assert_eq!(build_text("http { server { location / { types_hash_bucket_size 0; } } }").unwrap_err(), not_implemented("types_hash_bucket_size"));
+        assert_eq!(build_text("http { server { location / { ssi_min_file_chunk 0; } } }").unwrap_err(), not_implemented("ssi_min_file_chunk"));
         assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), not_implemented("debug_connection"));
         assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
         // A name nginx does not have stays unknown.
@@ -6644,7 +6722,7 @@ mod tests {
         // nginx's own checks still come first.
         assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
         // Others nginx has stay not implemented.
-        assert_eq!(build_text("http { types_hash_bucket_size 0; }").unwrap_err(), "\"types_hash_bucket_size\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("http { ssi_min_file_chunk 0; }").unwrap_err(), "\"ssi_min_file_chunk\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -6733,6 +6811,44 @@ mod tests {
     }
 
     #[test]
+    fn types_referer_and_map_hashes() {
+        // As nginx 1.30.6 answers on a machine whose cache line is 64 bytes.
+        if cacheline() != 64 { return }
+        let (e46, e47) = ("e".repeat(46), "e".repeat(47));
+        assert!(build_text(&format!("http {{ types {{ a/b {e46}; }} server {{ }} }}")).is_ok());
+        assert_eq!(build_text(&format!("http {{ types {{ a/b {e47}; }} server {{ }} }}")).unwrap_err(), "could not build types_hash, you should increase types_hash_bucket_size: 64");
+        assert!(build_text(&format!("http {{ types_hash_bucket_size 65; types {{ a/b {e47}; }} server {{ }} }}")).is_ok());
+        assert!(build_text(&format!("http {{ types {{ a/b {e47}; }} }}")).is_ok());
+        assert_eq!(build_text(&format!("http {{ server {{ location / {{ types {{ a/b {e47}; }} }} }} }}")).unwrap_err(), "could not build types_hash, you should increase types_hash_bucket_size: 64");
+        assert!(build_text(&format!("http {{ types_hash_bucket_size 128; server {{ location / {{ types {{ a/b {e47}; }} }} }} }}")).is_ok());
+        let referers = |pre: &str, names: &str| build_text(&format!("http {{ server {{ location / {{ {pre} valid_referers none blocked {names}; }} }} }}"));
+        let refused = "could not build referer_hash, you should increase referer_hash_bucket_size: 64";
+        assert!(referers("", &format!("{e46}/path")).is_ok());
+        assert_eq!(referers("", &format!("{e47}/path")).unwrap_err(), refused);
+        assert_eq!(referers("", &format!(".{e47}")).unwrap_err(), refused);
+        assert!(referers("", &format!("~{e47} *.{e47}")).is_ok());
+        assert!(referers("referer_hash_bucket_size 128;", &e47).is_ok());
+        let c = referers("referer_hash_max_size 1;", "a b c d e f g").unwrap();
+        assert_eq!(c.warnings, ["could not build optimal referer_hash, you should increase either referer_hash_max_size: 1 or referer_hash_bucket_size: 64; ignoring referer_hash_bucket_size"]);
+        assert!(referers("", "a b c d e f g").unwrap().warnings.is_empty());
+        let c = build_text("http { map_hash_max_size 1; map $uri $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; ~h 8; default 0; } server { } }").unwrap();
+        assert_eq!(c.warnings, ["could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size"]);
+        assert!(build_text("http { map_hash_max_size 1; map $uri $m { a 1; ~b 2; default 0; } server { } }").unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn proxy_send_lowat_is_ignored_with_a_warning_and_proxy_ssl_ciphers_is_taken() {
+        let c = build_text("http { server { location / { proxy_pass http://127.0.0.1:8081; proxy_send_lowat 1k; } } }").unwrap();
+        assert_eq!(c.warnings, ["\"proxy_send_lowat\" is not supported, ignored in t.conf:1"]);
+        assert!(build_text("http { server { location / { proxy_send_lowat x; } } }").unwrap_err().contains("\"proxy_send_lowat\" directive invalid value"));
+        let c = build_text("http { server { location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; } } }").unwrap();
+        let suites: Vec<_> = c.servers[0].locations[0].level.proxy_ssl.tls.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect();
+        assert_eq!(suites, [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
+        let e = build_text("http { server { location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_ciphers NOPE; } } }").unwrap_err();
+        assert!(e.contains("SSL_CTX_set_cipher_list(\"NOPE\") failed"), "{e}");
+    }
+
+    #[test]
     fn server_names_hash() {
         // As nginx 1.30.6 answers on a machine whose cache line is 64 bytes.
         if cacheline() != 64 { return }
@@ -6765,7 +6881,7 @@ mod tests {
 
     #[test]
     fn analysis_keeps_what_it_skips_at_each_level() {
-        let text = "http {\nfastcgi_param A 1;\nserver {\nfastcgi_param B 2;\nfastcgi_param C 3 if_not_empty;\nfastcgi_index i.php;\nlocation /a {\nfastcgi_param D 4;\nif ($uri) { rewrite_log on; }\n}\nlocation /b {\nlocation /b/c { }\n}\n}\n}\n";
+        let text = "http {\nfastcgi_param A 1;\nserver {\nfastcgi_param B 2;\nfastcgi_param C 3 if_not_empty;\nfastcgi_index i.php;\nlocation /a {\nfastcgi_param D 4;\nif ($uri) { set $x 1; }\n}\nlocation /b {\nlocation /b/c { }\n}\n}\n}\n";
         let config = analyzed(text).0.unwrap();
         let (s, a, b, c) = (&config.servers[0], &config.servers[0].locations[0].level, &config.servers[0].locations[1].level, &config.servers[0].locations[2].level);
         let at = |l: &Level, name: &str, inherited: bool| {
@@ -6787,7 +6903,6 @@ mod tests {
         assert_eq!(at(&http.servers[0].level, "fastcgi_param", true), ["fastcgi_param A 1 t.conf:1 http"]);
         // Inside if.
         let Some(Op::If(_, _, inner, _)) = a.script.first() else { panic!("{:?}", a.script) };
-        assert_eq!(at(inner, "rewrite_log", false), ["rewrite_log on t.conf:9 if"]);
         assert_eq!(at(inner, "fastcgi_param", true), ["fastcgi_param D 4 t.conf:8 location"]);
         // Nothing is kept when serving.
         assert!(build_text("http { server { } }").unwrap().servers[0].level.skipped.is_empty());
@@ -6797,23 +6912,23 @@ mod tests {
     fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
         // As nginx 1.30.6 refuses each.
         let refused = |text: &str| analyzed(text).0.unwrap_err();
-        assert_eq!(refused("types_hash_bucket_size 0;\nevents { }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("ssi_min_file_chunk 0;\nevents { }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"), "\"map\" directive is not allowed here in t.conf:5");
-        assert_eq!(refused("events { types_hash_bucket_size 0; }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { if ($uri) { types_hash_bucket_size 0; } } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { if ($uri) { types_hash_bucket_size 0; } } } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { limit_except GET { types_hash_bucket_size 0; } } } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; types_hash_bucket_size 0; } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { ssi_min_file_chunk 0; }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { if ($uri) { ssi_min_file_chunk 0; } } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { if ($uri) { ssi_min_file_chunk 0; } } } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { limit_except GET { ssi_min_file_chunk 0; } } } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; ssi_min_file_chunk 0; } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
         // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_value_length 256;\nserver {\nlocation / {\ntypes_hash_bucket_size 0;\n}\n}\n}");
+        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_value_length 256;\nserver {\nlocation / {\nssi_min_file_chunk 0;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"types_hash_bucket_size\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"ssi_min_file_chunk\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_socket_keepalive on; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:1: \"proxy_socket_keepalive\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
-        assert_eq!(build_text("types_hash_bucket_size 0;").unwrap_err(), "\"types_hash_bucket_size\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("ssi_min_file_chunk 0;").unwrap_err(), "\"ssi_min_file_chunk\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -6822,11 +6937,11 @@ mod tests {
         let refused = |text: &str| analyzed(text).0.unwrap_err();
         let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
         let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
-        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\ntypes_hash_bucket_size 0;\n}\n}"), not_allowed("types_hash_bucket_size", 5));
-        assert_eq!(refused("events { }\nstream {\ntypes_hash_bucket_size 0;\n}"), not_allowed("types_hash_bucket_size", 3));
+        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nssi_min_file_chunk 0;\n}\n}"), not_allowed("ssi_min_file_chunk", 5));
+        assert_eq!(refused("events { }\nstream {\nssi_min_file_chunk 0;\n}"), not_allowed("ssi_min_file_chunk", 3));
         assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"), invalid("proxy_timeout", 5));
         assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
-        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\ntypes_hash_bucket_size 0;\n}\n}"), not_allowed("types_hash_bucket_size", 5));
+        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nssi_min_file_chunk 0;\n}\n}"), not_allowed("ssi_min_file_chunk", 5));
         assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
@@ -6986,7 +7101,7 @@ mod tests {
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl; proxy_pass 127.0.0.1:1; } }"), "\"ssl\" parameter is incompatible with \"udp\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $ssl_curve; } }"), "the value of $ssl_curve is not known: twinx does not provide it in t.conf:1");
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; types_hash_bucket_size 0; } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; ssi_min_file_chunk 0; } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
     }
 
