@@ -428,6 +428,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("grpc_ssl_protocols", HSL, 1, usize::MAX, false),
     ("grpc_ssl_conf_command", HSL, 2, 2, false),
     ("proxy_ssl_conf_command", HSL, 2, 2, false),
+    ("scgi_pass", LOC | LIF, 1, 1, false),
+    ("scgi_param", HSL, 2, 3, false),
+    ("scgi_pass_request_headers", HSL, 1, 1, false),
+    ("scgi_pass_request_body", HSL, 1, 1, false),
+    ("scgi_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("uwsgi_pass", LOC | LIF, 1, 1, false),
     ("uwsgi_param", HSL, 2, 3, false),
     ("uwsgi_pass_request_headers", HSL, 1, 1, false),
@@ -499,7 +504,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 
 const REPEATED: &[&str] = &[
     "error_log", "load_module", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
-    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
+    "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
     "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
@@ -899,6 +904,10 @@ pub struct Level {
     pub grpc_ssl: SslTo,
     pub uwsgi_ssl: SslTo,
     pub uwsgi: bool,
+    pub scgi: bool,
+    pub scgi_param: Vec<(String, Template, bool)>,
+    pub scgi_pass_request_headers: bool,
+    pub scgi_pass_request_body: bool,
     pub uwsgi_param: Vec<(String, Template, bool)>,
     pub uwsgi_pass_request_headers: bool,
     pub uwsgi_pass_request_body: bool,
@@ -2243,7 +2252,7 @@ impl Builder<'_> {
         let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false),
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -2309,6 +2318,7 @@ impl Builder<'_> {
         if default("proxy_temp_path") { self.temp_path("proxy_temp", &[1, 2], None)?; }
         if default("fastcgi_temp_path") { self.temp_path("fastcgi_temp", &[1, 2], None)?; }
         if default("uwsgi_temp_path") { self.temp_path("uwsgi_temp", &[1, 2], None)?; }
+        if default("scgi_temp_path") { self.temp_path("scgi_temp", &[1, 2], None)?; }
         block.iter().filter(|d| d.name == "server").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))?;
         Ok(servers)
     }
@@ -2435,7 +2445,7 @@ impl Builder<'_> {
     fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, grpc: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy: None, grpc: false, scgi: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
@@ -2467,6 +2477,7 @@ impl Builder<'_> {
         let mut mirrors: Option<Vec<String>> = None;
         let mut grpc_headers: Option<Vec<(String, Template, Written)>> = None;
         let mut uwsgi_params: Option<Vec<(String, Template, bool)>> = None;
+        let mut scgi_params: Option<Vec<(String, Template, bool)>> = None;
         let (mut fastcgi_params, mut catch_stderr): (Option<Vec<(String, Template, bool)>>, Option<Vec<String>>) = (None, None);
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut subs: Option<Vec<(Template, Template)>> = None;
@@ -2556,7 +2567,7 @@ impl Builder<'_> {
                     if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
                         return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
                     }
-                    (level.proxy, own_proxy, level.grpc, level.uwsgi) = (Some(Arc::new(proxy)), true, false, false);
+                    (level.proxy, own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, false, false);
                     level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
                 }
                 "grpc_pass" => {
@@ -2565,7 +2576,7 @@ impl Builder<'_> {
                     let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
                     if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(Template::parse(a).map_err(at)?), true); }
                     if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
-                    (level.proxy, own_proxy, level.grpc, level.uwsgi) = (Some(Arc::new(proxy)), true, true, false);
+                    (level.proxy, own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, true, false, false);
                 }
                 "uwsgi_pass" => {
                     let a = &d.args[0];
@@ -2573,8 +2584,23 @@ impl Builder<'_> {
                     let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
                     if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
                     if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
-                    (level.proxy, own_proxy, level.grpc, level.uwsgi) = (Some(Arc::new(proxy)), true, false, true);
+                    (level.proxy, own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, true, false);
                 }
+                "scgi_pass" => {
+                    let a = &d.args[0];
+                    let url = format!("http://{a}");
+                    let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
+                    if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
+                    if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
+                    (level.proxy, own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, false, true);
+                }
+                "scgi_param" => {
+                    if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
+                    scgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                }
+                "scgi_pass_request_headers" => level.scgi_pass_request_headers = flag(d).map_err(at)?,
+                "scgi_pass_request_body" => level.scgi_pass_request_body = flag(d).map_err(at)?,
+                "scgi_temp_path" => self.temp_path(&d.args[0], &temp_levels(&d.args[1..]).ok_or_else(invalid)?, Some(&d.at))?,
                 "uwsgi_param" => {
                     if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
                     uwsgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
@@ -3051,6 +3077,7 @@ impl Builder<'_> {
         if let Some(headers) = grpc_headers { level.grpc_set_header = headers; }
         if let Some(params) = fastcgi_params { level.fastcgi_param = params; }
         if let Some(params) = uwsgi_params { level.uwsgi_param = params; }
+        if let Some(params) = scgi_params { level.scgi_param = params; }
         if let Some(c) = catch_stderr { level.fastcgi_catch_stderr = c; }
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
         if let Some(subs) = subs { level.sub_filter = subs; }
@@ -5043,11 +5070,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
         for (http, want) in [
             ("", &[][..]),
-            ("server { }", &["client_body_temp", "proxy_temp", "fastcgi_temp", "uwsgi_temp"]),
-            ("server { location / { client_body_temp_path a; } }", &["a", "client_body_temp", "proxy_temp", "fastcgi_temp", "uwsgi_temp"]),
-            ("server { client_body_temp_path a/; proxy_temp_path a; fastcgi_temp_path a; uwsgi_temp_path a; }", &["a"]),
-            ("server { client_body_temp_path a; proxy_temp_path b 1; } server { proxy_temp_path /c/; }", &["a", "b", "/c/", "client_body_temp", "fastcgi_temp", "uwsgi_temp"]),
-            ("client_body_temp_path a; proxy_temp_path b; fastcgi_temp_path e 1 2; server { client_body_temp_path c; location / { client_body_temp_path d; } } server { }", &["a", "b", "e", "c", "d", "uwsgi_temp"]),
+            ("server { }", &["client_body_temp", "proxy_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"]),
+            ("server { location / { client_body_temp_path a; } }", &["a", "client_body_temp", "proxy_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"]),
+            ("server { client_body_temp_path a/; proxy_temp_path a; fastcgi_temp_path a; uwsgi_temp_path a; scgi_temp_path a; }", &["a"]),
+            ("server { client_body_temp_path a; proxy_temp_path b 1; } server { proxy_temp_path /c/; }", &["a", "b", "/c/", "client_body_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"]),
+            ("client_body_temp_path a; proxy_temp_path b; fastcgi_temp_path e 1 2; server { client_body_temp_path c; location / { client_body_temp_path d; } } server { }", &["a", "b", "e", "c", "d", "uwsgi_temp", "scgi_temp"]),
         ] {
             let paths = build_text(&format!("http {{ {http} }}")).unwrap().temp_paths;
             let want: Vec<_> = want.iter().map(|p| dir.join(p).into_os_string()).collect();
@@ -5568,6 +5595,18 @@ mod tests {
         assert!(own.proxy_ssl.conf_commands[0].0 == "PrivateKey" && own.proxy_ssl.conf_commands[0].1.ends_with("/k.key"));
         assert_eq!(inherited.proxy_ssl.conf_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
         assert!(inherited.uwsgi_ssl.conf_commands[0].1.ends_with("/c.crt") && inherited.grpc_ssl.conf_commands.is_empty());
+    }
+
+    #[test]
+    fn scgi_pass_and_its_params() {
+        let c = build_text("http { server { listen 127.0.0.1:8080; scgi_param A $uri; scgi_param A2 b; \
+            location /a { scgi_pass 127.0.0.1:8081; scgi_pass_request_headers off; } location /b { scgi_pass $arg_b; scgi_param B 1 if_not_empty; } location /c { scgi_pass 127.0.0.1:8081; proxy_pass http://127.0.0.1:8082; } } }").unwrap();
+        let [a, b, c] = [0, 1, 2].map(|i| &c.servers[0].locations[i].level);
+        assert!(a.scgi && a.proxy.is_some() && !a.scgi_pass_request_headers && a.scgi_param.len() == 2 && a.scgi_pass_request_body);
+        assert!(b.scgi && b.proxy.as_ref().unwrap().url.is_some() && b.scgi_param.len() == 1 && b.scgi_param[0].2);
+        assert!(!c.scgi);
+        assert!(build_text("http { server { listen 127.0.0.1:8080; location / { scgi_pass 127.0.0.1:8081/x; } } }").unwrap_err().contains("invalid host in upstream"));
+        assert!(build_text("http { server { listen 127.0.0.1:8080; scgi_param A b if_empty; } }").unwrap_err().contains("invalid parameter \"if_empty\""));
     }
 
     #[test]
