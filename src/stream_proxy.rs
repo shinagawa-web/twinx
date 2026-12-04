@@ -54,6 +54,8 @@ pub struct Peer {
     pub weight: u64,
     pub down: bool,
     pub backup: bool,
+    pub max_fails: u64,
+    pub fail_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -61,24 +63,54 @@ pub struct Group {
     pub name: String,
     pub peers: Vec<Peer>,
     current: std::sync::Mutex<Vec<i64>>,
+    failed: std::sync::Mutex<Vec<Failed>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Failed {
+    fails: u64,
+    accessed: Option<Instant>,
+    checked: Option<Instant>,
 }
 
 impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
-        Group { name, peers, current }
+        let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
+        Group { name, peers, current, failed }
     }
 
     fn pick(&self, tried: &[usize]) -> Option<usize> {
-        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i)).collect::<Vec<_>>();
+        let now = Instant::now();
+        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let resting = |i: usize, f: &Failed| { let p = &self.peers[i]; p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout) };
+        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i])).collect::<Vec<_>>();
         let primary = usable(false);
         let live = if primary.is_empty() { usable(true) } else { primary };
+        if live.is_empty() {
+            if tried.is_empty() { failed.iter_mut().for_each(|f| f.fails = 0) }
+            return None
+        }
         let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
         live.iter().for_each(|&i| current[i] += weight(i));
         let best = *live.iter().rev().max_by_key(|&&i| current[i])?;
         current[best] -= live.iter().map(|&i| weight(i)).sum::<i64>();
+        let f = &mut failed[best];
+        if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
         Some(best)
+    }
+
+    fn free(&self, i: usize, failure: bool) {
+        let now = Instant::now();
+        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(f) = failed.get_mut(i) else { return };
+        if failure {
+            f.fails += 1;
+            (f.accessed, f.checked) = (Some(now), Some(now));
+        } else if f.accessed < f.checked {
+            f.fails = 0;
+        }
     }
 }
 
@@ -233,11 +265,16 @@ struct Session<'a> {
     server_name: RefCell<String>,
     sets: RefCell<Vec<(String, Vec<u8>)>>,
     udp: bool,
+    picked: RefCell<Option<(Arc<Group>, usize)>>,
 }
 
 impl<'a> Session<'a> {
+    fn free(&self, failure: bool) {
+        if let Some((group, i)) = self.picked.borrow_mut().take() { group.free(i, failure) }
+    }
+
     fn new(maps: &'a Maps, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
-        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp }
+        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default() }
     }
 }
 
@@ -752,7 +789,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         if !tried.is_empty() && (!server.next_upstream || tried.len() == server.next_upstream_tries || (!server.next_upstream_timeout.is_zero() && first.elapsed() >= server.next_upstream_timeout)) { return None }
         let addr = match &group {
             Some(group) => match group.pick(&tried) {
-                Some(i) => { tried.push(i); group.peers[i].addr }
+                Some(i) => { tried.push(i); *session.picked.borrow_mut() = Some((group.clone(), i)); group.peers[i].addr }
                 None => {
                     if tried.is_empty() {
                         *session.upstream_name.borrow_mut() = Some(group.name.clone());
@@ -782,7 +819,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                     session.error(&server.error_log, INFO, &format!("udp proxy {local} connected to {}", crate::unix::show(&addr)), true);
                     return Some((Up::Udp(s), started))
                 }
-                Err(e) => { session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true); continue }
+                Err(e) => { session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true); session.free(true); continue }
             }
         }
         let socket = match bind.filter(|_| crate::unix::path(&addr).is_none()) {
@@ -805,13 +842,14 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         };
         match up {
             Ok(Ok(up)) => {
+                session.free(false);
                 session.upstream.borrow_mut().connect = Some(started.elapsed());
                 let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) | Up::Udp(_) => "unix:".into() };
                 session.error(&server.error_log, INFO, &format!("proxy {local} connected to {}", crate::unix::show(&addr)), true);
                 return Some((up, started))
             }
-            Ok(Err(e)) => session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true),
-            Err(_) => session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while connecting to upstream", true),
+            Ok(Err(e)) => { session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true); session.free(true) }
+            Err(_) => { session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while connecting to upstream", true); session.free(true) }
         }
     }
 }
@@ -947,6 +985,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
             }
         }
     }
+    session.free(!reading);
     let mut u = session.upstream.borrow_mut();
     u.first_byte = t.first_byte.get().map(|at| at - started);
     u.session = Some(started.elapsed());
@@ -1055,7 +1094,7 @@ mod tests {
     fn a_proxy_pass_with_variables_names_a_group_or_an_address() {
         crate::stream::block_on(async {
             let backends = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
-            let peers = backends.iter().map(|b| Peer { addr: b.local_addr().unwrap(), weight: 1, down: false, backup: false }).collect();
+            let peers = backends.iter().map(|b| Peer { addr: b.local_addr().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) }).collect();
             let groups = Arc::new(vec![Arc::new(Group::new("Twins".into(), peers))]);
             let maps = Maps::default();
             let mut session = session(&maps);
@@ -1078,7 +1117,7 @@ mod tests {
         crate::stream::block_on(async {
             let closed = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
             let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let peer = |addr, backup| Peer { addr, weight: 1, down: false, backup };
+            let peer = |addr, backup| Peer { addr, weight: 1, down: false, backup, max_fails: 0, fail_timeout: Duration::from_secs(10) };
             let group = Arc::new(Group::new("u".into(), vec![peer(closed(), false), peer(closed(), false), peer(live.local_addr().unwrap(), true)]));
             let maps = Maps::default();
             let session = session(&maps);
@@ -1287,7 +1326,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default() }
     }
 
     #[test]
@@ -1411,13 +1450,31 @@ mod tests {
 
     #[test]
     fn peers_are_picked_by_weight_and_backups_only_when_no_primary_is_left() {
-        let peer = |port: u16, weight, down, backup| Peer { addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down, backup };
+        let peer = |port: u16, weight, down, backup| Peer { addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down, backup, max_fails: 1, fail_timeout: Duration::from_secs(10) };
         let g = Group::new("u".into(), vec![peer(1, 2, false, false), peer(2, 1, false, false), peer(3, 5, true, false), peer(4, 1, false, true)]);
         let picks: Vec<usize> = (0..6).map(|_| g.pick(&[]).unwrap()).collect();
         assert_eq!(picks, [0, 1, 0, 0, 1, 0]);
         assert_eq!(g.pick(&[0, 1]), Some(3));
         assert_eq!(g.pick(&[0, 1, 3]), None);
         assert_eq!(Group::new("d".into(), vec![peer(1, 1, true, false)]).pick(&[]), None);
+    }
+
+    #[test]
+    fn a_failed_peer_rests_for_fail_timeout_after_max_fails() {
+        let peer = |port: u16, max_fails, secs| Peer { addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down: false, backup: false, max_fails, fail_timeout: Duration::from_secs(secs) };
+        let g = Group::new("u".into(), vec![peer(1, 1, 10), peer(2, 2, 10)]);
+        assert_eq!(g.pick(&[]), Some(0));
+        g.free(0, true);
+        assert_eq!([g.pick(&[]), g.pick(&[])], [Some(1), Some(1)]);
+        g.free(1, true);
+        assert_eq!(g.pick(&[]), Some(1));
+        g.free(1, true);
+        assert_eq!(g.pick(&[]), None);
+        assert!(g.pick(&[]).is_some());
+        let g = Group::new("z".into(), vec![peer(1, 1, 0), peer(2, 0, 10)]);
+        g.free(1, true);
+        g.free(1, true);
+        assert_eq!([g.pick(&[]), g.pick(&[])], [Some(0), Some(1)]);
     }
 
     #[test]
