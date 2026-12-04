@@ -1806,6 +1806,9 @@ async fn handled(level: &Level, r: &Request, prefix: &str, client: Option<&mut S
         (Some(p), ..) => Box::pin(proxy(p, &grpc_level(level, r), r, prefix, client)).await,
         (None, Some(f), _) => {
             let mut resp = Box::pin(fastcgi(f, level, r, client)).await;
+            fastcgi_store(level, r, prefix, &mut resp);
+            resp.headers.retain(|h| !fastcgi_hidden(level, &h.0));
+            if fastcgi_hidden(level, "content-type") && !resp.generated { resp.ctype = None; }
             if level.fastcgi_force_ranges && !resp.ranges {
                 if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
                 allow_ranges(&mut resp, true, true);
@@ -2055,6 +2058,20 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
     resp
 }
 
+fn fastcgi_hidden(level: &Level, name: &str) -> bool {
+    const HIDDEN: &[&str] = &["status", "x-accel-expires", "x-accel-redirect", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset"];
+    let is = |h: &String| h.eq_ignore_ascii_case(name);
+    (HIDDEN.iter().any(|h| h.eq_ignore_ascii_case(name)) || level.fastcgi_hide_header.iter().any(is)) && !level.fastcgi_pass_header.iter().any(is)
+}
+
+fn fastcgi_store(level: &Level, r: &Request, prefix: &str, resp: &mut Response) {
+    let Some(to) = level.fastcgi_store.as_ref().filter(|_| level.fastcgi_cache.is_none() && r.method == "GET" && resp.status == 200 && resp.internal.is_none() && !resp.unbuffered && !resp.generated && resp.cached.is_none()) else { return };
+    let path = to.as_ref().map_or_else(|| file_path(level, r, prefix), |t| os_path(&t.render(r, &Sent::default())));
+    let mtime = resp.upstream.iter().find(|h| h.0.eq_ignore_ascii_case("last-modified")).and_then(|h| expires::http_time(&h.1));
+    let store = Store::file(StoreFile { path, temp: (level.fastcgi_temp_path.clone(), level.fastcgi_temp_levels.clone()), access: level.fastcgi_store_access, mtime });
+    if let Some(rest) = resp.rest.as_mut() { rest.store = Some(Box::new(store)); } else if resp.cut.is_none() { store.put(resp.body.clone()); }
+}
+
 fn fastcgi_hit(e: crate::cache::Entry) -> Response {
     Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), upstream: e.upstream, fastcgi: true, ..Response::default() }
 }
@@ -2066,7 +2083,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let own: Vec<(String, Vec<u8>)> = level.fastcgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &Sent::default())), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
     let mut hidden: Vec<&str> = level.fastcgi_param.iter().map(|p| p.0.as_str()).collect();
     if level.fastcgi_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
-    let mut params = header_params(&r.headers, &hidden);
+    let mut params = if level.fastcgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
     params.splice(0..0, own);
     let asked = revalidate.map(|e| e.conditions()).unwrap_or_default().into_iter().map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), v.into_bytes()));
     params.extend(asked.filter(|(n, _)| !level.fastcgi_param.iter().any(|p| p.0 == *n)).collect::<Vec<_>>());
@@ -2088,7 +2105,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
     let within = || level.fastcgi_next_upstream_timeout.is_zero() || first.elapsed() < level.fastcgi_next_upstream_timeout;
     let next = |cond: &str, sent: bool| listed(cond) && within() && !(sent && (streams || matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") && !listed("non_idempotent")));
-    let unbuffered = |head: &[(String, String)]| head.iter().rev().find(|h| h.0.eq_ignore_ascii_case("x-accel-buffering")).and_then(|h| match h.1.to_ascii_lowercase().as_str() { "yes" => Some(false), "no" => Some(true), _ => None }).unwrap_or(!level.fastcgi_buffering);
+    let ignored = |name: &str| level.fastcgi_ignore_headers.iter().any(|i| i == name);
+    let unbuffered = |head: &[(String, String)]| head.iter().rev().filter(|_| !ignored("x-accel-buffering")).find(|h| h.0.eq_ignore_ascii_case("x-accel-buffering")).and_then(|h| match h.1.to_ascii_lowercase().as_str() { "yes" => Some(false), "no" => Some(true), _ => None }).unwrap_or(!level.fastcgi_buffering);
     let rate = crate::conf::size(&level.fastcgi_limit_rate.render(r, &Sent::default())).unwrap_or(0);
     let (mut out, headers, at, url, streamed) = loop {
         let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { if timed { fail("timeout") } return gave(if timed { 504 } else { 502 }, &addrs) };
@@ -2163,6 +2181,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         if let Some(valid) = crate::cache::validity(&level.fastcgi_cache_valid, e.status) { z.renew(key, (crate::clock::seconds() + valid.as_secs() as i64, 0), None); }
         return Response { upstream_addr, ..fastcgi_hit(e.clone()) };
     }
+    let accel = |name: &str| headers.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.clone());
+    if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
+    if let Some(to) = accel("x-accel-redirect") {
+        return accel_redirect(Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, upstream_addr, fastcgi: true, ..Response::default() }, to);
+    }
     let length = headers.iter().rev().find(|h| h.0.eq_ignore_ascii_case("content-length")).and_then(|h| h.1.trim().parse::<usize>().ok());
     if let Some((conn, buf)) = streamed {
         let (mine, theirs) = tokio::io::duplex(65536);
@@ -2178,8 +2201,8 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     }
     let cut = short.map(|n| Box::new(Cut { length: Some(n), malformed: false, failed: None }));
     let now = crate::clock::seconds();
-    let valid = crate::cache::said(&headers, &[], now).and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.fastcgi_cache_valid, status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
-    if let (Some(z), Some((until, updating)), None) = (stored, valid, &cut) { z.put((key, key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (until, updating, crate::cache::stale_if_error(&headers, &[])), (Vec::new(), &r.headers)); }
+    let valid = crate::cache::said(&headers, &level.fastcgi_ignore_headers, now).and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.fastcgi_cache_valid, status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
+    if let (Some(z), Some((until, updating)), None) = (stored, valid, &cut) { z.put((key, key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (until, updating, crate::cache::stale_if_error(&headers, &level.fastcgi_ignore_headers)), (Vec::new(), &r.headers)); }
     let mut resp = Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, cut, upstream_addr, fastcgi: true, ..Response::default() };
     if resp.cut.is_none() { hold(&mut resp, (level, r), (&url, length)); }
     resp
@@ -4046,14 +4069,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     (resp.upstream_addr, resp.upstream_status, resp.upstream_time, resp.upstream_bytes, resp.proxy_host) = (upstream_addr, upstream_status, upstream_time, upstream_bytes, proxy_host);
     let accel = |name: &str| resp.upstream.iter().filter(|_| !ignored(name)).find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.clone());
     if let Some(rate) = accel("x-accel-limit-rate").and_then(|v| v.parse().ok()) { r.shared.limit_rate.set(rate); }
-    if let Some(to) = accel("x-accel-redirect") {
-        const KEPT: &[&str] = &["set-cookie", "content-disposition", "cache-control", "expires", "accept-ranges"];
-        resp.headers.retain(|h| KEPT.contains(&h.0.to_ascii_lowercase().as_str()));
-        let named = to.starts_with('@');
-        let Some((uri, args)) = (if named { Some((to, None)) } else { unsafe_uri(&to) }) else { return Response { headers: resp.headers, ..special(404) } };
-        let target = args.map_or_else(|| uri.clone(), |a| format!("{uri}?{a}"));
-        return Response { internal: Some(Box::new((target, (!named).then_some(uri)))), as_get: !named, ..resp };
-    }
+    if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
     let kept = cache.map(|_| (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()));
     location_headers(r, level, &mut resp);
     resp.unconditional = cache.is_none() || scarce;
@@ -4084,6 +4100,15 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         allow_ranges(&mut resp, true, true);
     }
     resp
+}
+
+fn accel_redirect(mut resp: Response, to: String) -> Response {
+    const KEPT: &[&str] = &["set-cookie", "content-disposition", "cache-control", "expires", "accept-ranges"];
+    resp.headers.retain(|h| KEPT.contains(&h.0.to_ascii_lowercase().as_str()));
+    let named = to.starts_with('@');
+    let Some((uri, args)) = (if named { Some((to, None)) } else { unsafe_uri(&to) }) else { return Response { headers: resp.headers, ..special(404) } };
+    let target = args.map_or_else(|| uri.clone(), |a| format!("{uri}?{a}"));
+    Response { internal: Some(Box::new((target, (!named).then_some(uri)))), as_get: !named, ..resp }
 }
 
 fn updater(r: &Request) -> Request {
@@ -5820,6 +5845,12 @@ pub(crate) mod tests {
             assert_eq!(http_version(version), read, "{version}");
         }
         assert!(http11("GET / HTTP/1.1") && http11("GET / HTTP/1.2") && !http11("GET / HTTP/1.0") && !http11("GET /") && !http11("GET / HTTP/2.0"));
+    }
+
+    #[test]
+    fn fastcgi_hides_its_own_headers() {
+        let level = Level { fastcgi_hide_header: vec!["x-b".into()], fastcgi_pass_header: vec!["x-accel-buffering".into()], ..Level::default() };
+        assert_eq!(["Status", "X-Accel-Redirect", "X-Accel-Buffering", "X-B", "Date", "Server", "X-Pad"].map(|n| fastcgi_hidden(&level, n)), [true, true, false, true, false, false, false]);
     }
 
     #[test]
