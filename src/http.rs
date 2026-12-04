@@ -1932,6 +1932,7 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_method: None, proxy_set_body: None, proxy_redirect: None,
             proxy_pass_request_headers: level.scgi_pass_request_headers, proxy_pass_request_body: level.scgi_pass_request_body, proxy_store: None,
             proxy_cache: level.scgi_cache.clone(), proxy_cache_key: level.scgi_cache_key.clone(), proxy_cache_valid: level.scgi_cache_valid.clone(), proxy_buffering: level.scgi_buffering,
+            proxy_cache_bypass: level.scgi_cache_bypass.clone(), proxy_no_cache: level.scgi_no_cache.clone(), proxy_cache_post: level.scgi_cache_post, proxy_cache_min_uses: level.scgi_cache_min_uses, proxy_cache_revalidate: level.scgi_cache_revalidate,
             proxy_buffer_size: level.scgi_buffer_size, proxy_buffers: level.scgi_buffers, proxy_busy_buffers_size: level.scgi_busy_buffers_size, proxy_temp_file_write_size: level.scgi_temp_file_write_size,
             proxy_max_temp_file_size: level.scgi_max_temp_file_size, proxy_temp_path: level.scgi_temp_path.clone(), proxy_temp_levels: level.scgi_temp_levels.clone(), proxy_limit_rate: level.scgi_limit_rate.clone(),
             ..level.clone()
@@ -3979,6 +3980,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if level.proxy_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
         let mut params = if level.scgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
         params.splice(0..0, own);
+        let asked = stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), v.into_bytes()));
+        params.extend(asked.filter(|(n, _)| !level.scgi_param.iter().any(|p| p.0 == *n)).collect::<Vec<_>>());
         req = crate::scgi::netstring(if pass_body { length.unwrap_or(0) } else { 0 }, &params);
     }
     req.extend_from_slice(&body);
@@ -5402,6 +5405,17 @@ pub(crate) mod tests {
         assert_eq!((l.proxy_buffer_size, l.proxy_buffers, l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size), (2 << 10, (4, 4 << 10), Some(8 << 10), Some(16 << 10), 0));
         assert_eq!((l.proxy_temp_path.as_path(), l.proxy_temp_levels.as_slice()), (std::path::Path::new("/s"), &[1, 2][..]));
         assert_eq!(l.proxy_limit_rate.fixed().as_deref(), Some("40k"));
+    }
+
+    #[test]
+    fn scgi_cache_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_cache_bypass $arg_p; proxy_cache_min_uses 3; proxy_cache_revalidate on; proxy_cache_methods POST; server { location / { scgi_pass 127.0.0.1:1; scgi_cache_bypass $arg_a $arg_b; scgi_no_cache $arg_n; scgi_cache_min_uses 2; scgi_cache_methods GET; } location /r { scgi_pass 127.0.0.1:1; scgi_cache_revalidate on; scgi_cache_methods POST; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (2, 1, 2, false, false));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (0, 0, 1, true, true));
     }
 
     #[test]
