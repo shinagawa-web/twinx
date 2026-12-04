@@ -1101,9 +1101,10 @@ async fn finish(resp: &mut Response, (level, r): (&Level, &Request)) {
 }
 
 fn hold(resp: &mut Response, (level, r): (&Level, &Request), (url, length): (&str, Option<usize>)) {
-    let (buffers, max, write, temp) = match resp.fastcgi {
-        true => (level.fastcgi_buffers, level.fastcgi_max_temp_file_size, level.fastcgi_temp_file_write_size, (&level.fastcgi_temp_path, &level.fastcgi_temp_levels)),
-        false => (level.proxy_buffers, level.proxy_max_temp_file_size, level.proxy_temp_file_write_size, (&level.proxy_temp_path, &level.proxy_temp_levels)),
+    let (buffers, max, write, temp) = match (resp.fastcgi, level.scgi) {
+        (true, _) => (level.fastcgi_buffers, level.fastcgi_max_temp_file_size, level.fastcgi_temp_file_write_size, (&level.fastcgi_temp_path, &level.fastcgi_temp_levels)),
+        (_, true) => (level.scgi_buffers, level.scgi_max_temp_file_size, level.scgi_temp_file_write_size, (&level.scgi_temp_path, &level.scgi_temp_levels)),
+        _ => (level.proxy_buffers, level.proxy_max_temp_file_size, level.proxy_temp_file_write_size, (&level.proxy_temp_path, &level.proxy_temp_levels)),
     };
     let memory = buffers.0 * buffers.1;
     if resp.body.len() <= memory || max == 0 { return }
@@ -1931,6 +1932,8 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_method: None, proxy_set_body: None, proxy_redirect: None,
             proxy_pass_request_headers: level.scgi_pass_request_headers, proxy_pass_request_body: level.scgi_pass_request_body, proxy_store: None,
             proxy_cache: level.scgi_cache.clone(), proxy_cache_key: level.scgi_cache_key.clone(), proxy_cache_valid: level.scgi_cache_valid.clone(), proxy_buffering: level.scgi_buffering,
+            proxy_buffer_size: level.scgi_buffer_size, proxy_buffers: level.scgi_buffers, proxy_busy_buffers_size: level.scgi_busy_buffers_size, proxy_temp_file_write_size: level.scgi_temp_file_write_size,
+            proxy_max_temp_file_size: level.scgi_max_temp_file_size, proxy_temp_path: level.scgi_temp_path.clone(), proxy_temp_levels: level.scgi_temp_levels.clone(), proxy_limit_rate: level.scgi_limit_rate.clone(),
             ..level.clone()
         })
     }
@@ -2978,8 +2981,10 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     *read = from.answer.len() - from.end;
     buffers.late = rate > 0;
     buffers.take(&from.answer[from.end..]);
-    let largest = level.proxy_buffer_size.max(level.proxy_buffers.1);
-    let spool = Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * largest));
+    let spool = match level.scgi {
+        true => Spool::new((&level.scgi_temp_path, &level.scgi_temp_levels), level.scgi_max_temp_file_size, level.scgi_temp_file_write_size.unwrap_or(2 * level.scgi_buffer_size.max(level.scgi_buffers.1))),
+        false => Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffer_size.max(level.proxy_buffers.1))),
+    };
     let intake = Intake::new(rate, *read);
     let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, why: String::new() };
     let postponed = !matches!(stream, Stream::Pipe(_)) && head.len() < 1460 && (!unbuffered || came);
@@ -5386,6 +5391,17 @@ pub(crate) mod tests {
         let c = crate::conf::build(&crate::config::parse("events { } http { proxy_ssl_server_name on; grpc_ssl_name n; server { location / { grpc_pass grpcs://127.0.0.1:1; } } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert!(!l.proxy_ssl.server_name && l.proxy_ssl.name.is_some());
+    }
+
+    #[test]
+    fn scgi_buffering_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_buffers 16 8k; scgi_temp_path /s 1 2; server { location / { scgi_pass 127.0.0.1:1; scgi_buffer_size 2k; scgi_buffers 4 4k; scgi_busy_buffers_size 8k; scgi_temp_file_write_size 16k; scgi_max_temp_file_size 0; scgi_limit_rate 40k; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((l.proxy_buffer_size, l.proxy_buffers, l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size), (2 << 10, (4, 4 << 10), Some(8 << 10), Some(16 << 10), 0));
+        assert_eq!((l.proxy_temp_path.as_path(), l.proxy_temp_levels.as_slice()), (std::path::Path::new("/s"), &[1, 2][..]));
+        assert_eq!(l.proxy_limit_rate.fixed().as_deref(), Some("40k"));
     }
 
     #[test]
