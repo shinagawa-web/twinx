@@ -494,7 +494,15 @@ async fn preread(client: &mut crate::stream::Stream, size: usize, timeout: Durat
 
 async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Config>, server: &mut Arc<Server>, mut tcp: TcpStream, addr: SocketAddr, session: &mut Session<'_>) -> (Option<crate::stream::Stream>, End) {
     if server.proxy_protocol_listen.contains(&addr) {
-        let Ok(Ok(proxied)) = tokio::time::timeout(Duration::from_secs(30), crate::proxy_protocol::read(&mut tcp)).await else { return (Some(crate::stream::Stream::Tcp(tcp)), End::Done) };
+        let proxied = match tokio::time::timeout(Duration::from_secs(30), crate::proxy_protocol::read(&mut tcp)).await {
+            Ok(Ok(proxied)) => proxied,
+            Ok(Err(line)) if !line.is_empty() => {
+                session.error(&server.error_log, ERROR, &format!("broken header: \"{line}\" while reading PROXY protocol"), true);
+                session.status.set(400);
+                return (Some(crate::stream::Stream::Tcp(tcp)), End::Done)
+            }
+            _ => return (Some(crate::stream::Stream::Tcp(tcp)), End::Done),
+        };
         let trusted = server.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(session.peer.ip())));
         if let Some(src) = proxied.src.filter(|_| trusted) { session.remote = src }
         session.proxied = Some(proxied);
@@ -618,7 +626,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     if let Some(tcp) = client.tcp() { let _ = tcp.set_nodelay(true); }
     let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0);
     let rates = (rate(&server.upload_rate), rate(&server.download_rate));
-    let Some((mut up, started)) = connect(server, session).await else { session.status.set(502); return (Some(client), End::Done) };
+    let Some((mut up, started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return (Some(client), End::Done) };
     up = match (up, &server.proxy_ssl) {
         (up, None) | (up @ (Up::Unix(_) | Up::Tls(_)), _) => up,
         (Up::Tcp(mut s), Some(base)) => {
@@ -685,10 +693,12 @@ async fn resolve(server: &Server, session: &Session<'_>, value: &str) -> Option<
     let port = value.rsplit_once(':').filter(|(h, _)| !h.ends_with(']') || h.starts_with('[')).and_then(|(h, p)| p.parse::<u16>().ok().filter(|p| *p > 0).map(|p| (h, p)));
     let Some((host, port)) = port else {
         session.error(&server.error_log, ERROR, &format!("no port in upstream \"{value}\""), true);
+        session.status.set(500);
         return None
     };
     let Some(resolver) = &server.resolver else {
         session.error(&server.error_log, ERROR, &format!("no resolver defined to resolve {host}"), true);
+        session.status.set(500);
         return None
     };
     match resolver.resolve(host, server.resolver_timeout).await {

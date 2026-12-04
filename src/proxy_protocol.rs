@@ -59,7 +59,7 @@ pub fn of(number: u64) -> Option<Arc<Proxied>> {
 
 pub async fn read(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Proxied, String> {
     let mut line = Vec::new();
-    while line != SIGNATURE && (SIGNATURE.starts_with(&line) || !line.ends_with(b"\r\n") && line.len() < 107) {
+    while line != SIGNATURE && (SIGNATURE.starts_with(&line) || !line.ends_with(b"\r\n") && line.len() < 107 && may_start(&line)) {
         line.push(stream.read_u8().await.map_err(|_| String::new())?);
     }
     if line == SIGNATURE {
@@ -70,6 +70,11 @@ pub async fn read(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Pr
         return parse_v2(head[0], head[1], body).ok_or_else(String::new);
     }
     parse(&line).ok_or_else(|| String::from_utf8_lossy(line.strip_suffix(b"\r\n").unwrap_or(&line)).into_owned())
+}
+
+fn may_start(line: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(b"PROXY ") else { return b"PROXY ".starts_with(line) };
+    [&b"UNKNOWN"[..], b"TCP4 ", b"TCP6 "].iter().any(|f| f.starts_with(rest) || rest.starts_with(f))
 }
 
 pub fn header(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
@@ -116,7 +121,12 @@ mod tests {
         assert_eq!(parse(b"PROXY UNKNOWN\r\n"), Some(Proxied { src: None, dst: None, tlvs: Vec::new() }));
         for bad in [&b"BOGUS TCP4 1.1.1.1 1.1.1.1 1 1\r\n"[..], b"PROXY TCP4 ::1 ::1 1 1\r\n", b"PROXY TCP5 1.1.1.1 1.1.1.1 1 1\r\n", b"PROXY TCP4 1.1.1.1 1.1.1.1 1\r\n"] { assert!(parse(bad).is_none()) }
         let mut short: &[u8] = b"BOGUS\r\n";
-        assert_eq!(rt.block_on(read(&mut short)).unwrap_err(), "BOGUS");
+        assert_eq!(rt.block_on(read(&mut short)).unwrap_err(), "B");
+        let mut invalid: &[u8] = b"PROXY INVALID";
+        assert_eq!(rt.block_on(read(&mut invalid)).unwrap_err(), "PROXY I");
+        let mut unknown: &[u8] = b"PROXY UNKNOWN 1 2\r\nrest";
+        assert!(rt.block_on(read(&mut unknown)).is_ok_and(|p| p.src.is_none()) && unknown == b"rest");
+        assert!(may_start(b"PROXY TCP") && may_start(b"PROXY TCP4 1.2") && !may_start(b"PROXY TCP5") && !may_start(b"PROXZ"));
         let _kept = keep(u64::MAX, Proxied { src: None, dst: None, tlvs: Vec::new() });
         assert!(of(u64::MAX).is_some());
         drop(_kept);
