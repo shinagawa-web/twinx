@@ -11,7 +11,7 @@ use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
 
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol", "ssl_client_verify"];
+pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol", "ssl_client_verify", "ssl_preread_server_name", "ssl_preread_alpn_protocols", "ssl_preread_protocol"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -124,6 +124,8 @@ pub struct Server {
     pub cert_vars: Option<(Vec<(Vec<Piece>, Vec<Piece>)>, std::path::PathBuf)>,
     pub tls: Option<Arc<crate::tls::ServerTls>>,
     pub preread: bool,
+    pub preread_buffer: usize,
+    pub preread_timeout: Duration,
     pub pass_to: Option<Vec<Piece>>,
     pub bind: Option<(Vec<Piece>, bool)>,
     pub pass_var: Option<Vec<Piece>>,
@@ -152,7 +154,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, preread_buffer: 16384, preread_timeout: Duration::from_secs(30), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
     }
 }
 
@@ -217,6 +219,7 @@ struct Session<'a> {
     ssl_alpn: RefCell<Option<String>>,
     ssl_protocol: RefCell<Option<String>>,
     ssl_client_verify: RefCell<Option<String>>,
+    preread: RefCell<Option<crate::tls::Hello>>,
     server_name: RefCell<String>,
     sets: RefCell<Vec<(String, Vec<u8>)>>,
 }
@@ -279,6 +282,9 @@ impl Session<'_> {
             "ssl_alpn_protocol" => self.ssl_alpn.borrow().clone()?,
             "ssl_protocol" => self.ssl_protocol.borrow().clone()?,
             "ssl_client_verify" => self.ssl_client_verify.borrow().clone()?,
+            "ssl_preread_server_name" => self.preread.borrow().as_ref()?.server_name.clone().unwrap_or_default(),
+            "ssl_preread_alpn_protocols" => self.preread.borrow().as_ref()?.alpn.clone().unwrap_or_default(),
+            "ssl_preread_protocol" => self.preread.borrow().as_ref()?.protocol().to_string(),
             "server_name" => self.server_name.borrow().clone(),
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
@@ -404,7 +410,7 @@ pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs
 
 async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(first) = servers.first() else { return };
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_client_verify: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_client_verify: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() };
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
@@ -437,38 +443,42 @@ impl Up {
     }
 }
 
-const PREREAD_TIMEOUT: Duration = Duration::from_secs(30);
-const PREREAD_BUFFER: usize = 16384;
+enum Preread {
+    Read(Vec<u8>, Option<crate::tls::Hello>),
+    Full,
+    Ended,
+}
 
-async fn preread(client: &mut crate::stream::Stream) -> (Vec<u8>, Option<String>) {
-    let deadline = Instant::now() + PREREAD_TIMEOUT;
+/// Reads from the client until the ClientHello is read or is known not to come: a plain
+/// connection is only peeked at, so what is read is still there for the upstream.
+async fn preread(client: &mut crate::stream::Stream, size: usize, timeout: Duration) -> Preread {
+    let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
     loop {
         let more = match &mut *client {
             crate::stream::Stream::Tcp(tcp) => {
-                let mut peeked = vec![0; PREREAD_BUFFER];
+                let mut peeked = vec![0; size];
                 let before = buf.len();
                 let n = loop {
                     match tokio::time::timeout_at(deadline.into(), tcp.peek(&mut peeked)).await {
-                        Ok(Ok(n)) if n > before || n == 0 => break n,
-                        Ok(Ok(_)) => tokio::time::sleep(Duration::from_millis(5)).await,
+                        Ok(Ok(n)) if n > before || n == 0 || n == size => break n,
+                        Ok(Ok(_)) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(5)).await,
                         _ => break 0,
                     }
                 };
                 peeked.truncate(n);
-                let more = n > before;
-                buf = peeked;
-                if let Some(found) = crate::tls::preread(&buf) { return (Vec::new(), found) }
-                more
+                buf = if n == 0 { buf } else { peeked };
+                n > before
             }
             other => {
                 let left = deadline.saturating_duration_since(Instant::now());
-                crate::stream::read_more_within(other, &mut buf, PREREAD_BUFFER, left).await > 0
+                crate::stream::read_more_within(other, &mut buf, size, left).await > 0
             }
         };
         let read = if matches!(*client, crate::stream::Stream::Tcp(_)) { Vec::new() } else { buf.clone() };
-        if let Some(found) = crate::tls::preread(&buf) { return (read, found) }
-        if !more || buf.len() >= PREREAD_BUFFER { return (read, None) }
+        if let Some(found) = crate::tls::preread(&buf) { return Preread::Read(read, found) }
+        if buf.len() >= size { return Preread::Full }
+        if !more { return Preread::Ended }
     }
 }
 
@@ -544,8 +554,18 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     } else { crate::stream::Stream::Tcp(tcp) };
     let mut read = Vec::new();
     if server.preread {
-        let (got, name) = preread(&mut client).await;
+        let (got, hello) = match preread(&mut client, server.preread_buffer, server.preread_timeout).await {
+            Preread::Read(got, hello) => (got, hello),
+            Preread::Full => {
+                session.error(&server.error_log, ERROR, "preread buffer full", true);
+                session.status.set(400);
+                return (Some(client), End::Done)
+            }
+            Preread::Ended => return (Some(client), End::Done),
+        };
         read = got;
+        let name = hello.as_ref().and_then(|h| h.server_name.clone()).filter(|n| !n.is_empty());
+        *session.preread.borrow_mut() = hello;
         if let Some((chosen, captures)) = name.and_then(|n| named(servers, &n)) {
             *server = chosen.clone();
             if !captures.is_empty() { *session.captures.borrow_mut() = captures }
@@ -911,19 +931,25 @@ mod tests {
 
     #[test]
     fn preread_peeks_at_a_plain_connection_and_reads_from_one_in_tls() {
+        let read = |p: Preread| match p { Preread::Read(got, hello) => Some((got, hello)), _ => None };
         crate::stream::block_on(async {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut other = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
             let mut s = crate::stream::Stream::Tcp(l.accept().await.unwrap().0);
             other.write_all(b"GET / HTTP/1.0\r\n").await.unwrap();
-            assert_eq!(preread(&mut s).await, (Vec::new(), None));
+            assert_eq!(read(preread(&mut s, 16384, Duration::from_secs(5)).await), Some((Vec::new(), None)));
             let mut got = [0; 3];
             s.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"GET");
             let (a, mut b) = tokio::io::duplex(64);
             let mut s = crate::stream::Stream::Pipe(a.into());
             b.write_all(b"plain").await.unwrap();
-            assert_eq!(preread(&mut s).await, (b"plain".to_vec(), None));
+            assert_eq!(read(preread(&mut s, 16384, Duration::from_secs(5)).await), Some((b"plain".to_vec(), None)));
+            let mut partial = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+            let mut s = crate::stream::Stream::Tcp(l.accept().await.unwrap().0);
+            partial.write_all(&[0x16, 3, 1, 0, 200, 1, 0, 0, 196]).await.unwrap();
+            assert!(matches!(preread(&mut s, 8, Duration::from_secs(5)).await, Preread::Full));
+            assert!(matches!(preread(&mut s, 16384, Duration::from_millis(50)).await, Preread::Ended));
         });
     }
 
@@ -1008,7 +1034,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_client_verify: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_client_verify: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() }
     }
 
     #[test]
