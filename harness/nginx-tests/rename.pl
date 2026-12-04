@@ -3,8 +3,9 @@
 # twinx names itself twinx, not nginx. These places in nginx-tests read the name,
 # so for twinx they change, and nothing else in nginx-tests does:
 #
-# - server_tokens.t and h2_server_tokens.t check the name in the Server header
-#   and in error pages; for twinx they expect "twinx" in exactly these places.
+# - server_tokens.t, h2_server_tokens.t and h3_server_tokens.t check the name
+#   in the Server header and in error pages; for twinx they expect "twinx" in
+#   exactly these places.
 # - mail_error_log.t and stream_error_log.t check the startup notice nginx
 #   writes to the global error log ("nginx/x.y.z"); for twinx they expect
 #   twinx's own ("twinx/x.y.z") in exactly these two checks each.
@@ -30,6 +31,12 @@ my %renames = (
 		[ 'qr/nginx\/\d+\.\d+\.\d+/', 'qr/twinx\/\d+\.\d+\.\d+/' ],
 		[ "'nginx', 'http2 tokens off 200'", "'twinx', 'http2 tokens off 200'" ],
 		[ "'nginx', 'http2 tokens off 404'", "'twinx', 'http2 tokens off 404'" ],
+		[ 'qr/nginx(?!\/)/', 'qr/twinx(?!\/)/' ],
+	],
+	'/nginx-tests/h3_server_tokens.t' => [
+		[ 'qr/nginx\/\d+\.\d+\.\d+/', 'qr/twinx\/\d+\.\d+\.\d+/' ],
+		[ "'nginx', 'http3 tokens off 200'", "'twinx', 'http3 tokens off 200'" ],
+		[ "'nginx', 'http3 tokens off 404'", "'twinx', 'http3 tokens off 404'" ],
 		[ 'qr/nginx(?!\/)/', 'qr/twinx(?!\/)/' ],
 	],
 	'/nginx-tests/mail_error_log.t' => [
