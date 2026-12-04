@@ -330,6 +330,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("stub_status", SRV | LOC, 0, 1, false),
     ("empty_gif", LOC, 0, 0, false),
     ("random_index", LOC, 1, 1, false),
+    ("valid_referers", HSL, 1, usize::MAX, false),
+    ("referer_hash_max_size", HSL, 1, 1, false),
+    ("referer_hash_bucket_size", HSL, 1, 1, false),
     ("mp4", LOC, 0, 0, false),
     ("flv", LOC, 0, 0, false),
     ("msie_refresh", HSL, 1, 1, false),
@@ -735,6 +738,7 @@ pub struct Level {
     pub auth_basic: Option<Template>,
     pub autoindex: bool,
     pub random_index: bool,
+    pub referers: Option<std::sync::Arc<crate::referer::Referers>>,
     pub stub_status: bool,
     pub empty_gif: bool,
     pub mp4: bool,
@@ -892,7 +896,7 @@ pub struct Location {
     pub args: Vec<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ServerName {
     Exact(String),
     Leading(String),
@@ -2075,6 +2079,10 @@ impl Builder<'_> {
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
         s.named = s.locations.iter().any(|l| matches!(l.kind, Match::Named));
+        let names = s.names.clone();
+        for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) {
+            if let Some(referers) = level.referers.as_mut().filter(|r| r.server_names) { std::sync::Arc::make_mut(referers).add_server_names(&names); }
+        }
         Ok(s)
     }
 
@@ -2598,6 +2606,8 @@ impl Builder<'_> {
                 "stub_status" => level.stub_status = true,
                 "empty_gif" => level.empty_gif = true,
                 "random_index" => level.random_index = flag(d).map_err(at)?,
+                "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&d.args).map_err(at)?)),
+                "referer_hash_max_size" | "referer_hash_bucket_size" => { d.args[0].parse::<usize>().map_err(|_| at("invalid number".into()))?; }
                 "mp4" => level.mp4 = true,
                 "flv" => level.flv = true,
                 "msie_refresh" => level.msie_refresh = flag(d).map_err(at)?,
@@ -3465,7 +3475,7 @@ fn fastcgi_traps(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
-fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
+pub(crate) fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
     let star = n.matches('*').count();

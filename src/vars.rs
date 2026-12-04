@@ -33,6 +33,7 @@ pub struct Shared {
     pub limit_conn: std::sync::OnceLock<&'static str>,
     pub realip: std::sync::OnceLock<(SocketAddr, SocketAddr)>,
     pub held: std::sync::Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
+    pub referers: std::sync::Mutex<Option<std::sync::Arc<crate::referer::Referers>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -345,6 +346,7 @@ pub enum Var {
     SslCurves,
     SslAlpnProtocol,
     DocumentRoot,
+    InvalidReferer,
     FastcgiScriptName,
     FastcgiPathInfo,
     RealpathRoot,
@@ -412,7 +414,7 @@ impl Var {
             ("ssl_client_raw_cert", Var::SslClient("raw_cert")), ("ssl_client_cert", Var::SslClient("cert")), ("ssl_client_escaped_cert", Var::SslClient("escaped_cert")),
             ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
             ("document_root", Var::DocumentRoot), ("fastcgi_script_name", Var::FastcgiScriptName), ("fastcgi_path_info", Var::FastcgiPathInfo), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
-            ("request_id", Var::RequestId), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
+            ("request_id", Var::RequestId), ("invalid_referer", Var::InvalidReferer), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
             ("connections_active", Var::Stat(crate::shm::Stat::Active)), ("connections_reading", Var::Stat(crate::shm::Stat::Reading)),
             ("connections_writing", Var::Stat(crate::shm::Stat::Writing)), ("connections_waiting", Var::Stat(crate::shm::Stat::Waiting)),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
@@ -493,6 +495,11 @@ impl Var {
             Var::RealpathRoot => std::fs::canonicalize(r.shared.files.lock().unwrap().clone()?.root(r, s)).ok()?.display().to_string(),
             Var::RequestFilename => r.shared.files.lock().unwrap().clone()?.filename(r, s)?,
             Var::RequestId => r.shared.id.get_or_init(request_id).clone(),
+            Var::InvalidReferer => {
+                let referers = r.shared.referers.lock().unwrap().clone();
+                let referer = r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("referer")).map(|h| h.1.as_str());
+                if referers.is_none_or(|v| v.valid(referer)) { String::new() } else { "1".to_string() }
+            }
             Var::IsArgs => (if Var::Args.value(r, s, now).is_some_and(|a| !a.is_empty()) { "?" } else { "" }).to_string(),
             Var::NginxVersion => env!("CARGO_PKG_VERSION").to_string(),
             Var::Hostname => hostname().to_string(),

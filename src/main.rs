@@ -9,6 +9,7 @@ mod conf;
 mod dav;
 mod expires;
 mod fastcgi;
+mod referer;
 mod uwsgi;
 mod explain;
 mod geo;
