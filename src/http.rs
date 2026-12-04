@@ -4157,7 +4157,7 @@ fn closes(version: &str, connection: &[&str]) -> bool {
     !matches!(version.strip_prefix("HTTP/1.").map(str::as_bytes), Some([b'1'..=b'9'])) || connection.iter().any(|v| v.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"close")))
 }
 
-fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Option<socket2::Socket> {
+pub fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Option<socket2::Socket> {
     use std::os::fd::AsRawFd;
     let s = socket2::Socket::new(socket2::Domain::for_address(*peer), socket2::Type::STREAM, None).ok()?;
     let set = |level: i32, name: i32| {

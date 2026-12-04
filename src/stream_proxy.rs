@@ -109,11 +109,12 @@ pub struct Server {
     pub tls: Option<Arc<crate::tls::ServerTls>>,
     pub preread: bool,
     pub pass_to: Option<Vec<Piece>>,
+    pub bind: Option<(Vec<Piece>, bool)>,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None }
     }
 }
 
@@ -517,9 +518,23 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         session.upstream.borrow_mut().addr = Some(addr);
         *session.upstream_name.borrow_mut() = Some(crate::unix::show(&addr));
         let started = Instant::now();
+        let bind = server.bind.as_ref().map(|(pieces, transparent)| (String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned(), *transparent)).filter(|(a, _)| !a.is_empty());
+        let socket = match bind.filter(|_| crate::unix::path(&addr).is_none()) {
+            None => None,
+            Some((a, transparent)) => match crate::conf::local_addr(&a).and_then(|local| crate::http::bound(&addr, (local, transparent))) {
+                Some(socket) => Some(socket),
+                None => { session.error(&server.error_log, ERROR, &format!("bind({a}) failed while connecting to upstream"), true); return None }
+            },
+        };
+        let tcp = async {
+            match socket {
+                Some(socket) => { socket.set_nonblocking(true)?; tokio::net::TcpSocket::from_std_stream(socket.into()).connect(addr).await }
+                None => TcpStream::connect(addr).await,
+            }
+        };
         let up = match crate::unix::path(&addr) {
             Some(path) => tokio::time::timeout(server.connect_timeout, tokio::net::UnixStream::connect(path)).await.map(|r| r.map(Up::Unix)),
-            None => tokio::time::timeout(server.connect_timeout, TcpStream::connect(addr)).await.map(|r| r.map(|s| { let _ = s.set_nodelay(true); Up::Tcp(s) })),
+            None => tokio::time::timeout(server.connect_timeout, tcp).await.map(|r| r.map(|s| { let _ = s.set_nodelay(true); Up::Tcp(s) })),
         };
         match up {
             Ok(Ok(up)) => {
@@ -628,6 +643,21 @@ mod tests {
         assert_eq!(pass_addr("127.0.0.1:8080"), Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(pass_addr("unix:/tmp/s"), Some(crate::unix::addr(std::path::Path::new("/tmp/s"))));
         assert_eq!(pass_addr("127.0.0.1"), None);
+    }
+
+    #[test]
+    fn a_connection_is_passed_on_from_the_bound_address() {
+        crate::stream::block_on(async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = front.local_addr().unwrap();
+            let bind = Some((vec![Piece::Text("127.0.0.2".into())], false));
+            let server = Arc::new(Server { listen: vec![local], pass: Some(backend.local_addr().unwrap()), bind, ..Server::default() });
+            let _client = TcpStream::connect(local).await.unwrap();
+            let (accepted, peer) = front.accept().await.unwrap();
+            tokio::task::spawn_local(serve(server, accepted, (local, peer, local)));
+            assert_eq!(backend.accept().await.unwrap().1.ip().to_string(), "127.0.0.2");
+        });
     }
 
     #[test]
