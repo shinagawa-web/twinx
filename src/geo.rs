@@ -59,18 +59,18 @@ fn v4(s: &str) -> Option<u128> {
     s.parse::<std::net::Ipv4Addr>().ok().map(|a| mapped(IpAddr::V4(a)))
 }
 
-pub fn parse(args: &[String], block: &[Directive], at: &str) -> Result<(String, Geo), String> {
+pub fn parse(args: &[String], block: &[Directive], at: &str, stream: bool) -> Result<(String, Geo), String> {
     let name = args.last().and_then(|a| a.strip_prefix('$')).ok_or_else(|| format!("invalid variable name \"{}\" in {at}", args.last().map_or("", |a| a.as_str())))?;
     let source = args.get(..args.len() - 1).and_then(|a| a.first()).map(|a| Template::parse(a)).transpose().map_err(|e| format!("{e} in {at}"))?;
     let ranges = block.iter().any(|d| d.name == "ranges" && d.args.is_empty());
     let mut geo = Geo { source, proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: if ranges { Kind::Ranges(Vec::new()) } else { Kind::Nets(Vec::new()) } };
     for d in block {
         let at = &d.at;
-        if d.args.is_empty() && matches!(d.name.as_str(), "ranges" | "proxy_recursive" | "volatile") { geo.recursive |= d.name == "proxy_recursive"; geo.volatile |= d.name == "volatile"; continue }
+        if d.args.is_empty() && (d.name == "ranges" || !stream && matches!(d.name.as_str(), "proxy_recursive" | "volatile")) { geo.recursive |= d.name == "proxy_recursive"; geo.volatile |= d.name == "volatile"; continue }
         if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the geo parameters in {at}")) }
         let (key, value) = (d.name.as_str(), &d.args[0]);
         if key == "default" { geo.default = Some(value.clone()); continue }
-        if key == "proxy" { geo.proxies.push(net(value).ok_or_else(|| format!("invalid network \"{value}\" in {at}"))?); continue }
+        if key == "proxy" && !stream { geo.proxies.push(net(value).ok_or_else(|| format!("invalid network \"{value}\" in {at}"))?); continue }
         let (target, delete) = if key == "delete" { (value.as_str(), true) } else { (key, false) };
         match &mut geo.kind {
             Kind::Nets(nets) => {
@@ -86,6 +86,10 @@ pub fn parse(args: &[String], block: &[Directive], at: &str) -> Result<(String, 
         }
     }
     Ok((name.to_string(), geo))
+}
+
+pub fn addr(text: &str) -> u128 {
+    ip(text).unwrap_or(mapped(IpAddr::V4(std::net::Ipv4Addr::BROADCAST)))
 }
 
 pub fn declare(name: String, geo: Geo) {
@@ -117,9 +121,13 @@ impl Geo {
 
     pub fn value(&self, r: &Request, s: &Sent) -> String {
         let addr = match &self.source {
-            Some(t) => ip(&t.render(r, s)).unwrap_or(mapped(IpAddr::V4(std::net::Ipv4Addr::BROADCAST))),
+            Some(t) => addr(&t.render(r, s)),
             None => forwarded(mapped(r.peer.ip()), &crate::vars::header(r, "x-forwarded-for").unwrap_or_default(), &self.proxies, self.recursive),
         };
+        self.lookup(addr)
+    }
+
+    pub fn lookup(&self, addr: u128) -> String {
         let found = match &self.kind {
             Kind::Nets(nets) => nets.iter().rev().filter(|e| e.0.holds(addr)).max_by_key(|e| e.0.len).map(|e| Some(e.1.clone())),
             Kind::Ranges(ranges) => ranges.iter().rev().find(|e| e.0 <= addr && addr <= e.1).map(|e| e.2.clone()),
@@ -134,7 +142,7 @@ mod tests {
 
     fn geo(args: &[&str], text: &str) -> Result<Geo, String> {
         let block = crate::config::parse(&format!("geo {{ {text} }}"), std::path::Path::new("t")).unwrap().remove(0).block.unwrap();
-        parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &block, "t:0").map(|g| g.1)
+        parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &block, "t:0", false).map(|g| g.1)
     }
 
     fn at(g: &Geo, addr: &str) -> String {
