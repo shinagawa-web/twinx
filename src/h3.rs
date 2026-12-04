@@ -236,6 +236,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                     Ok(()) => { let _ = send.reset(NO_ERROR.into()); return }
                     Err(_) => { watching = false; continue }
                 },
+                _ = send.stopped() => return,
             };
             let Some(part) = part else { return };
             let mut out = Vec::new();
@@ -604,6 +605,55 @@ mod tests {
         let logged = std::fs::read_to_string(&log).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(logged, "201 PASSED\n499 DELAYED\n");
+    }
+
+    #[test]
+    fn a_stream_stopped_while_its_answer_waits_on_the_upstream_ends_it_with_499() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let (upstream, _held) = crate::http::tests::listening(|_, s, held: &Arc<Mutex<Vec<std::net::TcpStream>>>| held.lock().unwrap().push(s));
+        let dir = std::env::temp_dir().join(format!("twinx-h3-stopped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("access.log");
+        let text = format!("events {{ }} http {{ log_format s '$uri:$status:$request_completion'; server {{ listen 127.0.0.1:1; access_log {} s; location / {{ proxy_pass http://{upstream}; }} }} }}", log.display());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &dir).unwrap());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let _busy = crate::http::tests::serving_on();
+        crate::stream::block_on(async {
+            let server = quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            let serving = endpoint.clone();
+            tokio::task::spawn_local(async move {
+                let incoming = serving.accept().await.unwrap();
+                connection(config, incoming, "127.0.0.1:1".parse().unwrap(), Busy::new()).await;
+            });
+            let mut user = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            user.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let conn = user.connect(at, "localhost").unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let mut block = vec![0, 0];
+            for (n, v) in [(&b":method"[..], &b"GET"[..]), (b":scheme", b"https"), (b":path", b"/x"), (b":authority", b"localhost")] { literal(&mut block, n, v); }
+            let mut out = Vec::new();
+            frame(&mut out, HEADERS, &block);
+            send.write_all(&out).await.unwrap();
+            send.finish().unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            recv.stop(0x10c_u32.into()).unwrap();
+            for _ in 0..500 {
+                if std::fs::read_to_string(&log).is_ok_and(|l| !l.is_empty()) { break }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            conn.close(0u32.into(), b"");
+        });
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(logged, "/x:499:\n");
     }
 
     #[test]
