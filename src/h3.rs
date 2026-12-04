@@ -88,34 +88,63 @@ pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
     }).collect()
 }
 
-fn endpoint(config: &Config, socket: UdpSocket, addr: SocketAddr) -> Option<quinn::Endpoint> {
-    let tls = config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).find_map(|s| s.tls.as_ref()?.quic())?;
-    let early_data = tls.max_early_data_size > 0;
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).ok()?;
-    let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto(Arc::new(crypto), early_data)));
+fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option<quinn::Endpoint> {
+    let default_server = crate::http::default_server(config, addr);
+    let tls = default_server.tls.as_ref().and_then(crate::tls::ServerTls::quic);
+    let tls = tls.or_else(|| config.servers.iter().filter(|s| s.sockets.contains(&(addr, true))).find_map(|s| s.tls.as_ref()?.quic()))?;
+    let quic = |tls: rustls::ServerConfig| Some((Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls.clone()).ok()?), tls.max_early_data_size > 0));
+    let default = quic(tls)?;
+    let choice = |s: &crate::conf::Server| Choice { names: s.names.clone(), reject: s.level.ssl_reject_handshake, quic: s.tls.as_ref().and_then(|t| quic(t.quic()?)) };
+    let servers = config.servers.iter().filter(|s| s.listen.contains(&addr)).map(choice).collect();
+    let crypto = Crypto { default, servers, fallback: Some(choice(default_server)) };
+    let server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     socket.set_nonblocking(true).ok()?;
     quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
 }
 
-struct Crypto(Arc<quinn::crypto::rustls::QuicServerConfig>, bool);
+type Quic = (Arc<quinn::crypto::rustls::QuicServerConfig>, bool);
+
+struct Choice { names: Vec<crate::conf::ServerName>, reject: bool, quic: Option<Quic> }
+
+struct Crypto {
+    default: Quic,
+    servers: Vec<Choice>,
+    fallback: Option<Choice>,
+}
+
+impl Crypto {
+    fn chosen(&self, hello: &[u8]) -> Result<&Quic, quinn_proto::TransportError> {
+        let Some(fallback) = &self.fallback else { return Ok(&self.default) };
+        let name = crate::tls::hello_name(hello).map(|n| n.strip_suffix('.').unwrap_or(&n).to_ascii_lowercase());
+        let on = self.servers.iter().map(|c| (c, &c.names[..]));
+        let server = crate::http::name_search(on, name.as_deref()).map_or(fallback, |(c, _, _)| c);
+        if server.reject {
+            return Err(quinn_proto::TransportError { code: quinn_proto::TransportErrorCode::crypto(0x70), frame: None, reason: "unrecognized name".into() });
+        }
+        Ok(server.quic.as_ref().unwrap_or(&self.default))
+    }
+}
 
 impl quinn::crypto::ServerConfig for Crypto {
     fn initial_keys(&self, version: u32, dst_cid: &quinn::ConnectionId) -> Result<quinn::crypto::Keys, quinn::crypto::UnsupportedVersion> {
-        self.0.initial_keys(version, dst_cid)
+        self.default.0.initial_keys(version, dst_cid)
     }
 
     fn retry_tag(&self, version: u32, orig_dst_cid: &quinn::ConnectionId, packet: &[u8]) -> [u8; 16] {
-        self.0.retry_tag(version, orig_dst_cid, packet)
+        self.default.0.retry_tag(version, orig_dst_cid, packet)
     }
 
     fn start_session(self: Arc<Self>, version: u32, params: &quinn_proto::transport_parameters::TransportParameters) -> Box<dyn quinn::crypto::Session> {
-        Box::new(Tracked { inner: self.0.clone().start_session(version, params), reused: false, early_data: self.1 })
+        let inner = self.default.0.clone().start_session(version, params);
+        Box::new(Tracked { inner, reused: false, early_data: self.default.1, hello: Some((self.clone(), version, *params, Vec::new())) })
     }
 }
 
 struct Handshake { server_name: Option<String>, reused: bool, early: bool }
 
-struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool }
+type Hello = (Arc<Crypto>, u32, quinn_proto::transport_parameters::TransportParameters, Vec<u8>);
+
+struct Tracked { inner: Box<dyn quinn::crypto::Session>, reused: bool, early_data: bool, hello: Option<Hello> }
 
 impl quinn::crypto::Session for Tracked {
     fn initial_keys(&self, dst_cid: &quinn::ConnectionId, side: quinn::Side) -> quinn::crypto::Keys {
@@ -144,6 +173,16 @@ impl quinn::crypto::Session for Tracked {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, quinn_proto::TransportError> {
+        if let Some((_, _, _, hello)) = &mut self.hello {
+            hello.extend_from_slice(buf);
+            let length = hello.get(1..4).map(|l| usize::from(l[0]) << 16 | usize::from(l[1]) << 8 | usize::from(l[2]));
+            if length.is_none_or(|l| hello.len() < 4 + l) { return Ok(false) }
+            let Some((crypto, version, params, hello)) = self.hello.take() else { return Ok(false) };
+            let (chosen, early_data) = crypto.chosen(&hello)?;
+            if !Arc::ptr_eq(chosen, &crypto.default.0) { self.inner = quinn::crypto::ServerConfig::start_session(chosen.clone(), version, &params); }
+            self.early_data = *early_data;
+            return self.read_handshake(&hello);
+        }
         crate::tls::take_resumed();
         let read = self.inner.read_handshake(buf);
         self.reused |= crate::tls::take_resumed();
@@ -741,7 +780,7 @@ mod tests {
         client.alpn_protocols = vec![b"h3".to_vec()];
         let _busy = crate::http::tests::serving_on();
         crate::stream::block_on(async {
-            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()), false)));
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: (Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()), false), servers: Vec::new(), fallback: None }));
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             let serving = endpoint.clone();
@@ -755,6 +794,55 @@ mod tests {
             user(conn.clone()).await;
             conn.close(0u32.into(), b"");
         });
+    }
+
+    fn hello(name: Option<&str>) -> Vec<u8> {
+        let mut ext = Vec::new();
+        if let Some(name) = name {
+            let n = name.len() as u16;
+            ext.extend_from_slice(&[0, 0]);
+            ext.extend_from_slice(&(n + 5).to_be_bytes());
+            ext.extend_from_slice(&(n + 3).to_be_bytes());
+            ext.push(0);
+            ext.extend_from_slice(&n.to_be_bytes());
+            ext.extend_from_slice(name.as_bytes());
+        }
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[0; 32]);
+        body.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut msg = vec![1, 0, (body.len() >> 8) as u8, body.len() as u8];
+        msg.extend_from_slice(&body);
+        msg
+    }
+
+    #[test]
+    fn a_quic_handshake_takes_the_server_its_name_chooses_or_is_rejected() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let quic = |early: bool| {
+            let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+            let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+            let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+            (Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()), early)
+        };
+        let exact = |n: &str| vec![crate::conf::ServerName::Exact(n.into())];
+        let (default, virtual_) = (quic(false), quic(true));
+        let crypto = Crypto {
+            default: default.clone(),
+            servers: vec![
+                Choice { names: exact("localhost"), reject: true, quic: None },
+                Choice { names: exact("virtual"), reject: false, quic: Some(virtual_.clone()) },
+                Choice { names: exact("bare"), reject: false, quic: None },
+            ],
+            fallback: Some(Choice { names: Vec::new(), reject: true, quic: None }),
+        };
+        let code = |r: Result<&Quic, quinn_proto::TransportError>| r.err().map(|e| e.code);
+        assert_eq!(code(crypto.chosen(&hello(None))), Some(quinn_proto::TransportErrorCode::crypto(0x70)));
+        assert_eq!(code(crypto.chosen(&hello(Some("other")))), Some(quinn_proto::TransportErrorCode::crypto(0x70)));
+        assert_eq!(code(crypto.chosen(&hello(Some("localhost")))), Some(quinn_proto::TransportErrorCode::crypto(0x70)));
+        assert!(crypto.chosen(&hello(Some("Virtual."))).is_ok_and(|q| Arc::ptr_eq(&q.0, &virtual_.0) && q.1));
+        assert!(crypto.chosen(&hello(Some("bare"))).is_ok_and(|q| Arc::ptr_eq(&q.0, &default.0) && !q.1));
     }
 
     #[test]
@@ -773,7 +861,7 @@ mod tests {
         client.enable_early_data = true;
         client.resumption = rustls::client::Resumption::in_memory_sessions(8);
         let seen = crate::stream::block_on(async {
-            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()), true)));
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: (Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()), true), servers: Vec::new(), fallback: None }));
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             let (tell, mut told) = mpsc::unbounded_channel();
