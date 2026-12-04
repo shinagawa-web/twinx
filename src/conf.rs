@@ -90,6 +90,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("server_names_hash_bucket_size", STREAM, 1, 1, false),
     ("server_names_hash_max_size", STREAM, 1, 1, false),
     ("ssl_preread", SSM, 1, 1, false),
+    ("preread_buffer_size", SSM, 1, 1, false),
+    ("preread_timeout", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
     ("ssl_certificate_key", SSM, 1, 1, false),
     ("ssl_password_file", SSM, 1, 1, false),
@@ -1901,6 +1903,8 @@ impl Builder<'_> {
                     }
                 }
                 "ssl_preread" => s.preread = flag(d).map_err(at)?,
+                "preread_buffer_size" => s.preread_buffer = size(&d.args[0]).map_err(at)? as usize,
+                "preread_timeout" => s.preread_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
                 "proxy_next_upstream" => s.next_upstream = flag(d).map_err(at)?,
                 "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
@@ -5875,7 +5879,7 @@ mod tests {
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { server { location / { msie_padding on; } } }").unwrap_err(), not_implemented("msie_padding"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
-        assert_eq!(build_text("stream { server { listen 1; return 1; preread_timeout 1s; } }").unwrap_err(), not_implemented("preread_timeout"));
+        assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
         assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
@@ -6102,12 +6106,12 @@ mod tests {
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
         // Each directive is noted as not implemented, and what comes after is read to the end.
-        let text = "events { }\nstream {\npreread_timeout 1s;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
+        let text = "events { }\nstream {\nproxy_socket_keepalive on;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         let (built, notes) = analyzed(text);
         let built = built.unwrap();
         assert_eq!((built.servers.len(), built.mail.len(), built.stream.len()), (1, 1, 1));
         let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" directive is not implemented by twinx");
-        assert_eq!(notes, [noted("preread_timeout", 3)]);
+        assert_eq!(notes, [noted("proxy_socket_keepalive", 3)]);
         // One nginx does not have is noted as unknown, as in http.
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");

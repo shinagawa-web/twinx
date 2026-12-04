@@ -1108,25 +1108,101 @@ pub fn hello_name(msg: &[u8]) -> Option<String> {
     None
 }
 
-pub fn preread(data: &[u8]) -> Option<Option<String>> {
+/// What a ClientHello tells before the handshake: $ssl_preread_server_name, $ssl_preread_alpn_protocols
+/// and the version of $ssl_preread_protocol.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Hello {
+    pub server_name: Option<String>,
+    pub alpn: Option<String>,
+    pub version: u16,
+}
+
+impl Hello {
+    pub fn protocol(&self) -> &'static str {
+        match self.version { 0x0002 => "SSLv2", 0x0300 => "SSLv3", 0x0301 => "TLSv1", 0x0302 => "TLSv1.1", 0x0303 => "TLSv1.2", 0x0304 => "TLSv1.3", _ => "" }
+    }
+}
+
+/// None while more data is needed; Some(None) when it is no ClientHello, or one that cannot be read.
+/// Only whole records are read, and the handshake message goes on from one record into the next.
+pub fn preread(data: &[u8]) -> Option<Option<Hello>> {
     let (mut msg, mut rest) = (Vec::new(), data);
-    loop {
-        match rest {
-            [] => return None,
-            [0x16, _, _, hi, lo, more @ ..] => {
-                let len = usize::from(u16::from_be_bytes([*hi, *lo]));
-                msg.extend_from_slice(&more[..len.min(more.len())]);
-                rest = more.get(len..).unwrap_or_default();
-            }
-            [0x16, ..] => return None,
-            _ => return Some(None),
-        }
-        match msg.as_slice() {
-            [1, a, b, c, body @ ..] if body.len() >= usize::from(*a) << 16 | usize::from(*b) << 8 | usize::from(*c) => return Some(sni(data)),
-            [1, ..] | [] => {}
-            [_, ..] => return Some(None),
+    while let [first, _, third, ..] = rest {
+        if rest.len() < 5 { break }
+        if first & 0x80 != 0 && *third == 1 { return Some(Some(Hello { version: u16::from_be_bytes([rest[3], rest[4]]), ..Hello::default() })) }
+        if *first != 0x16 || rest[1] != 3 { return Some(None) }
+        let len = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+        let Some(record) = rest.get(5..5 + len) else { break };
+        msg.extend_from_slice(record);
+        match client_hello(&msg) {
+            Ok(Some(hello)) => return Some(Some(hello)),
+            Ok(None) => rest = &rest[5 + len..],
+            Err(()) => return Some(None),
         }
     }
+    None
+}
+
+/// Ok(None) while the message goes on past these bytes.
+fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
+    struct Reader<'a> { msg: &'a [u8], at: usize, left: usize }
+    impl Reader<'_> {
+        fn take(&mut self, n: usize) -> Result<Option<&[u8]>, ()> {
+            if self.left < n { return Err(()) }
+            let Some(part) = self.msg.get(self.at..self.at + n) else { return Ok(None) };
+            (self.at, self.left) = (self.at + n, self.left - n);
+            Ok(Some(part))
+        }
+    }
+    macro_rules! take { ($r:expr, $n:expr) => { match $r.take($n)? { Some(p) => p, None => return Ok(None) } } }
+    let mut r = Reader { msg, at: 0, left: 4 };
+    let header = take!(r, 4);
+    if header[0] != 1 { return Err(()) }
+    r.left = usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]);
+    let version = take!(r, 2);
+    let mut hello = Hello { version: u16::from_be_bytes([version[0], version[1]]), ..Hello::default() };
+    take!(r, 32);
+    for width in [1, 2, 1] {
+        let len = take!(r, width).iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        take!(r, len);
+    }
+    if r.left > 0 { take!(r, 2); }
+    while r.left > 0 {
+        let ext = take!(r, 4);
+        let (kind, len) = (u16::from_be_bytes([ext[0], ext[1]]), usize::from(u16::from_be_bytes([ext[2], ext[3]])));
+        match kind {
+            0 if hello.server_name.is_none() => {
+                let list = take!(r, 2);
+                let list = usize::from(u16::from_be_bytes([list[0], list[1]]));
+                let head = take!(r, 3);
+                let n = usize::from(u16::from_be_bytes([head[1], head[2]]));
+                if head[0] != 0 || list < 3 + n { return Err(()) }
+                hello.server_name = Some(String::from_utf8_lossy(take!(r, n)).into_owned());
+                take!(r, list - 3 - n);
+            }
+            16 if hello.alpn.is_none() => {
+                let list = take!(r, 2);
+                let mut list = usize::from(u16::from_be_bytes([list[0], list[1]]));
+                let mut alpn = String::new();
+                loop {
+                    let n = usize::from(take!(r, 1)[0]);
+                    if n == 0 || list < 1 + n { return Err(()) }
+                    list -= 1 + n;
+                    alpn.push_str(&String::from_utf8_lossy(take!(r, n)));
+                    if list == 0 { break }
+                    alpn.push(',');
+                }
+                hello.alpn = Some(alpn);
+            }
+            43 => {
+                hello.version = 0x0304;
+                let n = usize::from(take!(r, 1)[0]);
+                take!(r, n);
+            }
+            _ => { take!(r, len); }
+        }
+    }
+    Ok(Some(hello))
 }
 
 pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<(Arc<ServerConfig>, T)>) -> Option<(Stream, T)> {
@@ -1414,16 +1490,36 @@ mod tests {
 
     #[test]
     fn preread_waits_for_the_whole_client_hello() {
+        let named = |name: &str| Some(Some(Hello { server_name: Some(name.into()), version: 0x0303, ..Hello::default() }));
         let full = hello("sni.example");
-        assert_eq!(preread(&full), Some(Some("sni.example".into())));
+        assert_eq!(preread(&full), named("sni.example"));
         assert_eq!(preread(&full[..3]), None);
         assert_eq!(preread(&full[..full.len() - 1]), None);
         assert_eq!(preread(b""), None);
         assert_eq!(preread(b"GET / HTTP/1.0\r\n"), Some(None));
         assert_eq!(preread(&[0x16, 3, 1, 0, 4, 2, 0, 0, 0]), Some(None));
+        assert_eq!(preread(&[0x16, 2, 1, 0, 4, 1, 0, 0, 0]), Some(None));
         let (one, two) = full[9..].split_at(20);
         let split = [&[0x16u8, 3, 1][..], &(one.len() as u16 + 4).to_be_bytes(), &full[5..9], one, &[0x16, 3, 1], &(two.len() as u16).to_be_bytes(), two].concat();
-        assert_eq!(preread(&split), Some(Some("sni.example".into())));
+        assert_eq!(preread(&split), named("sni.example"));
+        let mut short = full.clone();
+        short[8] -= 4;
+        assert_eq!(preread(&short), Some(None));
+    }
+
+    #[test]
+    fn preread_reads_the_protocol_and_alpn_of_a_client_hello() {
+        let with = |exts: &[u8]| {
+            let body = [&[3u8, 1][..], &[0; 32], &[0], &[0, 2, 0x13, 1], &[1, 0], &(exts.len() as u16).to_be_bytes(), exts].concat();
+            let msg = [&[1u8, 0][..], &(body.len() as u16).to_be_bytes(), &body].concat();
+            preread(&[&[0x16u8, 3, 0][..], &(msg.len() as u16).to_be_bytes(), &msg].concat()).flatten()
+        };
+        assert_eq!(with(&[]).map(|h| h.protocol()), Some("TLSv1"));
+        assert_eq!(with(&[0, 43, 0, 3, 2, 3, 4]).map(|h| h.protocol()), Some("TLSv1.3"));
+        assert_eq!(with(&[0, 16, 0, 9, 0, 7, 2, b'h', b'2', 3, b'f', b'o', b'o']).and_then(|h| h.alpn), Some("h2,foo".into()));
+        assert_eq!(with(&[0, 16, 0, 3, 0, 1, 0]), None);
+        let v2 = preread(&[0x80, 0x1c, 1, 0, 2, 0, 3]).flatten();
+        assert_eq!(v2.map(|h| h.protocol()), Some("SSLv2"));
     }
 
     #[test]
