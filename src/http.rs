@@ -3109,8 +3109,12 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
 }
 
 async fn unless_aborted<F: Future>(level: &Level, client: &Stream, f: F) -> Option<F::Output> {
-    if level.proxy_ignore_client_abort { return Some(f.await) }
+    if ignores_client_abort(level) { return Some(f.await) }
     unless_closed(client, f).await
+}
+
+fn ignores_client_abort(level: &Level) -> bool {
+    if level.scgi { level.scgi_ignore_client_abort } else { level.proxy_ignore_client_abort }
 }
 
 fn release(buffers: &mut Buffers, lent: &mut Vec<u8>, owned: bool, end: usize) {
@@ -5454,6 +5458,13 @@ pub(crate) mod tests {
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (2, 1, 2, false, false));
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (0, 0, 1, true, true));
+    }
+
+    #[test]
+    fn a_streamed_scgi_answer_ignores_the_client_abort_by_scgi_ignore_client_abort() {
+        let text = "events { } http { proxy_ignore_client_abort on; server { location /a { scgi_pass 127.0.0.1:1; scgi_ignore_client_abort on; proxy_ignore_client_abort off; } location /b { scgi_pass 127.0.0.1:1; } location /c { proxy_pass http://127.0.0.1:1; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        assert_eq!(c.servers[0].locations.iter().map(|l| ignores_client_abort(&l.level)).collect::<Vec<_>>(), [true, false, true]);
     }
 
     #[test]
