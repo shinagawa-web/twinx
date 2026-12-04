@@ -92,6 +92,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_preread", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
     ("ssl_certificate_key", SSM, 1, 1, false),
+    ("ssl_password_file", SSM, 1, 1, false),
     ("set_real_ip_from", SSM, 1, 1, false),
     ("allow", SSM, 1, 1, false),
     ("deny", SSM, 1, 1, false),
@@ -1783,7 +1784,7 @@ impl Builder<'_> {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).map(|(c, k)| (c.as_path(), k.as_path())).collect();
                 let options = crate::tls::Options { verify: false, sessions: server.sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
-                server.tls = Some(Arc::new(crate::tls::server((&files, None), None, &[], options)?));
+                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), None, &[], options)?));
             }
             servers.push(Arc::new(server));
         }
@@ -1899,6 +1900,7 @@ impl Builder<'_> {
                 }
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_certificate_key" => keys.get_or_insert_default().push(self.path(&d.args[0])),
+                "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
                 "set" => match crate::stream_proxy::template_with(&d.args[1], &self.stream_maps) {
                     Ok(pieces) => s.sets.push((d.args[0][1..].to_ascii_lowercase(), pieces)),
                     Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
@@ -5982,6 +5984,14 @@ mod tests {
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn stream_ssl_password_file_is_inherited_by_a_server_without_one() {
+        let c = build_text("stream { ssl_password_file outer; server { listen 9000; return 1; } server { listen 9001; return 1; ssl_password_file inner; } }").unwrap();
+        let file = |i: usize| c.stream[i].password_file.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        assert_eq!((file(0), file(1)), (Some("outer".into()), Some("inner".into())));
+        assert!(build_text("stream { server { listen 9000; return 1; ssl_password_file; } }").is_err());
     }
 
     #[test]
