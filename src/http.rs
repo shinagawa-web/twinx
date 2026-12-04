@@ -1970,9 +1970,9 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
         return Cow::Owned(Level {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_method: None, proxy_set_body: None, proxy_redirect: None,
             proxy_cache: level.uwsgi_cache.clone(), proxy_cache_key: level.uwsgi_cache_key.clone(), proxy_cache_valid: level.uwsgi_cache_valid.clone(),
-            proxy_cache_bypass: level.uwsgi_cache_bypass.clone(), proxy_no_cache: level.uwsgi_no_cache.clone(), proxy_cache_post: level.uwsgi_cache_post, proxy_cache_min_uses: level.uwsgi_cache_min_uses, proxy_cache_revalidate: false,
-            proxy_cache_use_stale: Vec::new(), proxy_cache_background_update: false, proxy_cache_lock: false,
-            proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_max_range_offset: None,
+            proxy_cache_bypass: level.uwsgi_cache_bypass.clone(), proxy_no_cache: level.uwsgi_no_cache.clone(), proxy_cache_post: level.uwsgi_cache_post, proxy_cache_min_uses: level.uwsgi_cache_min_uses, proxy_cache_revalidate: level.uwsgi_cache_revalidate,
+            proxy_cache_use_stale: level.uwsgi_cache_use_stale.clone(), proxy_cache_background_update: level.uwsgi_cache_background_update, proxy_cache_lock: level.uwsgi_cache_lock,
+            proxy_cache_lock_timeout: level.uwsgi_cache_lock_timeout, proxy_cache_lock_age: level.uwsgi_cache_lock_age, proxy_cache_max_range_offset: level.uwsgi_cache_max_range_offset,
             proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: None,
             proxy_buffering: level.uwsgi_buffering, proxy_request_buffering: level.uwsgi_request_buffering,
             proxy_buffer_size: level.uwsgi_buffer_size, proxy_buffers: level.uwsgi_buffers, proxy_busy_buffers_size: level.uwsgi_busy_buffers_size, proxy_temp_file_write_size: level.uwsgi_temp_file_write_size,
@@ -4006,9 +4006,12 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let mut req = if crate::vars::plain(req.as_bytes()) { req.into_bytes() } else { crate::vars::bytes(&req) };
     if level.uwsgi {
         let own: Vec<(String, Vec<u8>)> = level.uwsgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
-        let hidden: Vec<&str> = level.uwsgi_param.iter().map(|p| p.0.as_str()).collect();
+        let mut hidden: Vec<&str> = level.uwsgi_param.iter().map(|p| p.0.as_str()).collect();
+        if level.proxy_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
         let mut params = if level.uwsgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
         params.splice(0..0, own);
+        let asked = stale.iter().filter(|_| revalidate).flat_map(|e| e.conditions()).map(|(n, v)| (format!("HTTP_{}", n.to_ascii_uppercase().replace('-', "_")), v.into_bytes()));
+        params.extend(asked.filter(|(n, _)| !level.uwsgi_param.iter().any(|p| p.0 == *n)).collect::<Vec<_>>());
         req = match crate::uwsgi::packet(&params, level.uwsgi_modifier) {
             Ok(packet) => packet,
             Err(n) => { error_log(level, r, &format!("uwsgi request is too big: {n}")); return special(500) }
@@ -5544,6 +5547,19 @@ pub(crate) mod tests {
         assert_eq!((l.proxy_cache_lock_timeout, l.proxy_cache_lock_age), (Duration::from_millis(300), Duration::from_secs(2)));
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
         assert_eq!((l.proxy_cache_use_stale.len(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset), (0, false, true, None));
+        assert_eq!(l.proxy_cache_lock_timeout, crate::cache::LOCK_TIMEOUT);
+    }
+
+    #[test]
+    fn uwsgi_stale_lock_and_revalidate_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_cache_use_stale error; proxy_cache_lock on; proxy_cache_max_range_offset 9; proxy_cache_revalidate on; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_cache_use_stale updating http_500; uwsgi_cache_background_update on; uwsgi_cache_lock_timeout 300ms; uwsgi_cache_lock_age 2s; uwsgi_cache_max_range_offset 2; uwsgi_cache_revalidate on; } location /l { uwsgi_pass 127.0.0.1:1; uwsgi_cache_lock on; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((l.proxy_cache_use_stale.as_slice(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset, l.proxy_cache_revalidate), (&["updating".to_string(), "http_500".to_string()][..], true, false, Some(2), true));
+        assert_eq!((l.proxy_cache_lock_timeout, l.proxy_cache_lock_age), (Duration::from_millis(300), Duration::from_secs(2)));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert_eq!((l.proxy_cache_use_stale.len(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset, l.proxy_cache_revalidate), (0, false, true, None, false));
         assert_eq!(l.proxy_cache_lock_timeout, crate::cache::LOCK_TIMEOUT);
     }
 
