@@ -801,9 +801,6 @@ impl ServerTls {
         config.alpn_protocols = vec![b"h3".to_vec()];
         if config.max_early_data_size > 0 {
             config.max_early_data_size = u32::MAX;
-        } else {
-            // QUIC resends a ticket the client has not acknowledged yet, and nginx-tests' client takes a ticket sent again for a different one.
-            config.send_tls13_tickets = 0;
         }
         noting(&mut config);
         Some(config)
