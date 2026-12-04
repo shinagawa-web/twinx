@@ -483,6 +483,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("grpc_next_upstream_tries", HSL, 1, 1, false),
     ("grpc_next_upstream_timeout", HSL, 1, 1, false),
     ("grpc_intercept_errors", HSL, 1, 1, false),
+    ("grpc_hide_header", HSL, 1, 1, false),
+    ("grpc_pass_header", HSL, 1, 1, false),
+    ("grpc_ignore_headers", HSL, 1, usize::MAX, false),
+    ("grpc_bind", HSL, 1, 2, false),
+    ("grpc_socket_keepalive", HSL, 1, 1, false),
     ("grpc_ssl_session_reuse", HSL, 1, 1, false),
     ("grpc_ssl_certificate", HSL, 1, 1, false),
     ("grpc_ssl_certificate_key", HSL, 1, 1, false),
@@ -587,7 +592,7 @@ const REPEATED: &[&str] = &[
     "error_log", "load_module", "thread_pool", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid",
-    "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "geoip_proxy",
+    "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "geoip_proxy",
     "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny", "modern_browser", "ancient_browser", "modern_browser_value", "ancient_browser_value",
 ];
@@ -947,6 +952,11 @@ pub struct Level {
     pub grpc_timeouts: [Duration; 3],
     pub grpc_next_upstream: (Vec<String>, usize, Duration),
     pub grpc_intercept_errors: bool,
+    pub grpc_hide_header: Vec<String>,
+    pub grpc_pass_header: Vec<String>,
+    pub grpc_ignore_headers: Vec<String>,
+    pub grpc_bind: Option<(Template, bool)>,
+    pub grpc_socket_keepalive: bool,
     pub autoindex_format: crate::autoindex::Format,
     pub autoindex_exact_size: bool,
     pub autoindex_localtime: bool,
@@ -2752,6 +2762,7 @@ impl Builder<'_> {
         let mut types: Option<HashMap<String, String>> = None;
         let (mut hidden, mut passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let (mut fastcgi_hidden, mut fastcgi_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
+        let (mut grpc_hidden, mut grpc_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
         let mut flags: Option<Option<Vec<CookieFlags>>> = None;
         let (mut redirects, mut own_proxy): (Option<Option<Vec<CookieRewrite>>>, bool) = (None, false);
@@ -3026,10 +3037,10 @@ impl Builder<'_> {
                 }
                 "proxy_force_ranges" => level.proxy_force_ranges = flag(d).map_err(at)?,
                 "max_ranges" => level.max_ranges = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
-                "proxy_ignore_headers" | "fastcgi_ignore_headers" => {
+                "proxy_ignore_headers" | "fastcgi_ignore_headers" | "grpc_ignore_headers" => {
                     const VALUES: &[&str] = &["x-accel-redirect", "x-accel-expires", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset", "expires", "cache-control", "set-cookie", "vary"];
                     let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| (a, &v.at)));
-                    *if d.name == "proxy_ignore_headers" { &mut level.proxy_ignore_headers } else { &mut level.fastcgi_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
+                    *match d.name.as_str() { "proxy_ignore_headers" => &mut level.proxy_ignore_headers, "fastcgi_ignore_headers" => &mut level.fastcgi_ignore_headers, _ => &mut level.grpc_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
                 }
                 "proxy_request_buffering" => level.proxy_request_buffering = flag(d).map_err(at)?,
                 "proxy_http_version" => {
@@ -3049,11 +3060,13 @@ impl Builder<'_> {
                 }
                 "proxy_bind" => level.proxy_bind = proxy_bind(&d.args).map_err(at)?,
                 "fastcgi_bind" => level.fastcgi_bind = proxy_bind(&d.args).map_err(at)?,
+                "grpc_bind" => level.grpc_bind = proxy_bind(&d.args).map_err(at)?,
                 "fastcgi_next_upstream_tries" => level.fastcgi_next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "fastcgi_next_upstream_timeout" => level.fastcgi_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
                 "fastcgi_send_timeout" => level.fastcgi_send_timeout = millis(&d.args[0]).map_err(at)?,
                 "fastcgi_connect_timeout" => level.fastcgi_connect_timeout = millis(&d.args[0]).map_err(at)?,
                 "fastcgi_socket_keepalive" => level.fastcgi_socket_keepalive = flag(d).map_err(at)?,
+                "grpc_socket_keepalive" => level.grpc_socket_keepalive = flag(d).map_err(at)?,
                 "fastcgi_send_lowat" => {
                     size(&d.args[0]).map_err(|_| invalid())?;
                     self.obsolete.push(format!("\"fastcgi_send_lowat\" is not supported, ignored in {}", d.at));
@@ -3188,6 +3201,8 @@ impl Builder<'_> {
                 "proxy_pass_header" => passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
                 "fastcgi_hide_header" => fastcgi_hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
                 "fastcgi_pass_header" => fastcgi_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
+                "grpc_hide_header" => grpc_hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
+                "grpc_pass_header" => grpc_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
                 "gzip_static" => level.gzip_static = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"gzip_static\" directive, it must be \"on\", \"off\" or \"always\"", d.args[0])))?.1,
                 "gunzip" => level.gunzip = flag(d).map_err(at)?,
                 "gzip" => level.gzip = flag(d).map_err(at)?,
@@ -3420,6 +3435,8 @@ impl Builder<'_> {
         if let Some(passed) = passed { level.proxy_pass_header = passed; }
         if let Some(hidden) = fastcgi_hidden { level.fastcgi_hide_header = hidden; }
         if let Some(passed) = fastcgi_passed { level.fastcgi_pass_header = passed; }
+        if let Some(hidden) = grpc_hidden { level.grpc_hide_header = hidden; }
+        if let Some(passed) = grpc_passed { level.grpc_pass_header = passed; }
         let [domain, path] = cookies;
         if let Some(domain) = domain { level.proxy_cookie_domain = domain; }
         if let Some(path) = path { level.proxy_cookie_path = path; }
@@ -6079,6 +6096,17 @@ mod tests {
         assert!(own.proxy_ssl.conf_commands[0].0 == "PrivateKey" && own.proxy_ssl.conf_commands[0].1.ends_with("/k.key"));
         assert_eq!(inherited.proxy_ssl.conf_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
         assert!(inherited.uwsgi_ssl.conf_commands[0].1.ends_with("/c.crt") && inherited.grpc_ssl.conf_commands.is_empty());
+    }
+
+    #[test]
+    fn grpc_header_and_connection_directives_are_kept_apart_from_proxy() {
+        let c = build_text("http { grpc_hide_header X-A; grpc_ignore_headers X-Accel-Redirect; proxy_bind 127.0.0.3; server { listen 127.0.0.1:8080; \
+            location /a { grpc_hide_header X-B; grpc_pass_header X-Accel-Buffering; grpc_bind 127.0.0.2 transparent; grpc_socket_keepalive on; } location /b { } } }").unwrap();
+        let [a, b] = [0, 1].map(|i| &c.servers[0].locations[i].level);
+        assert_eq!((a.grpc_hide_header.clone(), a.grpc_pass_header.clone(), b.grpc_hide_header.clone()), (vec!["x-b".to_string()], vec!["x-accel-buffering".to_string()], vec!["x-a".to_string()]));
+        assert!(a.proxy_hide_header.is_empty() && a.proxy_ignore_headers.is_empty() && a.grpc_ignore_headers == ["x-accel-redirect"]);
+        assert!(a.grpc_bind.as_ref().is_some_and(|b| b.1) && b.grpc_bind.is_none() && a.grpc_socket_keepalive && !b.grpc_socket_keepalive && !a.proxy_socket_keepalive);
+        assert!(build_text("http { grpc_ignore_headers Server; }").is_err());
     }
 
     #[test]
