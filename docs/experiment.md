@@ -21,7 +21,8 @@ Each stage is a list of nginx-tests files (`harness/stages.toml`). A stage is do
 | 5 | Caching (proxy_cache), and kept connections to servers | done at v0.5.0 (2026-11-25): those that also need only cache and upstream_keepalive (30; fastcgi, grpc, HTTP/3 and other modules wait), and twinx's own tests of behaviour nginx-tests does not check (29) |
 | 6 | What the files of stage 5 leave unchecked | twinx's own tests of behaviour nginx-tests does not check |
 | 7 | Configurations people write | done at v0.7.0 (2026-12-03): those that also need only map, geo, split_clients, charset, auth_basic, autoindex, limit_req, limit_conn, realip and auth_request (44; fastcgi, uwsgi, scgi, memcached, grpc, HTTP/3 and other modules wait), and one of twinx's own tests; all 43 files that count pass |
-| 8 | Access, fastcgi and stub_status | those that also need only access, fastcgi and stub_status (20), and the HTTP files that use directives twinx did not accept yet and the image can run (74, #724), and the scgi, memcached, uwsgi and grpc files the image runs since #731 (18), the mp4 files the image runs with ffmpeg since #734 (4), the group B extra tests of #736 (33), the HTTP/3 files (24, #724), then stream (85), then mail (16); 274 files |
+| 8 | Access, fastcgi and stub_status | cut at v0.8.0 (2026-12-04): the 130 files that passed then, of those that also need only access, fastcgi and stub_status (20), the HTTP files that use directives twinx did not accept yet (#724), the scgi, memcached, uwsgi, grpc and mp4 files, stream and mail; the HTTP/3 files and proxy_h2_keepalive.t moved to stage 9 |
+| 9 | What stage 8 had not passed at v0.8.0, and HTTP/3 | the stage 8 files that did not pass at v0.8.0 (38 HTTP, the 33 group B extra tests of #736, 48 stream), all 24 HTTP/3 files (QUIC key update, #880; until they prove stable) and proxy_h2_keepalive.t (#865); 144 files |
 
 ## The automated loop
 
