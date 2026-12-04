@@ -96,6 +96,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_stapling_responder", SSM, 1, 1, false),
     ("ssl_stapling_verify", SSM, 1, 1, false),
     ("preread_buffer_size", SSM, 1, 1, false),
+    ("proxy_buffer_size", SSM, 1, 1, false),
+    ("tcp_nodelay", SSM, 1, 1, false),
     ("preread_timeout", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
     ("ssl_certificate_key", SSM, 1, 1, false),
@@ -1946,6 +1948,8 @@ impl Builder<'_> {
                 "preread_buffer_size" => s.preread_buffer = size(&d.args[0]).map_err(at)? as usize,
                 "preread_timeout" => s.preread_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
+                "proxy_buffer_size" => s.buffer = size(&d.args[0]).map_err(at)? as usize,
+                "tcp_nodelay" => s.nodelay = flag(d).map_err(at)?,
                 "proxy_next_upstream" => s.next_upstream = flag(d).map_err(at)?,
                 "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
                 "proxy_ssl_session_reuse" => { s.proxy_ssl_reuse = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
@@ -6157,9 +6161,9 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"msie_padding\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
-        let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_buffer_size 1k; proxy_pass u; } }");
+        let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_socket_keepalive on; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:1: \"proxy_buffer_size\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:1: \"proxy_socket_keepalive\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
         assert_eq!(build_text("msie_padding on;").unwrap_err(), "\"msie_padding\" directive is not implemented by twinx in t.conf:1");
     }
@@ -6266,6 +6270,14 @@ mod tests {
         assert_eq!(build_text("stream { server { listen 9000; return 1; set v 1; } }").unwrap_err(), "invalid variable name \"v\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 9000; return 1; set $Remote_Addr 1; } }").unwrap_err(), "the duplicate \"Remote_Addr\" variable in t.conf:1");
         assert!(build_text("stream { set $v 1; server { listen 9000; return 1; } }").is_err());
+    }
+
+    #[test]
+    fn stream_servers_take_proxy_buffer_size_and_tcp_nodelay_from_the_stream_block() {
+        let c = build_text("stream { proxy_buffer_size 1; tcp_nodelay off; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; tcp_nodelay on; proxy_buffer_size 4k; } }").unwrap();
+        assert_eq!((c.stream[0].buffer, c.stream[0].nodelay, c.stream[1].buffer, c.stream[1].nodelay), (1, false, 4096, true));
+        let c = build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; } }").unwrap();
+        assert_eq!((c.stream[0].buffer, c.stream[0].nodelay), (16384, true));
     }
 
     #[test]
