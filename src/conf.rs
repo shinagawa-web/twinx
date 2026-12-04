@@ -1955,12 +1955,12 @@ impl Builder<'_> {
                 self.check(e, SUPS)?;
                 match stream_peer(&e.args) {
                     Ok(Ok((p, None))) => peers.push(p),
-                    Ok(Ok((p, Some((host, port))))) => resolving.push((p, host, port, e.at.clone())),
+                    Ok(Ok((peer, Some((host, port, service))))) => resolving.push((crate::stream_proxy::Resolving { peer, host, port, service }, e.at.clone())),
                     Ok(Err(m)) => stream_unimplemented(&e.at, m)?,
                     Err(m) => return Err(format!("{m} in {}", e.at)),
                 }
             }
-            if let Some((_, _, _, at)) = resolving.first() {
+            if let Some((_, at)) = resolving.first() {
                 if !shared { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
                 let resolver = match resolver {
                     Some(r) => Some(r),
@@ -1975,7 +1975,7 @@ impl Builder<'_> {
             let mut group = crate::stream_proxy::Group::new(d.args[0].clone(), peers);
             group.balance = balance;
             if shared && !crate::config::analyzing() { group.share().map_err(|m| format!("{m} in {}", d.at))? }
-            group.resolving = resolving.into_iter().map(|(p, host, port, _)| (p, host, port)).collect();
+            group.resolving = resolving.into_iter().map(|(r, _)| r).collect();
             group.resolver = stream_resolver;
             group.zone = zone.filter(|_| !group.resolving.is_empty());
             self.stream_groups.push(Arc::new(group));
@@ -4586,11 +4586,11 @@ fn stream_access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
     }
 }
 
-type Resolving = Option<(String, u16)>;
+type Resolving = Option<(String, u16, Option<String>)>;
 
 fn stream_peer(args: &[String]) -> Result<Result<(crate::stream_proxy::Peer, Resolving), String>, String> {
     let mut peer = crate::stream_proxy::Peer { name: args[0].clone(), addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
-    let mut resolve = false;
+    let (mut resolve, mut service) = (false, None);
     for a in &args[1..] {
         let (name, value) = a.split_once('=').unwrap_or((a, ""));
         let number = || value.parse::<u64>().map_err(|_| format!("invalid parameter \"{a}\""));
@@ -4602,14 +4602,25 @@ fn stream_peer(args: &[String]) -> Result<Result<(crate::stream_proxy::Peer, Res
             "down" if value.is_empty() => peer.down = true,
             "backup" if value.is_empty() => peer.backup = true,
             "resolve" if value.is_empty() => resolve = true,
-            "service" => return Ok(Err(format!("the \"{name}\" parameter of \"server\" is not implemented by twinx"))),
+            "service" if a.contains('=') => {
+                if value.is_empty() { return Err("service is empty".into()) }
+                service = Some(value.to_string())
+            }
             _ => return Err(format!("invalid parameter \"{a}\"")),
         }
+    }
+    if let Some(service) = service {
+        let host = &args[0];
+        if !resolve { return Err(format!("service upstream \"{host}\" requires \"resolve\" parameter")) }
+        if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
+        if host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
+        let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
+        return Ok(Ok((peer, Some((host.clone(), 0, Some(name))))))
     }
     if resolve && args[0].parse::<SocketAddr>().is_err() && !args[0].starts_with("unix:") {
         let (host, port) = args[0].rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{}\"", args[0]))?;
         let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{}\"", args[0]))?;
-        return Ok(Ok((peer, Some((host.to_string(), port)))))
+        return Ok(Ok((peer, Some((host.to_string(), port, None)))))
     }
     match stream_upstream(&args[0]) {
         Ok(addr) => peer.addr = addr,
@@ -6789,13 +6800,19 @@ mod tests {
         assert_eq!(err("stream { upstream u { server 127.0.0.1:1 max_conns=x; } }"), "invalid parameter \"max_conns=x\" in t.conf:1");
         let c = build_text("stream { resolver 127.0.0.1:5353 valid=1s; upstream u { zone z 1m; server example.net:80 resolve max_fails=0; server 127.0.0.1:1 resolve; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
         let g = c.stream[0].group.as_ref().unwrap();
-        assert_eq!((g.peers.len(), g.resolving.len(), g.resolving[0].1.as_str(), g.resolving[0].2, g.resolving[0].0.max_fails), (1, 1, "example.net", 80, 0));
+        assert_eq!((g.peers.len(), g.resolving.len(), g.resolving[0].host.as_str(), g.resolving[0].port, g.resolving[0].peer.max_fails), (1, 1, "example.net", 80, 0));
         assert!(g.resolver.is_some());
         assert!(build_text("stream { upstream u { zone z 1m; resolver 127.0.0.1; resolver_timeout 2s; server example.net:80 resolve; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap().stream[0].group.as_ref().unwrap().resolver.as_ref().is_some_and(|r| r.1 == Duration::from_secs(2)));
         assert_eq!(err("stream { resolver 127.0.0.1; upstream u { server example.net:80 resolve; } }"), "resolving names at run time requires upstream \"u\" in t.conf:1 to be in shared memory");
         assert_eq!(err("stream { upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
         assert_eq!(err("stream { upstream u { zone z 1m; server example.net resolve; } }"), "no port in upstream \"example.net\" in t.conf:1");
-        assert_eq!(err("stream { upstream u { server 127.0.0.1:1 service=http; } }"), "the \"service\" parameter of \"server\" is not implemented by twinx in t.conf:1");
+        let c = build_text("stream { resolver 127.0.0.1; upstream u { zone z 1m; server example.net resolve service=http; server example.org resolve service=_ldap._udp; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
+        let g = c.stream[0].group.as_ref().unwrap();
+        assert_eq!(g.resolving.iter().map(|r| r.service.as_deref()).collect::<Vec<_>>(), [Some("_http._tcp.example.net"), Some("_ldap._udp.example.org")]);
+        assert_eq!(err("stream { upstream u { server example.net service=http; } }"), "service upstream \"example.net\" requires \"resolve\" parameter in t.conf:1");
+        assert_eq!(err("stream { upstream u { zone z 1m; server example.net:80 resolve service=http; } }"), "service upstream \"example.net:80\" may not have port in t.conf:1");
+        assert_eq!(err("stream { upstream u { zone z 1m; server 127.0.0.1 resolve service=http; } }"), "service upstream \"127.0.0.1\" requires domain name in t.conf:1");
+        assert_eq!(err("stream { upstream u { zone z 1m; server example.net resolve service=; } }"), "service is empty in t.conf:1");
         assert_eq!(err("stream { upstream u { proxy_timeout 1s; } }"), "\"proxy_timeout\" directive is not allowed here in t.conf:1");
         let c = build_text("stream { upstream u { hash $remote_addr consistent; server 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
         assert!(matches!(c.stream[0].group.as_ref().unwrap().balance, crate::stream_proxy::Balance::Consistent(_, ref p) if p.len() == 160));
