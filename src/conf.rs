@@ -94,6 +94,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_certificate_key", SSM, 1, 1, false),
     ("ssl_password_file", SSM, 1, 1, false),
     ("ssl_certificate_cache", SSM, 1, 3, false),
+    ("ssl_protocols", SSM, 1, usize::MAX, false),
+    ("ssl_ciphers", SSM, 1, 1, false),
+    ("ssl_prefer_server_ciphers", SSM, 1, 1, false),
+    ("ssl_conf_command", SSM, 2, 2, false),
     ("ssl_alpn", SSM, 1, usize::MAX, false),
     ("ssl_session_tickets", SSM, 1, 1, false),
     ("set_real_ip_from", SSM, 1, 1, false),
@@ -1788,8 +1792,13 @@ impl Builder<'_> {
             if default_ssl && server.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", d.at)) }
             if !server.certificates.is_empty() && !crate::config::analyzing() {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
-                let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).map(|(c, k)| (c.as_path(), k.as_path())).collect();
-                let options = crate::tls::Options { verify: false, sessions: server.sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+                let mut options = crate::tls::Options { verify: false, sessions: server.sessions, compress: false, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+                if let Some((list, at)) = &server.ciphers {
+                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    options.ciphers = Some(list.clone());
+                }
+                let extra = conf_commands(&server.conf_commands, &mut options)?;
+                let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).chain(extra[0].iter().zip(&extra[1])).map(|(c, k)| (c.as_path(), k.as_path())).collect();
                 let variable = files.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$')));
                 if variable {
                     let template = |p: &Path| crate::stream_proxy::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
@@ -1811,6 +1820,7 @@ impl Builder<'_> {
         let (mut certificates, mut keys): (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>) = (None, None);
         let mut proxy_ssl = None;
         let mut commands: Option<Vec<(String, String)>> = None;
+        let mut ssl_commands: Option<Vec<(String, String)>> = None;
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 check_unread(std::slice::from_ref(d), Some(context))?;
@@ -1915,6 +1925,13 @@ impl Builder<'_> {
                 "ssl_session_tickets" => s.sessions.tickets = flag(d).map_err(at)?,
                 "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
                 "ssl_certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
+                "ssl_protocols" => s.protocols = protocols(&d.args).map_err(at)?,
+                "ssl_ciphers" => s.ciphers = Some((d.args[0].clone(), d.at.clone())),
+                "ssl_prefer_server_ciphers" => s.prefer = flag(d).map_err(at)?,
+                "ssl_conf_command" => {
+                    let value = if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
+                    ssl_commands.get_or_insert_default().push((d.args[0].clone(), value));
+                }
                 "ssl_alpn" => {
                     if d.args.iter().any(|a| a.len() > 255) { return Err(at("\"ssl_alpn\" directive protocol too long".into())) }
                     s.alpn = d.args.iter().map(|a| a.as_bytes().to_vec()).collect();
@@ -1968,6 +1985,7 @@ impl Builder<'_> {
         if let Some(certificates) = certificates { s.certificates = certificates }
         if let Some(keys) = keys { s.keys = keys }
         if let Some(commands) = commands { s.proxy_ssl_commands = commands }
+        if let Some(commands) = ssl_commands { s.conf_commands = commands }
         if let Some(on) = proxy_ssl {
             let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
             let names = s.proxy_ssl_files.0.clone().zip(s.proxy_ssl_files.1.clone()).filter(|(c, _)| !c.is_empty());
@@ -6026,6 +6044,15 @@ mod tests {
         assert_eq!((c.stream[0].alpn.clone(), c.stream[1].alpn.clone()), (vec![b"a".to_vec(), b"b".to_vec()], vec![b"c".to_vec()]));
         let long = "x".repeat(256);
         assert_eq!(build_text(&format!("stream {{ server {{ listen 9000; return 1; ssl_alpn a {long}; }} }}")).unwrap_err(), "\"ssl_alpn\" directive protocol too long in t.conf:1");
+    }
+
+    #[test]
+    fn stream_ssl_options_and_conf_commands_are_read_and_replaced_as_a_whole() {
+        let c = build_text("stream { ssl_protocols TLSv1.2; ssl_prefer_server_ciphers on; ssl_conf_command Options -SessionTicket; server { listen 9000; return 1; ssl_ciphers HIGH; } server { listen 9001; return 1; ssl_conf_command PrivateKey k.key; ssl_conf_command Certificate c.crt; } }").unwrap();
+        assert_eq!((c.stream[0].protocols, c.stream[0].prefer, c.stream[0].ciphers.as_ref().map(|c| c.0.as_str())), ([true, false], true, Some("HIGH")));
+        assert_eq!(c.stream[0].conf_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
+        assert!(c.stream[1].conf_commands.len() == 2 && c.stream[1].conf_commands[1].1.ends_with("/c.crt"));
+        assert_eq!(build_text("stream { server { listen 9000; return 1; ssl_protocols TLSv9; } }").unwrap_err(), "invalid value \"TLSv9\" in t.conf:1");
     }
 
     #[test]
