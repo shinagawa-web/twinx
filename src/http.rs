@@ -2491,8 +2491,9 @@ impl Incoming<'_> {
 
     fn log(&self) {
         let Some(from) = self.rest.as_ref() else { return };
-        if from.slot.as_ref().is_some_and(|slot| slot.lock().unwrap().end == crate::h2::End::Failed) { return }
+        let failed = from.slot.as_ref().filter(|slot| slot.lock().unwrap().end == crate::h2::End::Failed).map(failed_over_h2);
         let (severity, msg) = match self.buffers.came() {
+            _ if failed.is_some() => ("error", failed.as_deref().unwrap_or_default()),
             _ if self.malformed => ("error", "upstream sent invalid chunked response"),
             Came::Whole { followed: true } if from.slot.is_none() => ("warn", if from.chunked { "upstream sent data after final chunk" } else { MORE }),
             _ if self.resp.cut.is_none() => return,
@@ -3640,7 +3641,9 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Err(NoAnswer::TimedOut(action)) => { why = format!("{TIMED_OUT} while {action}"); Some(special(504)) }
             Err(NoAnswer::Closed(msg) | NoAnswer::Other(msg)) => { why = msg; None }
         };
-        if !why.is_empty() && !stream_failed { log_at(level, r, "error", &why, &url(&addr, &uri)); }
+        // A failed HTTP/2 stream says why itself, as nginx does.
+        if stream_failed && !why.is_empty() { why = format!("{} while {READING_HEAD}", failed_over_h2(&slot)); }
+        if !why.is_empty() { log_at(level, r, "error", &why, &url(&addr, &uri)); }
         if counted[0] > 0 && r.method != "HEAD" && answer.as_ref().is_some_and(|a| a.rest.is_none() && (ignored("x-accel-redirect") || !a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")))) {
             log_at(level, r, "warn", &format!("{MORE} while {}", if level.proxy_buffering { "reading upstream" } else { READING_HEAD }), &url(&addr, &uri));
         }
@@ -4101,7 +4104,7 @@ async fn read_body(s: &mut Stream, after: &[u8], length: Option<usize>, chunked:
         if n == 0 {
             if let Some(slot) = slot {
                 (failed, malformed) = ended_over_h2(slot);
-                if malformed { why.clear(); }
+                if malformed { why = failed_over_h2(slot); }
             }
             malformed &= data.is_empty();
             break;
@@ -4146,6 +4149,10 @@ async fn read_piece(s: &mut Stream, buf: &mut Vec<u8>, max: usize, (intake, read
     let got = within(wait, read_more(s, buf, limit)).await.unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()));
     if let Ok(n) = got { intake.took(n); }
     got
+}
+
+fn failed_over_h2(slot: &crate::h2::Slot) -> String {
+    slot.lock().unwrap().why.clone()
 }
 
 fn ended_over_h2(slot: &crate::h2::Slot) -> (bool, bool) {

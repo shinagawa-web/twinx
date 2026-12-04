@@ -767,7 +767,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub end: End, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: bool, pub moved: Option<std::time::Instant> }
+pub struct Ending { pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: bool, pub moved: Option<std::time::Instant> }
 
 type Home = (Arc<Upstream>, crate::upstream::Addr, usize, Option<Duration>);
 
@@ -871,11 +871,26 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
         }
         // What a read gives is passed once all its frames are taken, so what fails the stream drops the data that came with it.
         let (mut to_pipe, mut head_end, mut done, mut reset, mut failed) = (Vec::new(), 0, false, false, false);
+        // Why the stream failed, in nginx's words.
+        let mut why = String::new();
         while got.len() >= 9 {
             let (len, kind, flags, sid) = (u32::from_be_bytes([0, got[0], got[1], got[2]]) as usize, got[3], got[4], u32::from_be_bytes([got[5], got[6], got[7], got[8]]) & 0x7fff_ffff);
             let block = sid == id && matches!(kind, HEADERS | CONTINUATION) && !headed;
             let misplaced = if sid == 0 { matches!(kind, DATA | HEADERS | CONTINUATION | RST_STREAM) } else { matches!(kind, SETTINGS | PING | GOAWAY) };
             failed = wrong_length(kind, flags, len) || block && size + 9 + len > head_size || sid == id && (kind == DATA && !headed || done && !matches!(kind, RST_STREAM | WINDOW_UPDATE)) || sid != id && sid != 0 && !(sid < id && matches!(kind, RST_STREAM | WINDOW_UPDATE)) || misplaced || kind == PUSH_PROMISE || kind == DATA && len as i64 > recv.min(stream_recv) || answer.is_some() != (kind == CONTINUATION);
+            if failed {
+                why = if len > 16384 { format!("upstream sent too large http2 frame: {len}") }
+                    else if wrong_length(kind, flags, len) { format!("upstream sent {} frame with invalid length: {len}", named(kind)) }
+                    else if kind == PUSH_PROMISE { "upstream sent unexpected push promise frame".to_string() }
+                    else if block && size + 9 + len > head_size { "upstream sent too big header".to_string() }
+                    else if sid != id && sid != 0 { format!("upstream sent frame for unknown stream {sid}") }
+                    else if sid == id && done { format!("upstream sent frame for closed stream {sid}") }
+                    else if kind == DATA && headed && len as i64 > recv.min(stream_recv) {
+                        let (of, window) = if stream_recv < recv { ("stream", stream_recv) } else { ("connection", recv) };
+                        format!("upstream violated {of} flow control, received {len} data frame with window {window}")
+                    }
+                    else { format!("upstream sent unexpected http2 frame: {kind}") };
+            }
             if failed || got.len() < 9 + len { break }
             if block { size += 9 + len; }
             let p: Vec<u8> = got.drain(..9 + len).skip(9).collect();
@@ -886,6 +901,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                         let value = i64::from(u32::from_be_bytes([s[2], s[3], s[4], s[5]]));
                         (stream_window, initial) = (stream_window + value - initial, value);
                         failed |= value > MAX_WINDOW || stream_window > MAX_WINDOW;
+                        if failed { why = format!("upstream sent settings frame with too large initial window size: {value}"); }
                     }
                     frame(&mut out, SETTINGS, ACK, 0, &[]);
                 }
@@ -895,6 +911,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                     let of = if sid == 0 { &mut window } else { &mut stream_window };
                     *of += i64::from(word(0) & 0x7fff_ffff);
                     failed = *of > MAX_WINDOW;
+                    if failed { why = "upstream sent too large window update".to_string(); }
                 }
                 HEADERS | CONTINUATION if sid == id => {
                     let (first, mut so_far) = answer.take().unwrap_or((flags, Vec::new()));
@@ -905,7 +922,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                     done |= first & END_STREAM != 0;
                     if headed {
                         failed = !done || fields.iter().any(|(n, v)| n.starts_with(b":") || refused(n, v));
-                        if failed { break }
+                        if failed { why = (if done { "upstream sent invalid trailer" } else { "upstream sent trailer without end stream flag" }).to_string(); break }
                         slot.lock().unwrap().trailers.extend(fields.iter().map(|(n, v)| (crate::vars::text(n), crate::vars::text(v))));
                     } else {
                         let Some(status) = status(&fields).filter(|s| *s != 103 || !done) else { failed = true; break };
@@ -925,7 +942,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                 }
                 DATA if sid == id => {
                     let Some(data) = unpadded(kind, flags, &p) else { failed = true; break };
-                    if left.is_some_and(|n| n < data.len() as u64) { failed = true; break }
+                    if left.is_some_and(|n| n < data.len() as u64) { (failed, why) = (true, "upstream sent response body larger than indicated content length".to_string()); break }
                     left = left.map(|n| n - data.len() as u64);
                     to_pipe.extend_from_slice(data);
                     done |= flags & END_STREAM != 0;
@@ -937,17 +954,25 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                         }
                     }
                 }
-                RST_STREAM if sid == id => (failed, reset) = (word(0) != NO_ERROR || reset || !done, true),
-                GOAWAY => (failed, keep) = (word(0) & 0x7fff_ffff < id, false),
+                RST_STREAM if sid == id => {
+                    failed = word(0) != NO_ERROR || reset || !done;
+                    if failed { why = if reset && word(0) == NO_ERROR && done { format!("upstream sent frame for closed stream {sid}") } else { format!("upstream rejected request with error {}", word(0)) }; }
+                    reset = true;
+                }
+                GOAWAY => {
+                    (failed, keep) = (word(0) & 0x7fff_ffff < id, false);
+                    if failed { why = format!("upstream sent goaway with error {}", word(4)); }
+                }
                 _ => {}
             }
             if failed { break }
         }
-        failed |= done && left.is_some_and(|n| n > 0);
+        if !failed && done && left.is_some_and(|n| n > 0) { (failed, why) = (true, "upstream prematurely closed stream".to_string()); }
         if failed { to_pipe.truncate(head_end); }
         if failed || done {
             let mut ending = slot.lock().unwrap();
             ending.end = if failed { End::Failed } else { End::Whole };
+            if failed { ending.why = if why.is_empty() { "upstream sent invalid header".to_string() } else { why }; }
             ending.ended.notify_one();
         }
         if pipe.write_all(&to_pipe).await.is_err() || failed { return }
@@ -966,6 +991,19 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
             }
             return
         }
+    }
+}
+
+fn named(kind: u8) -> &'static str {
+    match kind {
+        DATA => "data",
+        HEADERS => "headers",
+        RST_STREAM => "rst stream",
+        SETTINGS => "settings",
+        PING => "ping",
+        GOAWAY => "goaway",
+        WINDOW_UPDATE => "window update",
+        _ => "http2",
     }
 }
 
