@@ -3902,7 +3902,7 @@ async fn connect(peer: &Addr, socket: Option<socket2::Socket>, level: &Level) ->
     })
 }
 
-async fn unix(path: &std::path::Path) -> std::io::Result<TcpStream> {
+pub async fn unix(path: &std::path::Path) -> std::io::Result<TcpStream> {
     use std::os::fd::{FromRawFd, IntoRawFd};
     let s = tokio::net::UnixStream::connect(path).await?.into_std()?;
     // SAFETY: the descriptor is the connected socket's own, given over to the TcpStream, which closes it.

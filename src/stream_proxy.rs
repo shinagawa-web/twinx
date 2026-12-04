@@ -116,11 +116,12 @@ pub struct Server {
     pub next_upstream: bool,
     pub next_upstream_tries: usize,
     pub next_upstream_timeout: Duration,
+    pub proxy_ssl: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None }
     }
 }
 
@@ -368,11 +369,12 @@ enum End {
 enum Up {
     Tcp(TcpStream),
     Unix(tokio::net::UnixStream),
+    Tls(Box<crate::stream::Stream>),
 }
 
 impl Up {
     async fn shutdown(&mut self) -> std::io::Result<()> {
-        match self { Up::Tcp(s) => s.shutdown().await, Up::Unix(s) => s.shutdown().await }
+        match self { Up::Tcp(s) => s.shutdown().await, Up::Unix(s) => s.shutdown().await, Up::Tls(s) => s.shutdown().await }
     }
 }
 
@@ -475,11 +477,32 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
         if crate::stream::write_all(&mut client, &text, None).await { session.traffic.sent.set(text.len() as u64) }
         return (Some(client), End::Done)
     }
-    let head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, session.local));
+    let mut head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, session.local));
     if let Some(tcp) = client.tcp() { let _ = tcp.set_nodelay(true); }
     let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0);
     let rates = (rate(&server.upload_rate), rate(&server.download_rate));
     let Some((mut up, started)) = connect(server, session).await else { session.status.set(502); return (Some(client), End::Done) };
+    up = match (up, &server.proxy_ssl) {
+        (up, None) | (up @ (Up::Unix(_) | Up::Tls(_)), _) => up,
+        (Up::Tcp(mut s), Some(tls)) => {
+            if let Some(h) = head.take() && s.write_all(&h).await.is_err() { session.status.set(502); return (Some(client), End::Done) }
+            let ip = session.upstream.borrow().addr.map_or([127, 0, 0, 1].into(), |a| a.ip());
+        match crate::tls::connect(s, (ip, None), server.connect_timeout, tls).await {
+            Ok(s) => Up::Tls(Box::new(s)),
+            Err(e) => {
+                let text = match e.kind() {
+                    std::io::ErrorKind::WouldBlock => "upstream timed out (110: Connection timed out) while SSL handshaking to upstream".to_string(),
+                    std::io::ErrorKind::UnexpectedEof => "peer closed connection in SSL handshake while SSL handshaking to upstream".to_string(),
+                    _ if e.raw_os_error().is_some() => format!("peer closed connection in SSL handshake {} while SSL handshaking to upstream", crate::http::os_error(&e)),
+                    _ => format!("SSL_do_handshake() failed (SSL: {e}) while SSL handshaking to upstream"),
+                };
+                session.error(&server.error_log, ERROR, &text, true);
+                session.status.set(502);
+                return (Some(client), End::Done)
+            }
+        }
+        }
+    };
     session.upstream.borrow_mut().connect = Some(started.elapsed());
     let first = [head.unwrap_or_default(), read].concat();
     let traffic = &session.traffic;
@@ -491,6 +514,10 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
         Up::Unix(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
             pipe(&mut client, s, server.timeout, rates, traffic, server.half_close).await
+        }
+        Up::Tls(s) => {
+            if !first.is_empty() && (s.write_all(&first).await.is_err() || s.flush().await.is_err()) { return (Some(client), End::Up(up)) }
+            pipe(&mut client, &mut **s, server.timeout, rates, traffic, server.half_close).await
         }
     };
     let t = traffic;
@@ -559,13 +586,14 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             }
         };
         let up = match crate::unix::path(&addr) {
+            Some(path) if server.proxy_ssl.is_some() => tokio::time::timeout(server.connect_timeout, crate::http::unix(&path)).await.map(|r| r.map(Up::Tcp)),
             Some(path) => tokio::time::timeout(server.connect_timeout, tokio::net::UnixStream::connect(path)).await.map(|r| r.map(Up::Unix)),
             None => tokio::time::timeout(server.connect_timeout, tcp).await.map(|r| r.map(|s| { let _ = s.set_nodelay(true); Up::Tcp(s) })),
         };
         match up {
             Ok(Ok(up)) => {
                 session.upstream.borrow_mut().connect = Some(started.elapsed());
-                let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) => "unix:".into() };
+                let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) => "unix:".into() };
                 session.error(&server.error_log, INFO, &format!("proxy {local} connected to {}", crate::unix::show(&addr)), true);
                 return Some((up, started))
             }
@@ -782,6 +810,41 @@ mod tests {
             theirs.read_exact(&mut got).await.unwrap();
             assert_eq!(String::from_utf8(got).unwrap(), head);
             theirs.write_all(b"pong").await.unwrap();
+            drop(theirs);
+            let mut back = Vec::new();
+            client.read_to_end(&mut back).await.unwrap();
+            assert_eq!(back, b"pong");
+        });
+    }
+
+    #[test]
+    fn a_connection_is_passed_on_in_tls_after_a_plain_proxy_protocol_header() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let tls = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (pass, local) = (backend.local_addr().unwrap(), front.local_addr().unwrap());
+            let proxy_ssl = Some(crate::tls::client((true, false, [true, true]), None, None).unwrap());
+            let server = Arc::new(Server { listen: vec![local], pass: Some(pass), proxy_protocol: true, proxy_ssl, ..Server::default() });
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (accepted, peer) = front.accept().await.unwrap();
+            tokio::task::spawn_local(serve(server, accepted, (local, peer, local)));
+            let (mut theirs, _) = backend.accept().await.unwrap();
+            let head = format!("PROXY TCP4 127.0.0.1 127.0.0.1 {} {}\r\n", peer.port(), local.port());
+            let mut got = vec![0; head.len()];
+            theirs.read_exact(&mut got).await.unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), head);
+            let mut theirs = tokio_rustls::TlsAcceptor::from(tls).accept(theirs).await.unwrap();
+            client.write_all(b"ping").await.unwrap();
+            let mut got = [0; 4];
+            theirs.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+            theirs.write_all(b"pong").await.unwrap();
+            theirs.shutdown().await.unwrap();
             drop(theirs);
             let mut back = Vec::new();
             client.read_to_end(&mut back).await.unwrap();
