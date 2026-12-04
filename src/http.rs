@@ -3263,7 +3263,7 @@ fn index_error(level: &Level, r: &Request, path: &std::path::Path, err: &std::io
     special(404)
 }
 
-fn os_error(err: &std::io::Error) -> String {
+pub(crate) fn os_error(err: &std::io::Error) -> String {
     format!("({}: {})", err.raw_os_error().unwrap_or(0), err.to_string().split(" (os error").next().unwrap_or_default())
 }
 

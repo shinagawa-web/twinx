@@ -49,10 +49,46 @@ pub struct AccessLog {
 }
 
 #[derive(Debug, Clone)]
+pub struct Peer {
+    pub addr: SocketAddr,
+    pub weight: u64,
+    pub down: bool,
+    pub backup: bool,
+}
+
+#[derive(Debug)]
+pub struct Group {
+    pub name: String,
+    pub peers: Vec<Peer>,
+    current: std::sync::Mutex<Vec<i64>>,
+}
+
+impl Group {
+    pub fn new(name: String, peers: Vec<Peer>) -> Group {
+        let current = std::sync::Mutex::new(vec![0; peers.len()]);
+        Group { name, peers, current }
+    }
+
+    fn pick(&self, tried: &[usize]) -> Option<usize> {
+        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i)).collect::<Vec<_>>();
+        let primary = usable(false);
+        let live = if primary.is_empty() { usable(true) } else { primary };
+        let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
+        live.iter().for_each(|&i| current[i] += weight(i));
+        let best = *live.iter().rev().max_by_key(|&&i| current[i])?;
+        current[best] -= live.iter().map(|&i| weight(i)).sum::<i64>();
+        Some(best)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Server {
     pub listen: Vec<SocketAddr>,
     pub proxy_protocol_listen: Vec<SocketAddr>,
     pub pass: Option<SocketAddr>,
+    pub group: Option<Arc<Group>>,
+    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
     pub ret: Option<Vec<Piece>>,
     pub real_ip_from: Vec<crate::geo::Net>,
     pub proxy_protocol: bool,
@@ -67,7 +103,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: 0, upload_rate: 0 }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: 0, upload_rate: 0 }
     }
 }
 
@@ -121,6 +157,8 @@ struct Session<'a> {
     traffic: Traffic,
     upstream: RefCell<Upstream>,
     evaluating: RefCell<Vec<String>>,
+    listen: SocketAddr,
+    upstream_name: RefCell<Option<String>>,
 }
 
 fn seconds(d: Duration) -> String {
@@ -128,6 +166,20 @@ fn seconds(d: Duration) -> String {
 }
 
 impl Session<'_> {
+    fn error(&self, logs: &[(Arc<crate::log::Log>, usize)], level: usize, text: &str, context: bool) {
+        if !logs.iter().any(|l| l.1 <= level) { return }
+        let mut line = format!("{} [{}] {}#0: *{} {text}", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), crate::conf::LEVELS[level], std::process::id(), self.number);
+        if context {
+            line += &format!(", client: {}, server: {}", crate::unix::ip(&self.remote), crate::unix::show(&self.listen));
+            if let Some(name) = &*self.upstream_name.borrow() {
+                let t = &self.traffic;
+                line += &format!(", upstream: \"{name}\", bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
+            }
+        }
+        line.push('\n');
+        logs.iter().filter(|l| l.1 <= level).for_each(|l| drop(l.0.write_all(line.as_bytes())));
+    }
+
     fn value(&self, name: &str, now: &crate::vars::Now) -> Option<Vec<u8>> {
         let port = |a: &SocketAddr| if a.port() == 0 { String::new() } else { a.port().to_string() };
         let pp = self.proxied.as_ref();
@@ -215,7 +267,8 @@ impl Session<'_> {
 }
 
 pub async fn serve(server: Arc<Server>, mut client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &server.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default() };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &server.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default() };
+    session.error(&server.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let up = session_with(&server, &mut client, addr, &mut session).await;
     session.log(&server.logs);
     if let Some(mut up) = up { let _ = up.shutdown().await; }
@@ -240,29 +293,22 @@ async fn session_with(server: &Server, client: &mut TcpStream, addr: SocketAddr,
         if let Some(src) = proxied.src.filter(|_| trusted) { session.remote = src }
         session.proxied = Some(proxied);
     }
-    if denied(&server.access, session.remote) { return None }
+    if denied(&server.access, session.remote) {
+        session.error(&server.error_log, ERROR, "access forbidden by rule", true);
+        return None
+    }
     if let Some(ret) = &server.ret {
         let text = session.eval(ret, &crate::vars::Now::default());
         if client.write_all(&text).await.is_ok() { session.traffic.sent.set(text.len() as u64) }
         return None
     }
-    let pass = server.pass?;
     let head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, session.local));
     let _ = client.set_nodelay(true);
     let rates = (server.upload_rate, server.download_rate);
-    session.upstream.borrow_mut().addr = Some(pass);
-    let started = Instant::now();
-    let mut up = match crate::unix::path(&pass) {
-        Some(path) => Up::Unix(tokio::time::timeout(server.connect_timeout, tokio::net::UnixStream::connect(path)).await.ok()?.ok()?),
-        None => {
-            let up = tokio::time::timeout(server.connect_timeout, TcpStream::connect(pass)).await.ok()?.ok()?;
-            let _ = up.set_nodelay(true);
-            Up::Tcp(up)
-        }
-    };
+    let (mut up, started) = connect(server, session).await?;
     session.upstream.borrow_mut().connect = Some(started.elapsed());
     let traffic = &session.traffic;
-    match &mut up {
+    let upstream_ended = match &mut up {
         Up::Tcp(s) => {
             if let Some(head) = &head && s.write_all(head).await.is_err() { return Some(up) }
             pipe(client, s, server.timeout, rates, traffic).await
@@ -271,11 +317,54 @@ async fn session_with(server: &Server, client: &mut TcpStream, addr: SocketAddr,
             if let Some(head) = &head && s.write_all(head).await.is_err() { return Some(up) }
             pipe(client, s, server.timeout, rates, traffic).await
         }
-    }
+    };
+    let t = traffic;
+    let text = format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream_ended { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
+    session.error(&server.error_log, INFO, &text, false);
     let mut u = session.upstream.borrow_mut();
     u.first_byte = traffic.first_byte.get().map(|t| t - started);
     u.session = Some(started.elapsed());
     Some(up)
+}
+
+const INFO: usize = 1;
+const ERROR: usize = 4;
+
+async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)> {
+    let mut tried = Vec::new();
+    loop {
+        let addr = match &server.group {
+            Some(group) => match group.pick(&tried) {
+                Some(i) => { tried.push(i); group.peers[i].addr }
+                None => {
+                    if tried.is_empty() {
+                        *session.upstream_name.borrow_mut() = Some(group.name.clone());
+                        session.error(&server.error_log, ERROR, "no live upstreams while connecting to upstream", true);
+                    }
+                    return None
+                }
+            },
+            None if tried.is_empty() => { tried.push(0); server.pass? }
+            None => return None,
+        };
+        session.upstream.borrow_mut().addr = Some(addr);
+        *session.upstream_name.borrow_mut() = Some(crate::unix::show(&addr));
+        let started = Instant::now();
+        let up = match crate::unix::path(&addr) {
+            Some(path) => tokio::time::timeout(server.connect_timeout, tokio::net::UnixStream::connect(path)).await.map(|r| r.map(Up::Unix)),
+            None => tokio::time::timeout(server.connect_timeout, TcpStream::connect(addr)).await.map(|r| r.map(|s| { let _ = s.set_nodelay(true); Up::Tcp(s) })),
+        };
+        match up {
+            Ok(Ok(up)) => {
+                session.upstream.borrow_mut().connect = Some(started.elapsed());
+                let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) => "unix:".into() };
+                session.error(&server.error_log, INFO, &format!("proxy {local} connected to {}", crate::unix::show(&addr)), true);
+                return Some((up, started))
+            }
+            Ok(Err(e)) => session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true),
+            Err(_) => session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while connecting to upstream", true),
+        }
+    }
 }
 
 fn denied(access: &[(Option<crate::geo::Net>, bool)], remote: SocketAddr) -> bool {
@@ -321,7 +410,7 @@ impl Pace {
     }
 }
 
-pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic) {
+pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic) -> bool {
     let (mut a, mut b) = (vec![0u8; BUFFER], vec![0u8; BUFFER]);
     let (mut upward, mut downward) = (Pace::new(upload), Pace::new(download));
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
@@ -334,9 +423,9 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                         add(&traffic.received, n);
                         let ok = up.write_all(&a[..n]).await.is_ok();
                         if ok { add(&traffic.upstream_sent, n) }
-                        ok
+                        if ok { None } else { Some(true) }
                     }
-                    _ => false,
+                    _ => Some(false),
                 },
                 r = async { let n = downward.allow(b.len()).await; up.read(&mut b[..n]).await } => match r {
                     Ok(n @ 1..) => {
@@ -345,13 +434,17 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
                         if traffic.first_byte.get().is_none() { traffic.first_byte.set(Some(Instant::now())) }
                         let ok = client.write_all(&b[..n]).await.is_ok();
                         if ok { add(&traffic.sent, n) }
-                        ok
+                        if ok { None } else { Some(false) }
                     }
-                    _ => false,
+                    _ => Some(true),
                 },
             }
         }).await;
-        if moved != Ok(true) { break }
+        match moved {
+            Ok(None) => {}
+            Ok(Some(upstream)) => return upstream,
+            Err(_) => return false,
+        }
     }
 }
 
@@ -405,7 +498,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default() }
     }
 
     #[test]
@@ -439,6 +532,38 @@ mod tests {
             assert!((400..=500).contains(&wait(&pace)) && pace.done == 3);
             assert_eq!(Pace::new(0).allow(10).await, 10);
         });
+    }
+
+    #[test]
+    fn peers_are_picked_by_weight_and_backups_only_when_no_primary_is_left() {
+        let peer = |port: u16, weight, down, backup| Peer { addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down, backup };
+        let g = Group::new("u".into(), vec![peer(1, 2, false, false), peer(2, 1, false, false), peer(3, 5, true, false), peer(4, 1, false, true)]);
+        let picks: Vec<usize> = (0..6).map(|_| g.pick(&[]).unwrap()).collect();
+        assert_eq!(picks, [0, 1, 0, 0, 1, 0]);
+        assert_eq!(g.pick(&[0, 1]), Some(3));
+        assert_eq!(g.pick(&[0, 1, 3]), None);
+        assert_eq!(Group::new("d".into(), vec![peer(1, 1, true, false)]).pick(&[]), None);
+    }
+
+    #[test]
+    fn errors_go_to_the_logs_of_their_level_with_the_session_context() {
+        let dir = std::env::temp_dir().join(format!("twinx-stream-error-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| Arc::new(crate::log::Log::file(std::fs::OpenOptions::new().create(true).append(true).open(dir.join(name)).unwrap()));
+        let logs = [(open("info.log"), INFO), (open("error.log"), ERROR)];
+        let maps = Maps::default();
+        let s = session(&maps);
+        s.error(&logs, INFO, "client disconnected", false);
+        *s.upstream_name.borrow_mut() = Some("u".into());
+        s.traffic.received.set(5);
+        s.error(&logs, ERROR, "no live upstreams while connecting to upstream", true);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let (info, error) = (read("info.log"), read("error.log"));
+        assert_eq!(info.lines().count(), 2);
+        assert!(info.contains(" [info] ") && info.contains(": *7 client disconnected\n"));
+        assert_eq!(error.lines().count(), 1);
+        assert!(error.contains(&format!("[error] {}#0: *7 no live upstreams while connecting to upstream, client: 127.0.0.1, server: 127.0.0.1:9000, upstream: \"u\", bytes from/to client:5/0, bytes from/to upstream:0/0\n", std::process::id())));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
