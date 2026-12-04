@@ -1977,7 +1977,7 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_force_ranges: level.uwsgi_force_ranges, proxy_ignore_client_abort: level.uwsgi_ignore_client_abort,
             proxy_bind: level.uwsgi_bind.clone(), proxy_socket_keepalive: level.uwsgi_socket_keepalive, proxy_connect_timeout: level.uwsgi_timeouts[0], proxy_read_timeout: level.uwsgi_timeouts[1], proxy_send_timeout: level.uwsgi_timeouts[2],
             proxy_next_upstream: level.uwsgi_next_upstream.0.clone(), proxy_next_upstream_tries: level.uwsgi_next_upstream.1, proxy_next_upstream_timeout: level.uwsgi_next_upstream.2,
-            proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: None,
+            proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: level.uwsgi_store.clone(), proxy_store_access: level.uwsgi_store_access,
             proxy_buffering: level.uwsgi_buffering, proxy_request_buffering: level.uwsgi_request_buffering,
             proxy_buffer_size: level.uwsgi_buffer_size, proxy_buffers: level.uwsgi_buffers, proxy_busy_buffers_size: level.uwsgi_busy_buffers_size, proxy_temp_file_write_size: level.uwsgi_temp_file_write_size,
             proxy_max_temp_file_size: level.uwsgi_max_temp_file_size, proxy_temp_path: level.uwsgi_temp_path.clone(), proxy_temp_levels: level.uwsgi_temp_levels.clone(), proxy_limit_rate: level.uwsgi_limit_rate.clone(),
@@ -5542,6 +5542,17 @@ pub(crate) mod tests {
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
         assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.len(), l.proxy_ignore_headers.len()), (&["x-a".to_string()][..], 0, 0));
         assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.proxy_store.is_none(), l.proxy_store_access), (false, false, false, true, 0o600));
+    }
+
+    #[test]
+    fn uwsgi_store_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_store on; proxy_store_access all:rw; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_store /s$uri; uwsgi_store_access user:rw group:rw all:r; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((matches!(l.proxy_store, Some(Some(_))), l.proxy_store_access), (true, 0o664));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert_eq!((l.proxy_store.is_none(), l.proxy_store_access), (true, 0o600));
     }
 
     #[test]
