@@ -392,6 +392,13 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("uwsgi_no_cache", HSL, 1, usize::MAX, false),
     ("uwsgi_cache_methods", HSL, 1, usize::MAX, false),
     ("uwsgi_cache_min_uses", HSL, 1, 1, false),
+    ("uwsgi_cache_revalidate", HSL, 1, 1, false),
+    ("uwsgi_cache_use_stale", HSL, 1, usize::MAX, false),
+    ("uwsgi_cache_background_update", HSL, 1, 1, false),
+    ("uwsgi_cache_lock", HSL, 1, 1, false),
+    ("uwsgi_cache_lock_timeout", HSL, 1, 1, false),
+    ("uwsgi_cache_lock_age", HSL, 1, 1, false),
+    ("uwsgi_cache_max_range_offset", HSL, 1, 1, false),
     ("fastcgi_cache_path", HTTP, 2, usize::MAX, false),
     ("fastcgi_cache", HSL, 1, 1, false),
     ("fastcgi_cache_key", HSL, 1, 1, false),
@@ -1202,6 +1209,13 @@ pub struct Level {
     pub uwsgi_no_cache: Vec<Template>,
     pub uwsgi_cache_post: bool,
     pub uwsgi_cache_min_uses: u64,
+    pub uwsgi_cache_revalidate: bool,
+    pub uwsgi_cache_use_stale: Vec<String>,
+    pub uwsgi_cache_background_update: bool,
+    pub uwsgi_cache_lock: bool,
+    pub uwsgi_cache_lock_timeout: Duration,
+    pub uwsgi_cache_lock_age: Duration,
+    pub uwsgi_cache_max_range_offset: Option<u64>,
     pub scgi_bind: Option<(Template, bool)>,
     pub scgi_socket_keepalive: bool,
     pub scgi_timeouts: [Duration; 3],
@@ -2734,7 +2748,7 @@ impl Builder<'_> {
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"), self.path("uwsgi_temp"));
         let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, ssi_value_length: 256, scgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, uwsgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, ssi_value_length: 256, scgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, uwsgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], uwsgi_buffer_size: 4 << 10, uwsgi_buffers: (8, 4 << 10), uwsgi_max_temp_file_size: 1 << 30, uwsgi_temp_path: uwsgi_temp, uwsgi_temp_levels: vec![1, 2], uwsgi_buffering: true, uwsgi_request_buffering: true, proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -3278,10 +3292,16 @@ impl Builder<'_> {
                 "scgi_cache_lock_timeout" => level.scgi_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
                 "scgi_cache_lock_age" => level.scgi_cache_lock_age = millis(&d.args[0]).map_err(at)?,
                 "scgi_cache_max_range_offset" => level.scgi_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
-                "fastcgi_cache_use_stale" | "scgi_cache_use_stale" => {
+                "uwsgi_cache_revalidate" => level.uwsgi_cache_revalidate = flag(d).map_err(at)?,
+                "uwsgi_cache_background_update" => level.uwsgi_cache_background_update = flag(d).map_err(at)?,
+                "uwsgi_cache_lock" => level.uwsgi_cache_lock = flag(d).map_err(at)?,
+                "uwsgi_cache_lock_timeout" => level.uwsgi_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
+                "uwsgi_cache_lock_age" => level.uwsgi_cache_lock_age = millis(&d.args[0]).map_err(at)?,
+                "uwsgi_cache_max_range_offset" => level.uwsgi_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
+                "fastcgi_cache_use_stale" | "scgi_cache_use_stale" | "uwsgi_cache_use_stale" => {
                     const VALUES: &[&str] = &["error", "timeout", "invalid_header", "updating", "http_500", "http_503", "http_403", "http_404", "http_429", "non_idempotent", "off"];
                     if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                    *if d.name == "scgi_cache_use_stale" { &mut level.scgi_cache_use_stale } else { &mut level.fastcgi_cache_use_stale } = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
+                    *match d.name.as_str() { "scgi_cache_use_stale" => &mut level.scgi_cache_use_stale, "uwsgi_cache_use_stale" => &mut level.uwsgi_cache_use_stale, _ => &mut level.fastcgi_cache_use_stale } = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
                 }
                 "proxy_force_ranges" => level.proxy_force_ranges = flag(d).map_err(at)?,
                 "max_ranges" => level.max_ranges = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
@@ -6635,6 +6655,9 @@ mod tests {
         assert_eq!((b.uwsgi_cache.is_none(), b.uwsgi_cache_key.is_some(), b.uwsgi_no_cache.len(), b.uwsgi_cache_post, b.uwsgi_cache_min_uses), (true, true, 0, false, 1));
         assert!(build_text("http { server { listen 127.0.0.1:8080; uwsgi_cache two; } }").unwrap_err().contains("\"uwsgi_cache\" zone \"two\" is unknown"));
         assert_eq!(build_text("http { uwsgi_cache_methods PUT; }").unwrap_err(), "invalid value \"PUT\" in t.conf:1");
+        assert_eq!(build_text("http { uwsgi_cache_use_stale http_502; }").unwrap_err(), "invalid value \"http_502\" in t.conf:1");
+        assert!(build_text("http { uwsgi_cache_use_stale off; uwsgi_cache_revalidate on; uwsgi_cache_lock on; uwsgi_cache_max_range_offset 2; }").is_ok());
+        assert!(build_text("http { uwsgi_cache_lock_age x; }").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
