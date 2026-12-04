@@ -1335,7 +1335,7 @@ fn verified(chain: &[CertificateDer<'static>], (trusted, crls, depth): (&[Certif
     checked.map_or_else(|e| format!("FAILED:{e}"), |()| "SUCCESS".to_string())
 }
 
-fn subject(der: &[u8]) -> Option<String> {
+pub(crate) fn subject(der: &[u8]) -> Option<String> {
     Some(name(x509_parser::parse_x509_certificate(der).ok()?.1.subject(), false))
 }
 

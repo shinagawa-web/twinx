@@ -11,7 +11,7 @@ use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
 
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_session_id", "ssl_cipher", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol", "ssl_client_verify", "ssl_preread_server_name", "ssl_preread_alpn_protocols", "ssl_preread_protocol"];
+pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_session_id", "ssl_cipher", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol", "ssl_client_verify", "ssl_client_cert", "ssl_client_raw_cert", "ssl_client_escaped_cert", "ssl_client_s_dn", "ssl_client_i_dn", "ssl_client_serial", "ssl_client_fingerprint", "ssl_client_v_start", "ssl_client_v_end", "ssl_client_v_remain", "ssl_preread_server_name", "ssl_preread_alpn_protocols", "ssl_preread_protocol"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -223,7 +223,7 @@ struct Session<'a> {
     ssl_protocol: RefCell<Option<String>>,
     ssl_session_id: RefCell<Option<String>>,
     ssl_cipher: RefCell<Option<String>>,
-    ssl_client_verify: RefCell<Option<String>>,
+    ssl_client: RefCell<Option<crate::tls::Session>>,
     preread: RefCell<Option<crate::tls::Hello>>,
     server_name: RefCell<String>,
     sets: RefCell<Vec<(String, Vec<u8>)>>,
@@ -288,7 +288,9 @@ impl Session<'_> {
             "ssl_protocol" => self.ssl_protocol.borrow().clone()?,
             "ssl_session_id" => self.ssl_session_id.borrow().clone()?,
             "ssl_cipher" => self.ssl_cipher.borrow().clone()?,
-            "ssl_client_verify" => self.ssl_client_verify.borrow().clone()?,
+            "ssl_client_verify" => self.ssl_client.borrow().as_ref()?.verify.clone(),
+            "ssl_client_s_dn" => self.ssl_client.borrow().as_ref()?.subject.clone().unwrap_or_default(),
+            _ if name.starts_with("ssl_client_") => self.ssl_client.borrow().as_ref()?.client_var(&name["ssl_client_".len()..]),
             "ssl_preread_server_name" => self.preread.borrow().as_ref()?.server_name.clone().unwrap_or_default(),
             "ssl_preread_alpn_protocols" => self.preread.borrow().as_ref()?.alpn.clone().unwrap_or_default(),
             "ssl_preread_protocol" => self.preread.borrow().as_ref()?.protocol().to_string(),
@@ -418,7 +420,7 @@ pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs
 
 async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(first) = servers.first() else { return };
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client_verify: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() };
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
@@ -548,8 +550,9 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                 let owner = if chosen.tls.is_some() { &chosen } else { &servers[0] };
                 if let Some(tls) = owner.tls.as_ref() {
                     let verify = crate::tls::client_verify(&stream, tls).await;
-                    *session.ssl_client_verify.borrow_mut() = Some(verify.clone());
-                    let ssl = crate::tls::Session { verify, ..crate::tls::Session::default() };
+                    let cert = match &stream { crate::stream::Stream::Server(s) => s.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.clone().into_owned()), _ => None };
+                    let ssl = crate::tls::Session { verify, subject: cert.as_deref().and_then(crate::tls::subject), cert, ..crate::tls::Session::default() };
+                    *session.ssl_client.borrow_mut() = Some(ssl.clone());
                     if crate::http::cert_error(owner.verify, Some(&ssl)).is_err() {
                         let text = ssl.verify.strip_prefix("FAILED:").map_or_else(|| "client sent no required SSL certificate".to_string(), |e| format!("client SSL certificate verify error: {e}"));
                         session.error(&owner.error_log, INFO, &text, true);
@@ -1045,7 +1048,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client_verify: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() }
     }
 
     #[test]
@@ -1059,6 +1062,17 @@ mod tests {
         s.ssl_reused.set(true);
         let get = |n: &str| String::from_utf8(s.value(n, &now).unwrap()).unwrap();
         assert_eq!((get("ssl_session_reused"), get("ssl_session_id"), get("ssl_cipher")), ("r".into(), "ab".into(), "TLS_AES_256_GCM_SHA384".into()));
+    }
+
+    #[test]
+    fn client_certificate_variables_come_from_the_tls_session() {
+        let maps = Maps::default();
+        let s = session(&maps);
+        let now = crate::vars::Now::default();
+        assert!(["ssl_client_verify", "ssl_client_cert", "ssl_client_s_dn"].iter().all(|n| s.value(n, &now).is_none()));
+        *s.ssl_client.borrow_mut() = Some(crate::tls::Session { verify: "SUCCESS".into(), subject: Some("CN=a".into()), ..crate::tls::Session::default() });
+        let get = |n: &str| String::from_utf8(s.value(n, &now).unwrap()).unwrap();
+        assert_eq!((get("ssl_client_verify"), get("ssl_client_s_dn"), get("ssl_client_cert"), get("ssl_client_serial")), ("SUCCESS".into(), "CN=a".into(), String::new(), String::new()));
     }
 
     #[test]
