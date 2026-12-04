@@ -97,8 +97,8 @@ pub struct Server {
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
     pub maps: Arc<Maps>,
     pub logs: Vec<Arc<AccessLog>>,
-    pub download_rate: u64,
-    pub upload_rate: u64,
+    pub download_rate: Vec<Piece>,
+    pub upload_rate: Vec<Piece>,
     pub conn_limits: Vec<crate::limit::ConnLimit<Vec<Piece>>>,
     pub conn_dry_run: bool,
     pub conn_log_level: usize,
@@ -106,7 +106,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: 0, upload_rate: 0, conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR }
     }
 }
 
@@ -335,7 +335,8 @@ async fn session_with(server: &Server, client: &mut TcpStream, addr: SocketAddr,
     }
     let head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, session.local));
     let _ = client.set_nodelay(true);
-    let rates = (server.upload_rate, server.download_rate);
+    let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0);
+    let rates = (rate(&server.upload_rate), rate(&server.download_rate));
     let (mut up, started) = connect(server, session).await?;
     session.upstream.borrow_mut().connect = Some(started.elapsed());
     let traffic = &session.traffic;

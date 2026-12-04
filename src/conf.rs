@@ -1761,8 +1761,14 @@ impl Builder<'_> {
                 "proxy_timeout" => s.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_connect_timeout" => s.connect_timeout = millis(&d.args[0]).map_err(at)?,
                 "allow" | "deny" => access.get_or_insert_default().push((stream_access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
-                "proxy_download_rate" => s.download_rate = size(&d.args[0]).map_err(at)?,
-                "proxy_upload_rate" => s.upload_rate = size(&d.args[0]).map_err(at)?,
+                "proxy_download_rate" | "proxy_upload_rate" => {
+                    let rate = match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                        Ok(p) if p.iter().any(|p| matches!(p, crate::stream_proxy::Piece::Var(_))) => p,
+                        Ok(_) => vec![crate::stream_proxy::Piece::Text(size(&d.args[0]).map_err(at)?.to_string())],
+                        Err(name) => { stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; continue }
+                    };
+                    if d.name == "proxy_download_rate" { s.download_rate = rate } else { s.upload_rate = rate }
+                }
                 "map" | "geo" | "limit_conn_zone" => {}
                 "limit_conn" => { let l = conns.get_or_insert_default(); l.push(crate::limit::conn_limit(&d.args, l, &self.stream_conn_zones).map_err(at)?) }
                 "limit_conn_dry_run" => s.conn_dry_run = flag(d).map_err(at)?,
@@ -5838,11 +5844,13 @@ mod tests {
         let text = format!("stream {{ log_format a $remote_addr:$logme; access_log {0}/all.log a; map $server_port $logme {{ 9001 1; default 0; }} proxy_download_rate 2; \
             server {{ listen 127.0.0.1:9000; return x; access_log off; proxy_upload_rate 1k; }} \
             server {{ listen 127.0.0.1:9001; return x; access_log {0}/gz.log a gzip flush=1s if=$logme; access_log {0}/v_$bytes_sent.log a; }} \
-            server {{ listen 127.0.0.1:9002; return $logme; }} }}", dir.display());
+            server {{ listen 127.0.0.1:9002; return $logme; proxy_download_rate $logme; }} }}", dir.display());
         let c = build_text(&text).unwrap();
         let [off, own, inherited] = [&c.stream[0], &c.stream[1], &c.stream[2]];
         assert!(off.logs.is_empty());
-        assert_eq!((off.download_rate, off.upload_rate, own.upload_rate), (2, 1024, 0));
+        let text = |t: &str| vec![crate::stream_proxy::Piece::Text(t.into())];
+        assert_eq!((&off.download_rate, &off.upload_rate, &own.upload_rate), (&text("2"), &text("1024"), &Vec::new()));
+        assert_eq!(inherited.download_rate, [crate::stream_proxy::Piece::Var("logme".into())]);
         assert_eq!(own.logs.len(), 2);
         assert_eq!((own.logs[0].gzip, own.logs[0].condition.clone()), (Some(1), Some(vec![crate::stream_proxy::Piece::Var("logme".into())])));
         assert!(matches!(own.logs[1].target, crate::stream_proxy::Target::Path(_)));
