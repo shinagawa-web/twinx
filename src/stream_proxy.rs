@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -67,6 +68,7 @@ pub enum Balance {
     LeastConn,
     Hash(Vec<Piece>),
     Consistent(Vec<Piece>, Vec<(u32, usize)>),
+    Random(bool),
 }
 
 #[derive(Debug)]
@@ -75,15 +77,28 @@ pub struct Group {
     pub peers: Vec<Peer>,
     pub balance: Balance,
     current: std::sync::Mutex<Vec<i64>>,
-    conns: std::sync::Mutex<Vec<u64>>,
+    conns: Conns,
     failed: std::sync::Mutex<Vec<Failed>>,
+}
+
+#[derive(Debug)]
+enum Conns {
+    Local(Box<[AtomicU64]>),
+    Shared(&'static [AtomicU64]),
+}
+
+impl std::ops::Deref for Conns {
+    type Target = [AtomicU64];
+    fn deref(&self) -> &[AtomicU64] {
+        match self { Conns::Local(c) => c, Conns::Shared(c) => c }
+    }
 }
 
 struct Held(Arc<Group>, usize);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Some(c) = self.0.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(self.1) { *c = c.saturating_sub(1) }
+        if let Some(c) = self.0.conns.get(self.1) { let _ = c.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)); }
     }
 }
 
@@ -137,12 +152,23 @@ impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
-        let conns = std::sync::Mutex::new(vec![0; peers.len()]);
+        let conns = Conns::Local(peers.iter().map(|_| AtomicU64::new(0)).collect());
         Group { name, peers, balance: Balance::RoundRobin, current, conns, failed }
     }
 
+    pub fn share(&mut self) -> Result<(), String> {
+        let p = crate::shm::zeroed(self.peers.len() * size_of::<AtomicU64>())?;
+        // SAFETY: a new zero filled mapping, aligned to a page and large enough for one counter per peer, kept for the life of the process.
+        self.conns = Conns::Shared(unsafe { std::slice::from_raw_parts(p.cast::<AtomicU64>(), self.peers.len()) });
+        Ok(())
+    }
+
+    fn counts(&self) -> Vec<u64> {
+        self.conns.iter().map(|c| c.load(Ordering::Acquire)).collect()
+    }
+
     pub fn key(&self) -> Option<&[Piece]> {
-        match &self.balance { Balance::RoundRobin | Balance::LeastConn => None, Balance::Hash(k) | Balance::Consistent(k, _) => Some(k) }
+        match &self.balance { Balance::RoundRobin | Balance::LeastConn => None, Balance::Random(_) => Some(&[]), Balance::Hash(k) | Balance::Consistent(k, _) => Some(k) }
     }
 
     pub fn hashing(&self, key: Vec<u8>) -> Hashing {
@@ -152,6 +178,7 @@ impl Group {
 
     fn choose(&self, tried: &[usize], hashing: Option<&mut Hashing>) -> Option<usize> {
         match (hashing, &self.balance) {
+            (Some(h), Balance::Random(two)) => self.pick_random(tried, h, *two),
             (Some(h), _) => self.pick_hashed(tried, h),
             (None, Balance::LeastConn) => self.pick_least(tried),
             (None, _) => self.pick(tried),
@@ -163,14 +190,14 @@ impl Group {
     }
 
     fn hold(self: &Arc<Self>, i: usize) -> Held {
-        if let Some(c) = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) { *c += 1 }
+        if let Some(c) = self.conns.get(i) { c.fetch_add(1, Ordering::AcqRel); }
         Held(self.clone(), i)
     }
 
     fn pick_least(&self, tried: &[usize]) -> Option<usize> {
         let now = Instant::now();
         let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let conns = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conns = self.counts();
         let resting = |i: usize, f: &Failed| { let p = &self.peers[i]; p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout) };
         let ratio = |a: usize, b: usize| u128::from(conns[a]) * u128::from(self.peers[b].weight);
         for backup in [false, true] {
@@ -193,13 +220,42 @@ impl Group {
         None
     }
 
+    fn pick_random(&self, tried: &[usize], h: &mut Hashing, two: bool) -> Option<usize> {
+        let primary: Vec<usize> = (0..self.peers.len()).filter(|&i| !self.peers[i].backup).collect();
+        let total: u64 = primary.iter().map(|&i| self.peers[i].weight).sum();
+        if h.tries > 20 || primary.len() < 2 || total == 0 { return self.pick(tried) }
+        let now = Instant::now();
+        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conns = self.counts();
+        let usable = |i: usize, f: &Failed| { let p = &self.peers[i]; !tried.contains(&i) && !p.down && !(p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout)) && !self.full(i, &conns) };
+        let mut prev = None;
+        let best = loop {
+            let mut random = [0u8; 4];
+            let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
+            let mut w = u64::from(u32::from_le_bytes(random)) % total;
+            let p = *primary.iter().find(|&&i| { let found = w < self.peers[i].weight; if !found { w -= self.peers[i].weight } found })?;
+            if usable(p, &failed[p]) && prev != Some(p) {
+                match prev {
+                    None if two => prev = Some(p),
+                    Some(q) if u128::from(conns[p]) * u128::from(self.peers[q].weight) > u128::from(conns[q]) * u128::from(self.peers[p].weight) => break q,
+                    _ => break p,
+                }
+            }
+            h.tries += 1;
+            if h.tries > 20 { drop((failed, conns)); return self.pick(tried) }
+        };
+        let f = &mut failed[best];
+        if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
+        Some(best)
+    }
+
     fn pick_hashed(&self, tried: &[usize], h: &mut Hashing) -> Option<usize> {
         let primary: Vec<usize> = (0..self.peers.len()).filter(|&i| !self.peers[i].backup).collect();
         let total: u64 = primary.iter().map(|&i| self.peers[i].weight).sum();
         if h.tries > 20 || primary.len() < 2 || h.key.is_empty() || total == 0 { return self.pick(tried) }
         let now = Instant::now();
         let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let conns = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conns = self.counts();
         let usable = |i: usize, f: &Failed| { let p = &self.peers[i]; !tried.contains(&i) && !p.down && !(p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout)) && !self.full(i, &conns) };
         let best = loop {
             match &self.balance {
@@ -238,7 +294,7 @@ impl Group {
     fn pick(&self, tried: &[usize]) -> Option<usize> {
         let now = Instant::now();
         let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let conns = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conns = self.counts();
         let resting = |i: usize, f: &Failed| { let p = &self.peers[i]; p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout) };
         let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i]) && !self.full(i, &conns)).collect::<Vec<_>>();
         let primary = usable(false);
@@ -1634,6 +1690,35 @@ mod tests {
         let second = g.hold(pick().unwrap());
         assert_eq!((first.1, second.1), (1, 0));
         assert_eq!(pick(), None);
+    }
+
+    #[test]
+    fn random_picks_a_usable_peer_and_two_keeps_the_less_loaded_one() {
+        let peer = |port: u16, down| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
+        for two in [false, true] {
+            let mut g = Group::new("r".into(), vec![peer(1, false), peer(2, true), peer(3, false)]);
+            g.balance = Balance::Random(two);
+            let g = Arc::new(g);
+            let mut h = g.hashing(Vec::new());
+            assert!([(); 20].iter().all(|_| g.choose(&[], Some(&mut g.hashing(Vec::new()))) != Some(1)));
+            assert_eq!(g.choose(&[0], Some(&mut h)), Some(2));
+            assert_eq!(g.choose(&[0, 2], Some(&mut h)), None);
+        }
+        let mut g = Group::new("t".into(), vec![peer(1, false), peer(2, false)]);
+        g.balance = Balance::Random(true);
+        let g = Arc::new(g);
+        let _held = g.hold(0);
+        assert!([(); 20].iter().all(|_| g.choose(&[], Some(&mut g.hashing(Vec::new()))) == Some(1)));
+        let mut z = Group::new("z".into(), vec![peer(1, false), peer(2, false)]);
+        z.share().unwrap();
+        let z = Arc::new(z);
+        let held = z.hold(1);
+        assert_eq!(z.counts(), [0, 1]);
+        drop(held);
+        assert_eq!(z.counts(), [0, 0]);
+        let mut one = Group::new("o".into(), vec![peer(1, false)]);
+        one.balance = Balance::Random(true);
+        assert_eq!(Arc::new(one).choose(&[], Some(&mut g.hashing(Vec::new()))), Some(0));
     }
 
     #[test]

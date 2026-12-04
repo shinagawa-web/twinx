@@ -232,11 +232,29 @@ fn spawn(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], se
 }
 
 fn start(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<pid_t, String> {
+    let mut gate = [-1; 2];
+    // SAFETY: pipe() only writes the two descriptors it is given a place for.
+    if unsafe { libc::pipe(gate.as_mut_ptr()) } == -1 { gate = [-1; 2] }
     // SAFETY: the master has no other threads, so the child starts in a consistent state.
     let child = unsafe { libc::fork() };
-    let w = forked(child, config, listeners, set)?;
-    log(&config.notice_logs, "notice", &format!("start worker process {w}"));
-    Ok(w)
+    if child == 0 { wait_for_master(gate) }
+    let w = forked(child, config, listeners, set);
+    if let Ok(w) = &w { log(&config.notice_logs, "notice", &format!("start worker process {w}")) }
+    // SAFETY: both descriptors are this process's own and are not used again.
+    gate.iter().filter(|&&fd| fd >= 0).for_each(|&fd| unsafe { libc::close(fd); });
+    w
+}
+
+/// A worker answers only once the master has logged its start, so the log never lags its answers.
+fn wait_for_master([read, write]: [i32; 2]) {
+    if read < 0 { return }
+    let mut byte = 0u8;
+    // SAFETY: plain system calls on the pipe this process inherited, reading into a local byte.
+    unsafe {
+        libc::close(write);
+        while libc::read(read, (&raw mut byte).cast(), 1) == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
+        libc::close(read);
+    }
 }
 
 fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<pid_t>, old: &mut Vec<pid_t>) {
@@ -545,6 +563,15 @@ fn report(level: &str, msg: &str, log: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_goes_on_once_the_master_closes_the_gate() {
+        let mut gate = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(gate.as_mut_ptr()) }, 0);
+        wait_for_master(gate);
+        assert_eq!(unsafe { libc::fcntl(gate[0], libc::F_GETFD) }, -1);
+        wait_for_master([-1, -1]);
+    }
 
     #[test]
     fn nginx_variables() {
