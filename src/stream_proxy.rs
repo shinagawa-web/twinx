@@ -119,12 +119,13 @@ pub fn template_with(value: &str, maps: &[String]) -> Result<Vec<Piece>, String>
         let (name, next) = match after.strip_prefix('{') {
             Some(inner) => match inner.find('}') { Some(j) => (&inner[..j], &inner[j + 1..]), None => (inner, "") },
             None => {
-                let j = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+                let j = if after.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len()) };
                 (&after[..j], &after[j..])
             }
         };
         let lower = name.to_ascii_lowercase();
-        if !VARIABLES.contains(&lower.as_str()) && !maps.contains(&lower) { return Err(lower) }
+        let capture = !lower.is_empty() && lower.bytes().all(|c| c.is_ascii_digit());
+        if !capture && !VARIABLES.contains(&lower.as_str()) && !maps.contains(&lower) { return Err(lower) }
         pieces.push(Piece::Var(lower));
         rest = next;
     }
@@ -163,6 +164,7 @@ struct Session<'a> {
     listen: SocketAddr,
     upstream_name: RefCell<Option<String>>,
     conn_status: Cell<Option<&'static str>>,
+    captures: RefCell<Vec<(String, Vec<u8>)>>,
 }
 
 fn seconds(d: Duration) -> String {
@@ -221,12 +223,19 @@ impl Session<'_> {
                 drop(up);
                 let map = self.maps.0.iter().rev().find(|m| m.0 == name).map(|m| &m.1);
                 let geo = self.maps.1.iter().rev().find(|g| g.0 == name);
-                if map.is_none() && geo.is_none() || self.evaluating.borrow().iter().any(|n| n == name) { return None }
+                if map.is_none() && geo.is_none() { return self.captures.borrow().iter().rev().find(|c| c.0 == name).map(|c| c.1.clone()) }
+                if self.evaluating.borrow().iter().any(|n| n == name) { return None }
                 self.evaluating.borrow_mut().push(name.to_string());
                 let value = match (map, geo) {
                     (Some(map), _) => {
                         let key = self.eval(&map.source, now);
-                        map.find(&String::from_utf8_lossy(&key)).map(|v| self.eval(v, now)).unwrap_or_default()
+                        match map.lookup(&String::from_utf8_lossy(&key)) {
+                            Some((v, captures)) => {
+                                if !captures.is_empty() { *self.captures.borrow_mut() = captures.into_iter().map(|(n, c)| (n, c.into_bytes())).collect() }
+                                self.eval(v, now)
+                            }
+                            None => Vec::new(),
+                        }
                     }
                     (None, Some((_, source, geo))) => geo.lookup(self.geo_addr(source.as_deref(), now)).into_bytes(),
                     (None, None) => Vec::new(),
@@ -287,7 +296,7 @@ impl Session<'_> {
 }
 
 pub async fn serve(server: Arc<Server>, mut client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &server.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default() };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &server.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default() };
     session.error(&server.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let up = session_with(&server, &mut client, addr, &mut session).await;
     session.log(&server.logs);
@@ -530,7 +539,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default() }
     }
 
     #[test]
@@ -552,6 +561,18 @@ mod tests {
         assert_eq!(get(&s, "peer"), "none");
         let block = crate::config::parse("proxy 127.0.0.1;", std::path::Path::new("t")).unwrap();
         assert_eq!(crate::geo::parse(&["$g".to_string()], &block, "t:0", true).unwrap_err(), "invalid network \"proxy\" in t:1");
+    }
+
+    #[test]
+    fn a_map_value_reads_the_captures_of_its_regex() {
+        let names = ["x".to_string(), "ncap".to_string()];
+        let block = crate::config::parse("~^(9)0(?P<ncap>0)0$ $1-$ncap-$10; default d;", std::path::Path::new("t")).unwrap();
+        let x = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let maps = Maps(vec![("x".into(), x)], Vec::new());
+        let s = session(&maps);
+        let now = crate::vars::Now::default();
+        assert_eq!(s.eval(&template_with("$x:${x}:$1", &names).unwrap(), &now), b"9-0-90:9-0-90:9");
+        assert_eq!(template_with("$12", &[]).unwrap(), [Piece::Var("1".into()), Piece::Text("2".into())]);
     }
 
     #[test]
