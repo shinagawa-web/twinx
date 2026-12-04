@@ -63,6 +63,7 @@ pub struct Peer {
 pub enum Balance {
     #[default]
     RoundRobin,
+    LeastConn,
     Hash(Vec<Piece>),
     Consistent(Vec<Piece>, Vec<(u32, usize)>),
 }
@@ -73,7 +74,16 @@ pub struct Group {
     pub peers: Vec<Peer>,
     pub balance: Balance,
     current: std::sync::Mutex<Vec<i64>>,
+    conns: std::sync::Mutex<Vec<u64>>,
     failed: std::sync::Mutex<Vec<Failed>>,
+}
+
+struct Held(Arc<Group>, usize);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(self.1) { *c = c.saturating_sub(1) }
+    }
 }
 
 #[derive(Debug)]
@@ -126,16 +136,56 @@ impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
-        Group { name, peers, balance: Balance::RoundRobin, current, failed }
+        let conns = std::sync::Mutex::new(vec![0; peers.len()]);
+        Group { name, peers, balance: Balance::RoundRobin, current, conns, failed }
     }
 
     pub fn key(&self) -> Option<&[Piece]> {
-        match &self.balance { Balance::RoundRobin => None, Balance::Hash(k) | Balance::Consistent(k, _) => Some(k) }
+        match &self.balance { Balance::RoundRobin | Balance::LeastConn => None, Balance::Hash(k) | Balance::Consistent(k, _) => Some(k) }
     }
 
     pub fn hashing(&self, key: Vec<u8>) -> Hashing {
         let hash = match &self.balance { Balance::Consistent(_, points) => points.partition_point(|p| p.0 < crc32fast::hash(&key)) as u64, _ => 0 };
         Hashing { key, hash, rehash: 0, tries: 0 }
+    }
+
+    fn choose(&self, tried: &[usize], hashing: Option<&mut Hashing>) -> Option<usize> {
+        match (hashing, &self.balance) {
+            (Some(h), _) => self.pick_hashed(tried, h),
+            (None, Balance::LeastConn) => self.pick_least(tried),
+            (None, _) => self.pick(tried),
+        }
+    }
+
+    fn hold(self: &Arc<Self>, i: usize) -> Held {
+        if let Some(c) = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) { *c += 1 }
+        Held(self.clone(), i)
+    }
+
+    fn pick_least(&self, tried: &[usize]) -> Option<usize> {
+        let now = Instant::now();
+        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conns = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let resting = |i: usize, f: &Failed| { let p = &self.peers[i]; p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout) };
+        let ratio = |a: usize, b: usize| u128::from(conns[a]) * u128::from(self.peers[b].weight);
+        for backup in [false, true] {
+            let live: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i])).collect();
+            let Some(&first) = live.first() else { continue };
+            let least = live.iter().copied().fold(first, |best, i| if ratio(i, best) < ratio(best, i) { i } else { best });
+            let tied: Vec<usize> = live.into_iter().filter(|&i| ratio(i, least) == ratio(least, i)).collect();
+            let best = if tied.len() < 2 { least } else {
+                let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
+                tied.iter().for_each(|&i| current[i] += weight(i));
+                let best = *tied.iter().rev().max_by_key(|&&i| current[i])?;
+                current[best] -= tied.iter().map(|&i| weight(i)).sum::<i64>();
+                best
+            };
+            let f = &mut failed[best];
+            if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
+            return Some(best)
+        }
+        None
     }
 
     fn pick_hashed(&self, tried: &[usize], h: &mut Hashing) -> Option<usize> {
@@ -365,6 +415,7 @@ struct Session<'a> {
     sets: RefCell<Vec<(String, Vec<u8>)>>,
     udp: bool,
     picked: RefCell<Option<(Arc<Group>, usize)>>,
+    held: RefCell<Option<Held>>,
 }
 
 impl<'a> Session<'a> {
@@ -373,7 +424,7 @@ impl<'a> Session<'a> {
     }
 
     fn new(maps: &'a Maps, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
-        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default() }
+        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), held: RefCell::default() }
     }
 }
 
@@ -888,8 +939,8 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
     loop {
         if !tried.is_empty() && (!server.next_upstream || tried.len() == server.next_upstream_tries || (!server.next_upstream_timeout.is_zero() && first.elapsed() >= server.next_upstream_timeout)) { return None }
         let addr = match &group {
-            Some(group) => match hashing.as_mut().map_or_else(|| group.pick(&tried), |h| group.pick_hashed(&tried, h)) {
-                Some(i) => { tried.push(i); *session.picked.borrow_mut() = Some((group.clone(), i)); group.peers[i].addr }
+            Some(group) => match group.choose(&tried, hashing.as_mut()) {
+                Some(i) => { tried.push(i); *session.picked.borrow_mut() = Some((group.clone(), i)); *session.held.borrow_mut() = Some(group.hold(i)); group.peers[i].addr }
                 None => {
                     if tried.is_empty() {
                         *session.upstream_name.borrow_mut() = Some(group.name.clone());
@@ -1426,7 +1477,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), held: RefCell::default() }
     }
 
     #[test]
@@ -1531,6 +1582,27 @@ mod tests {
         assert_eq!(String::from_utf8(s.line(&format("$upstream_addr$binary_remote_addr", Escape::None), &now)).unwrap(), "\x7f\0\0\x01\n");
         s.upstream.borrow_mut().addr = Some("127.0.0.1:8080".parse().unwrap());
         assert_eq!(line("$upstream_addr $upstream_bytes_sent $upstream_connect_time $upstream_session_time"), "127.0.0.1:8080 0 - -\n");
+    }
+
+    #[test]
+    fn least_conn_picks_the_peer_with_fewest_held_sessions_and_round_robin_among_ties() {
+        let peer = |port: u16, weight, backup| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down: false, backup, max_fails: 1, fail_timeout: Duration::from_secs(10) };
+        let mut g = Group::new("l".into(), vec![peer(1, 1, false), peer(2, 1, false), peer(3, 1, true)]);
+        g.balance = Balance::LeastConn;
+        let g = Arc::new(g);
+        assert_eq!([(); 4].map(|_| g.choose(&[], None)), [Some(0), Some(1), Some(0), Some(1)]);
+        let held = g.hold(0);
+        assert_eq!([(); 3].map(|_| g.choose(&[], None)), [Some(1); 3]);
+        let other = g.hold(1);
+        let more = g.hold(1);
+        assert_eq!(g.choose(&[], None), Some(0));
+        drop((held, other, more));
+        assert_eq!(g.choose(&[0, 1], None), Some(2));
+        let mut w = Group::new("w".into(), vec![peer(1, 1, false), peer(2, 3, false)]);
+        w.balance = Balance::LeastConn;
+        let w = Arc::new(w);
+        let _held = [w.hold(0), w.hold(1), w.hold(1)];
+        assert_eq!(w.choose(&[], None), Some(1));
     }
 
     #[test]
