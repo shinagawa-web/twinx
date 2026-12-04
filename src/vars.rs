@@ -22,7 +22,7 @@ pub struct Shared {
     pub config: std::sync::OnceLock<std::sync::Arc<crate::conf::Config>>,
     pub err_status: std::sync::atomic::AtomicU16,
     pub files: std::sync::Mutex<Option<Files>>,
-    pub id: std::sync::OnceLock<String>,
+    pub id: std::sync::Arc<std::sync::OnceLock<String>>,
     pub fd: Option<i32>,
     pub completion: std::sync::OnceLock<bool>,
     pub gzip: std::sync::Mutex<Option<(u64, u64)>>,

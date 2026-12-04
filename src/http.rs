@@ -1461,7 +1461,7 @@ async fn subrequest_at<'a>(server: &'a Server, to: &Request, uri: &str, target: 
 }
 
 fn subrequest_of(to: &Request, uri: &str, target: &str) -> Request {
-    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), ..Default::default() };
+    let shared = crate::vars::Shared { number: to.shared.number, fd: to.shared.fd, limit_req: to.shared.limit_req.clone(), limit_conn: to.shared.limit_conn.clone(), id: to.shared.id.clone(), ..Default::default() };
     shared.unparsed.get_or_init(|| to.request_uri().to_string());
     let sub = Request {
         method: "GET".into(), uri: uri.to_string(), target: target.to_string(), length: 0, body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None,
@@ -3738,7 +3738,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
 }
 
 fn updater(r: &Request) -> Request {
-    let shared = crate::vars::Shared { number: r.shared.number, updater: true, vars: r.shared.vars.lock().unwrap().clone().into(), ..Default::default() };
+    let shared = crate::vars::Shared { number: r.shared.number, updater: true, vars: r.shared.vars.lock().unwrap().clone().into(), id: r.shared.id.clone(), ..Default::default() };
     Request { shared: Arc::new(shared), ..r.clone() }
 }
 
@@ -4567,6 +4567,18 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use std::thread;
+
+    #[test]
+    fn subrequests_and_cache_updaters_share_the_request_id_of_their_request() {
+        let id = || crate::vars::Template::parse("$request_id").unwrap();
+        let r = crate::vars::tests::request();
+        let sub = subrequest_of(&r, "/body", "/body");
+        let first = id().render(&sub, &Sent::default());
+        assert_eq!(first.len(), 32);
+        assert_eq!(id().render(&r, &Sent::default()), first);
+        assert_eq!(id().render(&updater(&r), &Sent::default()), first);
+        assert_ne!(id().render(&crate::vars::tests::request(), &Sent::default()), first);
+    }
 
     #[test]
     fn bodies_held_whole_go_to_the_temporary_file_beyond_the_buffers() {
