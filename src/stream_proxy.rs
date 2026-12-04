@@ -20,11 +20,11 @@ pub enum Piece {
 }
 
 #[derive(Default)]
-pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>);
+pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>);
 
 impl std::fmt::Debug for Maps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.0.iter().map(|m| &m.0)).finish()
+        f.debug_list().entries(self.0.iter().map(|m| &m.0).chain(self.1.iter().map(|g| &g.0))).finish()
     }
 }
 
@@ -214,15 +214,30 @@ impl Session<'_> {
             "upstream_session_time" => { up.addr?; seconds(up.session?) }
             _ => {
                 drop(up);
-                let map = &self.maps.0.iter().rev().find(|m| m.0 == name)?.1;
-                if self.evaluating.borrow().iter().any(|n| n == name) { return None }
+                let map = self.maps.0.iter().rev().find(|m| m.0 == name).map(|m| &m.1);
+                let geo = self.maps.1.iter().rev().find(|g| g.0 == name);
+                if map.is_none() && geo.is_none() || self.evaluating.borrow().iter().any(|n| n == name) { return None }
                 self.evaluating.borrow_mut().push(name.to_string());
-                let key = self.eval(&map.source, now);
-                let value = map.find(&String::from_utf8_lossy(&key)).map(|v| self.eval(v, now)).unwrap_or_default();
+                let value = match (map, geo) {
+                    (Some(map), _) => {
+                        let key = self.eval(&map.source, now);
+                        map.find(&String::from_utf8_lossy(&key)).map(|v| self.eval(v, now)).unwrap_or_default()
+                    }
+                    (None, Some((_, source, geo))) => geo.lookup(self.geo_addr(source.as_deref(), now)).into_bytes(),
+                    (None, None) => Vec::new(),
+                };
                 self.evaluating.borrow_mut().retain(|n| n != name);
                 return Some(value)
             }
         }.into_bytes())
+    }
+
+    fn geo_addr(&self, source: Option<&[Piece]>, now: &crate::vars::Now) -> u128 {
+        match source {
+            Some(source) => crate::geo::addr(&String::from_utf8_lossy(&self.eval(source, now))),
+            None if crate::unix::is(&self.remote) => crate::geo::addr(""),
+            None => crate::geo::mapped(self.remote.ip()),
+        }
     }
 
     fn eval(&self, pieces: &[Piece], now: &crate::vars::Now) -> Vec<u8> {
@@ -502,12 +517,33 @@ mod tests {
     }
 
     #[test]
+    fn geo_looks_up_the_client_or_its_source_and_unix_clients_as_the_broadcast_address() {
+        let names = ["peer".to_string(), "from".to_string(), "port".to_string()];
+        let geo = |args: &[&str], text: &str| {
+            let block = crate::config::parse(text, std::path::Path::new("t")).unwrap();
+            crate::geo::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &block, "t:0", true).unwrap().1
+        };
+        let port = crate::map::parse("$server_port", &crate::config::parse("9000 192.0.2.1;", std::path::Path::new("t")).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let peer = geo(&["$peer"], "default d; 127.0.0.0/8 lo; 255.255.255.255 none;");
+        let from = geo(&["$from"], "ranges; default d; 192.0.2.0-192.0.2.255 test;");
+        let maps = Maps(vec![("port".into(), port)], vec![("peer".into(), None, peer), ("from".into(), Some(template_with("$port", &names).unwrap()), from)]);
+        let mut s = session(&maps);
+        let now = crate::vars::Now::default();
+        let get = |s: &Session, n: &str| String::from_utf8(s.value(n, &now).unwrap()).unwrap();
+        assert_eq!((get(&s, "peer"), get(&s, "from")), ("lo".into(), "test".into()));
+        s.remote = crate::unix::PEER;
+        assert_eq!(get(&s, "peer"), "none");
+        let block = crate::config::parse("proxy 127.0.0.1;", std::path::Path::new("t")).unwrap();
+        assert_eq!(crate::geo::parse(&["$g".to_string()], &block, "t:0", true).unwrap_err(), "invalid network \"proxy\" in t:1");
+    }
+
+    #[test]
     fn a_log_line_is_escaped_and_upstream_values_are_missing_without_one() {
         let names = ["port".to_string(), "self".to_string()];
         let block = crate::config::parse("9000 yes; default no;", std::path::Path::new("t")).unwrap();
         let port = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let itself = crate::map::parse("$self", &[], &|v| Ok(template_with(v, &names).unwrap())).unwrap();
-        let maps = Maps(vec![("port".into(), port), ("self".into(), itself)]);
+        let maps = Maps(vec![("port".into(), port), ("self".into(), itself)], Vec::new());
         let s = session(&maps);
         s.traffic.received.set(8);
         let format = |t: &str, escape| Format { line: template_with(t, &names).unwrap(), escape };

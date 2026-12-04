@@ -67,6 +67,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("allow", SSM, 1, 1, false),
     ("deny", SSM, 1, 1, false),
     ("map", STREAM, 2, 2, true),
+    ("geo", STREAM, 1, 2, true),
     ("log_format", STREAM, 2, usize::MAX, false),
     ("access_log", SSM, 1, usize::MAX, false),
     ("proxy_download_rate", SSM, 1, 1, false),
@@ -1638,8 +1639,21 @@ impl Builder<'_> {
     fn stream(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::stream_proxy::Server>>, String> {
         check_stream_variables(block)?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
-        self.stream_maps = maps.iter().filter_map(|d| d.args.get(1)?.strip_prefix('$')).map(str::to_ascii_lowercase).collect();
+        let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
+        let geo_names = geos.iter().filter_map(|d| d.args.last()?.strip_prefix('$'));
+        self.stream_maps = maps.iter().filter_map(|d| d.args.get(1)?.strip_prefix('$')).chain(geo_names).map(str::to_ascii_lowercase).collect();
         let mut parsed = crate::stream_proxy::Maps::default();
+        for d in geos {
+            let (name, geo) = crate::geo::parse(&d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true)?;
+            let source = match d.args.len() {
+                2 => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                    Ok(pieces) => Some(pieces),
+                    Err(n) => { stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?; continue }
+                },
+                _ => None,
+            };
+            parsed.1.push((name.to_ascii_lowercase(), source, geo));
+        }
         for d in maps {
             let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
             let names = self.stream_maps.clone();
@@ -1737,7 +1751,7 @@ impl Builder<'_> {
                 "allow" | "deny" => access.get_or_insert_default().push((stream_access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
                 "proxy_download_rate" => s.download_rate = size(&d.args[0]).map_err(at)?,
                 "proxy_upload_rate" => s.upload_rate = size(&d.args[0]).map_err(at)?,
-                "map" => {}
+                "map" | "geo" => {}
                 "log_format" => {
                     if self.stream_formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
                     let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
@@ -2017,7 +2031,7 @@ impl Builder<'_> {
             }
         }
         for d in block.iter().filter(|d| d.name == "geo") {
-            let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at)?;
+            let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
             crate::geo::declare(name, geo);
         }
         declare(block);
