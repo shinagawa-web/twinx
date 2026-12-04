@@ -67,6 +67,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_bind", SSM, 1, 2, false),
     ("proxy_half_close", SSM, 1, 1, false),
     ("proxy_next_upstream", SSM, 1, 1, false),
+    ("proxy_ssl", SSM, 1, 1, false),
     ("proxy_next_upstream_tries", SSM, 1, 1, false),
     ("proxy_next_upstream_timeout", SSM, 1, 1, false),
     ("server_name", SSRV, 1, usize::MAX, false),
@@ -1797,6 +1798,7 @@ impl Builder<'_> {
                 "ssl_preread" => s.preread = flag(d).map_err(at)?,
                 "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
                 "proxy_next_upstream" => s.next_upstream = flag(d).map_err(at)?,
+                "proxy_ssl" => s.proxy_ssl = if flag(d).map_err(at)? { Some(crate::tls::client((true, false, [true, true]), None, None).map_err(at)?) } else { None },
                 "proxy_next_upstream_tries" => s.next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "proxy_next_upstream_timeout" => s.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_bind" => {
@@ -5884,6 +5886,8 @@ mod tests {
         let next = |i: usize| (c.stream[i].next_upstream, c.stream[i].next_upstream_tries, c.stream[i].next_upstream_timeout);
         assert_eq!((next(0), next(1)), ((false, 2, Duration::from_secs(3)), (true, 2, Duration::ZERO)));
         assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream_tries x; } }").unwrap_err().starts_with("invalid number"));
+        let c = build_text("stream { proxy_ssl on; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_ssl off; } }").unwrap();
+        assert_eq!((c.stream[0].proxy_ssl.is_some(), c.stream[1].proxy_ssl.is_some()), (true, false));
         assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream error; } }").unwrap_err().starts_with("invalid value \"error\""));
     }
 
