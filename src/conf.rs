@@ -86,6 +86,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_next_upstream_tries", SSM, 1, 1, false),
     ("proxy_next_upstream_timeout", SSM, 1, 1, false),
     ("server_name", SSRV, 1, usize::MAX, false),
+    ("server_names_hash_bucket_size", STREAM, 1, 1, false),
+    ("server_names_hash_max_size", STREAM, 1, 1, false),
     ("ssl_preread", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
     ("ssl_certificate_key", SSM, 1, 1, false),
@@ -1676,6 +1678,10 @@ impl Builder<'_> {
         for e in maps.iter().flat_map(|d| d.block.iter().flatten()) {
             if let Some(r) = e.name.strip_prefix('~') { named_captures(r, &mut self.stream_maps) }
         }
+        let servers = block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten());
+        for n in servers.filter(|e| e.name == "server_name").flat_map(|e| &e.args) {
+            if let Some(r) = n.strip_prefix('~') { named_captures(r, &mut self.stream_maps) }
+        }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
         let mut parsed = crate::stream_proxy::Maps::default();
         for d in geos {
@@ -1811,7 +1817,12 @@ impl Builder<'_> {
                 },
                 "server_name" => {
                     for n in &d.args {
-                        if n.starts_with('~') { stream_unimplemented(&d.at, format!("the regular expression server name \"{n}\" is not implemented by twinx"))?; continue }
+                        if s.server_name.is_empty() && s.names.is_empty() && s.name_regexes.is_empty() { s.server_name = n.strip_prefix('.').unwrap_or(n).to_string() }
+                        if let Some(re) = n.strip_prefix('~') {
+                            if re.is_empty() { return Err(at(format!("empty regex in server name \"{n}\""))) }
+                            s.name_regexes.push(regex::Regex::new(&format!("(?i){}", pcre(re))).map_err(|e| at(format!("invalid regular expression \"{re}\": {e}")))?);
+                            continue
+                        }
                         s.names.push(n.to_ascii_lowercase());
                     }
                 }
@@ -1831,6 +1842,7 @@ impl Builder<'_> {
                 "proxy_ssl_password_file" => { s.proxy_ssl_files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_ssl_certificate_cache" => s.proxy_ssl_cache = cert_cache(&d.name, &d.args).map_err(at)?,
                 "proxy_ssl_server_name" => { s.proxy_ssl_server_name = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "server_names_hash_bucket_size" | "server_names_hash_max_size" => { size(&d.args[0]).map_err(|_| at("invalid value".into()))?; }
                 "resolver" if d.args == ["off"] => s.resolver = None,
                 "resolver" => s.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => s.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
@@ -5975,6 +5987,9 @@ mod tests {
         let c = build_text("stream { proxy_ssl_verify on; server { listen 9000; proxy_pass 127.0.0.1:1; } }").unwrap();
         assert!(c.stream[0].proxy_ssl.is_none() && c.stream[0].proxy_ssl_verify.0);
         assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_ssl_verify_depth x; } }").unwrap_err().starts_with("invalid value \"x\""));
+        let c = build_text("stream { server_names_hash_bucket_size 64; server { listen 9000; server_name .a.example.com b; server_name ~^(?<x>c)$; return $x$server_name; } server { listen 9000; server_name ~^C$; return $server_name; } }").unwrap();
+        assert!(c.stream[0].server_name == "a.example.com" && c.stream[0].names.len() == 2 && c.stream[0].name_regexes.len() == 1 && c.stream[1].server_name == "~^C$");
+        assert!(build_text("stream { server { listen 9000; server_name ~; return x; } }").unwrap_err().starts_with("empty regex in server name"));
         let c = build_text("stream { resolver 127.0.0.1:5353; resolver_timeout 5s; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; resolver off; } }").unwrap();
         assert!(c.stream[0].resolver.is_some() && c.stream[0].resolver_timeout == Duration::from_secs(5) && c.stream[1].resolver.is_none());
         assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; resolver_timeout x; } }").is_err());
