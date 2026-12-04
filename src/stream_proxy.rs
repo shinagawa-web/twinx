@@ -125,12 +125,13 @@ pub struct Server {
     pub proxy_ssl_server_name: bool,
     pub proxy_ssl_name: Option<Vec<Piece>>,
     pub pass_name: Option<String>,
+    pub proxy_ssl_verify: (bool, Option<std::path::PathBuf>, Option<std::path::PathBuf>, usize),
     pub sessions: crate::tls::Sessions,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, sessions: crate::tls::Sessions::default() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), sessions: crate::tls::Sessions::default() }
     }
 }
 
@@ -517,7 +518,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
             };
             let tls = &tls;
             let ip = session.upstream.borrow().addr.map_or([127, 0, 0, 1].into(), |a| a.ip());
-            let name = server.proxy_ssl_server_name.then(|| match (&server.proxy_ssl_name, &server.pass_var) {
+            let name = (server.proxy_ssl_server_name || server.proxy_ssl_verify.0).then(|| match (&server.proxy_ssl_name, &server.pass_var) {
                 (Some(pieces), _) | (None, Some(pieces)) => String::from_utf8_lossy(&session.eval(pieces, &now)).into_owned(),
                 (None, None) => server.pass_name.clone().unwrap_or_default(),
             });
