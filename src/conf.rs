@@ -77,6 +77,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_ssl_server_name", SSM, 1, 1, false),
     ("proxy_ssl_name", SSM, 1, 1, false),
     ("proxy_ssl_verify", SSM, 1, 1, false),
+    ("resolver", SSM, 1, usize::MAX, false),
+    ("resolver_timeout", SSM, 1, 1, false),
     ("proxy_ssl_trusted_certificate", SSM, 1, 1, false),
     ("proxy_ssl_crl", SSM, 1, 1, false),
     ("proxy_ssl_verify_depth", SSM, 1, 1, false),
@@ -1829,6 +1831,9 @@ impl Builder<'_> {
                 "proxy_ssl_password_file" => { s.proxy_ssl_files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_ssl_certificate_cache" => s.proxy_ssl_cache = cert_cache(&d.name, &d.args).map_err(at)?,
                 "proxy_ssl_server_name" => { s.proxy_ssl_server_name = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "resolver" if d.args == ["off"] => s.resolver = None,
+                "resolver" => s.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
+                "resolver_timeout" => s.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
                 "proxy_ssl_verify" | "proxy_ssl_trusted_certificate" | "proxy_ssl_crl" | "proxy_ssl_verify_depth" => {
                     let v = &mut s.proxy_ssl_verify;
                     match d.name.as_str() {
@@ -5970,6 +5975,9 @@ mod tests {
         let c = build_text("stream { proxy_ssl_verify on; server { listen 9000; proxy_pass 127.0.0.1:1; } }").unwrap();
         assert!(c.stream[0].proxy_ssl.is_none() && c.stream[0].proxy_ssl_verify.0);
         assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_ssl_verify_depth x; } }").unwrap_err().starts_with("invalid value \"x\""));
+        let c = build_text("stream { resolver 127.0.0.1:5353; resolver_timeout 5s; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; resolver off; } }").unwrap();
+        assert!(c.stream[0].resolver.is_some() && c.stream[0].resolver_timeout == Duration::from_secs(5) && c.stream[1].resolver.is_none());
+        assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; resolver_timeout x; } }").is_err());
         let c = build_text("stream { proxy_ssl_conf_command Options -SessionTicket; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_ssl_conf_command Certificate o.crt; proxy_ssl_conf_command PrivateKey o.key; } }").unwrap();
         assert_eq!(c.stream[0].proxy_ssl_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
         assert!(c.stream[1].proxy_ssl_commands.len() == 2 && c.stream[1].proxy_ssl_commands[0].1.ends_with("/o.crt"));

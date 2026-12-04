@@ -126,12 +126,14 @@ pub struct Server {
     pub proxy_ssl_name: Option<Vec<Piece>>,
     pub pass_name: Option<String>,
     pub proxy_ssl_verify: (bool, Option<std::path::PathBuf>, Option<std::path::PathBuf>, usize),
+    pub resolver: Option<Arc<crate::resolver::Resolver>>,
+    pub resolver_timeout: Duration,
     pub sessions: crate::tls::Sessions,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), sessions: crate::tls::Sessions::default() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), sessions: crate::tls::Sessions::default() }
     }
 }
 
@@ -565,6 +567,22 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     (Some(client), End::Up(up))
 }
 
+async fn resolve(server: &Server, session: &Session<'_>, value: &str) -> Option<Vec<SocketAddr>> {
+    let port = value.rsplit_once(':').filter(|(h, _)| !h.ends_with(']') || h.starts_with('[')).and_then(|(h, p)| p.parse::<u16>().ok().filter(|p| *p > 0).map(|p| (h, p)));
+    let Some((host, port)) = port else {
+        session.error(&server.error_log, ERROR, &format!("no port in upstream \"{value}\""), true);
+        return None
+    };
+    let Some(resolver) = &server.resolver else {
+        session.error(&server.error_log, ERROR, &format!("no resolver defined to resolve {host}"), true);
+        return None
+    };
+    match resolver.resolve(host, server.resolver_timeout).await {
+        Some(addrs) => Some(addrs.into_iter().map(|a| SocketAddr::new(a, port)).collect()),
+        None => { session.error(&server.error_log, ERROR, &format!("{host} could not be resolved (3: Host not found)"), true); None }
+    }
+}
+
 fn ssl_name(name: &str) -> &str {
     let bracket = if name.starts_with('[') { name.find(']').unwrap_or(0) } else { 0 };
     let host = name[bracket..].find(':').map_or(name, |i| &name[..bracket + i]);
@@ -575,19 +593,15 @@ const INFO: usize = 1;
 const ERROR: usize = 4;
 
 async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)> {
-    let (group, pass) = match &server.pass_var {
-        None => (server.group.clone(), server.pass),
+    let (group, addrs) = match &server.pass_var {
+        None => (server.group.clone(), server.pass.into_iter().collect()),
         Some(pieces) => {
             let value = String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned();
             match server.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&value)) {
-                Some(group) => (Some(group.clone()), None),
+                Some(group) => (Some(group.clone()), Vec::new()),
                 None => match value.strip_prefix("unix:").map(|p| crate::unix::addr(std::path::Path::new(p))).or_else(|| value.parse().ok()) {
-                    Some(addr) => (None, Some(addr)),
-                    None => {
-                        let host = value.rsplit_once(':').map_or(value.as_str(), |h| h.0);
-                        session.error(&server.error_log, ERROR, &format!("no resolver defined to resolve {host}"), true);
-                        return None
-                    }
+                    Some(addr) => (None, vec![addr]),
+                    None => (None, resolve(server, session, &value).await?),
                 },
             }
         }
@@ -607,8 +621,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                     return None
                 }
             },
-            None if tried.is_empty() => { tried.push(0); pass? }
-            None => return None,
+            None => { let addr = *addrs.get(tried.len())?; tried.push(0); addr }
         };
         session.upstream.borrow_mut().addr = Some(addr);
         *session.upstream_name.borrow_mut() = Some(crate::unix::show(&addr));
