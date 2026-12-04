@@ -1836,6 +1836,12 @@ impl Builder<'_> {
                     hashed = true;
                     continue
                 }
+                if e.name == "least_conn" {
+                    if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"least_conn\" directive in {}", e.at)) }
+                    balance = crate::stream_proxy::Balance::LeastConn;
+                    hashed = false;
+                    continue
+                }
                 if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
                 if e.name != "server" {
                     check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream))?;
@@ -6507,6 +6513,9 @@ mod tests {
         let c = build_text("stream { upstream u { hash $remote_addr consistent; server 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
         assert!(matches!(c.stream[0].group.as_ref().unwrap().balance, crate::stream_proxy::Balance::Consistent(_, ref p) if p.len() == 160));
         assert_eq!(err("stream { upstream u { hash $remote_addr ketama; server 127.0.0.1:1; } }"), "invalid parameter \"ketama\" in t.conf:1");
+        let c = build_text("stream { upstream u { least_conn; server 127.0.0.1:1; server 127.0.0.1:2 backup; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
+        assert!(matches!(c.stream[0].group.as_ref().unwrap().balance, crate::stream_proxy::Balance::LeastConn));
+        assert_eq!(err("stream { upstream u { least_conn 1; server 127.0.0.1:1; } }"), "invalid number of arguments in \"least_conn\" directive in t.conf:1");
         assert_eq!(err("stream { upstream u { hash; server 127.0.0.1:1; } }"), "invalid number of arguments in \"hash\" directive in t.conf:1");
         assert_eq!(err("stream { upstream u { hash $remote_addr; server 127.0.0.1:1 backup; } }"), "balancing method does not support parameter \"backup\" in t.conf:1");
     }
