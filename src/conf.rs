@@ -4391,14 +4391,14 @@ fn stream_access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 fn stream_peer(args: &[String]) -> Result<Result<crate::stream_proxy::Peer, String>, String> {
-    let mut peer = crate::stream_proxy::Peer { name: args[0].clone(), addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) };
+    let mut peer = crate::stream_proxy::Peer { name: args[0].clone(), addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
     for a in &args[1..] {
         let (name, value) = a.split_once('=').unwrap_or((a, ""));
         let number = || value.parse::<u64>().map_err(|_| format!("invalid parameter \"{a}\""));
         match name {
             "weight" => peer.weight = number().ok().filter(|&w| w > 0).ok_or_else(|| format!("invalid parameter \"{a}\""))?,
             "max_fails" => peer.max_fails = number()?,
-            "max_conns" => { number()?; }
+            "max_conns" => peer.max_conns = number()?,
             "fail_timeout" => peer.fail_timeout = seconds(value).map_err(|_| format!("invalid parameter \"{a}\""))?,
             "down" if value.is_empty() => peer.down = true,
             "backup" if value.is_empty() => peer.backup = true,
@@ -4406,7 +4406,6 @@ fn stream_peer(args: &[String]) -> Result<Result<crate::stream_proxy::Peer, Stri
             _ => return Err(format!("invalid parameter \"{a}\"")),
         }
     }
-    if args[1..].iter().any(|a| a.starts_with("max_conns=") && a != "max_conns=0") { return Ok(Err("the \"max_conns\" parameter of \"server\" is not implemented by twinx".into())) }
     match stream_upstream(&args[0]) {
         Ok(addr) => peer.addr = addr,
         Err(m) if m.contains("not implemented") => return Err(format!("no port in upstream \"{}\"", args[0])),
@@ -6508,6 +6507,9 @@ mod tests {
         assert_eq!(err("stream { upstream u { server 127.0.0.1; } }"), "no port in upstream \"127.0.0.1\" in t.conf:1");
         assert_eq!(err("stream { upstream u { server 127.0.0.1:1 weight=0; } }"), "invalid parameter \"weight=0\" in t.conf:1");
         assert_eq!(err("stream { upstream u { server 127.0.0.1:1; } upstream U { server 127.0.0.1:1; } }"), "duplicate upstream \"U\" in t.conf:1");
+        let c = build_text("stream { upstream u { server 127.0.0.1:1 max_conns=3; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
+        assert_eq!(c.stream[0].group.as_ref().unwrap().peers[0].max_conns, 3);
+        assert_eq!(err("stream { upstream u { server 127.0.0.1:1 max_conns=x; } }"), "invalid parameter \"max_conns=x\" in t.conf:1");
         assert_eq!(err("stream { upstream u { server 127.0.0.1:1 resolve; } }"), "the \"resolve\" parameter of \"server\" is not implemented by twinx in t.conf:1");
         assert_eq!(err("stream { upstream u { proxy_timeout 1s; } }"), "\"proxy_timeout\" directive is not allowed here in t.conf:1");
         let c = build_text("stream { upstream u { hash $remote_addr consistent; server 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();

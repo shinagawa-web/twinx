@@ -57,6 +57,7 @@ pub struct Peer {
     pub backup: bool,
     pub max_fails: u64,
     pub fail_timeout: Duration,
+    pub max_conns: u64,
 }
 
 #[derive(Debug, Default)]
@@ -157,6 +158,10 @@ impl Group {
         }
     }
 
+    fn full(&self, i: usize, conns: &[u64]) -> bool {
+        self.peers[i].max_conns > 0 && conns[i] >= self.peers[i].max_conns
+    }
+
     fn hold(self: &Arc<Self>, i: usize) -> Held {
         if let Some(c) = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) { *c += 1 }
         Held(self.clone(), i)
@@ -169,7 +174,7 @@ impl Group {
         let resting = |i: usize, f: &Failed| { let p = &self.peers[i]; p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout) };
         let ratio = |a: usize, b: usize| u128::from(conns[a]) * u128::from(self.peers[b].weight);
         for backup in [false, true] {
-            let live: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i])).collect();
+            let live: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i]) && !self.full(i, &conns)).collect();
             let Some(&first) = live.first() else { continue };
             let least = live.iter().copied().fold(first, |best, i| if ratio(i, best) < ratio(best, i) { i } else { best });
             let tied: Vec<usize> = live.into_iter().filter(|&i| ratio(i, least) == ratio(least, i)).collect();
@@ -194,7 +199,8 @@ impl Group {
         if h.tries > 20 || primary.len() < 2 || h.key.is_empty() || total == 0 { return self.pick(tried) }
         let now = Instant::now();
         let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let usable = |i: usize, f: &Failed| { let p = &self.peers[i]; !tried.contains(&i) && !p.down && !(p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout)) };
+        let conns = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let usable = |i: usize, f: &Failed| { let p = &self.peers[i]; !tried.contains(&i) && !p.down && !(p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout)) && !self.full(i, &conns) };
         let best = loop {
             match &self.balance {
                 Balance::Consistent(_, points) if !points.is_empty() => {
@@ -222,7 +228,7 @@ impl Group {
                 }
             }
             h.tries += 1;
-            if h.tries > 20 { drop(failed); return self.pick(tried) }
+            if h.tries > 20 { drop((failed, conns)); return self.pick(tried) }
         };
         let f = &mut failed[best];
         if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
@@ -232,8 +238,9 @@ impl Group {
     fn pick(&self, tried: &[usize]) -> Option<usize> {
         let now = Instant::now();
         let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conns = self.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let resting = |i: usize, f: &Failed| { let p = &self.peers[i]; p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout) };
-        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i])).collect::<Vec<_>>();
+        let usable = |backup: bool| (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !self.peers[i].down && !tried.contains(&i) && !resting(i, &failed[i]) && !self.full(i, &conns)).collect::<Vec<_>>();
         let primary = usable(false);
         let live = if primary.is_empty() { usable(true) } else { primary };
         if live.is_empty() {
@@ -1263,7 +1270,7 @@ mod tests {
     fn a_proxy_pass_with_variables_names_a_group_or_an_address() {
         crate::stream::block_on(async {
             let backends = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
-            let peers = backends.iter().map(|b| Peer { name: String::new(), addr: b.local_addr().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) }).collect();
+            let peers = backends.iter().map(|b| Peer { name: String::new(), addr: b.local_addr().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 }).collect();
             let groups = Arc::new(vec![Arc::new(Group::new("Twins".into(), peers))]);
             let maps = Maps::default();
             let mut session = session(&maps);
@@ -1286,7 +1293,7 @@ mod tests {
         crate::stream::block_on(async {
             let closed = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
             let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let peer = |addr, backup| Peer { name: String::new(), addr, weight: 1, down: false, backup, max_fails: 0, fail_timeout: Duration::from_secs(10) };
+            let peer = |addr, backup| Peer { name: String::new(), addr, weight: 1, down: false, backup, max_fails: 0, fail_timeout: Duration::from_secs(10), max_conns: 0 };
             let group = Arc::new(Group::new("u".into(), vec![peer(closed(), false), peer(closed(), false), peer(live.local_addr().unwrap(), true)]));
             let maps = Maps::default();
             let session = session(&maps);
@@ -1607,8 +1614,31 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_at_max_conns_is_passed_over_by_every_balancer_until_a_session_ends() {
+        let peer = |port: u16, max_conns, backup| Peer { name: format!("127.0.0.1:{port}"), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down: false, backup, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns };
+        for balance in [Balance::RoundRobin, Balance::LeastConn] {
+            let mut g = Group::new("m".into(), vec![peer(1, 2, false), peer(2, 0, true)]);
+            g.balance = balance;
+            let g = Arc::new(g);
+            let held = [g.hold(g.choose(&[], None).unwrap()), g.hold(g.choose(&[], None).unwrap())];
+            assert_eq!(held.iter().map(|h| h.1).collect::<Vec<_>>(), [0, 0]);
+            assert_eq!(g.choose(&[], None), Some(1));
+            drop(held);
+            assert_eq!(g.choose(&[], None), Some(0));
+        }
+        let mut g = Group::new("h".into(), vec![peer(1, 1, false), peer(2, 1, false)]);
+        g.balance = Balance::Hash(Vec::new());
+        let g = Arc::new(g);
+        let pick = || g.pick_hashed(&[], &mut g.hashing(b"127.0.0.1".to_vec()));
+        let first = g.hold(pick().unwrap());
+        let second = g.hold(pick().unwrap());
+        assert_eq!((first.1, second.1), (1, 0));
+        assert_eq!(pick(), None);
+    }
+
+    #[test]
     fn least_conn_picks_the_peer_with_fewest_held_sessions_and_round_robin_among_ties() {
-        let peer = |port: u16, weight, backup| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down: false, backup, max_fails: 1, fail_timeout: Duration::from_secs(10) };
+        let peer = |port: u16, weight, backup| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down: false, backup, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
         let mut g = Group::new("l".into(), vec![peer(1, 1, false), peer(2, 1, false), peer(3, 1, true)]);
         g.balance = Balance::LeastConn;
         let g = Arc::new(g);
@@ -1629,7 +1659,7 @@ mod tests {
 
     #[test]
     fn a_hash_key_picks_one_peer_and_rehashes_past_a_tried_or_down_one() {
-        let peer = |port: u16, down| Peer { name: format!("127.0.0.1:{port}"), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) };
+        let peer = |port: u16, down| Peer { name: format!("127.0.0.1:{port}"), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
         let group = |peers, consistent| {
             let mut g = Group::new("h".into(), peers);
             g.balance = if consistent { Balance::Consistent(Vec::new(), points(&g.peers)) } else { Balance::Hash(Vec::new()) };
@@ -1668,7 +1698,7 @@ mod tests {
 
     #[test]
     fn peers_are_picked_by_weight_and_backups_only_when_no_primary_is_left() {
-        let peer = |port: u16, weight, down, backup| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down, backup, max_fails: 1, fail_timeout: Duration::from_secs(10) };
+        let peer = |port: u16, weight, down, backup| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down, backup, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
         let g = Group::new("u".into(), vec![peer(1, 2, false, false), peer(2, 1, false, false), peer(3, 5, true, false), peer(4, 1, false, true)]);
         let picks: Vec<usize> = (0..6).map(|_| g.pick(&[]).unwrap()).collect();
         assert_eq!(picks, [0, 1, 0, 0, 1, 0]);
@@ -1679,7 +1709,7 @@ mod tests {
 
     #[test]
     fn a_failed_peer_rests_for_fail_timeout_after_max_fails() {
-        let peer = |port: u16, max_fails, secs| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down: false, backup: false, max_fails, fail_timeout: Duration::from_secs(secs) };
+        let peer = |port: u16, max_fails, secs| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down: false, backup: false, max_fails, fail_timeout: Duration::from_secs(secs), max_conns: 0 };
         let g = Group::new("u".into(), vec![peer(1, 1, 10), peer(2, 2, 10)]);
         assert_eq!(g.pick(&[]), Some(0));
         g.free(0, true);
