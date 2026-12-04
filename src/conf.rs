@@ -421,6 +421,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_comp_level", HSL, 1, 1, false),
     ("gzip_buffers", HSL, 2, 2, false),
     ("gzip_no_buffer", HSL, 1, 1, false),
+    ("gzip_window", HSL, 1, 1, false),
+    ("gzip_hash", HSL, 1, 1, false),
+    ("postpone_gzipping", HSL, 1, 1, false),
+    ("gunzip_buffers", HSL, 2, 2, false),
     ("gzip_proxied", HSL, 1, usize::MAX, false),
     ("gzip_disable", HSL, 1, usize::MAX, false),
     ("etag", HSL, 1, 1, false),
@@ -707,6 +711,10 @@ pub struct Skipped {
 }
 
 impl Level {
+    pub fn gzip_deflate(&self) -> (u32, u8, u8) {
+        (self.gzip_comp_level.max(1), if self.gzip_window == 0 { 15 } else { self.gzip_window }, if self.gzip_hash == 0 { 8 } else { self.gzip_hash })
+    }
+
     /// The skipped directives of this name written at this level.
     pub fn skipped_here<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
         self.skipped[self.skipped.len() - self.skipped_own..].iter().filter(move |s| s.name == name)
@@ -900,6 +908,9 @@ pub struct Level {
     pub gzip_min_length: u64,
     /// 0 is nginx's default, 1.
     pub gzip_comp_level: u32,
+    /// log2 of gzip_window and gzip_hash's memory level; 0 is nginx's default, 15 and 8.
+    pub gzip_window: u8,
+    pub gzip_hash: u8,
     pub gzip_http_11: bool,
     /// gzip_proxied as nginx's bits of GZIP_PROXIED, for requests with Via.
     pub gzip_proxied: u16,
@@ -3249,7 +3260,14 @@ impl Builder<'_> {
                     level.gzip_comp_level = n.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| at("value must be between 1 and 9".into()))?;
                 }
                 // Only checked: twinx compresses in buffers of its own, and the body is the same.
-                "gzip_buffers" => {
+                "gzip_window" | "gzip_hash" => {
+                    let n = size(&d.args[0]).map_err(|_| invalid())?;
+                    let (top, sizes) = if d.name == "gzip_window" { (15, "512, 1k, 2k, 4k, 8k, 16k, or 32k") } else { (17, "512, 1k, 2k, 4k, 8k, 16k, 32k, 64k, or 128k") };
+                    let bits = (9..=top).find(|b| n == 1 << b).ok_or_else(|| at(format!("\"{}\" directive must be {sizes}", d.name)))? as u8;
+                    if d.name == "gzip_window" { level.gzip_window = bits } else { level.gzip_hash = bits - 8 }
+                }
+                "postpone_gzipping" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                "gzip_buffers" | "gunzip_buffers" => {
                     let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
                     if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
                 }
@@ -7020,6 +7038,14 @@ mod tests {
         assert_eq!(refused("events { } http { gzip_no_buffer on off; }"), invalid("gzip_no_buffer", 1));
         assert!(refused("events { } http { gzip_no_buffer yes; }").contains("it must be \"on\" or \"off\""));
         assert!(analyzed("events { } http { server { location / { gzip_no_buffer on; } } }").0.is_ok());
+        assert_eq!(refused("events { } http { gunzip_buffers 4; }"), invalid("gunzip_buffers", 1));
+        assert_eq!(refused("events { } http { gzip_window 1000; }"), "\"gzip_window\" directive must be 512, 1k, 2k, 4k, 8k, 16k, or 32k in t.conf:1");
+        assert_eq!(refused("events { } http { gzip_hash 256; }"), "\"gzip_hash\" directive must be 512, 1k, 2k, 4k, 8k, 16k, 32k, 64k, or 128k in t.conf:1");
+        assert_eq!(refused("events { } http { postpone_gzipping x; }"), "\"postpone_gzipping\" directive invalid value in t.conf:1");
+        let c = build_text("http { gzip_window 512; server { listen 127.0.0.1:8080; gzip_hash 128k; location / { } location /d/ { gzip_window 32k; gzip_hash 1k; gunzip_buffers 2 1k; postpone_gzipping 0; } } }").unwrap();
+        assert_eq!(c.servers[0].locations[0].level.gzip_deflate(), (1, 9, 9));
+        assert_eq!(c.servers[0].locations[1].level.gzip_deflate(), (1, 15, 2));
+        assert_eq!(Level::default().gzip_deflate(), (1, 15, 8));
         assert_eq!(refused("events { } http { gzip_buffers 4 8k 1; }"), invalid("gzip_buffers", 1));
         assert_eq!(refused("events { } http { open_file_cache max=1 inactive=1s 1; }"), invalid("open_file_cache", 1));
         assert_eq!(refused("events { } http { server { location / { satisfy; } } }"), invalid("satisfy", 1));

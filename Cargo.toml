@@ -8,6 +8,7 @@ publish = false
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 crc32fast = "1.5"
 flate2 = "1.1.11"
+libz-sys = { version = "1.1", default-features = false, features = ["static", "libc"] }
 libc = "0.2"
 pkcs8 = { version = "0.11.0", features = ["encryption", "pem", "std"] }
 md-5 = "0.10"

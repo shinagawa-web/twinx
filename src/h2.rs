@@ -2253,12 +2253,12 @@ mod tests {
         let gz = member(&[&a, &b]);
         let bad = [&gz[1][..gz[1].len() - 8], b"12345678"].concat();
         let length = |n: usize| with_length(n, GZ);
-        let (whole, half, with_bad) = (length(gz.concat().len()), length(gz[0].len() + 5), length(gz[0].len() + bad.len()));
+        let (whole, half, with_bad) = (length(gz.concat().len()), length(gz[0].len() + 1), length(gz[0].len() + bad.len()));
         let end = format!("{b}|");
         for (head, pieces, closes, directives, want) in [
             (&whole, gz.clone(), false, "gunzip on; proxy_buffering off;", vec![OK, &a, &end]),
             (&length(30000), vec![gz[0].clone(), Vec::new()], true, "gunzip on; proxy_buffering off;", vec![OK, &a, "reset 2"]),
-            (&half, vec![gz[0].clone(), gz[1][..5].to_vec()], false, "gunzip on; proxy_buffering off;", vec![OK, &a, "reset 2"]),
+            (&half, vec![gz[0].clone(), gz[1][..1].to_vec()], false, "gunzip on; proxy_buffering off;", vec![OK, &a, "reset 2"]),
             (&with_bad, vec![gz[0].clone(), bad.clone()], false, "gunzip on; proxy_buffering off;", vec![OK, &a, "reset 2"]),
             (&with_bad, vec![[&gz[0][..], &bad].concat()], false, "gunzip on;", vec![OK, "reset 2"]),
             (&length(5), vec![gz[0][..5].to_vec()], false, "gunzip on;", vec![OK, "reset 2"]),
