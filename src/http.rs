@@ -471,7 +471,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let framing = parsed.and_then(|()| framing(&r)).and_then(|n| if n.unwrap_or(0) > level.max_body { Err(413) } else { Ok(n) });
         let expect = header(&r, "expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue"));
         if framing.is_ok() && expect && http11(&r.line) { write_all(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n", send_timeout(level)).await; }
-        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
+        let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, level.scgi && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
         if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.auth_request.is_none()); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
@@ -490,13 +490,13 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 Ok(())
             }
             Err(status) => Err(status),
-            Ok(Some(n)) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
+            Ok(Some(n)) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, false)) && (buf.len() as u64) < n || level.fastcgi.is_some() && !level.fastcgi_request_buffering && ((buf.len() as u64) < n || origin.is_some() && buf.len() as u64 == n)) => {
                 r.length += n as usize;
                 r.body = std::mem::take(&mut buf);
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - r.body.len() as u64, chunked: None, rest: Vec::new(), cut: false });
                 Ok(())
             }
-            Ok(None) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || !level.proxy_request_buffering && level.proxy_http_11) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
+            Ok(None) if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, true)) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) && matches!(dechunk(&buf, level.max_body), Ok(None)) => {
                 r.body = decode_chunked(&buf, level.max_body).unwrap_or_default().0;
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: 0, chunked: Some((std::mem::take(&mut buf), r.body.len())), rest: Vec::new(), cut: false });
                 Ok(())
@@ -785,7 +785,13 @@ fn mirrored(level: &Level) -> bool {
 }
 
 fn unbuffered(level: &Level, chunked: bool) -> bool {
-    !mirrored(level) && level.proxy.is_some() && !level.proxy_request_buffering && level.proxy_pass_request_body && level.proxy_set_body.is_none() && (!chunked || level.proxy_http_11)
+    let pass_body = if level.scgi { level.scgi_pass_request_body } else { level.proxy_pass_request_body };
+    !mirrored(level) && level.proxy.is_some() && pass_body && level.proxy_set_body.is_none() && streams_body(level, chunked)
+}
+
+fn streams_body(level: &Level, chunked: bool) -> bool {
+    if level.scgi { return !level.scgi_request_buffering && !chunked }
+    !level.uwsgi && !level.proxy_request_buffering && (!chunked || level.proxy_http_11)
 }
 
 fn bad_method(buf: &[u8]) -> bool {
@@ -8469,6 +8475,18 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let got: Vec<_> = config.servers[0].locations.iter().map(|l| (unbuffered(&l.level, false), unbuffered(&l.level, true))).collect();
         assert_eq!(got, [(true, true), (true, false), (false, false), (false, false), (false, false), (false, false)]);
+    }
+
+    #[test]
+    fn reads_unbuffered_for_scgi_only_with_a_known_length() {
+        let text = "http { server { proxy_request_buffering off; \
+                    location /a { scgi_pass 127.0.0.1:1; scgi_request_buffering off; } \
+                    location /b { scgi_pass 127.0.0.1:1; } \
+                    location /c { scgi_pass 127.0.0.1:1; scgi_request_buffering off; scgi_pass_request_body off; } \
+                    location /d { uwsgi_pass 127.0.0.1:1; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let got: Vec<_> = config.servers[0].locations.iter().map(|l| (unbuffered(&l.level, false), unbuffered(&l.level, true))).collect();
+        assert_eq!(got, [(true, false), (false, false), (false, false), (false, false)]);
     }
 
     #[test]
