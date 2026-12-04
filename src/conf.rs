@@ -64,6 +64,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_connect_timeout", SSM, 1, 1, false),
     ("return", SSRV, 1, 1, false),
     ("pass", SSRV, 1, 1, false),
+    ("proxy_bind", SSM, 1, 2, false),
     ("server_name", SSRV, 1, usize::MAX, false),
     ("ssl_preread", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
@@ -1786,6 +1787,18 @@ impl Builder<'_> {
                     }
                 }
                 "ssl_preread" => s.preread = flag(d).map_err(at)?,
+                "proxy_bind" => {
+                    if d.args.len() == 1 && d.args[0] == "off" { s.bind = None; continue }
+                    if let Some(a) = d.args.get(1).filter(|a| *a != "transparent") { return Err(at(format!("invalid parameter \"{a}\""))) }
+                    match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                        Ok(pieces) => {
+                            let literal = pieces.iter().all(|p| matches!(p, crate::stream_proxy::Piece::Text(_)));
+                            if literal && local_addr(&d.args[0]).is_none() { return Err(at(format!("invalid address \"{}\"", d.args[0]))) }
+                            s.bind = Some((pieces, d.args.len() == 2));
+                        }
+                        Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                    }
+                }
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_certificate_key" => keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "return" => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
@@ -5173,6 +5186,10 @@ mod tests {
         assert!(build_text("http { proxy_bind 127.0.0.2; server { location / { proxy_bind off; } location /v { proxy_bind $arg_b transparent; } } }").is_ok());
         assert_eq!(build_text("http { proxy_bind localhost; }").unwrap_err(), "invalid address \"localhost\" in t.conf:1");
         assert_eq!(build_text("http { proxy_bind 127.0.0.1 x; }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
+        let c = build_text("stream { proxy_bind 127.0.0.2; server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9001; proxy_pass 127.0.0.1:1; proxy_bind off; } server { listen 127.0.0.1:9002; proxy_pass 127.0.0.1:1; proxy_bind $remote_addr transparent; } }").unwrap();
+        assert_eq!(c.stream.iter().map(|s| s.bind.clone()).collect::<Vec<_>>(), [Some((vec![crate::stream_proxy::Piece::Text("127.0.0.2".into())], false)), None, Some((vec![crate::stream_proxy::Piece::Var("remote_addr".into())], true))]);
+        assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_bind localhost; } }").unwrap_err(), "invalid address \"localhost\" in t.conf:1");
+        assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_bind 127.0.0.1 x; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
         assert_eq!(local_addr("127.0.0.2"), Some("127.0.0.2:0".parse().unwrap()));
         assert_eq!(local_addr("127.0.0.2:8000"), Some("127.0.0.2:8000".parse().unwrap()));
         assert_eq!(local_addr("::1"), Some("[::1]:0".parse().unwrap()));
