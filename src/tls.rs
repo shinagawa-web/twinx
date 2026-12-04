@@ -525,7 +525,7 @@ impl rustls::server::ResolvesServerCert for Fixed {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stapling {
     pub verify: bool,
     pub responder: Option<String>,

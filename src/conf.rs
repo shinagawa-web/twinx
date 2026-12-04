@@ -91,6 +91,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("server_names_hash_max_size", STREAM, 1, 1, false),
     ("ssl_preread", SSM, 1, 1, false),
     ("ssl_reject_handshake", SSM, 1, 1, false),
+    ("ssl_stapling", SSM, 1, 1, false),
+    ("ssl_stapling_file", SSM, 1, 1, false),
+    ("ssl_stapling_responder", SSM, 1, 1, false),
+    ("ssl_stapling_verify", SSM, 1, 1, false),
     ("preread_buffer_size", SSM, 1, 1, false),
     ("preread_timeout", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
@@ -1830,7 +1834,7 @@ impl Builder<'_> {
             if !server.certificates.is_empty() && !crate::config::analyzing() {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let ocsp = server.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: server.ocsp_responder.clone(), cache: server.ocsp_cache.clone() });
-                let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: false, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: None, crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: Vec::new(), stapling: None, client_ca: server.client_certificate.clone() };
+                let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: false, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: None, crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: Vec::new(), stapling: server.stapling.0.then(|| server.stapling.1.clone()), client_ca: server.client_certificate.clone() };
                 let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
                 let trust: Vec<&Path> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
                 if let Some((list, at)) = &server.ciphers {
@@ -1925,6 +1929,10 @@ impl Builder<'_> {
                 }
                 "ssl_preread" => s.preread = flag(d).map_err(at)?,
                 "ssl_reject_handshake" => s.reject_handshake = flag(d).map_err(at)?,
+                "ssl_stapling" => s.stapling.0 = flag(d).map_err(at)?,
+                "ssl_stapling_verify" => s.stapling.1.verify = flag(d).map_err(at)?,
+                "ssl_stapling_responder" => s.stapling.1.responder = Some(d.args[0].clone()),
+                "ssl_stapling_file" => s.stapling.1.file = Some(self.path(&d.args[0])),
                 "preread_buffer_size" => s.preread_buffer = size(&d.args[0]).map_err(at)? as usize,
                 "preread_timeout" => s.preread_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
@@ -6288,6 +6296,10 @@ mod tests {
         let err = |t: &str| build_text(t).unwrap_err();
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1; } }"), "invalid address \"127.0.0.1\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; pass 127.0.0.1:1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+        let c = build_text("stream { ssl_stapling on; ssl_stapling_verify on; server { listen 127.0.0.1:9000; ssl_stapling_responder http://127.0.0.1:1/; ssl_stapling_file r.der; return 1; } server { listen 127.0.0.1:9001; ssl_stapling off; return 1; } }").unwrap();
+        assert_eq!(c.stream[0].stapling, (true, crate::tls::Stapling { verify: true, responder: Some("http://127.0.0.1:1/".into()), file: Some(c.stream[0].stapling.1.file.clone().unwrap()) }));
+        assert!(c.stream[0].stapling.1.file.as_ref().unwrap().ends_with("r.der"));
+        assert_eq!(c.stream[1].stapling, (false, crate::tls::Stapling { verify: true, responder: None, file: None }));
         let c = build_text("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9001 proxy_protocol; return 1; } server { listen 127.0.0.1:9000 default_server; listen 127.0.0.1:9001; server_name b; return 1; } }").unwrap();
         assert_eq!((&c.stream[0].defaults, &c.stream[1].defaults), (&vec![], &vec!["127.0.0.1:9000".parse().unwrap()]));
         assert_eq!(c.stream[1].proxy_protocol_listen, ["127.0.0.1:9001".parse().unwrap()]);
