@@ -2196,6 +2196,14 @@ impl Connection {
                     .next_1rtt_keys()
                     .expect("handshake should be complete"),
             );
+            // twinx patch (#880): no early key update after a random 10..1000 packets.
+            // Update only near the confidentiality limit, as after any later update;
+            // key updates from the peer are still answered.
+            self.key_phase_size = crypto
+                .packet
+                .local
+                .confidentiality_limit()
+                .saturating_sub(KEY_UPDATE_MARGIN);
         }
 
         self.spaces[space].crypto = Some(crypto);
