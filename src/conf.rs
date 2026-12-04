@@ -63,6 +63,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_connect_timeout", SSM, 1, 1, false),
     ("return", SSRV, 1, 1, false),
     ("set_real_ip_from", SSM, 1, 1, false),
+    ("allow", SSM, 1, 1, false),
+    ("deny", SSM, 1, 1, false),
     ("server", MAIL, 0, 0, true),
     ("listen", MSRV, 1, usize::MAX, false),
     ("protocol", MSRV, 1, 1, false),
@@ -1650,6 +1652,7 @@ impl Builder<'_> {
     }
 
     fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut s: crate::stream_proxy::Server) -> Result<crate::stream_proxy::Server, String> {
+        let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 check_unread(std::slice::from_ref(d), Some(context))?;
@@ -1672,9 +1675,11 @@ impl Builder<'_> {
                 "proxy_protocol" => s.proxy_protocol = flag(d).map_err(at)?,
                 "proxy_timeout" => s.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_connect_timeout" => s.connect_timeout = millis(&d.args[0]).map_err(at)?,
+                "allow" | "deny" => access.get_or_insert_default().push((stream_access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
                 _ => {}
             }
         }
+        if let Some(access) = access { s.access = access }
         Ok(s)
     }
 
@@ -3818,6 +3823,14 @@ fn stream_reads(d: &Directive, ctx: u16) -> bool {
     DIRECTIVES.iter().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
 
+fn stream_access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
+    match arg {
+        "all" => Ok(None),
+        "unix:" => Ok(crate::geo::net(&format!("{}/64", crate::unix::PEER.ip()))),
+        _ => crate::geo::net(arg).map(Some).ok_or_else(|| format!("invalid parameter \"{arg}\"")),
+    }
+}
+
 fn stream_upstream(arg: &str) -> Result<SocketAddr, String> {
     if let Some(path) = arg.strip_prefix("unix:").filter(|p| !p.contains('$')) { return Ok(crate::unix::addr(Path::new(path))) }
     if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
@@ -5643,6 +5656,14 @@ mod tests {
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $hostname; } }"), "the value of $hostname is not known: twinx does not provide it in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; msie_padding on; } }"), "\"msie_padding\" directive is not allowed here in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
+    }
+
+    #[test]
+    fn stream_access_rules_are_inherited_unless_a_server_has_its_own() {
+        let c = build_text("stream { deny 10.0.0.0/8; server { listen 127.0.0.1:9000; return x; } server { listen 127.0.0.1:9001; return x; allow unix:; deny all; } }").unwrap();
+        assert_eq!(c.stream[0].access, [(crate::geo::net("10.0.0.0/8"), false)]);
+        assert_eq!(c.stream[1].access, [(crate::geo::net("100::/64"), true), (None, false)]);
+        assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; return x; allow 1.2.3; } }").unwrap_err(), "invalid parameter \"1.2.3\" in t.conf:1");
     }
 
     #[test]

@@ -25,11 +25,12 @@ pub struct Server {
     pub proxy_protocol: bool,
     pub connect_timeout: Duration,
     pub timeout: Duration,
+    pub access: Vec<(Option<crate::geo::Net>, bool)>,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600) }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new() }
     }
 }
 
@@ -95,6 +96,7 @@ pub async fn serve(server: Arc<Server>, mut client: TcpStream, (addr, peer, loca
         if let Some(src) = proxied.src.filter(|_| trusted) { session.remote = src }
         session.proxied = Some(proxied);
     }
+    if denied(&server.access, session.remote) { return }
     if let Some(ret) = &server.ret {
         let _ = client.write_all(&session.eval(ret)).await;
         let _ = client.shutdown().await;
@@ -116,6 +118,11 @@ pub async fn serve(server: Arc<Server>, mut client: TcpStream, (addr, peer, loca
             relay(client, up, server.timeout).await;
         }
     }
+}
+
+fn denied(access: &[(Option<crate::geo::Net>, bool)], remote: SocketAddr) -> bool {
+    let ip = crate::geo::mapped(remote.ip());
+    access.iter().find(|(net, _)| net.is_none_or(|n| n.holds(ip))).is_some_and(|(_, allow)| !*allow)
 }
 
 pub async fn relay(mut client: impl AsyncRead + AsyncWrite + Unpin, mut up: impl AsyncRead + AsyncWrite + Unpin, timeout: Duration) {
@@ -160,6 +167,25 @@ mod tests {
             client.read_to_end(&mut back).await.unwrap();
             assert_eq!(back, b"pong");
         });
+    }
+
+    #[test]
+    fn the_first_rule_that_holds_the_client_decides() {
+        let rules = |r: &[(&str, bool)]| r.iter().map(|(n, a)| (crate::geo::net(n), *a)).collect::<Vec<_>>();
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let unix = rules(&[("100::/64", false)]);
+        assert!(denied(&unix, crate::unix::PEER));
+        assert!(!denied(&unix, at("[::1]:1")));
+        let inet = rules(&[("127.0.0.1", false)]);
+        assert!(denied(&inet, at("127.0.0.1:1")));
+        assert!(denied(&inet, at("[::ffff:127.0.0.1]:1")));
+        assert!(!denied(&inet, at("[::1]:1")));
+        assert!(!denied(&inet, crate::unix::PEER));
+        let six = rules(&[("::1", false)]);
+        assert!(denied(&six, at("[::1]:1")) && !denied(&six, at("127.0.0.1:1")));
+        let first = vec![(crate::geo::net("10.0.0.1"), true), (None, false)];
+        assert!(!denied(&first, at("10.0.0.1:1")) && denied(&first, at("10.0.0.2:1")) && denied(&first, crate::unix::PEER));
+        assert!(!denied(&[], at("10.0.0.2:1")));
     }
 
     #[test]
