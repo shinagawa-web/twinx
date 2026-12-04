@@ -397,6 +397,7 @@ struct Session<'a> {
     maps: &'a Maps,
     traffic: Traffic,
     upstream: RefCell<Upstream>,
+    tries: RefCell<Vec<Upstream>>,
     evaluating: RefCell<Vec<String>>,
     listen: SocketAddr,
     upstream_name: RefCell<Option<String>>,
@@ -424,7 +425,7 @@ impl<'a> Session<'a> {
     }
 
     fn new(maps: &'a Maps, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
-        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), held: RefCell::default() }
+        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), held: RefCell::default() }
     }
 }
 
@@ -445,6 +446,13 @@ impl Session<'_> {
         }
         line.push('\n');
         logs.iter().filter(|l| l.1 <= level).for_each(|l| drop(l.0.write_all(line.as_bytes())));
+    }
+
+    fn each(&self, up: &Upstream, f: impl Fn(&Upstream, bool) -> Option<String>) -> Option<String> {
+        up.addr?;
+        let tries = self.tries.borrow();
+        let values = tries.iter().map(|u| f(u, false)).chain(std::iter::once(f(up, true))).collect::<Option<Vec<_>>>()?;
+        Some(values.join(", "))
     }
 
     fn value(&self, name: &str, now: &crate::vars::Now) -> Option<Vec<u8>> {
@@ -475,12 +483,12 @@ impl Session<'_> {
             "bytes_received" => self.traffic.received.get().to_string(),
             "bytes_sent" => self.traffic.sent.get().to_string(),
             "session_time" => seconds(self.start.elapsed()),
-            "upstream_addr" => crate::unix::show(&up.addr?),
-            "upstream_bytes_sent" => { up.addr?; self.traffic.upstream_sent.get().to_string() }
-            "upstream_bytes_received" => { up.addr?; self.traffic.upstream_received.get().to_string() }
-            "upstream_connect_time" => { up.addr?; up.connect.map_or_else(|| "-".into(), seconds) }
-            "upstream_first_byte_time" => { up.addr?; up.first_byte.map_or_else(|| "-".into(), seconds) }
-            "upstream_session_time" => { up.addr?; seconds(up.session?) }
+            "upstream_addr" => self.each(&up, |u, _| Some(crate::unix::show(&u.addr?)))?,
+            "upstream_bytes_sent" => self.each(&up, |_, last| Some(if last { self.traffic.upstream_sent.get() } else { 0 }.to_string()))?,
+            "upstream_bytes_received" => self.each(&up, |_, last| Some(if last { self.traffic.upstream_received.get() } else { 0 }.to_string()))?,
+            "upstream_connect_time" => self.each(&up, |u, _| Some(u.connect.map_or_else(|| "-".into(), seconds)))?,
+            "upstream_first_byte_time" => self.each(&up, |u, _| Some(u.first_byte.map_or_else(|| "-".into(), seconds)))?,
+            "upstream_session_time" => self.each(&up, |u, _| u.session.map(seconds))?,
             "limit_conn_status" => self.conn_status.get()?.to_string(),
             "ssl_session_reused" => { self.ssl_session_id.borrow().as_ref()?; if self.ssl_reused.get() { "r" } else { "." }.to_string() }
             "ssl_server_name" => self.ssl_server_name.borrow().clone()?,
@@ -936,6 +944,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
     let mut hashing = group.as_ref().and_then(|g| Some(g.hashing(session.eval(g.key()?, &crate::vars::Now::default()))));
     let mut tried = Vec::new();
     let first = Instant::now();
+    let mut begun = first;
     loop {
         if !tried.is_empty() && (!server.next_upstream || tried.len() == server.next_upstream_tries || (!server.next_upstream_timeout.is_zero() && first.elapsed() >= server.next_upstream_timeout)) { return None }
         let addr = match &group {
@@ -951,9 +960,18 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             },
             None => { let addr = *addrs.get(tried.len())?; tried.push(0); addr }
         };
-        session.upstream.borrow_mut().addr = Some(addr);
+        {
+            let mut up = session.upstream.borrow_mut();
+            if up.addr.is_some() {
+                let mut prior = std::mem::take(&mut *up);
+                prior.session.get_or_insert(begun.elapsed());
+                session.tries.borrow_mut().push(prior);
+            }
+            up.addr = Some(addr);
+        }
         *session.upstream_name.borrow_mut() = Some(crate::unix::show(&addr));
         let started = Instant::now();
+        begun = started;
         let bind = server.bind.as_ref().map(|(pieces, transparent)| (String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned(), *transparent)).filter(|(a, _)| !a.is_empty());
         if session.udp {
             let local = match &bind {
@@ -1477,7 +1495,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), held: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), held: RefCell::default() }
     }
 
     #[test]
@@ -1582,6 +1600,10 @@ mod tests {
         assert_eq!(String::from_utf8(s.line(&format("$upstream_addr$binary_remote_addr", Escape::None), &now)).unwrap(), "\x7f\0\0\x01\n");
         s.upstream.borrow_mut().addr = Some("127.0.0.1:8080".parse().unwrap());
         assert_eq!(line("$upstream_addr $upstream_bytes_sent $upstream_connect_time $upstream_session_time"), "127.0.0.1:8080 0 - -\n");
+        s.tries.borrow_mut().push(Upstream { addr: Some("127.0.0.1:8081".parse().unwrap()), session: Some(Duration::from_millis(3)), ..Upstream::default() });
+        s.traffic.upstream_received.set(4);
+        s.upstream.borrow_mut().session = Some(Duration::from_millis(1200));
+        assert_eq!(line("$upstream_addr!$upstream_bytes_received!$upstream_connect_time!$upstream_session_time"), "127.0.0.1:8081, 127.0.0.1:8080!0, 4!-, -!0.003, 1.200\n");
     }
 
     #[test]
