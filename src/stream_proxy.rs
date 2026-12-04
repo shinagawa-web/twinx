@@ -122,12 +122,15 @@ pub struct Server {
     pub proxy_ssl_vars: Option<(Vec<Piece>, Vec<Piece>, std::path::PathBuf)>,
     pub proxy_ssl_cache: Option<Arc<crate::tls::CertCache>>,
     pub proxy_ssl_commands: Vec<(String, String)>,
+    pub proxy_ssl_server_name: bool,
+    pub proxy_ssl_name: Option<Vec<Piece>>,
+    pub pass_name: Option<String>,
     pub sessions: crate::tls::Sessions,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), sessions: crate::tls::Sessions::default() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, sessions: crate::tls::Sessions::default() }
     }
 }
 
@@ -514,7 +517,12 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
             };
             let tls = &tls;
             let ip = session.upstream.borrow().addr.map_or([127, 0, 0, 1].into(), |a| a.ip());
-        match crate::tls::connect(s, (ip, None), server.connect_timeout, tls).await {
+            let name = server.proxy_ssl_server_name.then(|| match (&server.proxy_ssl_name, &server.pass_var) {
+                (Some(pieces), _) | (None, Some(pieces)) => String::from_utf8_lossy(&session.eval(pieces, &now)).into_owned(),
+                (None, None) => server.pass_name.clone().unwrap_or_default(),
+            });
+            let name = name.as_deref().map(ssl_name).filter(|n| !n.is_empty() && n.parse::<IpAddr>().is_err());
+        match crate::tls::connect(s, (ip, name), server.connect_timeout, tls).await {
             Ok(s) => Up::Tls(Box::new(s)),
             Err(e) => {
                 let text = match e.kind() {
@@ -554,6 +562,12 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     u.first_byte = traffic.first_byte.get().map(|t| t - started);
     u.session = Some(started.elapsed());
     (Some(client), End::Up(up))
+}
+
+fn ssl_name(name: &str) -> &str {
+    let bracket = if name.starts_with('[') { name.find(']').unwrap_or(0) } else { 0 };
+    let host = name[bracket..].find(':').map_or(name, |i| &name[..bracket + i]);
+    host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host)
 }
 
 const INFO: usize = 1;
@@ -1007,6 +1021,13 @@ mod tests {
         assert_eq!(template_with("a$remote_addr-${SERVER_PORT}b", &[]).unwrap(), [Piece::Text("a".into()), Piece::Var("remote_addr".into()), Piece::Text("-".into()), Piece::Var("server_port".into()), Piece::Text("b".into())]);
         assert_eq!(template_with("$nosuch", &[]).unwrap_err(), "nosuch");
         assert_eq!(template_with("plain", &[]).unwrap(), [Piece::Text("plain".into())]);
+    }
+
+    #[test]
+    fn the_upstream_name_has_no_port() {
+        assert_eq!(ssl_name("example.com:123"), "example.com");
+        assert_eq!(ssl_name("u"), "u");
+        assert_eq!(ssl_name("[::1]:8081"), "::1");
     }
 
     #[test]
