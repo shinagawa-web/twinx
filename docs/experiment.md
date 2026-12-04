@@ -22,7 +22,7 @@ Each stage is a list of nginx-tests files (`harness/stages.toml`). A stage is do
 | 6 | What the files of stage 5 leave unchecked | twinx's own tests of behaviour nginx-tests does not check |
 | 7 | Configurations people write | done at v0.7.0 (2026-12-03): those that also need only map, geo, split_clients, charset, auth_basic, autoindex, limit_req, limit_conn, realip and auth_request (44; fastcgi, uwsgi, scgi, memcached, grpc, HTTP/3 and other modules wait), and one of twinx's own tests; all 43 files that count pass |
 | 8 | Access, fastcgi and stub_status | cut at v0.8.0 (2026-12-04): the 130 files that passed then, of those that also need only access, fastcgi and stub_status (20), the HTTP files that use directives twinx did not accept yet (#724), the scgi, memcached, uwsgi, grpc and mp4 files, stream and mail; the HTTP/3 files and proxy_h2_keepalive.t moved to stage 9 |
-| 9 | What stage 8 had not passed at v0.8.0, and HTTP/3 | the stage 8 files that did not pass at v0.8.0 (38 HTTP, the 33 group B extra tests of #736, 48 stream), all 24 HTTP/3 files (QUIC key update, #880; until they prove stable), proxy_h2_keepalive.t (#865) and group B extra tests written since (1); 145 files |
+| 9 | What stage 8 had not passed at v0.8.0, and HTTP/3 | the stage 8 files that did not pass at v0.8.0 (38 HTTP, the 33 group B extra tests of #736, 48 stream), all 24 HTTP/3 files (QUIC key update, #880; until they prove stable), proxy_h2_keepalive.t (#865) and group B extra tests written since (2); 146 files |
 
 ## The automated loop
 
