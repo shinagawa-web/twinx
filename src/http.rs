@@ -2967,7 +2967,7 @@ impl Pace {
 }
 
 fn now() -> Duration {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+    crate::clock::now()
 }
 
 fn seconds() -> i64 {
