@@ -748,7 +748,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     }
     let template = |p: &Path| crate::vars::Template::parse(&p.to_string_lossy());
     let templates = || files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
-    let named = named.map(|cache| Ok::<_, String>(Named { files: templates()?, passwords: passwords.map(Path::to_path_buf), cache })).transpose()?;
+    let named = named.map(|cache| Named { files: templates().unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache });
     let trusted = trust.iter().map(|p| trusted(p)).collect::<Result<Vec<_>, _>>()?.concat();
     let suites = options.ciphers.as_deref().map(ciphers).transpose()?;
     let groups = options.curves.as_deref().map(curves).transpose()?;
@@ -808,6 +808,16 @@ impl ServerTls {
         }
         noting(&mut config);
         Some(config)
+    }
+
+    /// The configuration with the certificates and keys of these files, loaded with the passphrases
+    /// and through the cache this was built with: for a server whose files have variables.
+    pub fn with_files(&self, files: &[(PathBuf, PathBuf)]) -> Option<Arc<ServerConfig>> {
+        let n = self.named.as_ref()?;
+        let keys = files.iter().map(|(c, k)| cached((c, k, n.passwords.as_deref()), n.cache.as_deref(), &certified).ok()?.ok()).collect::<Option<Vec<_>>>()?;
+        let mut config = (*self.config).clone();
+        config.cert_resolver = Arc::new(Fixed::new(keys));
+        Some(Arc::new(config))
     }
 
     fn for_connection(&self, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Arc<ServerConfig>> {
