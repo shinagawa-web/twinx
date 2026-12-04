@@ -2506,7 +2506,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         Some(length) => if length.is_none_or(|n| n as u64 >= level.gzip_min_length) && gzips(level, &resp) {
             resp.vary = true;
             if gzip_ok(r, level, Some(&resp)) {
-                coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)));
+                coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), length.map(|n| n as u64)));
                 resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
             }
         },
@@ -2515,7 +2515,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
                 resp.vary = true;
                 if gzip_ok(r, level, Some(&resp)) {
                     if resp.len() as u64 > PIECE || r.method == "HEAD" {
-                        coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)));
+                        let length = resp.len() as u64;
+                        coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(length)));
                         resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
                     } else { load(r, level, &mut resp); }
                 }
@@ -3784,7 +3785,7 @@ fn gzip(r: &Request, level: &Level, resp: &mut Response) {
     if !gzip_ok(r, level, Some(resp)) { return; }
     recoded(resp);
     resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
-    let (mut coder, mut body) = (Coder::gzip_at(Some(r.shared.clone()), level.gzip_comp_level.max(1)), Vec::new());
+    let (mut coder, mut body) = (Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(resp.bytes().len() as u64)), Vec::new());
     loop {
         let all = coder.code(resp.bytes(), false, false).unwrap_or(true);
         if all { let _ = coder.end(); }
@@ -7815,7 +7816,7 @@ pub(crate) mod tests {
         let response_end = "inflate() returned -5 on response end";
         let in_chunks = head("Transfer-Encoding: chunked\r\n", "close");
         let compressed = in_chunks.replace("\r\n\r\n", &format!("\r\n{GZ}\r\n"));
-        let (half, half_bad) = (exact(one.len() + 5), exact(one.len() + bad.len()));
+        let (half, half_bad) = (exact(one.len() + 1), exact(one.len() + bad.len()));
         let (alone, junk) = (exact(5), exact(whole.len() + 4));
         let raw = [a.as_bytes().to_vec(), b.as_bytes().to_vec(), Vec::new()];
         at_once([
@@ -7826,8 +7827,8 @@ pub(crate) mod tests {
             (&gz_long, vec![one.clone(), Vec::new()], true, "gunzip on;", HTTP11, &in_chunks, a.clone(), ""),
             (&gz_long, vec![one.clone(), Vec::new()], true, "gunzip on; proxy_buffering off;", HTTP11, &in_chunks, a.clone(), ""),
             (&gz_long, vec![one.clone()], false, "gunzip on; proxy_read_timeout 1s;", HTTP11, &in_chunks, String::new(), ""),
-            (&half, vec![one.clone(), two[..5].to_vec()], false, "gunzip on;", HTTP11, &in_chunks, a.clone(), response_end),
-            (&half, vec![one.clone(), two[..5].to_vec()], false, "gunzip on; proxy_buffering off;", HTTP11, &in_chunks, a.clone(), response_end),
+            (&half, vec![one.clone(), two[..1].to_vec()], false, "gunzip on;", HTTP11, &in_chunks, a.clone(), response_end),
+            (&half, vec![one.clone(), two[..1].to_vec()], false, "gunzip on; proxy_buffering off;", HTTP11, &in_chunks, a.clone(), response_end),
             (&alone, vec![whole[..5].to_vec()], false, "gunzip on;", HTTP11, &String::new(), String::new(), response_end),
             (&alone, vec![whole[..5].to_vec()], false, "gunzip on; proxy_buffering off;", HTTP11, &in_chunks, String::new(), response_end),
             (&half_bad, vec![one.clone(), bad.clone()], false, "gunzip on;", HTTP11, &String::new(), String::new(), "inflate() failed: 0, -3"),

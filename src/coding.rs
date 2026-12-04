@@ -1,4 +1,5 @@
-use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::{Crc, Decompress, FlushDecompress, Status};
+use libz_sys::{Z_FINISH as FINISH, Z_NO_FLUSH as NO_FLUSH, Z_SYNC_FLUSH as SYNC};
 
 const BUFFER: usize = 4096;
 const ALL: usize = 32 * BUFFER;
@@ -9,8 +10,66 @@ pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, beg
 #[derive(Debug)]
 enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>) }
 
-#[derive(Debug)]
-struct Gzip { deflate: Compress, crc: Crc, held: bool, filled: bool }
+struct Gzip { deflate: Deflate, crc: Crc, held: bool, filled: bool }
+
+impl std::fmt::Debug for Gzip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gzip").field("total_in", &self.deflate.total_in()).field("held", &self.held).finish()
+    }
+}
+
+struct Deflate(Box<libz_sys::z_stream>);
+
+// The stream is only reached through &mut self.
+unsafe impl Send for Deflate {}
+
+unsafe extern "C" fn zalloc(_: libz_sys::voidpf, items: libz_sys::uInt, size: libz_sys::uInt) -> libz_sys::voidpf {
+    unsafe { libc::calloc(items as usize, size as usize) }
+}
+
+unsafe extern "C" fn zfree(_: libz_sys::voidpf, address: libz_sys::voidpf) {
+    unsafe { libc::free(address) }
+}
+
+impl Deflate {
+    fn new(level: i32, window: u8, memory: u8) -> Deflate {
+        let null: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut stream = Box::new(libz_sys::z_stream { next_in: null.cast(), avail_in: 0, total_in: 0, next_out: null.cast(), avail_out: 0, total_out: 0, msg: null.cast(), state: null.cast(), zalloc, zfree, opaque: null, data_type: 0, adler: 0, reserved: 0 });
+        let size = std::mem::size_of::<libz_sys::z_stream>() as i32;
+        let rc = unsafe { libz_sys::deflateInit2_(&mut *stream, level, libz_sys::Z_DEFLATED, -i32::from(window), i32::from(memory), libz_sys::Z_DEFAULT_STRATEGY, libz_sys::zlibVersion(), size) };
+        assert_eq!(rc, libz_sys::Z_OK, "deflateInit2() failed: {rc}");
+        Deflate(stream)
+    }
+
+    fn total_in(&self) -> u64 {
+        self.0.total_in as u64
+    }
+
+    fn total_out(&self) -> u64 {
+        self.0.total_out as u64
+    }
+
+    fn compress(&mut self, data: &[u8], out: &mut Vec<u8>, flush: i32) -> Result<i32, String> {
+        let len = out.len();
+        out.resize(out.capacity(), 0);
+        let (stream, room) = (&mut *self.0, out.len() - len);
+        (stream.next_in, stream.avail_in) = (data.as_ptr().cast_mut(), data.len().min(u32::MAX as usize) as u32);
+        (stream.next_out, stream.avail_out) = (out[len..].as_mut_ptr(), room.min(u32::MAX as usize) as u32);
+        let rc = unsafe { libz_sys::deflate(stream, flush) };
+        out.truncate(len + room - stream.avail_out as usize);
+        (stream.next_in, stream.avail_in, stream.next_out, stream.avail_out) = (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
+        match rc {
+            libz_sys::Z_OK | libz_sys::Z_STREAM_END | libz_sys::Z_BUF_ERROR => Ok(rc),
+            _ => Err(format!("deflate() failed: {flush}, {rc}")),
+        }
+    }
+}
+
+impl Drop for Deflate {
+    fn drop(&mut self) {
+        unsafe { libz_sys::deflateEnd(&mut *self.0) };
+    }
+}
 
 #[derive(Debug)]
 struct Gunzip { inflate: Decompress, at: At, came: u32, flags: u8, extra: u32, last: u32, head: Crc, crc: Crc }
@@ -21,13 +80,16 @@ enum At { Head, ExtraLength, Extra, Name, Comment, HeadSum, Data, Trailer, End }
 impl Coder {
     #[cfg(test)]
     pub fn gzip(to: Option<std::sync::Arc<crate::vars::Shared>>) -> Coder {
-        Coder::gzip_at(to, 1)
+        Coder::gzip_at(to, (1, 15, 8), None)
     }
 
-    /// At gzip_comp_level `level`, from 1 to 9.
-    pub fn gzip_at(to: Option<std::sync::Arc<crate::vars::Shared>>, level: u32) -> Coder {
+    /// At gzip_comp_level, from 1 to 9, and the window bits and memory level of gzip_window and gzip_hash.
+    pub fn gzip_at(to: Option<std::sync::Arc<crate::vars::Shared>>, (level, mut window, mut memory): (u32, u8, u8), length: Option<u64>) -> Coder {
+        if let Some(length) = length.filter(|n| *n > 0) {
+            while (length as i64) < (1i64 << (window - 1)) - 262 { (window, memory) = (window - 1, memory.saturating_sub(1)); }
+        }
         let out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 3];
-        Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Compress::new(Compression::new(level), false), crc: Crc::new(), held: true, filled: false }), out) }
+        Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Deflate::new(level as i32, window, memory.max(1)), crc: Crc::new(), held: true, filled: false }), out) }
     }
 
     pub fn gunzip() -> Coder {
@@ -52,7 +114,7 @@ impl Coder {
         let all = match &mut self.coding {
             Coding::Gzip(gzip) => {
                 let flush = flush || cut;
-                let sync = if flush && (gzip.held || !data.is_empty()) { FlushCompress::Sync } else { FlushCompress::None };
+                let sync = if flush && (gzip.held || !data.is_empty()) { SYNC } else { NO_FLUSH };
                 let all = gzip.code(&mut self.out, data, &mut self.taken, sync)?;
                 self.ready = if all && flush { self.out.len() } else { self.out.len() / BUFFER * BUFFER };
                 all
@@ -80,7 +142,7 @@ impl Coder {
     pub fn end(&mut self) -> Result<(), String> {
         match &mut self.coding {
             Coding::Gzip(gzip) => {
-                gzip.code(&mut self.out, &[], &mut 0, FlushCompress::Finish)?;
+                gzip.code(&mut self.out, &[], &mut 0, FINISH)?;
                 self.out.extend(gzip.crc.sum().to_le_bytes());
                 self.out.extend(gzip.crc.amount().to_le_bytes());
                 if let Some(to) = &self.to { *to.gzip.lock().unwrap() = Some((gzip.deflate.total_in(), 10 + gzip.deflate.total_out() + 8)); }
@@ -108,22 +170,22 @@ fn grow(out: &mut Vec<u8>) {
 }
 
 impl Gzip {
-    fn code(&mut self, out: &mut Vec<u8>, data: &[u8], taken: &mut usize, flush: FlushCompress) -> Result<bool, String> {
-        let end = flush == FlushCompress::Finish;
+    fn code(&mut self, out: &mut Vec<u8>, data: &[u8], taken: &mut usize, flush: i32) -> Result<bool, String> {
+        let end = flush == FINISH;
         loop {
             if out.len() >= ALL && !end { return Ok(false) }
             grow(out);
             let before = self.deflate.total_in();
-            let status = self.deflate.compress_vec(&data[*taken..], out, flush).map_err(|_| "deflate() failed: 0, -2".to_string())?;
+            let status = self.deflate.compress(&data[*taken..], out, flush)?;
             let used = (self.deflate.total_in() - before) as usize;
             self.crc.update(&data[*taken..*taken + used]);
             *taken += used;
             self.held |= used > 0;
             // After a write that left no room, it is not told whether the flush was done.
             let filled = std::mem::replace(&mut self.filled, out.len() == out.capacity());
-            let all = !self.filled && *taken == data.len() && (!filled || flush == FlushCompress::None);
-            if all && flush == FlushCompress::Sync { self.held = false; }
-            if status == Status::StreamEnd || all && !end { return Ok(true) }
+            let all = !self.filled && *taken == data.len() && (!filled || flush == NO_FLUSH);
+            if all && flush == SYNC { self.held = false; }
+            if status == libz_sys::Z_STREAM_END || all && !end { return Ok(true) }
         }
     }
 }
@@ -213,7 +275,7 @@ mod tests {
     }
 
     fn gzipped(data: &[u8]) -> Vec<u8> {
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), Compression::fast());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(data).unwrap();
         gz.finish().unwrap()
     }
@@ -238,6 +300,27 @@ mod tests {
         let (mut plain, mut inflate) = (Vec::with_capacity(1 << 20), Decompress::new(false));
         inflate.decompress_vec(&gz[10..], &mut plain, FlushDecompress::None).unwrap();
         plain
+    }
+
+    #[test]
+    fn gzip_window_and_hash_set_how_far_repeats_are_found() {
+        let block: Vec<u8> = noise(2000).iter().map(|b| b'a' + b % 26).collect();
+        let data = block.repeat(10);
+        let size = |deflate: (u32, u8, u8), length: Option<u64>| {
+            let mut coder = Coder::gzip_at(None, deflate, length);
+            let mut all = coded(&mut coder, &data, false).unwrap().concat();
+            all.extend(ended(&mut coder));
+            let mut got = Vec::new();
+            flate2::read::GzDecoder::new(&all[..]).read_to_end(&mut got).unwrap();
+            assert_eq!(got, data);
+            all.len()
+        };
+        let default = size((1, 15, 8), None);
+        assert!(default < 4000, "{default}");
+        assert!(size((1, 9, 8), None) > 8000);
+        assert!(size((1, 15, 8), Some(data.len() as u64)) == default);
+        assert!(size((1, 15, 8), Some(100)) > 8000);
+        assert!(size((1, 15, 1), None) > default);
     }
 
     #[test]
