@@ -194,6 +194,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
     let addrs: Vec<(SocketAddr, bool)> = listeners.iter().map(|(_, a)| (*a, config.servers.iter().any(|s| s.ssl.contains(a)))).collect();
     let mut quic = crate::h3::serve(&config);
     quic.extend(crate::stream_udp::serve(&config));
+    quic.extend(crate::stream_proxy::resolving(&config));
     Ok(quic.into_iter().chain([tokio::task::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
