@@ -11,12 +11,12 @@ pub enum Piece {
 
 pub type Vars = HashMap<String, Vec<u8>>;
 
-pub fn parse(body: &[u8]) -> Vec<Piece> {
+pub fn parse(body: &[u8], value_len: usize) -> Vec<Piece> {
     let (mut pieces, mut text, mut at) = (Vec::new(), Vec::new(), 0);
     while let Some(i) = find(&body[at..], b"<!--#") {
         text.extend_from_slice(&body[at..at + i]);
         let start = at + i + 5;
-        match command(&body[start..]) {
+        match command(&body[start..], value_len) {
             Some((piece, used)) => {
                 if !text.is_empty() { pieces.push(Piece::Text(std::mem::take(&mut text))) }
                 pieces.push(piece);
@@ -41,7 +41,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn command(b: &[u8]) -> Option<(Piece, usize)> {
+fn command(b: &[u8], value_len: usize) -> Option<(Piece, usize)> {
     let word = |b: &[u8], from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || **c == b'-').count();
     let space = |b: &[u8], from: usize| from + b[from..].iter().take_while(|c| c.is_ascii_whitespace()).count();
     let start = space(b, 0);
@@ -60,6 +60,7 @@ fn command(b: &[u8]) -> Option<(Piece, usize)> {
         loop {
             match *b.get(j)? {
                 c if c == quote => break,
+                _ if value.len() == value_len => return None,
                 b'\\' if b.get(j + 1) == Some(&quote) => { value.push(quote); j += 2 }
                 c => { value.push(c); j += 1 }
             }
@@ -159,7 +160,7 @@ mod tests {
 
     #[test]
     fn parses_commands_between_text() {
-        let pieces = parse(b"a<!--#include virtual=\"/x$y\" set='v' -->b<!--#echo var=\"v\"-->");
+        let pieces = parse(b"a<!--#include virtual=\"/x$y\" set='v' -->b<!--#echo var=\"v\"-->", 256);
         assert_eq!(pieces, [
             Piece::Text(b"a".to_vec()),
             Piece::Command("include".into(), vec![("virtual".into(), "/x$y".into()), ("set".into(), "v".into())]),
@@ -170,11 +171,17 @@ mod tests {
 
     #[test]
     fn bad_commands_are_invalid_and_unended_ones_text() {
-        assert_eq!(parse(b"<!--#echo var=v -->z"), [Piece::Invalid, Piece::Text(b"z".to_vec())]);
-        assert_eq!(parse(b"<!--#echo var=\"a"), [Piece::Text(b"<!--#echo var=\"a".to_vec())]);
-        assert_eq!(parse(b"<!--# \techo var=\"a\" -->"), [Piece::Command("echo".into(), vec![("var".into(), "a".into())])]);
-        assert_eq!(parse(b"<!--#  -->"), [Piece::Invalid]);
-        assert_eq!(parse(b"<!--#echo var=\"a\\\"b\" -->"), [Piece::Command("echo".into(), vec![("var".into(), "a\"b".into())])]);
+        assert_eq!(parse(b"<!--#echo var=v -->z", 256), [Piece::Invalid, Piece::Text(b"z".to_vec())]);
+        assert_eq!(parse(b"<!--#echo var=\"a", 256), [Piece::Text(b"<!--#echo var=\"a".to_vec())]);
+        assert_eq!(parse(b"<!--# \techo var=\"a\" -->", 256), [Piece::Command("echo".into(), vec![("var".into(), "a".into())])]);
+        assert_eq!(parse(b"<!--#  -->", 256), [Piece::Invalid]);
+        assert_eq!(parse(b"<!--#echo var=\"a\\\"b\" -->", 256), [Piece::Command("echo".into(), vec![("var".into(), "a\"b".into())])]);
+    }
+
+    #[test]
+    fn values_longer_than_the_limit_are_invalid() {
+        assert_eq!(parse(b"<!--#set var=\"v\" value=\"abcd\" -->", 4), [Piece::Command("set".into(), vec![("var".into(), "v".into()), ("value".into(), "abcd".into())])]);
+        assert_eq!(parse(b"<!--#set var=\"v\" value=\"abcde\" -->x", 4), [Piece::Invalid, Piece::Text(b"x".to_vec())]);
     }
 
     #[test]
