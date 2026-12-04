@@ -204,17 +204,46 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
         None => (b"-\r\n\r\n".to_vec(), 0, false),
     };
     let (body, taker) = if ended { (None, None) } else { let (tx, rx) = mpsc::unbounded_channel(); (Some(tx), Some(rx)) };
-    let origin = Origin { connected, number, made, length: block.len(), reading: None, held: Arc::default(), refuse: large.then_some(494) };
+    let declared: Option<u64> = fields.iter().find(|f| f.0 == b"content-length").and_then(|f| std::str::from_utf8(&f.1).ok()?.parse().ok());
+    let origin = |made, refuse| Origin { connected, number, made, length: block.len(), reading: None, held: Arc::default(), refuse };
     let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
     let (taken, sent) = watch::channel(0);
     let (reset, cancelled) = tokio::sync::oneshot::channel::<()>();
-    let exchanging = crate::h2::exchange(config, (request, encode), taker, addrs, origin, move |part| { let _ = tx.send(part); }, sent);
+    let (wrong, bad) = tokio::sync::oneshot::channel::<()>();
+    let (answered, done) = tokio::sync::oneshot::channel::<()>();
+    let (current, started) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+    let telling = |at: u8| { let (tx, current) = (tx.clone(), current.clone()); move |part| if current.get() == at { let _ = tx.send(part); } };
+    let first = crate::h2::exchange(config.clone(), (request, encode), taker, addrs.clone(), origin(made, large.then_some(494)), telling(0), sent.clone());
+    let (again, writing_started, refused) = (telling(1), started.clone(), current.clone());
+    let exchanging = async move {
+        tokio::select! {
+            biased;
+            Ok(()) = bad => {
+                if writing_started.get() { return drop(tx.send(Part { ended: Some(Ended::Cut), ..Part::default() })) }
+                drop(tx);
+                crate::h2::exchange(config, (b"-\r\n\r\n".to_vec(), encode), None, addrs, origin(0, None), again, sent).await;
+            }
+            () = first => {}
+        }
+    };
     let reading = async move {
         let Some(body) = body else { return };
+        let (mut done, mut got) = (done, 0u64);
         loop {
-            match read_frame(&mut recv, &mut buf).await {
-                Some(Ok((DATA, data))) if chunked && !data.is_empty() => { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); }
-                Some(Ok((DATA, data))) => { let _ = body.send(data); }
+            let frame = tokio::select! {
+                biased;
+                frame = read_frame(&mut recv, &mut buf) => frame,
+                _ = &mut done => {
+                    let _ = recv.stop(NO_ERROR.into());
+                    return session.cancel(sid);
+                }
+            };
+            match frame {
+                Some(Ok((DATA, data))) => {
+                    got += data.len() as u64;
+                    if declared.is_some_and(|n| got > n) { refused.set(1); let _ = wrong.send(()); return }
+                    if chunked && !data.is_empty() { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); } else { let _ = body.send(data); }
+                }
                 Some(Ok(_)) => {}
                 Some(Err(Broken::Reset)) => {
                     session.cancel(sid);
@@ -225,10 +254,11 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 None => break,
             }
         }
+        if declared.is_some_and(|n| got < n) { refused.set(1); let _ = wrong.send(()); return }
         if chunked { let _ = body.send(b"0\r\n\r\n".to_vec()); }
     };
     let writing = async move {
-        let (mut cancelled, mut watching) = (cancelled, true);
+        let (mut cancelled, mut watching, _answered) = (cancelled, true, answered);
         loop {
             let part = tokio::select! {
                 part = rx.recv() => part,
@@ -239,6 +269,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 _ = send.stopped() => return,
             };
             let Some(part) = part else { return };
+            started.set(true);
             let mut out = Vec::new();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
             if let Some((block, _)) = &part.head { frame(&mut out, HEADERS, block); }
@@ -607,15 +638,8 @@ mod tests {
         assert_eq!(logged, "201 PASSED\n499 DELAYED\n");
     }
 
-    #[test]
-    fn a_stream_stopped_while_its_answer_waits_on_the_upstream_ends_it_with_499() {
+    fn over_quic<F: std::future::Future<Output = ()>>(config: Arc<Config>, user: impl FnOnce(Connection) -> F) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let (upstream, _held) = crate::http::tests::listening(|_, s, held: &Arc<Mutex<Vec<std::net::TcpStream>>>| held.lock().unwrap().push(s));
-        let dir = std::env::temp_dir().join(format!("twinx-h3-stopped-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("access.log");
-        let text = format!("events {{ }} http {{ log_format s '$uri:$status:$request_completion'; server {{ listen 127.0.0.1:1; access_log {} s; location / {{ proxy_pass http://{upstream}; }} }} }}", log.display());
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &dir).unwrap());
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
         let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
@@ -633,27 +657,107 @@ mod tests {
                 let incoming = serving.accept().await.unwrap();
                 connection(config, incoming, "127.0.0.1:1".parse().unwrap(), Busy::new()).await;
             });
-            let mut user = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-            user.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
-            let conn = user.connect(at, "localhost").unwrap().await.unwrap();
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let conn = endpoint.connect(at, "localhost").unwrap().await.unwrap();
+            user(conn.clone()).await;
+            conn.close(0u32.into(), b"");
+        });
+    }
+
+    fn configured(dir: &std::path::Path, server: &str) -> Arc<Config> {
+        std::fs::create_dir_all(dir).unwrap();
+        let text = format!("events {{ }} http {{ log_format s '$uri:$status:$request_completion'; server {{ listen 127.0.0.1:1; access_log {} s; {server} }} }}", dir.join("access.log").display());
+        Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), dir).unwrap())
+    }
+
+    fn head(path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+        let mut block = vec![0, 0];
+        for (n, v) in [(":method", "GET"), (":scheme", "https"), (":path", path), (":authority", "localhost")].iter().chain(extra) { literal(&mut block, n.as_bytes(), v.as_bytes()); }
+        let mut out = Vec::new();
+        frame(&mut out, HEADERS, &block);
+        out
+    }
+
+    async fn status(recv: &mut RecvStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let Some(Ok((HEADERS, block))) = read_frame(recv, &mut buf).await else { return None };
+        let fields = decode(&Table::default(), &block).ok()?;
+        fields.into_iter().find(|f| f.0 == b":status").map(|f| String::from_utf8(f.1).unwrap())
+    }
+
+    #[test]
+    fn a_stream_stopped_while_its_answer_waits_on_the_upstream_ends_it_with_499() {
+        let (upstream, _held) = crate::http::tests::listening(|_, s, held: &Arc<Mutex<Vec<std::net::TcpStream>>>| held.lock().unwrap().push(s));
+        let dir = std::env::temp_dir().join(format!("twinx-h3-stopped-{}", std::process::id()));
+        let log = dir.join("access.log");
+        let watched = log.clone();
+        over_quic(configured(&dir, &format!("location / {{ proxy_pass http://{upstream}; }}")), |conn| async move {
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
-            let mut block = vec![0, 0];
-            for (n, v) in [(&b":method"[..], &b"GET"[..]), (b":scheme", b"https"), (b":path", b"/x"), (b":authority", b"localhost")] { literal(&mut block, n, v); }
-            let mut out = Vec::new();
-            frame(&mut out, HEADERS, &block);
-            send.write_all(&out).await.unwrap();
+            send.write_all(&head("/x", &[])).await.unwrap();
             send.finish().unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             recv.stop(0x10c_u32.into()).unwrap();
             for _ in 0..500 {
-                if std::fs::read_to_string(&log).is_ok_and(|l| !l.is_empty()) { break }
+                if std::fs::read_to_string(&watched).is_ok_and(|l| !l.is_empty()) { break }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            conn.close(0u32.into(), b"");
         });
         let logged = std::fs::read_to_string(&log).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(logged, "/x:499:\n");
+    }
+
+    #[test]
+    fn a_body_unlike_its_declared_length_is_a_bad_request() {
+        use std::io::{Read, Write};
+        let (upstream, _told) = crate::http::tests::listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let _ = s.read(&mut [0; 4096]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        });
+        let dir = std::env::temp_dir().join(format!("twinx-h3-declared-{}", std::process::id()));
+        let statuses = Rc::new(RefCell::new(Vec::new()));
+        let seen = statuses.clone();
+        over_quic(configured(&dir, &format!("location / {{ proxy_pass http://{upstream}; }}")), |conn| async move {
+            for (length, body) in [("5", "TEST"), ("3", "TEST"), ("4", "TEST")] {
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                let mut out = head("/", &[("content-length", length)]);
+                frame(&mut out, DATA, body.as_bytes());
+                send.write_all(&out).await.unwrap();
+                send.finish().unwrap();
+                seen.borrow_mut().push(status(&mut recv).await);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(*statuses.borrow(), [Some("400".to_string()), Some("400".to_string()), Some("200".to_string())]);
+    }
+
+    #[test]
+    fn a_body_left_unread_after_the_answer_is_stopped_and_cancelled() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-unread-{}", std::process::id()));
+        let got = Rc::new(RefCell::new(None));
+        let seen = got.clone();
+        over_quic(configured(&dir, "location / { return 200 ok; }"), |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let mut out = head("/", &[]);
+            frame(&mut out, DATA, b"more");
+            send.write_all(&out).await.unwrap();
+            let answered = status(&mut recv).await;
+            let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), send.stopped()).await.ok().and_then(|s| s.ok().flatten()).map(u64::from);
+            let mut cancelled = Vec::new();
+            while cancelled.len() < 2 {
+                let Ok(Ok(mut uni)) = tokio::time::timeout(std::time::Duration::from_secs(5), conn.accept_uni()).await else { break };
+                let mut kind = [0];
+                if uni.read_exact(&mut kind).await.is_ok() && kind[0] == DECODER {
+                    cancelled.resize(2, 0);
+                    let _ = uni.read_exact(&mut cancelled[1..]).await;
+                    cancelled[0] = kind[0];
+                }
+            }
+            *seen.borrow_mut() = Some((answered, stopped, cancelled));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.borrow().clone(), Some((Some("200".to_string()), Some(u64::from(NO_ERROR)), vec![DECODER, 0x40])));
     }
 
     #[test]
