@@ -37,22 +37,34 @@ pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
     }).collect()
 }
 
-type Sessions = Rc<RefCell<HashMap<SocketAddr, (u64, UnboundedSender<Vec<u8>>)>>>;
+type Sessions = Rc<RefCell<HashMap<SocketAddr, (u64, usize, UnboundedSender<Vec<u8>>)>>>;
 
 async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: SocketAddr) {
     let sessions: Sessions = Rc::default();
     let mut buf = vec![0u8; 65536];
     let mut next = 0u64;
+    let mut servers: Vec<_> = config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).collect();
+    servers.sort_by_key(|s| !s.defaults.contains(&addr));
+    let limit = servers.first().map_or(0, |s| s.requests);
     loop {
         let Ok((n, peer)) = socket.recv_from(&mut buf).await else { tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue };
         let data = buf[..n].to_vec();
-        let data = match sessions.borrow().get(&peer) {
-            Some((_, to)) => match to.send(data) { Ok(()) => continue, Err(e) => e.0 },
+        let mut held = sessions.borrow_mut();
+        let data = match held.get_mut(&peer) {
+            Some((_, taken, to)) => match to.send(data) {
+                Ok(()) => {
+                    *taken += 1;
+                    if limit > 0 && *taken >= limit { held.remove(&peer); }
+                    continue
+                }
+                Err(e) => e.0,
+            },
             None => data,
         };
+        drop(held);
         next += 1;
         let (to, more) = tokio::sync::mpsc::unbounded_channel();
-        sessions.borrow_mut().insert(peer, (next, to));
+        if limit != 1 { sessions.borrow_mut().insert(peer, (next, 1, to)); }
         let (id, held) = (next, sessions.clone());
         let detach = Box::new(move || { let mut held = held.borrow_mut(); if held.get(&peer).is_some_and(|s| s.0 == id) { held.remove(&peer); } });
         let datagrams = crate::stream_proxy::Datagrams { socket: socket.clone(), first: data, more, detach: Some(detach) };
@@ -66,12 +78,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sockets_are_bound_for_udp_listens_and_kept() {
+    fn a_client_address_keeps_its_session_until_proxy_requests_are_taken() {
+        crate::stream::block_on(async {
+            let backend = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let front = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let addr = front.local_addr().unwrap();
+            let text = format!("events {{ }} stream {{ server {{ listen {addr} udp; proxy_pass {}; proxy_requests 2; proxy_timeout 300ms; }} }}", backend.local_addr().unwrap());
+            let dir = std::env::temp_dir();
+            let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t.conf")).unwrap(), &dir).unwrap());
+            front.set_nonblocking(true).unwrap();
+            tokio::task::spawn_local(receive(config, Rc::new(tokio::net::UdpSocket::from_std(front).unwrap()), addr));
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for d in [b"a", b"b", b"c"] { client.send_to(d, addr).await.unwrap(); }
+            let mut buf = [0u8; 8];
+            let mut from = Vec::new();
+            for _ in 0..3 { from.push(backend.recv_from(&mut buf).await.unwrap().1); }
+            assert_eq!(from[0], from[1]);
+            assert_ne!(from[1], from[2]);
+            backend.send_to(b"x", from[2]).await.unwrap();
+            assert_eq!(client.recv_from(&mut buf).await.unwrap(), (1, addr));
+        });
+    }
+
+    #[test]
+    fn sockets_are_bound_for_udp_listens() {
         let addr = std::net::UdpSocket::bind("127.0.0.1:0").and_then(|s| s.local_addr()).unwrap();
-        let socket = udp(addr).unwrap();
-        assert_eq!(socket.local_addr().unwrap(), addr);
-        SOCKETS.lock().unwrap().push((socket, addr));
-        let held = SOCKETS.lock().unwrap().iter().find(|s| s.1 == addr).map(|s| s.0.try_clone().unwrap());
-        assert!(held.is_some());
+        assert_eq!(udp(addr).unwrap().local_addr().unwrap(), addr);
     }
 }

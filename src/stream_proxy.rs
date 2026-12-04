@@ -824,6 +824,12 @@ fn udp_to(addr: SocketAddr, local: Option<SocketAddr>) -> std::io::Result<tokio:
     tokio::net::UdpSocket::from_std(socket.into())
 }
 
+async fn shut_down() {
+    let mut notified = std::pin::pin!(crate::http::SHUTDOWN.notified());
+    notified.as_mut().enable();
+    if !crate::http::shutting() { notified.await }
+}
+
 pub struct Datagrams {
     pub socket: std::rc::Rc<tokio::net::UdpSocket>,
     pub first: Vec<u8>,
@@ -846,6 +852,7 @@ pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (
     servers.sort_by_key(|s| !s.defaults.contains(&addr));
     let Some(server) = servers.first() else { return };
     let session = Session::new(&server.maps, (addr, peer, local), true);
+    let _busy = crate::http::Busy::new();
     session.error(&server.error_log, INFO, &format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     udp_session(server, &session, datagrams).await;
     session.log(&server.logs);
@@ -925,6 +932,10 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                     }
                 }
             },
+            () = shut_down() => {
+                session.error(&server.error_log, INFO, "disconnected on shutdown", false);
+                break
+            }
             () = tokio::time::sleep(server.timeout) => {
                 if answered(responses) {
                     session.error(&server.error_log, INFO, &format!("udp timed out, {}", counts(requests, responses)), false);
