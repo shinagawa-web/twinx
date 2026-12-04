@@ -1140,7 +1140,7 @@ fn buffering<'a>(level: &'a Level, resp: &Response) -> Buffering<'a> {
 
 fn held_up(level: &Level, resp: &Response) -> Option<(Duration, usize)> {
     let (buffers, max, ..) = buffering(level, resp);
-    let wait = match (resp.fastcgi, level.scgi) { (true, _) => level.fastcgi_read_timeout, (_, true) => level.scgi_timeouts[1], _ => level.proxy_read_timeout };
+    let wait = match (resp.fastcgi, level.scgi) { (true, _) => level.fastcgi_read_timeout, (_, true) => level.scgi_timeouts[1], _ if level.uwsgi => level.uwsgi_timeouts[1], _ => level.proxy_read_timeout };
     let memory = buffers.0 * buffers.1;
     (level.ssi_ignore_recycled_buffers && resp.proxied && !resp.unbuffered && resp.cached.is_none() && resp.cut.is_none() && max == 0 && resp.bytes().len() > memory).then_some((wait, memory))
 }
@@ -1973,6 +1973,8 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_cache_bypass: level.uwsgi_cache_bypass.clone(), proxy_no_cache: level.uwsgi_no_cache.clone(), proxy_cache_post: level.uwsgi_cache_post, proxy_cache_min_uses: level.uwsgi_cache_min_uses, proxy_cache_revalidate: level.uwsgi_cache_revalidate,
             proxy_cache_use_stale: level.uwsgi_cache_use_stale.clone(), proxy_cache_background_update: level.uwsgi_cache_background_update, proxy_cache_lock: level.uwsgi_cache_lock,
             proxy_cache_lock_timeout: level.uwsgi_cache_lock_timeout, proxy_cache_lock_age: level.uwsgi_cache_lock_age, proxy_cache_max_range_offset: level.uwsgi_cache_max_range_offset,
+            proxy_bind: level.uwsgi_bind.clone(), proxy_socket_keepalive: level.uwsgi_socket_keepalive, proxy_connect_timeout: level.uwsgi_timeouts[0], proxy_read_timeout: level.uwsgi_timeouts[1], proxy_send_timeout: level.uwsgi_timeouts[2],
+            proxy_next_upstream: level.uwsgi_next_upstream.0.clone(), proxy_next_upstream_tries: level.uwsgi_next_upstream.1, proxy_next_upstream_timeout: level.uwsgi_next_upstream.2,
             proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: None,
             proxy_buffering: level.uwsgi_buffering, proxy_request_buffering: level.uwsgi_request_buffering,
             proxy_buffer_size: level.uwsgi_buffer_size, proxy_buffers: level.uwsgi_buffers, proxy_busy_buffers_size: level.uwsgi_busy_buffers_size, proxy_temp_file_write_size: level.uwsgi_temp_file_write_size,
@@ -5528,6 +5530,19 @@ pub(crate) mod tests {
     fn scgi_connection_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_read_timeout 5s; proxy_next_upstream off; proxy_socket_keepalive on; proxy_bind 127.0.0.2; server { location / { scgi_pass 127.0.0.1:1; scgi_bind 127.0.0.3; scgi_socket_keepalive on; scgi_connect_timeout 1s; scgi_read_timeout 2s; scgi_send_timeout 3s; scgi_next_upstream http_500 non_idempotent; scgi_next_upstream_tries 2; scgi_next_upstream_timeout 4s; } location /d { scgi_pass 127.0.0.1:1; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((l.proxy_connect_timeout, l.proxy_read_timeout, l.proxy_send_timeout, l.proxy_next_upstream_timeout), (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(3), Duration::from_secs(4)));
+        assert_eq!((l.proxy_next_upstream.as_slice(), l.proxy_next_upstream_tries, l.proxy_socket_keepalive), (&["http_500".to_string(), "non_idempotent".to_string()][..], 2, true));
+        assert_eq!(l.proxy_bind.as_ref().and_then(|b| b.0.fixed()).as_deref(), Some("127.0.0.3"));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert_eq!((l.proxy_read_timeout, l.proxy_next_upstream.len(), l.proxy_socket_keepalive, l.proxy_bind.is_none()), (Duration::from_secs(60), 2, false, true));
+    }
+
+    #[test]
+    fn uwsgi_connection_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_read_timeout 5s; proxy_next_upstream off; proxy_socket_keepalive on; proxy_bind 127.0.0.2; scgi_read_timeout 7s; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_bind 127.0.0.3; uwsgi_socket_keepalive on; uwsgi_connect_timeout 1s; uwsgi_read_timeout 2s; uwsgi_send_timeout 3s; uwsgi_next_upstream http_500 non_idempotent; uwsgi_next_upstream_tries 2; uwsgi_next_upstream_timeout 4s; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_connect_timeout, l.proxy_read_timeout, l.proxy_send_timeout, l.proxy_next_upstream_timeout), (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(3), Duration::from_secs(4)));
