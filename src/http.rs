@@ -1100,9 +1100,13 @@ async fn finish(resp: &mut Response, (level, r): (&Level, &Request)) {
 }
 
 fn hold(resp: &mut Response, (level, r): (&Level, &Request), (url, length): (&str, Option<usize>)) {
-    let memory = level.proxy_buffers.0 * level.proxy_buffers.1;
-    if resp.body.len() <= memory || level.proxy_max_temp_file_size == 0 { return }
-    let mut spool = crate::spool::Spool::new((&level.proxy_temp_path, &level.proxy_temp_levels), level.proxy_max_temp_file_size, level.proxy_temp_file_write_size.unwrap_or(2 * level.proxy_buffers.1));
+    let (buffers, max, write, temp) = match resp.fastcgi {
+        true => (level.fastcgi_buffers, level.fastcgi_max_temp_file_size, level.fastcgi_temp_file_write_size, (&level.fastcgi_temp_path, &level.fastcgi_temp_levels)),
+        false => (level.proxy_buffers, level.proxy_max_temp_file_size, level.proxy_temp_file_write_size, (&level.proxy_temp_path, &level.proxy_temp_levels)),
+    };
+    let memory = buffers.0 * buffers.1;
+    if resp.body.len() <= memory || max == 0 { return }
+    let mut spool = crate::spool::Spool::new((temp.0.as_path(), temp.1.as_slice()), max, write.unwrap_or(2 * buffers.1));
     let end = memory + (spool.room() as usize).min(resp.body.len() - memory);
     let failed = match spool.write(&resp.body[memory..end], 1) {
         Ok(path) => {
@@ -2024,6 +2028,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
     let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
     let next = |cond: &str, sent: bool| listed(cond) && !(sent && (streams || matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") && !listed("non_idempotent")));
     let unbuffered = |head: &[(String, String)]| head.iter().rev().find(|h| h.0.eq_ignore_ascii_case("x-accel-buffering")).and_then(|h| match h.1.to_ascii_lowercase().as_str() { "yes" => Some(false), "no" => Some(true), _ => None }).unwrap_or(!level.fastcgi_buffering);
+    let rate = crate::conf::size(&level.fastcgi_limit_rate.render(r, &Sent::default())).unwrap_or(0);
     let (mut out, headers, at, url, streamed) = loop {
         let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
         let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr), up.held(i));
@@ -2031,7 +2036,8 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
         let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
         let mut s = match taken { Some(c) => c, None => match connect(&up.peers[i].addr, None, level).await { Ok(s) => Conn::new(Stream::Tcp(s), Instant::now()), Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); if next("error", false) { continue } return special(502) } } };
-        let (mut buf, mut out, mut chunk, mut caught, mut headed) = (Vec::new(), Vec::new(), vec![0; 16384], false, false);
+        let (mut buf, mut out, mut chunk, mut caught, mut headed, mut big) = (Vec::new(), Vec::new(), vec![0; 16384], false, false, false);
+        let (started, mut received) = (Instant::now(), 0usize);
         let read = async {
             tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req).await?;
             if let (Some(u), Some(c)) = (unread.as_mut().filter(|_| streams), client.as_deref_mut()) { stream_stdin(u, c, &mut s.stream, level.max_body).await? }
@@ -2044,16 +2050,23 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
                     buf.drain(..total);
                     if kind == crate::fastcgi::END_REQUEST { return Ok(true) }
                 }
-                headed = crate::fastcgi::head(&out).is_some_and(|h| unbuffered(&h.0));
+                let head = crate::fastcgi::head(&out);
+                big = head.as_ref().map_or(out.len(), |h| h.1) + 8 > level.fastcgi_buffer_size;
+                if big { return Ok(false) }
+                headed = head.is_some_and(|h| unbuffered(&h.0));
                 if headed { return Ok(false) }
                 let n = s.stream.read(&mut chunk).await?;
                 if n == 0 { return Ok(false) }
                 buf.extend_from_slice(&chunk[..n]);
+                received += n;
+                if rate > 0 { tokio::time::sleep_until((started + Duration::from_millis((received as u64).saturating_mul(1000) / rate)).into()).await }
             }
         };
         let Ok(ended): Result<std::io::Result<bool>, _> = tokio::time::timeout(level.fastcgi_read_timeout, read).await else { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); if next("timeout", true) { continue } return special(504) };
-        let head = crate::fastcgi::head(&out).filter(|_| ended.is_ok() && !caught);
-        if head.is_none() && !caught { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url) }
+        let big = big || crate::fastcgi::head(&out).is_some_and(|h| h.1 + 8 > level.fastcgi_buffer_size);
+        let head = crate::fastcgi::head(&out).filter(|_| ended.is_ok() && !caught && !big);
+        if big { log_at(level, r, "error", "upstream sent too big header while reading response header from upstream", &url) }
+        else if head.is_none() && !caught { log_at(level, r, "error", "upstream prematurely closed FastCGI stdout while reading response header from upstream", &url) }
         let status = head.as_ref().map(|h| crate::fastcgi::status(&h.0));
         let again = status.filter(|s| tries > 0 && !streams && listed(&format!("http_{s}")));
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
@@ -2083,7 +2096,9 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
     }
     let cut = short.map(|n| Box::new(Cut { length: Some(n), malformed: false, failed: None }));
     if let (Some(z), Some(valid), None) = (zone, crate::cache::validity(&level.fastcgi_cache_valid, status), &cut) { z.put((&key, &key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (crate::clock::seconds() + valid.as_secs() as i64, 0, 0), (Vec::new(), &r.headers)); }
-    Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, cut, upstream_addr, fastcgi: true, ..Response::default() }
+    let mut resp = Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, body, cut, upstream_addr, fastcgi: true, ..Response::default() };
+    if resp.cut.is_none() { hold(&mut resp, (level, r), (&url, length)); }
+    resp
 }
 
 async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
@@ -5935,6 +5950,36 @@ pub(crate) mod tests {
             let short = exchanged(s, uri);
             assert!(short.contains("abc") && !short.contains(":after"), "{uri} {short}");
         }
+    }
+
+    #[test]
+    fn fastcgi_buffer_size_limits_the_header_and_limit_rate_paces_the_answer() {
+        let (addr, _told) = listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let k = s.read(&mut chunk).unwrap();
+                if k == 0 { return }
+                req.extend_from_slice(&chunk[..k]);
+            }
+            let mut out = Vec::new();
+            crate::fastcgi::record(crate::fastcgi::STDOUT, format!("Content-Type: text/plain\nX-Big: {}\n\n", "h".repeat(2000)).as_bytes(), &mut out);
+            crate::fastcgi::record(crate::fastcgi::STDOUT, &[b'x'; 10000], &mut out);
+            crate::fastcgi::record(crate::fastcgi::END_REQUEST, &[0; 8], &mut out);
+            s.write_all(&out).unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("twinx-fastcgi-hold-{}", std::process::id()));
+        let text = format!("http {{ server {{ location /small {{ fastcgi_pass {addr}; fastcgi_buffer_size 1k; }} location /fits {{ fastcgi_pass {addr}; }} \
+            location /slow {{ fastcgi_pass {addr}; fastcgi_limit_rate 8k; }} location /held {{ fastcgi_pass {addr}; fastcgi_buffers 2 4k; fastcgi_busy_buffers_size 4k; fastcgi_temp_path {}; }} }} }}", dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        assert!(exchanged(s, "/small").starts_with("HTTP/1.1 502 "));
+        let fits = exchanged(s, "/fits");
+        assert!(fits.starts_with("HTTP/1.1 200 ") && fits.ends_with(&"x".repeat(10000)), "{fits}");
+        let start = Instant::now();
+        assert!(exchanged(s, "/slow").ends_with(&"x".repeat(10000)));
+        assert!(start.elapsed() >= Duration::from_millis(900), "{:?}", start.elapsed());
+        assert!(exchanged(s, "/held").ends_with(&"x".repeat(10000)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
