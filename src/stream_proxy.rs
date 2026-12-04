@@ -78,6 +78,8 @@ pub struct Group {
     pub balance: Balance,
     pub resolving: Vec<(Peer, String, u16)>,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
+    pub zone: Option<String>,
+    pub memory: std::sync::OnceLock<&'static crate::shm::Zone>,
     resolved: std::sync::RwLock<Option<Arc<Group>>>,
     current: std::sync::Mutex<Vec<i64>>,
     conns: Conns,
@@ -156,7 +158,7 @@ impl Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
         let conns = Conns::Local(peers.iter().map(|_| AtomicU64::new(0)).collect());
-        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, resolved: std::sync::RwLock::default(), current, conns, failed }
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, zone: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), current, conns, failed }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Group> {
@@ -175,21 +177,39 @@ impl Group {
 
     async fn keep_resolved(self: Arc<Self>) {
         let Some((resolver, timeout)) = self.resolver.clone() else { return };
-        let mut known: Vec<Option<Vec<IpAddr>>> = vec![None; self.resolving.len()];
+        let mut known: Vec<Option<Vec<IpAddr>>> = self.resolving.iter().map(|(_, host, _)| self.remembered(host)).collect();
+        if known.iter().any(Option::is_some) { self.publish(&known) }
         loop {
             let mut next = Instant::now() + Duration::from_secs(3600);
             let mut changed = false;
             for (i, (_, host, _)) in self.resolving.iter().enumerate() {
                 let (addrs, until) = resolver.renew(host, timeout).await;
-                if let Some(addrs) = addrs.filter(|a| known[i].as_ref() != Some(a)) { known[i] = Some(addrs); changed = true }
+                if let Some(addrs) = addrs.filter(|a| known[i].as_ref() != Some(a)) {
+                    self.remember(host, &addrs);
+                    known[i] = Some(addrs);
+                    changed = true
+                }
                 next = next.min(until);
             }
-            if changed {
-                let resolved: Vec<Vec<IpAddr>> = known.iter().map(|a| a.clone().unwrap_or_default()).collect();
-                *self.resolved.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(self.with(&resolved)));
-            }
+            if changed { self.publish(&known) }
             tokio::time::sleep_until(next.max(Instant::now() + Duration::from_millis(1)).into()).await;
         }
+    }
+
+    fn publish(&self, known: &[Option<Vec<IpAddr>>]) {
+        let resolved: Vec<Vec<IpAddr>> = known.iter().map(|a| a.clone().unwrap_or_default()).collect();
+        *self.resolved.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(self.with(&resolved)));
+    }
+
+    fn remembered(&self, host: &str) -> Option<Vec<IpAddr>> {
+        let value = self.memory.get()?.get(format!("{}\0{host}", self.name).as_bytes(), 0)?;
+        String::from_utf8(value).ok()?.split_whitespace().map(|a| a.parse().ok()).collect()
+    }
+
+    fn remember(&self, host: &str, addrs: &[IpAddr]) {
+        let Some(memory) = self.memory.get() else { return };
+        let value = addrs.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(" ");
+        memory.put(format!("{}\0{host}", self.name).as_bytes(), value.as_bytes(), u64::MAX);
     }
 
     pub fn share(&mut self) -> Result<(), String> {
@@ -215,6 +235,7 @@ impl Group {
     fn choose(&self, tried: &[usize], hashing: Option<&mut Hashing>) -> Option<usize> {
         match (hashing, &self.balance) {
             (Some(h), Balance::Random(two)) => self.pick_random(tried, h, *two),
+            (_, _) if self.single() => (tried.is_empty() && !self.peers[0].down && !self.full(0, &self.counts())).then_some(0),
             (Some(h), _) => self.pick_hashed(tried, h),
             (None, Balance::LeastConn) => self.pick_least(tried),
             (None, _) => self.pick(tried),
@@ -349,7 +370,12 @@ impl Group {
         Some(best)
     }
 
+    fn single(&self) -> bool {
+        self.peers.len() == 1 && !self.peers[0].backup
+    }
+
     fn free(&self, i: usize, failure: bool) {
+        if self.single() { return }
         let now = Instant::now();
         let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(f) = failed.get_mut(i) else { return };
@@ -1782,6 +1808,39 @@ mod tests {
         assert!(matches!(resolved.balance, Balance::LeastConn) && resolved.resolving.is_empty());
         *g.resolved.write().unwrap() = Some(Arc::new(g.with(&[Vec::new()])));
         assert_eq!(g.now().peers.len(), 1);
+    }
+
+    #[test]
+    fn a_lone_server_is_tried_however_often_it_failed() {
+        let peer = Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], 1)), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
+        let g = Group::new("u".into(), vec![peer.clone()]);
+        g.free(0, true);
+        g.free(0, true);
+        assert_eq!((g.choose(&[], None), g.choose(&[0], None)), (Some(0), None));
+        let mut hashed = Group::new("u".into(), vec![peer.clone()]);
+        hashed.balance = Balance::LeastConn;
+        hashed.free(0, true);
+        assert_eq!(hashed.choose(&[], None), Some(0));
+        let down = Group::new("u".into(), vec![Peer { down: true, ..peer.clone() }]);
+        assert_eq!(down.choose(&[], None), None);
+        let two = Group::new("u".into(), vec![peer.clone(), Peer { backup: true, ..peer }]);
+        two.free(0, true);
+        assert_eq!(two.choose(&[], None), Some(1));
+    }
+
+    #[test]
+    fn resolved_names_outlive_the_group_in_its_zone() {
+        let zone = crate::shm::zone("stream upstream remembered", 64 << 10).unwrap();
+        let g = Group::new("u".into(), Vec::new());
+        let _ = g.memory.set(zone);
+        assert_eq!(g.remembered("example.net"), None);
+        g.remember("example.net", &["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()]);
+        let again = Group::new("u".into(), Vec::new());
+        let _ = again.memory.set(zone);
+        assert_eq!(again.remembered("example.net"), Some(vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()]));
+        assert_eq!(Group::new("u2".into(), Vec::new()).remembered("example.net"), None);
+        again.remember("example.net", &[]);
+        assert_eq!(g.remembered("example.net"), Some(Vec::new()));
     }
 
     #[test]
