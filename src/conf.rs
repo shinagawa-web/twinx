@@ -93,6 +93,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_certificate", SSM, 1, 1, false),
     ("ssl_certificate_key", SSM, 1, 1, false),
     ("ssl_password_file", SSM, 1, 1, false),
+    ("ssl_certificate_cache", SSM, 1, 3, false),
     ("ssl_alpn", SSM, 1, usize::MAX, false),
     ("ssl_session_tickets", SSM, 1, 1, false),
     ("set_real_ip_from", SSM, 1, 1, false),
@@ -1783,7 +1784,6 @@ impl Builder<'_> {
             }
             if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
             if server.listen.is_empty() { continue }
-            if server.pass.is_none() && server.group.is_none() && server.pass_var.is_none() && server.ret.is_none() && server.pass_to.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
             let default_ssl = server.ssl_listen.iter().any(|a| !servers.iter().any(|s| s.listen.contains(a)));
             if default_ssl && server.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", d.at)) }
             if !server.certificates.is_empty() && !crate::config::analyzing() {
@@ -1796,7 +1796,7 @@ impl Builder<'_> {
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then_some(None), &[], options)?.with_alpns(server.alpn.clone())));
+                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| server.certificate_cache.clone()), &[], options)?.with_alpns(server.alpn.clone())));
             }
             servers.push(Arc::new(server));
         }
@@ -1914,6 +1914,7 @@ impl Builder<'_> {
                 "ssl_certificate_key" => keys.get_or_insert_default().push(self.path_or_template(&d.args[0])),
                 "ssl_session_tickets" => s.sessions.tickets = flag(d).map_err(at)?,
                 "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
+                "ssl_certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
                 "ssl_alpn" => {
                     if d.args.iter().any(|a| a.len() > 255) { return Err(at("\"ssl_alpn\" directive protocol too long".into())) }
                     s.alpn = d.args.iter().map(|a| a.as_bytes().to_vec()).collect();
@@ -6028,6 +6029,13 @@ mod tests {
     }
 
     #[test]
+    fn stream_ssl_certificate_cache_is_inherited_and_turned_off_per_server() {
+        let c = build_text("stream { ssl_certificate_cache max=4 valid=1s; server { listen 9000; return 1; } server { listen 9001; return 1; ssl_certificate_cache off; } }").unwrap();
+        assert!(c.stream[0].certificate_cache.is_some() && c.stream[1].certificate_cache.is_none());
+        assert_eq!(build_text("stream { server { listen 9000; return 1; ssl_certificate_cache inactive=1s; } }").unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter in t.conf:1");
+    }
+
+    #[test]
     fn stream_ssl_password_file_is_inherited_by_a_server_without_one() {
         let c = build_text("stream { ssl_password_file outer; server { listen 9000; return 1; } server { listen 9001; return 1; ssl_password_file inner; } }").unwrap();
         let file = |i: usize| c.stream[i].password_file.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
@@ -6107,7 +6115,7 @@ mod tests {
         assert_eq!((s.pass, s.proxy_protocol, s.timeout, s.connect_timeout), (Some("[::1]:9002".parse().unwrap()), true, Duration::from_secs(5), Duration::from_secs(1)));
         assert_eq!((c.stream[1].proxy_protocol, c.stream[1].timeout), (false, Duration::from_secs(5)));
         let err = |t: &str| build_text(t).unwrap_err();
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000; } }"), "no handler for server in t.conf:1");
+        assert!(build_text("stream { server { listen 127.0.0.1:9000; } }").is_ok());
         assert_eq!(err("stream { server { proxy_pass 127.0.0.1:1; } }"), "no \"listen\" is defined for server in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1; } }"), "\"proxy_pass\" to the upstream \"127.0.0.1\" is not implemented by twinx in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:x; } }"), "invalid port in upstream \"127.0.0.1:x\" in t.conf:1");

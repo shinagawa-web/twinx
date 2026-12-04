@@ -107,6 +107,7 @@ pub struct Server {
     pub certificates: Vec<std::path::PathBuf>,
     pub keys: Vec<std::path::PathBuf>,
     pub password_file: Option<std::path::PathBuf>,
+    pub certificate_cache: Option<Arc<crate::tls::CertCache>>,
     pub alpn: Vec<Vec<u8>>,
     pub cert_vars: Option<(Vec<(Vec<Piece>, Vec<Piece>)>, std::path::PathBuf)>,
     pub tls: Option<Arc<crate::tls::ServerTls>>,
@@ -139,7 +140,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
     }
 }
 
@@ -547,6 +548,10 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     if let Some(ret) = &server.ret {
         let text = session.eval(ret, &crate::vars::Now::default());
         if crate::stream::write_all(&mut client, &text, None).await { session.traffic.sent.set(text.len() as u64) }
+        return (Some(client), End::Done)
+    }
+    if server.pass.is_none() && server.group.is_none() && server.pass_var.is_none() {
+        session.status.set(500);
         return (Some(client), End::Done)
     }
     let mut head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, session.local));
