@@ -1101,11 +1101,7 @@ async fn finish(resp: &mut Response, (level, r): (&Level, &Request)) {
 }
 
 fn hold(resp: &mut Response, (level, r): (&Level, &Request), (url, length): (&str, Option<usize>)) {
-    let (buffers, max, write, temp) = match (resp.fastcgi, level.scgi) {
-        (true, _) => (level.fastcgi_buffers, level.fastcgi_max_temp_file_size, level.fastcgi_temp_file_write_size, (&level.fastcgi_temp_path, &level.fastcgi_temp_levels)),
-        (_, true) => (level.scgi_buffers, level.scgi_max_temp_file_size, level.scgi_temp_file_write_size, (&level.scgi_temp_path, &level.scgi_temp_levels)),
-        _ => (level.proxy_buffers, level.proxy_max_temp_file_size, level.proxy_temp_file_write_size, (&level.proxy_temp_path, &level.proxy_temp_levels)),
-    };
+    let (buffers, max, write, temp) = buffering(level, resp);
     let memory = buffers.0 * buffers.1;
     if resp.body.len() <= memory || max == 0 { return }
     let mut spool = crate::spool::Spool::new((temp.0.as_path(), temp.1.as_slice()), max, write.unwrap_or(2 * buffers.1));
@@ -1128,6 +1124,23 @@ fn hold(resp: &mut Response, (level, r): (&Level, &Request), (url, length): (&st
         resp.body.truncate(memory);
         resp.cut = Some(Box::new(Cut { length, malformed: false, failed: None }));
     }
+}
+
+type Buffering<'a> = ((usize, usize), usize, Option<usize>, (&'a std::path::PathBuf, &'a Vec<usize>));
+
+fn buffering<'a>(level: &'a Level, resp: &Response) -> Buffering<'a> {
+    match (resp.fastcgi, level.scgi) {
+        (true, _) => (level.fastcgi_buffers, level.fastcgi_max_temp_file_size, level.fastcgi_temp_file_write_size, (&level.fastcgi_temp_path, &level.fastcgi_temp_levels)),
+        (_, true) => (level.scgi_buffers, level.scgi_max_temp_file_size, level.scgi_temp_file_write_size, (&level.scgi_temp_path, &level.scgi_temp_levels)),
+        _ => (level.proxy_buffers, level.proxy_max_temp_file_size, level.proxy_temp_file_write_size, (&level.proxy_temp_path, &level.proxy_temp_levels)),
+    }
+}
+
+fn held_up(level: &Level, resp: &Response) -> Option<(Duration, usize)> {
+    let (buffers, max, ..) = buffering(level, resp);
+    let wait = match (resp.fastcgi, level.scgi) { (true, _) => level.fastcgi_read_timeout, (_, true) => level.scgi_timeouts[1], _ => level.proxy_read_timeout };
+    let memory = buffers.0 * buffers.1;
+    (level.ssi_ignore_recycled_buffers && resp.proxied && !resp.unbuffered && resp.cached.is_none() && resp.cut.is_none() && max == 0 && resp.bytes().len() > memory).then_some((wait, memory))
 }
 
 fn note(resp: &mut Response, rest: &Rest, read: usize) {
@@ -1571,8 +1584,15 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
+    let url = resp.rest.as_ref().map(|rest| rest.url());
     finish(resp, (level, r)).await;
     load(r, level, resp);
+    if let Some((wait, memory)) = held_up(level, resp) {
+        tokio::time::sleep(wait).await;
+        log_at(level, r, "error", &format!("{TIMED_OUT} while reading upstream"), &url.unwrap_or_default());
+        (resp.body, resp.cached) = (resp.bytes()[..memory].to_vec(), None);
+        resp.cut = Some(Box::new(Cut { length: None, malformed: false, failed: None }));
+    }
     match ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await {
         Ok(body) => (resp.body, resp.cached) = (body, None),
         Err(()) => {
@@ -1591,7 +1611,7 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
     let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
     let (mut blocks, mut block) = (std::collections::HashMap::new(), None::<(String, Vec<u8>)>);
-    for piece in crate::ssi::parse(&body) {
+    for piece in crate::ssi::parse(&body, level.ssi_value_length) {
         let in_block = block.is_some();
         let sink = match &mut block { Some((_, b)) => b, None => &mut out };
         let done = match piece {
@@ -5411,6 +5431,18 @@ pub(crate) mod tests {
         assert_eq!((l.proxy_buffer_size, l.proxy_buffers, l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size), (2 << 10, (4, 4 << 10), Some(8 << 10), Some(16 << 10), 0));
         assert_eq!((l.proxy_temp_path.as_path(), l.proxy_temp_levels.as_slice()), (std::path::Path::new("/s"), &[1, 2][..]));
         assert_eq!(l.proxy_limit_rate.fixed().as_deref(), Some("40k"));
+    }
+
+    #[test]
+    fn ssi_holds_up_a_proxied_answer_only_past_its_buffers_without_a_temp_file() {
+        let level = Level { ssi_ignore_recycled_buffers: true, proxy_buffers: (4, 1024), proxy_read_timeout: Duration::from_secs(7), ..Level::default() };
+        let resp = |n: usize| Response { proxied: true, body: vec![b'x'; n], ..Response::default() };
+        assert_eq!(held_up(&level, &resp(4097)), Some((Duration::from_secs(7), 4096)));
+        assert_eq!(held_up(&level, &resp(4096)), None);
+        assert_eq!(held_up(&Level { proxy_max_temp_file_size: 1 << 20, ..level.clone() }, &resp(4097)), None);
+        assert_eq!(held_up(&Level { ssi_ignore_recycled_buffers: false, ..level.clone() }, &resp(4097)), None);
+        assert_eq!(held_up(&level, &Response { proxied: false, ..resp(4097) }), None);
+        assert_eq!(held_up(&level, &Response { unbuffered: true, ..resp(4097) }), None);
     }
 
     #[test]

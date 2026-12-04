@@ -511,6 +511,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssi_types", HSL, 1, usize::MAX, false),
     ("ssi_last_modified", HSL, 1, 1, false),
     ("ssi_silent_errors", HSL, 1, 1, false),
+    ("ssi_value_length", HSL, 1, 1, false),
+    ("ssi_min_file_chunk", HSL, 1, 1, false),
+    ("ssi_ignore_recycled_buffers", HSL, 1, 1, false),
     ("subrequest_output_buffer_size", HSL, 1, 1, false),
     ("fastcgi_buffering", HSL, 1, 1, false),
     ("fastcgi_force_ranges", HSL, 1, 1, false),
@@ -1040,6 +1043,8 @@ pub struct Level {
     pub ssi_types: Vec<String>,
     pub ssi_last_modified: bool,
     pub ssi_silent_errors: bool,
+    pub ssi_value_length: usize,
+    pub ssi_ignore_recycled_buffers: bool,
     pub subrequest_output_buffer_size: usize,
     pub fastcgi_buffering: bool,
     pub fastcgi_force_ranges: bool,
@@ -2683,7 +2688,7 @@ impl Builder<'_> {
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"));
         let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, scgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, ssi_value_length: 256, scgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
         for d in block.iter().filter(|d| d.name == "upstream") {
@@ -3566,6 +3571,9 @@ impl Builder<'_> {
                 "ssi_types" => level.ssi_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "ssi_last_modified" => level.ssi_last_modified = flag(d).map_err(at)?,
                 "ssi_silent_errors" => level.ssi_silent_errors = flag(d).map_err(at)?,
+                "ssi_value_length" => level.ssi_value_length = size(&d.args[0]).map_err(|_| invalid())? as usize,
+                "ssi_min_file_chunk" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                "ssi_ignore_recycled_buffers" => level.ssi_ignore_recycled_buffers = flag(d).map_err(at)?,
                 "subrequest_output_buffer_size" => level.subrequest_output_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
                 "fastcgi_buffering" => level.fastcgi_buffering = flag(d).map_err(at)?,
                 "fastcgi_force_ranges" => level.fastcgi_force_ranges = flag(d).map_err(at)?,
@@ -6527,6 +6535,16 @@ mod tests {
     }
 
     #[test]
+    fn ssi_value_length_min_file_chunk_and_recycled_buffers() {
+        let c = build_text("http { ssi_value_length 4; ssi_min_file_chunk 1k; server { location / { ssi_ignore_recycled_buffers on; } } }").unwrap();
+        let (l, inner) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+        assert_eq!((l.ssi_value_length, l.ssi_ignore_recycled_buffers, inner.ssi_value_length, inner.ssi_ignore_recycled_buffers), (4, false, 4, true));
+        assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.ssi_value_length, 256);
+        assert_eq!(build_text("http { ssi_value_length x; }").unwrap_err(), "\"ssi_value_length\" directive invalid value in t.conf:1");
+        assert_eq!(build_text("http { ssi_min_file_chunk x; }").unwrap_err(), "\"ssi_min_file_chunk\" directive invalid value in t.conf:1");
+    }
+
+    #[test]
     fn scgi_cache_takes_its_own_zone_key_and_validity() {
         let dir = std::env::temp_dir().join(format!("twinx-scgi-cache-{}", std::process::id()));
         let c = build_text(&format!("http {{ scgi_cache_path {} keys_zone=one:1m; scgi_cache_key $uri; server {{ listen 127.0.0.1:8080; \
@@ -6781,7 +6799,7 @@ mod tests {
 
     #[test]
     fn analysis_reads_the_variable_each_skipped_directive_defines() {
-        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "ssi_min_file_chunk 0;"];
+        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "uwsgi_string x;"];
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
         assert_eq!(vars, [None, None, None, None, Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
@@ -6789,14 +6807,14 @@ mod tests {
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nssi_min_file_chunk 0;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nuwsgi_string x;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: unknown directive \"perl_set\"",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
-            "t.conf:6: \"ssi_min_file_chunk\" directive is not implemented by twinx",
+            "t.conf:6: \"uwsgi_string\" directive is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
@@ -6807,7 +6825,7 @@ mod tests {
         assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
-        assert_eq!(build_text("http { server { location / { ssi_min_file_chunk 0; } } }").unwrap_err(), not_implemented("ssi_min_file_chunk"));
+        assert_eq!(build_text("http { server { location / { uwsgi_string x; } } }").unwrap_err(), not_implemented("uwsgi_string"));
         assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), not_implemented("debug_connection"));
         assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
         // A name nginx does not have stays unknown.
@@ -6848,7 +6866,7 @@ mod tests {
         // nginx's own checks still come first.
         assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
         // Others nginx has stay not implemented.
-        assert_eq!(build_text("http { ssi_min_file_chunk 0; }").unwrap_err(), "\"ssi_min_file_chunk\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("http { uwsgi_string x; }").unwrap_err(), "\"uwsgi_string\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -7038,23 +7056,23 @@ mod tests {
     fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
         // As nginx 1.30.6 refuses each.
         let refused = |text: &str| analyzed(text).0.unwrap_err();
-        assert_eq!(refused("ssi_min_file_chunk 0;\nevents { }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("uwsgi_string x;\nevents { }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"), "\"map\" directive is not allowed here in t.conf:5");
-        assert_eq!(refused("events { ssi_min_file_chunk 0; }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { if ($uri) { ssi_min_file_chunk 0; } } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { if ($uri) { ssi_min_file_chunk 0; } } } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { limit_except GET { ssi_min_file_chunk 0; } } } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; ssi_min_file_chunk 0; } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { uwsgi_string x; }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { if ($uri) { uwsgi_string x; } } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { if ($uri) { uwsgi_string x; } } } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { limit_except GET { uwsgi_string x; } } } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; uwsgi_string x; } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
         // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_value_length 256;\nserver {\nlocation / {\nssi_min_file_chunk 0;\n}\n}\n}");
+        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nuwsgi_string y;\nserver {\nlocation / {\nuwsgi_string x;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"ssi_min_file_chunk\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:4: \"uwsgi_string\" directive is not implemented by twinx", "t.conf:7: \"uwsgi_string\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_socket_keepalive on; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:1: \"proxy_socket_keepalive\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
-        assert_eq!(build_text("ssi_min_file_chunk 0;").unwrap_err(), "\"ssi_min_file_chunk\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("uwsgi_string x;").unwrap_err(), "\"uwsgi_string\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -7063,11 +7081,11 @@ mod tests {
         let refused = |text: &str| analyzed(text).0.unwrap_err();
         let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
         let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
-        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nssi_min_file_chunk 0;\n}\n}"), not_allowed("ssi_min_file_chunk", 5));
-        assert_eq!(refused("events { }\nstream {\nssi_min_file_chunk 0;\n}"), not_allowed("ssi_min_file_chunk", 3));
+        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nuwsgi_string x;\n}\n}"), not_allowed("uwsgi_string", 5));
+        assert_eq!(refused("events { }\nstream {\nuwsgi_string x;\n}"), not_allowed("uwsgi_string", 3));
         assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"), invalid("proxy_timeout", 5));
         assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
-        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nssi_min_file_chunk 0;\n}\n}"), not_allowed("ssi_min_file_chunk", 5));
+        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nuwsgi_string x;\n}\n}"), not_allowed("uwsgi_string", 5));
         assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
@@ -7227,7 +7245,7 @@ mod tests {
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl; proxy_pass 127.0.0.1:1; } }"), "\"ssl\" parameter is incompatible with \"udp\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $ssl_curve; } }"), "the value of $ssl_curve is not known: twinx does not provide it in t.conf:1");
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; ssi_min_file_chunk 0; } }"), "\"ssi_min_file_chunk\" directive is not allowed here in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; uwsgi_string x; } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
     }
 
