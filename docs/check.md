@@ -9,7 +9,7 @@ It stops only where nginx would refuse the configuration, with nginx's own messa
 - directives nginx has that twinx does not implement (`"ssi" directive is not implemented by twinx`)
 - Lua (`"content_by_lua_block" is Lua (lua-nginx-module), which twinx does not run`)
 - directives nginx does not have, such as those of third-party modules (`unknown directive "geoip2", perhaps from a third-party module`)
-- variables whose value is not known (`the value of $date_gmt is not known: twinx does not provide it`)
+- variables whose value is not known (`the value of $upstream_cache_etag is not known: twinx does not provide it`)
 - files it did not load (`ssl_certificate "/etc/ssl/site.crt" not loaded`) and host names it did not resolve
 
 It also prints nginx's warnings, such as a server name that two servers have on the same address.

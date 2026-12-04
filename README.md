@@ -42,7 +42,7 @@ server {
     listen 80;
     server_name example.com;
     location / {
-        add_header X-Date $date_gmt;
+        add_header X-Cache-ETag $upstream_cache_etag;
         proxy_pass http://127.0.0.1:8080;
     }
     location /lua {
@@ -62,7 +62,7 @@ $ twinx check site.conf
 read site.conf and 0 included files
 read as what an http block holds: it has no http or events block
 site.conf:9: "content_by_lua_block" is Lua (lua-nginx-module), which twinx does not run
-site.conf:5: the value of $date_gmt is not known: twinx does not provide it
+site.conf:5: the value of $upstream_cache_etag is not known: twinx does not provide it
 warning: conflicting server name "example.com" on 0.0.0.0:80, ignored in site.conf:12
 $ echo $?
 0
