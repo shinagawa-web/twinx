@@ -29,6 +29,7 @@ const MSM: u16 = MAIL | MSRV;
 const STREAM: u16 = 2048;
 const SSRV: u16 = 4096;
 const SSM: u16 = STREAM | SSRV;
+const SUPS: u16 = 8192;
 
 pub const LEVELS: &[&str] = &["debug", "info", "notice", "warn", "error", "crit", "alert", "emerg"];
 
@@ -70,6 +71,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("access_log", SSM, 1, usize::MAX, false),
     ("proxy_download_rate", SSM, 1, 1, false),
     ("proxy_upload_rate", SSM, 1, 1, false),
+    ("error_log", SSM, 1, usize::MAX, false),
+    ("upstream", STREAM, 1, 1, true),
+    ("server", SUPS, 1, usize::MAX, false),
     ("server", MAIL, 0, 0, true),
     ("listen", MSRV, 1, usize::MAX, false),
     ("protocol", MSRV, 1, 1, false),
@@ -998,6 +1002,7 @@ struct Builder<'a> {
     obsolete: Vec<String>,
     stream_formats: HashMap<String, Arc<crate::stream_proxy::Format>>,
     stream_maps: Vec<String>,
+    stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
 }
 
 #[derive(Clone)]
@@ -1078,7 +1083,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new() };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
@@ -1646,7 +1651,28 @@ impl Builder<'_> {
                 Err(e) => return Err(if e.contains(" in ") { e } else { format!("{e} in {}", d.at) }),
             }
         }
-        let top = crate::stream_proxy::Server { maps: Arc::new(parsed), ..crate::stream_proxy::Server::default() };
+        for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
+            self.check(d, STREAM)?;
+            if self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
+            let inner = d.block.as_deref().unwrap_or_default();
+            let mut peers = Vec::new();
+            for e in inner {
+                if e.name != "server" {
+                    check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream))?;
+                    stream_unimplemented(&e.at, not_implemented(&e.name))?;
+                    continue
+                }
+                self.check(e, SUPS)?;
+                match stream_peer(&e.args) {
+                    Ok(Ok(p)) => peers.push(p),
+                    Ok(Err(m)) => stream_unimplemented(&e.at, m)?,
+                    Err(m) => return Err(format!("{m} in {}", e.at)),
+                }
+            }
+            if peers.is_empty() && !crate::config::analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.at)) }
+            self.stream_groups.push(Arc::new(crate::stream_proxy::Group::new(d.args[0].clone(), peers)));
+        }
+        let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
         let mut servers = Vec::new();
         let mut seen: Vec<SocketAddr> = Vec::new();
@@ -1671,7 +1697,7 @@ impl Builder<'_> {
             }
             if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
             if server.listen.is_empty() { continue }
-            if server.pass.is_none() && server.ret.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
+            if server.pass.is_none() && server.group.is_none() && server.ret.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
             servers.push(Arc::new(server));
         }
         Ok(servers)
@@ -1680,6 +1706,7 @@ impl Builder<'_> {
     fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut s: crate::stream_proxy::Server) -> Result<crate::stream_proxy::Server, String> {
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
         let mut logs: Option<Vec<Arc<crate::stream_proxy::AccessLog>>> = None;
+        let mut errors: Option<Vec<(Arc<crate::log::Log>, usize)>> = None;
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 check_unread(std::slice::from_ref(d), Some(context))?;
@@ -1690,10 +1717,15 @@ impl Builder<'_> {
             once(&block[..i], d)?;
             let at = |m: String| format!("{m} in {}", d.at);
             match d.name.as_str() {
-                "proxy_pass" => match stream_upstream(&d.args[0]) {
-                    Ok(addr) => s.pass = Some(addr),
-                    Err(m) => stream_unimplemented(&d.at, m)?,
+                "proxy_pass" => match self.stream_groups.iter().find(|g| g.name.eq_ignore_ascii_case(&d.args[0])) {
+                    Some(group) => s.group = Some(group.clone()),
+                    None => match stream_upstream(&d.args[0]) {
+                        Ok(addr) => s.pass = Some(addr),
+                        Err(m) => stream_unimplemented(&d.at, m)?,
+                    },
                 },
+                "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
+                "upstream" => {}
                 "return" => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => s.ret = Some(pieces),
                     Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
@@ -1725,6 +1757,7 @@ impl Builder<'_> {
         }
         if let Some(access) = access { s.access = access }
         if let Some(logs) = logs { s.logs = logs }
+        if let Some(errors) = errors { s.error_log = errors }
         Ok(s)
     }
 
@@ -3911,6 +3944,30 @@ fn stream_access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
     }
 }
 
+fn stream_peer(args: &[String]) -> Result<Result<crate::stream_proxy::Peer, String>, String> {
+    let mut peer = crate::stream_proxy::Peer { addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false };
+    for a in &args[1..] {
+        let (name, value) = a.split_once('=').unwrap_or((a, ""));
+        let number = || value.parse::<u64>().map_err(|_| format!("invalid parameter \"{a}\""));
+        match name {
+            "weight" => peer.weight = number().ok().filter(|&w| w > 0).ok_or_else(|| format!("invalid parameter \"{a}\""))?,
+            "max_fails" | "max_conns" => { number()?; }
+            "fail_timeout" => { seconds(value).map_err(|_| format!("invalid parameter \"{a}\""))?; }
+            "down" if value.is_empty() => peer.down = true,
+            "backup" if value.is_empty() => peer.backup = true,
+            "resolve" | "service" => return Ok(Err(format!("the \"{name}\" parameter of \"server\" is not implemented by twinx"))),
+            _ => return Err(format!("invalid parameter \"{a}\"")),
+        }
+    }
+    if args[1..].iter().any(|a| a.starts_with("max_conns=") && a != "max_conns=0") { return Ok(Err("the \"max_conns\" parameter of \"server\" is not implemented by twinx".into())) }
+    match stream_upstream(&args[0]) {
+        Ok(addr) => peer.addr = addr,
+        Err(m) if m.contains("not implemented") => return Err(format!("no port in upstream \"{}\"", args[0])),
+        Err(m) => return Err(m),
+    }
+    Ok(Ok(peer))
+}
+
 fn stream_upstream(arg: &str) -> Result<SocketAddr, String> {
     if let Some(path) = arg.strip_prefix("unix:").filter(|p| !p.contains('$')) { return Ok(crate::unix::addr(Path::new(path))) }
     if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
@@ -5685,9 +5742,7 @@ mod tests {
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_buffer_size 1k; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
-        let mut expected = ["upstream", "server", "proxy_buffer_size"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
-        expected.push("t.conf:1: \"proxy_pass\" to the upstream \"u\" is not implemented by twinx".into());
-        assert_eq!(notes, expected);
+        assert_eq!(notes, ["t.conf:1: \"proxy_buffer_size\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
         assert_eq!(build_text("msie_padding on;").unwrap_err(), "\"msie_padding\" directive is not implemented by twinx in t.conf:1");
     }
@@ -5769,6 +5824,22 @@ mod tests {
         assert_eq!(err("stream { log_format a x; log_format a y; }"), "duplicate \"log_format\" name \"a\" in t.conf:1");
         assert_eq!(err("stream { log_format a x; server { listen 127.0.0.1:9000; return x; access_log /dev/null a flush=1s; } }"), "no buffer is defined for access_log \"/dev/null\" in t.conf:1");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stream_upstreams_and_error_logs_are_read() {
+        let c = build_text("stream { upstream u { server 127.0.0.1:1 weight=2 max_fails=3 fail_timeout=5s; server 127.0.0.1:2 down; server 127.0.0.1:3 backup; } error_log /dev/null info; \
+            server { listen 127.0.0.1:9000; proxy_pass U; } server { listen 127.0.0.1:9001; proxy_pass 127.0.0.1:4; error_log /dev/null warn; error_log stderr error; } }").unwrap();
+        let g = c.stream[0].group.as_ref().unwrap();
+        assert_eq!((g.name.as_str(), g.peers.len(), g.peers[0].weight, g.peers[1].down, g.peers[2].backup), ("u", 3, 2, true, true));
+        assert_eq!(c.stream[0].error_log.iter().map(|l| l.1).collect::<Vec<_>>(), [1]);
+        assert_eq!(c.stream[1].error_log.iter().map(|l| l.1).collect::<Vec<_>>(), [3, 4]);
+        let err = |t: &str| build_text(t).unwrap_err();
+        assert_eq!(err("stream { upstream u { server 127.0.0.1; } }"), "no port in upstream \"127.0.0.1\" in t.conf:1");
+        assert_eq!(err("stream { upstream u { server 127.0.0.1:1 weight=0; } }"), "invalid parameter \"weight=0\" in t.conf:1");
+        assert_eq!(err("stream { upstream u { server 127.0.0.1:1; } upstream U { server 127.0.0.1:1; } }"), "duplicate upstream \"U\" in t.conf:1");
+        assert_eq!(err("stream { upstream u { server 127.0.0.1:1 resolve; } }"), "the \"resolve\" parameter of \"server\" is not implemented by twinx in t.conf:1");
+        assert_eq!(err("stream { upstream u { proxy_timeout 1s; } }"), "\"proxy_timeout\" directive is not allowed here in t.conf:1");
     }
 
     #[test]
