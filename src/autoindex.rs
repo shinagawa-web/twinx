@@ -31,7 +31,14 @@ pub fn valid_callback(callback: &str) -> bool {
     callback.len() <= 128 && callback.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
 }
 
-pub fn list(dir: &Path, uri: &[u8], format: Format, utf8: bool, callback: &str) -> std::io::Result<Vec<u8>> {
+#[derive(Debug, Clone, Copy)]
+pub struct Html {
+    pub utf8: bool,
+    pub exact_size: bool,
+    pub offset: i64,
+}
+
+pub fn list(dir: &Path, uri: &[u8], format: Format, html_as: Html, callback: &str) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
     let mut entries = Vec::new();
     for de in std::fs::read_dir(dir)? {
@@ -43,7 +50,7 @@ pub fn list(dir: &Path, uri: &[u8], format: Format, utf8: bool, callback: &str) 
     }
     entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
     Ok(match format {
-        Format::Html => html(&entries, uri, utf8),
+        Format::Html => html(&entries, uri, html_as),
         Format::Xml => xml(&entries),
         Format::Json | Format::Jsonp => json(&entries, callback),
     })
@@ -66,7 +73,18 @@ fn escape_component(s: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn html(entries: &[Entry], uri: &[u8], utf8: bool) -> Vec<u8> {
+fn rounded(size: u64) -> String {
+    let (unit, scale) = match size {
+        0x4000_0000.. => (1 << 30, 'G'),
+        0x10_0000.. => (1 << 20, 'M'),
+        10000.. => (1 << 10, 'K'),
+        _ => return format!(" {size:>6}"),
+    };
+    format!("{:>6}{scale}", size / unit + u64::from(size % unit >= unit / 2))
+}
+
+fn html(entries: &[Entry], uri: &[u8], as_: Html) -> Vec<u8> {
+    let utf8 = as_.utf8;
     let mut out = b"<html>\r\n<head><title>Index of ".to_vec();
     escape_html(uri, &mut out);
     out.extend(b"</title></head>\r\n<body>\r\n<h1>Index of ");
@@ -91,8 +109,13 @@ fn html(entries: &[Entry], uri: &[u8], utf8: bool) -> Vec<u8> {
             out.extend(b"</a>");
             out.resize(out.len() + NAME_LEN - len, b' ');
         }
-        out.extend(time(e.mtime, " %d-%b-%Y %H:%M ").bytes());
-        if e.dir { out.extend(b"                  -") } else { out.extend(format!("{:>19}", e.size).bytes()) }
+        out.extend(time(e.mtime + as_.offset, " %d-%b-%Y %H:%M ").bytes());
+        match (e.dir, as_.exact_size) {
+            (true, true) => out.extend(b"                  -"),
+            (true, false) => out.extend(b"      -"),
+            (false, true) => out.extend(format!("{:>19}", e.size).bytes()),
+            (false, false) => out.extend(rounded(e.size).bytes()),
+        }
         out.extend(b"\r\n");
     }
     out.extend(b"</pre><hr></body>\r\n</html>\r\n");
@@ -140,6 +163,22 @@ mod tests {
         Entry { name: name.as_bytes().to_vec(), dir, file: !dir, mtime: 86400 * 365, size }
     }
 
+    const EXACT: Html = Html { utf8: false, exact_size: true, offset: 0 };
+
+    #[test]
+    fn rounded_sizes() {
+        let sizes = [0, 9999, 10000, 50000, 10751, 10752, (1 << 20) - 1, 1 << 20, 3 << 19, (1 << 30) + (1 << 29) - 1, 5 << 30];
+        let shown: Vec<_> = sizes.into_iter().map(rounded).collect();
+        assert_eq!(shown, ["      0", "   9999", "    10K", "    49K", "    10K", "    11K", "  1024K", "     1M", "     2M", "     1G", "     5G"]);
+    }
+
+    #[test]
+    fn html_inexact_and_shifted() {
+        let body = String::from_utf8(html(&[entry("d", true, 0), entry("f", false, 50000)], b"/", Html { exact_size: false, offset: 9 * 3600, ..EXACT })).unwrap();
+        assert!(body.contains(&format!("<a href=\"d/\">d/</a>{} 01-Jan-1971 09:00       -\r\n", " ".repeat(48))));
+        assert!(body.contains(&format!("<a href=\"f\">f</a>{} 01-Jan-1971 09:00     49K\r\n", " ".repeat(49))));
+    }
+
     #[test]
     fn formats() {
         assert_eq!(Format::parse("jsonp"), Ok(Format::Jsonp));
@@ -156,7 +195,7 @@ mod tests {
     #[test]
     fn html_lines() {
         let long = "x".repeat(51);
-        let body = String::from_utf8(html(&[entry("d", true, 0), entry("a b:<", false, 42), entry(&long, false, 1)], b"/<", false)).unwrap();
+        let body = String::from_utf8(html(&[entry("d", true, 0), entry("a b:<", false, 42), entry(&long, false, 1)], b"/<", EXACT)).unwrap();
         assert!(body.starts_with("<html>\r\n<head><title>Index of /&lt;</title></head>\r\n<body>\r\n<h1>Index of /&lt;</h1><hr><pre><a href=\"../\">../</a>\r\n"));
         assert!(body.contains(&format!("<a href=\"d/\">d/</a>{} 01-Jan-1971 00:00                   -\r\n", " ".repeat(48))));
         assert!(body.contains(&format!("<a href=\"a%20b%3A%3C\">a b:&lt;</a>{} 01-Jan-1971 00:00                  42\r\n", " ".repeat(45))));
@@ -167,9 +206,9 @@ mod tests {
     #[test]
     fn html_utf8() {
         let name = "\u{444}".repeat(48);
-        let body = String::from_utf8(html(&[entry(&name, false, 0)], b"/", true)).unwrap();
+        let body = String::from_utf8(html(&[entry(&name, false, 0)], b"/", Html { utf8: true, ..EXACT })).unwrap();
         assert!(body.contains(&format!("\">{}</a>   01-Jan", name)));
-        let body = html(&[entry(&name, false, 0)], b"/", false);
+        let body = html(&[entry(&name, false, 0)], b"/", EXACT);
         let cut = [b"\">", &name.as_bytes()[..47], b"..&gt;</a> 01-Jan"].concat();
         assert!(body.windows(cut.len()).any(|w| w == cut));
     }
@@ -191,11 +230,11 @@ mod tests {
         std::fs::write(dir.join("a"), "xy").unwrap();
         std::fs::write(dir.join(".hidden"), "").unwrap();
         std::os::unix::fs::symlink(dir.join("gone"), dir.join("broken")).unwrap();
-        let body = String::from_utf8(list(&dir, b"/", Format::Xml, false, "").unwrap()).unwrap();
+        let body = String::from_utf8(list(&dir, b"/", Format::Xml, EXACT, "").unwrap()).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let names: Vec<_> = body.lines().filter_map(|l| l.split('>').nth(1)?.split('<').next()).filter(|n| !n.is_empty()).collect();
         assert_eq!(names, ["sub", "a", "broken"]);
         assert!(body.contains("<other mtime"));
-        assert!(list(Path::new("/nonexistent/dir"), b"/", Format::Html, false, "").is_err());
+        assert!(list(Path::new("/nonexistent/dir"), b"/", Format::Html, EXACT, "").is_err());
     }
 }
