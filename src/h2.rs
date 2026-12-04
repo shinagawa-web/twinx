@@ -1379,6 +1379,11 @@ mod tests {
     }
 
     fn passed(pieces: &[&[u8]], closes: bool) -> (String, End, Vec<(String, String)>) {
+        let (answer, told) = ran(pieces, closes);
+        (answer, told.end, told.trailers)
+    }
+
+    fn ran(pieces: &[&[u8]], closes: bool) -> (String, Ending) {
         let ((mut ours, theirs), (up, server)) = (tokio::io::duplex(1 << 16), tokio::io::duplex(1 << 20));
         let slot = Slot::default();
         let told = slot.clone();
@@ -1398,7 +1403,30 @@ mod tests {
             String::from_utf8_lossy(&answer).into_owned()
         });
         let told = std::mem::take(&mut *told.lock().unwrap());
-        (answer, told.end, told.trailers)
+        (answer, told)
+    }
+
+    #[test]
+    fn failed_streams_say_why_in_the_words_of_nginx() {
+        let head = framed(HEADERS, END_HEADERS, 1, &header_block(200, &[(b"content-length".to_vec(), b"2".to_vec())], false));
+        let rst = |code: u32| framed(RST_STREAM, 0, 1, &code.to_be_bytes());
+        let goaway = |last: u32, code: u32| framed(GOAWAY, 0, 0, &[last.to_be_bytes(), code.to_be_bytes()].concat());
+        let cases: [(Vec<u8>, &str); 9] = [
+            (goaway(0, 0), "upstream sent goaway with error 0"),
+            (goaway(0, 2), "upstream sent goaway with error 2"),
+            (rst(INTERNAL_ERROR), "upstream rejected request with error 2"),
+            (rst(NO_ERROR), "upstream rejected request with error 0"),
+            ([head.clone(), framed(DATA, END_STREAM, 1, b"!")].concat(), "upstream prematurely closed stream"),
+            ([head.clone(), framed(DATA, 0, 1, b"long")].concat(), "upstream sent response body larger than indicated content length"),
+            (framed(PUSH_PROMISE, END_HEADERS, 1, &[0, 0, 0, 2]), "upstream sent unexpected push promise frame"),
+            (framed(RST_STREAM, 0, 3, &[0; 4]), "upstream sent frame for unknown stream 3"),
+            (framed(WINDOW_UPDATE, 0, 0, &[0; 3]), "upstream sent window update frame with invalid length: 3"),
+        ];
+        for (frames, why) in cases {
+            let (_, told) = ran(&[&frames], false);
+            assert_eq!((told.end, told.why.as_str()), (End::Failed, why), "{frames:?}");
+        }
+        assert_eq!(ran(&[&framed(HEADERS, END_HEADERS | END_STREAM, 1, &header_block(200, &[], false))], false).1.why, "");
     }
 
     #[test]
