@@ -11,7 +11,7 @@ use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
 
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status"];
+pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -117,11 +117,13 @@ pub struct Server {
     pub next_upstream_tries: usize,
     pub next_upstream_timeout: Duration,
     pub proxy_ssl: Option<Arc<rustls::ClientConfig>>,
+    pub proxy_ssl_reuse: bool,
+    pub sessions: crate::tls::Sessions,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, sessions: crate::tls::Sessions::default() }
     }
 }
 
@@ -181,6 +183,7 @@ struct Session<'a> {
     conn_status: Cell<Option<&'static str>>,
     captures: RefCell<Vec<(String, Vec<u8>)>>,
     status: Cell<u16>,
+    ssl_reused: Cell<bool>,
 }
 
 fn seconds(d: Duration) -> String {
@@ -236,6 +239,7 @@ impl Session<'_> {
             "upstream_first_byte_time" => { up.addr?; up.first_byte.map_or_else(|| "-".into(), seconds) }
             "upstream_session_time" => { up.addr?; seconds(up.session?) }
             "limit_conn_status" => self.conn_status.get()?.to_string(),
+            "ssl_session_reused" => if self.ssl_reused.get() { "r" } else { "." }.to_string(),
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
                 drop(up);
@@ -345,7 +349,7 @@ pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs
 
 async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(first) = servers.first() else { return };
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200) };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false) };
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
@@ -443,7 +447,11 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
             Some((tls.config.clone(), chosen.clone()))
         };
         match crate::tls::accept_choosing(tcp, Duration::from_secs(60), choose).await {
-            Some((stream, chosen)) => { *server = chosen; stream }
+            Some((stream, chosen)) => {
+                if let crate::stream::Stream::Server(s) = &stream { session.ssl_reused.set(s.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed)) }
+                *server = chosen;
+                stream
+            }
             None => { session.status.set(400); return (None, End::Done) }
         }
     } else { crate::stream::Stream::Tcp(tcp) };
@@ -873,7 +881,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200) }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false) }
     }
 
     #[test]
@@ -988,6 +996,10 @@ mod tests {
         let maps = Maps::default();
         let mut s = session(&maps);
         assert_eq!(s.eval(&pieces, &crate::vars::Now::default()), b"||||");
+        let reused = template_with("$ssl_session_reused", &[]).unwrap();
+        assert_eq!(s.eval(&reused, &crate::vars::Now::default()), b".");
+        s.ssl_reused.set(true);
+        assert_eq!(s.eval(&reused, &crate::vars::Now::default()), b"r");
         let ssl = [&[1, 0, 0, 0, 7][..], &[0x22, 0, 2], b"cn"].concat();
         let tlvs = [&[1, 0, 2][..], b"h2", &[0xae, 0, 1], b"x", &[0x20, 0, u8::try_from(ssl.len()).unwrap()], &ssl].concat();
         s.proxied = Some(crate::proxy_protocol::Proxied { src: None, dst: None, tlvs });
