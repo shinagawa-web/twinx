@@ -66,6 +66,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("pass", SSRV, 1, 1, false),
     ("proxy_bind", SSM, 1, 2, false),
     ("proxy_half_close", SSM, 1, 1, false),
+    ("proxy_next_upstream", SSM, 1, 1, false),
+    ("proxy_next_upstream_tries", SSM, 1, 1, false),
+    ("proxy_next_upstream_timeout", SSM, 1, 1, false),
     ("server_name", SSRV, 1, usize::MAX, false),
     ("ssl_preread", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
@@ -1793,6 +1796,9 @@ impl Builder<'_> {
                 }
                 "ssl_preread" => s.preread = flag(d).map_err(at)?,
                 "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
+                "proxy_next_upstream" => s.next_upstream = flag(d).map_err(at)?,
+                "proxy_next_upstream_tries" => s.next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
+                "proxy_next_upstream_timeout" => s.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_bind" => {
                     if d.args.len() == 1 && d.args[0] == "off" { s.bind = None; continue }
                     if let Some(a) = d.args.get(1).filter(|a| *a != "transparent") { return Err(at(format!("invalid parameter \"{a}\""))) }
@@ -5870,6 +5876,15 @@ mod tests {
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn stream_next_upstream_is_on_by_default_and_set_per_server() {
+        let c = build_text("stream { upstream u { server 127.0.0.1:9002; } proxy_next_upstream_tries 2; server { listen 9000; proxy_pass u; proxy_next_upstream off; proxy_next_upstream_timeout 3s; } server { listen 9001; proxy_pass u; } }").unwrap();
+        let next = |i: usize| (c.stream[i].next_upstream, c.stream[i].next_upstream_tries, c.stream[i].next_upstream_timeout);
+        assert_eq!((next(0), next(1)), ((false, 2, Duration::from_secs(3)), (true, 2, Duration::ZERO)));
+        assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream_tries x; } }").unwrap_err().starts_with("invalid number"));
+        assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream error; } }").unwrap_err().starts_with("invalid value \"error\""));
     }
 
     #[test]

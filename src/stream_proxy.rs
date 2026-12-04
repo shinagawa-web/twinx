@@ -113,11 +113,14 @@ pub struct Server {
     pub pass_var: Option<Vec<Piece>>,
     pub groups: Arc<Vec<Arc<Group>>>,
     pub half_close: bool,
+    pub next_upstream: bool,
+    pub next_upstream_tries: usize,
+    pub next_upstream_timeout: Duration,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO }
     }
 }
 
@@ -520,7 +523,9 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         }
     };
     let mut tried = Vec::new();
+    let first = Instant::now();
     loop {
+        if !tried.is_empty() && (!server.next_upstream || tried.len() == server.next_upstream_tries || (!server.next_upstream_timeout.is_zero() && first.elapsed() >= server.next_upstream_timeout)) { return None }
         let addr = match &group {
             Some(group) => match group.pick(&tried) {
                 Some(i) => { tried.push(i); group.peers[i].addr }
@@ -687,6 +692,24 @@ mod tests {
             assert_eq!(session.upstream.borrow().addr, Some(backends[1].local_addr().unwrap()));
             let server = Server { pass_var: Some(vec![Piece::Text("localhost:1".into())]), ..Server::default() };
             assert!(connect(&server, &session).await.is_none());
+        });
+    }
+
+    #[test]
+    fn the_next_upstream_is_tried_only_when_on_and_within_the_tries_and_the_timeout() {
+        crate::stream::block_on(async {
+            let closed = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = |addr, backup| Peer { addr, weight: 1, down: false, backup };
+            let group = Arc::new(Group::new("u".into(), vec![peer(closed(), false), peer(closed(), false), peer(live.local_addr().unwrap(), true)]));
+            let maps = Maps::default();
+            let session = session(&maps);
+            let server = |next_upstream, next_upstream_tries, next_upstream_timeout| Server { group: Some(group.clone()), next_upstream, next_upstream_tries, next_upstream_timeout, ..Server::default() };
+            assert!(connect(&server(true, 0, Duration::ZERO), &session).await.is_some());
+            assert!(connect(&server(true, 3, Duration::ZERO), &session).await.is_some());
+            assert!(connect(&server(false, 0, Duration::ZERO), &session).await.is_none());
+            assert!(connect(&server(true, 2, Duration::ZERO), &session).await.is_none());
+            assert!(connect(&server(true, 0, Duration::from_nanos(1)), &session).await.is_none());
         });
     }
 
