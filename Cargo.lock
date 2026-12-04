@@ -1330,6 +1330,7 @@ name = "twinx"
 version = "0.8.0"
 dependencies = [
  "chrono",
+ "crc32fast",
  "flate2",
  "libc",
  "md-5 0.10.6",
