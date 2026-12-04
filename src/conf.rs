@@ -65,6 +65,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("return", SSRV, 1, 1, false),
     ("pass", SSRV, 1, 1, false),
     ("proxy_bind", SSM, 1, 2, false),
+    ("proxy_half_close", SSM, 1, 1, false),
     ("server_name", SSRV, 1, usize::MAX, false),
     ("ssl_preread", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
@@ -1791,6 +1792,7 @@ impl Builder<'_> {
                     }
                 }
                 "ssl_preread" => s.preread = flag(d).map_err(at)?,
+                "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
                 "proxy_bind" => {
                     if d.args.len() == 1 && d.args[0] == "off" { s.bind = None; continue }
                     if let Some(a) = d.args.get(1).filter(|a| *a != "transparent") { return Err(at(format!("invalid parameter \"{a}\""))) }
