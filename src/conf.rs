@@ -1818,7 +1818,25 @@ impl Builder<'_> {
             if self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
             let inner = d.block.as_deref().unwrap_or_default();
             let mut peers = Vec::new();
+            let mut balance = crate::stream_proxy::Balance::RoundRobin;
+            let mut hashed = false;
             for e in inner {
+                if e.name == "hash" {
+                    if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"hash\" directive in {}", e.at)) }
+                    let consistent = match e.args.get(1).map(String::as_str) {
+                        None => false,
+                        Some("consistent") => true,
+                        Some(a) => return Err(format!("invalid parameter \"{a}\" in {}", e.at)),
+                    };
+                    let key = match crate::stream_proxy::template_with(&e.args[0], &self.stream_maps) {
+                        Ok(key) => key,
+                        Err(n) => { stream_unimplemented(&e.at, format!("the value of ${n} is not known: twinx does not provide it"))?; Vec::new() }
+                    };
+                    balance = if consistent { crate::stream_proxy::Balance::Consistent(key, Vec::new()) } else { crate::stream_proxy::Balance::Hash(key) };
+                    hashed = true;
+                    continue
+                }
+                if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
                 if e.name != "server" {
                     check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream))?;
                     stream_unimplemented(&e.at, not_implemented(&e.name))?;
@@ -1832,7 +1850,10 @@ impl Builder<'_> {
                 }
             }
             if peers.is_empty() && !crate::config::analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.at)) }
-            self.stream_groups.push(Arc::new(crate::stream_proxy::Group::new(d.args[0].clone(), peers)));
+            if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&peers) }
+            let mut group = crate::stream_proxy::Group::new(d.args[0].clone(), peers);
+            group.balance = balance;
+            self.stream_groups.push(Arc::new(group));
         }
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
@@ -4364,7 +4385,7 @@ fn stream_access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 fn stream_peer(args: &[String]) -> Result<Result<crate::stream_proxy::Peer, String>, String> {
-    let mut peer = crate::stream_proxy::Peer { addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) };
+    let mut peer = crate::stream_proxy::Peer { name: args[0].clone(), addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) };
     for a in &args[1..] {
         let (name, value) = a.split_once('=').unwrap_or((a, ""));
         let number = || value.parse::<u64>().map_err(|_| format!("invalid parameter \"{a}\""));
@@ -6483,6 +6504,11 @@ mod tests {
         assert_eq!(err("stream { upstream u { server 127.0.0.1:1; } upstream U { server 127.0.0.1:1; } }"), "duplicate upstream \"U\" in t.conf:1");
         assert_eq!(err("stream { upstream u { server 127.0.0.1:1 resolve; } }"), "the \"resolve\" parameter of \"server\" is not implemented by twinx in t.conf:1");
         assert_eq!(err("stream { upstream u { proxy_timeout 1s; } }"), "\"proxy_timeout\" directive is not allowed here in t.conf:1");
+        let c = build_text("stream { upstream u { hash $remote_addr consistent; server 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
+        assert!(matches!(c.stream[0].group.as_ref().unwrap().balance, crate::stream_proxy::Balance::Consistent(_, ref p) if p.len() == 160));
+        assert_eq!(err("stream { upstream u { hash $remote_addr ketama; server 127.0.0.1:1; } }"), "invalid parameter \"ketama\" in t.conf:1");
+        assert_eq!(err("stream { upstream u { hash; server 127.0.0.1:1; } }"), "invalid number of arguments in \"hash\" directive in t.conf:1");
+        assert_eq!(err("stream { upstream u { hash $remote_addr; server 127.0.0.1:1 backup; } }"), "balancing method does not support parameter \"backup\" in t.conf:1");
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub struct AccessLog {
 
 #[derive(Debug, Clone)]
 pub struct Peer {
+    pub name: String,
     pub addr: SocketAddr,
     pub weight: u64,
     pub down: bool,
@@ -58,12 +59,60 @@ pub struct Peer {
     pub fail_timeout: Duration,
 }
 
+#[derive(Debug, Default)]
+pub enum Balance {
+    #[default]
+    RoundRobin,
+    Hash(Vec<Piece>),
+    Consistent(Vec<Piece>, Vec<(u32, usize)>),
+}
+
 #[derive(Debug)]
 pub struct Group {
     pub name: String,
     pub peers: Vec<Peer>,
+    pub balance: Balance,
     current: std::sync::Mutex<Vec<i64>>,
     failed: std::sync::Mutex<Vec<Failed>>,
+}
+
+#[derive(Debug)]
+pub struct Hashing {
+    key: Vec<u8>,
+    hash: u64,
+    rehash: u64,
+    tries: u32,
+}
+
+pub fn points(peers: &[Peer]) -> Vec<(u32, usize)> {
+    let mut points = Vec::new();
+    for (i, p) in peers.iter().enumerate().filter(|(_, p)| !p.backup) {
+        let name = p.name.as_bytes();
+        let (host, port) = match name.get(..5).filter(|s| s.eq_ignore_ascii_case(b"unix:")) {
+            Some(_) => (&name[5..], &b""[..]),
+            None => {
+                let digits = name.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+                match name.len().checked_sub(digits + 1).filter(|&colon| name[colon] == b':') {
+                    Some(colon) => (&name[..colon], &name[colon + 1..]),
+                    None => (name, &b""[..]),
+                }
+            }
+        };
+        let mut base = crc32fast::Hasher::new();
+        base.update(host);
+        base.update(&[0]);
+        base.update(port);
+        let mut prev = 0u32;
+        for _ in 0..p.weight.saturating_mul(160) {
+            let mut h = base.clone();
+            h.update(&prev.to_ne_bytes());
+            prev = h.finalize();
+            points.push((prev, i));
+        }
+    }
+    points.sort_by_key(|p| p.0);
+    points.dedup_by_key(|p| p.0);
+    points
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -77,7 +126,57 @@ impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
-        Group { name, peers, current, failed }
+        Group { name, peers, balance: Balance::RoundRobin, current, failed }
+    }
+
+    pub fn key(&self) -> Option<&[Piece]> {
+        match &self.balance { Balance::RoundRobin => None, Balance::Hash(k) | Balance::Consistent(k, _) => Some(k) }
+    }
+
+    pub fn hashing(&self, key: Vec<u8>) -> Hashing {
+        let hash = match &self.balance { Balance::Consistent(_, points) => points.partition_point(|p| p.0 < crc32fast::hash(&key)) as u64, _ => 0 };
+        Hashing { key, hash, rehash: 0, tries: 0 }
+    }
+
+    fn pick_hashed(&self, tried: &[usize], h: &mut Hashing) -> Option<usize> {
+        let primary: Vec<usize> = (0..self.peers.len()).filter(|&i| !self.peers[i].backup).collect();
+        let total: u64 = primary.iter().map(|&i| self.peers[i].weight).sum();
+        if h.tries > 20 || primary.len() < 2 || h.key.is_empty() || total == 0 { return self.pick(tried) }
+        let now = Instant::now();
+        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let usable = |i: usize, f: &Failed| { let p = &self.peers[i]; !tried.contains(&i) && !p.down && !(p.max_fails > 0 && f.fails >= p.max_fails && f.checked.is_some_and(|c| now - c <= p.fail_timeout)) };
+        let best = loop {
+            match &self.balance {
+                Balance::Consistent(_, points) if !points.is_empty() => {
+                    let name = &self.peers[points[(h.hash % points.len() as u64) as usize].1].name;
+                    let live: Vec<usize> = primary.iter().copied().filter(|&i| self.peers[i].name == *name && usable(i, &failed[i])).collect();
+                    if !live.is_empty() {
+                        let mut current = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let weight = |i: usize| i64::try_from(self.peers[i].weight).unwrap_or(i64::MAX);
+                        live.iter().for_each(|&i| current[i] += weight(i));
+                        let best = *live.iter().rev().max_by_key(|&&i| current[i])?;
+                        current[best] -= live.iter().map(|&i| weight(i)).sum::<i64>();
+                        break best
+                    }
+                    h.hash = h.hash.wrapping_add(1);
+                }
+                _ => {
+                    let mut crc = crc32fast::Hasher::new();
+                    if h.rehash > 0 { crc.update(h.rehash.to_string().as_bytes()) }
+                    crc.update(&h.key);
+                    h.hash = h.hash.wrapping_add(u64::from((crc.finalize() >> 16) & 0x7fff));
+                    h.rehash += 1;
+                    let mut w = h.hash % total;
+                    let p = *primary.iter().find(|&&i| { let found = w < self.peers[i].weight; if !found { w -= self.peers[i].weight } found })?;
+                    if usable(p, &failed[p]) { break p }
+                }
+            }
+            h.tries += 1;
+            if h.tries > 20 { drop(failed); return self.pick(tried) }
+        };
+        let f = &mut failed[best];
+        if f.checked.is_none_or(|c| now - c > self.peers[best].fail_timeout) { f.checked = Some(now) }
+        Some(best)
     }
 
     fn pick(&self, tried: &[usize]) -> Option<usize> {
@@ -783,12 +882,13 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             }
         }
     };
+    let mut hashing = group.as_ref().and_then(|g| Some(g.hashing(session.eval(g.key()?, &crate::vars::Now::default()))));
     let mut tried = Vec::new();
     let first = Instant::now();
     loop {
         if !tried.is_empty() && (!server.next_upstream || tried.len() == server.next_upstream_tries || (!server.next_upstream_timeout.is_zero() && first.elapsed() >= server.next_upstream_timeout)) { return None }
         let addr = match &group {
-            Some(group) => match group.pick(&tried) {
+            Some(group) => match hashing.as_mut().map_or_else(|| group.pick(&tried), |h| group.pick_hashed(&tried, h)) {
                 Some(i) => { tried.push(i); *session.picked.borrow_mut() = Some((group.clone(), i)); group.peers[i].addr }
                 None => {
                     if tried.is_empty() {
@@ -1094,7 +1194,7 @@ mod tests {
     fn a_proxy_pass_with_variables_names_a_group_or_an_address() {
         crate::stream::block_on(async {
             let backends = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
-            let peers = backends.iter().map(|b| Peer { addr: b.local_addr().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) }).collect();
+            let peers = backends.iter().map(|b| Peer { name: String::new(), addr: b.local_addr().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) }).collect();
             let groups = Arc::new(vec![Arc::new(Group::new("Twins".into(), peers))]);
             let maps = Maps::default();
             let mut session = session(&maps);
@@ -1117,7 +1217,7 @@ mod tests {
         crate::stream::block_on(async {
             let closed = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
             let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let peer = |addr, backup| Peer { addr, weight: 1, down: false, backup, max_fails: 0, fail_timeout: Duration::from_secs(10) };
+            let peer = |addr, backup| Peer { name: String::new(), addr, weight: 1, down: false, backup, max_fails: 0, fail_timeout: Duration::from_secs(10) };
             let group = Arc::new(Group::new("u".into(), vec![peer(closed(), false), peer(closed(), false), peer(live.local_addr().unwrap(), true)]));
             let maps = Maps::default();
             let session = session(&maps);
@@ -1434,6 +1534,30 @@ mod tests {
     }
 
     #[test]
+    fn a_hash_key_picks_one_peer_and_rehashes_past_a_tried_or_down_one() {
+        let peer = |port: u16, down| Peer { name: format!("127.0.0.1:{port}"), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) };
+        let group = |peers, consistent| {
+            let mut g = Group::new("h".into(), peers);
+            g.balance = if consistent { Balance::Consistent(Vec::new(), points(&g.peers)) } else { Balance::Hash(Vec::new()) };
+            g
+        };
+        let pick = |g: &Group, key: &str, tried: &[usize]| g.pick_hashed(tried, &mut g.hashing(key.into()));
+        let g = group(vec![peer(1, false), peer(2, false)], false);
+        assert_eq!([(); 3].map(|_| pick(&g, "127.0.0.1", &[])), [Some(1); 3]);
+        assert_eq!(pick(&g, "127.0.0.1", &[1]), Some(0));
+        assert_eq!(pick(&g, "", &[]), Some(0));
+        let g = group(vec![peer(1, false), peer(2, true)], false);
+        assert!(["a", "b", "c", "d"].iter().all(|k| pick(&g, k, &[]) == Some(0)));
+        let g = group(vec![peer(1, false), peer(2, false)], true);
+        let Balance::Consistent(_, points) = &g.balance else { unreachable!() };
+        assert_eq!(points.len(), 320);
+        assert!(points.windows(2).all(|w| w[0].0 < w[1].0));
+        let first = pick(&g, "127.0.0.1", &[]).unwrap();
+        assert_eq!([(); 3].map(|_| pick(&g, "127.0.0.1", &[])), [Some(first); 3]);
+        assert_eq!(pick(&g, "127.0.0.1", &[first]), Some(1 - first));
+    }
+
+    #[test]
     fn a_paced_direction_reads_its_rate_each_second() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
@@ -1450,7 +1574,7 @@ mod tests {
 
     #[test]
     fn peers_are_picked_by_weight_and_backups_only_when_no_primary_is_left() {
-        let peer = |port: u16, weight, down, backup| Peer { addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down, backup, max_fails: 1, fail_timeout: Duration::from_secs(10) };
+        let peer = |port: u16, weight, down, backup| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight, down, backup, max_fails: 1, fail_timeout: Duration::from_secs(10) };
         let g = Group::new("u".into(), vec![peer(1, 2, false, false), peer(2, 1, false, false), peer(3, 5, true, false), peer(4, 1, false, true)]);
         let picks: Vec<usize> = (0..6).map(|_| g.pick(&[]).unwrap()).collect();
         assert_eq!(picks, [0, 1, 0, 0, 1, 0]);
@@ -1461,7 +1585,7 @@ mod tests {
 
     #[test]
     fn a_failed_peer_rests_for_fail_timeout_after_max_fails() {
-        let peer = |port: u16, max_fails, secs| Peer { addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down: false, backup: false, max_fails, fail_timeout: Duration::from_secs(secs) };
+        let peer = |port: u16, max_fails, secs| Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 1, down: false, backup: false, max_fails, fail_timeout: Duration::from_secs(secs) };
         let g = Group::new("u".into(), vec![peer(1, 1, 10), peer(2, 2, 10)]);
         assert_eq!(g.pick(&[]), Some(0));
         g.free(0, true);
