@@ -1647,6 +1647,10 @@ impl Builder<'_> {
         let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
         let geo_names = geos.iter().filter_map(|d| d.args.last()?.strip_prefix('$'));
         self.stream_maps = maps.iter().filter_map(|d| d.args.get(1)?.strip_prefix('$')).chain(geo_names).map(str::to_ascii_lowercase).collect();
+        for e in maps.iter().flat_map(|d| d.block.iter().flatten()) {
+            if let Some(r) = e.name.strip_prefix('~') { named_captures(r, &mut self.stream_maps) }
+        }
+        self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
         let mut parsed = crate::stream_proxy::Maps::default();
         for d in geos {
             let (name, geo) = crate::geo::parse(&d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true)?;
