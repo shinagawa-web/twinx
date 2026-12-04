@@ -1205,7 +1205,9 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
     Ok(Some(hello))
 }
 
-pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<(Arc<ServerConfig>, T)>) -> Option<(Stream, T)> {
+const UNRECOGNIZED_NAME: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70];
+
+pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T)> {
     let handshake = async {
         let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
         let accepted = loop {
@@ -1215,7 +1217,10 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
             while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
             if let Some(accepted) = acceptor.accept().ok()? { break accepted }
         };
-        let (config, chosen) = choose(accepted.client_hello().server_name())?;
+        let Some((config, chosen)) = choose(accepted.client_hello().server_name())? else {
+            let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
+            return None
+        };
         let stream = tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream(config).await.ok()?;
         Some((Stream::Server(Box::new(stream)), chosen))
     };
@@ -1239,7 +1244,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     let chosen = sent.as_deref().map(|n| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase());
     let name = hello.server_name().map(str::to_string).or_else(|| chosen.clone()).unwrap_or_default();
     let server = crate::http::server(config, listen, chosen.as_deref().or(hello.server_name())).0;
-    if server.level.ssl_reject_handshake { let _ = tcp.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70]).await; return None }
+    if server.level.ssl_reject_handshake { let _ = tcp.write_all(&UNRECOGNIZED_NAME).await; return None }
     let tls = server.tls.as_ref().or(crate::http::default_server(config, listen).tls.as_ref())?;
     let ciphers = hello.cipher_suites().iter().map(|c| cipher(u16::from(*c))).collect::<Vec<_>>().join(":");
     let curves = hello.named_groups().unwrap_or_default().iter().map(|g| curve(u16::from(*g))).collect::<Vec<_>>().join(":");
@@ -2060,6 +2065,21 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let refused = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("virtual2")), Duration::from_secs(5), &tls).await.err().unwrap();
             assert!(format!("{refused:?}").contains("UnrecognisedName"), "{refused:?}");
             assert_eq!(accepted.await.unwrap(), [Some("virtual1".to_string()), None]);
+        });
+    }
+
+    #[test]
+    fn a_chosen_server_may_reject_the_handshake() {
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let accepted = tokio::task::spawn_local(async move {
+                let tcp = l.accept().await.unwrap().0;
+                accept_choosing(tcp, Duration::from_secs(5), |name| { assert_eq!(name, Some("virtual")); Some(None::<(Arc<ServerConfig>, ())>) }).await.is_none()
+            });
+            let tls = client((false, true, [true, true]), None, None).unwrap();
+            let refused = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("virtual")), Duration::from_secs(5), &tls).await.err().unwrap();
+            assert!(format!("{refused:?}").contains("UnrecognisedName"), "{refused:?}");
+            assert!(accepted.await.unwrap());
         });
     }
 
