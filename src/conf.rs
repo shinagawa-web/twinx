@@ -390,6 +390,12 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("http2_max_requests", HTTP | SRV, 1, 1, false),
     ("aio", HSL, 1, 1, false),
     ("aio_write", HSL, 1, 1, false),
+    ("directio", HSL, 1, 1, false),
+    ("directio_alignment", HSL, 1, 1, false),
+    ("read_ahead", HSL, 1, 1, false),
+    ("open_file_cache_events", HSL, 1, 1, false),
+    ("send_lowat", HSL, 1, 1, false),
+    ("request_pool_size", HTTP | SRV, 1, 1, false),
     ("open_file_cache", HSL, 1, 2, false),
     ("open_file_cache_valid", HSL, 1, 1, false),
     ("open_file_cache_min_uses", HSL, 1, 1, false),
@@ -1113,7 +1119,7 @@ struct Builder<'a> {
     limit_zones: Vec<Arc<crate::limit::Zone>>,
     conn_zones: Vec<Arc<crate::limit::ConnZone>>,
     ignored: Vec<String>,
-    /// nginx's warnings for obsolete directives, in the order they are read.
+    /// nginx's warnings for obsolete or unsupported directives, in the order they are read.
     obsolete: Vec<String>,
     stream_formats: HashMap<String, Arc<crate::stream_proxy::Format>>,
     stream_maps: Vec<String>,
@@ -2802,7 +2808,8 @@ impl Builder<'_> {
                 "large_client_header_buffers" | "connection_pool_size" | "client_header_buffer_size" => {
                     let number = d.args.len() == 1 || d.args[0].parse::<u64>().is_ok_and(|n| n > 0);
                     let bytes = size(d.args.last().unwrap()).ok().filter(|_| number);
-                    let bytes = bytes.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))? as usize;
+                    let bytes = bytes.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
+                    let bytes = pool_size(&d.name, bytes).map_err(at)? as usize;
                     match d.name.as_str() {
                         "large_client_header_buffers" => level.large_header_buffers = (d.args[0].parse().unwrap_or(0), bytes),
                         "client_header_buffer_size" => level.header_buffer = bytes,
@@ -3045,7 +3052,14 @@ impl Builder<'_> {
                 }
                 // Only checked: they tune how nginx closes timed-out connections and reads or writes
                 // files, not what a client gets.
-                "reset_timedout_connection" | "aio_write" => { flag(d).map_err(at)?; }
+                "reset_timedout_connection" | "aio_write" | "open_file_cache_events" => { flag(d).map_err(at)?; }
+                "directio" if d.args[0] == "off" => {}
+                "directio" | "directio_alignment" => { offset(&d.args[0]).map_err(|_| invalid())?; }
+                "read_ahead" | "request_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
+                "send_lowat" => {
+                    size(&d.args[0]).map_err(|_| invalid())?;
+                    self.obsolete.push(format!("\"send_lowat\" is not supported, ignored in {}", d.at));
+                }
                 // Only checked: it decides whether nginx warns in its error log of a variable used
                 // before it is set, which twinx never does; the response is the same.
                 "uninitialized_variable_warn" => { flag(d).map_err(at)?; }
@@ -4270,6 +4284,14 @@ fn so_keepalive(value: &str) -> bool {
 
 pub fn size(s: &str) -> Result<u64, String> {
     scaled(s, &[("", 1), ("k", 1 << 10), ("K", 1 << 10), ("m", 1 << 20), ("M", 1 << 20)])
+}
+
+fn pool_size(name: &str, n: u64) -> Result<u64, String> {
+    match name {
+        "request_pool_size" | "connection_pool_size" if n < 112 => Err("the pool size must be no less than 112".into()),
+        "request_pool_size" | "connection_pool_size" if n % 16 != 0 => Err("the pool size must be a multiple of 16".into()),
+        _ => Ok(n),
+    }
 }
 
 fn offset(s: &str) -> Result<u64, String> {
@@ -5563,6 +5585,27 @@ mod tests {
     }
 
     #[test]
+    fn file_reading_directives() {
+        let c = build_text("events { } http { request_pool_size 4k; server { request_pool_size 112; location / { directio 4k; directio_alignment 512; read_ahead 1m; open_file_cache_events on; } location /o { directio off; read_ahead 0;\nsend_lowat 1k; } } }").unwrap();
+        assert_eq!(c.warnings, ["\"send_lowat\" is not supported, ignored in t.conf:2"]);
+        for (conf, err) in [
+            ("directio x;", "\"directio\" directive invalid value"),
+            ("directio 4k; directio off;", "\"directio\" directive is duplicate"),
+            ("directio_alignment 1x;", "\"directio_alignment\" directive invalid value"),
+            ("read_ahead 2g;", "\"read_ahead\" directive invalid value"),
+            ("open_file_cache_events maybe;", "invalid value \"maybe\" in \"open_file_cache_events\" directive, it must be \"on\" or \"off\""),
+            ("send_lowat x;", "\"send_lowat\" directive invalid value"),
+            ("request_pool_size 100;", "the pool size must be no less than 112"),
+            ("request_pool_size 120;", "the pool size must be a multiple of 16"),
+            ("connection_pool_size 96;", "the pool size must be no less than 112"),
+            ("connection_pool_size 130;", "the pool size must be a multiple of 16"),
+            ("server { location / { request_pool_size 1k; } }", "\"request_pool_size\" directive is not allowed here"),
+        ] {
+            assert_eq!(build_text(&format!("events {{ }} http {{ {conf} }}")).unwrap_err(), format!("{err} in t.conf:1"), "{conf}");
+        }
+    }
+
+    #[test]
     fn proxy_bind_values() {
         assert!(build_text("http { proxy_bind 127.0.0.2; server { location / { proxy_bind off; } location /v { proxy_bind $arg_b transparent; } } }").is_ok());
         assert_eq!(build_text("http { proxy_bind localhost; }").unwrap_err(), "invalid address \"localhost\" in t.conf:1");
@@ -6019,7 +6062,7 @@ mod tests {
 
     #[test]
     fn analysis_reads_the_variable_each_skipped_directive_defines() {
-        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "read_ahead 0;"];
+        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "types_hash_bucket_size 0;"];
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
         assert_eq!(vars, [None, None, None, None, Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
@@ -6027,14 +6070,14 @@ mod tests {
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nread_ahead 0;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\ntypes_hash_bucket_size 0;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: unknown directive \"perl_set\"",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
-            "t.conf:6: \"read_ahead\" directive is not implemented by twinx",
+            "t.conf:6: \"types_hash_bucket_size\" directive is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
@@ -6045,7 +6088,7 @@ mod tests {
         assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
-        assert_eq!(build_text("http { server { location / { read_ahead 0; } } }").unwrap_err(), not_implemented("read_ahead"));
+        assert_eq!(build_text("http { server { location / { types_hash_bucket_size 0; } } }").unwrap_err(), not_implemented("types_hash_bucket_size"));
         assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
         assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
         assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
@@ -6087,7 +6130,7 @@ mod tests {
         // nginx's own checks still come first.
         assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
         // Others nginx has stay not implemented.
-        assert_eq!(build_text("http { read_ahead 0; }").unwrap_err(), "\"read_ahead\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("http { types_hash_bucket_size 0; }").unwrap_err(), "\"types_hash_bucket_size\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -6240,23 +6283,23 @@ mod tests {
     fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
         // As nginx 1.30.6 refuses each.
         let refused = |text: &str| analyzed(text).0.unwrap_err();
-        assert_eq!(refused("read_ahead 0;\nevents { }"), "\"read_ahead\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("types_hash_bucket_size 0;\nevents { }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"), "\"map\" directive is not allowed here in t.conf:5");
-        assert_eq!(refused("events { read_ahead 0; }"), "\"read_ahead\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { if ($uri) { read_ahead 0; } } }"), "\"read_ahead\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { if ($uri) { read_ahead 0; } } } }"), "\"read_ahead\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { limit_except GET { read_ahead 0; } } } }"), "\"read_ahead\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; read_ahead 0; } }"), "\"read_ahead\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { types_hash_bucket_size 0; }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { if ($uri) { types_hash_bucket_size 0; } } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { if ($uri) { types_hash_bucket_size 0; } } } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { limit_except GET { types_hash_bucket_size 0; } } } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; types_hash_bucket_size 0; } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
         // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_value_length 256;\nserver {\nlocation / {\nread_ahead 0;\n}\n}\n}");
+        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nssi_value_length 256;\nserver {\nlocation / {\ntypes_hash_bucket_size 0;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"read_ahead\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:4: \"ssi_value_length\" directive is not implemented by twinx", "t.conf:7: \"types_hash_bucket_size\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_socket_keepalive on; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:1: \"proxy_socket_keepalive\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
-        assert_eq!(build_text("read_ahead 0;").unwrap_err(), "\"read_ahead\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("types_hash_bucket_size 0;").unwrap_err(), "\"types_hash_bucket_size\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -6265,11 +6308,11 @@ mod tests {
         let refused = |text: &str| analyzed(text).0.unwrap_err();
         let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
         let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
-        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nread_ahead 0;\n}\n}"), not_allowed("read_ahead", 5));
-        assert_eq!(refused("events { }\nstream {\nread_ahead 0;\n}"), not_allowed("read_ahead", 3));
+        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\ntypes_hash_bucket_size 0;\n}\n}"), not_allowed("types_hash_bucket_size", 5));
+        assert_eq!(refused("events { }\nstream {\ntypes_hash_bucket_size 0;\n}"), not_allowed("types_hash_bucket_size", 3));
         assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"), invalid("proxy_timeout", 5));
         assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
-        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nread_ahead 0;\n}\n}"), not_allowed("read_ahead", 5));
+        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\ntypes_hash_bucket_size 0;\n}\n}"), not_allowed("types_hash_bucket_size", 5));
         assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
@@ -6429,7 +6472,7 @@ mod tests {
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl; proxy_pass 127.0.0.1:1; } }"), "\"ssl\" parameter is incompatible with \"udp\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $ssl_curve; } }"), "the value of $ssl_curve is not known: twinx does not provide it in t.conf:1");
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; read_ahead 0; } }"), "\"read_ahead\" directive is not allowed here in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; types_hash_bucket_size 0; } }"), "\"types_hash_bucket_size\" directive is not allowed here in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
     }
 
