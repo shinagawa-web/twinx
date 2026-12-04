@@ -37,6 +37,7 @@ pub struct Shared {
     pub referers: std::sync::Mutex<Option<std::sync::Arc<crate::referer::Referers>>>,
     pub secure_link: std::sync::Mutex<Option<std::sync::Arc<crate::secure_link::SecureLink>>>,
     pub secure_link_expires: std::sync::Mutex<Option<Vec<u8>>>,
+    pub slice_range: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -353,6 +354,7 @@ pub enum Var {
     InvalidReferer,
     SecureLink,
     SecureLinkExpires,
+    SliceRange,
     FastcgiScriptName,
     FastcgiPathInfo,
     RealpathRoot,
@@ -420,7 +422,7 @@ impl Var {
             ("ssl_client_raw_cert", Var::SslClient("raw_cert")), ("ssl_client_cert", Var::SslClient("cert")), ("ssl_client_escaped_cert", Var::SslClient("escaped_cert")),
             ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
             ("document_root", Var::DocumentRoot), ("fastcgi_script_name", Var::FastcgiScriptName), ("fastcgi_path_info", Var::FastcgiPathInfo), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
-            ("request_id", Var::RequestId), ("invalid_referer", Var::InvalidReferer), ("secure_link", Var::SecureLink), ("secure_link_expires", Var::SecureLinkExpires), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
+            ("request_id", Var::RequestId), ("invalid_referer", Var::InvalidReferer), ("secure_link", Var::SecureLink), ("secure_link_expires", Var::SecureLinkExpires), ("slice_range", Var::SliceRange), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
             ("connections_active", Var::Stat(crate::shm::Stat::Active)), ("connections_reading", Var::Stat(crate::shm::Stat::Reading)),
             ("connections_writing", Var::Stat(crate::shm::Stat::Writing)), ("connections_waiting", Var::Stat(crate::shm::Stat::Waiting)),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
@@ -509,6 +511,7 @@ impl Var {
             }
             Var::SecureLink => { let link = r.shared.secure_link.lock().unwrap().clone(); return link?.value(r, s) }
             Var::SecureLinkExpires => return r.shared.secure_link_expires.lock().unwrap().clone(),
+            Var::SliceRange => r.shared.slice_range.lock().unwrap().clone()?,
             Var::IsArgs => (if Var::Args.value(r, s, now).is_some_and(|a| !a.is_empty()) { "?" } else { "" }).to_string(),
             Var::NginxVersion => env!("CARGO_PKG_VERSION").to_string(),
             Var::Hostname => hostname().to_string(),

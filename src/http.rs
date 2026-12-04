@@ -1688,14 +1688,119 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
 }
 
 async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
+    if level.slice > 0 && (level.proxy.is_some() || level.fastcgi.is_some()) { return Box::pin(sliced(level, r, prefix)).await }
+    handled(level, r, prefix, client, otherwise).await
+}
+
+async fn handled(level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>, otherwise: impl FnOnce() -> Response) -> Response {
     match (&level.proxy, &level.fastcgi, &level.memcached) {
         (Some(p), ..) => Box::pin(proxy(p, &grpc_level(level, r), r, prefix, client)).await,
-        (None, Some(f), _) => Box::pin(fastcgi(f, level, r, client)).await,
+        (None, Some(f), _) => {
+            let mut resp = Box::pin(fastcgi(f, level, r, client)).await;
+            if level.fastcgi_force_ranges && !resp.ranges {
+                if resp.status == 200 && header(r, "range").is_some() { finish(&mut resp, (level, r)).await; }
+                allow_ranges(&mut resp, true, true);
+            }
+            resp
+        }
         (None, None, Some(m)) => Box::pin(memcached(m, level, r)).await,
         _ if level.stub_status => stub_status(r),
         _ if level.empty_gif => empty_gif(r),
         _ => otherwise(),
     }
+}
+
+async fn slice_at(level: &Level, r: &Request, prefix: &str, start: u64) -> Response {
+    *r.shared.slice_range.lock().unwrap() = Some(format!("bytes={start}-{}", start + level.slice - 1));
+    let mut resp = Box::pin(handled(level, r, prefix, None, || special(404))).await;
+    finish(&mut resp, (level, r)).await;
+    load(r, level, &mut resp);
+    resp
+}
+
+fn slice_start(r: &Request) -> u64 {
+    if header(r, "if-range").is_some() { return 0 }
+    let Some(spec) = header(r, "range").filter(|v| v.len() > 6 && v.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes="))).map(|v| &v[6..]) else { return 0 };
+    let spec = spec.trim_start_matches(' ');
+    if spec.contains(',') || spec.starts_with('-') { return 0 }
+    let digits = &spec[..spec.bytes().position(|c| !c.is_ascii_digit()).unwrap_or(spec.len())];
+    digits.parse::<i64>().map_or(0, |n| n as u64)
+}
+
+fn content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let mut p = value.strip_prefix("bytes ")?.as_bytes();
+    let spaces = |p: &mut &[u8]| while p.first() == Some(&b' ') { *p = &p[1..] };
+    let number = |p: &mut &[u8]| {
+        let n = p.iter().position(|c| !c.is_ascii_digit()).unwrap_or(p.len());
+        let value = std::str::from_utf8(&p[..n]).ok().filter(|_| n > 0)?.parse::<i64>().ok()? as u64;
+        *p = &p[n..];
+        Some(value)
+    };
+    let sign = |p: &mut &[u8], c: u8| { let ok = p.first() == Some(&c); if ok { *p = &p[1..] } ok };
+    spaces(&mut p);
+    let start = number(&mut p)?;
+    spaces(&mut p);
+    if !sign(&mut p, b'-') { return None }
+    spaces(&mut p);
+    let end = number(&mut p)? + 1;
+    spaces(&mut p);
+    if !sign(&mut p, b'/') { return None }
+    spaces(&mut p);
+    let complete = if sign(&mut p, b'*') { None } else { Some(number(&mut p)?) };
+    spaces(&mut p);
+    p.is_empty().then_some((start, end, complete))
+}
+
+fn slice_checked(level: &Level, r: &Request, resp: &Response, (start, etag): (u64, Option<&str>)) -> Result<(u64, u64), ()> {
+    let fail = |msg: String| { error_log(level, r, &msg); Err(()) };
+    if resp.status != 206 { return fail(format!("unexpected status code {} in slice response", resp.status)) }
+    let sent = |name: &str| resp.headers.iter().find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1.as_str());
+    if etag.is_some_and(|e| sent("etag") != Some(e)) { return fail("etag mismatch in slice response".into()) }
+    let Some((from, end, complete)) = sent("content-range").and_then(content_range) else { return fail("invalid range in slice response".into()) };
+    let Some(complete) = complete else { return fail("no complete length in slice response".into()) };
+    if from != start || end != (start + level.slice).min(complete) { return fail(format!("unexpected range in slice response: {from}-{end}")) }
+    if resp.cut.is_some() { return Err(()) }
+    Ok((end, complete))
+}
+
+async fn sliced(level: &Level, r: &Request, prefix: &str) -> Response {
+    let size = level.slice;
+    let start = size * (slice_start(r) / size);
+    let mut first = slice_at(level, r, prefix, start).await;
+    if first.status != 206 { return first }
+    let etag = first.headers.iter().find(|h| h.0.eq_ignore_ascii_case("etag")).map(|h| h.1.clone());
+    let Ok((mut next, complete)) = slice_checked(level, r, &first, (start, None)) else { return special(444) };
+    first.headers.retain(|h| !h.0.eq_ignore_ascii_case("content-range") && !h.0.eq_ignore_ascii_case("accept-ranges"));
+    (first.status, first.status_line, first.told, first.ranges, first.single_range) = (200, None, None, true, true);
+    not_modified(r, level, &mut first);
+    if first.status != 200 { return first }
+    let probe = Response { status: 200, headers: first.headers.clone(), told: Some(Some(complete as usize)), ranges: true, single_range: true, ..Response::default() };
+    let wanted = match ranges_asked(r, &probe) {
+        Some((_, Ok(Some(ranges)))) if ranges.len() == 1 && level.max_ranges.is_none_or(|m| m > 0) => Some(ranges[0]),
+        Some((_, Err(()))) => return first,
+        _ => None,
+    };
+    let (mut at, mut body) = (start, first.bytes().to_vec());
+    let end = wanted.map_or(complete, |w| w.1);
+    if let Some((from, _)) = wanted.filter(|w| next + size <= w.0) { (next, at) = (size * (from / size), size * (from / size)); body.clear(); }
+    while next < end && r.method != "HEAD" {
+        let mut sub = subrequest_of(r, &r.uri, &r.target);
+        sub.method.clone_from(&r.method);
+        let resp = slice_at(level, &sub, prefix, next).await;
+        let Ok((done, _)) = slice_checked(level, r, &resp, (next, etag.as_deref())) else { return special(444) };
+        body.extend_from_slice(resp.bytes());
+        next = done;
+    }
+    first.cached = None;
+    match wanted {
+        Some((from, to)) if r.method != "HEAD" => {
+            first.body = body.get((from - at) as usize..(to - at) as usize).unwrap_or_default().to_vec();
+            first.headers.push(("Content-Range".into(), format!("bytes {from}-{}/{complete}", to - 1)));
+            (first.status, first.ranges) = (206, false);
+        }
+        _ => first.body = body,
+    }
+    first
 }
 
 fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
@@ -1808,7 +1913,9 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut 
     };
     let zone = match level.fastcgi_cache.as_ref().filter(|_| matches!(r.method.as_str(), "GET" | "HEAD")) { Some(crate::conf::CacheZone::Named(name, zones)) => zones.get(&name.render(r, &Sent::default())), Some(crate::conf::CacheZone::Fixed(z)) => Some(z), None => None };
     let key = zone.map(|z| z.resolve(&level.fastcgi_cache_key.as_ref().map_or_else(String::new, |k| k.render(r, &Sent::default())), &r.headers)).unwrap_or_default();
-    if let Some(e) = zone.and_then(|z| z.get(&key)) { return Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), upstream: e.upstream, fastcgi: true, ..Response::default() } }
+    let hit = zone.and_then(|z| z.get(&key));
+    if zone.is_some() { *r.shared.cache_status.lock().unwrap() = Some(if hit.is_some() { "HIT" } else { "MISS" }); }
+    if let Some(e) = hit { return Response { status: e.status, ctype: e.ctype.map(Into::into), headers: e.headers, cached: Some(e.body), upstream: e.upstream, fastcgi: true, ..Response::default() } }
     let (mut tried, mut tries, mut timed) = (vec![false; up.peers.len()], up.tries(), false);
     let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
     let next = |cond: &str, sent: bool| listed(cond) && !(sent && (streams || matches!(r.method.as_str(), "POST" | "LOCK" | "PATCH") && !listed("non_idempotent")));
@@ -8477,6 +8584,20 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let got: Vec<_> = config.servers[0].locations.iter().map(|l| (unbuffered(&l.level, false), unbuffered(&l.level, true))).collect();
         assert_eq!(got, [(true, true), (true, false), (false, false), (false, false), (false, false), (false, false)]);
+    }
+
+    #[test]
+    fn slices_start_where_a_single_range_starts() {
+        let start = |h: &str| slice_start(&request(&format!("GET / HTTP/1.1\n{h}\n\n")).1);
+        assert_eq!([start("Range: bytes=5-9"), start("Range: BYTES= 7-"), start("Range: bytes=-3"), start("Range: bytes=1-2,4-5")], [5, 7, 0, 0]);
+        assert_eq!([start("Range: bytes=5-9\nIf-Range: \"x\""), start("Range: items=5-9"), start("X: y"), start("Range: bytes=99999999999999999999-")], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn content_ranges_of_slices() {
+        assert_eq!(content_range("bytes 0-1/100"), Some((0, 2, Some(100))));
+        assert_eq!(content_range("bytes  2 - 3 / * "), Some((2, 4, None)));
+        assert!(["bytes", "bytes 0-1", "bytes 0-1/1x", "bytes -1/10", "items 0-1/10", "bytes 0-1/"].iter().all(|v| content_range(v).is_none()));
     }
 
     #[test]
