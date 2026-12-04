@@ -788,9 +788,13 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
 }
 
 impl ServerTls {
-    pub fn with_alpn(mut self, protocol: &[u8]) -> ServerTls {
+    pub fn with_alpn(self, protocol: &[u8]) -> ServerTls {
+        self.with_alpns(vec![protocol.to_vec()])
+    }
+
+    pub fn with_alpns(mut self, protocols: Vec<Vec<u8>>) -> ServerTls {
         let mut config = (*self.config).clone();
-        config.alpn_protocols = vec![protocol.to_vec()];
+        config.alpn_protocols = protocols;
         self.config = Arc::new(config);
         self
     }

@@ -93,6 +93,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_certificate", SSM, 1, 1, false),
     ("ssl_certificate_key", SSM, 1, 1, false),
     ("ssl_password_file", SSM, 1, 1, false),
+    ("ssl_alpn", SSM, 1, usize::MAX, false),
     ("set_real_ip_from", SSM, 1, 1, false),
     ("allow", SSM, 1, 1, false),
     ("deny", SSM, 1, 1, false),
@@ -1784,7 +1785,7 @@ impl Builder<'_> {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).map(|(c, k)| (c.as_path(), k.as_path())).collect();
                 let options = crate::tls::Options { verify: false, sessions: server.sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
-                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), None, &[], options)?));
+                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), None, &[], options)?.with_alpns(server.alpn.clone())));
             }
             servers.push(Arc::new(server));
         }
@@ -1901,6 +1902,10 @@ impl Builder<'_> {
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_certificate_key" => keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
+                "ssl_alpn" => {
+                    if d.args.iter().any(|a| a.len() > 255) { return Err(at("\"ssl_alpn\" directive protocol too long".into())) }
+                    s.alpn = d.args.iter().map(|a| a.as_bytes().to_vec()).collect();
+                }
                 "set" => match crate::stream_proxy::template_with(&d.args[1], &self.stream_maps) {
                     Ok(pieces) => s.sets.push((d.args[0][1..].to_ascii_lowercase(), pieces)),
                     Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
@@ -5984,6 +5989,14 @@ mod tests {
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn stream_ssl_alpn_is_inherited_and_a_protocol_over_255_bytes_is_refused() {
+        let c = build_text("stream { ssl_alpn a b; server { listen 9000; return 1; } server { listen 9001; return $ssl_alpn_protocol; ssl_alpn c; } }").unwrap();
+        assert_eq!((c.stream[0].alpn.clone(), c.stream[1].alpn.clone()), (vec![b"a".to_vec(), b"b".to_vec()], vec![b"c".to_vec()]));
+        let long = "x".repeat(256);
+        assert_eq!(build_text(&format!("stream {{ server {{ listen 9000; return 1; ssl_alpn a {long}; }} }}")).unwrap_err(), "\"ssl_alpn\" directive protocol too long in t.conf:1");
     }
 
     #[test]
