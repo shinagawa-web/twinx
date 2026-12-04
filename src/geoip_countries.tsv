@@ -1,0 +1,256 @@
+--	--	--	N/A	N/A
+AP	AP	AS	Asia/Pacific Region	Asia/Pacific Region
+EU	EU	EU	Europe	Europe
+AD	AND	EU	Andorra	Andorra
+AE	ARE	AS	United Arab Emirates	United Arab Emirates
+AF	AFG	AS	Afghanistan	Afghanistan
+AG	ATG	NA	Antigua and Barbuda	Antigua and Barbuda
+AI	AIA	NA	Anguilla	Anguilla
+AL	ALB	EU	Albania	Albania
+AM	ARM	AS	Armenia	Armenia
+CW	CUW	NA	Curacao	Curaçao
+AO	AGO	AF	Angola	Angola
+AQ	ATA	AN	Antarctica	Antarctica
+AR	ARG	SA	Argentina	Argentina
+AS	ASM	OC	American Samoa	American Samoa
+AT	AUT	EU	Austria	Austria
+AU	AUS	OC	Australia	Australia
+AW	ABW	NA	Aruba	Aruba
+AZ	AZE	AS	Azerbaijan	Azerbaijan
+BA	BIH	EU	Bosnia and Herzegovina	Bosnia and Herzegovina
+BB	BRB	NA	Barbados	Barbados
+BD	BGD	AS	Bangladesh	Bangladesh
+BE	BEL	EU	Belgium	Belgium
+BF	BFA	AF	Burkina Faso	Burkina Faso
+BG	BGR	EU	Bulgaria	Bulgaria
+BH	BHR	AS	Bahrain	Bahrain
+BI	BDI	AF	Burundi	Burundi
+BJ	BEN	AF	Benin	Benin
+BM	BMU	NA	Bermuda	Bermuda
+BN	BRN	AS	Brunei Darussalam	Brunei Darussalam
+BO	BOL	SA	Bolivia	Bolivia
+BR	BRA	SA	Brazil	Brazil
+BS	BHS	NA	Bahamas	Bahamas
+BT	BTN	AS	Bhutan	Bhutan
+BV	BVT	AN	Bouvet Island	Bouvet Island
+BW	BWA	AF	Botswana	Botswana
+BY	BLR	EU	Belarus	Belarus
+BZ	BLZ	NA	Belize	Belize
+CA	CAN	NA	Canada	Canada
+CC	CCK	AS	Cocos (Keeling) Islands	Cocos (Keeling) Islands
+CD	COD	AF	Congo, The Democratic Republic of the	Congo, The Democratic Republic of the
+CF	CAF	AF	Central African Republic	Central African Republic
+CG	COG	AF	Congo	Congo
+CH	CHE	EU	Switzerland	Switzerland
+CI	CIV	AF	Cote D'Ivoire	Cote D'Ivoire
+CK	COK	OC	Cook Islands	Cook Islands
+CL	CHL	SA	Chile	Chile
+CM	CMR	AF	Cameroon	Cameroon
+CN	CHN	AS	China	China
+CO	COL	SA	Colombia	Colombia
+CR	CRI	NA	Costa Rica	Costa Rica
+CU	CUB	NA	Cuba	Cuba
+CV	CPV	AF	Cape Verde	Cape Verde
+CX	CXR	AS	Christmas Island	Christmas Island
+CY	CYP	AS	Cyprus	Cyprus
+CZ	CZE	EU	Czech Republic	Czech Republic
+DE	DEU	EU	Germany	Germany
+DJ	DJI	AF	Djibouti	Djibouti
+DK	DNK	EU	Denmark	Denmark
+DM	DMA	NA	Dominica	Dominica
+DO	DOM	NA	Dominican Republic	Dominican Republic
+DZ	DZA	AF	Algeria	Algeria
+EC	ECU	SA	Ecuador	Ecuador
+EE	EST	EU	Estonia	Estonia
+EG	EGY	AF	Egypt	Egypt
+EH	ESH	AF	Western Sahara	Western Sahara
+ER	ERI	AF	Eritrea	Eritrea
+ES	ESP	EU	Spain	Spain
+ET	ETH	AF	Ethiopia	Ethiopia
+FI	FIN	EU	Finland	Finland
+FJ	FJI	OC	Fiji	Fiji
+FK	FLK	SA	Falkland Islands (Malvinas)	Falkland Islands (Malvinas)
+FM	FSM	OC	Micronesia, Federated States of	Micronesia, Federated States of
+FO	FRO	EU	Faroe Islands	Faroe Islands
+FR	FRA	EU	France	France
+SX	SXM	NA	Sint Maarten (Dutch part)	Sint Maarten (Dutch part)
+GA	GAB	AF	Gabon	Gabon
+GB	GBR	EU	United Kingdom	United Kingdom
+GD	GRD	NA	Grenada	Grenada
+GE	GEO	AS	Georgia	Georgia
+GF	GUF	SA	French Guiana	French Guiana
+GH	GHA	AF	Ghana	Ghana
+GI	GIB	EU	Gibraltar	Gibraltar
+GL	GRL	NA	Greenland	Greenland
+GM	GMB	AF	Gambia	Gambia
+GN	GIN	AF	Guinea	Guinea
+GP	GLP	NA	Guadeloupe	Guadeloupe
+GQ	GNQ	AF	Equatorial Guinea	Equatorial Guinea
+GR	GRC	EU	Greece	Greece
+GS	SGS	AN	South Georgia and the South Sandwich Islands	South Georgia and the South Sandwich Islands
+GT	GTM	NA	Guatemala	Guatemala
+GU	GUM	OC	Guam	Guam
+GW	GNB	AF	Guinea-Bissau	Guinea-Bissau
+GY	GUY	SA	Guyana	Guyana
+HK	HKG	AS	Hong Kong	Hong Kong
+HM	HMD	AN	Heard Island and McDonald Islands	Heard Island and McDonald Islands
+HN	HND	NA	Honduras	Honduras
+HR	HRV	EU	Croatia	Croatia
+HT	HTI	NA	Haiti	Haiti
+HU	HUN	EU	Hungary	Hungary
+ID	IDN	AS	Indonesia	Indonesia
+IE	IRL	EU	Ireland	Ireland
+IL	ISR	AS	Israel	Israel
+IN	IND	AS	India	India
+IO	IOT	AS	British Indian Ocean Territory	British Indian Ocean Territory
+IQ	IRQ	AS	Iraq	Iraq
+IR	IRN	AS	Iran, Islamic Republic of	Iran, Islamic Republic of
+IS	ISL	EU	Iceland	Iceland
+IT	ITA	EU	Italy	Italy
+JM	JAM	NA	Jamaica	Jamaica
+JO	JOR	AS	Jordan	Jordan
+JP	JPN	AS	Japan	Japan
+KE	KEN	AF	Kenya	Kenya
+KG	KGZ	AS	Kyrgyzstan	Kyrgyzstan
+KH	KHM	AS	Cambodia	Cambodia
+KI	KIR	OC	Kiribati	Kiribati
+KM	COM	AF	Comoros	Comoros
+KN	KNA	NA	Saint Kitts and Nevis	Saint Kitts and Nevis
+KP	PRK	AS	Korea, Democratic People's Republic of	Korea, Democratic People's Republic of
+KR	KOR	AS	Korea, Republic of	Korea, Republic of
+KW	KWT	AS	Kuwait	Kuwait
+KY	CYM	NA	Cayman Islands	Cayman Islands
+KZ	KAZ	AS	Kazakhstan	Kazakhstan
+LA	LAO	AS	Lao People's Democratic Republic	Lao People's Democratic Republic
+LB	LBN	AS	Lebanon	Lebanon
+LC	LCA	NA	Saint Lucia	Saint Lucia
+LI	LIE	EU	Liechtenstein	Liechtenstein
+LK	LKA	AS	Sri Lanka	Sri Lanka
+LR	LBR	AF	Liberia	Liberia
+LS	LSO	AF	Lesotho	Lesotho
+LT	LTU	EU	Lithuania	Lithuania
+LU	LUX	EU	Luxembourg	Luxembourg
+LV	LVA	EU	Latvia	Latvia
+LY	LBY	AF	Libya	Libya
+MA	MAR	AF	Morocco	Morocco
+MC	MCO	EU	Monaco	Monaco
+MD	MDA	EU	Moldova, Republic of	Moldova, Republic of
+MG	MDG	AF	Madagascar	Madagascar
+MH	MHL	OC	Marshall Islands	Marshall Islands
+MK	MKD	EU	Macedonia	Macedonia
+ML	MLI	AF	Mali	Mali
+MM	MMR	AS	Myanmar	Myanmar
+MN	MNG	AS	Mongolia	Mongolia
+MO	MAC	AS	Macau	Macau
+MP	MNP	OC	Northern Mariana Islands	Northern Mariana Islands
+MQ	MTQ	NA	Martinique	Martinique
+MR	MRT	AF	Mauritania	Mauritania
+MS	MSR	NA	Montserrat	Montserrat
+MT	MLT	EU	Malta	Malta
+MU	MUS	AF	Mauritius	Mauritius
+MV	MDV	AS	Maldives	Maldives
+MW	MWI	AF	Malawi	Malawi
+MX	MEX	NA	Mexico	Mexico
+MY	MYS	AS	Malaysia	Malaysia
+MZ	MOZ	AF	Mozambique	Mozambique
+NA	NAM	AF	Namibia	Namibia
+NC	NCL	OC	New Caledonia	New Caledonia
+NE	NER	AF	Niger	Niger
+NF	NFK	OC	Norfolk Island	Norfolk Island
+NG	NGA	AF	Nigeria	Nigeria
+NI	NIC	NA	Nicaragua	Nicaragua
+NL	NLD	EU	Netherlands	Netherlands
+NO	NOR	EU	Norway	Norway
+NP	NPL	AS	Nepal	Nepal
+NR	NRU	OC	Nauru	Nauru
+NU	NIU	OC	Niue	Niue
+NZ	NZL	OC	New Zealand	New Zealand
+OM	OMN	AS	Oman	Oman
+PA	PAN	NA	Panama	Panama
+PE	PER	SA	Peru	Peru
+PF	PYF	OC	French Polynesia	French Polynesia
+PG	PNG	OC	Papua New Guinea	Papua New Guinea
+PH	PHL	AS	Philippines	Philippines
+PK	PAK	AS	Pakistan	Pakistan
+PL	POL	EU	Poland	Poland
+PM	SPM	NA	Saint Pierre and Miquelon	Saint Pierre and Miquelon
+PN	PCN	OC	Pitcairn Islands	Pitcairn Islands
+PR	PRI	NA	Puerto Rico	Puerto Rico
+PS	PSE	AS	Palestinian Territory	Palestinian Territory
+PT	PRT	EU	Portugal	Portugal
+PW	PLW	OC	Palau	Palau
+PY	PRY	SA	Paraguay	Paraguay
+QA	QAT	AS	Qatar	Qatar
+RE	REU	AF	Reunion	Reunion
+RO	ROU	EU	Romania	Romania
+RU	RUS	EU	Russian Federation	Russian Federation
+RW	RWA	AF	Rwanda	Rwanda
+SA	SAU	AS	Saudi Arabia	Saudi Arabia
+SB	SLB	OC	Solomon Islands	Solomon Islands
+SC	SYC	AF	Seychelles	Seychelles
+SD	SDN	AF	Sudan	Sudan
+SE	SWE	EU	Sweden	Sweden
+SG	SGP	AS	Singapore	Singapore
+SH	SHN	AF	Saint Helena	Saint Helena
+SI	SVN	EU	Slovenia	Slovenia
+SJ	SJM	EU	Svalbard and Jan Mayen	Svalbard and Jan Mayen
+SK	SVK	EU	Slovakia	Slovakia
+SL	SLE	AF	Sierra Leone	Sierra Leone
+SM	SMR	EU	San Marino	San Marino
+SN	SEN	AF	Senegal	Senegal
+SO	SOM	AF	Somalia	Somalia
+SR	SUR	SA	Suriname	Suriname
+ST	STP	AF	Sao Tome and Principe	Sao Tome and Principe
+SV	SLV	NA	El Salvador	El Salvador
+SY	SYR	AS	Syrian Arab Republic	Syrian Arab Republic
+SZ	SWZ	AF	Swaziland	Swaziland
+TC	TCA	NA	Turks and Caicos Islands	Turks and Caicos Islands
+TD	TCD	AF	Chad	Chad
+TF	ATF	AN	French Southern Territories	French Southern Territories
+TG	TGO	AF	Togo	Togo
+TH	THA	AS	Thailand	Thailand
+TJ	TJK	AS	Tajikistan	Tajikistan
+TK	TKL	OC	Tokelau	Tokelau
+TM	TKM	AS	Turkmenistan	Turkmenistan
+TN	TUN	AF	Tunisia	Tunisia
+TO	TON	OC	Tonga	Tonga
+TL	TLS	AS	Timor-Leste	Timor-Leste
+TR	TUR	EU	Turkey	Turkey
+TT	TTO	NA	Trinidad and Tobago	Trinidad and Tobago
+TV	TUV	OC	Tuvalu	Tuvalu
+TW	TWN	AS	Taiwan	Taiwan
+TZ	TZA	AF	Tanzania, United Republic of	Tanzania, United Republic of
+UA	UKR	EU	Ukraine	Ukraine
+UG	UGA	AF	Uganda	Uganda
+UM	UMI	OC	United States Minor Outlying Islands	United States Minor Outlying Islands
+US	USA	NA	United States	United States
+UY	URY	SA	Uruguay	Uruguay
+UZ	UZB	AS	Uzbekistan	Uzbekistan
+VA	VAT	EU	Holy See (Vatican City State)	Holy See (Vatican City State)
+VC	VCT	NA	Saint Vincent and the Grenadines	Saint Vincent and the Grenadines
+VE	VEN	SA	Venezuela	Venezuela
+VG	VGB	NA	Virgin Islands, British	Virgin Islands, British
+VI	VIR	NA	Virgin Islands, U.S.	Virgin Islands, U.S.
+VN	VNM	AS	Vietnam	Vietnam
+VU	VUT	OC	Vanuatu	Vanuatu
+WF	WLF	OC	Wallis and Futuna	Wallis and Futuna
+WS	WSM	OC	Samoa	Samoa
+YE	YEM	AS	Yemen	Yemen
+YT	MYT	AF	Mayotte	Mayotte
+RS	SRB	EU	Serbia	Serbia
+ZA	ZAF	AF	South Africa	South Africa
+ZM	ZMB	AF	Zambia	Zambia
+ME	MNE	EU	Montenegro	Montenegro
+ZW	ZWE	AF	Zimbabwe	Zimbabwe
+A1	A1	--	Anonymous Proxy	Anonymous Proxy
+A2	A2	--	Satellite Provider	Satellite Provider
+O1	O1	--	Other	Other
+AX	ALA	EU	Aland Islands	Aland Islands
+GG	GGY	EU	Guernsey	Guernsey
+IM	IMN	EU	Isle of Man	Isle of Man
+JE	JEY	EU	Jersey	Jersey
+BL	BLM	NA	Saint Barthelemy	Saint Barthelemy
+MF	MAF	NA	Saint Martin	Saint Martin
+BQ	BES	NA	Bonaire, Saint Eustatius and Saba	Bonaire, Saint Eustatius and Saba
+SS	SSD	AF	South Sudan	South Sudan
+O1	O1	--	Other	Other
