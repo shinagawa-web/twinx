@@ -9,6 +9,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
 
 const RESEND: Duration = Duration::from_secs(5);
+const EMPTY: Duration = Duration::from_secs(10);
 
 const A: u16 = 1;
 const AAAA: u16 = 28;
@@ -87,7 +88,18 @@ impl Resolver {
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         if !queried(&name) { return None; }
-        self.lookup(&name, Instant::now() + timeout, 0).await.map(|(addrs, _)| addrs)
+        self.lookup(&name, Instant::now() + timeout, 0).await.map(|(addrs, _)| addrs).filter(|addrs| !addrs.is_empty())
+    }
+
+    /// The addresses of `name`, none when the server says it has none, and until when they hold;
+    /// a failed lookup gives no answer and when to ask again.
+    pub async fn renew(&self, name: &str, timeout: Duration) -> (Option<Vec<IpAddr>>, Instant) {
+        let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let found = if queried(&name) { self.lookup(&name, Instant::now() + timeout, 0).await } else { None };
+        match found {
+            Some((addrs, until)) => (Some(addrs), until),
+            None => (None, Instant::now() + self.valid.unwrap_or(EMPTY)),
+        }
     }
 
     /// The name an address points to; the error tells whether the server said there is none.
@@ -113,7 +125,7 @@ impl Resolver {
         let (addrs, cname, until) = self.shared(name, deadline).await?;
         let (addrs, until) = match cname.filter(|_| addrs.is_empty()) {
             Some(alias) => Box::pin(self.lookup(&alias, deadline, depth + 1)).await.map(|(a, u)| (a, u.min(until)))?,
-            None if addrs.is_empty() => return None,
+            None if addrs.is_empty() => return Some((addrs, until)),
             None => (addrs, until),
         };
         self.cache.lock().unwrap().insert(name.to_string(), (addrs.clone(), until));
@@ -156,12 +168,13 @@ impl Resolver {
         let replies = self.query(name, &self.types, first, deadline).await;
         let (mut addrs, mut cname, mut ttl) = (Vec::new(), None, u32::MAX);
         for reply in replies {
-            let Reply::Found(found, alias, t) = reply else { return None };
+            let (found, alias, t) = match reply { Reply::Found(found, alias, t) => (found, alias, t), Reply::NotFound => (Vec::new(), None, u32::MAX), _ => return None };
             cname = alias.filter(|_| found.is_empty());
             ttl = if found.is_empty() && cname.is_none() { ttl } else { ttl.min(t) };
             addrs.extend(found);
         }
-        Some((addrs, cname, Instant::now() + self.valid.unwrap_or(Duration::from_secs(ttl as u64))))
+        let valid = if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) };
+        Some((addrs, cname, Instant::now() + self.valid.unwrap_or(valid)))
     }
 
     async fn query(&self, name: &str, types: &[u16], first: usize, deadline: Instant) -> Vec<Reply> {
@@ -402,6 +415,22 @@ mod tests {
         let found = block_on(r.resolve("A.b", Duration::from_secs(5)));
         assert_eq!(found, Some(vec!["127.0.0.9".parse().unwrap()]));
         assert_eq!(block_on(r.resolve("a.b", Duration::from_millis(1))), found);
+    }
+
+    #[test]
+    fn renewing_tells_an_empty_answer_from_a_failed_one() {
+        let empty = server(|_| reply(0x8180, &[]));
+        let (addrs, until) = block_on(empty.renew("a.b", Duration::from_secs(5)));
+        assert_eq!(addrs, Some(Vec::new()));
+        assert!(until > Instant::now() + Duration::from_secs(9));
+        let gone = server(|_| reply(0x8183, &[]));
+        assert_eq!(block_on(gone.renew("a.b", Duration::from_secs(5))).0, Some(Vec::new()));
+        let failed = server(|_| reply(0x8182, &[]));
+        assert_eq!(block_on(failed.renew("a.b", Duration::from_secs(5))).0, None);
+        let found = server(|t| if t == A { reply(0x8180, &[(1, 3, &[127, 0, 0, 9])]) } else { reply(0x8180, &[]) });
+        let (addrs, until) = block_on(found.renew("a.b", Duration::from_secs(5)));
+        assert_eq!(addrs, Some(vec!["127.0.0.9".parse().unwrap()]));
+        assert!(until <= Instant::now() + Duration::from_secs(3));
     }
 
     #[test]

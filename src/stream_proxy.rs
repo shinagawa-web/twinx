@@ -61,7 +61,7 @@ pub struct Peer {
     pub max_conns: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub enum Balance {
     #[default]
     RoundRobin,
@@ -76,6 +76,9 @@ pub struct Group {
     pub name: String,
     pub peers: Vec<Peer>,
     pub balance: Balance,
+    pub resolving: Vec<(Peer, String, u16)>,
+    pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
+    resolved: std::sync::RwLock<Option<Arc<Group>>>,
     current: std::sync::Mutex<Vec<i64>>,
     conns: Conns,
     failed: std::sync::Mutex<Vec<Failed>>,
@@ -153,7 +156,40 @@ impl Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
         let conns = Conns::Local(peers.iter().map(|_| AtomicU64::new(0)).collect());
-        Group { name, peers, balance: Balance::RoundRobin, current, conns, failed }
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, resolved: std::sync::RwLock::default(), current, conns, failed }
+    }
+
+    pub fn now(self: &Arc<Self>) -> Arc<Group> {
+        self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| self.clone())
+    }
+
+    fn with(&self, resolved: &[Vec<IpAddr>]) -> Group {
+        let mut peers = self.peers.clone();
+        for ((peer, _, port), addrs) in self.resolving.iter().zip(resolved) {
+            peers.extend(addrs.iter().map(|&ip| { let addr = SocketAddr::new(ip, *port); Peer { name: addr.to_string(), addr, ..peer.clone() } }));
+        }
+        let mut group = Group::new(self.name.clone(), peers);
+        group.balance = match &self.balance { Balance::Consistent(key, _) => Balance::Consistent(key.clone(), points(&group.peers)), b => b.clone() };
+        group
+    }
+
+    async fn keep_resolved(self: Arc<Self>) {
+        let Some((resolver, timeout)) = self.resolver.clone() else { return };
+        let mut known: Vec<Option<Vec<IpAddr>>> = vec![None; self.resolving.len()];
+        loop {
+            let mut next = Instant::now() + Duration::from_secs(3600);
+            let mut changed = false;
+            for (i, (_, host, _)) in self.resolving.iter().enumerate() {
+                let (addrs, until) = resolver.renew(host, timeout).await;
+                if let Some(addrs) = addrs.filter(|a| known[i].as_ref() != Some(a)) { known[i] = Some(addrs); changed = true }
+                next = next.min(until);
+            }
+            if changed {
+                let resolved: Vec<Vec<IpAddr>> = known.iter().map(|a| a.clone().unwrap_or_default()).collect();
+                *self.resolved.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(self.with(&resolved)));
+            }
+            tokio::time::sleep_until(next.max(Instant::now() + Duration::from_millis(1)).into()).await;
+        }
     }
 
     pub fn share(&mut self) -> Result<(), String> {
@@ -546,7 +582,10 @@ impl Session<'_> {
             "bytes_received" => self.traffic.received.get().to_string(),
             "bytes_sent" => self.traffic.sent.get().to_string(),
             "session_time" => seconds(self.start.elapsed()),
-            "upstream_addr" => self.each(&up, |u, _| Some(crate::unix::show(&u.addr?)))?,
+            "upstream_addr" => match self.each(&up, |u, _| Some(crate::unix::show(&u.addr?))) {
+                Some(addrs) => addrs,
+                None => self.upstream_name.borrow().clone()?,
+            },
             "upstream_bytes_sent" => self.each(&up, |_, last| Some(if last { self.traffic.upstream_sent.get() } else { 0 }.to_string()))?,
             "upstream_bytes_received" => self.each(&up, |_, last| Some(if last { self.traffic.upstream_received.get() } else { 0 }.to_string()))?,
             "upstream_connect_time" => self.each(&up, |u, _| Some(u.connect.map_or_else(|| "-".into(), seconds)))?,
@@ -963,6 +1002,14 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     (Some(client), End::Up(up))
 }
 
+pub fn resolving(config: &crate::conf::Config) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut groups: Vec<&Arc<Group>> = Vec::new();
+    for g in config.stream.iter().flat_map(|s| s.group.iter().chain(s.groups.iter())).filter(|g| !g.resolving.is_empty()) {
+        if !groups.iter().any(|known| Arc::ptr_eq(known, g)) { groups.push(g) }
+    }
+    groups.into_iter().map(|g| tokio::task::spawn_local(g.clone().keep_resolved())).collect()
+}
+
 async fn resolve(server: &Server, session: &Session<'_>, value: &str) -> Option<Vec<SocketAddr>> {
     let port = value.rsplit_once(':').filter(|(h, _)| !h.ends_with(']') || h.starts_with('[')).and_then(|(h, p)| p.parse::<u16>().ok().filter(|p| *p > 0).map(|p| (h, p)));
     let Some((host, port)) = port else {
@@ -1004,6 +1051,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             }
         }
     };
+    let group = group.map(|g| g.now());
     let mut hashing = group.as_ref().and_then(|g| Some(g.hashing(session.eval(g.key()?, &crate::vars::Now::default()))));
     let mut tried = Vec::new();
     let first = Instant::now();
@@ -1719,6 +1767,30 @@ mod tests {
         let mut one = Group::new("o".into(), vec![peer(1, false)]);
         one.balance = Balance::Random(true);
         assert_eq!(Arc::new(one).choose(&[], Some(&mut g.hashing(Vec::new()))), Some(0));
+    }
+
+    #[test]
+    fn resolved_names_join_the_static_peers_in_a_new_group() {
+        let peer = |name: &str, port: u16| Peer { name: name.into(), addr: SocketAddr::from(([127, 0, 0, 1], port)), weight: 2, down: false, backup: false, max_fails: 0, fail_timeout: Duration::from_secs(10), max_conns: 0 };
+        let mut g = Group::new("u".into(), vec![peer("127.0.0.1:1", 1)]);
+        g.balance = Balance::LeastConn;
+        g.resolving = vec![(peer("example.net:80", 0), "example.net".into(), 80)];
+        let g = Arc::new(g);
+        assert!(Arc::ptr_eq(&g.now(), &g));
+        let resolved = g.with(&[vec!["127.0.0.5".parse().unwrap(), "::1".parse().unwrap()]]);
+        assert_eq!(resolved.peers.iter().map(|p| (p.name.as_str(), p.weight)).collect::<Vec<_>>(), [("127.0.0.1:1", 2), ("127.0.0.5:80", 2), ("[::1]:80", 2)]);
+        assert!(matches!(resolved.balance, Balance::LeastConn) && resolved.resolving.is_empty());
+        *g.resolved.write().unwrap() = Some(Arc::new(g.with(&[Vec::new()])));
+        assert_eq!(g.now().peers.len(), 1);
+    }
+
+    #[test]
+    fn upstream_addr_is_the_group_name_when_no_peer_was_tried() {
+        let maps = Maps::default();
+        let s = session(&maps);
+        assert_eq!(s.value("upstream_addr", &crate::vars::Now::default()), None);
+        *s.upstream_name.borrow_mut() = Some("u".into());
+        assert_eq!(s.value("upstream_addr", &crate::vars::Now::default()), Some(b"u".to_vec()));
     }
 
     #[test]
