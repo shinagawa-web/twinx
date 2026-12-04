@@ -618,6 +618,13 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("scgi_intercept_errors", HSL, 1, 1, false),
     ("scgi_force_ranges", HSL, 1, 1, false),
     ("scgi_ignore_client_abort", HSL, 1, 1, false),
+    ("uwsgi_hide_header", HSL, 1, 1, false),
+    ("uwsgi_pass_header", HSL, 1, 1, false),
+    ("uwsgi_ignore_headers", HSL, 1, usize::MAX, false),
+    ("uwsgi_intercept_errors", HSL, 1, 1, false),
+    ("uwsgi_force_ranges", HSL, 1, 1, false),
+    ("uwsgi_ignore_client_abort", HSL, 1, 1, false),
+    ("uwsgi_string", HSL, 1, 1, false),
     ("scgi_store", HSL, 1, 1, false),
     ("scgi_store_access", HSL, 1, 3, false),
     ("uwsgi_pass", LOC | LIF, 1, 1, false),
@@ -705,7 +712,7 @@ const REPEATED: &[&str] = &[
     "error_log", "load_module", "thread_pool", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream", "scgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid", "uwsgi_cache_path", "uwsgi_cache_valid",
-    "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "geoip_proxy",
+    "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header", "geoip_proxy",
     "imap_capabilities", "pop3_capabilities", "smtp_capabilities", "imap_auth", "pop3_auth", "smtp_auth", "protocol",
     "types", "auth_request_set", "sub_filter", "geo", "map", "split_clients", "charset_map", "limit_req_zone", "limit_req", "limit_conn_zone", "limit_conn", "set_real_ip_from", "allow", "deny", "modern_browser", "ancient_browser", "modern_browser_value", "ancient_browser_value",
 ];
@@ -1238,6 +1245,13 @@ pub struct Level {
     pub scgi_intercept_errors: bool,
     pub scgi_force_ranges: bool,
     pub scgi_ignore_client_abort: bool,
+    pub uwsgi_hide_header: Vec<String>,
+    pub uwsgi_pass_header: Vec<String>,
+    pub uwsgi_ignore_headers: Vec<String>,
+    pub uwsgi_intercept_errors: bool,
+    pub uwsgi_force_ranges: bool,
+    pub uwsgi_ignore_client_abort: bool,
+    pub uwsgi_string: Option<String>,
     pub scgi_store: Option<Option<Template>>,
     pub scgi_store_access: u32,
     pub uwsgi_param: Vec<(String, Template, bool)>,
@@ -3008,6 +3022,7 @@ impl Builder<'_> {
         let (mut fastcgi_hidden, mut fastcgi_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let (mut grpc_hidden, mut grpc_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let (mut scgi_hidden, mut scgi_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
+        let (mut uwsgi_hidden, mut uwsgi_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
         let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
         let mut flags: Option<Option<Vec<CookieFlags>>> = None;
         let (mut redirects, mut own_proxy): (Option<Option<Vec<CookieRewrite>>>, bool) = (None, false);
@@ -3317,10 +3332,10 @@ impl Builder<'_> {
                 }
                 "proxy_force_ranges" => level.proxy_force_ranges = flag(d).map_err(at)?,
                 "max_ranges" => level.max_ranges = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
-                "proxy_ignore_headers" | "fastcgi_ignore_headers" | "grpc_ignore_headers" | "scgi_ignore_headers" => {
+                "proxy_ignore_headers" | "fastcgi_ignore_headers" | "grpc_ignore_headers" | "scgi_ignore_headers" | "uwsgi_ignore_headers" => {
                     const VALUES: &[&str] = &["x-accel-redirect", "x-accel-expires", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset", "expires", "cache-control", "set-cookie", "vary"];
                     let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| (a, &v.at)));
-                    *match d.name.as_str() { "proxy_ignore_headers" => &mut level.proxy_ignore_headers, "fastcgi_ignore_headers" => &mut level.fastcgi_ignore_headers, "scgi_ignore_headers" => &mut level.scgi_ignore_headers, _ => &mut level.grpc_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
+                    *match d.name.as_str() { "proxy_ignore_headers" => &mut level.proxy_ignore_headers, "fastcgi_ignore_headers" => &mut level.fastcgi_ignore_headers, "scgi_ignore_headers" => &mut level.scgi_ignore_headers, "uwsgi_ignore_headers" => &mut level.uwsgi_ignore_headers, _ => &mut level.grpc_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
                 }
                 "proxy_request_buffering" => level.proxy_request_buffering = flag(d).map_err(at)?,
                 "proxy_http_version" => {
@@ -3528,6 +3543,12 @@ impl Builder<'_> {
                 "scgi_intercept_errors" => level.scgi_intercept_errors = flag(d).map_err(at)?,
                 "scgi_force_ranges" => level.scgi_force_ranges = flag(d).map_err(at)?,
                 "scgi_ignore_client_abort" => level.scgi_ignore_client_abort = flag(d).map_err(at)?,
+                "uwsgi_hide_header" => uwsgi_hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
+                "uwsgi_pass_header" => uwsgi_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
+                "uwsgi_intercept_errors" => level.uwsgi_intercept_errors = flag(d).map_err(at)?,
+                "uwsgi_force_ranges" => level.uwsgi_force_ranges = flag(d).map_err(at)?,
+                "uwsgi_ignore_client_abort" => level.uwsgi_ignore_client_abort = flag(d).map_err(at)?,
+                "uwsgi_string" => level.uwsgi_string = Some(d.args[0].clone()),
                 "grpc_pass_header" => grpc_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
                 "gzip_static" => level.gzip_static = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"gzip_static\" directive, it must be \"on\", \"off\" or \"always\"", d.args[0])))?.1,
                 "gunzip" => level.gunzip = flag(d).map_err(at)?,
@@ -3784,6 +3805,8 @@ impl Builder<'_> {
         if let Some(passed) = grpc_passed { level.grpc_pass_header = passed; }
         if let Some(hidden) = scgi_hidden { level.scgi_hide_header = hidden; }
         if let Some(passed) = scgi_passed { level.scgi_pass_header = passed; }
+        if let Some(hidden) = uwsgi_hidden { level.uwsgi_hide_header = hidden; }
+        if let Some(passed) = uwsgi_passed { level.uwsgi_pass_header = passed; }
         let [domain, path] = cookies;
         if let Some(domain) = domain { level.proxy_cookie_domain = domain; }
         if let Some(path) = path { level.proxy_cookie_path = path; }
@@ -5229,6 +5252,7 @@ mod tests {
         assert!(build_text("http { uwsgi_next_upstream_tries x; }").is_err());
         assert!(build_text("http { uwsgi_read_timeout x; }").is_err());
         assert_eq!(build_text("http { scgi_ignore_headers X-Foo; }").unwrap_err(), "invalid value \"X-Foo\" in t.conf:1");
+        assert_eq!(build_text("http { uwsgi_ignore_headers X-Foo; }").unwrap_err(), "invalid value \"X-Foo\" in t.conf:1");
         let c = build_text("http { fastcgi_cache_use_stale error http_500 updating; fastcgi_cache_background_update on; fastcgi_cache_lock on; fastcgi_cache_lock_timeout 300ms; fastcgi_cache_lock_age 2s; fastcgi_cache_max_range_offset 2; server { location / { fastcgi_cache_use_stale off; } } }").unwrap();
         let (l, inner) = (&c.servers[0].level, &c.servers[0].locations[0].level);
         assert_eq!(l.fastcgi_cache_use_stale, ["error", "http_500", "updating"]);
@@ -6936,7 +6960,7 @@ mod tests {
 
     #[test]
     fn analysis_reads_the_variable_each_skipped_directive_defines() {
-        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "uwsgi_string x;"];
+        let names = ["map $a $v1 { }", "geo $a $v2 { }", "geo $v3 { }", "split_clients $a $v4 { }", "perl_set $v5 'sub { }';", "js_set $v6 m.f;", "set_by_lua $v7 'return 1';", "set_by_lua_block $v8 { return 1; }", "set_by_lua_file ${v9} f.lua;", "userid_p3p x;"];
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
         assert_eq!(vars, [None, None, None, None, Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
@@ -6944,14 +6968,14 @@ mod tests {
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nuwsgi_string x;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nuserid_p3p x;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: unknown directive \"perl_set\"",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
-            "t.conf:6: \"uwsgi_string\" directive is not implemented by twinx",
+            "t.conf:6: \"userid_p3p\" directive is not implemented by twinx",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
@@ -6962,7 +6986,7 @@ mod tests {
         assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
-        assert_eq!(build_text("http { server { location / { uwsgi_string x; } } }").unwrap_err(), not_implemented("uwsgi_string"));
+        assert_eq!(build_text("http { server { location / { userid_p3p x; } } }").unwrap_err(), not_implemented("userid_p3p"));
         assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), not_implemented("debug_connection"));
         assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
         // A name nginx does not have stays unknown.
@@ -7003,7 +7027,7 @@ mod tests {
         // nginx's own checks still come first.
         assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
         // Others nginx has stay not implemented.
-        assert_eq!(build_text("http { uwsgi_string x; }").unwrap_err(), "\"uwsgi_string\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("http { userid_p3p x; }").unwrap_err(), "\"userid_p3p\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -7193,23 +7217,23 @@ mod tests {
     fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
         // As nginx 1.30.6 refuses each.
         let refused = |text: &str| analyzed(text).0.unwrap_err();
-        assert_eq!(refused("uwsgi_string x;\nevents { }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("userid_p3p x;\nevents { }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"), "\"map\" directive is not allowed here in t.conf:5");
-        assert_eq!(refused("events { uwsgi_string x; }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { if ($uri) { uwsgi_string x; } } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { if ($uri) { uwsgi_string x; } } } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { server { location / { limit_except GET { uwsgi_string x; } } } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
-        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; uwsgi_string x; } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { userid_p3p x; }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { if ($uri) { userid_p3p x; } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { if ($uri) { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { server { location / { limit_except GET { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
+        assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; userid_p3p x; } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
         // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nuwsgi_string y;\nserver {\nlocation / {\nuwsgi_string x;\n}\n}\n}");
+        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nuserid_p3p y;\nserver {\nlocation / {\nuserid_p3p x;\n}\n}\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"uwsgi_string\" directive is not implemented by twinx", "t.conf:7: \"uwsgi_string\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:4: \"userid_p3p\" directive is not implemented by twinx", "t.conf:7: \"userid_p3p\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_socket_keepalive on; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:1: \"proxy_socket_keepalive\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
-        assert_eq!(build_text("uwsgi_string x;").unwrap_err(), "\"uwsgi_string\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("userid_p3p x;").unwrap_err(), "\"userid_p3p\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -7218,11 +7242,11 @@ mod tests {
         let refused = |text: &str| analyzed(text).0.unwrap_err();
         let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
         let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
-        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nuwsgi_string x;\n}\n}"), not_allowed("uwsgi_string", 5));
-        assert_eq!(refused("events { }\nstream {\nuwsgi_string x;\n}"), not_allowed("uwsgi_string", 3));
+        assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nuserid_p3p x;\n}\n}"), not_allowed("userid_p3p", 5));
+        assert_eq!(refused("events { }\nstream {\nuserid_p3p x;\n}"), not_allowed("userid_p3p", 3));
         assert_eq!(refused("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"), invalid("proxy_timeout", 5));
         assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
-        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nuwsgi_string x;\n}\n}"), not_allowed("uwsgi_string", 5));
+        assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nuserid_p3p x;\n}\n}"), not_allowed("userid_p3p", 5));
         assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
@@ -7405,7 +7429,7 @@ mod tests {
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl; proxy_pass 127.0.0.1:1; } }"), "\"ssl\" parameter is incompatible with \"udp\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000 udp; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; return $ssl_curve; } }"), "the value of $ssl_curve is not known: twinx does not provide it in t.conf:1");
-        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; uwsgi_string x; } }"), "\"uwsgi_string\" directive is not allowed here in t.conf:1");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; userid_p3p x; } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } }"), "duplicate \"127.0.0.1:9000\" address and port pair in t.conf:1");
     }
 

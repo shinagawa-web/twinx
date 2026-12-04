@@ -1973,6 +1973,8 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_cache_bypass: level.uwsgi_cache_bypass.clone(), proxy_no_cache: level.uwsgi_no_cache.clone(), proxy_cache_post: level.uwsgi_cache_post, proxy_cache_min_uses: level.uwsgi_cache_min_uses, proxy_cache_revalidate: level.uwsgi_cache_revalidate,
             proxy_cache_use_stale: level.uwsgi_cache_use_stale.clone(), proxy_cache_background_update: level.uwsgi_cache_background_update, proxy_cache_lock: level.uwsgi_cache_lock,
             proxy_cache_lock_timeout: level.uwsgi_cache_lock_timeout, proxy_cache_lock_age: level.uwsgi_cache_lock_age, proxy_cache_max_range_offset: level.uwsgi_cache_max_range_offset,
+            proxy_hide_header: level.uwsgi_hide_header.clone(), proxy_pass_header: level.uwsgi_pass_header.clone(), proxy_ignore_headers: level.uwsgi_ignore_headers.clone(), proxy_intercept_errors: level.uwsgi_intercept_errors,
+            proxy_force_ranges: level.uwsgi_force_ranges, proxy_ignore_client_abort: level.uwsgi_ignore_client_abort,
             proxy_bind: level.uwsgi_bind.clone(), proxy_socket_keepalive: level.uwsgi_socket_keepalive, proxy_connect_timeout: level.uwsgi_timeouts[0], proxy_read_timeout: level.uwsgi_timeouts[1], proxy_send_timeout: level.uwsgi_timeouts[2],
             proxy_next_upstream: level.uwsgi_next_upstream.0.clone(), proxy_next_upstream_tries: level.uwsgi_next_upstream.1, proxy_next_upstream_timeout: level.uwsgi_next_upstream.2,
             proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: None,
@@ -2475,7 +2477,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let mut pages = 0;
     loop {
         let from = redirected.as_deref().unwrap_or(r);
-        let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else { level.proxy_intercept_errors } };
+        let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else if level.uwsgi { level.uwsgi_intercept_errors } else { level.proxy_intercept_errors } };
         let Some(ep) = level.error_page.iter().find(|e| e.codes.contains(&resp.status)).filter(|_| intercepted) else { break };
         let recursive = level.recursive_error_pages;
         let auth = |h: &&(String, String)| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
@@ -3126,7 +3128,7 @@ async fn unless_aborted<F: Future>(level: &Level, client: &Stream, f: F) -> Opti
 }
 
 fn ignores_client_abort(level: &Level) -> bool {
-    if level.scgi { level.scgi_ignore_client_abort } else { level.proxy_ignore_client_abort }
+    if level.scgi { level.scgi_ignore_client_abort } else if level.uwsgi { level.uwsgi_ignore_client_abort } else { level.proxy_ignore_client_abort }
 }
 
 fn release(buffers: &mut Buffers, lent: &mut Vec<u8>, owned: bool, end: usize) {
@@ -4018,6 +4020,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Ok(packet) => packet,
             Err(n) => { error_log(level, r, &format!("uwsgi request is too big: {n}")); return special(500) }
         };
+        if let Some(t) = &level.uwsgi_string { req.extend_from_slice(t.as_bytes()) }
     }
     if level.scgi {
         let own: Vec<(String, Vec<u8>)> = level.scgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
@@ -5511,6 +5514,21 @@ pub(crate) mod tests {
         let text = "events { } http { proxy_ignore_client_abort on; server { location /a { scgi_pass 127.0.0.1:1; scgi_ignore_client_abort on; proxy_ignore_client_abort off; } location /b { scgi_pass 127.0.0.1:1; } location /c { proxy_pass http://127.0.0.1:1; } } }";
         let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         assert_eq!(c.servers[0].locations.iter().map(|l| ignores_client_abort(&l.level)).collect::<Vec<_>>(), [true, false, true]);
+    }
+
+    #[test]
+    fn uwsgi_header_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_hide_header X-P; proxy_force_ranges on; proxy_ignore_client_abort on; proxy_intercept_errors on; uwsgi_hide_header X-A; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_pass_header X-Accel-Expires; uwsgi_ignore_headers X-Accel-Redirect; uwsgi_intercept_errors on; uwsgi_force_ranges on; uwsgi_ignore_client_abort on; uwsgi_string $uri; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.as_slice(), l.proxy_ignore_headers.as_slice()), (&["x-a".to_string()][..], &["x-accel-expires".to_string()][..], &["x-accel-redirect".to_string()][..]));
+        assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.uwsgi_string.as_deref()), (true, true, true, Some("$uri")));
+        assert!(ignores_client_abort(&c.servers[0].locations[0].level));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.len(), l.proxy_ignore_headers.len()), (&["x-a".to_string()][..], 0, 0));
+        assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.uwsgi_string.is_none()), (false, false, false, true));
+        assert!(!ignores_client_abort(&c.servers[0].locations[1].level));
     }
 
     #[test]
