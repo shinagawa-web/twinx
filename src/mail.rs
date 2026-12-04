@@ -89,6 +89,9 @@ pub struct Server {
     pub auth_http_headers: String,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
     pub client_buffer: usize,
+    pub imap_client_buffer: usize,
+    pub proxy_buffer: usize,
+    pub auth_http_timeout: Duration,
     pub greeting_delay: Duration,
     auth: u8,
     replies: Replies,
@@ -107,7 +110,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, client_buffer: BUFFER, greeting_delay: Duration::ZERO, auth, replies }
+        Server { listen, protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, client_buffer: BUFFER, imap_client_buffer: BUFFER, proxy_buffer: BUFFER, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, auth, replies }
     }
 }
 
@@ -303,6 +306,7 @@ impl Io {
     async fn line(&mut self) -> Result<Vec<u8>, Closed> {
         loop {
             if let Some(i) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
+                if i >= self.limit { return Err(Closed::TooLong) }
                 let line = &self.buf[self.pos..self.pos + i];
                 let line = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
                 self.pos += i + 1;
@@ -337,19 +341,31 @@ impl Io {
     }
 }
 
-async fn imap_words(io: &mut Io) -> Result<Vec<Vec<u8>>, Closed> {
-    let mut words = Vec::new();
+async fn imap_words(io: &mut Io, tag: &mut Option<Vec<u8>>) -> Result<Vec<Vec<u8>>, Closed> {
+    let mut words: Vec<Vec<u8>> = Vec::new();
     let mut word: Option<Vec<u8>> = None;
+    let mut taken = 0;
+    macro_rules! byte {
+        () => {{
+            let b = io.byte().await?;
+            taken += 1;
+            if taken >= io.limit && b != b'\n' {
+                *tag = words.first().cloned();
+                return Err(Closed::TooLong)
+            }
+            b
+        }};
+    }
     loop {
-        match io.byte().await? {
+        match byte!() {
             b'\n' => break,
             b'\r' => {}
             b' ' => words.extend(word.take()),
             b'"' if word.is_none() => {
                 let mut quoted = Vec::new();
                 loop {
-                    match io.byte().await? {
-                        b'\\' => quoted.push(io.byte().await?),
+                    match byte!() {
+                        b'\\' => quoted.push(byte!()),
                         b'"' => break,
                         b'\n' => { words.push(quoted); return Ok(words) }
                         c => quoted.push(c),
@@ -360,7 +376,7 @@ async fn imap_words(io: &mut Io) -> Result<Vec<Vec<u8>>, Closed> {
             b'{' if word.is_none() => {
                 let mut spec = Vec::new();
                 loop {
-                    match io.byte().await? {
+                    match byte!() {
                         b'}' => break,
                         b'\n' => return Ok(words),
                         c => spec.push(c),
@@ -370,10 +386,10 @@ async fn imap_words(io: &mut Io) -> Result<Vec<Vec<u8>>, Closed> {
                 if !sync { spec.pop(); }
                 let n = std::str::from_utf8(&spec).ok().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<usize>().ok());
                 let n = n.filter(|&n| n <= BUFFER).ok_or(Closed::Error)?;
-                while io.byte().await? != b'\n' {}
+                while byte!() != b'\n' {}
                 if sync { io.send(b"+ OK\r\n").await? }
                 let mut literal = Vec::with_capacity(n);
-                for _ in 0..n { literal.push(io.byte().await?) }
+                for _ in 0..n { literal.push(byte!()) }
                 words.push(literal);
             }
             c => word.get_or_insert_default().push(c),
@@ -583,7 +599,7 @@ async fn auth_http(server: &Server, c: &Credentials, (salt, attempt, client): (&
         }
         Some(head)
     };
-    match tokio::time::timeout(Duration::from_secs(60), ask).await {
+    match tokio::time::timeout(server.auth_http_timeout, ask).await {
         Ok(Some(head)) => auth_response(&head, c, server.protocol == Protocol::Smtp),
         _ => Auth::Error,
     }
@@ -596,6 +612,7 @@ async fn upstream_line(up: &mut Io) -> Option<Vec<u8>> {
 async fn upstream(server: &Server, client: &Client, addr: SocketAddr) -> Option<Io> {
     let tcp = tokio::time::timeout(server.timeout, TcpStream::connect(addr)).await.ok()?.ok()?;
     let mut up = Io::new(Stream::Tcp(tcp), server.timeout);
+    up.limit = server.proxy_buffer;
     if server.send_proxy_protocol { up.send(&crate::proxy_protocol::header(client.peer, client.local)).await.ok()? }
     Some(up)
 }
@@ -647,8 +664,19 @@ fn too_many(server: &Server, errors: &mut u32) -> bool {
 
 async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dyn Fn(&str)) -> Result<(), Closed> {
     let (mut attempt, mut errors) = (0, 0);
+    io.limit = server.imap_client_buffer;
     loop {
-        let words = imap_words(&mut io).await?;
+        let mut started = None;
+        let words = match imap_words(&mut io, &mut started).await {
+            Err(Closed::TooLong) => {
+                info(server, "client sent too long command");
+                let tag = started.map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
+                let _ = io.send(&[tag.as_slice(), b"BAD invalid command\r\n"].concat()).await;
+                let _ = io.stream.shutdown().await;
+                return Ok(())
+            }
+            words => words?,
+        };
         let tag = words.first().filter(|t| !t.is_empty()).map_or_else(|| b"* ".to_vec(), |t| [t.as_slice(), b" "].concat());
         let command = words.get(1).map(|c| String::from_utf8_lossy(c).to_ascii_uppercase()).unwrap_or_default();
         let args = words.get(2..).unwrap_or_default();
@@ -1023,13 +1051,43 @@ mod tests {
         assert_eq!(auth_methods(Protocol::Imap, &["none".into()]), Err("invalid value \"none\"".into()));
     }
 
+    fn limited<T>(input: &[u8], limit: usize, read: impl AsyncFnOnce(&mut Io) -> T) -> T {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (ours, mut theirs) = tokio::io::duplex(4096);
+            theirs.write_all(input).await.unwrap();
+            let mut io = Io::new(Stream::Pipe(ours.into()), Duration::from_secs(1));
+            io.limit = limit;
+            read(&mut io).await
+        })
+    }
+
+    #[test]
+    fn an_imap_command_longer_than_the_buffer_is_too_long() {
+        let command = |input: &[u8], limit| limited(input, limit, async |io: &mut Io| {
+            let mut tag = None;
+            (imap_words(io, &mut tag).await.map_err(|e| format!("{e:?}")), tag)
+        });
+        assert_eq!(command(b"a1 LOGIN abc d\r\n", 16), (Ok(vec![b"a1".to_vec(), b"LOGIN".to_vec(), b"abc".to_vec(), b"d".to_vec()]), None));
+        assert_eq!(command(b"a1 LOGIN abcd d\r\n", 16), (Err("TooLong".into()), Some(b"a1".to_vec())));
+        assert_eq!(command(b"LOGINLOGINLOGIN\r\n", 16), (Err("TooLong".into()), None));
+    }
+
+    #[test]
+    fn a_line_must_fit_in_the_buffer_with_its_newline() {
+        let line = |input: &[u8], limit| limited(input, limit, async |io: &mut Io| io.line().await.map_err(|e| format!("{e:?}")));
+        assert_eq!(line(b"* OK ready\r\n", 12), Ok(b"* OK ready".to_vec()));
+        assert_eq!(line(b"* OK ready!\r\n", 12), Err("TooLong".into()));
+        assert_eq!(line(b"* OK ready and more\r\n", 8), Err("TooLong".into()));
+    }
+
     fn words(input: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let (ours, mut theirs) = tokio::io::duplex(4096);
             theirs.write_all(input).await.unwrap();
             let mut io = Io::new(Stream::Pipe(ours.into()), Duration::from_secs(1));
-            let words = imap_words(&mut io).await.unwrap();
+            let words = imap_words(&mut io, &mut None).await.unwrap();
             drop(io);
             let mut sent = Vec::new();
             theirs.read_to_end(&mut sent).await.unwrap();

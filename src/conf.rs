@@ -172,6 +172,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("resolver", MSM, 1, usize::MAX, false),
     ("resolver_timeout", MSM, 1, 1, false),
     ("smtp_client_buffer", MSM, 1, 1, false),
+    ("imap_client_buffer", MSM, 1, 1, false),
+    ("proxy_buffer", MSM, 1, 1, false),
+    ("auth_http_timeout", MSM, 1, 1, false),
     ("smtp_greeting_delay", MSM, 1, 1, false),
     ("ssl_password_file", MSM, 1, 1, false),
     ("ssl_protocols", MSM, 1, usize::MAX, false),
@@ -1272,6 +1275,9 @@ struct MailLevel {
     resolver: Option<Arc<Resolver>>,
     resolver_timeout: Duration,
     client_buffer: usize,
+    imap_client_buffer: usize,
+    proxy_buffer: usize,
+    auth_http_timeout: Duration,
     greeting_delay: Duration,
     password_file: Option<PathBuf>,
     protocols: [bool; 2],
@@ -1283,7 +1289,7 @@ struct MailLevel {
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), conf_commands: Vec::new() }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, imap_client_buffer: 4096, proxy_buffer: 4096, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), conf_commands: Vec::new() }
     }
 }
 
@@ -1861,6 +1867,7 @@ impl Builder<'_> {
             server.real_ip_from = l.real_ip_from.clone().unwrap_or_default();
             server.resolver = l.resolver.clone().map(|r| (r, l.resolver_timeout));
             server.client_buffer = l.client_buffer;
+            (server.imap_client_buffer, server.proxy_buffer, server.auth_http_timeout) = (l.imap_client_buffer, l.proxy_buffer, l.auth_http_timeout);
             server.greeting_delay = l.greeting_delay;
             if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
                 server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
@@ -2432,6 +2439,9 @@ impl Builder<'_> {
                 "resolver" => l.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => l.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
                 "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
+                "imap_client_buffer" => l.imap_client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
+                "proxy_buffer" => l.proxy_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
+                "auth_http_timeout" => l.auth_http_timeout = millis(&d.args[0]).map_err(at)?,
                 "smtp_greeting_delay" => l.greeting_delay = millis(&d.args[0]).map_err(at)?,
                 "xclient" => l.xclient = flag(d).map_err(at)?,
                 "auth_http_header" => {
@@ -6519,7 +6529,6 @@ mod tests {
         assert_eq!(build_text("http { server { location / { types_hash_bucket_size 0; } } }").unwrap_err(), not_implemented("types_hash_bucket_size"));
         assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), not_implemented("debug_connection"));
         assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
-        assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
     }
@@ -7036,6 +7045,20 @@ mod tests {
         assert!(c.servers[0].level.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(crate::unix::PEER.ip()))));
         assert_eq!(listen_name("unix:/tmp/d.sock"), None);
         assert_eq!(build_text("stream { server { listen unix:/tmp/d.sock; listen unix:/tmp/d.sock; return x; } }").unwrap_err(), "duplicate \"unix:/tmp/d.sock\" address and port pair in t.conf:1");
+    }
+
+    #[test]
+    fn mail_buffers_and_the_auth_http_timeout_are_inherited_by_servers() {
+        let built = build_text("mail { auth_http 127.0.0.1:80; imap_client_buffer 64; auth_http_timeout 1s; server { listen 127.0.0.1:143; } server { listen 127.0.0.1:144; protocol imap; proxy_buffer 1k; imap_client_buffer 8k; auth_http_timeout 500ms; } }").unwrap();
+        let options = |s: &Arc<crate::mail::Server>| (s.imap_client_buffer, s.proxy_buffer, s.auth_http_timeout.as_millis());
+        assert_eq!(built.mail.iter().map(options).collect::<Vec<_>>(), [(64, 4096, 1000), (8192, 1024, 500)]);
+        for (conf, err) in [
+            ("imap_client_buffer x;", "invalid value in t.conf:1"),
+            ("proxy_buffer x;", "invalid value in t.conf:1"),
+            ("proxy_buffer 1k; proxy_buffer 1k;", "\"proxy_buffer\" directive is duplicate in t.conf:1"),
+        ] {
+            assert_eq!(build_text(&format!("mail {{ auth_http 127.0.0.1:80; server {{ listen 127.0.0.1:143; {conf} }} }}")).unwrap_err(), err, "{conf}");
+        }
     }
 
     #[test]
