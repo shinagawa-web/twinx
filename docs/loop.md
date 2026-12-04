@@ -1,6 +1,6 @@
 # One run of the loop
 
-The schedule was paused from 2026-11-26T10:17Z, after the stage 6 files added that day passed (256 of 256 files, #508), and resumed on 2026-12-02 for stage 7 (#539). A human may also start a run by hand; a run that has started goes ahead.
+The schedule was paused from 2026-11-26T10:17Z, after the stage 6 files added that day passed (256 of 256 files, #508), resumed on 2026-12-02 for stage 7 (#539), and runs stage 9 from 2026-12-04. A human may also start a run by hand; a run that has started goes ahead.
 
 Scheduled Claude Code sessions run the loop as the Fixer, with model `claude-opus-5-5`, following `docs/fixer.md`. Two routines run at once, each in its own lane (see "A Fixer run"); this is a trial approved on 2026-12-04.
 
@@ -25,7 +25,7 @@ scripts/run.sh python3 harness/run_tests.py --twinx target/release/twinx --refer
 
 A file fails when a subtest that passes on nginx does not pass on twinx; the last command prints `FAIL` and those subtests. A file skipped here can only be checked by the judge.
 
-An open failing file is one on the judge's "Failing:" line that has no open pull request from its branch (`claude/fix-<stage>-<file>`, without `.t`) and no open issue labelled `blocked` for it. The stage is done only when that line says `none`.
+An open failing file is one on the judge's "Failing:" line that has no open pull request from a Fixer branch for it (`claude/fix-stage<N>-<file>`, without `.t`, for any stage N: a file that moved to a later stage keeps its open pull request) and no open issue labelled `blocked` for it. The stage is done only when that line says `none`.
 
 ## Pull requests
 
@@ -54,7 +54,7 @@ When a pull request still fails the judge at the end of the iteration you spent 
 
 ## A Fixer run
 
-Each run belongs to one lane, named in its prompt as `Lane: stream` or `Lane: main`; a prompt that names no lane is lane main. Lane stream works only on failing files whose name starts with `stream_`, and its branches are `claude/fix-<stage>-stream_*`. Lane main works on every other failing file, and every other `claude/fix-*` branch is its. "Your" pull requests below are the Fixer pull requests of your lane; the other lane's are not yours, and you leave them alone.
+Each run belongs to one lane, named in its prompt as `Lane: stream` or `Lane: main`; a prompt that names no lane is lane main. Lane stream works only on failing files whose name starts with `stream_`, and its branches are `claude/fix-stage<N>-stream_*` for any stage N. Lane main works on every other failing file, and every other `claude/fix-*` branch is its. "Your" pull requests below are the Fixer pull requests of your lane; the other lane's are not yours, and you leave them alone.
 
 When a run starts, another run of the same lane may still be working. If a Fixer pull request of your lane is open, is neither blocked nor labelled `stalled`, and had a commit, a comment or a judge run in the last 30 minutes, another run is on it: start nothing and end the run. Pull requests of the other lane do not count.
 

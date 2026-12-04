@@ -28,6 +28,6 @@ Among the open failing files of your lane (see "A Fixer run" in `docs/loop.md`: 
 
 ## What to open
 
-- One pull request per file, from the branch `claude/fix-<stage>-<file without .t>`, for example `claude/fix-stage1-index`.
+- One pull request per file, from the branch `claude/fix-<stage>-<file without .t>` of the current stage, for example `claude/fix-stage1-index`. A file that already has an open pull request from a Fixer branch `claude/fix-stage<N>-<file>` of any stage N has one; do not open another.
 - Only `src/`, `tests/`, `benches/`, `Cargo.toml` and `Cargo.lock` may change. The judge rejects anything else.
 - The title and the commit message say which nginx behavior was implemented. Pull requests are squash-merged, so the title becomes the commit on main.
