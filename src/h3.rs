@@ -84,7 +84,8 @@ pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
     let sockets: Vec<_> = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))).collect();
     sockets.into_iter().filter_map(|(socket, addr)| {
         let endpoint = endpoint(config, socket, addr)?;
-        Some(tokio::task::spawn_local(accept(config.clone(), endpoint, addr)))
+        let retry = crate::http::default_server(config, addr).level.quic_retry;
+        Some(tokio::task::spawn_local(accept(config.clone(), endpoint, addr, retry)))
     }).collect()
 }
 
@@ -99,8 +100,25 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let crypto = Crypto { default, servers, fallback: Some(choice(default_server)) };
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(Arc::new(transport(default_server.level.http3_stream_buffer_size)));
+    server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token());
     socket.set_nonblocking(true).ok()?;
     quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+}
+
+const RETRY_TOKEN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn new_token() -> quinn_proto::ValidationTokenConfig {
+    let mut tokens = quinn_proto::ValidationTokenConfig::default();
+    tokens.lifetime(std::time::Duration::from_secs(600)).sent(1).log(Arc::new(Reusable));
+    tokens
+}
+
+struct Reusable;
+
+impl quinn_proto::TokenLog for Reusable {
+    fn check_and_insert(&self, _: u128, _: std::time::SystemTime, _: std::time::Duration) -> Result<(), quinn_proto::TokenReuseError> {
+        Ok(())
+    }
 }
 
 fn transport(stream_buffer_size: u64) -> quinn::TransportConfig {
@@ -223,12 +241,21 @@ impl quinn::crypto::Session for Tracked {
     }
 }
 
-async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr) {
+async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr, retry: bool) {
     while let Some(incoming) = endpoint.accept().await {
+        let Some(incoming) = admitted(incoming, retry) else { continue };
         crate::shm::count(crate::shm::Stat::Accepted);
         crate::shm::count(crate::shm::Stat::Handled);
         tokio::task::spawn_local(connection(config.clone(), incoming, addr, Busy::new()));
     }
+}
+
+fn admitted(incoming: quinn::Incoming, retry: bool) -> Option<quinn::Incoming> {
+    if retry && !incoming.remote_address_validated() {
+        _ = incoming.retry();
+        return None;
+    }
+    Some(incoming)
 }
 
 struct Active { count: Cell<usize>, done: Notify }
@@ -753,6 +780,52 @@ fn literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_new_token_is_sent_and_tokens_may_be_used_again_within_their_lifetime() {
+        let shown = format!("{:?}", new_token());
+        assert!(shown.contains("lifetime: 600s") && shown.contains("sent: 1"), "{shown}");
+        let issued = std::time::SystemTime::now();
+        for _ in 0..2 {
+            assert!(quinn_proto::TokenLog::check_and_insert(&Reusable, 7, issued, std::time::Duration::from_secs(600)).is_ok());
+        }
+    }
+
+    #[test]
+    fn with_retry_an_unvalidated_address_is_retried_and_a_new_token_validates_the_next_connection() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        crate::stream::block_on(async {
+            let mut server = quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+            server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token());
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            let (serving, noted) = (endpoint.clone(), seen.clone());
+            tokio::task::spawn_local(async move {
+                while let Some(incoming) = serving.accept().await {
+                    noted.borrow_mut().push(incoming.remote_address_validated());
+                    if let Some(incoming) = admitted(incoming, true) {
+                        tokio::task::spawn_local(async move { if let Ok(conn) = incoming.await { conn.closed().await; } });
+                    }
+                }
+            });
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let first = endpoint.connect(at, "localhost").unwrap().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            first.close(0u32.into(), b"");
+            let second = endpoint.connect(at, "localhost").unwrap().await.unwrap();
+            second.close(0u32.into(), b"");
+        });
+        assert_eq!(*seen.borrow(), [false, true, true]);
+    }
 
     #[test]
     fn the_stream_receive_window_is_the_stream_buffer_size() {
