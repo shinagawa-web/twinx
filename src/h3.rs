@@ -178,7 +178,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             Some(Ok((HEADERS, block))) => break block,
             Some(Ok((DATA, _))) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             Some(Ok(_)) => {}
-            Some(Err(())) => return conn.close(FRAME_UNEXPECTED.into(), b""),
+            Some(Err(_)) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             None => return,
         }
     };
@@ -207,6 +207,7 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
     let origin = Origin { connected, number, made, length: block.len(), reading: None, held: Arc::default(), refuse: large.then_some(494) };
     let (tx, mut rx) = mpsc::unbounded_channel::<Part>();
     let (taken, sent) = watch::channel(0);
+    let (reset, cancelled) = tokio::sync::oneshot::channel::<()>();
     let exchanging = crate::h2::exchange(config, (request, encode), taker, addrs, origin, move |part| { let _ = tx.send(part); }, sent);
     let reading = async move {
         let Some(body) = body else { return };
@@ -215,14 +216,28 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
                 Some(Ok((DATA, data))) if chunked && !data.is_empty() => { let _ = body.send([format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n"].concat()); }
                 Some(Ok((DATA, data))) => { let _ = body.send(data); }
                 Some(Ok(_)) => {}
-                Some(Err(())) => return,
+                Some(Err(Broken::Reset)) => {
+                    session.cancel(sid);
+                    let _ = reset.send(());
+                    return;
+                }
+                Some(Err(Broken::Bad)) => return,
                 None => break,
             }
         }
         if chunked { let _ = body.send(b"0\r\n\r\n".to_vec()); }
     };
     let writing = async move {
-        while let Some(part) = rx.recv().await {
+        let (mut cancelled, mut watching) = (cancelled, true);
+        loop {
+            let part = tokio::select! {
+                part = rx.recv() => part,
+                gone = &mut cancelled, if watching => match gone {
+                    Ok(()) => { let _ = send.reset(NO_ERROR.into()); return }
+                    Err(_) => { watching = false; continue }
+                },
+            };
+            let Some(part) = part else { return };
             let mut out = Vec::new();
             part.hints.iter().for_each(|hint| frame(&mut out, HEADERS, hint));
             if let Some((block, _)) = &part.head { frame(&mut out, HEADERS, block); }
@@ -256,11 +271,13 @@ async fn finished(recv: &mut RecvStream, buf: &mut Vec<u8>) -> bool {
     }
 }
 
-async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(u64, Vec<u8>), ()>> {
+enum Broken { Reset, Bad }
+
+async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(u64, Vec<u8>), Broken>> {
     loop {
         let mut at = 0;
         if let Some((kind, len)) = read_varint(buf, &mut at).zip(read_varint(buf, &mut at)) {
-            let len = usize::try_from(len).map_err(|_| ()).ok()?;
+            let len = usize::try_from(len).ok()?;
             if buf.len() >= at + len {
                 let payload = buf[at..at + len].to_vec();
                 buf.drain(..at + len);
@@ -270,7 +287,8 @@ async fn read_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Option<Result<(
         match recv.read_chunk(usize::MAX, true).await {
             Ok(Some(chunk)) => buf.extend_from_slice(&chunk.bytes),
             Ok(None) if buf.is_empty() => return None,
-            _ => return Some(Err(())),
+            Err(quinn::ReadError::Reset(_)) => return Some(Err(Broken::Reset)),
+            _ => return Some(Err(Broken::Bad)),
         }
     }
 }
@@ -329,7 +347,6 @@ impl Session {
     }
 
     fn cancel(&self, sid: u64) {
-        if self.decoder.borrow().is_none() { return }
         let mut out = Vec::new();
         write_integer(&mut out, 0x40, 6, sid as usize);
         self.instruct(out);
@@ -559,6 +576,35 @@ fn literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_reset_while_its_body_waits_on_limit_req_ends_it_with_499() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-limit-req-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("access.log");
+        let text = format!("events {{ }} http {{ limit_req_zone $binary_remote_addr zone=h3_reset:1m rate=1r/m; log_format s '$status $limit_req_status'; server {{ listen 127.0.0.1:1; access_log {} s; location / {{ limit_req zone=h3_reset burst=2; root {}; dav_methods PUT; }} }} }}", log.display(), dir.display());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &dir).unwrap());
+        let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
+        let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Arc::default(), refuse: None };
+        let head = b"PUT /x HTTP/3.0\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+        crate::stream::block_on(async {
+            let (_taken, sent) = watch::channel(0);
+            let (body, taker) = mpsc::unbounded_channel();
+            let _ = body.send(b"0\r\n\r\n".to_vec());
+            drop(body);
+            crate::h2::exchange(config.clone(), (head.clone(), encode), Some(taker), addrs.clone(), origin(), |_| {}, sent).await;
+            let (taken, sent) = watch::channel(0);
+            let (body, taker) = mpsc::unbounded_channel::<Vec<u8>>();
+            let reset = async { tokio::time::sleep(std::time::Duration::from_millis(200)).await; drop((taken, body)) };
+            let started = Instant::now();
+            tokio::join!(crate::h2::exchange(config, (head, encode), Some(taker), addrs, origin(), |_| {}, sent), reset);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        });
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(logged, "201 PASSED\n499 DELAYED\n");
+    }
 
     #[test]
     fn varints() {
