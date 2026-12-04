@@ -2099,9 +2099,18 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let taken = up.take_for(&up.peers[i].addr, tag, false).filter(|_| level.fastcgi_keep_conn);
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &up.peers[i].addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return gave(500, &addrs) }
-        let mut s = match taken { Some(c) => c, None => match connect(&up.peers[i].addr, socket.flatten(), level).await {
+        let mut s = match taken { Some(c) => c, None => match connect_within(&up.peers[i].addr, socket.flatten(), level, level.fastcgi_connect_timeout).await {
             Ok(s) => { if level.fastcgi_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); } Conn::new(Stream::Tcp(s), Instant::now()) }
-            Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); fail("error"); if next("error", false) { continue } return gave(502, &addrs) }
+            Err(e) => {
+                let late = matches!(e, NoAnswer::TimedOut(_));
+                log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url);
+                disabled(true);
+                let cause = if late { "timeout" } else { "error" };
+                timed |= late;
+                fail(cause);
+                if next(cause, false) { continue }
+                return gave(if late { 504 } else { 502 }, &addrs)
+            }
         } };
         let (mut buf, mut out, mut chunk, mut caught, mut headed, mut big) = (Vec::new(), Vec::new(), vec![0; 16384], false, false, false);
         let (started, mut received) = (Instant::now(), 0usize);
@@ -4229,6 +4238,10 @@ fn ssl_name(name: &str) -> &str {
 }
 
 async fn connect(peer: &Addr, socket: Option<socket2::Socket>, level: &Level) -> Result<TcpStream, NoAnswer> {
+    connect_within(peer, socket, level, level.proxy_connect_timeout).await
+}
+
+async fn connect_within(peer: &Addr, socket: Option<socket2::Socket>, level: &Level, wait: Duration) -> Result<TcpStream, NoAnswer> {
     number();
     let connect = async {
         match (peer, socket) {
@@ -4239,7 +4252,7 @@ async fn connect(peer: &Addr, socket: Option<socket2::Socket>, level: &Level) ->
         }
     };
     let connect = async { let s = connect.await?; if level.proxy_socket_keepalive { socket2::SockRef::from(&s).set_keepalive(true)?; } Ok::<_, std::io::Error>(s) };
-    tokio::time::timeout(level.proxy_connect_timeout, connect).await.map_err(|_| NoAnswer::TimedOut(CONNECTING))?.map_err(|e: std::io::Error| {
+    tokio::time::timeout(wait, connect).await.map_err(|_| NoAnswer::TimedOut(CONNECTING))?.map_err(|e: std::io::Error| {
         let to = if matches!(peer, Addr::Unix(_)) || matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EADDRNOTAVAIL)) { format!(" to {peer}") } else { String::new() };
         NoAnswer::Closed(format!("connect(){to} failed {} while {CONNECTING}", os_error(&e)))
     })
