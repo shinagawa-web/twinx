@@ -1424,8 +1424,12 @@ fn host_matches(pattern: &str, name: &str) -> bool {
     rest.eq_ignore_ascii_case(nrest) && n.len() >= (pre.len() + post.len()).max(1) && n[..pre.len()].eq_ignore_ascii_case(pre.as_bytes()) && n[n.len() - post.len()..].eq_ignore_ascii_case(post.as_bytes())
 }
 
-pub fn client((reuse, sni, protocols): (bool, bool, [bool; 2]), cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
-    let builder = proxied(verify, protocols)?;
+pub fn client(options: (bool, bool, [bool; 2]), cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
+    client_suites(options, None, cert, verify)
+}
+
+pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), suites: Option<Vec<rustls::SupportedCipherSuite>>, cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
+    let builder = proxied(verify, protocols, suites)?;
     let mut c = match cert.map(|(c, k, p)| load(c, k, p, true)).transpose()? {
         Some((chain, key)) => builder.with_client_auth_cert(chain, key).map_err(|e| e.to_string())?,
         None => builder.with_no_client_auth(),
@@ -1435,14 +1439,15 @@ pub fn client((reuse, sni, protocols): (bool, bool, [bool; 2]), cert: Option<(&P
     Ok(Arc::new(c))
 }
 
-fn proxied(verify: Option<Verify>, protocols: [bool; 2]) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, String> {
+fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rustls::SupportedCipherSuite>>) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, String> {
     let verifier = Arc::new(Proxied(provider().signature_verification_algorithms, verify));
     let versions: Vec<_> = [&rustls::version::TLS12, &rustls::version::TLS13].into_iter().zip(protocols).filter_map(|(v, on)| on.then_some(v)).collect();
-    Ok(ClientConfig::builder_with_provider(provider()).with_protocol_versions(&versions).map_err(|e| e.to_string())?.dangerous().with_custom_certificate_verifier(verifier))
+    let provider = match suites { Some(cipher_suites) => Arc::new(CryptoProvider { cipher_suites, ..rustls::crypto::ring::default_provider() }), None => provider() };
+    Ok(ClientConfig::builder_with_provider(provider).with_protocol_versions(&versions).map_err(|e| e.to_string())?.dangerous().with_custom_certificate_verifier(verifier))
 }
 
 pub fn client_cert(base: &Arc<ClientConfig>, files: (&Path, &Path, Option<&Path>), cache: Option<&CertCache>) -> Result<Arc<ClientConfig>, String> {
-    let config = cached(files, cache, &|chain, pkey| proxied(None, [true, true]).expect("TLS 1.2 and 1.3 are both had").with_client_auth_cert(chain, pkey))?;
+    let config = cached(files, cache, &|chain, pkey| proxied(None, [true, true], None).expect("TLS 1.2 and 1.3 are both had").with_client_auth_cert(chain, pkey))?;
     let mut c = (**base).clone();
     c.client_auth_cert_resolver = config.map_err(|e| format!("SSL_use_PrivateKey(\"{}\") failed ({e})", files.1.display()))?.client_auth_cert_resolver;
     Ok(Arc::new(c))

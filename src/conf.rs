@@ -500,6 +500,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("grpc_ssl_name", HSL, 1, 1, false),
     ("grpc_ssl_server_name", HSL, 1, 1, false),
     ("grpc_ssl_protocols", HSL, 1, usize::MAX, false),
+    ("grpc_ssl_ciphers", HSL, 1, 1, false),
     ("grpc_ssl_conf_command", HSL, 2, 2, false),
     ("proxy_ssl_conf_command", HSL, 2, 2, false),
     ("scgi_pass", LOC | LIF, 1, 1, false),
@@ -1069,6 +1070,7 @@ pub struct SslTo {
     pub name: Option<Template>,
     pub server_name: bool,
     pub protocols: [bool; 2],
+    pub ciphers: Option<String>,
     pub conf_commands: Vec<(String, String)>,
     pub tls: Option<Arc<rustls::ClientConfig>>,
 }
@@ -2437,6 +2439,7 @@ impl Builder<'_> {
             "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
+            "ciphers" => s.ciphers = Some(a.clone()),
             "conf_command" => s.conf_commands.push((a.clone(), if ["Certificate", "PrivateKey"].contains(&a.as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
             _ => s.name = Some(Template::parse(a)?),
         }
@@ -2457,7 +2460,11 @@ impl Builder<'_> {
         let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), s.password_file.as_deref()));
         if s.verify && s.trusted_certificate.is_none() && used { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
         let verify = (s.verify && !analyzing).then(|| crate::tls::verify(s.trusted_certificate.as_deref(), s.crl.as_deref(), s.verify_depth)).transpose()?;
-        s.tls = Some(crate::tls::client((s.session_reuse, s.server_name, s.protocols), cert, verify)?);
+        let suites = match s.ciphers.as_deref().map(crate::tls::ciphers) {
+            Some(Err(e)) if used => return Err(e.replace("\"ssl_ciphers\"", &format!("\"{module}_ssl_ciphers\""))),
+            suites => suites.and_then(Result::ok),
+        };
+        s.tls = Some(crate::tls::client_suites((s.session_reuse, s.server_name, s.protocols), suites, cert, verify)?);
         Ok(())
     }
 
@@ -3736,7 +3743,7 @@ fn text(t: &Template) -> Option<String> {
 }
 
 fn ssl_to(name: &str) -> Option<(usize, &str)> {
-    const NAMES: [&str; 13] = ["session_reuse", "certificate", "certificate_key", "certificate_cache", "password_file", "verify", "trusted_certificate", "crl", "verify_depth", "name", "server_name", "protocols", "conf_command"];
+    const NAMES: [&str; 14] = ["session_reuse", "certificate", "certificate_key", "certificate_cache", "password_file", "verify", "trusted_certificate", "crl", "verify_depth", "name", "server_name", "protocols", "ciphers", "conf_command"];
     let (module, rest) = ["proxy_ssl_", "grpc_ssl_", "uwsgi_ssl_"].iter().enumerate().find_map(|(i, p)| name.strip_prefix(p).map(|r| (i, r)))?;
     NAMES.contains(&rest).then_some((module, rest))
 }
@@ -6061,6 +6068,21 @@ mod tests {
     }
 
     #[test]
+    fn grpc_ssl_ciphers_set_the_suites_offered_to_the_backend() {
+        let c = build_text("http { server { listen 127.0.0.1:8080; grpc_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256; location / { grpc_pass grpcs://127.0.0.1:8081; } location /p/ { proxy_pass https://127.0.0.1:8081; } } }").unwrap();
+        let suites = |l: &Level, grpc: bool| { let ssl = if grpc { &l.grpc_ssl } else { &l.proxy_ssl }; ssl.tls.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).collect::<Vec<_>>() };
+        let (g, p) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+        assert_eq!(suites(g, true).last(), Some(&rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256));
+        assert_eq!(suites(g, true).iter().filter(|s| !format!("{s:?}").starts_with("TLS13")).count(), 1);
+        assert!(suites(p, false).len() > suites(g, true).len());
+        let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_ciphers NOPE; } } }").unwrap_err();
+        assert!(e.contains("SSL_CTX_set_cipher_list(\"NOPE\") failed"), "{e}");
+        let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_ciphers @SECLEVEL=0; } } }").unwrap_err();
+        assert!(e.contains("\"grpc_ssl_ciphers\" value"), "{e}");
+        assert!(build_text("http { server { listen 127.0.0.1:8080; location / { grpc_ssl_ciphers NOPE; } } }").is_ok());
+    }
+
+    #[test]
     fn grpc_ssl_settings_are_apart_from_proxy_ssl() {
         let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_verify on; } } }").unwrap_err();
         assert!(e.contains("no grpc_ssl_trusted_certificate for grpc_ssl_verify"), "{e}");
@@ -6074,7 +6096,7 @@ mod tests {
         assert_eq!(ssl_to("grpc_ssl_crl"), Some((1, "crl")));
         assert_eq!(ssl_to("proxy_ssl_protocols"), Some((0, "protocols")));
         assert_eq!(ssl_to("uwsgi_ssl_conf_command"), Some((2, "conf_command")));
-        assert_eq!(ssl_to("grpc_ssl_ciphers"), None);
+        assert_eq!(ssl_to("grpc_ssl_ciphers"), Some((1, "ciphers")));
     }
 
     #[test]
