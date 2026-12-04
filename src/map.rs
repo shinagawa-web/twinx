@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::config::Directive;
 use crate::vars::{Request, Sent, Template};
 
-pub struct Map {
-    source: Template,
-    volatile: bool,
+pub struct Map<T = Template> {
+    pub source: T,
+    pub volatile: bool,
     hostnames: bool,
-    default: Option<Template>,
-    exact: Vec<(String, Template)>,
-    heads: Vec<(String, bool, Template)>,
-    tails: Vec<(String, Template)>,
-    regexes: Vec<(regex::Regex, Template)>,
+    default: Option<T>,
+    exact: Vec<(String, T)>,
+    heads: Vec<(String, bool, T)>,
+    tails: Vec<(String, T)>,
+    regexes: Vec<(regex::Regex, T)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,20 +38,20 @@ pub fn declare(block: &[Directive]) -> Result<(), String> {
         slots.push(slot);
     }
     for (d, slot) in maps.into_iter().zip(slots) {
-        let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default())?);
+        let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &Template::parse)?);
     }
     Ok(())
 }
 
-fn parse(source: &str, block: &[Directive]) -> Result<Map, String> {
-    let source = Template::parse(source)?;
+pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Result<T, String>) -> Result<Map<T>, String> {
+    let source = template(source)?;
     let hostnames = block.iter().any(|d| d.name == "hostnames" && d.args.is_empty());
     let mut map = Map { source, volatile: false, hostnames, default: None, exact: Vec::new(), heads: Vec::new(), tails: Vec::new(), regexes: Vec::new() };
     for d in block {
         let at = &d.at;
         if d.args.is_empty() && matches!(d.name.as_str(), "hostnames" | "volatile") { map.volatile |= d.name == "volatile"; continue }
         if d.args.len() != 1 || d.block.is_some() { return Err(format!("invalid number of the map parameters in {at}")) }
-        let value = Template::parse(&d.args[0]).map_err(|e| format!("{e} in {at}"))?;
+        let value = template(&d.args[0]).map_err(|e| format!("{e} in {at}"))?;
         let key = d.name.strip_prefix('\\').unwrap_or(&d.name);
         if d.name == "default" { map.default.get_or_insert(value); continue }
         if let Some(re) = key.strip_prefix('~') {
@@ -92,8 +92,10 @@ impl Map {
         if !self.volatile { r.shared.geo.lock().unwrap().push((key, value.clone())) }
         value
     }
+}
 
-    fn find(&self, key: &str) -> Option<&Template> {
+impl<T> Map<T> {
+    pub fn find(&self, key: &str) -> Option<&T> {
         let low = key.to_ascii_lowercase();
         let name = if self.hostnames { low.strip_suffix('.').unwrap_or(&low) } else { &low };
         let exact = self.exact.iter().find(|e| e.0 == name).map(|e| &e.1);
