@@ -1939,7 +1939,8 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
     Cow::Owned(Level {
         proxy_h2: true, proxy_http_11: true, proxy_set_header: headers, proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
         proxy_pass_trailers: true, proxy_connect_timeout: connect, proxy_read_timeout: read, proxy_send_timeout: send, proxy_cache: None, proxy_method: None, proxy_set_body: None,
-        proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: Vec::new(), proxy_pass_header: Vec::new(), proxy_intercept_errors: level.grpc_intercept_errors,
+        proxy_pass_request_headers: true, proxy_pass_request_body: true, proxy_redirect: None, proxy_hide_header: level.grpc_hide_header.clone(), proxy_pass_header: level.grpc_pass_header.clone(), proxy_intercept_errors: level.grpc_intercept_errors,
+        proxy_ignore_headers: level.grpc_ignore_headers.clone(), proxy_bind: level.grpc_bind.clone(), proxy_socket_keepalive: level.grpc_socket_keepalive,
         proxy_ssl: level.grpc_ssl.clone(), proxy_next_upstream: level.grpc_next_upstream.0.clone(), proxy_next_upstream_tries: level.grpc_next_upstream.1, proxy_next_upstream_timeout: level.grpc_next_upstream.2, proxy_store: None,
         ..level.clone()
     })
