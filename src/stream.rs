@@ -149,6 +149,12 @@ pub async fn read_more<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: 
     Ok(n)
 }
 
+pub async fn read_more_within<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: usize, time: Duration) -> usize {
+    let room = max.saturating_sub(buf.len());
+    if room == 0 { return 0 }
+    within(Some(time), read_more(s, buf, room)).await.and_then(Result::ok).unwrap_or(0)
+}
+
 thread_local! {
     static SPARE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) }
 }
