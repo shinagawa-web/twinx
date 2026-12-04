@@ -350,7 +350,11 @@ async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStr
             Some(Ok((HEADERS, block))) => break block,
             Some(Ok((DATA, _))) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             Some(Ok(_)) => {}
-            Some(Err(_)) => return conn.close(FRAME_UNEXPECTED.into(), b""),
+            Some(Err(Broken::Reset)) => {
+                let _ = send.reset(NO_ERROR.into());
+                return session.cancel(sid);
+            }
+            Some(Err(Broken::Bad)) => return conn.close(FRAME_UNEXPECTED.into(), b""),
             None => return,
         }
     };
@@ -1074,6 +1078,23 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got.borrow().clone(), Some((Some("200".to_string()), Some(u64::from(NO_ERROR)), vec![DECODER, 0x40])));
+    }
+
+    #[test]
+    fn a_stream_reset_before_its_headers_are_read_is_reset_in_turn() {
+        let dir = std::env::temp_dir().join(format!("twinx-h3-early-reset-{}", std::process::id()));
+        let got = Rc::new(RefCell::new(None));
+        let seen = got.clone();
+        over_quic(configured(&dir, "location / { return 200 ok; }"), |conn| async move {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(&[HEADERS as u8]).await.unwrap();
+            send.reset(0x010c_u32.into()).unwrap();
+            let reset = tokio::time::timeout(std::time::Duration::from_secs(5), recv.read_chunk(usize::MAX, true)).await;
+            let reset = matches!(reset, Ok(Err(quinn::ReadError::Reset(code))) if u64::from(code) == u64::from(NO_ERROR));
+            *seen.borrow_mut() = Some((reset, conn.close_reason().is_none()));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(*got.borrow(), Some((true, true)));
     }
 
     #[test]
