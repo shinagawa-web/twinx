@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
@@ -244,6 +245,61 @@ impl rustls::server::StoresServerSessions for Renamed<dyn rustls::server::Stores
     fn can_cache(&self) -> bool {
         self.0.can_cache()
     }
+}
+
+thread_local! { static RESUMED: Cell<bool> = const { Cell::new(false) } }
+
+pub fn take_resumed() -> bool {
+    RESUMED.with(|r| r.replace(false))
+}
+
+fn noted(found: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if found.is_some() { RESUMED.with(|r| r.set(true)); }
+    found
+}
+
+#[derive(Debug)]
+struct Noted<T: ?Sized>(Arc<T>);
+
+impl rustls::server::ProducesTickets for Noted<dyn rustls::server::ProducesTickets> {
+    fn enabled(&self) -> bool {
+        self.0.enabled()
+    }
+
+    fn lifetime(&self) -> u32 {
+        self.0.lifetime()
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.0.encrypt(plain)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        noted(self.0.decrypt(cipher))
+    }
+}
+
+impl rustls::server::StoresServerSessions for Noted<dyn rustls::server::StoresServerSessions> {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.0.put(key, value)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        noted(self.0.get(key))
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        noted(self.0.take(key))
+    }
+
+    fn can_cache(&self) -> bool {
+        self.0.can_cache()
+    }
+}
+
+pub fn noting(config: &mut ServerConfig) {
+    config.session_storage = Arc::new(Noted(config.session_storage.clone()));
+    config.ticketer = Arc::new(Noted(config.ticketer.clone()));
 }
 
 /// Keeps a session a TLS 1.3 client resumes, as OpenSSL does; rustls's cache would drop it.
@@ -743,9 +799,13 @@ impl ServerTls {
         if self.named.is_some() { return None }
         let mut config = (*self.config).clone();
         config.alpn_protocols = vec![b"h3".to_vec()];
-        config.max_early_data_size = 0;
-        // QUIC resends a ticket the client has not acknowledged yet, and nginx-tests' client takes a ticket sent again for a different one.
-        config.send_tls13_tickets = 0;
+        if config.max_early_data_size > 0 {
+            config.max_early_data_size = u32::MAX;
+        } else {
+            // QUIC resends a ticket the client has not acknowledged yet, and nginx-tests' client takes a ticket sent again for a different one.
+            config.send_tls13_tickets = 0;
+        }
+        noting(&mut config);
         Some(config)
     }
 
@@ -1281,6 +1341,19 @@ pub async fn connect(tcp: TcpStream, (peer, name): (IpAddr, Option<&str>), timeo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_found_for_a_handshake_is_noted_once() {
+        let store: Arc<dyn rustls::server::StoresServerSessions> = rustls::server::ServerSessionMemoryCache::new(4);
+        let noted = Noted(store);
+        take_resumed();
+        assert!(rustls::server::StoresServerSessions::put(&noted, b"id".to_vec(), b"session".to_vec()));
+        assert!(rustls::server::StoresServerSessions::get(&noted, b"other").is_none());
+        assert!(!take_resumed());
+        assert_eq!(rustls::server::StoresServerSessions::take(&noted, b"id"), Some(b"session".to_vec()));
+        assert!(take_resumed());
+        assert!(!take_resumed());
+    }
 
     fn hello(name: &str) -> Vec<u8> {
         let host = [&[0u8][..], &(name.len() as u16).to_be_bytes(), name.as_bytes()].concat();

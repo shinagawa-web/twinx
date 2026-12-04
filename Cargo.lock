@@ -1338,6 +1338,7 @@ dependencies = [
  "pkcs8",
  "pwhash",
  "quinn",
+ "quinn-proto",
  "regex",
  "ring",
  "rustls",
