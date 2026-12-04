@@ -98,6 +98,7 @@ pub struct Group {
     pub zone: Option<String>,
     pub memory: std::sync::OnceLock<&'static crate::shm::Zone>,
     resolved: std::sync::RwLock<Option<Arc<Group>>>,
+    sessions: Box<[Arc<rustls::client::ClientSessionMemoryCache>]>,
     current: std::sync::Mutex<Vec<i64>>,
     conns: Conns,
     failed: std::sync::Mutex<Vec<Failed>>,
@@ -175,7 +176,8 @@ impl Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
         let conns = Conns::Local(peers.iter().map(|_| AtomicU64::new(0)).collect());
-        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, zone: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), current, conns, failed }
+        let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, zone: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, current, conns, failed }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Group> {
@@ -411,6 +413,12 @@ impl Group {
         Some(best)
     }
 
+    fn resuming(&self, i: usize, base: &Arc<rustls::ClientConfig>) -> Arc<rustls::ClientConfig> {
+        let mut c = (**base).clone();
+        c.resumption = rustls::client::Resumption::store(self.sessions[i].clone());
+        Arc::new(c)
+    }
+
     fn single(&self) -> bool {
         self.peers.len() == 1 && !self.peers[0].backup
     }
@@ -582,6 +590,7 @@ struct Session<'a> {
     sets: RefCell<Vec<(String, Vec<u8>)>>,
     udp: bool,
     picked: RefCell<Option<(Arc<Group>, usize)>>,
+    resumed: RefCell<Option<(Arc<Group>, usize)>>,
     held: RefCell<Option<Held>>,
 }
 
@@ -591,7 +600,7 @@ impl<'a> Session<'a> {
     }
 
     fn new(maps: &'a Maps, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
-        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), held: RefCell::default() }
+        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default() }
     }
 }
 
@@ -1019,6 +1028,10 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                 },
                 None => base.clone(),
             };
+            let tls = match session.resumed.borrow().as_ref().filter(|_| server.proxy_ssl_reuse) {
+                Some((group, i)) => group.resuming(*i, &tls),
+                None => tls,
+            };
             let tls = &tls;
             let ip = session.upstream.borrow().addr.map_or([127, 0, 0, 1].into(), |a| a.ip());
             let name = (server.proxy_ssl_server_name || server.proxy_ssl_verify.0).then(|| match (&server.proxy_ssl_name, &server.pass_var) {
@@ -1127,7 +1140,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         if !tried.is_empty() && (!server.next_upstream || tried.len() == server.next_upstream_tries || (!server.next_upstream_timeout.is_zero() && first.elapsed() >= server.next_upstream_timeout)) { return None }
         let addr = match &group {
             Some(group) => match group.choose(&tried, hashing.as_mut()) {
-                Some(i) => { tried.push(i); *session.picked.borrow_mut() = Some((group.clone(), i)); *session.held.borrow_mut() = Some(group.hold(i)); group.peers[i].addr }
+                Some(i) => { tried.push(i); *session.picked.borrow_mut() = Some((group.clone(), i)); *session.resumed.borrow_mut() = Some((group.clone(), i)); *session.held.borrow_mut() = Some(group.hold(i)); group.peers[i].addr }
                 None => {
                     if tried.is_empty() {
                         *session.upstream_name.borrow_mut() = Some(group.name.clone());
@@ -1673,7 +1686,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), held: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), tries: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false, picked: RefCell::default(), resumed: RefCell::default(), held: RefCell::default() }
     }
 
     #[test]
@@ -1849,6 +1862,15 @@ mod tests {
         assert!(matches!(resolved.balance, Balance::LeastConn) && resolved.resolving.is_empty());
         *g.resolved.write().unwrap() = Some(Arc::new(g.with(&[Vec::new()])));
         assert_eq!(g.now().peers.len(), 1);
+    }
+
+    #[test]
+    fn each_peer_resumes_its_own_sessions() {
+        let peer = Peer { name: String::new(), addr: SocketAddr::from(([127, 0, 0, 1], 1)), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
+        let (g, other) = (Group::new("u".into(), vec![peer.clone(), peer.clone()]), Group::new("u2".into(), vec![peer]));
+        assert!(!Arc::ptr_eq(&g.sessions[0], &g.sessions[1]) && !Arc::ptr_eq(&g.sessions[0], &other.sessions[0]));
+        let base = crate::tls::client((true, false, [true, true]), None, None).unwrap();
+        assert!(!Arc::ptr_eq(&g.resuming(0, &base), &base));
     }
 
     #[test]
