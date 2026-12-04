@@ -139,7 +139,7 @@ pub fn template_with(value: &str, maps: &[String]) -> Result<Vec<Piece>, String>
         };
         let lower = name.to_ascii_lowercase();
         let capture = !lower.is_empty() && lower.bytes().all(|c| c.is_ascii_digit());
-        if !capture && !VARIABLES.contains(&lower.as_str()) && !maps.contains(&lower) { return Err(lower) }
+        if !capture && !VARIABLES.contains(&lower.as_str()) && !maps.contains(&lower) && !lower.starts_with("proxy_protocol_tlv_") { return Err(lower) }
         pieces.push(Piece::Var(lower));
         rest = next;
     }
@@ -235,6 +235,7 @@ impl Session<'_> {
             "upstream_first_byte_time" => { up.addr?; up.first_byte.map_or_else(|| "-".into(), seconds) }
             "upstream_session_time" => { up.addr?; seconds(up.session?) }
             "limit_conn_status" => self.conn_status.get()?.to_string(),
+            _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
                 drop(up);
                 let map = self.maps.0.iter().rev().find(|m| m.0 == name).map(|m| &m.1);
@@ -916,6 +917,18 @@ mod tests {
         assert_eq!(template_with("a$remote_addr-${SERVER_PORT}b", &[]).unwrap(), [Piece::Text("a".into()), Piece::Var("remote_addr".into()), Piece::Text("-".into()), Piece::Var("server_port".into()), Piece::Text("b".into())]);
         assert_eq!(template_with("$nosuch", &[]).unwrap_err(), "nosuch");
         assert_eq!(template_with("plain", &[]).unwrap(), [Piece::Text("plain".into())]);
+    }
+
+    #[test]
+    fn proxy_protocol_tlvs_are_read_by_name_or_type() {
+        let pieces = template_with("$proxy_protocol_tlv_alpn|$proxy_protocol_tlv_0x0ae|$proxy_protocol_tlv_ssl_cn|$proxy_protocol_tlv_ssl_verify|$proxy_protocol_tlv_netns", &[]).unwrap();
+        let maps = Maps::default();
+        let mut s = session(&maps);
+        assert_eq!(s.eval(&pieces, &crate::vars::Now::default()), b"||||");
+        let ssl = [&[1, 0, 0, 0, 7][..], &[0x22, 0, 2], b"cn"].concat();
+        let tlvs = [&[1, 0, 2][..], b"h2", &[0xae, 0, 1], b"x", &[0x20, 0, u8::try_from(ssl.len()).unwrap()], &ssl].concat();
+        s.proxied = Some(crate::proxy_protocol::Proxied { src: None, dst: None, tlvs });
+        assert_eq!(s.eval(&pieces, &crate::vars::Now::default()), b"h2|x|cn|7|");
     }
 
     #[test]
