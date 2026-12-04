@@ -889,6 +889,9 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     let mut reading = true;
     if up.send(&d.first).await.is_ok() { t.upstream_sent.set(d.first.len() as u64) }
     let mut buf = vec![0u8; 65536];
+    let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &now))).unwrap_or(0);
+    let (mut upload, mut download) = (Pace::new(rate(&server.upload_rate)), Pace::new(rate(&server.download_rate)));
+    upload.done = d.first.len() as u64;
     let counts = |requests: usize, responses: usize| format!("packets from/to client:{requests}/{responses}, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
     loop {
         if server.requests > 0 && requests >= server.requests { d.detach() }
@@ -898,18 +901,20 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
             break
         }
         tokio::select! {
-            more = d.more.recv(), if d.detach.is_some() => match more {
+            more = async { upload.allow(1).await; d.more.recv().await }, if d.detach.is_some() => match more {
                 Some(data) => {
+                    upload.read(data.len());
                     requests += 1;
                     t.received.set(t.received.get() + data.len() as u64);
                     if up.send(&data).await.is_ok() { t.upstream_sent.set(t.upstream_sent.get() + data.len() as u64) }
                 }
                 None => d.detach(),
             },
-            got = up.recv(&mut buf), if reading => {
+            got = async { download.allow(1).await; up.recv(&mut buf).await }, if reading => {
                 responses += 1;
                 match got {
                     Ok(n) => {
+                        download.read(n);
                         if t.first_byte.get().is_none() { t.first_byte.set(Some(Instant::now())) }
                         t.upstream_received.set(t.upstream_received.get() + n as u64);
                         if d.socket.send_to(&buf[..n], session.peer).await.is_ok() { t.sent.set(t.sent.get() + n as u64) }
@@ -1124,6 +1129,30 @@ mod tests {
             assert_eq!(run(Some(1), 0, None).await.0, 502);
             assert!(started.elapsed() >= Duration::from_millis(200));
             assert_eq!(run(None, 0, None).await.0, 200);
+        });
+    }
+
+    #[test]
+    fn a_udp_upload_rate_counts_the_first_datagram_and_delays_the_next_whole() {
+        crate::stream::block_on(async {
+            let backend = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let front = std::rc::Rc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let listen = front.local_addr().unwrap();
+            let maps = Maps::default();
+            let (to, more) = tokio::sync::mpsc::unbounded_channel();
+            to.send(vec![b'y'; 1000]).unwrap();
+            let datagrams = Datagrams { socket: front.clone(), first: vec![b'x'; 1000], more, detach: Some(Box::new(|| {})) };
+            let server = Server { pass: Some(backend.local_addr().unwrap()), responses: Some(0), requests: 2, upload_rate: vec![Piece::Text("500".into())], ..Server::default() };
+            let session = Session::new(&maps, (listen, listen, listen), true);
+            let started = Instant::now();
+            let ((), ()) = tokio::join!(udp_session(&server, &session, datagrams), async {
+                let mut buf = [0u8; 2000];
+                assert_eq!(backend.recv(&mut buf).await.unwrap(), 1000);
+                assert!(started.elapsed() < Duration::from_millis(500));
+                assert_eq!((backend.recv(&mut buf).await.unwrap(), buf[0]), (1000, b'y'));
+                assert!(started.elapsed() >= Duration::from_millis(1000));
+            });
+            drop(to);
         });
     }
 
