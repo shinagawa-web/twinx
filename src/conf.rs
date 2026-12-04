@@ -39,6 +39,12 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("user", MAIN, 1, 2, false),
     ("ssl_object_cache_inheritable", MAIN, 1, 1, false),
     ("worker_rlimit_nofile", MAIN, 1, 1, false),
+    ("worker_rlimit_core", MAIN, 1, 1, false),
+    ("worker_priority", MAIN, 1, 1, false),
+    ("master_process", MAIN, 1, 1, false),
+    ("lock_file", MAIN, 1, 1, false),
+    ("debug_points", MAIN, 1, 1, false),
+    ("pcre_jit", MAIN, 1, 1, false),
     ("worker_processes", MAIN, 1, 1, false),
     ("working_directory", MAIN, 1, 1, false),
     ("worker_shutdown_timeout", MAIN, 1, 1, false),
@@ -1192,6 +1198,9 @@ pub struct Config {
     pub daemon: bool,
     pub pid: PathBuf,
     pub rlimit_nofile: Option<u64>,
+    pub rlimit_core: Option<u64>,
+    pub priority: i32,
+    pub master_process: bool,
     pub shutdown_timeout: Option<Duration>,
     pub timer_resolution: Duration,
     pub working_directory: Option<PathBuf>,
@@ -1330,7 +1339,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), stream_resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -1353,6 +1362,20 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
         match d.name.as_str() {
             "daemon" => config.daemon = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "pid" => config.pid = b.path(&d.args[0]),
+            "worker_rlimit_core" => config.rlimit_core = Some(size(&d.args[0]).map_err(|_| format!("\"worker_rlimit_core\" directive invalid value in {}", d.at))?),
+            "worker_priority" => {
+                let (minus, digits) = match d.args[0].as_bytes().first() { Some(b'-') => (true, &d.args[0][1..]), Some(b'+') => (false, &d.args[0][1..]), _ => (false, &d.args[0][..]) };
+                let n: i32 = digits.parse().ok().filter(|_| digits.bytes().all(|b| b.is_ascii_digit())).ok_or_else(|| format!("\"worker_priority\" directive invalid number in {}", d.at))?;
+                config.priority = if minus { -n } else { n };
+            }
+            "master_process" => config.master_process = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
+            // Only checked: with atomic operations nginx makes no lock file, and twinx needs none.
+            "lock_file" => {}
+            // Only checked: they change what happens on an internal error, which twinx has none of.
+            "debug_points" if ["stop", "abort"].contains(&d.args[0].as_str()) => {}
+            "debug_points" => return Err(format!("invalid value \"{}\" in \"debug_points\" directive, it must be \"stop\" or \"abort\" in {}", d.args[0], d.at)),
+            // Only checked: regular expressions match the same with or without JIT.
+            "pcre_jit" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "worker_rlimit_nofile" => config.rlimit_nofile = Some(d.args[0].parse().map_err(|_| format!("invalid number in {}", d.at))?),
             // SAFETY: sysconf() only reads a system value.
             "worker_processes" if d.args[0] == "auto" => config.workers = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize,
@@ -5104,6 +5127,25 @@ mod tests {
         }
         let (built, notes) = analyzed("error_log syslog:server=host.invalid;");
         assert!(built.is_ok() && notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn main_context_directives_are_taken() {
+        let c = build_text("worker_priority -5; worker_rlimit_core 1m; master_process off; lock_file logs/nginx.lock; debug_points abort; pcre_jit on; http { }").unwrap();
+        assert_eq!((c.priority, c.rlimit_core, c.master_process), (-5, Some(1 << 20), false));
+        let c = build_text("worker_priority +10; http { }").unwrap();
+        assert_eq!((c.priority, c.rlimit_core, c.master_process), (10, None, true));
+        for (conf, err) in [
+            ("worker_priority x;", "\"worker_priority\" directive invalid number in t.conf:1"),
+            ("worker_priority 1; worker_priority 2;", "\"worker_priority\" directive is duplicate in t.conf:1"),
+            ("worker_rlimit_core x;", "\"worker_rlimit_core\" directive invalid value in t.conf:1"),
+            ("master_process no;", "invalid value \"no\" in \"master_process\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("debug_points x;", "invalid value \"x\" in \"debug_points\" directive, it must be \"stop\" or \"abort\" in t.conf:1"),
+            ("pcre_jit x;", "invalid value \"x\" in \"pcre_jit\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("http { pcre_jit on; }", "\"pcre_jit\" directive is not allowed here in t.conf:1"),
+        ] {
+            assert_eq!(build_text(conf).unwrap_err(), err, "{conf}");
+        }
     }
 
     #[test]

@@ -184,6 +184,11 @@ fn run(a: &Args) -> Result<(), String> {
     std::fs::write(&pid, format!("{}\n", std::process::id())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
     // nginx names itself at startup ("nginx/x.y.z", ngx_os_status); twinx writes its own name.
     log(&config.notice_logs, "notice", http::NAME);
+    if !config.master_process {
+        serve(&config, &listeners, &set);
+        let _ = std::fs::remove_file(&pid);
+        return Ok(())
+    }
     let mut workers = spawn(&config, &listeners, &set)?;
     let mut old = Vec::new();
     let sig = loop {
@@ -324,12 +329,26 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
     let limit = config.rlimit_nofile.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
     // SAFETY: setrlimit() only reads the structure it is given.
     if let Some(l) = limit { unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) }; }
+    if let Some(n) = config.rlimit_core {
+        let l = libc::rlimit { rlim_cur: n, rlim_max: n };
+        // SAFETY: setrlimit() only reads the structure it is given.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &l) } == -1 { alert(config, &format!("setrlimit(RLIMIT_CORE, {n}) failed {}", http::os_error(&std::io::Error::last_os_error()))) }
+    }
+    // SAFETY: setpriority() changes only this process's nice value.
+    if config.priority != 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, config.priority) } == -1 {
+        alert(config, &format!("setpriority({}) failed {}", config.priority, http::os_error(&std::io::Error::last_os_error())));
+    }
     if let Some(u) = &config.user { switch_user(config, u) }
     if let Some((dir, Err(e))) = config.working_directory.as_ref().map(|d| (d, std::env::set_current_dir(d))) {
         let reason = e.to_string().split(" (os error").next().unwrap_or_default().to_string();
         alert(config, &format!("chdir(\"{}\") failed ({}: {reason})", dir.display(), e.raw_os_error().unwrap_or(0)));
         std::process::exit(2)
     }
+    serve(config, listeners, set);
+    std::process::exit(0)
+}
+
+fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) {
     crate::clock::keep_for(config.timer_resolution);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| fail(&e.to_string(), None));
     tokio::task::LocalSet::new().block_on(&runtime, async {
@@ -345,7 +364,6 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
             quit(config, &signals, http::shut_down(accepting, config.shutdown_timeout)).await
         }
     });
-    std::process::exit(0)
 }
 
 /// Runs a graceful shutdown, unless a TERM or INT comes first, whether it is pending already or
