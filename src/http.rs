@@ -1933,6 +1933,8 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_pass_request_headers: level.scgi_pass_request_headers, proxy_pass_request_body: level.scgi_pass_request_body, proxy_store: None,
             proxy_cache: level.scgi_cache.clone(), proxy_cache_key: level.scgi_cache_key.clone(), proxy_cache_valid: level.scgi_cache_valid.clone(), proxy_buffering: level.scgi_buffering,
             proxy_cache_bypass: level.scgi_cache_bypass.clone(), proxy_no_cache: level.scgi_no_cache.clone(), proxy_cache_post: level.scgi_cache_post, proxy_cache_min_uses: level.scgi_cache_min_uses, proxy_cache_revalidate: level.scgi_cache_revalidate,
+            proxy_cache_use_stale: level.scgi_cache_use_stale.clone(), proxy_cache_background_update: level.scgi_cache_background_update, proxy_cache_lock: level.scgi_cache_lock,
+            proxy_cache_lock_timeout: level.scgi_cache_lock_timeout, proxy_cache_lock_age: level.scgi_cache_lock_age, proxy_cache_max_range_offset: level.scgi_cache_max_range_offset,
             proxy_buffer_size: level.scgi_buffer_size, proxy_buffers: level.scgi_buffers, proxy_busy_buffers_size: level.scgi_busy_buffers_size, proxy_temp_file_write_size: level.scgi_temp_file_write_size,
             proxy_max_temp_file_size: level.scgi_max_temp_file_size, proxy_temp_path: level.scgi_temp_path.clone(), proxy_temp_levels: level.scgi_temp_levels.clone(), proxy_limit_rate: level.scgi_limit_rate.clone(),
             ..level.clone()
@@ -5416,6 +5418,19 @@ pub(crate) mod tests {
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (2, 1, 2, false, false));
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (0, 0, 1, true, true));
+    }
+
+    #[test]
+    fn scgi_stale_and_lock_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_cache_use_stale error; proxy_cache_lock on; proxy_cache_max_range_offset 9; server { location / { scgi_pass 127.0.0.1:1; scgi_cache_use_stale updating http_500; scgi_cache_background_update on; scgi_cache_lock_timeout 300ms; scgi_cache_lock_age 2s; scgi_cache_max_range_offset 2; } location /l { scgi_pass 127.0.0.1:1; scgi_cache_lock on; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((l.proxy_cache_use_stale.as_slice(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset), (&["updating".to_string(), "http_500".to_string()][..], true, false, Some(2)));
+        assert_eq!((l.proxy_cache_lock_timeout, l.proxy_cache_lock_age), (Duration::from_millis(300), Duration::from_secs(2)));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert_eq!((l.proxy_cache_use_stale.len(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset), (0, false, true, None));
+        assert_eq!(l.proxy_cache_lock_timeout, crate::cache::LOCK_TIMEOUT);
     }
 
     #[test]
