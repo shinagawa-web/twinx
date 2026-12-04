@@ -134,6 +134,8 @@ pub struct Server {
     pub pass_var: Option<Vec<Piece>>,
     pub groups: Arc<Vec<Arc<Group>>>,
     pub half_close: bool,
+    pub buffer: usize,
+    pub nodelay: bool,
     pub next_upstream: bool,
     pub next_upstream_tries: usize,
     pub next_upstream_timeout: Duration,
@@ -157,7 +159,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, buffer: BUFFER, nodelay: true, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
     }
 }
 
@@ -623,10 +625,11 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
         return (Some(client), End::Done)
     }
     let mut head = server.proxy_protocol.then(|| crate::proxy_protocol::header(session.remote, session.local));
-    if let Some(tcp) = client.tcp() { let _ = tcp.set_nodelay(true); }
+    if let Some(tcp) = client.tcp().filter(|_| server.nodelay) { let _ = tcp.set_nodelay(true); }
     let rate = |pieces: &[Piece]| crate::conf::size(&String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default()))).unwrap_or(0);
     let rates = (rate(&server.upload_rate), rate(&server.download_rate));
     let Some((mut up, started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return (Some(client), End::Done) };
+    if let Up::Tcp(s) = &up && server.nodelay { let _ = s.set_nodelay(true); }
     up = match (up, &server.proxy_ssl) {
         (up, None) | (up @ (Up::Unix(_) | Up::Tls(_)), _) => up,
         (Up::Tcp(mut s), Some(base)) => {
@@ -669,15 +672,15 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     let upstream_ended = match &mut up {
         Up::Tcp(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
-            pipe(&mut client, s, server.timeout, rates, traffic, server.half_close).await
+            pipe(&mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer)).await
         }
         Up::Unix(s) => {
             if !first.is_empty() && s.write_all(&first).await.is_err() { return (Some(client), End::Up(up)) }
-            pipe(&mut client, s, server.timeout, rates, traffic, server.half_close).await
+            pipe(&mut client, s, server.timeout, rates, traffic, (server.half_close, server.buffer)).await
         }
         Up::Tls(s) => {
             if !first.is_empty() && (s.write_all(&first).await.is_err() || s.flush().await.is_err()) { return (Some(client), End::Up(up)) }
-            pipe(&mut client, &mut **s, server.timeout, rates, traffic, server.half_close).await
+            pipe(&mut client, &mut **s, server.timeout, rates, traffic, (server.half_close, server.buffer)).await
         }
     };
     let t = traffic;
@@ -825,8 +828,8 @@ impl Pace {
     }
 }
 
-pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, half_close: bool) -> bool {
-    let (mut a, mut b) = (vec![0u8; BUFFER], vec![0u8; BUFFER]);
+pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (impl AsyncRead + AsyncWrite + Unpin), timeout: Duration, (upload, download): (u64, u64), traffic: &Traffic, (half_close, buffer): (bool, usize)) -> bool {
+    let (mut a, mut b) = (vec![0u8; buffer], vec![0u8; buffer]);
     let (mut upward, mut downward) = (Pace::new(upload), Pace::new(download));
     let add = |c: &Cell<u64>, n: usize| c.set(c.get() + n as u64);
     let (mut client_open, mut up_open) = (true, true);
@@ -925,7 +928,7 @@ mod tests {
     fn a_half_closed_side_is_shut_down_on_the_other_and_the_rest_still_flows() {
         crate::stream::block_on(async {
             let ((mut client, mut client_end), (mut up, mut up_end)) = (tokio::io::duplex(64), tokio::io::duplex(64));
-            let piping = tokio::task::spawn_local(async move { pipe(&mut client, &mut up, Duration::from_secs(5), (0, 0), &Traffic::default(), true).await });
+            let piping = tokio::task::spawn_local(async move { pipe(&mut client, &mut up, Duration::from_secs(5), (0, 0), &Traffic::default(), (true, BUFFER)).await });
             client_end.shutdown().await.unwrap();
             let mut got = Vec::new();
             assert_eq!(up_end.read_to_end(&mut got).await.unwrap(), 0);
@@ -1328,7 +1331,7 @@ mod tests {
             let (mut client, _ours) = tokio::io::duplex(64);
             let (mut up, _theirs) = tokio::io::duplex(64);
             let started = Instant::now();
-            pipe(&mut client, &mut up, Duration::from_millis(50), (0, 0), &Traffic::default(), false).await;
+            pipe(&mut client, &mut up, Duration::from_millis(50), (0, 0), &Traffic::default(), (false, BUFFER)).await;
             assert!(started.elapsed() < Duration::from_secs(5));
         });
     }
