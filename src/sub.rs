@@ -1,3 +1,4 @@
+#[derive(Debug)]
 pub struct Matches {
     pairs: Vec<(Vec<u8>, usize)>,
     min: usize,
@@ -28,10 +29,15 @@ impl Matches {
 
     /// The body with each match replaced by `value` of its pattern's position, each pattern
     /// only once when `once`. A match the body ends in the middle of leaves the rest as it is.
-    pub fn replace(&self, body: &[u8], once: bool, mut value: impl FnMut(usize) -> Vec<u8>) -> Vec<u8> {
+    pub fn replace(&self, body: &[u8], once: bool, value: impl FnMut(usize) -> Vec<u8>) -> Vec<u8> {
+        let (mut out, kept) = self.replace_in(body, once, &mut vec![false; self.pairs.len()], value);
+        out.extend_from_slice(&body[kept..]);
+        out
+    }
+
+    fn replace_in(&self, body: &[u8], once: bool, used: &mut [bool], mut value: impl FnMut(usize) -> Vec<u8>) -> (Vec<u8>, usize) {
         let (mut out, mut copied, mut offset) = (Vec::with_capacity(body.len()), 0, self.min - 1);
-        let mut used = vec![false; self.pairs.len()];
-        let mut applied = 0;
+        let mut applied = used.iter().filter(|u| **u).count();
         'scan: while offset < body.len() && !(once && applied == self.pairs.len()) {
             let c = body[offset].to_ascii_lowercase() as usize;
             if self.shift[c] > 0 {
@@ -52,8 +58,31 @@ impl Matches {
             }
             offset += 1;
         }
-        out.extend_from_slice(&body[copied..]);
-        out
+        let begins = |at: usize| self.pairs.iter().zip(used.iter()).any(|((p, _), u)| !(once && *u) && p.len() > body.len() - at && body[at..].iter().zip(p).all(|(b, p)| b.to_ascii_lowercase() == *p));
+        let kept = (copied..body.len()).find(|&at| begins(at)).unwrap_or(body.len());
+        out.extend_from_slice(&body[copied..kept]);
+        (out, kept)
+    }
+}
+
+#[derive(Debug)]
+pub struct Streaming { matches: Box<Matches>, values: Vec<Vec<u8>>, once: bool, used: Vec<bool>, held: Vec<u8> }
+
+impl Streaming {
+    pub fn new(matches: Box<Matches>, values: Vec<Vec<u8>>, once: bool) -> Streaming {
+        let used = vec![false; matches.pairs.len()];
+        Streaming { matches, values, once, used, held: Vec::new() }
+    }
+
+    pub fn push(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        self.held.extend_from_slice(data);
+        let (replaced, kept) = self.matches.replace_in(&self.held, self.once, &mut self.used, |i| self.values[i].clone());
+        out.extend(replaced);
+        self.held.drain(..kept);
+    }
+
+    pub fn end(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.held);
     }
 }
 
@@ -85,5 +114,26 @@ mod tests {
     fn leaves_a_match_cut_by_the_end() {
         assert_eq!(replaced(&["xy", "abcd"], "abcxyab", false), "abc<0>ab");
         assert_eq!(replaced(&["abcd"], "zabc", false), "zabc");
+    }
+
+    #[test]
+    fn streaming_holds_back_only_what_may_begin_a_match() {
+        let m = Matches::new(vec![(b"za".to_vec(), 0), (b"abc".to_vec(), 1)]).unwrap();
+        let mut s = Streaming::new(Box::new(m), vec![b"<0>".to_vec(), b"<1>".to_vec()], false);
+        let mut out = Vec::new();
+        s.push(b"xyz", &mut out);
+        assert_eq!(out, b"xy");
+        s.push(b"aXab", &mut out);
+        assert_eq!(out, b"xy<0>X");
+        s.push(b"cab", &mut out);
+        assert_eq!(out, b"xy<0>X<1>");
+        s.end(&mut out);
+        assert_eq!(out, b"xy<0>X<1>ab");
+        let m = Matches::new(vec![(b"ab".to_vec(), 0)]).unwrap();
+        let mut s = Streaming::new(Box::new(m), vec![b"!".to_vec()], true);
+        let mut out = Vec::new();
+        s.push(b"xyz", &mut out);
+        s.push(b"aba", &mut out);
+        assert_eq!(out, b"xyz!a");
     }
 }
