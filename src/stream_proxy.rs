@@ -131,11 +131,12 @@ pub struct Server {
     pub name_regexes: Vec<regex::Regex>,
     pub server_name: String,
     pub sessions: crate::tls::Sessions,
+    pub sets: Vec<(String, Vec<Piece>)>,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
     }
 }
 
@@ -198,6 +199,7 @@ struct Session<'a> {
     ssl_reused: Cell<bool>,
     ssl_server_name: RefCell<Option<String>>,
     server_name: RefCell<String>,
+    sets: RefCell<Vec<(String, Vec<u8>)>>,
 }
 
 fn seconds(d: Duration) -> String {
@@ -259,6 +261,7 @@ impl Session<'_> {
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
                 drop(up);
+                if let Some(v) = self.sets.borrow().iter().rev().find(|v| v.0 == name) { return Some(v.1.clone()) }
                 let map = self.maps.0.iter().rev().find(|m| m.0 == name).map(|m| &m.1);
                 let geo = self.maps.1.iter().rev().find(|g| g.0 == name);
                 if map.is_none() && geo.is_none() { return self.captures.borrow().iter().rev().find(|c| c.0 == name).map(|c| c.1.clone()) }
@@ -377,7 +380,7 @@ pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs
 
 async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(first) = servers.first() else { return };
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), server_name: RefCell::default() };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() };
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
@@ -451,6 +454,10 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
         let trusted = server.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(session.peer.ip())));
         if let Some(src) = proxied.src.filter(|_| trusted) { session.remote = src }
         session.proxied = Some(proxied);
+    }
+    for (name, value) in &server.sets {
+        let value = session.eval(value, &crate::vars::Now::default());
+        session.sets.borrow_mut().push((name.clone(), value));
     }
     let _held = match crate::limit::hold_with(&server.conn_limits, |key| session.eval(key, &crate::vars::Now::default())) {
         None => None,
@@ -949,7 +956,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), server_name: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() }
     }
 
     #[test]
@@ -971,6 +978,20 @@ mod tests {
         assert_eq!(get(&s, "peer"), "none");
         let block = crate::config::parse("proxy 127.0.0.1;", std::path::Path::new("t")).unwrap();
         assert_eq!(crate::geo::parse(&["$g".to_string()], &block, "t:0", true).unwrap_err(), "invalid network \"proxy\" in t:1");
+    }
+
+    #[test]
+    fn a_set_variable_takes_the_place_of_a_map_and_is_not_found_until_set() {
+        let names = ["m".to_string(), "v".to_string()];
+        let m = crate::map::parse("0", &crate::config::parse("default original;", std::path::Path::new("t")).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let maps = Maps(vec![("m".into(), m)], Vec::new());
+        let s = session(&maps);
+        let now = crate::vars::Now::default();
+        assert_eq!(s.value("v", &now), None);
+        let v = s.eval(&template_with("$m", &names).unwrap(), &now);
+        s.sets.borrow_mut().push(("v".into(), v));
+        s.sets.borrow_mut().push(("m".into(), b"new".to_vec()));
+        assert_eq!(s.eval(&template_with("$m:$v", &names).unwrap(), &now), b"new:original");
     }
 
     #[test]
