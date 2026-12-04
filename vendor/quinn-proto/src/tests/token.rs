@@ -185,6 +185,24 @@ fn retry_token_expired() {
     assert_eq!(pair.server.known_cids(), 0);
 }
 
+// twinx patch (#906): a token the server cannot decrypt closes the connection with
+// INVALID_TOKEN, as nginx does, instead of being taken as no token.
+#[test]
+fn undecryptable_token() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let config = client_config();
+    config.token_store.insert("localhost", vec![0; 64].into());
+    let client_ch = pair.begin_connect(config);
+    pair.drive();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) })
+        if err.error_code == TransportErrorCode::INVALID_TOKEN
+    );
+    assert_eq!(pair.server.known_connections(), 0);
+}
+
 #[test]
 fn use_token() {
     let _guard = subscribe();

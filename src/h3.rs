@@ -249,7 +249,8 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: "h3".into(), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
     let early = Arc::new(crate::tls::Session { early: true, ..session.clone() });
     let addrs: crate::h2::Addrs = (listen, local, (peer, crate::shm::connection_number()), Some(Arc::new(session)));
-    let session_for = move |addrs: &crate::h2::Addrs| if handshaking.get() { (addrs.0, addrs.1, addrs.2, Some(early.clone())) } else { addrs.clone() };
+    // The peer is read per stream, so a request after a validated migration sees the new address (#906).
+    let session_for = move |addrs: &crate::h2::Addrs, peer| (addrs.0, addrs.1, (peer, addrs.2.1), if handshaking.get() { Some(early.clone()) } else { addrs.3.clone() });
     let Ok(mut control) = conn.open_uni().await else { return };
     let mut settings = vec![CONTROL];
     let mut values = Vec::new();
@@ -279,7 +280,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         next = next.max(index + 1);
         let last = closing(index, requests, connected.elapsed(), time);
         active.count.set(active.count.get() + 1);
-        let (config, addrs, session, active) = (config.clone(), session_for(&addrs), session.clone(), active.clone());
+        let (config, addrs, session, active) = (config.clone(), session_for(&addrs, conn.remote_address()), session.clone(), active.clone());
         tokio::task::spawn_local(async move {
             request(config, (send, recv), addrs, &session, (connected, number)).await;
             active.count.set(active.count.get() - 1);

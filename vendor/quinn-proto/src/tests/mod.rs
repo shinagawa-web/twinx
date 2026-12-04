@@ -4182,6 +4182,7 @@ fn path_changes_unblock_oversized_datagrams() {
 
         pair.mtu = 1200;
         if migrate {
+            let old_addr = pair.client.addr;
             pair.client
                 .addr
                 .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
@@ -4199,10 +4200,9 @@ fn path_changes_unblock_oversized_datagrams() {
                 assert_eq!(ch, server_ch);
                 pair.server_conn_mut(ch).handle_event(event);
             }
-            assert_eq!(
-                pair.server_conn_mut(server_ch).remote_address(),
-                pair.client.addr
-            );
+            // twinx patch (#906): the new path is not validated yet, so the old address is
+            // reported.
+            assert_eq!(pair.server_conn_mut(server_ch).remote_address(), old_addr);
         } else {
             let now = pair.time;
             pair.server_conn_mut(server_ch).path_changed(now);
