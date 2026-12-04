@@ -1930,7 +1930,9 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
     if level.scgi {
         return Cow::Owned(Level {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_method: None, proxy_set_body: None, proxy_redirect: None,
-            proxy_pass_request_headers: level.scgi_pass_request_headers, proxy_pass_request_body: level.scgi_pass_request_body, proxy_store: None,
+            proxy_pass_request_headers: level.scgi_pass_request_headers, proxy_pass_request_body: level.scgi_pass_request_body, proxy_store: level.scgi_store.clone(), proxy_store_access: level.scgi_store_access,
+            proxy_hide_header: level.scgi_hide_header.clone(), proxy_pass_header: level.scgi_pass_header.clone(), proxy_ignore_headers: level.scgi_ignore_headers.clone(), proxy_intercept_errors: level.scgi_intercept_errors,
+            proxy_force_ranges: level.scgi_force_ranges, proxy_ignore_client_abort: level.scgi_ignore_client_abort,
             proxy_cache: level.scgi_cache.clone(), proxy_cache_key: level.scgi_cache_key.clone(), proxy_cache_valid: level.scgi_cache_valid.clone(), proxy_buffering: level.scgi_buffering,
             proxy_cache_bypass: level.scgi_cache_bypass.clone(), proxy_no_cache: level.scgi_no_cache.clone(), proxy_cache_post: level.scgi_cache_post, proxy_cache_min_uses: level.scgi_cache_min_uses, proxy_cache_revalidate: level.scgi_cache_revalidate,
             proxy_cache_use_stale: level.scgi_cache_use_stale.clone(), proxy_cache_background_update: level.scgi_cache_background_update, proxy_cache_lock: level.scgi_cache_lock,
@@ -2442,7 +2444,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let mut pages = 0;
     loop {
         let from = redirected.as_deref().unwrap_or(r);
-        let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else { level.proxy_intercept_errors } };
+        let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else if level.scgi { level.scgi_intercept_errors } else { level.proxy_intercept_errors } };
         let Some(ep) = level.error_page.iter().find(|e| e.codes.contains(&resp.status)).filter(|_| intercepted) else { break };
         let recursive = level.recursive_error_pages;
         let auth = |h: &&(String, String)| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
@@ -5420,6 +5422,19 @@ pub(crate) mod tests {
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (2, 1, 2, false, false));
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (0, 0, 1, true, true));
+    }
+
+    #[test]
+    fn scgi_header_and_store_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_hide_header X-P; proxy_store on; proxy_force_ranges on; proxy_ignore_client_abort on; scgi_hide_header X-A; server { location / { scgi_pass 127.0.0.1:1; scgi_pass_header X-Accel-Expires; scgi_ignore_headers X-Accel-Redirect; scgi_intercept_errors on; scgi_force_ranges on; scgi_ignore_client_abort on; scgi_store on; scgi_store_access user:rw group:r; } location /d { scgi_pass 127.0.0.1:1; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.as_slice(), l.proxy_ignore_headers.as_slice()), (&["x-a".to_string()][..], &["x-accel-expires".to_string()][..], &["x-accel-redirect".to_string()][..]));
+        assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.proxy_store.is_some(), l.proxy_store_access), (true, true, true, true, 0o640));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.len(), l.proxy_ignore_headers.len()), (&["x-a".to_string()][..], 0, 0));
+        assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.proxy_store.is_none(), l.proxy_store_access), (false, false, false, true, 0o600));
     }
 
     #[test]
