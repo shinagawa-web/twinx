@@ -1887,6 +1887,7 @@ impl Builder<'_> {
             let mut balance = crate::stream_proxy::Balance::RoundRobin;
             let mut hashed = false;
             let mut shared = false;
+            let mut zone = None;
             let mut resolving = Vec::new();
             let mut stream_resolver = None;
             let mut resolver = None;
@@ -1934,6 +1935,7 @@ impl Builder<'_> {
                     if *declared == 0 { *declared = size }
                     if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{}\" conflicts with already declared size {declared} in {}", e.args[0], e.at)) }
                     shared = true;
+                    zone = Some(e.args[0].clone());
                     continue
                 }
                 if e.name == "least_conn" {
@@ -1973,9 +1975,14 @@ impl Builder<'_> {
             if shared && !crate::config::analyzing() { group.share().map_err(|m| format!("{m} in {}", d.at))? }
             group.resolving = resolving.into_iter().map(|(p, host, port, _)| (p, host, port)).collect();
             group.resolver = stream_resolver;
+            group.zone = zone.filter(|_| !group.resolving.is_empty());
             self.stream_groups.push(Arc::new(group));
         }
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
+        for g in self.stream_groups.iter().filter(|_| !crate::config::analyzing()) {
+            let Some((name, size)) = g.zone.as_ref().and_then(|z| zones.get_key_value(z)) else { continue };
+            let _ = g.memory.set(crate::shm::zone(&format!("stream upstream {name}"), *size).map_err(|m| format!("{m} for zone \"{name}\""))?);
+        }
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
         let mut servers: Vec<Arc<crate::stream_proxy::Server>> = Vec::new();
