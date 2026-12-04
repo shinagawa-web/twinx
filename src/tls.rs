@@ -1073,6 +1073,11 @@ pub async fn accept_fixed(tcp: TcpStream, tls: &ServerTls, timeout: Duration) ->
     Some((Stream::Server(Box::new(stream)), session))
 }
 
+fn session_id(conn: &rustls::ServerConnection) -> Vec<u8> {
+    let mut new = [0u8; 32];
+    conn.received_resumption_data().map(<[u8]>::to_vec).or_else(|| provider().secure_random.fill(&mut new).ok().map(|()| new.to_vec())).unwrap_or_default()
+}
+
 pub fn sni(records: &[u8]) -> Option<String> {
     let (mut msg, mut rest) = (Vec::new(), records);
     while let [0x16, _, _, hi, lo, more @ ..] = rest {
@@ -1207,7 +1212,7 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
 
 const UNRECOGNIZED_NAME: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70];
 
-pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T)> {
+pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
     let handshake = async {
         let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
         let accepted = loop {
@@ -1221,8 +1226,12 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
             let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
             return None
         };
-        let stream = tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream(config).await.ok()?;
-        Some((Stream::Server(Box::new(stream)), chosen))
+        let mut id = Vec::new();
+        let stream = tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream_with(config, |conn| {
+            id = session_id(conn);
+            conn.set_resumption_data(&id);
+        }).await.ok()?;
+        Some((Stream::Server(Box::new(stream)), chosen, id.iter().map(|b| format!("{b:02x}")).collect()))
     };
     tokio::time::timeout(timeout, handshake).await.ok().flatten()
 }
@@ -1255,14 +1264,13 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     for_connection.ticketer = Arc::new(Renamed(for_connection.ticketer.clone(), current.clone(), was.clone()));
     for_connection.session_storage = Arc::new(Renamed(for_connection.session_storage.clone(), current, was.clone()));
     for_connection.alpn_protocols = h2.into_iter().chain([&b"http/1.1"[..], b"http/1.0", b"http/0.9"]).map(<[u8]>::to_vec).collect();
-    let mut id = None;
+    let mut id = Vec::new();
     let start = tokio_rustls::StartHandshake::from_parts(accepted, tcp);
     let stream = start.into_stream_with(Arc::new(for_connection), |conn| {
-        let mut new = [0u8; 32];
-        id = conn.received_resumption_data().map(<[u8]>::to_vec).or_else(|| provider().secure_random.fill(&mut new).ok().map(|()| new.to_vec()));
-        conn.set_resumption_data(id.as_deref().unwrap_or_default());
+        id = session_id(conn);
+        conn.set_resumption_data(&id);
     }).await.ok()?;
-    let id = id?;
+    if id.is_empty() { return None }
     let conn = stream.get_ref().1;
     let protocol = conn.protocol_version().map(|v| format!("{v:?}").replace('_', ".")).unwrap_or_default();
     let cipher = conn.negotiated_cipher_suite().map(|c| cipher(u16::from(c.suite()))).unwrap_or_default();
@@ -2080,6 +2088,36 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let refused = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("virtual")), Duration::from_secs(5), &tls).await.err().unwrap();
             assert!(format!("{refused:?}").contains("UnrecognisedName"), "{refused:?}");
             assert!(accepted.await.unwrap());
+        });
+    }
+
+    #[test]
+    fn a_chosen_handshake_gives_its_session_id_in_hex() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = dir();
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let text = format!("stream {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_session_cache builtin; ssl_protocols TLSv1.2; return x; }} }}");
+            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), Path::new("t")).unwrap(), &dir).unwrap();
+            let server = config.stream[0].tls.as_ref().unwrap().config.clone();
+            let accepted = tokio::task::spawn_local(async move {
+                let mut ids = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, (), id) = accept_choosing(l.accept().await.unwrap().0, Duration::from_secs(5), |_| Some(Some((server.clone(), ())))).await.unwrap();
+                    stream.write_all(b"x").await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    ids.push(id);
+                }
+                ids
+            });
+            let tls = client((true, true, [true, true]), None, None).unwrap();
+            for _ in 0..2 {
+                let mut c = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("localhost")), Duration::from_secs(5), &tls).await.unwrap();
+                let mut all = Vec::new();
+                c.read_to_end(&mut all).await.ok();
+            }
+            let ids = accepted.await.unwrap();
+            assert!(ids.iter().all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())), "{ids:?}");
         });
     }
 
