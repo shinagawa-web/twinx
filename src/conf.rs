@@ -4335,14 +4335,15 @@ fn stream_access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 fn stream_peer(args: &[String]) -> Result<Result<crate::stream_proxy::Peer, String>, String> {
-    let mut peer = crate::stream_proxy::Peer { addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false };
+    let mut peer = crate::stream_proxy::Peer { addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10) };
     for a in &args[1..] {
         let (name, value) = a.split_once('=').unwrap_or((a, ""));
         let number = || value.parse::<u64>().map_err(|_| format!("invalid parameter \"{a}\""));
         match name {
             "weight" => peer.weight = number().ok().filter(|&w| w > 0).ok_or_else(|| format!("invalid parameter \"{a}\""))?,
-            "max_fails" | "max_conns" => { number()?; }
-            "fail_timeout" => { seconds(value).map_err(|_| format!("invalid parameter \"{a}\""))?; }
+            "max_fails" => peer.max_fails = number()?,
+            "max_conns" => { number()?; }
+            "fail_timeout" => peer.fail_timeout = seconds(value).map_err(|_| format!("invalid parameter \"{a}\""))?,
             "down" if value.is_empty() => peer.down = true,
             "backup" if value.is_empty() => peer.backup = true,
             "resolve" | "service" => return Ok(Err(format!("the \"{name}\" parameter of \"server\" is not implemented by twinx"))),
