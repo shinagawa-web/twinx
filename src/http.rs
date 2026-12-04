@@ -1529,11 +1529,25 @@ struct Include<'a> { body: Included<'a>, set: Option<String>, wait: bool }
 
 async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
     let (mut out, mut pending) = (Vec::new(), Vec::new());
+    let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
+    let mut state = Conditional { output: true, chosen: false, open: false };
     for piece in crate::ssi::parse(&body) {
         let done = match piece {
-            crate::ssi::Piece::Text(t) => { out.extend(t); Ok(()) }
+            crate::ssi::Piece::Text(t) => { if state.output { out.extend(t) } Ok(()) }
+            crate::ssi::Piece::Invalid if !state.output => Ok(()),
             crate::ssi::Piece::Invalid => Err(()),
-            crate::ssi::Piece::Command(name, params) => match ssi_command(server, r, (&name, &params), vars, &mut out) {
+            crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
+                let (matched, captures) = crate::ssi::test(e, |n| ssi_variable(r, vars, n, &timefmt))?;
+                if matched { vars.borrow_mut().extend(captures) }
+                Ok(matched)
+            }),
+            crate::ssi::Piece::Command(..) if !state.output => Ok(()),
+            crate::ssi::Piece::Command(name, params) if name == "config" => params.into_iter().try_for_each(|(k, v)| match k.as_str() {
+                "errmsg" => { errmsg = v.into_bytes(); Ok(()) }
+                "timefmt" => { timefmt = v; Ok(()) }
+                _ => Err(()),
+            }),
+            crate::ssi::Piece::Command(name, params) => match ssi_command(server, r, (&name, &params), (vars, &timefmt), &mut out) {
                 Ok(Some(Include { body, set: None, wait: false })) => { pending.push((out.len(), body)); Ok(()) }
                 Ok(Some(Include { body, set, .. })) => {
                     pending.push((usize::MAX, body));
@@ -1545,10 +1559,27 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
                 Err(()) => Err(()),
             },
         };
-        if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(crate::ssi::ERROR) }
+        if done.is_err() && !level.ssi_silent_errors { out.extend_from_slice(&errmsg) }
     }
     settle(&mut out, pending).await;
     out
+}
+
+struct Conditional { output: bool, chosen: bool, open: bool }
+
+impl Conditional {
+    fn apply(&mut self, name: &str, params: &[(String, String)], test: impl FnOnce(&str) -> Result<bool, ()>) -> Result<(), ()> {
+        let expr = || match params { [(k, e)] if k == "expr" => Ok(e.as_str()), _ => Err(()) };
+        if (name == "if") == self.open || matches!(name, "else" | "endif") && !params.is_empty() { return Err(()) }
+        match name {
+            "if" => { let matched = test(expr()?)?; (self.output, self.chosen, self.open) = (matched, matched, true) }
+            "elif" if self.chosen => self.output = false,
+            "elif" => { let matched = test(expr()?)?; (self.output, self.chosen) = (matched, matched) }
+            "else" => (self.output, self.chosen) = (!self.chosen, true),
+            _ => (self.output, self.open) = (true, false),
+        }
+        Ok(())
+    }
 }
 
 async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Vec<u8> {
@@ -1568,29 +1599,34 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Vec<u
     last
 }
 
-fn ssi_variable(r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str) -> Option<Vec<u8>> {
-    vars.borrow().get(name).cloned().or_else(|| crate::vars::Var::named(name)?.value(r, &Sent::default(), &crate::vars::Now::default()))
+fn ssi_variable(r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str, timefmt: &str) -> Option<Vec<u8>> {
+    vars.borrow().get(name).cloned().or_else(|| match name {
+        "date_gmt" | "date_local" => crate::ssi::date(name == "date_gmt", timefmt),
+        _ => crate::vars::Var::named(name)?.value(r, &Sent::default(), &crate::vars::Now::default()),
+    })
 }
 
-fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[(String, String)]), vars: &'a RefCell<crate::ssi::Vars>, out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
+fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[(String, String)]), (vars, timefmt): (&'a RefCell<crate::ssi::Vars>, &str), out: &mut Vec<u8>) -> Result<Option<Include<'a>>, ()> {
     let allowed: &[&str] = match name { "echo" => &["var", "default", "encoding"], "set" => &["var", "value"], "include" => &["virtual", "file", "set", "wait", "stub"], _ => return Err(()) };
     if params.iter().any(|p| !allowed.contains(&p.0.as_str())) { return Err(()) }
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
     match name {
         "echo" => {
-            let value = ssi_variable(r, vars, param("var").ok_or(())?).or_else(|| param("default").map(|d| d.as_bytes().to_vec())).unwrap_or_else(|| b"(none)".to_vec());
+            let value = ssi_variable(r, vars, param("var").ok_or(())?, timefmt).or_else(|| param("default").map(|d| d.as_bytes().to_vec())).unwrap_or_else(|| b"(none)".to_vec());
             out.extend(crate::ssi::encode(&value, param("encoding").unwrap_or("entity")).ok_or(())?);
         }
         "set" => {
-            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(r, vars, n))?;
+            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(r, vars, n, timefmt))?;
             vars.borrow_mut().insert(param("var").ok_or(())?.to_string(), value);
         }
         _ => {
             let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
-            let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(r, vars, n))?).into_owned();
+            let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(r, vars, n, timefmt))?).into_owned();
             if !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
             let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
-            let body = Box::pin(async move { sub_body(server, r, (target.split('?').next().unwrap_or_default(), &target), vars).await });
+            let (uri, args) = unsafe_uri(&target).ok_or(())?;
+            let target = args.map_or_else(|| uri.clone(), |a| format!("{uri}?{a}"));
+            let body = Box::pin(async move { sub_body(server, r, (&uri, &target), vars).await });
             return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
         }
     }
@@ -4708,6 +4744,26 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use std::thread;
+
+    #[test]
+    fn ssi_conditionals_choose_one_branch() {
+        let expr = |e: &str| vec![("expr".to_string(), e.to_string())];
+        let run = |truths: [bool; 2]| {
+            let mut c = Conditional { output: true, chosen: false, open: false };
+            let mut shown = Vec::new();
+            for (name, params, text) in [("if", expr("0"), "IF"), ("elif", expr("1"), "ELIF"), ("else", vec![], "ELSE"), ("endif", vec![], "END")] {
+                c.apply(name, &params, |e| Ok(truths[e.parse::<usize>().unwrap()])).unwrap();
+                if c.output { shown.push(text) }
+            }
+            shown
+        };
+        assert_eq!(run([true, true]), ["IF", "END"]);
+        assert_eq!(run([false, true]), ["ELIF", "END"]);
+        assert_eq!(run([false, false]), ["ELSE", "END"]);
+        let mut c = Conditional { output: true, chosen: false, open: false };
+        assert!(c.apply("else", &[], |_| Ok(true)).is_err() && c.apply("if", &[], |_| Ok(true)).is_err());
+        assert!(c.apply("if", &expr("x"), |_| Ok(true)).is_ok() && c.apply("if", &expr("x"), |_| Ok(true)).is_err());
+    }
 
     #[test]
     fn subrequests_and_cache_updaters_share_the_request_id_of_their_request() {

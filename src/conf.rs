@@ -5902,20 +5902,20 @@ mod tests {
 
     #[test]
     fn analysis_knows_the_variables_of_nginx_that_twinx_does_not_provide() {
-        let text = "http {\nlog_format f '$date_gmt $geoip_country_code';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${date_local}.$date_gmt;\nadd_header Y $geoip_country_code;\n}\n}\n";
+        let text = "http {\nlog_format f '$geoip_area_code $geoip_country_code';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${geoip_city}.$geoip_area_code;\nadd_header Y $geoip_country_code;\n}\n}\n";
         let (built, notes) = analyzed(text);
         assert!(built.is_ok(), "{built:?}");
         // Each once, where it is first used.
         assert_eq!(notes, [
-            "t.conf:2: the value of $date_gmt is not known: twinx does not provide it",
+            "t.conf:2: the value of $geoip_area_code is not known: twinx does not provide it",
             "t.conf:2: the value of $geoip_country_code is not known: twinx does not provide it",
-            "t.conf:5: the value of $date_local is not known: twinx does not provide it",
+            "t.conf:5: the value of $geoip_city is not known: twinx does not provide it",
         ]);
         // An unknown variable still stops the reading, as in nginx.
-        let (built, _) = analyzed("http { server { listen 127.0.0.1:8080; add_header X $date_gmt$nope; } }");
+        let (built, _) = analyzed("http { server { listen 127.0.0.1:8080; add_header X $geoip_area_code$nope; } }");
         assert!(built.unwrap_err().starts_with("unknown \"nope\" variable"));
         // When serving, nothing changes.
-        assert!(build_text("http { server { listen 127.0.0.1:8080; add_header X $date_gmt; } }").unwrap_err().starts_with("unknown \"date_gmt\" variable"));
+        assert!(build_text("http { server { listen 127.0.0.1:8080; add_header X $geoip_area_code; } }").unwrap_err().starts_with("unknown \"geoip_area_code\" variable"));
     }
 
     #[test]
