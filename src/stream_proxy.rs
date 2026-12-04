@@ -11,7 +11,7 @@ use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
 
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time"];
+pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -99,11 +99,14 @@ pub struct Server {
     pub logs: Vec<Arc<AccessLog>>,
     pub download_rate: u64,
     pub upload_rate: u64,
+    pub conn_limits: Vec<crate::limit::ConnLimit<Vec<Piece>>>,
+    pub conn_dry_run: bool,
+    pub conn_log_level: usize,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: 0, upload_rate: 0 }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: 0, upload_rate: 0, conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR }
     }
 }
 
@@ -159,6 +162,7 @@ struct Session<'a> {
     evaluating: RefCell<Vec<String>>,
     listen: SocketAddr,
     upstream_name: RefCell<Option<String>>,
+    conn_status: Cell<Option<&'static str>>,
 }
 
 fn seconds(d: Duration) -> String {
@@ -212,6 +216,7 @@ impl Session<'_> {
             "upstream_connect_time" => { up.addr?; up.connect.map_or_else(|| "-".into(), seconds) }
             "upstream_first_byte_time" => { up.addr?; up.first_byte.map_or_else(|| "-".into(), seconds) }
             "upstream_session_time" => { up.addr?; seconds(up.session?) }
+            "limit_conn_status" => self.conn_status.get()?.to_string(),
             _ => {
                 drop(up);
                 let map = self.maps.0.iter().rev().find(|m| m.0 == name).map(|m| &m.1);
@@ -282,7 +287,7 @@ impl Session<'_> {
 }
 
 pub async fn serve(server: Arc<Server>, mut client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &server.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default() };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &server.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default() };
     session.error(&server.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let up = session_with(&server, &mut client, addr, &mut session).await;
     session.log(&server.logs);
@@ -308,6 +313,17 @@ async fn session_with(server: &Server, client: &mut TcpStream, addr: SocketAddr,
         if let Some(src) = proxied.src.filter(|_| trusted) { session.remote = src }
         session.proxied = Some(proxied);
     }
+    let _held = match crate::limit::hold_with(&server.conn_limits, |key| session.eval(key, &crate::vars::Now::default())) {
+        None => None,
+        Some(Ok(held)) => { session.conn_status.set(Some("PASSED")); Some(held) }
+        Some(Err(zone)) => {
+            let dry = if server.conn_dry_run { ", dry run," } else { "" };
+            session.error(&server.error_log, server.conn_log_level, &format!("limiting connections{dry} by zone \"{zone}\""), true);
+            if !server.conn_dry_run { session.conn_status.set(Some("REJECTED")); return None }
+            session.conn_status.set(Some("REJECTED_DRY_RUN"));
+            None
+        }
+    };
     if denied(&server.access, session.remote) {
         session.error(&server.error_log, ERROR, "access forbidden by rule", true);
         return None
@@ -513,7 +529,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default() }
     }
 
     #[test]
