@@ -1692,6 +1692,13 @@ async fn upstream(level: &Level, r: &Request, prefix: &str, client: Option<&mut 
 }
 
 fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
+    if level.scgi {
+        return Cow::Owned(Level {
+            proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_cache: None, proxy_method: None, proxy_set_body: None, proxy_redirect: None,
+            proxy_pass_request_headers: level.scgi_pass_request_headers, proxy_pass_request_body: level.scgi_pass_request_body, proxy_store: None,
+            ..level.clone()
+        })
+    }
     if level.uwsgi {
         return Cow::Owned(Level {
             proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_cache: None, proxy_method: None, proxy_set_body: None, proxy_redirect: None,
@@ -3560,6 +3567,13 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Err(n) => { error_log(level, r, &format!("uwsgi request is too big: {n}")); return special(500) }
         };
     }
+    if level.scgi {
+        let own: Vec<(String, Vec<u8>)> = level.scgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
+        let hidden: Vec<&str> = level.scgi_param.iter().map(|p| p.0.as_str()).collect();
+        let mut params = if level.scgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
+        params.splice(0..0, own);
+        req = crate::scgi::netstring(if pass_body { length.unwrap_or(0) } else { 0 }, &params);
+    }
     req.extend_from_slice(&body);
     if let Some((n, _)) = file.as_ref().filter(|f| chunked && f.0 > 0) { req.extend_from_slice(format!("{n:x}\r\n").as_bytes()); }
     let bind = level.proxy_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
@@ -3998,7 +4012,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let (head, end, status) = loop {
         let end = loop {
             let buf = &answer[..answer.len().min(level.proxy_buffer_size)];
-            if line_end(buf).is_some_and(|at| status_code(&buf[..at]).is_none()) { break None }
+            if !level.scgi && line_end(buf).is_some_and(|at| status_code(&buf[..at]).is_none()) { break None }
             if let Some(end) = line_end(buf).and_then(|at| lines_end(buf, at)) { break Some(end); }
             if answer.len() >= level.proxy_buffer_size { return Err(invalid("upstream sent too big header")); }
             let room = (level.proxy_buffer_size - answer.len()).min(4096);
@@ -4027,9 +4041,11 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             let rest = Rest { conn, answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None };
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
-        let head = crate::vars::text(&answer[..end]);
+        let mut head = crate::vars::text(&answer[..end]);
+        let cgi = level.scgi && status_code(&answer[..end]).is_none();
+        if cgi { head = cgi_head(&head) }
         let first = head.split('\n').next().unwrap_or_default().trim_end_matches('\r');
-        let status = status_code(&answer[..end]).unwrap_or_default();
+        let status = status_code(head.as_bytes()).unwrap_or_default();
         if status != 103 { break (head, end, status) }
         if first.starts_with("HTTP/1.0") { return Err(invalid("upstream sent HTTP/1.0 response with early hints")) }
         let fields = upstream_lines(&head).map(|l| upstream_header(l).ok_or_else(|| invalid(&invalid_header(l)))).collect::<Result<Vec<_>, _>>()?;
@@ -4041,7 +4057,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     };
     time[1] = Some(start.elapsed().as_millis());
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
-    let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2).then(|| Box::new(status_line(&answer))), ..Response::default() };
+    let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| Box::new(status_line(&answer))), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
     for line in upstream_lines(&head) {
         let (name, value) = upstream_header(line).ok_or_else(|| invalid(&invalid_header(line)))?;
@@ -4084,6 +4100,14 @@ fn hidden(hide: &[String], pass: &[String], name: &str) -> bool {
 
 fn upstream_lines(head: &str) -> impl Iterator<Item = &str> {
     head.split('\n').skip(1).take_while(|l| !matches!(*l, "" | "\r")).filter(|l| !l.starts_with("HTTP/")).map(|l| l.trim_end_matches('\r'))
+}
+
+/// A head given as CGI gives it, with a Status header in place of the status line, as a status line and the other headers.
+fn cgi_head(head: &str) -> String {
+    let fields: Vec<(String, String)> = upstream_lines(&format!("\n{head}")).filter_map(upstream_header).map(|(n, v)| (n.to_string(), v.to_string())).collect();
+    let status = crate::fastcgi::status(&fields);
+    let lines = head.split_inclusive('\n').filter(|l| !upstream_header(l.trim_end_matches(['\r', '\n'])).is_some_and(|(n, _)| n.eq_ignore_ascii_case("status")));
+    format!("HTTP/1.0 {status}\r\n{}", lines.collect::<String>())
 }
 
 fn upstream_header(line: &str) -> Option<(&str, &str)> {
@@ -5374,6 +5398,13 @@ pub(crate) mod tests {
         for bad in [":a: b", " a: b", "a\x02: b", "a b: c"] {
             assert_eq!(names(&format!("GET / HTTP/1.0\n{bad}\n\n"), false, false), Err(400));
         }
+    }
+
+    #[test]
+    fn cgi_heads_become_status_lines() {
+        assert_eq!(cgi_head("Location: /x\nX: y\n\n"), "HTTP/1.0 302\r\nLocation: /x\nX: y\n\n");
+        assert_eq!(cgi_head("X: y\r\nstatus: 404 Not Found\r\n\r\n"), "HTTP/1.0 404\r\nX: y\r\n\r\n");
+        assert_eq!(cgi_head("Content-Type: text/html\n\n"), "HTTP/1.0 200\r\nContent-Type: text/html\n\n");
     }
 
     #[test]
