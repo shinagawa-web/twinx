@@ -240,7 +240,8 @@ pub fn builtin(name: &str) -> bool {
 }
 
 /// Whether nginx 1.30.6 defines the variable with NGX_HTTP_VAR_CHANGEABLE, so that "set" may assign it:
-/// "args", "limit_rate", "proxy_host", "proxy_port", the "ssl_" variables and those of "map" and "geo".
+/// "args", "limit_rate", "proxy_host", "proxy_port", the "ssl_" variables, those of "map" and "geo",
+/// and those of a prefix such as "http_", which nginx adds as variables of their own.
 pub fn changeable(name: &str) -> bool {
     Var::named(name).is_some_and(|v| matches!(v, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::Set(..)) || kept(&v))
 }
@@ -429,11 +430,12 @@ impl Var {
             ("upstream_cookie_", Var::UpstreamCookie, false), ("upstream_trailer_", Var::UpstreamTrailer, true), ("proxy_protocol_tlv_", Var::ProxyProtocolTlv, false),
         ];
         let found = prefixed.into_iter().find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
+        let is_prefixed = found.is_some();
         let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
         let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user);
         // A changeable variable that "set" assigns somewhere has the value "set" gave it, once set.
-        let var = var.map(|v| if kept(&v) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
+        let var = var.map(|v| if (kept(&v) || is_prefixed) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
     }
@@ -765,6 +767,19 @@ pub(crate) mod tests {
             shared: Default::default(),
             ssl: None,
         }
+    }
+
+    #[test]
+    fn prefixed_variables_that_set_assigns() {
+        add_user("http_x_set_test");
+        assert!(changeable("http_x_set_test"));
+        assert!(!changeable("http_x_unset_test") && !changeable("uri") && !changeable("content_type"));
+        let mut r = request();
+        r.headers.push(("X-Set-Test".into(), "own".into()));
+        let t = Template::parse("[$http_x_set_test]").unwrap();
+        assert_eq!(t.render(&r, &Sent::default()), "[own]");
+        r.set_var("http_x_set_test", "set".into());
+        assert_eq!(t.render(&r, &Sent::default()), "[set]");
     }
 
     #[test]
