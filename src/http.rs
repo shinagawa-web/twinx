@@ -2223,8 +2223,13 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let key = crate::memcached::escape(&key);
     let req = crate::memcached::request(&key);
     let (up, tag) = (m.upstream.clone(), level as *const Level as usize);
-    let (mut tried, mut tries, mut timed) = (vec![false; up.peers.len()], up.tries(), false);
-    let next = |cond: &str| level.memcached_next_upstream.iter().any(|c| c == cond);
+    let bind = level.memcached_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
+    let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
+    let limit = level.memcached_next_upstream_tries;
+    let (mut tried, mut tries, mut timed, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Instant::now());
+    let [connect_timeout, send_timeout, read_timeout] = level.memcached_timeouts;
+    let within = || level.memcached_next_upstream_timeout.is_zero() || first.elapsed() < level.memcached_next_upstream_timeout;
+    let next = |cond: &str| level.memcached_next_upstream.iter().any(|c| c == cond) && within();
     loop {
         let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
         let (addr, _held) = (up.peers[i].addr.clone(), up.held(i));
@@ -2232,30 +2237,49 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
         tries -= 1;
         let more = tries > 0;
         let disabled = |failed| if up.done(i, failed) { log_at(level, r, "warn", &format!("upstream server temporarily disabled while {READING_HEAD}"), &url) };
-        let mut s = match up.take_for(&addr, tag, false) {
+        let taken = up.take_for(&addr, tag, false);
+        let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
+        if socket.as_ref().is_some_and(Option::is_none) { return special(500) }
+        let mut s = match taken {
             Some(c) => c,
-            None => match connect(&addr, None, level).await {
-                Ok(s) => Conn::new(Stream::Tcp(s), Instant::now()),
-                Err(e) => { log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url); disabled(true); if more && next("error") { continue } return special(502) }
+            None => match connect_within(&addr, socket.flatten(), level, connect_timeout).await {
+                Ok(s) => { if level.memcached_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); } Conn::new(Stream::Tcp(s), Instant::now()) }
+                Err(e) => {
+                    let late = matches!(e, NoAnswer::TimedOut(_));
+                    log_at(level, r, "error", &match e { NoAnswer::Closed(m) => m, _ => format!("{TIMED_OUT} while {CONNECTING}") }, &url);
+                    disabled(true);
+                    timed |= late;
+                    if more && next(if late { "timeout" } else { "error" }) { continue }
+                    return special(if late { 504 } else { 502 })
+                }
             },
         };
+        if tokio::time::timeout(send_timeout, tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req)).await.is_err() {
+            log_at(level, r, "error", &format!("{TIMED_OUT} while {SENDING}"), &url);
+            timed = true;
+            disabled(true);
+            if more && next("timeout") { continue }
+            return special(504)
+        }
         let (mut buf, mut chunk) = (Vec::new(), vec![0; 16384]);
         let read = async {
-            tokio::io::AsyncWriteExt::write_all(&mut s.stream, &req).await?;
             loop {
-                let wanted = match crate::memcached::head(&buf, &key) {
-                    Some(crate::memcached::Head::Value { at, .. }) if r.method == "HEAD" => at,
-                    Some(crate::memcached::Head::Value { length, at, .. }) => at + length + crate::memcached::TRAILER.len(),
-                    Some(_) => 0,
-                    None => usize::MAX,
+                let (head_length, wanted) = match crate::memcached::head(&buf, &key) {
+                    Some(crate::memcached::Head::Value { at, .. }) if r.method == "HEAD" => (at, at),
+                    Some(crate::memcached::Head::Value { length, at, .. }) => (at, at + length + crate::memcached::TRAILER.len()),
+                    Some(crate::memcached::Head::NotFound { at }) => (at, 0),
+                    Some(crate::memcached::Head::Invalid(_)) => (0, 0),
+                    None => (buf.len() + 1, usize::MAX),
                 };
+                if head_length > level.memcached_buffer_size { return Err(std::io::Error::other(BIG_HEADER)) }
                 if buf.len() >= wanted { return Ok(true) }
                 let n = s.stream.read(&mut chunk).await?;
                 if n == 0 { return Ok::<bool, std::io::Error>(false) }
                 buf.extend_from_slice(&chunk[..n]);
             }
         };
-        let ended = match tokio::time::timeout(level.proxy_read_timeout, read).await {
+        let ended = match tokio::time::timeout(read_timeout, read).await {
+            Ok(Err(e)) if e.to_string() == BIG_HEADER => { log_at(level, r, "error", &format!("{BIG_HEADER} while {READING_HEAD}"), &url); disabled(true); if more && next("invalid_response") { continue } return special(502) }
             Ok(Ok(ended)) => ended,
             Ok(Err(_)) => false,
             Err(_) => { log_at(level, r, "error", &format!("{TIMED_OUT} while {READING_HEAD}"), &url); timed = true; disabled(true); if more && next("timeout") { continue } return special(504) }
@@ -4326,6 +4350,7 @@ const READING_HEAD: &str = "reading response header from upstream";
 const TIMED_OUT: &str = "upstream timed out (110: Connection timed out)";
 const PREMATURE: &str = "upstream prematurely closed connection";
 const SENDING: &str = "sending request to upstream";
+const BIG_HEADER: &str = "upstream sent too big header";
 const MORE: &str = "upstream sent more data than specified in \"Content-Length\" header";
 
 fn read_failed(call: &str, e: &std::io::Error) -> String {
