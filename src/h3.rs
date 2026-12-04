@@ -128,7 +128,8 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         }
     });
     let (connected, active) = (Instant::now(), Rc::new(Active { count: Cell::new(0), done: Notify::new() }));
-    let mut number = 0;
+    let (mut number, mut next) = (0, 0);
+    let (requests, time) = (level.keepalive_requests, level.keepalive_time);
     loop {
         let accepted = tokio::select! {
             s = conn.accept_bi(), if !crate::http::shutting() => s,
@@ -137,6 +138,9 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         };
         let Ok((send, recv)) = accepted else { return };
         number += 1;
+        let index = u64::from(recv.id()) >> 2;
+        next = next.max(index + 1);
+        let last = closing(index, requests, connected.elapsed(), time);
         active.count.set(active.count.get() + 1);
         let (config, addrs, session, active) = (config.clone(), addrs.clone(), session.clone(), active.clone());
         tokio::task::spawn_local(async move {
@@ -144,14 +148,25 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
             active.count.set(active.count.get() - 1);
             active.done.notify_one();
         });
+        if last { break }
     }
-    let mut goaway = Vec::new();
-    let mut id = Vec::new();
-    varint(&mut id, number * 4);
-    frame(&mut goaway, GOAWAY, &id);
-    let _ = control.write_all(&goaway).await;
+    let _ = control.write_all(&goaway(next)).await;
     while active.count.get() > 0 { active.done.notified().await; }
+    // Closing discards stream data not yet acknowledged, the GOAWAY among it.
+    let grace = conn.rtt() * 3 + std::time::Duration::from_millis(100);
+    let _ = tokio::time::timeout(grace, conn.closed()).await;
     conn.close(NO_ERROR.into(), b"");
+}
+
+fn closing(index: u64, requests: u64, elapsed: std::time::Duration, time: std::time::Duration) -> bool {
+    index + 1 >= requests || elapsed > time
+}
+
+fn goaway(next: u64) -> Vec<u8> {
+    let (mut out, mut id) = (Vec::new(), Vec::new());
+    varint(&mut id, next * 4);
+    frame(&mut out, GOAWAY, &id);
+    out
 }
 
 async fn request(config: Arc<Config>, (mut send, mut recv): (SendStream, RecvStream), addrs: crate::h2::Addrs, session: &Session, (connected, number): (Instant, u64)) {
@@ -640,6 +655,16 @@ mod tests {
         assert_eq!(table.prefix(&[0x05, 0x00]), Ok((4, 4, 2)));
         table.evict(34);
         assert_eq!(decode(&table, &[0x03, 0x00, 0x81]), Err(DECOMPRESSION_FAILED));
+    }
+
+    #[test]
+    fn last_requests() {
+        let second = std::time::Duration::from_secs(1);
+        assert!(!closing(0, 2, second / 2, second));
+        assert!(closing(1, 2, second / 2, second));
+        assert!(closing(0, 1000, second * 2, second));
+        assert_eq!(goaway(2), [0x07, 0x01, 0x08]);
+        assert_eq!(goaway(0), [0x07, 0x01, 0x00]);
     }
 
     #[test]
