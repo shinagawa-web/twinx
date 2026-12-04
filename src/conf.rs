@@ -49,6 +49,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("worker_connections", EVENTS, 1, 1, false),
     ("multi_accept", EVENTS, 1, 1, false),
     ("accept_mutex", EVENTS, 1, 1, false),
+    ("accept_mutex_delay", EVENTS, 1, 1, false),
+    ("epoll_events", EVENTS, 1, 1, false),
+    ("worker_aio_requests", EVENTS, 1, 1, false),
+    ("thread_pool", MAIN, 2, 3, false),
+    ("timer_resolution", MAIN, 1, 1, false),
     ("use", EVENTS, 1, 1, false),
     ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
     ("load_module", MAIN, 1, 1, false),
@@ -543,7 +548,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 ];
 
 const REPEATED: &[&str] = &[
-    "error_log", "load_module", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
+    "error_log", "load_module", "thread_pool", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers",
@@ -1075,6 +1080,7 @@ pub struct Config {
     pub pid: PathBuf,
     pub rlimit_nofile: Option<u64>,
     pub shutdown_timeout: Option<Duration>,
+    pub timer_resolution: Duration,
     pub working_directory: Option<PathBuf>,
     pub user: Option<User>,
     pub warnings: Vec<String>,
@@ -1124,6 +1130,7 @@ struct Builder<'a> {
     stream_formats: HashMap<String, Arc<crate::stream_proxy::Format>>,
     stream_maps: Vec<String>,
     stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
+    thread_pools: Vec<String>,
     stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
 }
 
@@ -1205,8 +1212,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new() };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -1238,6 +1245,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "load_module" => load_module(&main[..i], d)?,
             // Only checked: twinx serves no QUIC, so there is no packet to route to a worker (#814).
             "quic_bpf" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
+            "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "user" if crate::config::analyzing() => {}
@@ -1261,6 +1269,10 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                     }
                     // Only checked: they tune how workers accept connections, not what a client gets.
                     "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
+                    "accept_mutex_delay" => { millis(&e.args[0]).map_err(|m| format!("\"{}\" directive {m} in {}", e.name, e.at))?; }
+                    "epoll_events" | "worker_aio_requests" => if !e.args[0].bytes().all(|c| c.is_ascii_digit()) || e.args[0].is_empty() || e.args[0].parse::<i64>().is_err() {
+                        return Err(format!("\"{}\" directive invalid number in {}", e.name, e.at))
+                    },
                     // The only method the reference nginx is built with on Linux (not poll or select); twinx uses its own.
                     "use" if e.args[0] != "epoll" => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
                     _ => {}
@@ -3070,7 +3082,7 @@ impl Builder<'_> {
                 }
                 "aio" => match d.args[0].as_str() {
                     "on" | "off" | "threads" | "threads=default" => {}
-                    // twinx has no thread_pool, so "default" is the only pool there is.
+                    a if a.starts_with("threads=") && self.thread_pools.iter().any(|p| *p == a[8..]) => {}
                     a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                     _ => return Err(invalid()),
                 },
@@ -3396,6 +3408,26 @@ fn cpu_affinity(d: &Directive) -> Result<(), String> {
         if let Some(c) = m.chars().rev().find(|c| !matches!(c, '0' | '1' | ' ')) { return Err(format!("invalid character \"{c}\" in \"worker_cpu_affinity\" in {}", d.at)) }
     }
     Ok(())
+}
+
+fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = Vec::new();
+    for d in main.iter().filter(|d| d.name == "thread_pool" && (2..=3).contains(&d.args.len())) {
+        if names.contains(&d.args[0]) { return Err(format!("duplicate thread pool \"{}\" in {}", d.args[0], d.at)) }
+        let number = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<i64>().is_ok();
+        let mut threads = false;
+        for a in &d.args[1..] {
+            if let Some(v) = a.strip_prefix("threads=") {
+                if !number(v) || v.parse::<i64>() == Ok(0) { return Err(format!("invalid threads value \"{a}\" in {}", d.at)) }
+                threads = true;
+            } else if a.strip_prefix("max_queue=").is_some_and(|v| !number(v)) {
+                return Err(format!("invalid max_queue value \"{a}\" in {}", d.at));
+            }
+        }
+        if !threads { return Err(format!("\"thread_pool\" must have \"threads\" parameter in {}", d.at)) }
+        names.push(d.args[0].clone());
+    }
+    Ok(names)
 }
 
 fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
@@ -5584,6 +5616,29 @@ mod tests {
     }
 
     #[test]
+    fn events_and_thread_pools() {
+        let c = build_text("thread_pool p threads=2 max_queue=16; timer_resolution 100ms; events { epoll_events 1; worker_aio_requests 16; accept_mutex on; accept_mutex_delay 100ms; } http { aio threads=p; server { location / { aio threads=default; } } } thread_pool q threads=1;").unwrap();
+        assert_eq!(c.timer_resolution, Duration::from_millis(100));
+        assert_eq!(build_text("events { }").unwrap().timer_resolution, Duration::ZERO);
+        for (conf, err) in [
+            ("thread_pool p threads=2; thread_pool p threads=3; events { }", "duplicate thread pool \"p\""),
+            ("thread_pool p threads=0; events { }", "invalid threads value \"threads=0\""),
+            ("thread_pool p max_queue=x threads=1; events { }", "invalid max_queue value \"max_queue=x\""),
+            ("thread_pool p max_queue=1; events { }", "\"thread_pool\" must have \"threads\" parameter"),
+            ("thread_pool p threads=1; events { } http { aio threads=q; }", "unknown thread pool \"q\""),
+            ("events { epoll_events x; }", "\"epoll_events\" directive invalid number"),
+            ("events { worker_aio_requests -1; }", "\"worker_aio_requests\" directive invalid number"),
+            ("events { accept_mutex_delay x; }", "\"accept_mutex_delay\" directive invalid value"),
+            ("events { epoll_events 1; epoll_events 1; }", "\"epoll_events\" directive is duplicate"),
+            ("timer_resolution x; events { }", "\"timer_resolution\" directive invalid value"),
+            ("events { timer_resolution 1s; }", "\"timer_resolution\" directive is not allowed here"),
+        ] {
+            assert_eq!(build_text(conf).unwrap_err(), format!("{err} in t.conf:1"), "{conf}");
+        }
+        assert!(build_text("thread_pool p threads=1 foo=1; events { }").is_ok());
+    }
+
+    #[test]
     fn file_reading_directives() {
         let c = build_text("events { } http { request_pool_size 4k; server { request_pool_size 112; location / { directio 4k; directio_alignment 512; read_ahead 1m; open_file_cache_events on; } location /o { directio off; read_ahead 0;\nsend_lowat 1k; } } }").unwrap();
         assert_eq!(c.warnings, ["\"send_lowat\" is not supported, ignored in t.conf:2"]);
@@ -6080,15 +6135,15 @@ mod tests {
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { worker_aio_requests 32; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { rewrite_log on; } limit_except GET { perl a; } } } }");
+        let (built, notes) = analyzed("events { debug_connection 127.0.0.1; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { rewrite_log on; } location / { if ($uri) { rewrite_log on; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        let mut expected = ["worker_aio_requests", "hash", "rewrite_log", "rewrite_log"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
+        let mut expected = ["debug_connection", "hash", "rewrite_log", "rewrite_log"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
         expected.push("t.conf:1: unknown directive \"perl\"".into());
         assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("http { server { location / { types_hash_bucket_size 0; } } }").unwrap_err(), not_implemented("types_hash_bucket_size"));
-        assert_eq!(build_text("events { worker_aio_requests 32; }").unwrap_err(), not_implemented("worker_aio_requests"));
+        assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), not_implemented("debug_connection"));
         assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
         assert_eq!(build_text("mail { auth_http 127.0.0.1:1; server { listen 1; imap_client_buffer 1k; } }").unwrap_err(), not_implemented("imap_client_buffer"));
         // A name nginx does not have stays unknown.

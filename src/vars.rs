@@ -279,7 +279,9 @@ pub struct Sent {
 pub struct Now(OnceCell<DateTime<Local>>);
 
 impl Now {
-    pub fn get(&self) -> &DateTime<Local> { self.0.get_or_init(Local::now) }
+    pub fn get(&self) -> &DateTime<Local> {
+        self.0.get_or_init(|| DateTime::from_timestamp_millis(crate::clock::now().as_millis() as i64).map_or_else(Local::now, |t| t.with_timezone(&Local)))
+    }
 
     pub fn text(&self, iso: bool) -> Vec<u8> {
         thread_local! { static TEXT: RefCell<[(i64, String); 2]> = const { RefCell::new([(i64::MIN, String::new()), (i64::MIN, String::new())]) } }

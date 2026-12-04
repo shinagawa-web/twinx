@@ -311,6 +311,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         alert(config, &format!("chdir(\"{}\") failed ({}: {reason})", dir.display(), e.raw_os_error().unwrap_or(0)));
         std::process::exit(2)
     }
+    crate::clock::keep_for(config.timer_resolution);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap_or_else(|e| fail(&e.to_string(), None));
     tokio::task::LocalSet::new().block_on(&runtime, async {
         let accepting = http::accept(config.clone(), listeners).unwrap_or_else(|e| fail(&e, None));
