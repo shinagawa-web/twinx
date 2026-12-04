@@ -82,6 +82,14 @@ pub(crate) fn shutting() -> bool {
     SHUTTING.load(Ordering::SeqCst)
 }
 
+async fn shut() {
+    loop {
+        let notified = SHUTDOWN.notified();
+        if shutting() { return }
+        notified.await;
+    }
+}
+
 pub(crate) struct Busy;
 
 impl Busy {
@@ -386,6 +394,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     // Early data, if the client sent any, is the start of the first request.
     let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((Instant::now(), 0), |o| (o.connected, o.number - 1)), None);
+    let mut min_idle = Duration::ZERO;
     let (mut piped, mut nodelay, mut spare) = (false, false, None);
     let mut timer = None;
     let to_https = ssl.is_none() && !matches!(stream, Stream::Pipe(_)) && config.servers.iter().any(|s| s.ssl.contains(&listen));
@@ -414,13 +423,27 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             }
             let first = buf.is_empty();
             let wait = idle.filter(|_| first);
-            let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
-            place.iter().for_each(|p| Seat::waiting(p, true));
-            let waiting = (first && !matches!(stream, Stream::Pipe(_))).then(|| Counted::new(Stat::Waiting));
-            let read = read_until(&mut stream, &mut buf, &mut timer, || wait.and_then(|t| crate::clock::coarse().checked_add(t)));
-            let got = match &place { Some(p) => tokio::select! { n = read => n, () = p.close.notified() => 0 }, None => read.await };
-            place.iter().for_each(|p| Seat::waiting(p, false));
-            drop(waiting);
+            let kept = wait.is_some() && !matches!(stream, Stream::Pipe(_));
+            let held = Some(min_idle).filter(|m| kept && !m.is_zero()).map(|m| m.min(wait.unwrap_or(m)));
+            let early = match held {
+                Some(m) => {
+                    let (_busy, _waiting) = (Busy::new(), Counted::new(Stat::Waiting));
+                    tokio::time::timeout(m, read_until(&mut stream, &mut buf, &mut timer, || None)).await.ok()
+                }
+                None => None,
+            };
+            let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
+            let got = if let Some(n) = early { n } else {
+                let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
+                place.iter().for_each(|p| Seat::waiting(p, true));
+                let waiting = (first && !matches!(stream, Stream::Pipe(_))).then(|| Counted::new(Stat::Waiting));
+                let read = read_until(&mut stream, &mut buf, &mut timer, || wait.and_then(|t| crate::clock::coarse().checked_add(t)));
+                let shut = async { if kept { shut().await } else { std::future::pending().await } };
+                let got = match &place { Some(p) => tokio::select! { n = read => n, () = p.close.notified() => 0, () = shut => 0 }, None => tokio::select! { n = read => n, () = shut => 0 } };
+                place.iter().for_each(|p| Seat::waiting(p, false));
+                drop(waiting);
+                got
+            };
             if got == 0 { return; }
             if first { started = Instant::now(); }
         };
@@ -547,6 +570,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let busy = Busy::new();
         drop(fresh.take());
         idle = exchange(&mut stream, server, &r, parsed, found, local, &buf).await;
+        min_idle = level.keepalive_min_timeout;
         nodelay = r.shared.nodelay.load(Ordering::Relaxed);
         drop(busy);
         let background = r.shared.background.lock().unwrap().take();
@@ -557,7 +581,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let (unbuffered, cut) = (unread.is_some(), unread.as_ref().is_some_and(|u| u.cut));
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
         if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing)) {
-            let drained = if late { discard(&mut u, &mut stream, level.max_body).await } else { pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_ok() };
+            let drained = if late { discard(&mut u, &mut stream, level.max_body, lingering(level)).await } else { pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_ok() };
             if !drained { return; }
             buf = u.rest;
         }
@@ -568,7 +592,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 Some(false) => !discarded && (parsed.is_err() || unbuffered || piped || !buf.is_empty() || stream.waiting()),
                 always => always.is_some(),
             };
-            return close(&mut stream, lingers).await;
+            return close(&mut stream, lingers.then(|| lingering(level))).await;
         }
         let mut shared = r.shared;
         if let Some(s) = Arc::get_mut(&mut shared) {
@@ -677,16 +701,16 @@ fn chunk_size(line: &str) -> Option<u64> {
     (digits > 0 && extension).then(|| u64::from_str_radix(hex, 16).ok()).flatten().filter(|&n| n <= i64::MAX as u64 / 16)
 }
 
-// nginx's defaults for lingering_timeout and lingering_time, which bound how long it discards a body after the answer.
-const LINGERING_TIMEOUT: Duration = Duration::from_secs(5);
-const LINGERING_TIME: Duration = Duration::from_secs(30);
+pub(crate) fn lingering(level: &Level) -> (Duration, Duration) {
+    (level.lingering_timeout, level.lingering_time)
+}
 
-async fn discard(u: &mut Unread, stream: &mut Stream, max: u64) -> bool {
-    let end = Instant::now() + LINGERING_TIME;
-    if u.chunked.is_some() { return within(Some(LINGERING_TIME), pass_body(u, stream, max, (&mut tokio::io::sink(), None), None)).await.is_some_and(|r| r.is_ok()); }
+async fn discard(u: &mut Unread, stream: &mut Stream, max: u64, (timeout, time): (Duration, Duration)) -> bool {
+    let end = Instant::now() + time;
+    if u.chunked.is_some() { return within(Some(time), pass_body(u, stream, max, (&mut tokio::io::sink(), None), None)).await.is_some_and(|r| r.is_ok()); }
     let mut buf = Vec::new();
     while u.left > 0 {
-        let wait = end.saturating_duration_since(Instant::now()).min(LINGERING_TIMEOUT);
+        let wait = end.saturating_duration_since(Instant::now()).min(timeout);
         buf.clear();
         let got = if wait.is_zero() { 0 } else { read_into(stream, &mut buf, Some(wait)).await } as u64;
         if got == 0 { return false }
@@ -697,12 +721,17 @@ async fn discard(u: &mut Unread, stream: &mut Stream, max: u64) -> bool {
     true
 }
 
-pub(crate) async fn close(stream: &mut Stream, lingers: bool) {
+pub(crate) async fn close(stream: &mut Stream, lingers: Option<(Duration, Duration)>) {
     let wait = Some(Duration::from_secs(5));
-    if lingers || !matches!(stream, Stream::Tcp(_)) { let _ = within(wait, tokio::io::AsyncWriteExt::shutdown(stream)).await; }
-    if !lingers { return }
+    if lingers.is_some() || !matches!(stream, Stream::Tcp(_)) { let _ = within(wait, tokio::io::AsyncWriteExt::shutdown(stream)).await; }
+    let Some((timeout, time)) = lingers else { return };
+    let end = Instant::now() + time;
     let mut buf = Vec::new();
-    while read_into(stream, &mut buf, wait).await > 0 { buf.clear(); }
+    loop {
+        let wait = end.saturating_duration_since(Instant::now()).min(timeout);
+        if wait.is_zero() || read_into(stream, &mut buf, Some(wait)).await == 0 { return }
+        buf.clear();
+    }
 }
 
 pub fn send_timeout(level: &Level) -> Option<Duration> {
@@ -1158,6 +1187,7 @@ fn special(status: u16) -> Response {
 }
 
 const REDIRECTS: &[u16] = &[301, 302, 303, 307, 308];
+const MAX_ERROR_PAGES: usize = 10;
 const TO_HTTPS: &str = "The plain HTTP request was sent to HTTPS port";
 
 fn redirect(status: u16, location: String) -> Response {
@@ -2233,41 +2263,51 @@ fn args(r: &Request) -> &str {
 }
 
 async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Result<(), u16>, found: Found<'_>, local: SocketAddr, ahead: &[u8]) -> Option<Duration> {
-    let redirected;
-    let mut base = r;
+    let mut redirected: Option<Box<Request>> = None;
     let (mut resp, mut level, mut last) = answer(server, r, parsed, found, Some(&mut *stream)).await;
     if precondition_fails(r, &resp) { *resp = special(412); }
-    let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else { level.proxy_intercept_errors } };
-    if let Some(ep) = level.error_page.iter().find(|e| e.codes.contains(&resp.status)).filter(|_| intercepted) {
+    let mut pages = 0;
+    loop {
+        let from = redirected.as_deref().unwrap_or(r);
+        let intercepted = if resp.fastcgi { level.fastcgi_intercept_errors } else { !resp.proxied || if level.grpc { level.grpc_intercept_errors } else { level.proxy_intercept_errors } };
+        let Some(ep) = level.error_page.iter().find(|e| e.codes.contains(&resp.status)).filter(|_| intercepted) else { break };
+        let recursive = level.recursive_error_pages;
         let auth = |h: &&(String, String)| resp.proxied && resp.status == 401 && h.0.eq_ignore_ascii_case("www-authenticate");
         let kept: Vec<_> = resp.headers.iter().filter(|h| auth(h) || !resp.proxied && h.0.eq_ignore_ascii_case("location")).cloned().collect();
-        let url = ep.url.render(r, &Sent::default());
+        let url = ep.url.render(from, &Sent::default());
         let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
-        if url.starts_with('/') || named.is_some() {
-            let mut to = Box::new(r.clone());
-            (to.upstream_addr, to.upstream_status, to.upstream) = (resp.upstream_addr.take(), resp.upstream_status.take(), std::mem::take(&mut resp.upstream));
-            if named.is_none() {
-                to.redirect(url.split('?').next().unwrap_or_default().to_string(), url);
-                to.method = if r.method == "HEAD" { "HEAD" } else { "GET" }.to_string();
-            }
-            let status = ep.status.unwrap_or(if (494..=497).contains(&resp.status) { 400 } else { resp.status });
-            to.shared.err_status.store(status, std::sync::atomic::Ordering::Relaxed);
-            to.set_internal();
-            let found = named.map_or_else(|| located(server, &to, &to.uri), |l| (l.path.as_str(), &l.level, false));
-            redirected = to;
-            base = &*redirected;
-            (resp, level, last) = Box::pin(answer(server, &redirected, Ok(()), found, Some(&mut *stream))).await;
-            if !resp.generated && status != 0 { (resp.status, resp.status_line) = (status, None); }
-            if !resp.proxied { resp.headers.retain(|h| !(h.0.eq_ignore_ascii_case("last-modified") && ![200, 206, 304].contains(&resp.status) || h.0.eq_ignore_ascii_case("accept-ranges") && resp.status != 200)); }
-            let own = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("location"));
-            resp.headers.splice(0..0, kept.into_iter().filter(|h| !own || !h.0.eq_ignore_ascii_case("location")));
-        } else {
+        if !url.starts_with('/') && named.is_none() {
             *resp = if url.starts_with('@') { special(500) } else { redirect(ep.status.filter(|s| REDIRECTS.contains(s)).unwrap_or(302), url) };
+            break;
         }
+        pages += 1;
+        if pages > MAX_ERROR_PAGES {
+            error_log(level, from, &format!("rewrite or internal redirection cycle while internally redirecting to \"{url}\""));
+            *resp = special(500);
+            break;
+        }
+        let mut to = Box::new(from.clone());
+        (to.upstream_addr, to.upstream_status, to.upstream) = (resp.upstream_addr.take(), resp.upstream_status.take(), std::mem::take(&mut resp.upstream));
+        if named.is_none() {
+            to.redirect(url.split('?').next().unwrap_or_default().to_string(), url);
+            to.method = if from.method == "HEAD" { "HEAD" } else { "GET" }.to_string();
+        }
+        let status = ep.status.unwrap_or(if (494..=497).contains(&resp.status) { 400 } else { resp.status });
+        to.shared.err_status.store(status, std::sync::atomic::Ordering::Relaxed);
+        to.set_internal();
+        let found = named.map_or_else(|| located(server, &to, &to.uri), |l| (l.path.as_str(), &l.level, false));
+        (resp, level, last) = Box::pin(answer(server, &to, Ok(()), found, Some(&mut *stream))).await;
+        redirected = Some(to);
+        if !resp.generated && status != 0 { (resp.status, resp.status_line) = (status, None); }
+        if !resp.proxied { resp.headers.retain(|h| !(h.0.eq_ignore_ascii_case("last-modified") && ![200, 206, 304].contains(&resp.status) || h.0.eq_ignore_ascii_case("accept-ranges") && resp.status != 200)); }
+        let own = resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("location"));
+        resp.headers.splice(0..0, kept.into_iter().filter(|h| !own || !h.0.eq_ignore_ascii_case("location")));
+        if !recursive { break }
     }
+    let base = redirected.as_deref().unwrap_or(r);
     if (495..=497).contains(&resp.status) && resp.generated { resp.status = 400; }
     let r = last.as_deref().unwrap_or(base);
-    if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(msie) { refresh(&mut resp); }
+    if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(crate::browser::msie) { refresh(&mut resp); }
     not_modified(r, level, &mut resp);
     let absolute = level.absolute_redirect && !resp.relative;
     if let Some(h) = resp.headers.iter_mut().find(|h| h.0.eq_ignore_ascii_case("location") && h.1.starts_with('/')).filter(|_| absolute) {
@@ -2327,6 +2367,9 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if !streams { finish(&mut resp, (level, r)).await; }
     if resp.generated && !level.server_tokens {
         resp.body = String::from_utf8_lossy(&resp.body).replace(&format!("<hr><center>{NAME}</center>"), "<hr><center>twinx</center>").into_bytes();
+    }
+    if resp.generated && resp.status >= 400 && !resp.body.is_empty() && level.msie_padding && header(r, "user-agent").is_some_and(|ua| crate::browser::msie(ua) || crate::browser::chrome(ua)) {
+        resp.body.extend("<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n".repeat(6).bytes());
     }
     match resp.rest.as_ref().map(|rest| rest.length).or(resp.told) {
         Some(length) => if length.is_none_or(|n| n as u64 >= level.gzip_min_length) && gzips(level, &resp) {
@@ -2987,11 +3030,6 @@ fn keeps_alive(r: &Request, level: &Level) -> bool {
     let (post, safari) = (r.method == "POST" && level.keepalive_disable_msie6, level.keepalive_disable_safari);
     let limits = !level.keepalive_timeout.is_zero() && r.requests < level.keepalive_requests && crate::clock::coarse().saturating_duration_since(r.connected) <= level.keepalive_time;
     limits && (!post && !safari || { let is = browser(header(r, "user-agent").unwrap_or_default()); !(post && is.0) && !(safari && is.1) })
-}
-
-fn msie(ua: &str) -> bool {
-    let b = ua.as_bytes();
-    b.windows(5).position(|w| w == b"MSIE ").is_some_and(|i| i + 7 < b.len()) && !b.windows(5).any(|w| w == b"Opera")
 }
 
 fn refresh(resp: &mut Response) {
@@ -5571,7 +5609,7 @@ pub(crate) mod tests {
 
     #[test]
     fn msie_refresh_turns_a_redirect_into_a_page_with_the_escaped_location() {
-        assert!(msie("Mozilla/4.0 (compatible; MSIE 6.0)") && msie("MSIE foo") && !msie("MSIE 6") && !msie("MSIE 6.0 Opera"));
+        assert!(crate::browser::msie("Mozilla/4.0 (compatible; MSIE 6.0)") && crate::browser::msie("MSIE foo") && !crate::browser::msie("MSIE 6") && !crate::browser::msie("MSIE 6.0 Opera"));
         let mut resp = redirect(301, "/a b\"%'?x=1".into());
         resp.headers.push(("ETag".into(), "\"1\"".into()));
         refresh(&mut resp);
@@ -6106,6 +6144,34 @@ pub(crate) mod tests {
         assert!(b.starts_with("HTTP/1.1 302 ") && b.contains("Location: x\r\n") && b.ends_with("\r\n\r\nt"), "{b}");
         let c = get("/c");
         assert!(c.contains("Location: y\r\n") && !c.contains("Location: x"), "{c}");
+    }
+
+    #[test]
+    fn error_pages_are_followed_again_only_when_recursive() {
+        let text = "http { server { location /r/ { recursive_error_pages on; error_page 404 /r/2; location = /r/2 { error_page 404 = /f; return 404; } } \
+                    location /n/ { error_page 404 /n/2; location = /n/2 { error_page 404 = /f; return 404; } } location = /f { return 200 f; } \
+                    location /loop/ { recursive_error_pages on; error_page 404 /loop/x; return 404; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let r = exchanged(s, "/r/x");
+        assert!(r.starts_with("HTTP/1.1 200 ") && r.ends_with("\r\n\r\nf"), "{r}");
+        assert!(exchanged(s, "/n/x").starts_with("HTTP/1.1 404 "));
+        assert!(exchanged(s, "/loop/x").starts_with("HTTP/1.1 500 "));
+    }
+
+    #[test]
+    fn error_pages_are_padded_for_msie_and_chrome() {
+        let text = "http { server { location / { return 404; } location /off/ { msie_padding off; return 404; } location /text/ { return 404 t; } } }";
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let padding = "<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n";
+        let as_ = |target: &str, ua: &str| exchanged(s, &format!("{target} HTTP/1.0\nUser-Agent: {ua}\nX: x"));
+        let padded = as_("/a", "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1)");
+        assert!(padded.ends_with(&format!("</html>\r\n{}", padding.repeat(6))), "{padded}");
+        assert!(as_("/a", "Mozilla/5.0 AppleWebKit (KHTML, like Gecko) Chrome/120.0").contains(padding));
+        assert!(!as_("/a", "curl/8.0").contains(padding));
+        assert!(!as_("/off/", "MSIE 8.0; X").contains(padding));
+        assert!(!as_("/text/", "MSIE 8.0; X").contains(padding));
     }
 
     #[test]
