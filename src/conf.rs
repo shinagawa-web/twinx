@@ -110,6 +110,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_stapling_verify", SSM, 1, 1, false),
     ("preread_buffer_size", SSM, 1, 1, false),
     ("proxy_buffer_size", SSM, 1, 1, false),
+    ("proxy_downstream_buffer", SSM, 1, 1, false),
+    ("proxy_upstream_buffer", SSM, 1, 1, false),
+    ("proxy_protocol_timeout", SSM, 1, 1, false),
+    ("ssl_handshake_timeout", SSM, 1, 1, false),
     ("tcp_nodelay", SSM, 1, 1, false),
     ("preread_timeout", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
@@ -1524,7 +1528,10 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block)) }
             }
             "mail" => config.mail = b.mail(d.block.as_deref().unwrap_or_default())?,
-            "stream" => config.stream = b.stream(d.block.as_deref().unwrap_or_default())?,
+            "stream" => {
+                config.stream = b.stream(d.block.as_deref().unwrap_or_default())?;
+                config.warnings.append(&mut b.obsolete);
+            }
             _ => {}
         }
     }
@@ -2320,6 +2327,12 @@ impl Builder<'_> {
                 "preread_timeout" => s.preread_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
                 "proxy_buffer_size" => s.buffer = size(&d.args[0]).map_err(at)? as usize,
+                "proxy_downstream_buffer" | "proxy_upstream_buffer" => {
+                    s.buffer = size(&d.args[0]).map_err(at)? as usize;
+                    self.obsolete.push(format!("the \"{}\" directive is deprecated, use the \"proxy_buffer_size\" directive instead in {}", d.name, d.at));
+                }
+                "proxy_protocol_timeout" => s.proxy_protocol_timeout = millis(&d.args[0]).map_err(at)?,
+                "ssl_handshake_timeout" => s.ssl_handshake_timeout = millis(&d.args[0]).map_err(at)?,
                 "tcp_nodelay" => s.nodelay = flag(d).map_err(at)?,
                 "proxy_next_upstream" => s.next_upstream = flag(d).map_err(at)?,
                 "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
@@ -3868,7 +3881,8 @@ fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
     let off = (d.name == "proxy_redirect" || d.name.starts_with("proxy_cookie_")) && before.iter().any(|b| b.name == d.name && b.args == ["off"]);
     if !off && REPEATED.contains(&d.name.as_str()) { return Ok(()) }
     let other = match d.name.as_str() { "root" => "alias", "alias" => "root", _ => "" };
-    let Some(b) = before.iter().find(|b| b.name == d.name || b.name == other) else { return Ok(()) };
+    let field = |n: &str| match n { "proxy_downstream_buffer" | "proxy_upstream_buffer" => "proxy_buffer_size", _ => n }.to_string();
+    let Some(b) = before.iter().find(|b| field(&b.name) == field(&d.name) || b.name == other) else { return Ok(()) };
     let earlier = if b.name == other { format!(", \"{other}\" directive was specified earlier") } else { String::new() };
     Err(format!("\"{}\" directive is duplicate{earlier} in {}", d.name, d.at))
 }
@@ -7185,6 +7199,29 @@ mod tests {
         assert_eq!((c.stream[0].buffer, c.stream[0].nodelay, c.stream[1].buffer, c.stream[1].nodelay), (1, false, 4096, true));
         let c = build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; } }").unwrap();
         assert_eq!((c.stream[0].buffer, c.stream[0].nodelay), (16384, true));
+    }
+
+    #[test]
+    fn stream_proxy_downstream_and_upstream_buffer_set_proxy_buffer_size_with_a_warning() {
+        let c = build_text("stream { proxy_downstream_buffer 1k; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_upstream_buffer 512; } }").unwrap();
+        assert_eq!((c.stream[0].buffer, c.stream[1].buffer), (1024, 512));
+        assert_eq!(c.warnings, [
+            "the \"proxy_downstream_buffer\" directive is deprecated, use the \"proxy_buffer_size\" directive instead in t.conf:1",
+            "the \"proxy_upstream_buffer\" directive is deprecated, use the \"proxy_buffer_size\" directive instead in t.conf:1",
+        ]);
+        assert_eq!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_buffer_size 1k; proxy_upstream_buffer 512; } }").unwrap_err(), "\"proxy_upstream_buffer\" directive is duplicate in t.conf:1");
+        assert_eq!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_downstream_buffer 1k; proxy_upstream_buffer 512; } }").unwrap_err(), "\"proxy_upstream_buffer\" directive is duplicate in t.conf:1");
+        assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_downstream_buffer x; } }").is_err());
+    }
+
+    #[test]
+    fn stream_proxy_protocol_and_ssl_handshake_timeouts_default_to_30s_and_60s_and_are_set_per_server() {
+        let c = build_text("stream { proxy_protocol_timeout 2s; server { listen 9000 proxy_protocol; return 1; } server { listen 9001; return 1; proxy_protocol_timeout 1s; ssl_handshake_timeout 500ms; } }").unwrap();
+        let of = |i: usize| (c.stream[i].proxy_protocol_timeout, c.stream[i].ssl_handshake_timeout);
+        assert_eq!((of(0), of(1)), ((Duration::from_secs(2), Duration::from_secs(60)), (Duration::from_secs(1), Duration::from_millis(500))));
+        let c = build_text("stream { server { listen 9000; return 1; } }").unwrap();
+        assert_eq!((c.stream[0].proxy_protocol_timeout, c.stream[0].ssl_handshake_timeout), (Duration::from_secs(30), Duration::from_secs(60)));
+        assert!(build_text("stream { server { listen 9000; return 1; ssl_handshake_timeout x; } }").is_err());
     }
 
     #[test]
