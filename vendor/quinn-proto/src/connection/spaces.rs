@@ -115,6 +115,7 @@ impl PacketSpace {
     pub(super) fn maybe_queue_probe(
         &mut self,
         request_immediate_ack: bool,
+        retransmit_in_flight: bool,
         streams: &StreamsState,
     ) {
         if self.loss_probes == 0 {
@@ -133,7 +134,8 @@ impl PacketSpace {
         }
 
         // Retransmit the data of the oldest in-flight packet
-        for packet in self.sent_packets.values_mut() {
+        // twinx patch (#890): not in the Data space, which probes with a PING as nginx does.
+        for packet in self.sent_packets.values_mut().filter(|_| retransmit_in_flight) {
             if !packet.retransmits.is_empty(streams) {
                 // Remove retransmitted data from the old packet so we don't end up retransmitting
                 // it *again* even if the copy we're sending now gets acknowledged.
