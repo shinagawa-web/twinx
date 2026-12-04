@@ -398,6 +398,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("empty_gif", LOC, 0, 0, false),
     ("random_index", LOC, 1, 1, false),
     ("valid_referers", HSL, 1, usize::MAX, false),
+    ("secure_link", HSL, 1, 1, false),
+    ("secure_link_md5", HSL, 1, 1, false),
+    ("secure_link_secret", HSL, 1, 1, false),
     ("referer_hash_max_size", HSL, 1, 1, false),
     ("referer_hash_bucket_size", HSL, 1, 1, false),
     ("mp4", LOC, 0, 0, false),
@@ -819,6 +822,7 @@ pub struct Level {
     pub autoindex: bool,
     pub random_index: bool,
     pub referers: Option<std::sync::Arc<crate::referer::Referers>>,
+    pub secure_link: Option<Arc<crate::secure_link::SecureLink>>,
     pub stub_status: bool,
     pub empty_gif: bool,
     pub mp4: bool,
@@ -2537,6 +2541,7 @@ impl Builder<'_> {
         let mut flags: Option<Option<Vec<CookieFlags>>> = None;
         let (mut redirects, mut own_proxy): (Option<Option<Vec<CookieRewrite>>>, bool) = (None, false);
         let (mut ifs, mut limit, mut own_tls, mut own_commands) = (Vec::new(), None, [false; 3], [false; 3]);
+        let mut secure_link: [Option<&Directive>; 3] = [None; 3];
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
@@ -3027,6 +3032,9 @@ impl Builder<'_> {
                 "stub_status" => level.stub_status = true,
                 "empty_gif" => level.empty_gif = true,
                 "random_index" => level.random_index = flag(d).map_err(at)?,
+                "secure_link" => { Template::parse(&d.args[0]).map_err(at)?; secure_link[0] = Some(d) }
+                "secure_link_md5" => { Template::parse(&d.args[0]).map_err(at)?; secure_link[1] = Some(d) }
+                "secure_link_secret" => secure_link[2] = Some(d),
                 "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&d.args).map_err(at)?)),
                 "referer_hash_max_size" | "referer_hash_bucket_size" => { d.args[0].parse::<usize>().map_err(|_| at("invalid number".into()))?; }
                 "mp4" => level.mp4 = true,
@@ -3140,6 +3148,16 @@ impl Builder<'_> {
         let [domain, path] = cookies;
         if let Some(domain) = domain { level.proxy_cookie_domain = domain; }
         if let Some(path) = path { level.proxy_cookie_path = path; }
+        if secure_link.iter().any(Option::is_some) {
+            let [variable, md5, secret] = secure_link.map(|d| d.map(|d| &d.args[0]));
+            let template = |t: Option<&String>| t.map(|t| Template::parse(t)).transpose();
+            let around = level.secure_link.take().map(|l| (*l).clone()).unwrap_or_default();
+            level.secure_link = Some(Arc::new(match secret {
+                Some(_) if variable.is_some() || md5.is_some() => return Err(format!("\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\" in {}", secure_link[2].map_or_else(String::new, |d| d.at.to_string()))),
+                Some(secret) => crate::secure_link::SecureLink { secret: Some(crate::vars::bytes(secret)), ..Default::default() },
+                None => crate::secure_link::SecureLink { variable: template(variable)?.or(around.variable), md5: template(md5)?.or(around.md5), secret: None },
+            }));
+        }
         if let Some(flags) = flags { level.proxy_cookie_flags = flags; }
         if let Some(redirects) = redirects { level.proxy_redirect = redirects; }
         let ssl = level.proxy.as_ref().is_some_and(|p| p.ssl);
@@ -5656,6 +5674,21 @@ mod tests {
         assert!(b.scgi_cache.is_none() && b.scgi_cache_key.is_some() && b.scgi_buffering && !a.scgi_buffering);
         assert!(build_text("http { server { listen 127.0.0.1:8080; scgi_cache two; } }").unwrap_err().contains("\"scgi_cache\" zone \"two\" is unknown"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secure_link_secret_replaces_and_is_replaced_by_secure_link() {
+        let c = build_text("http { server { listen 127.0.0.1:8080; secure_link $arg_h; secure_link_md5 s$uri; \
+            location /a { } location /b { secure_link_secret s; location /b/c { } location /b/d { secure_link $arg_x; } } } }").unwrap();
+        let link = |l: &Level| l.secure_link.as_ref().map(|s| (s.variable.is_some(), s.md5.is_some(), s.secret.is_some()));
+        let a = &c.servers[0].locations[0].level;
+        let b = c.servers[0].locations.iter().find(|l| l.level.secure_link.as_ref().is_some_and(|s| s.secret.is_some())).map(|l| &l.level).unwrap();
+        assert_eq!(link(a), Some((true, true, false)));
+        assert_eq!(link(b), Some((false, false, true)));
+        let d = build_text("http { server { listen 127.0.0.1:8080; location /b { secure_link_secret s; location /b/d { secure_link $arg_x; } } } }").unwrap();
+        let inner: Vec<_> = d.servers[0].locations.iter().map(|l| link(&l.level)).collect();
+        assert!(inner.contains(&Some((true, false, false))));
+        assert!(build_text("http { server { listen 127.0.0.1:8080; location / { secure_link $arg_h; secure_link_secret s; } } }").unwrap_err().contains("cannot be mixed"));
     }
 
     #[test]
