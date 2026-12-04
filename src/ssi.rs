@@ -70,6 +70,10 @@ fn command(b: &[u8]) -> Option<(Piece, usize)> {
 }
 
 pub fn evaluate(s: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<u8>, ()> {
+    expand(s, &lookup, true)
+}
+
+fn expand(s: &str, lookup: &impl Fn(&str) -> Option<Vec<u8>>, strict: bool) -> Result<Vec<u8>, ()> {
     let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
     while i < b.len() {
         match b[i] {
@@ -78,6 +82,7 @@ pub fn evaluate(s: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Vec
                 let braced = b.get(i + 1) == Some(&b'{');
                 let from = i + 1 + braced as usize;
                 let to = from + b[from..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+                if !strict && to == from { out.push(b'$'); i += 1; continue }
                 if to == from || braced && b.get(to) != Some(&b'}') { return Err(()) }
                 out.extend(lookup(&s[from..to]).unwrap_or_default());
                 i = to + braced as usize;
@@ -86,6 +91,51 @@ pub fn evaluate(s: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<Vec
         }
     }
     Ok(out)
+}
+
+pub const TIMEFMT: &str = "%A, %d-%b-%Y %H:%M:%S %Z";
+
+pub fn date(gmt: bool, format: &str) -> Option<Vec<u8>> {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    if format == "%s" { return Some(now.to_string().into_bytes()) }
+    let format = std::ffi::CString::new(format).ok()?;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let mut buf = [0u8; 64];
+    let len = unsafe {
+        if gmt { libc::gmtime_r(&now, &mut tm) } else { libc::localtime_r(&now, &mut tm) };
+        libc::strftime(buf.as_mut_ptr().cast(), buf.len(), format.as_ptr(), &tm)
+    };
+    (len > 0).then(|| buf[..len].to_vec())
+}
+
+pub type Captures = Vec<(String, Vec<u8>)>;
+
+pub fn test(expr: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(bool, Captures), ()> {
+    let expr = expr.trim_start_matches([' ', '\t']);
+    let end = expr.find([' ', '\t', '=', '!']).unwrap_or(expr.len());
+    if end == 0 { return Err(()) }
+    let left = expand(&expr[..end], &lookup, true)?;
+    let rest = expr[end..].trim_start_matches([' ', '\t']);
+    if rest.is_empty() { return Ok((!left.is_empty(), Vec::new())) }
+    let (negative, right) = match rest.strip_prefix("!=") { Some(r) => (true, r), None => (false, rest.strip_prefix('=').ok_or(())?) };
+    let right = right.trim_start_matches([' ', '\t']);
+    let (matched, captures) = match right.strip_prefix('/').and_then(|r| r.strip_suffix('/')) {
+        Some(pattern) => {
+            let pattern = String::from_utf8(expand(pattern, &lookup, false)?).map_err(|_| ())?;
+            let re = regex::bytes::Regex::new(&pattern).map_err(|_| ())?;
+            match re.captures(&left) {
+                Some(c) => {
+                    let value = |m: Option<regex::bytes::Match>| m.map_or_else(Vec::new, |m| m.as_bytes().to_vec());
+                    let numbered = (0..c.len()).map(|i| (i.to_string(), value(c.get(i))));
+                    let named = re.capture_names().flatten().map(|n| (n.to_string(), value(c.name(n))));
+                    (true, numbered.chain(named).collect())
+                }
+                None => (false, Vec::new()),
+            }
+        }
+        None => (expand(right, &lookup, true)? == left, Vec::new()),
+    };
+    Ok((matched != negative, captures))
 }
 
 pub fn encode(value: &[u8], encoding: &str) -> Option<Vec<u8>> {
@@ -135,5 +185,28 @@ mod tests {
         assert_eq!(encode(b"<a&\"b\">", "entity").unwrap(), b"&lt;a&amp;&quot;b&quot;&gt;");
         assert_eq!(encode(b"a b", "url").unwrap(), b"a%20b");
         assert!(encode(b"", "other").is_none());
+    }
+
+    #[test]
+    fn tests_expressions() {
+        let lookup = |n: &str| match n { "a" => Some(b"xreeegx".to_vec()), "b" => Some(b"eq".to_vec()), _ => None };
+        assert_eq!(test("$a", lookup), Ok((true, vec![])));
+        assert_eq!(test("$c", lookup), Ok((false, vec![])));
+        assert_eq!(test("$b = eq", lookup).unwrap().0, true);
+        assert_eq!(test("e$b != $b", lookup).unwrap().0, true);
+        assert_eq!(test("$b=e", lookup).unwrap().0, false);
+        assert_eq!(test("$a != /re+g$/", lookup).unwrap().0, true);
+        let (matched, captures) = test("$a = /(r)(?P<n>e+)/", lookup).unwrap();
+        assert!(matched);
+        assert_eq!(captures, [("0".to_string(), b"reee".to_vec()), ("1".into(), b"r".to_vec()), ("2".into(), b"eee".to_vec()), ("n".into(), b"eee".to_vec())]);
+        assert!(test("", lookup).is_err() && test("$a ~ b", lookup).is_err() && test("$a = /(/", lookup).is_err());
+    }
+
+    #[test]
+    fn formats_dates() {
+        assert_eq!(date(true, "IF").unwrap(), b"IF");
+        assert!(date(true, "%s").unwrap().iter().all(u8::is_ascii_digit));
+        assert!(String::from_utf8(date(true, TIMEFMT).unwrap()).unwrap().ends_with(" GMT"));
+        assert!(date(false, "").is_none());
     }
 }

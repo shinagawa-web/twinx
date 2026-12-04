@@ -306,6 +306,7 @@ pub enum Var {
     Msec,
     TimeIso8601,
     TimeLocal,
+    Date(bool),
     RemoteAddr,
     RemotePort,
     BinaryRemoteAddr,
@@ -401,7 +402,7 @@ impl Var {
             ("uri", Var::Uri), ("status", Var::Status), ("request_length", Var::RequestLength),
             ("request_time", Var::RequestTime), ("bytes_sent", Var::BytesSent),
             ("body_bytes_sent", Var::BodyBytesSent), ("pipe", Var::Pipe), ("msec", Var::Msec),
-            ("time_iso8601", Var::TimeIso8601), ("time_local", Var::TimeLocal),
+            ("time_iso8601", Var::TimeIso8601), ("time_local", Var::TimeLocal), ("date_gmt", Var::Date(true)), ("date_local", Var::Date(false)),
             ("remote_addr", Var::RemoteAddr), ("remote_port", Var::RemotePort), ("binary_remote_addr", Var::BinaryRemoteAddr),
             ("server_addr", Var::ServerAddr), ("server_port", Var::ServerPort), ("remote_user", Var::RemoteUser), ("request", Var::Request), ("host", Var::Host),
             ("request_uri", Var::RequestUri), ("args", Var::Args), ("request_body", Var::RequestBody), ("request_body_file", Var::RequestBodyFile),
@@ -460,6 +461,7 @@ impl Var {
             Var::Msec => { let now = now.get(); format!("{}.{:03}", now.timestamp(), now.timestamp_subsec_millis()) }
             Var::TimeIso8601 => return Some(now.text(true)),
             Var::TimeLocal => return Some(now.text(false)),
+            Var::Date(gmt) => return crate::ssi::date(*gmt, crate::ssi::TIMEFMT),
             Var::RemoteAddr => crate::unix::ip(&r.peer),
             Var::RemotePort => if r.peer.port() == 0 { String::new() } else { r.peer.port().to_string() },
             Var::BinaryRemoteAddr => return Some(match r.peer.ip() { IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
@@ -955,16 +957,16 @@ pub(crate) mod tests {
     fn variables_of_nginx_that_twinx_does_not_provide() {
         let parse = |s: &str| crate::config::analysis(|| (Template::parse(s), take_unprovided())).0;
         // When checking, they are known, each taken once, and have no value.
-        let (t, taken) = parse("$date_local $date_gmt $geoip_country_code $date_gmt");
+        let (t, taken) = parse("$geoip_city $geoip_area_code $geoip_country_code $geoip_area_code");
         assert_eq!(t.unwrap().render(&request(), &Sent::default()), "   ");
-        assert_eq!(taken, ["date_local", "date_gmt", "geoip_country_code"]);
+        assert_eq!(taken, ["geoip_city", "geoip_area_code", "geoip_country_code"]);
         // Those twinx provides, and nginx's prefixes twinx provides, are not taken.
         let (t, taken) = parse("$uri $sent_http_x_foo $upstream_http_x");
         assert!(t.is_ok() && taken.is_empty(), "{taken:?}");
         // A variable nginx does not have is refused as nginx refuses it.
-        assert_eq!(parse("$date_gmt$nope").0.unwrap_err(), "unknown \"nope\" variable");
+        assert_eq!(parse("$geoip_city$nope").0.unwrap_err(), "unknown \"nope\" variable");
         // When serving, nothing changes.
-        assert_eq!(Template::parse("$date_gmt").unwrap_err(), "unknown \"date_gmt\" variable");
+        assert_eq!(Template::parse("$geoip_city").unwrap_err(), "unknown \"geoip_city\" variable");
         assert!(take_unprovided().is_empty());
     }
 
