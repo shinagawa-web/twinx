@@ -460,8 +460,9 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let discarded = origin.is_some() && reading == Reading::Discarded;
         // As nginx discards a body it does not read: answer first, then drop what is still owed.
         let late = origin.is_none() && reading == Reading::Discarded;
+        let limited = framing.is_ok_and(|n| origin.is_some() && matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
         let parsed = match framing {
-            Ok(_) if discarded => Ok(()),
+            Ok(_) if discarded || limited => Ok(()),
             Ok(Some(n)) if late && (buf.len() as u64) < n => {
                 r.length += buf.len();
                 *r.shared.unread.lock().unwrap() = Some(Unread { left: n - buf.len() as u64, chunked: None, rest: Vec::new(), cut: false });
@@ -1302,8 +1303,17 @@ fn limit_conn(level: &Level, r: &Request) -> Option<Box<Response>> {
     (status == "REJECTED").then(|| Box::new(special(level.limit_conn_status)))
 }
 
+async fn preaccess(server: &Server, (_, level, auto): Found<'_>, r: &Request, client: &Stream) -> bool {
+    if auto || level.limit_req.is_empty() || level.internal && !r.internal() || !level.script.is_empty() || !server.level.script.is_empty() { return false }
+    let mut to = Cow::Borrowed(r);
+    realip(level, &mut to);
+    let Some(resp) = limit_req(level, &to, Some(client)).await else { return false };
+    *r.shared.limited.lock().unwrap() = Some(resp);
+    true
+}
+
 async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Option<Box<Response>> {
-    if r.shared.limit_req.get().is_some() { return None }
+    if r.shared.limit_req.get().is_some() { return r.shared.limited.lock().unwrap().take() }
     let (dry, severity) = (if level.limit_req_dry_run { ", dry run" } else { "" }, level.limit_req_log_level);
     let excess = |e: u64| format!("{}.{:03}", e / 1000, e % 1000);
     let status = match crate::limit::verdict(&level.limit_req, r)? {
