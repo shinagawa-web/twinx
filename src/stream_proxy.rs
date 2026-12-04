@@ -11,7 +11,7 @@ use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
 
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_session_id", "ssl_cipher", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol", "ssl_client_verify", "ssl_client_cert", "ssl_client_raw_cert", "ssl_client_escaped_cert", "ssl_client_s_dn", "ssl_client_i_dn", "ssl_client_serial", "ssl_client_fingerprint", "ssl_client_v_start", "ssl_client_v_end", "ssl_client_v_remain", "ssl_preread_server_name", "ssl_preread_alpn_protocols", "ssl_preread_protocol"];
+pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_session_id", "ssl_cipher", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol", "ssl_client_verify", "ssl_client_cert", "ssl_client_raw_cert", "ssl_client_escaped_cert", "ssl_client_s_dn", "ssl_client_i_dn", "ssl_client_serial", "ssl_client_fingerprint", "ssl_client_v_start", "ssl_client_v_end", "ssl_client_v_remain", "ssl_preread_server_name", "ssl_preread_alpn_protocols", "ssl_preread_protocol", "protocol"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -85,6 +85,9 @@ impl Group {
 #[derive(Debug, Clone)]
 pub struct Server {
     pub listen: Vec<SocketAddr>,
+    pub udp_listen: Vec<SocketAddr>,
+    pub requests: usize,
+    pub responses: Option<usize>,
     pub proxy_protocol_listen: Vec<SocketAddr>,
     pub pass: Option<SocketAddr>,
     pub group: Option<Arc<Group>>,
@@ -159,7 +162,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, buffer: BUFFER, nodelay: true, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
+        Server { listen: Vec::new(), udp_listen: Vec::new(), requests: 0, responses: None, proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, buffer: BUFFER, nodelay: true, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
     }
 }
 
@@ -229,6 +232,13 @@ struct Session<'a> {
     preread: RefCell<Option<crate::tls::Hello>>,
     server_name: RefCell<String>,
     sets: RefCell<Vec<(String, Vec<u8>)>>,
+    udp: bool,
+}
+
+impl<'a> Session<'a> {
+    fn new(maps: &'a Maps, (listen, peer, local): (SocketAddr, SocketAddr, SocketAddr), udp: bool) -> Session<'a> {
+        Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp }
+    }
 }
 
 fn seconds(d: Duration) -> String {
@@ -240,7 +250,7 @@ impl Session<'_> {
         if !logs.iter().any(|l| l.1 <= level) { return }
         let mut line = format!("{} [{}] {}#0: *{} {text}", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), crate::conf::LEVELS[level], std::process::id(), self.number);
         if context {
-            line += &format!(", client: {}, server: {}", crate::unix::ip(&self.remote), crate::unix::show(&self.listen));
+            line += &format!(", {}client: {}, server: {}", if self.udp { "udp " } else { "" }, crate::unix::ip(&self.remote), crate::unix::show(&self.listen));
             if let Some(name) = &*self.upstream_name.borrow() {
                 let t = &self.traffic;
                 line += &format!(", upstream: \"{name}\", bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
@@ -258,6 +268,7 @@ impl Session<'_> {
             "remote_addr" => crate::unix::ip(&self.remote),
             "remote_port" => port(&self.remote),
             "status" => format!("{:03}", self.status.get()),
+            "protocol" => if self.udp { "UDP" } else { "TCP" }.to_string(),
             "binary_remote_addr" => return Some(match self.remote.ip() { _ if crate::unix::is(&self.remote) => Vec::new(), IpAddr::V4(a) => a.octets().to_vec(), IpAddr::V6(a) => a.octets().to_vec() }),
             "server_addr" => crate::unix::ip(&self.local),
             "server_port" => port(&self.local),
@@ -422,7 +433,7 @@ pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs
 
 async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(first) = servers.first() else { return };
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() };
+    let mut session = Session::new(&first.maps, (addr, peer, local), false);
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
@@ -447,11 +458,12 @@ enum Up {
     Tcp(TcpStream),
     Unix(tokio::net::UnixStream),
     Tls(Box<crate::stream::Stream>),
+    Udp(tokio::net::UdpSocket),
 }
 
 impl Up {
     async fn shutdown(&mut self) -> std::io::Result<()> {
-        match self { Up::Tcp(s) => s.shutdown().await, Up::Unix(s) => s.shutdown().await, Up::Tls(s) => s.shutdown().await }
+        match self { Up::Tcp(s) => s.shutdown().await, Up::Unix(s) => s.shutdown().await, Up::Tls(s) => s.shutdown().await, Up::Udp(_) => Ok(()) }
     }
 }
 
@@ -631,7 +643,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     let Some((mut up, started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return (Some(client), End::Done) };
     if let Up::Tcp(s) = &up && server.nodelay { let _ = s.set_nodelay(true); }
     up = match (up, &server.proxy_ssl) {
-        (up, None) | (up @ (Up::Unix(_) | Up::Tls(_)), _) => up,
+        (up, None) | (up @ (Up::Unix(_) | Up::Tls(_) | Up::Udp(_)), _) => up,
         (Up::Tcp(mut s), Some(base)) => {
             if let Some(h) = head.take() && s.write_all(&h).await.is_err() { session.status.set(502); return (Some(client), End::Done) }
             let now = crate::vars::Now::default();
@@ -682,6 +694,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
             if !first.is_empty() && (s.write_all(&first).await.is_err() || s.flush().await.is_err()) { return (Some(client), End::Up(up)) }
             pipe(&mut client, &mut **s, server.timeout, rates, traffic, (server.half_close, server.buffer)).await
         }
+        Up::Udp(_) => return (Some(client), End::Up(up)),
     };
     let t = traffic;
     let text = format!("{} disconnected, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", if upstream_ended { "upstream" } else { "client" }, t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
@@ -754,6 +767,24 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         *session.upstream_name.borrow_mut() = Some(crate::unix::show(&addr));
         let started = Instant::now();
         let bind = server.bind.as_ref().map(|(pieces, transparent)| (String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned(), *transparent)).filter(|(a, _)| !a.is_empty());
+        if session.udp {
+            let local = match &bind {
+                None => None,
+                Some((a, _)) => match crate::conf::local_addr(a) {
+                    Some(local) => Some(local),
+                    None => { session.error(&server.error_log, ERROR, &format!("bind({a}) failed while connecting to upstream"), true); return None }
+                },
+            };
+            match udp_to(addr, local) {
+                Ok(s) => {
+                    session.upstream.borrow_mut().connect = Some(started.elapsed());
+                    let local = s.local_addr().map(|a| a.to_string()).unwrap_or_default();
+                    session.error(&server.error_log, INFO, &format!("udp proxy {local} connected to {}", crate::unix::show(&addr)), true);
+                    return Some((Up::Udp(s), started))
+                }
+                Err(e) => { session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true); continue }
+            }
+        }
         let socket = match bind.filter(|_| crate::unix::path(&addr).is_none()) {
             None => None,
             Some((a, transparent)) => match crate::conf::local_addr(&a).and_then(|local| crate::http::bound(&addr, (local, transparent))) {
@@ -775,7 +806,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         match up {
             Ok(Ok(up)) => {
                 session.upstream.borrow_mut().connect = Some(started.elapsed());
-                let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) => "unix:".into() };
+                let local = match &up { Up::Tcp(s) => s.local_addr().map(|a| a.to_string()).unwrap_or_default(), Up::Unix(_) | Up::Tls(_) | Up::Udp(_) => "unix:".into() };
                 session.error(&server.error_log, INFO, &format!("proxy {local} connected to {}", crate::unix::show(&addr)), true);
                 return Some((up, started))
             }
@@ -783,6 +814,126 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
             Err(_) => session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while connecting to upstream", true),
         }
     }
+}
+
+fn udp_to(addr: SocketAddr, local: Option<SocketAddr>) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
+    if let Some(local) = local { socket.bind(&local.into())? }
+    socket.set_nonblocking(true)?;
+    socket.connect(&addr.into())?;
+    tokio::net::UdpSocket::from_std(socket.into())
+}
+
+pub struct Datagrams {
+    pub socket: std::rc::Rc<tokio::net::UdpSocket>,
+    pub first: Vec<u8>,
+    pub more: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    pub detach: Option<Box<dyn FnOnce()>>,
+}
+
+impl Datagrams {
+    fn detach(&mut self) {
+        if let Some(detach) = self.detach.take() { detach() }
+    }
+}
+
+impl Drop for Datagrams {
+    fn drop(&mut self) { self.detach() }
+}
+
+pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
+    let mut servers: Vec<_> = config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).collect();
+    servers.sort_by_key(|s| !s.defaults.contains(&addr));
+    let Some(server) = servers.first() else { return };
+    let session = Session::new(&server.maps, (addr, peer, local), true);
+    session.error(&server.error_log, INFO, &format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
+    udp_session(server, &session, datagrams).await;
+    session.log(&server.logs);
+}
+
+async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
+    let now = crate::vars::Now::default();
+    let t = &session.traffic;
+    t.received.set(d.first.len() as u64);
+    for (name, value) in &server.sets {
+        let value = session.eval(value, &now);
+        session.sets.borrow_mut().push((name.clone(), value));
+    }
+    let _held = match crate::limit::hold_with(&server.conn_limits, |key| session.eval(key, &now)) {
+        None => None,
+        Some(Ok(held)) => { session.conn_status.set(Some("PASSED")); Some(held) }
+        Some(Err(zone)) => {
+            let dry = if server.conn_dry_run { ", dry run," } else { "" };
+            session.error(&server.error_log, server.conn_log_level, &format!("limiting connections{dry} by zone \"{zone}\""), true);
+            if !server.conn_dry_run { session.conn_status.set(Some("REJECTED")); session.status.set(503); return }
+            session.conn_status.set(Some("REJECTED_DRY_RUN"));
+            None
+        }
+    };
+    if denied(&server.access, session.remote) {
+        session.error(&server.error_log, ERROR, "access forbidden by rule", true);
+        session.status.set(403);
+        return
+    }
+    if let Some(ret) = &server.ret {
+        let text = session.eval(ret, &now);
+        if d.socket.send_to(&text, session.peer).await.is_ok() { t.sent.set(text.len() as u64) }
+        return
+    }
+    if server.pass_to.is_some() || (server.pass.is_none() && server.group.is_none() && server.pass_var.is_none()) {
+        session.status.set(500);
+        return
+    }
+    let Some((Up::Udp(up), started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return };
+    let (mut requests, mut responses) = (1usize, 0usize);
+    let mut reading = true;
+    if up.send(&d.first).await.is_ok() { t.upstream_sent.set(d.first.len() as u64) }
+    let mut buf = vec![0u8; 65536];
+    let counts = |requests: usize, responses: usize| format!("packets from/to client:{requests}/{responses}, bytes from/to client:{}/{}, bytes from/to upstream:{}/{}", t.received.get(), t.sent.get(), t.upstream_received.get(), t.upstream_sent.get());
+    loop {
+        if server.requests > 0 && requests >= server.requests { d.detach() }
+        let answered = |responses: usize| server.responses.is_none_or(|n| responses >= n.saturating_mul(requests));
+        if (server.requests == 0 || requests >= server.requests) && server.responses.is_some() && answered(responses) {
+            session.error(&server.error_log, INFO, &format!("udp done, {}", counts(requests, responses)), false);
+            break
+        }
+        tokio::select! {
+            more = d.more.recv(), if d.detach.is_some() => match more {
+                Some(data) => {
+                    requests += 1;
+                    t.received.set(t.received.get() + data.len() as u64);
+                    if up.send(&data).await.is_ok() { t.upstream_sent.set(t.upstream_sent.get() + data.len() as u64) }
+                }
+                None => d.detach(),
+            },
+            got = up.recv(&mut buf), if reading => {
+                responses += 1;
+                match got {
+                    Ok(n) => {
+                        if t.first_byte.get().is_none() { t.first_byte.set(Some(Instant::now())) }
+                        t.upstream_received.set(t.upstream_received.get() + n as u64);
+                        if d.socket.send_to(&buf[..n], session.peer).await.is_ok() { t.sent.set(t.sent.get() + n as u64) }
+                    }
+                    Err(e) => {
+                        reading = false;
+                        session.error(&server.error_log, ERROR, &format!("recv() failed {} while proxying and reading from upstream", crate::http::os_error(&e)), true);
+                    }
+                }
+            },
+            () = tokio::time::sleep(server.timeout) => {
+                if answered(responses) {
+                    session.error(&server.error_log, INFO, &format!("udp timed out, {}", counts(requests, responses)), false);
+                } else {
+                    session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while proxying connection", true);
+                    session.status.set(502);
+                }
+                break
+            }
+        }
+    }
+    let mut u = session.upstream.borrow_mut();
+    u.first_byte = t.first_byte.get().map(|at| at - started);
+    u.session = Some(started.elapsed());
 }
 
 fn denied(access: &[(Option<crate::geo::Net>, bool)], remote: SocketAddr) -> bool {
@@ -942,6 +1093,41 @@ mod tests {
     }
 
     #[test]
+    fn a_udp_session_ends_when_the_responses_are_in_or_on_the_timeout() {
+        crate::stream::block_on(async {
+            let backend = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let front = std::rc::Rc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (listen, peer) = (front.local_addr().unwrap(), client.local_addr().unwrap());
+            let maps = Maps::default();
+            let run = |responses, requests, sent: Option<&'static [u8]>| {
+                let (to, more) = tokio::sync::mpsc::unbounded_channel();
+                let datagrams = Datagrams { socket: front.clone(), first: b"1".to_vec(), more, detach: Some(Box::new(|| {})) };
+                let server = Server { pass: Some(backend.local_addr().unwrap()), responses, requests, timeout: Duration::from_millis(200), ..Server::default() };
+                if let Some(data) = sent { to.send(data.to_vec()).unwrap() }
+                let session = Session::new(&maps, (listen, peer, listen), true);
+                async move { udp_session(&server, &session, datagrams).await; drop(to); (session.status.get(), session.traffic.received.get(), session.value("protocol", &crate::vars::Now::default())) }
+            };
+            let answer = async {
+                let mut buf = [0u8; 16];
+                for _ in 0..2 {
+                    let (n, from) = backend.recv_from(&mut buf).await.unwrap();
+                    backend.send_to(&buf[..n], from).await.unwrap();
+                }
+            };
+            let (ended, ()) = tokio::join!(run(Some(1), 0, Some(b"22")), answer);
+            assert_eq!(ended, (200, 3, Some(b"UDP".to_vec())));
+            let mut got = [0u8; 16];
+            assert_eq!(client.recv(&mut got).await.unwrap(), 1);
+            assert_eq!(client.recv(&mut got).await.unwrap(), 2);
+            let started = Instant::now();
+            assert_eq!(run(Some(1), 0, None).await.0, 502);
+            assert!(started.elapsed() >= Duration::from_millis(200));
+            assert_eq!(run(None, 0, None).await.0, 200);
+        });
+    }
+
+    #[test]
     fn a_connection_is_passed_on_from_the_bound_address() {
         crate::stream::block_on(async {
             let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1061,7 +1247,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_session_id: RefCell::default(), ssl_cipher: RefCell::default(), ssl_client: RefCell::default(), preread: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default(), udp: false }
     }
 
     #[test]
