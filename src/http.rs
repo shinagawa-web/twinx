@@ -4372,10 +4372,14 @@ pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) ->
 /// regexes in order. Gives the name that matched and the regex's captures; None when no name
 /// matches and the request goes to the default server.
 pub fn named<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> Option<(&'a Server, &'a ServerName, Vec<(String, String)>)> {
-    let on = || config.servers.iter().filter(|s| s.listen.contains(&listen));
+    name_search(config.servers.iter().filter(|s| s.listen.contains(&listen)).map(|s| (s, &s.names[..])), host)
+}
+
+pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> + Clone, host: Option<&str>) -> Option<(T, &'a ServerName, Vec<(String, String)>)> {
+    let on = || on.clone();
     let host = host.unwrap_or_default();
-    let mut best: Option<(u8, std::cmp::Reverse<usize>, &Server, &ServerName)> = None;
-    for (s, n) in on().flat_map(|s| s.names.iter().map(move |n| (s, n))) {
+    let mut best: Option<(u8, std::cmp::Reverse<usize>, T, &ServerName)> = None;
+    for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))) {
         let found = match n {
             ServerName::Exact(name) => (name == host).then_some((0, 0)),
             ServerName::Leading(suffix) => (host.len() > suffix.len() && host.ends_with(suffix.as_str())).then_some((1, suffix.len())),
@@ -4386,7 +4390,7 @@ pub fn named<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> 
         if found.as_ref().is_some_and(|f| best.as_ref().is_none_or(|b| (f.0, f.1) < (b.0, b.1))) { best = found; }
     }
     if let Some((_, _, s, n)) = best { return Some((s, n, Vec::new())); }
-    on().flat_map(|s| s.names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
+    on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
         ServerName::Regex(re) => re.captures(host).map(|c| (s, n, re.capture_names().enumerate().flat_map(|(i, name)| { let v = c.get(i).map_or("", |m| m.as_str()); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect())),
         _ => None,
     })

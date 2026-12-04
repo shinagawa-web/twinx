@@ -1058,6 +1058,10 @@ pub fn sni(records: &[u8]) -> Option<String> {
         msg.extend_from_slice(more.get(..len)?);
         rest = &more[len..];
     }
+    hello_name(&msg)
+}
+
+pub fn hello_name(msg: &[u8]) -> Option<String> {
     let take = |at: &mut usize, n: usize| { let part = msg.get(*at..*at + n); *at += n; part };
     let u16_at = |b: &[u8]| usize::from(u16::from_be_bytes([b[0], b[1]]));
     let mut at = 4 + 2 + 32;
