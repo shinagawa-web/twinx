@@ -110,11 +110,13 @@ pub struct Server {
     pub preread: bool,
     pub pass_to: Option<Vec<Piece>>,
     pub bind: Option<(Vec<Piece>, bool)>,
+    pub pass_var: Option<Vec<Piece>>,
+    pub groups: Arc<Vec<Arc<Group>>>,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default() }
     }
 }
 
@@ -499,9 +501,26 @@ const INFO: usize = 1;
 const ERROR: usize = 4;
 
 async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)> {
+    let (group, pass) = match &server.pass_var {
+        None => (server.group.clone(), server.pass),
+        Some(pieces) => {
+            let value = String::from_utf8_lossy(&session.eval(pieces, &crate::vars::Now::default())).into_owned();
+            match server.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&value)) {
+                Some(group) => (Some(group.clone()), None),
+                None => match value.strip_prefix("unix:").map(|p| crate::unix::addr(std::path::Path::new(p))).or_else(|| value.parse().ok()) {
+                    Some(addr) => (None, Some(addr)),
+                    None => {
+                        let host = value.rsplit_once(':').map_or(value.as_str(), |h| h.0);
+                        session.error(&server.error_log, ERROR, &format!("no resolver defined to resolve {host}"), true);
+                        return None
+                    }
+                },
+            }
+        }
+    };
     let mut tried = Vec::new();
     loop {
-        let addr = match &server.group {
+        let addr = match &group {
             Some(group) => match group.pick(&tried) {
                 Some(i) => { tried.push(i); group.peers[i].addr }
                 None => {
@@ -512,7 +531,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                     return None
                 }
             },
-            None if tried.is_empty() => { tried.push(0); server.pass? }
+            None if tried.is_empty() => { tried.push(0); pass? }
             None => return None,
         };
         session.upstream.borrow_mut().addr = Some(addr);
@@ -643,6 +662,28 @@ mod tests {
         assert_eq!(pass_addr("127.0.0.1:8080"), Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(pass_addr("unix:/tmp/s"), Some(crate::unix::addr(std::path::Path::new("/tmp/s"))));
         assert_eq!(pass_addr("127.0.0.1"), None);
+    }
+
+    #[test]
+    fn a_proxy_pass_with_variables_names_a_group_or_an_address() {
+        crate::stream::block_on(async {
+            let backends = [tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()];
+            let peers = backends.iter().map(|b| Peer { addr: b.local_addr().unwrap(), weight: 1, down: false, backup: false }).collect();
+            let groups = Arc::new(vec![Arc::new(Group::new("Twins".into(), peers))]);
+            let maps = Maps::default();
+            let mut session = session(&maps);
+            let server = Server { pass_var: Some(vec![Piece::Text("twins".into())]), groups: groups.clone(), ..Server::default() };
+            for b in [&backends[0], &backends[1]] {
+                assert!(connect(&server, &session).await.is_some());
+                assert_eq!(session.upstream.borrow().addr, Some(b.local_addr().unwrap()));
+            }
+            let server = Server { pass_var: Some(vec![Piece::Var("server_addr".into()), Piece::Text(format!(":{}", backends[1].local_addr().unwrap().port()))]), ..Server::default() };
+            session.local = "127.0.0.1:1".parse().unwrap();
+            assert!(connect(&server, &session).await.is_some());
+            assert_eq!(session.upstream.borrow().addr, Some(backends[1].local_addr().unwrap()));
+            let server = Server { pass_var: Some(vec![Piece::Text("localhost:1".into())]), ..Server::default() };
+            assert!(connect(&server, &session).await.is_none());
+        });
     }
 
     #[test]

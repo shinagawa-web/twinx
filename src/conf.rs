@@ -1733,7 +1733,7 @@ impl Builder<'_> {
             }
             if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
             if server.listen.is_empty() { continue }
-            if server.pass.is_none() && server.group.is_none() && server.ret.is_none() && server.pass_to.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
+            if server.pass.is_none() && server.group.is_none() && server.pass_var.is_none() && server.ret.is_none() && server.pass_to.is_none() && !crate::config::analyzing() { return Err(format!("no handler for server in {}", d.at)) }
             let default_ssl = server.ssl_listen.iter().any(|a| !servers.iter().any(|s| s.listen.contains(a)));
             if default_ssl && server.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", d.at)) }
             if !server.certificates.is_empty() && !crate::config::analyzing() {
@@ -1763,6 +1763,10 @@ impl Builder<'_> {
             once(&block[..i], d)?;
             let at = |m: String| format!("{m} in {}", d.at);
             match d.name.as_str() {
+                "proxy_pass" if d.args[0].contains('$') => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                    Ok(pieces) => { s.pass_var = Some(pieces); s.groups = Arc::new(self.stream_groups.clone()) }
+                    Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                },
                 "proxy_pass" => match self.stream_groups.iter().find(|g| g.name.eq_ignore_ascii_case(&d.args[0])) {
                     Some(group) => s.group = Some(group.clone()),
                     None => match stream_upstream(&d.args[0]) {
@@ -5891,6 +5895,8 @@ mod tests {
         assert_eq!((&c.stream[0].names, &c.stream[0].pass_to, c.stream[0].preread), (&vec!["default".to_string(), "*.example.com".into()], &Some(text("127.0.0.1:9001")), true));
         assert_eq!((&c.stream[1].pass_to, c.stream[1].preread, &c.stream[1].listen), (&Some(text("unix:/tmp/x")), false, &c.stream[0].listen));
         assert_eq!(c.stream[2].pass_to, Some(vec![crate::stream_proxy::Piece::Var("to".into())]));
+        let c = build_text("stream { upstream u { server 127.0.0.1:1; } server { listen 127.0.0.1:9000; proxy_pass $server_port; } }").unwrap();
+        assert_eq!((c.stream[0].pass_var.clone(), c.stream[0].groups.len()), (Some(vec![crate::stream_proxy::Piece::Var("server_port".into())]), 1));
         let err = |t: &str| build_text(t).unwrap_err();
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1; } }"), "invalid address \"127.0.0.1\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; pass 127.0.0.1:1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
