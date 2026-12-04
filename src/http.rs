@@ -3570,7 +3570,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     }
     if level.scgi {
         let own: Vec<(String, Vec<u8>)> = level.scgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &sent)), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
-        let hidden: Vec<&str> = level.scgi_param.iter().map(|p| p.0.as_str()).collect();
+        let mut hidden: Vec<&str> = level.scgi_param.iter().map(|p| p.0.as_str()).collect();
+        if level.proxy_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
         let mut params = if level.scgi_pass_request_headers { header_params(&r.headers, &hidden) } else { Vec::new() };
         params.splice(0..0, own);
         req = crate::scgi::netstring(if pass_body { length.unwrap_or(0) } else { 0 }, &params);
