@@ -420,6 +420,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("gzip_min_length", HSL, 1, 1, false),
     ("gzip_comp_level", HSL, 1, 1, false),
     ("gzip_buffers", HSL, 2, 2, false),
+    ("gzip_no_buffer", HSL, 1, 1, false),
     ("gzip_proxied", HSL, 1, usize::MAX, false),
     ("gzip_disable", HSL, 1, usize::MAX, false),
     ("etag", HSL, 1, 1, false),
@@ -3252,6 +3253,7 @@ impl Builder<'_> {
                     let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
                     if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
                 }
+                "gzip_no_buffer" => { flag(d).map_err(at)?; }
                 // Only checked: they tune how nginx closes timed-out connections and reads or writes
                 // files, not what a client gets.
                 "reset_timedout_connection" | "aio_write" | "open_file_cache_events" => { flag(d).map_err(at)?; }
@@ -7015,6 +7017,9 @@ mod tests {
         assert_eq!(refused("env;\nevents { }"), invalid("env", 1));
         assert_eq!(refused("env A B;\nevents { }"), invalid("env", 1));
         assert_eq!(refused("events { } http { gzip_buffers 4; }"), invalid("gzip_buffers", 1));
+        assert_eq!(refused("events { } http { gzip_no_buffer on off; }"), invalid("gzip_no_buffer", 1));
+        assert!(refused("events { } http { gzip_no_buffer yes; }").contains("it must be \"on\" or \"off\""));
+        assert!(analyzed("events { } http { server { location / { gzip_no_buffer on; } } }").0.is_ok());
         assert_eq!(refused("events { } http { gzip_buffers 4 8k 1; }"), invalid("gzip_buffers", 1));
         assert_eq!(refused("events { } http { open_file_cache max=1 inactive=1s 1; }"), invalid("open_file_cache", 1));
         assert_eq!(refused("events { } http { server { location / { satisfy; } } }"), invalid("satisfy", 1));
