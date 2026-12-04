@@ -69,6 +69,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_next_upstream", SSM, 1, 1, false),
     ("proxy_ssl", SSM, 1, 1, false),
     ("proxy_ssl_session_reuse", SSM, 1, 1, false),
+    ("proxy_ssl_certificate", SSM, 1, 1, false),
+    ("proxy_ssl_certificate_key", SSM, 1, 1, false),
+    ("proxy_ssl_password_file", SSM, 1, 1, false),
     ("ssl_session_cache", SSM, 1, 2, false),
     ("proxy_next_upstream_tries", SSM, 1, 1, false),
     ("proxy_next_upstream_timeout", SSM, 1, 1, false),
@@ -1803,6 +1806,11 @@ impl Builder<'_> {
                 "proxy_next_upstream" => s.next_upstream = flag(d).map_err(at)?,
                 "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
                 "proxy_ssl_session_reuse" => { s.proxy_ssl_reuse = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "proxy_ssl_certificate" | "proxy_ssl_certificate_key" | "proxy_ssl_password_file" => {
+                    let path = Some(self.path(&d.args[0]));
+                    match d.name.as_str() { "proxy_ssl_certificate" => s.proxy_ssl_files.0 = path, "proxy_ssl_certificate_key" => s.proxy_ssl_files.1 = path, _ => s.proxy_ssl_files.2 = path }
+                    proxy_ssl.get_or_insert(s.proxy_ssl.is_some());
+                }
                 "ssl_session_cache" => (s.sessions.cache, s.sessions.zone) = self.session_cache(d)?,
                 "proxy_next_upstream_tries" => s.next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "proxy_next_upstream_timeout" => s.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
@@ -1864,7 +1872,11 @@ impl Builder<'_> {
         if let Some(errors) = errors { s.error_log = errors }
         if let Some(certificates) = certificates { s.certificates = certificates }
         if let Some(keys) = keys { s.keys = keys }
-        if let Some(on) = proxy_ssl { s.proxy_ssl = if on { Some(crate::tls::client((s.proxy_ssl_reuse, false, [true, true]), None, None)?) } else { None } }
+        if let Some(on) = proxy_ssl {
+            let files = &s.proxy_ssl_files;
+            let cert = files.0.as_deref().zip(files.1.as_deref()).filter(|_| !crate::config::analyzing()).map(|(c, k)| (c, k, files.2.as_deref()));
+            s.proxy_ssl = if on { Some(crate::tls::client((s.proxy_ssl_reuse, false, [true, true]), cert, None)?) } else { None };
+        }
         Ok(s)
     }
 
@@ -5898,6 +5910,9 @@ mod tests {
         let ssl = |i: usize| (c.stream[i].proxy_ssl.is_some(), c.stream[i].proxy_ssl_reuse, c.stream[i].sessions.cache);
         assert_eq!((ssl(0), ssl(1)), ((true, false, true), (true, true, false)));
         assert!(!Arc::ptr_eq(c.stream[0].proxy_ssl.as_ref().unwrap(), c.stream[1].proxy_ssl.as_ref().unwrap()));
+        let c = build_text("stream { proxy_ssl_certificate c.crt; server { listen 9000; proxy_pass 127.0.0.1:1; proxy_ssl_password_file p; } }").unwrap();
+        assert!(c.stream[0].proxy_ssl.is_none() && c.stream[0].proxy_ssl_files.0.as_ref().is_some_and(|p| p.ends_with("c.crt")) && c.stream[0].proxy_ssl_files.2.is_some());
+        assert!(build_text("stream { proxy_ssl on; server { listen 9000; proxy_pass 127.0.0.1:1; proxy_ssl_certificate /nonexistent/c.crt; proxy_ssl_certificate_key /nonexistent/c.key; } }").is_err());
         assert!(build_text("stream { server { listen 9000; proxy_pass 127.0.0.1:1; proxy_next_upstream error; } }").unwrap_err().starts_with("invalid value \"error\""));
     }
 
