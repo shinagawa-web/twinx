@@ -11,7 +11,7 @@ use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
 
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_server_name"];
+pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_server_name", "server_name"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -128,12 +128,14 @@ pub struct Server {
     pub proxy_ssl_verify: (bool, Option<std::path::PathBuf>, Option<std::path::PathBuf>, usize),
     pub resolver: Option<Arc<crate::resolver::Resolver>>,
     pub resolver_timeout: Duration,
+    pub name_regexes: Vec<regex::Regex>,
+    pub server_name: String,
     pub sessions: crate::tls::Sessions,
 }
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), sessions: crate::tls::Sessions::default() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default() }
     }
 }
 
@@ -195,6 +197,7 @@ struct Session<'a> {
     status: Cell<u16>,
     ssl_reused: Cell<bool>,
     ssl_server_name: RefCell<Option<String>>,
+    server_name: RefCell<String>,
 }
 
 fn seconds(d: Duration) -> String {
@@ -252,6 +255,7 @@ impl Session<'_> {
             "limit_conn_status" => self.conn_status.get()?.to_string(),
             "ssl_session_reused" => if self.ssl_reused.get() { "r" } else { "." }.to_string(),
             "ssl_server_name" => self.ssl_server_name.borrow().clone()?,
+            "server_name" => self.server_name.borrow().clone(),
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
                 drop(up);
@@ -335,12 +339,24 @@ pub fn pass_addr(value: &str) -> Option<SocketAddr> {
     value.to_socket_addrs().ok()?.next()
 }
 
-fn named<'a>(servers: &'a [Arc<Server>], name: &str) -> Option<&'a Arc<Server>> {
+type Captures = Vec<(String, Vec<u8>)>;
+
+fn named<'a>(servers: &'a [Arc<Server>], name: &str) -> Option<(&'a Arc<Server>, Captures)> {
     let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    if let Some(found) = by_name(servers, &name) { return Some((found, Vec::new())) }
+    servers.iter().flat_map(|s| s.name_regexes.iter().map(move |r| (s, r))).find_map(|(s, r)| {
+        let c = r.captures(&name)?;
+        let named = r.capture_names().enumerate().filter_map(|(i, n)| Some((n?.to_ascii_lowercase(), c.get(i).map_or(&[][..], |m| m.as_str().as_bytes()).to_vec())));
+        let numbered = (0..c.len()).map(|i| (i.to_string(), c.get(i).map_or(&[][..], |m| m.as_str().as_bytes()).to_vec()));
+        Some((s, numbered.chain(named).collect()))
+    })
+}
+
+fn by_name<'a>(servers: &'a [Arc<Server>], name: &str) -> Option<&'a Arc<Server>> {
     let rank = |n: &str| -> Option<(u8, std::cmp::Reverse<usize>)> {
         if n == name { return Some((0, std::cmp::Reverse(0))) }
         if let Some(suffix) = n.strip_prefix('*').or_else(|| n.starts_with('.').then_some(n)) {
-            let whole = n.starts_with('.') && name == n[1..];
+            let whole = n.starts_with('.') && name == &n[1..];
             return (whole || name.len() > suffix.len() && name.ends_with(suffix)).then_some((1, std::cmp::Reverse(suffix.len())))
         }
         let prefix = n.strip_suffix('*')?;
@@ -361,7 +377,7 @@ pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs
 
 async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(first) = servers.first() else { return };
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default() };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), server_name: RefCell::default() };
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
@@ -454,12 +470,13 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     }
     let mut client = if server.ssl_listen.contains(&addr) {
         let choose = |name: Option<&str>| {
-            let chosen = name.and_then(|n| named(servers, n)).unwrap_or(&servers[0]);
+            let (chosen, captures) = name.and_then(|n| named(servers, n)).unwrap_or((&servers[0], Vec::new()));
             let tls = chosen.tls.as_ref().or(servers[0].tls.as_ref())?;
-            Some((tls.config.clone(), chosen.clone()))
+            Some((tls.config.clone(), (chosen.clone(), captures)))
         };
         match crate::tls::accept_choosing(tcp, Duration::from_secs(60), choose).await {
-            Some((stream, chosen)) => {
+            Some((stream, (chosen, captures))) => {
+                if !captures.is_empty() { *session.captures.borrow_mut() = captures }
                 if let crate::stream::Stream::Server(s) = &stream {
                     session.ssl_reused.set(s.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed));
                     *session.ssl_server_name.borrow_mut() = s.get_ref().1.server_name().map(str::to_string);
@@ -474,9 +491,13 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     if server.preread {
         let (got, name) = preread(&mut client).await;
         read = got;
-        if let Some(chosen) = name.and_then(|n| named(servers, &n)) { *server = chosen.clone() }
+        if let Some((chosen, captures)) = name.and_then(|n| named(servers, &n)) {
+            *server = chosen.clone();
+            if !captures.is_empty() { *session.captures.borrow_mut() = captures }
+        }
     }
     let server = &**server;
+    *session.server_name.borrow_mut() = server.server_name.clone();
     if let Some(to) = &server.pass_to {
         session.status.set(500);
         if !read.is_empty() {
@@ -750,7 +771,7 @@ mod tests {
     fn a_server_is_named_exactly_then_by_the_longest_wildcard() {
         let server = |names: &[&str]| Arc::new(Server { names: names.iter().map(|n| n.to_string()).collect(), ..Server::default() });
         let servers = [server(&["default"]), server(&["*.example.com", "www.*"]), server(&["*.b.example.com", "a.example.com"]), server(&[".example.org"])];
-        let found = |name: &str| named(&servers, name).map(|s| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap());
+        let found = |name: &str| named(&servers, name).map(|(s, _)| servers.iter().position(|t| Arc::ptr_eq(s, t)).unwrap());
         assert_eq!([found("Default."), found("a.example.com"), found("x.b.example.com"), found("c.example.com"), found("www.x.net"), found("example.org"), found("x.example.org"), found("other")], [Some(0), Some(2), Some(2), Some(1), Some(1), Some(3), Some(3), None]);
         assert_eq!(pass_addr("127.0.0.1:8080"), Some("127.0.0.1:8080".parse().unwrap()));
         assert_eq!(pass_addr("unix:/tmp/s"), Some(crate::unix::addr(std::path::Path::new("/tmp/s"))));
@@ -928,7 +949,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), server_name: RefCell::default() }
     }
 
     #[test]
@@ -1035,6 +1056,17 @@ mod tests {
         assert_eq!(template_with("a$remote_addr-${SERVER_PORT}b", &[]).unwrap(), [Piece::Text("a".into()), Piece::Var("remote_addr".into()), Piece::Text("-".into()), Piece::Var("server_port".into()), Piece::Text("b".into())]);
         assert_eq!(template_with("$nosuch", &[]).unwrap_err(), "nosuch");
         assert_eq!(template_with("plain", &[]).unwrap(), [Piece::Text("plain".into())]);
+    }
+
+    #[test]
+    fn a_server_is_named_by_a_regex_last_with_its_captures() {
+        let regex = |r: &str| regex::Regex::new(&format!("(?i){r}")).unwrap();
+        let servers = [Arc::new(Server { names: vec!["*.example.com".into()], ..Server::default() }), Arc::new(Server { name_regexes: vec![regex("^EXAMPLE\\.COM$"), regex("^(?P<name>[a-z]+)\\.example\\.net$")], ..Server::default() })];
+        assert!(named(&servers, "a.example.com").is_some_and(|(s, c)| Arc::ptr_eq(s, &servers[0]) && c.is_empty()));
+        assert!(named(&servers, "Example.com").is_some_and(|(s, _)| Arc::ptr_eq(s, &servers[1])));
+        let (_, captures) = named(&servers, "BLAH.example.net").unwrap();
+        assert!(captures.contains(&("name".into(), b"blah".to_vec())) && captures.contains(&("1".into(), b"blah".to_vec())));
+        assert!(named(&servers, "other").is_none());
     }
 
     #[test]
