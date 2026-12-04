@@ -1038,16 +1038,27 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr) -> Opti
     let (stream, tls, mut session) = taken?;
     (session.sigalg, session.client_sigalg) = (sigalg(server), sigalg(client));
     let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
-    // An OCSP responder is asked over the network, which may take long, so not on the event loop.
-    session.verify = match tls.ocsp.clone().filter(|_| !chain.is_empty()) {
-        Some(ocsp) => {
-            let (chain, trusted, crls, depth) = (chain.clone(), tls.trusted.clone(), tls.crls.clone(), tls.depth);
-            tokio::task::spawn_blocking(move || verified(&chain, (&trusted, crls.as_deref(), depth), Some(&ocsp))).await.ok()?
-        }
-        None => verified(&chain, (&tls.trusted, tls.crls.as_deref(), tls.depth), None),
-    };
+    session.verify = chain_verified(chain.clone(), tls).await?;
     (session.subject, session.cert) = (chain.first().and_then(|c| subject(c)), chain.first().cloned());
     Some((Stream::Server(Box::new(stream)), session))
+}
+
+async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls) -> Option<String> {
+    // An OCSP responder is asked over the network, which may take long, so not on the event loop.
+    match tls.ocsp.clone().filter(|_| !chain.is_empty()) {
+        Some(ocsp) => {
+            let (trusted, crls, depth) = (tls.trusted.clone(), tls.crls.clone(), tls.depth);
+            tokio::task::spawn_blocking(move || verified(&chain, (&trusted, crls.as_deref(), depth), Some(&ocsp))).await.ok()
+        }
+        None => Some(verified(&chain, (&tls.trusted, tls.crls.as_deref(), tls.depth), None)),
+    }
+}
+
+/// $ssl_client_verify of a connection whose handshake was made with this configuration.
+pub async fn client_verify(stream: &crate::stream::Stream, tls: &ServerTls) -> String {
+    let crate::stream::Stream::Server(s) = stream else { return "NONE".to_string() };
+    let chain = s.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
+    chain_verified(chain, tls).await.unwrap_or_else(|| "FAILED:certificate status request failed".to_string())
 }
 
 pub async fn accept_fixed(tcp: TcpStream, tls: &ServerTls, timeout: Duration) -> Option<(Stream, Session)> {
@@ -1986,6 +1997,28 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!(client.read(&mut buf).await.unwrap(), 0);
             drop(client);
             assert_eq!(crate::stream::read_into(&mut server, &mut Vec::new(), None).await, 0);
+        });
+    }
+
+    #[test]
+    fn verifies_the_client_of_an_accepted_stream() {
+        let dir = dir();
+        crate::stream::block_on(async {
+            let (c, k) = (dir.join("c.pem"), dir.join("k.pem"));
+            let options = Options { verify: true, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+            let tls = Arc::new(server((&[(&c, &k)], None), None, &[&c], options).unwrap());
+            for signed in [true, false] {
+                let (l, addr) = listener().await;
+                let fixed = tls.clone();
+                let accepted = tokio::task::spawn_local(async move { accept_fixed(l.accept().await.unwrap().0, &fixed, Duration::from_secs(5)).await.unwrap().0 });
+                let config = client((false, true, [true, true]), signed.then_some((&c, &k, None)), None).unwrap();
+                let _client = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("localhost")), Duration::from_secs(5), &config).await.unwrap();
+                let stream = accepted.await.unwrap();
+                assert_eq!(client_verify(&stream, &tls).await, if signed { "SUCCESS" } else { "NONE" });
+            }
+            let (l, addr) = listener().await;
+            let _plain = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(client_verify(&Stream::Tcp(l.accept().await.unwrap().0), &tls).await, "NONE");
         });
     }
 

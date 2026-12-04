@@ -11,7 +11,7 @@ use crate::vars::Escape;
 
 const BUFFER: usize = 16384;
 
-pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol"];
+pub const VARIABLES: &[&str] = &["remote_addr", "remote_port", "binary_remote_addr", "server_addr", "server_port", "proxy_protocol_addr", "proxy_protocol_port", "proxy_protocol_server_addr", "proxy_protocol_server_port", "realip_remote_addr", "realip_remote_port", "connection", "nginx_version", "hostname", "pid", "msec", "time_local", "time_iso8601", "bytes_received", "bytes_sent", "session_time", "upstream_addr", "upstream_bytes_sent", "upstream_bytes_received", "upstream_connect_time", "upstream_first_byte_time", "upstream_session_time", "limit_conn_status", "status", "ssl_session_reused", "ssl_server_name", "server_name", "ssl_alpn_protocol", "ssl_protocol", "ssl_client_verify"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -112,6 +112,14 @@ pub struct Server {
     pub ciphers: Option<(String, String)>,
     pub prefer: bool,
     pub conf_commands: Vec<(String, String)>,
+    pub verify: u8,
+    pub verify_depth: usize,
+    pub client_certificate: Option<std::path::PathBuf>,
+    pub trusted_certificate: Option<std::path::PathBuf>,
+    pub crl: Option<std::path::PathBuf>,
+    pub ocsp: Option<bool>,
+    pub ocsp_responder: Option<String>,
+    pub ocsp_cache: Option<String>,
     pub alpn: Vec<Vec<u8>>,
     pub cert_vars: Option<(Vec<(Vec<Piece>, Vec<Piece>)>, std::path::PathBuf)>,
     pub tls: Option<Arc<crate::tls::ServerTls>>,
@@ -144,7 +152,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), alpn: Vec::new(), cert_vars: None, tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
     }
 }
 
@@ -208,6 +216,7 @@ struct Session<'a> {
     ssl_server_name: RefCell<Option<String>>,
     ssl_alpn: RefCell<Option<String>>,
     ssl_protocol: RefCell<Option<String>>,
+    ssl_client_verify: RefCell<Option<String>>,
     server_name: RefCell<String>,
     sets: RefCell<Vec<(String, Vec<u8>)>>,
 }
@@ -269,6 +278,7 @@ impl Session<'_> {
             "ssl_server_name" => self.ssl_server_name.borrow().clone()?,
             "ssl_alpn_protocol" => self.ssl_alpn.borrow().clone()?,
             "ssl_protocol" => self.ssl_protocol.borrow().clone()?,
+            "ssl_client_verify" => self.ssl_client_verify.borrow().clone()?,
             "server_name" => self.server_name.borrow().clone(),
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
@@ -394,7 +404,7 @@ pub async fn serve_in(config: Arc<crate::conf::Config>, client: TcpStream, addrs
 
 async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::Config>>, client: TcpStream, (addr, peer, local): (SocketAddr, SocketAddr, SocketAddr)) {
     let Some(first) = servers.first() else { return };
-    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() };
+    let mut session = Session { remote: peer, peer, local, proxied: None, number: crate::shm::connection_number(), start: Instant::now(), maps: &first.maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: addr, upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_client_verify: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() };
     session.error(&first.error_log, INFO, &format!("client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     let mut server = first.clone();
     let (mut client, end) = session_with(&servers, config.as_deref(), &mut server, client, addr, &mut session).await;
@@ -513,6 +523,18 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                     *session.ssl_server_name.borrow_mut() = s.get_ref().1.server_name().map(str::to_string);
                     *session.ssl_protocol.borrow_mut() = s.get_ref().1.protocol_version().map(|v| format!("{v:?}").replace('_', "."));
                     *session.ssl_alpn.borrow_mut() = Some(String::from_utf8_lossy(s.get_ref().1.alpn_protocol().unwrap_or_default()).into_owned());
+                }
+                let owner = if chosen.tls.is_some() { &chosen } else { &servers[0] };
+                if let Some(tls) = owner.tls.as_ref() {
+                    let verify = crate::tls::client_verify(&stream, tls).await;
+                    *session.ssl_client_verify.borrow_mut() = Some(verify.clone());
+                    let ssl = crate::tls::Session { verify, ..crate::tls::Session::default() };
+                    if crate::http::cert_error(owner.verify, Some(&ssl)).is_err() {
+                        let text = ssl.verify.strip_prefix("FAILED:").map_or_else(|| "client sent no required SSL certificate".to_string(), |e| format!("client SSL certificate verify error: {e}"));
+                        session.error(&owner.error_log, INFO, &text, true);
+                        session.status.set(500);
+                        return (Some(stream), End::Done)
+                    }
                 }
                 *server = chosen;
                 stream
@@ -986,7 +1008,7 @@ mod tests {
 
     fn session<'a>(maps: &'a Maps) -> Session<'a> {
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
-        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() }
+        Session { remote: at("127.0.0.1:5000"), peer: at("127.0.0.1:5000"), local: at("127.0.0.1:9000"), proxied: None, number: 7, start: Instant::now(), maps, traffic: Traffic::default(), upstream: RefCell::default(), evaluating: RefCell::default(), listen: at("127.0.0.1:9000"), upstream_name: RefCell::default(), conn_status: Cell::default(), captures: RefCell::default(), status: Cell::new(200), ssl_reused: Cell::new(false), ssl_server_name: RefCell::default(), ssl_alpn: RefCell::default(), ssl_protocol: RefCell::default(), ssl_client_verify: RefCell::default(), server_name: RefCell::default(), sets: RefCell::default() }
     }
 
     #[test]
