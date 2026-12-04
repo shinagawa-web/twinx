@@ -14,6 +14,7 @@ const EMPTY: Duration = Duration::from_secs(10);
 const A: u16 = 1;
 const AAAA: u16 = 28;
 const PTR: u16 = 12;
+const SRV: u16 = 33;
 
 #[derive(Debug)]
 pub struct Resolver {
@@ -52,7 +53,12 @@ enum Reply {
     NotFound,
     Found(Vec<IpAddr>, Option<String>, u32),
     Named(String, u32),
+    Services(Vec<Record>, Option<String>, u32),
 }
+
+type Record = (u16, u16, u16, String);
+
+pub type Service = (SocketAddr, u16, u16);
 
 impl Resolver {
     /// Reads the arguments of a resolver directive at `at`.
@@ -100,6 +106,35 @@ impl Resolver {
             Some((addrs, until)) => (Some(addrs), until),
             None => (None, Instant::now() + self.valid.unwrap_or(EMPTY)),
         }
+    }
+
+    pub async fn service(&self, name: &str, timeout: Duration) -> (Option<Vec<Service>>, Instant) {
+        let failed = (None, Instant::now() + self.valid.unwrap_or(EMPTY));
+        let mut asked = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let mut depth = 0;
+        let (mut records, until) = loop {
+            if !queried(&asked) { return failed }
+            let first = self.next.fetch_add(1, Ordering::Relaxed);
+            match self.query(&asked, &[SRV], first, Instant::now() + timeout).await.pop() {
+                Some(Reply::Services(records, Some(alias), _)) if records.is_empty() && depth < 10 => { asked = alias; depth += 1 }
+                Some(Reply::Services(records, _, ttl)) => break (records, Instant::now() + self.valid.unwrap_or(if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) })),
+                Some(Reply::NotFound) => break (Vec::new(), Instant::now() + self.valid.unwrap_or(EMPTY)),
+                _ => return failed,
+            }
+        };
+        if records.is_empty() { return (Some(Vec::new()), until) }
+        records.sort_by_key(|r| r.0);
+        let mut found = Vec::new();
+        for (_, _, _, target) in &records {
+            let target = target.to_ascii_lowercase();
+            found.push(if queried(&target) { self.lookup(&target, Instant::now() + timeout, 0).await.map(|(a, _)| a) } else { None });
+        }
+        if found.iter().all(|f| f.as_ref().is_none_or(Vec::is_empty)) {
+            return (found.iter().any(Option::is_some).then(Vec::new), until)
+        }
+        let mut random = [0u8; 8];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
+        (Some(ordered(&records, &found, u64::from_le_bytes(random))), until)
     }
 
     /// The name an address points to; the error tells whether the server said there is none.
@@ -215,6 +250,27 @@ async fn tcp(server: &SocketAddr, query: &[u8], deadline: Instant) -> Option<Vec
     tokio::time::timeout_at(deadline.into(), exchange).await.ok()?
 }
 
+fn ordered(records: &[Record], found: &[Option<Vec<IpAddr>>], random: u64) -> Vec<Service> {
+    let addrs = |k: usize| found[k].as_deref().unwrap_or_default();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < records.len() {
+        let j = i + records[i..].iter().take_while(|r| r.0 == records[i].0).count();
+        let share = |k: usize| addrs(k).len() as u64 * u64::from(records[k].1);
+        let total: u64 = (i..j).map(share).sum();
+        if total > 0 {
+            let (mut w, mut k) = (random % total, i);
+            while w >= share(k) { w -= share(k); k += 1 }
+            for _ in i..j {
+                out.extend(addrs(k).iter().map(|&ip| (SocketAddr::new(ip, records[k].2), records[k].1, records[k].0)));
+                k = if k + 1 == j { i } else { k + 1 };
+            }
+        }
+        i = j;
+    }
+    out
+}
+
 fn arpa(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(v4) => { let [a, b, c, d] = v4.octets(); format!("{d}.{c}.{b}.{a}.in-addr.arpa") }
@@ -269,6 +325,7 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
     if flags & 0x0200 != 0 { return Some(Reply::Truncated); }
     if qtype == PTR { return Some(pointer(msg, at + 4, word(6)?)) }
     let (mut at, mut addrs, mut cname, mut ttl) = (at + 4, Vec::new(), None, u32::MAX);
+    let mut records = Vec::new();
     for _ in 0..word(6)? {
         let (_, next) = name(msg, at)?;
         let (kind, len) = (word(next)?, word(next + 8)? as usize);
@@ -278,11 +335,13 @@ fn answer(msg: &[u8], id: u16, asked: &str, qtype: u16) -> Option<Reply> {
             A if qtype == A => addrs.push(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(rdata).ok()?))),
             AAAA if qtype == AAAA => addrs.push(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(rdata).ok()?))),
             5 => cname = Some(name(msg, next + 10)?.0),
+            SRV if qtype == SRV && len >= 7 => records.push((word(next + 10)?, word(next + 12)?.max(1), word(next + 14)?, name(msg, next + 16)?.0)),
             _ => {}
         }
         ttl = if [qtype, 5].contains(&kind) { ttl.min(record_ttl) } else { ttl };
         at = next + 10 + len;
     }
+    if qtype == SRV { return Some(Reply::Services(records, cname, ttl)) }
     Some(Reply::Found(addrs, cname, ttl))
 }
 
@@ -431,6 +490,50 @@ mod tests {
         let (addrs, until) = block_on(found.renew("a.b", Duration::from_secs(5)));
         assert_eq!(addrs, Some(vec!["127.0.0.9".parse().unwrap()]));
         assert!(until <= Instant::now() + Duration::from_secs(3));
+    }
+
+    fn srv(priority: u16, weight: u16, port: u16) -> Vec<u8> {
+        [priority.to_be_bytes(), weight.to_be_bytes(), port.to_be_bytes()].concat().into_iter().chain([0xc0, 12]).collect()
+    }
+
+    #[test]
+    fn decodes_services() {
+        let r = reply(0x8180, &[(SRV, 30, &srv(1, 0, 80)), (SRV, 20, &srv(2, 5, 81))]);
+        assert_eq!(decode(&r, 7, "a.b", SRV), Reply::Services(vec![(1, 1, 80, "a.b".into()), (2, 5, 81, "a.b".into())], None, 20));
+        assert_eq!(decode(&reply(0x8180, &[(5, 30, &[0xc0, 12])]), 7, "a.b", SRV), Reply::Services(Vec::new(), Some("a.b".into()), 30));
+    }
+
+    #[test]
+    fn orders_services_by_priority_from_a_record_picked_by_weight() {
+        let records: Vec<Record> = vec![(2, 1, 82, "c".into()), (1, 1, 80, "a".into()), (1, 3, 81, "b".into())];
+        let ip = |d: u8| IpAddr::from([127, 0, 0, d]);
+        let mut sorted = records.clone();
+        sorted.sort_by_key(|r| r.0);
+        let found = vec![Some(vec![ip(1)]), Some(vec![ip(2)]), Some(vec![ip(3), ip(4)])];
+        let ports = |random| ordered(&sorted, &found, random).iter().map(|s| (s.0.port(), s.0.ip())).collect::<Vec<_>>();
+        assert_eq!(ports(0), [(80, ip(1)), (81, ip(2)), (82, ip(3)), (82, ip(4))]);
+        assert_eq!(ports(1), [(81, ip(2)), (80, ip(1)), (82, ip(3)), (82, ip(4))]);
+        assert_eq!(ordered(&sorted, &[None, Some(Vec::new()), Some(vec![ip(3)])], 0).len(), 1);
+    }
+
+    #[test]
+    fn resolves_a_service_and_its_targets() {
+        let found = server(|t| match t {
+            SRV => reply(0x8180, &[(SRV, 30, &srv(1, 5, 80))]),
+            A => reply(0x8180, &[(A, 30, &[127, 0, 0, 9])]),
+            _ => reply(0x8180, &[]),
+        });
+        let (services, until) = block_on(found.service("a.b", Duration::from_secs(5)));
+        assert_eq!(services, Some(vec![("127.0.0.9:80".parse().unwrap(), 5, 1)]));
+        assert!(until > Instant::now() + Duration::from_secs(25));
+        let none = server(|t| if t == SRV { reply(0x8180, &[]) } else { reply(0x8182, &[]) });
+        assert_eq!(block_on(none.service("a.b", Duration::from_secs(5))).0, Some(Vec::new()));
+        let failed = server(|t| if t == SRV { reply(0x8182, &[]) } else { reply(0x8180, &[]) });
+        assert_eq!(block_on(failed.service("a.b", Duration::from_secs(5))).0, None);
+        let targets_failed = server(|t| if t == SRV { reply(0x8180, &[(SRV, 30, &srv(1, 5, 80))]) } else { reply(0x8182, &[]) });
+        assert_eq!(block_on(targets_failed.service("a.b", Duration::from_secs(5))).0, None);
+        let targets_empty = server(|t| if t == SRV { reply(0x8180, &[(SRV, 30, &srv(1, 5, 80))]) } else { reply(0x8180, &[]) });
+        assert_eq!(block_on(targets_empty.service("a.b", Duration::from_secs(5))).0, Some(Vec::new()));
     }
 
     #[test]
