@@ -26,22 +26,59 @@ pub struct Resolver {
     names: Mutex<HashMap<IpAddr, (String, Instant)>>,
     // As nginx's rn->waiting: a name being asked for is asked once, the others wait for its answer.
     asking: Mutex<HashMap<String, watch::Receiver<Option<Step>>>>,
+    services: Mutex<HashMap<String, (Vec<Record>, Instant)>>,
+    asking_services: Mutex<HashMap<String, watch::Receiver<Option<Records>>>>,
 }
 
 /// What one name's queries answered: its addresses, the CNAME to follow, and until when it is valid.
 type Step = Option<(Vec<IpAddr>, Option<String>, Instant)>;
 
+/// What a service's SRV query answered, after any CNAME: its records and until when they hold.
+type Records = Option<(Vec<Record>, Instant)>;
+
+type Asking<T> = Mutex<HashMap<String, watch::Receiver<Option<T>>>>;
+
 /// The lookup in flight for a name: taken out of the map when it ends, answered or dropped.
-struct InFlight<'a> {
-    resolver: &'a Resolver,
+struct InFlight<'a, T> {
+    asking: &'a Asking<T>,
     name: &'a str,
-    answer: watch::Sender<Option<Step>>,
+    answer: watch::Sender<Option<T>>,
 }
 
-impl Drop for InFlight<'_> {
+impl<T> Drop for InFlight<'_, T> {
     fn drop(&mut self) {
-        let mut asking = self.resolver.asking.lock().unwrap();
+        let mut asking = self.asking.lock().unwrap();
         if asking.get(self.name).is_some_and(|rx| rx.same_channel(&self.answer.subscribe())) { asking.remove(self.name); }
+    }
+}
+
+/// Runs `ask` for `name` unless it runs already; then waits for that answer, until `deadline`.
+/// A waiter whose asker went away (its request dropped) asks itself.
+async fn shared<T: Clone, F: Future<Output = T>>(asking: &Asking<T>, name: &str, deadline: Instant, ask: impl Fn() -> F) -> Option<T> {
+    loop {
+        let waiting = {
+            let mut map = asking.lock().unwrap();
+            match map.get(name).filter(|rx| rx.has_changed().is_ok()) {
+                Some(rx) => Err(rx.clone()),
+                None => {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(name.to_string(), rx);
+                    Ok(InFlight { asking, name, answer: tx })
+                }
+            }
+        };
+        match waiting {
+            Ok(inflight) => {
+                let answer = ask().await;
+                inflight.answer.send_replace(Some(answer.clone()));
+                return Some(answer);
+            }
+            Err(mut rx) => match tokio::time::timeout_at(deadline.into(), rx.wait_for(Option::is_some)).await {
+                Err(_) => return None,
+                Ok(Ok(answer)) => return answer.clone(),
+                Ok(Err(_)) => continue,
+            },
+        }
     }
 }
 
@@ -88,7 +125,7 @@ impl Resolver {
             servers.push(addr);
         }
         if types.is_empty() { return Err("\"ipv4\" and \"ipv6\" cannot both be \"off\"".into()); }
-        Ok(Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()), names: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()) })
+        Ok(Resolver { servers, valid, types, next: AtomicUsize::new(0), cache: Mutex::new(HashMap::new()), names: Mutex::new(HashMap::new()), asking: Mutex::new(HashMap::new()), services: Mutex::new(HashMap::new()), asking_services: Mutex::new(HashMap::new()) })
     }
 
     pub async fn resolve(&self, name: &str, timeout: Duration) -> Option<Vec<IpAddr>> {
@@ -110,17 +147,17 @@ impl Resolver {
 
     pub async fn service(&self, name: &str, timeout: Duration) -> (Option<Vec<Service>>, Instant) {
         let failed = (None, Instant::now() + self.valid.unwrap_or(EMPTY));
-        let mut asked = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-        let mut depth = 0;
-        let (mut records, until) = loop {
-            if !queried(&asked) { return failed }
-            let first = self.next.fetch_add(1, Ordering::Relaxed);
-            match self.query(&asked, &[SRV], first, Instant::now() + timeout).await.pop() {
-                Some(Reply::Services(records, Some(alias), _)) if records.is_empty() && depth < 10 => { asked = alias; depth += 1 }
-                Some(Reply::Services(records, _, ttl)) => break (records, Instant::now() + self.valid.unwrap_or(if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) })),
-                Some(Reply::NotFound) => break (Vec::new(), Instant::now() + self.valid.unwrap_or(EMPTY)),
-                _ => return failed,
-            }
+        let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        let cached = self.services.lock().unwrap().get(&name).filter(|(_, until)| *until > Instant::now()).cloned();
+        let (mut records, until) = match cached {
+            Some(found) => found,
+            None => match shared(&self.asking_services, &name, Instant::now() + timeout, || self.ask_service(&name, timeout)).await.flatten() {
+                Some(found) => {
+                    self.services.lock().unwrap().insert(name.clone(), found.clone());
+                    found
+                }
+                None => return failed,
+            },
         };
         if records.is_empty() { return (Some(Vec::new()), until) }
         records.sort_by_key(|r| r.0);
@@ -135,6 +172,21 @@ impl Resolver {
         let mut random = [0u8; 8];
         let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
         (Some(ordered(&records, &found, u64::from_le_bytes(random))), until)
+    }
+
+    async fn ask_service(&self, name: &str, timeout: Duration) -> Records {
+        let mut asked = name.to_string();
+        let mut depth = 0;
+        loop {
+            if !queried(&asked) { return None }
+            let first = self.next.fetch_add(1, Ordering::Relaxed);
+            match self.query(&asked, &[SRV], first, Instant::now() + timeout).await.pop() {
+                Some(Reply::Services(records, Some(alias), _)) if records.is_empty() && depth < 10 => { asked = alias; depth += 1 }
+                Some(Reply::Services(records, _, ttl)) => return Some((records, Instant::now() + self.valid.unwrap_or(if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) }))),
+                Some(Reply::NotFound) => return Some((Vec::new(), Instant::now() + self.valid.unwrap_or(EMPTY))),
+                _ => return None,
+            }
+        }
     }
 
     /// The name an address points to; the error tells whether the server said there is none.
@@ -157,7 +209,7 @@ impl Resolver {
         if let Some((addrs, until)) = self.cache.lock().unwrap().get(name).filter(|(_, until)| *until > Instant::now()) {
             return Some((addrs.clone(), *until));
         }
-        let (addrs, cname, until) = self.shared(name, deadline).await?;
+        let (addrs, cname, until) = shared(&self.asking, name, deadline, || self.ask(name, deadline)).await.flatten()?;
         let (addrs, until) = match cname.filter(|_| addrs.is_empty()) {
             Some(alias) => Box::pin(self.lookup(&alias, deadline, depth + 1)).await.map(|(a, u)| (a, u.min(until)))?,
             None if addrs.is_empty() => return Some((addrs, until)),
@@ -165,36 +217,6 @@ impl Resolver {
         };
         self.cache.lock().unwrap().insert(name.to_string(), (addrs.clone(), until));
         Some((addrs, until))
-    }
-
-    /// Asks for `name` unless it is being asked for already; then waits for that answer, until `deadline`.
-    /// A waiter whose asker went away (its request dropped) asks itself.
-    async fn shared(&self, name: &str, deadline: Instant) -> Step {
-        loop {
-            let waiting = {
-                let mut asking = self.asking.lock().unwrap();
-                match asking.get(name).filter(|rx| rx.has_changed().is_ok()) {
-                    Some(rx) => Err(rx.clone()),
-                    None => {
-                        let (tx, rx) = watch::channel(None);
-                        asking.insert(name.to_string(), rx);
-                        Ok(InFlight { resolver: self, name, answer: tx })
-                    }
-                }
-            };
-            match waiting {
-                Ok(inflight) => {
-                    let step = self.ask(name, deadline).await;
-                    inflight.answer.send_replace(Some(step.clone()));
-                    return step;
-                }
-                Err(mut rx) => match tokio::time::timeout_at(deadline.into(), rx.wait_for(Option::is_some)).await {
-                    Err(_) => return None,
-                    Ok(Ok(step)) => return step.clone().flatten(),
-                    Ok(Err(_)) => continue,
-                },
-            }
-        }
     }
 
     async fn ask(&self, name: &str, deadline: Instant) -> Step {
@@ -571,13 +593,28 @@ mod tests {
                 counter.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(delay);
                 let qtype = u16::from_be_bytes([buf[n - 4], buf[n - 3]]);
-                let mut reply = if qtype == A { reply(0x8180, &[(1, 60, &[127, 0, 0, 9])]) } else { reply(0x8180, &[]) };
+                let mut reply = match qtype { A => reply(0x8180, &[(A, 60, &[127, 0, 0, 9])]), SRV => reply(0x8180, &[(SRV, 60, &srv(1, 5, 80))]), _ => reply(0x8180, &[]) };
                 reply[..2].copy_from_slice(&buf[..2]);
                 reply[17..19].copy_from_slice(&buf[n - 4..n - 2]);
                 let _ = server.send_to(&reply[..], from);
             }
         });
         (Asking(r, addr), count)
+    }
+
+    #[test]
+    fn a_service_is_asked_once_and_kept() {
+        let (r, count) = counting(Duration::from_millis(200));
+        let (one, two) = block_on(async { tokio::join!(r.service("a.b", Duration::from_secs(5)), r.service("a.b", Duration::from_secs(5))) });
+        assert_eq!(one.0, Some(vec![("127.0.0.9:80".parse().unwrap(), 5, 1)]));
+        assert_eq!(two.0, one.0);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(block_on(r.service("a.b.", Duration::from_secs(5))).0, one.0);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert!(r.asking_services.lock().unwrap().is_empty());
+        r.services.lock().unwrap().values_mut().for_each(|v| v.1 = Instant::now());
+        block_on(r.service("a.b", Duration::from_secs(5)));
+        assert_eq!(count.load(Ordering::SeqCst), 4);
     }
 
     #[test]
