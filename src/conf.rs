@@ -90,6 +90,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("server_names_hash_bucket_size", STREAM, 1, 1, false),
     ("server_names_hash_max_size", STREAM, 1, 1, false),
     ("ssl_preread", SSM, 1, 1, false),
+    ("ssl_reject_handshake", SSM, 1, 1, false),
     ("preread_buffer_size", SSM, 1, 1, false),
     ("preread_timeout", SSM, 1, 1, false),
     ("ssl_certificate", SSM, 1, 1, false),
@@ -1793,6 +1794,7 @@ impl Builder<'_> {
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
         let mut servers: Vec<Arc<crate::stream_proxy::Server>> = Vec::new();
+        let mut ats = Vec::new();
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
             let mut server = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
@@ -1817,7 +1819,7 @@ impl Builder<'_> {
             if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
             if server.listen.is_empty() { continue }
             let default_ssl = server.ssl_listen.iter().any(|a| !servers.iter().any(|s| s.listen.contains(a)));
-            if default_ssl && server.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", d.at)) }
+            if default_ssl && server.certificates.is_empty() && !server.reject_handshake { return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {}", d.at)) }
             if !server.certificates.is_empty() {
                 if [1, 2].contains(&server.verify) && server.client_certificate.is_none() && server.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
                 if server.ocsp.is_some() && server.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
@@ -1844,6 +1846,14 @@ impl Builder<'_> {
                 server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| server.certificate_cache.clone()), &trust, options)?.with_alpns(server.alpn.clone())));
             }
             servers.push(Arc::new(server));
+            ats.push(&d.at);
+        }
+        for addr in servers.iter().flat_map(|s| &s.ssl_listen) {
+            let mut on = servers.iter().zip(&ats).filter(|(s, _)| s.listen.contains(addr));
+            let Some(default) = on.next().filter(|(s, _)| s.certificates.is_empty()) else { continue };
+            if let Some((_, at)) = if default.0.reject_handshake { on.find(|(s, _)| s.certificates.is_empty() && !s.reject_handshake) } else { Some(default) } {
+                return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}"))
+            }
         }
         Ok(servers)
     }
@@ -1903,6 +1913,7 @@ impl Builder<'_> {
                     }
                 }
                 "ssl_preread" => s.preread = flag(d).map_err(at)?,
+                "ssl_reject_handshake" => s.reject_handshake = flag(d).map_err(at)?,
                 "preread_buffer_size" => s.preread_buffer = size(&d.args[0]).map_err(at)? as usize,
                 "preread_timeout" => s.preread_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_half_close" => s.half_close = flag(d).map_err(at)?,
@@ -6266,6 +6277,10 @@ mod tests {
         let err = |t: &str| build_text(t).unwrap_err();
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1; } }"), "invalid address \"127.0.0.1\" in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; pass 127.0.0.1:1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+        let c = build_text("stream { server { listen 127.0.0.1:9000 ssl; ssl_reject_handshake on; return 1; }\nserver { listen 127.0.0.1:9000; server_name v; ssl_reject_handshake on; return 1; } }").unwrap();
+        assert!(c.stream.iter().all(|s| s.reject_handshake && s.tls.is_none()));
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000 ssl; ssl_reject_handshake on; return 1; }\nserver { listen 127.0.0.1:9000; server_name v; return 1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:2");
+        assert_eq!(err("stream { server { listen 127.0.0.1:9000; return 1; }\nserver { listen 127.0.0.1:9000 ssl; server_name v; return 1; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
         assert_eq!(err("stream { server { listen 127.0.0.1:9000; pass 127.0.0.1:1; ssl_preread maybe; } }"), "invalid value \"maybe\" in \"ssl_preread\" directive, it must be \"on\" or \"off\" in t.conf:1");
     }
 

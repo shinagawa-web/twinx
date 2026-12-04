@@ -124,6 +124,7 @@ pub struct Server {
     pub cert_vars: Option<(Vec<(Vec<Piece>, Vec<Piece>)>, std::path::PathBuf)>,
     pub tls: Option<Arc<crate::tls::ServerTls>>,
     pub preread: bool,
+    pub reject_handshake: bool,
     pub preread_buffer: usize,
     pub preread_timeout: Duration,
     pub pass_to: Option<Vec<Piece>>,
@@ -154,7 +155,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, preread_buffer: 16384, preread_timeout: Duration::from_secs(30), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
+        Server { listen: Vec::new(), proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, preread_buffer: 16384, preread_timeout: Duration::from_secs(30), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), sets: Vec::new() }
     }
 }
 
@@ -512,6 +513,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     let mut client = if server.ssl_listen.contains(&addr) {
         let choose = |name: Option<&str>| {
             let (chosen, captures) = name.and_then(|n| named(servers, n)).unwrap_or((&servers[0], Vec::new()));
+            if chosen.reject_handshake { return Some(None) }
             let owner = if chosen.tls.is_some() { chosen } else { &servers[0] };
             let tls = owner.tls.as_ref()?;
             let config = match &owner.cert_vars {
@@ -523,7 +525,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                 }
                 None => tls.config.clone(),
             };
-            Some((config, (chosen.clone(), captures)))
+            Some(Some((config, (chosen.clone(), captures))))
         };
         match crate::tls::accept_choosing(tcp, Duration::from_secs(60), choose).await {
             Some((stream, (chosen, captures))) => {
