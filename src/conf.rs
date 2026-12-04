@@ -1845,6 +1845,7 @@ impl Builder<'_> {
         }
         let names = self.stream_maps.clone();
         self.stream_conn_zones = crate::limit::declare_conn_with(block, 8 * page_size(), "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()))?;
+        let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
             if self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
@@ -1852,6 +1853,7 @@ impl Builder<'_> {
             let mut peers = Vec::new();
             let mut balance = crate::stream_proxy::Balance::RoundRobin;
             let mut hashed = false;
+            let mut shared = false;
             for e in inner {
                 if e.name == "hash" {
                     if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"hash\" directive in {}", e.at)) }
@@ -1866,6 +1868,29 @@ impl Builder<'_> {
                     };
                     balance = if consistent { crate::stream_proxy::Balance::Consistent(key, Vec::new()) } else { crate::stream_proxy::Balance::Hash(key) };
                     hashed = true;
+                    continue
+                }
+                if e.name == "random" {
+                    if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"random\" directive in {}", e.at)) }
+                    if let Some(a) = e.args.first().filter(|a| *a != "two").or_else(|| e.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", e.at)) }
+                    balance = crate::stream_proxy::Balance::Random(!e.args.is_empty());
+                    hashed = true;
+                    continue
+                }
+                if e.name == "zone" {
+                    if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"zone\" directive in {}", e.at)) }
+                    let size = match e.args.get(1) {
+                        None => 0,
+                        Some(a) => {
+                            let n = size(a).map_err(|_| format!("invalid zone size \"{a}\" in {}", e.at))?;
+                            if n < 8 * page_size() { return Err(format!("zone \"{}\" is too small in {}", e.args[0], e.at)) }
+                            n
+                        }
+                    };
+                    let declared = zones.entry(e.args[0].clone()).or_insert(size);
+                    if *declared == 0 { *declared = size }
+                    if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{}\" conflicts with already declared size {declared} in {}", e.args[0], e.at)) }
+                    shared = true;
                     continue
                 }
                 if e.name == "least_conn" {
@@ -1891,8 +1916,10 @@ impl Builder<'_> {
             if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&peers) }
             let mut group = crate::stream_proxy::Group::new(d.args[0].clone(), peers);
             group.balance = balance;
+            if shared && !crate::config::analyzing() { group.share().map_err(|m| format!("{m} in {}", d.at))? }
             self.stream_groups.push(Arc::new(group));
         }
+        if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
         let mut servers: Vec<Arc<crate::stream_proxy::Server>> = Vec::new();
@@ -6649,6 +6676,16 @@ mod tests {
         assert_eq!(err("stream { upstream u { least_conn 1; server 127.0.0.1:1; } }"), "invalid number of arguments in \"least_conn\" directive in t.conf:1");
         assert_eq!(err("stream { upstream u { hash; server 127.0.0.1:1; } }"), "invalid number of arguments in \"hash\" directive in t.conf:1");
         assert_eq!(err("stream { upstream u { hash $remote_addr; server 127.0.0.1:1 backup; } }"), "balancing method does not support parameter \"backup\" in t.conf:1");
+
+        let c = build_text("stream { upstream u { zone z 1m; random two least_conn; server 127.0.0.1:1; } upstream v { zone z; random; server 127.0.0.1:2; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
+        assert!(matches!(c.stream[0].group.as_ref().unwrap().balance, crate::stream_proxy::Balance::Random(true)));
+        assert_eq!(err("stream { upstream u { random three; server 127.0.0.1:1; } }"), "invalid parameter \"three\" in t.conf:1");
+        assert_eq!(err("stream { upstream u { random two most_conn; server 127.0.0.1:1; } }"), "invalid parameter \"most_conn\" in t.conf:1");
+        assert_eq!(err("stream { upstream u { random; server 127.0.0.1:1 backup; } }"), "balancing method does not support parameter \"backup\" in t.conf:1");
+        assert_eq!(err("stream { upstream u { zone z 1k; server 127.0.0.1:1; } }"), "zone \"z\" is too small in t.conf:1");
+        assert_eq!(err("stream { upstream u { zone z 1x; server 127.0.0.1:1; } }"), "invalid zone size \"1x\" in t.conf:1");
+        assert_eq!(err("stream { upstream u { zone z 1m; server 127.0.0.1:1; } upstream v { zone z 2m; server 127.0.0.1:1; } }"), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:1");
+        assert_eq!(err("stream { upstream u { zone z; server 127.0.0.1:1; } }"), "zero size shared memory zone \"z\"");
     }
 
     #[test]
