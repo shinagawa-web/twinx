@@ -94,6 +94,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_certificate_key", SSM, 1, 1, false),
     ("ssl_password_file", SSM, 1, 1, false),
     ("ssl_alpn", SSM, 1, usize::MAX, false),
+    ("ssl_session_tickets", SSM, 1, 1, false),
     ("set_real_ip_from", SSM, 1, 1, false),
     ("allow", SSM, 1, 1, false),
     ("deny", SSM, 1, 1, false),
@@ -1785,7 +1786,13 @@ impl Builder<'_> {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).map(|(c, k)| (c.as_path(), k.as_path())).collect();
                 let options = crate::tls::Options { verify: false, sessions: server.sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
-                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), None, &[], options)?.with_alpns(server.alpn.clone())));
+                let variable = files.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$')));
+                if variable {
+                    let template = |p: &Path| crate::stream_proxy::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
+                    let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
+                    server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
+                }
+                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then_some(None), &[], options)?.with_alpns(server.alpn.clone())));
             }
             servers.push(Arc::new(server));
         }
@@ -1899,8 +1906,9 @@ impl Builder<'_> {
                         Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     }
                 }
-                "ssl_certificate" => certificates.get_or_insert_default().push(self.path(&d.args[0])),
-                "ssl_certificate_key" => keys.get_or_insert_default().push(self.path(&d.args[0])),
+                "ssl_certificate" => certificates.get_or_insert_default().push(self.path_or_template(&d.args[0])),
+                "ssl_certificate_key" => keys.get_or_insert_default().push(self.path_or_template(&d.args[0])),
+                "ssl_session_tickets" => s.sessions.tickets = flag(d).map_err(at)?,
                 "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
                 "ssl_alpn" => {
                     if d.args.iter().any(|a| a.len() > 255) { return Err(at("\"ssl_alpn\" directive protocol too long".into())) }
@@ -2131,6 +2139,10 @@ impl Builder<'_> {
 
     fn path(&self, p: &str) -> PathBuf {
         self.prefix.join(p)
+    }
+
+    fn path_or_template(&self, p: &str) -> PathBuf {
+        if p.contains('$') { PathBuf::from(p) } else { self.path(p) }
     }
 
     fn temp_path(&mut self, p: &str, levels: &[usize], at: Option<&str>) -> Result<(), String> {
@@ -5989,6 +6001,16 @@ mod tests {
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
+    }
+
+    #[test]
+    fn stream_ssl_certificate_with_variables_is_kept_as_pieces_to_load_per_connection() {
+        let c = build_text("stream { ssl_session_tickets off; server { listen 9000 ssl; return $ssl_protocol; ssl_certificate $ssl_server_name.crt; ssl_certificate_key k.key; } }").unwrap();
+        let (files, prefix) = c.stream[0].cert_vars.clone().unwrap();
+        use crate::stream_proxy::Piece::{Text, Var};
+        assert_eq!(files, [(vec![Var("ssl_server_name".into()), Text(".crt".into())], vec![Text(prefix.join("k.key").to_string_lossy().into_owned())])]);
+        assert!(!c.stream[0].sessions.tickets && c.stream[0].tls.is_some());
+        assert!(build_text("stream { server { listen 9000 ssl; return 1; ssl_certificate $nx.crt; ssl_certificate_key k.key; } }").is_err());
     }
 
     #[test]
