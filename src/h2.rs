@@ -697,7 +697,7 @@ impl Connection {
 pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, addrs: Addrs, _busy: Option<Busy>) {
     let level = &crate::http::default_server(&config, addrs.0).level;
     let (limits, keepalive) = (level.large_header_buffers, (level.keepalive_requests, level.keepalive_timeout, level.keepalive_time));
-    let lingers = level.lingering_close.is_some();
+    let lingers = level.lingering_close.is_some().then(|| crate::http::lingering(level));
     let send = crate::http::send_timeout(level);
     let (concurrent, header_timeout) = (level.http2_max_concurrent_streams, level.client_header_timeout);
     let table = Table { entries: VecDeque::new(), size: TABLE_SIZE, used: 0, limit: TABLE_SIZE };

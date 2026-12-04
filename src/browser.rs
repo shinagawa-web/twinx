@@ -110,6 +110,12 @@ pub fn msie(ua: &str) -> bool {
     find(ua, b"MSIE ").is_some_and(|i| i + 7 < ua.len()) && find(ua, b"Opera").is_none()
 }
 
+pub fn chrome(ua: &str) -> bool {
+    let b = ua.as_bytes();
+    let msie = find(b, b"MSIE ").is_some_and(|i| i + 7 < b.len());
+    !msie && find(b, b"Opera").is_none() && find(b, b"Gecko/").is_none() && find(b, b"Chrome/").is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +193,8 @@ mod tests {
         assert!(msie(MSIE8));
         assert!(!msie("Mozilla/4.0 (compatible; MSIE 8.0; X) Opera 9.0"));
         assert!(!msie("MSIE 8."));
+        assert!(chrome("Mozilla/5.0 (X11) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"));
+        assert!(!chrome("Mozilla/5.0 (X11; rv:120.0) Gecko/20100101 Firefox/120.0 Chrome/1"));
+        assert!(!chrome(MSIE8));
     }
 }
