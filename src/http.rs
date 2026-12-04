@@ -1647,7 +1647,7 @@ async fn serve(r: &Request, level: &Level, prefix: &str, ret: Option<(u16, &Temp
             Response { status: code, ctype, told: (code == 304).then_some(Some(body.len())), body, ..Response::default() }
         }
         (None, _, Some(tf)) => try_files(tf, level, r, prefix, client).await,
-        (None, _, None) => upstream(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
+        (None, _, None) => upstream(level, r, prefix, client, || dav(level, r, prefix).or_else(|| mp4(level, r, prefix)).or_else(|| flv(level, r, prefix)).unwrap_or_else(|| file(level, r, prefix))).await,
     })
 }
 
@@ -3085,19 +3085,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     if r.method != "GET" && r.method != "HEAD" { return Some(special(405)) }
     if r.uri.ends_with('/') { return None }
     let path = file_path(level, r, prefix);
-    let (file, meta) = match opened(level, r, &path) {
-        Ok(opened) => opened,
-        Err(e) => {
-            let (code, severity) = match e.raw_os_error().unwrap_or(0) {
-                libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG => (404, "error"),
-                libc::EACCES | libc::EMLINK | libc::ELOOP => (403, "error"),
-                _ => (500, "crit"),
-            };
-            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), ""); }
-            return Some(special(code));
-        }
-    };
-    if !meta.is_file() { return None }
+    let (file, meta) = match media_file(level, r, &path)? { Ok(opened) => opened, Err(resp) => return Some(resp) };
     let arg = |name: &str| Template::parse(&format!("$arg_{name}")).map(|t| t.render(r, &Sent::default())).ok().and_then(|v| crate::mp4::atofp(&v, 3));
     let mut start = if args(r).is_empty() { None } else { arg("start") };
     let mut length = 0;
@@ -3136,6 +3124,51 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
     let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None }));
     Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
+}
+
+fn media_file(level: &Level, r: &Request, path: &std::path::Path) -> Option<Result<(std::fs::File, std::fs::Metadata), Response>> {
+    match opened(level, r, path) {
+        Ok((file, meta)) => meta.is_file().then_some(Ok((file, meta))),
+        Err(e) => {
+            let (code, severity) = match e.raw_os_error().unwrap_or(0) {
+                libc::ENOENT | libc::ENOTDIR | libc::ENAMETOOLONG => (404, "error"),
+                libc::EACCES | libc::EMLINK | libc::ELOOP => (403, "error"),
+                _ => (500, "crit"),
+            };
+            if code != 404 || level.log_not_found { log_at(level, r, severity, &format!("open() \"{}\" failed {}", path.display(), os_error(&e)), ""); }
+            Some(Err(special(code)))
+        }
+    }
+}
+
+const FLV_HEADER: &[u8] = b"FLV\x01\x05\0\0\0\x09\0\0\0\0";
+
+fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
+    if !level.flv { return None }
+    if r.method != "GET" && r.method != "HEAD" { return Some(special(405)) }
+    if r.uri.ends_with('/') { return None }
+    let path = file_path(level, r, prefix);
+    let (file, meta) = match media_file(level, r, &path)? { Ok(opened) => opened, Err(resp) => return Some(resp) };
+    let size = meta.len();
+    let start = if args(r).is_empty() { None } else { Template::parse("$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
+    let start = start.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..size).contains(s));
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None })), size);
+    if let Some(start) = start {
+        let rest = file.take().map(|f| f.file)?;
+        body = FLV_HEADER.to_vec();
+        body.resize(FLV_HEADER.len() + (size - start) as usize, 0);
+        if let Err(e) = rest.read_exact_at(&mut body[FLV_HEADER.len()..], start) {
+            log_at(level, r, "crit", &format!("pread() \"{}\" failed {}", path.display(), os_error(&e)), "");
+            return Some(special(500));
+        }
+        len = body.len() as u64;
+    }
+    let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
+    let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
+    if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
+    headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+    Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, ..Response::default() })
 }
 
 /// The path of the file `r` maps to at `level`, in a location that matched `prefix`: root and
@@ -9127,6 +9160,28 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(log.contains(&format!("open() \"{}/m/localhost\" failed (2: No such file or directory)", dir.display())));
         assert_eq!(log.lines().count(), 3);
         assert_eq!(std::fs::read_to_string(dir.join("c.log")).unwrap(), "");
+    }
+
+    #[test]
+    fn flv_sends_from_start_after_a_header() {
+        let dir = std::env::temp_dir().join(format!("twinx-flv-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("v.flv"), "0123456789").unwrap();
+        let text = format!("http {{ server {{ root {d}; location / {{ flv; }} }} }}", d = dir.display());
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let s = &config.servers[0];
+        let answer = |line: &str| {
+            let (_, r) = request(&format!("{line} HTTP/1.0\n\n"));
+            block_on(answer(s, &r, Ok(()), location(s, &r.uri), None)).0
+        };
+        let cut = answer("GET /v.flv?start=7");
+        assert_eq!((cut.status, cut.bytes()), (200, &b"FLV\x01\x05\0\0\0\x09\0\0\0\0789"[..]));
+        for whole in ["GET /v.flv", "GET /v.flv?start=10", "GET /v.flv?start=x", "GET /v.flv?start=0"] {
+            let resp = answer(whole);
+            assert_eq!((resp.status, resp.file.as_ref().map(|f| f.len)), (200, Some(10)), "{whole}");
+        }
+        assert_eq!(answer("POST /v.flv").status, 405);
+        assert_eq!(answer("GET /none.flv").status, 404);
     }
 
     #[test]

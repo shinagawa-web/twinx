@@ -329,6 +329,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("empty_gif", LOC, 0, 0, false),
     ("random_index", LOC, 1, 1, false),
     ("mp4", LOC, 0, 0, false),
+    ("flv", LOC, 0, 0, false),
     ("msie_refresh", HSL, 1, 1, false),
     ("mp4_buffer_size", HSL, 1, 1, false),
     ("mp4_max_buffer_size", HSL, 1, 1, false),
@@ -735,6 +736,7 @@ pub struct Level {
     pub stub_status: bool,
     pub empty_gif: bool,
     pub mp4: bool,
+    pub flv: bool,
     pub msie_refresh: bool,
     pub mp4_buffer_size: u64,
     pub mp4_max_buffer_size: u64,
@@ -2074,7 +2076,7 @@ impl Builder<'_> {
     fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, grpc: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, mp4: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy: None, grpc: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
@@ -2592,6 +2594,7 @@ impl Builder<'_> {
                 "empty_gif" => level.empty_gif = true,
                 "random_index" => level.random_index = flag(d).map_err(at)?,
                 "mp4" => level.mp4 = true,
+                "flv" => level.flv = true,
                 "msie_refresh" => level.msie_refresh = flag(d).map_err(at)?,
                 "mp4_buffer_size" => level.mp4_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
                 "mp4_max_buffer_size" => level.mp4_max_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
