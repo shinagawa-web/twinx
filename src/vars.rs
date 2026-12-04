@@ -35,6 +35,7 @@ pub struct Shared {
     pub realip: std::sync::OnceLock<(SocketAddr, SocketAddr)>,
     pub held: std::sync::Arc<std::sync::Mutex<Vec<crate::limit::Held>>>,
     pub referers: std::sync::Mutex<Option<std::sync::Arc<crate::referer::Referers>>>,
+    pub browser: std::sync::Mutex<Option<std::sync::Arc<crate::browser::Browser>>>,
     pub secure_link: std::sync::Mutex<Option<std::sync::Arc<crate::secure_link::SecureLink>>>,
     pub secure_link_expires: std::sync::Mutex<Option<Vec<u8>>>,
     pub slice_range: std::sync::Mutex<Option<String>>,
@@ -353,6 +354,8 @@ pub enum Var {
     SslAlpnProtocol,
     DocumentRoot,
     InvalidReferer,
+    Browser(bool),
+    Msie,
     SecureLink,
     SecureLinkExpires,
     SliceRange,
@@ -423,7 +426,7 @@ impl Var {
             ("ssl_client_raw_cert", Var::SslClient("raw_cert")), ("ssl_client_cert", Var::SslClient("cert")), ("ssl_client_escaped_cert", Var::SslClient("escaped_cert")),
             ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
             ("document_root", Var::DocumentRoot), ("fastcgi_script_name", Var::FastcgiScriptName), ("fastcgi_path_info", Var::FastcgiPathInfo), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
-            ("request_id", Var::RequestId), ("invalid_referer", Var::InvalidReferer), ("secure_link", Var::SecureLink), ("secure_link_expires", Var::SecureLinkExpires), ("slice_range", Var::SliceRange), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
+            ("request_id", Var::RequestId), ("invalid_referer", Var::InvalidReferer), ("modern_browser", Var::Browser(true)), ("ancient_browser", Var::Browser(false)), ("msie", Var::Msie), ("secure_link", Var::SecureLink), ("secure_link_expires", Var::SecureLinkExpires), ("slice_range", Var::SliceRange), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
             ("connections_active", Var::Stat(crate::shm::Stat::Active)), ("connections_reading", Var::Stat(crate::shm::Stat::Reading)),
             ("connections_writing", Var::Stat(crate::shm::Stat::Writing)), ("connections_waiting", Var::Stat(crate::shm::Stat::Waiting)),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
@@ -511,6 +514,11 @@ impl Var {
                 let referer = r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("referer")).map(|h| h.1.as_str());
                 if referers.is_none_or(|v| v.valid(referer)) { String::new() } else { "1".to_string() }
             }
+            Var::Browser(modern) => {
+                let browser = r.shared.browser.lock().unwrap().clone();
+                crate::browser::Browser::value(browser.as_deref(), r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).map(|h| h.1.as_str()), *modern)
+            }
+            Var::Msie => if r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).is_some_and(|h| crate::browser::msie(&h.1)) { "1".to_string() } else { String::new() },
             Var::SecureLink => { let link = r.shared.secure_link.lock().unwrap().clone(); return link?.value(r, s) }
             Var::SecureLinkExpires => return r.shared.secure_link_expires.lock().unwrap().clone(),
             Var::SliceRange => r.shared.slice_range.lock().unwrap().clone()?,

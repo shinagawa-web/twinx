@@ -9,6 +9,7 @@ mod conf;
 mod dav;
 mod expires;
 mod fastcgi;
+mod browser;
 mod referer;
 mod scgi;
 mod secure_link;

@@ -1269,6 +1269,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     }
     r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
     r.shared.referers.lock().unwrap().clone_from(&level.referers);
+    r.shared.browser.lock().unwrap().clone_from(&level.browser);
     r.shared.secure_link.lock().unwrap().clone_from(&level.secure_link);
     if crate::vars::files_used() {
         let files = crate::vars::Files {
@@ -3064,6 +3065,7 @@ async fn answer<'a, 'r>(server: &'a Server, r: &'r Request, parsed: Result<(), u
 async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found: Found<'a>, client: Option<&mut Stream>) -> Result<Found<'a>, (Box<Response>, &'a Level)> {
     if server.level.script.is_empty() { return Ok(found); }
     to.shared.referers.lock().unwrap().clone_from(&server.level.referers);
+    to.shared.browser.lock().unwrap().clone_from(&server.level.browser);
     to.shared.secure_link.lock().unwrap().clone_from(&server.level.secure_link);
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
@@ -3450,7 +3452,9 @@ fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     if !crate::autoindex::valid_callback(&callback) { log_at(level, r, "info", &format!("client sent invalid callback name: \"{callback}\""), ""); return special(400); }
     let ctype = match level.autoindex_format { Format::Html => "text/html", Format::Xml => "text/xml; charset=utf-8", Format::Jsonp if !callback.is_empty() => "application/javascript", _ => "application/json" };
     let utf8 = destination(level, r, ctype).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
-    let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, utf8, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
+    let offset = if level.autoindex_localtime { i64::from(chrono::Local::now().offset().local_minus_utc()) } else { 0 };
+    let html = crate::autoindex::Html { utf8, exact_size: level.autoindex_exact_size, offset };
+    let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
     listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
 }
 
