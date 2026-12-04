@@ -2239,7 +2239,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if !level.access_log.is_empty() {
         let status = if resp.http09 { 9 } else { resp.status };
         let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
-        let sent = Sent { status, bytes, body, complete: written && !cut, connection, ..so_far(*resp, trailers) };
+        let sent = Sent { status, bytes, body, complete: written && !cut && !silent, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
     recycle(out);
@@ -7872,8 +7872,8 @@ pub(crate) mod tests {
         });
     }
 
-    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIABI8p3dtZAQNO9IIpddv0KdrpTZgBtF07GcXXMRAqlr\n-----END PRIVATE KEY-----\n";
-    const CERT: &str = "-----BEGIN CERTIFICATE-----
+    pub(crate) const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIABI8p3dtZAQNO9IIpddv0KdrpTZgBtF07GcXXMRAqlr\n-----END PRIVATE KEY-----\n";
+    pub(crate) const CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIBMDCB46ADAgECAhQw6INwvSpRntD3tYuScAjkJthNEDAFBgMrZXAwDTELMAkG
 A1UEAwwCZWQwIBcNMjYxMTIyMTE0MTE3WhgPMjEyNjEwMjkxMTQxMTdaMA0xCzAJ
 BgNVBAMMAmVkMCowBQYDK2VwAyEAL8XKbEjgrlhEUcjM4UHN6toe66wfOnYQD/ra
