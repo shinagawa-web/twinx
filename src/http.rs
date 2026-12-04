@@ -1935,6 +1935,8 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
             proxy_cache_bypass: level.scgi_cache_bypass.clone(), proxy_no_cache: level.scgi_no_cache.clone(), proxy_cache_post: level.scgi_cache_post, proxy_cache_min_uses: level.scgi_cache_min_uses, proxy_cache_revalidate: level.scgi_cache_revalidate,
             proxy_cache_use_stale: level.scgi_cache_use_stale.clone(), proxy_cache_background_update: level.scgi_cache_background_update, proxy_cache_lock: level.scgi_cache_lock,
             proxy_cache_lock_timeout: level.scgi_cache_lock_timeout, proxy_cache_lock_age: level.scgi_cache_lock_age, proxy_cache_max_range_offset: level.scgi_cache_max_range_offset,
+            proxy_bind: level.scgi_bind.clone(), proxy_socket_keepalive: level.scgi_socket_keepalive, proxy_connect_timeout: level.scgi_timeouts[0], proxy_read_timeout: level.scgi_timeouts[1], proxy_send_timeout: level.scgi_timeouts[2],
+            proxy_next_upstream: level.scgi_next_upstream.0.clone(), proxy_next_upstream_tries: level.scgi_next_upstream.1, proxy_next_upstream_timeout: level.scgi_next_upstream.2,
             proxy_buffer_size: level.scgi_buffer_size, proxy_buffers: level.scgi_buffers, proxy_busy_buffers_size: level.scgi_busy_buffers_size, proxy_temp_file_write_size: level.scgi_temp_file_write_size,
             proxy_max_temp_file_size: level.scgi_max_temp_file_size, proxy_temp_path: level.scgi_temp_path.clone(), proxy_temp_levels: level.scgi_temp_levels.clone(), proxy_limit_rate: level.scgi_limit_rate.clone(),
             ..level.clone()
@@ -5418,6 +5420,19 @@ pub(crate) mod tests {
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (2, 1, 2, false, false));
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (0, 0, 1, true, true));
+    }
+
+    #[test]
+    fn scgi_connection_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let text = "events { } http { proxy_read_timeout 5s; proxy_next_upstream off; proxy_socket_keepalive on; proxy_bind 127.0.0.2; server { location / { scgi_pass 127.0.0.1:1; scgi_bind 127.0.0.3; scgi_socket_keepalive on; scgi_connect_timeout 1s; scgi_read_timeout 2s; scgi_send_timeout 3s; scgi_next_upstream http_500 non_idempotent; scgi_next_upstream_tries 2; scgi_next_upstream_timeout 4s; } location /d { scgi_pass 127.0.0.1:1; } } }";
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert_eq!((l.proxy_connect_timeout, l.proxy_read_timeout, l.proxy_send_timeout, l.proxy_next_upstream_timeout), (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(3), Duration::from_secs(4)));
+        assert_eq!((l.proxy_next_upstream.as_slice(), l.proxy_next_upstream_tries, l.proxy_socket_keepalive), (&["http_500".to_string(), "non_idempotent".to_string()][..], 2, true));
+        assert_eq!(l.proxy_bind.as_ref().and_then(|b| b.0.fixed()).as_deref(), Some("127.0.0.3"));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert_eq!((l.proxy_read_timeout, l.proxy_next_upstream.len(), l.proxy_socket_keepalive, l.proxy_bind.is_none()), (Duration::from_secs(60), 2, false, true));
     }
 
     #[test]
