@@ -1496,10 +1496,10 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
 }
 
 async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
-    sub_answer(server, r, (uri, target), vars).await.0
+    sub_answer(server, r, (uri, target), vars).await.0.unwrap_or_default()
 }
 
-async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> (Vec<u8>, bool) {
+async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> (Result<Vec<u8>, ()>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
     let failed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
     if at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) {
@@ -1511,7 +1511,7 @@ async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), v
     finish(&mut resp, (at, &done)).await;
     load(&done, at, &mut resp);
     let body = match subbing { Some(m) => m.replace(resp.bytes(), at.sub_filter_once, |i| crate::vars::bytes(&at.sub_filter[i].1.render(&done, &Sent::default()))), None => resp.bytes().to_vec() };
-    (if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { body }, failed)
+    (if nested { Box::pin(ssi_body(server, at, &done, body, vars)).await } else { Ok(body) }, failed, at.subrequest_output_buffer_size)
 }
 
 fn ssis(level: &Level, resp: &Response) -> bool {
@@ -1526,15 +1526,20 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     if r.method == "HEAD" { return; }
     finish(resp, (level, r)).await;
     load(r, level, resp);
-    let body = ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await;
-    (resp.body, resp.cached) = (body, None);
+    match ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await {
+        Ok(body) => (resp.body, resp.cached) = (body, None),
+        Err(()) => {
+            log_at(level, r, "error", "too big subrequest response while sending to client", "");
+            *resp = special(444);
+        }
+    }
 }
 
-type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + 'a>>;
+type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, ()>> + 'a>>;
 
 struct Include<'a> { body: Included<'a>, set: Option<String>, wait: bool }
 
-async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
+async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Result<Vec<u8>, ()> {
     let (mut out, mut pending) = (Vec::new(), Vec::new());
     let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
@@ -1573,7 +1578,7 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
                 Ok(Some(Include { body, set: None, wait: false })) => { pending.push((out.len(), body)); Ok(()) }
                 Ok(Some(Include { body, set, .. })) => {
                     pending.push((usize::MAX, body));
-                    let got = settle(&mut out, std::mem::take(&mut pending)).await;
+                    let got = settle(&mut out, std::mem::take(&mut pending)).await?;
                     match set { Some(v) => { vars.borrow_mut().insert(v, got); } None => out.extend(got) }
                     Ok(())
                 }
@@ -1583,8 +1588,8 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
         };
         if done.is_err() && !level.ssi_silent_errors { block.as_mut().map_or(&mut out, |b| &mut b.1).extend_from_slice(&errmsg) }
     }
-    settle(&mut out, pending).await;
-    out
+    settle(&mut out, pending).await?;
+    Ok(out)
 }
 
 struct Conditional { output: bool, chosen: bool, open: bool }
@@ -1604,10 +1609,10 @@ impl Conditional {
     }
 }
 
-async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Vec<u8> {
+async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Result<Vec<u8>, ()> {
     use std::task::Poll;
     let (at, mut subs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-    let mut bodies: Vec<Option<Vec<u8>>> = subs.iter().map(|_| None).collect();
+    let mut bodies: Vec<Option<Result<Vec<u8>, ()>>> = subs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
         let mut ready = true;
         for (sub, body) in subs.iter_mut().zip(bodies.iter_mut()).filter(|(_, b)| b.is_none()) {
@@ -1615,10 +1620,10 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Vec<u
         }
         if ready { Poll::Ready(()) } else { Poll::Pending }
     }).await;
-    let mut bodies: Vec<Vec<u8>> = bodies.into_iter().map(Option::unwrap_or_default).collect();
+    let mut bodies = bodies.into_iter().map(|b| b.unwrap_or(Ok(Vec::new()))).collect::<Result<Vec<_>, ()>>()?;
     let last = if at.last() == Some(&usize::MAX) { bodies.pop().unwrap_or_default() } else { Vec::new() };
     for (&at, body) in at.iter().zip(bodies).rev() { out.splice(at..at, body); }
-    last
+    Ok(last)
 }
 
 fn ssi_variable(r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str, timefmt: &str) -> Option<Vec<u8>> {
@@ -1649,9 +1654,11 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
             let (uri, args) = unsafe_uri(&target).ok_or(())?;
             let target = args.map_or_else(|| uri.clone(), |a| format!("{uri}?{a}"));
             let stub = param("stub").map(|name| blocks.get(name).cloned().ok_or(())).transpose()?;
+            let in_memory = param("set").is_some();
             let body = Box::pin(async move {
-                let (body, failed) = sub_answer(server, r, (&uri, &target), vars).await;
-                stub.filter(|_| failed).unwrap_or(body)
+                let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars).await;
+                let body = body.and_then(|b| if in_memory && b.len() > limit { Err(()) } else { Ok(b) })?;
+                Ok(stub.filter(|_| failed).unwrap_or(body))
             });
             return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
         }
@@ -5116,6 +5123,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ssi_in_memory_includes_end_the_response_past_the_buffer_size() {
+        let page = r#"<!--#include virtual="/i" set="x" --><!--#echo var="x" -->|<!--#include virtual="/i" -->"#;
+        let text = format!("http {{ server {{ location /s {{ ssi on; return 200 '{page}'; }} location /i {{ subrequest_output_buffer_size 3; return 200 'iii'; }} location /t {{ ssi on; return 200 '<!--#include virtual=\"/u\" set=\"x\" -->'; }} location /u {{ subrequest_output_buffer_size 2; return 200 'uuu'; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        assert_eq!(exchanged(&config.servers[0], "/s.html").split_once("\r\n\r\n").unwrap().1, "iii|iii");
+        assert!(!exchanged(&config.servers[0], "/t.html").contains("200 OK"));
+    }
+
+    #[test]
     fn ssi_relative_includes_are_under_the_uri_of_the_page() {
         let page = r#"<!--#include virtual="i" -->,<!--#include virtual="/i" -->,<!--#include file="i" -->"#;
         let text = format!("http {{ server {{ location /d/s {{ ssi on; return 200 '{page}'; }} location /d/i {{ return 200 'di'; }} location /d/i/i {{ return 200 'x'; }} location /i {{ return 200 'i'; }} }} }}");
@@ -5542,11 +5558,11 @@ pub(crate) mod tests {
     #[test]
     fn included_bodies_run_at_once_and_land_where_their_includes_were() {
         let started = &std::cell::Cell::new(0);
-        let wait = |text: &'static [u8], ms: u64| -> Included<'_> { Box::pin(async move { started.set(started.get() + 1); tokio::time::sleep(Duration::from_millis(ms)).await; text.to_vec() }) };
+        let wait = |text: &'static [u8], ms: u64| -> Included<'_> { Box::pin(async move { started.set(started.get() + 1); tokio::time::sleep(Duration::from_millis(ms)).await; Ok(text.to_vec()) }) };
         let (mut out, now) = (b"ab".to_vec(), std::time::Instant::now());
         let last = crate::stream::block_on(settle(&mut out, vec![(0, wait(b"1", 200)), (1, wait(b"2", 200)), (usize::MAX, wait(b"3", 200))]));
         assert!(now.elapsed() < Duration::from_millis(500) && started.get() == 3);
-        assert_eq!((out, last), (b"1a2b".to_vec(), b"3".to_vec()));
+        assert_eq!((out, last), (b"1a2b".to_vec(), Ok(b"3".to_vec())));
     }
 
     #[test]
