@@ -1968,7 +1968,11 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
     }
     if level.uwsgi {
         return Cow::Owned(Level {
-            proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_cache: None, proxy_method: None, proxy_set_body: None, proxy_redirect: None,
+            proxy_h2: false, proxy_http_11: false, proxy_set_header: Vec::new(), proxy_method: None, proxy_set_body: None, proxy_redirect: None,
+            proxy_cache: level.uwsgi_cache.clone(), proxy_cache_key: level.uwsgi_cache_key.clone(), proxy_cache_valid: level.uwsgi_cache_valid.clone(),
+            proxy_cache_bypass: level.uwsgi_cache_bypass.clone(), proxy_no_cache: level.uwsgi_no_cache.clone(), proxy_cache_post: level.uwsgi_cache_post, proxy_cache_min_uses: level.uwsgi_cache_min_uses, proxy_cache_revalidate: false,
+            proxy_cache_use_stale: Vec::new(), proxy_cache_background_update: false, proxy_cache_lock: false,
+            proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_max_range_offset: None,
             proxy_pass_request_headers: level.uwsgi_pass_request_headers, proxy_pass_request_body: level.uwsgi_pass_request_body, proxy_ssl: level.uwsgi_ssl.clone(), proxy_store: None,
             proxy_buffering: level.uwsgi_buffering, proxy_request_buffering: level.uwsgi_request_buffering,
             proxy_buffer_size: level.uwsgi_buffer_size, proxy_buffers: level.uwsgi_buffers, proxy_busy_buffers_size: level.uwsgi_busy_buffers_size, proxy_temp_file_write_size: level.uwsgi_temp_file_write_size,
@@ -5479,6 +5483,22 @@ pub(crate) mod tests {
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (2, 1, 2, false, false));
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (0, 0, 1, true, true));
+    }
+
+    #[test]
+    fn uwsgi_cache_settings_are_apart_from_proxy() {
+        let (_, r) = request("GET / HTTP/1.0\n\n");
+        let dir = std::env::temp_dir().join(format!("twinx-uwsgi-level-{}", std::process::id()));
+        let text = format!("events {{ }} http {{ uwsgi_cache_path {}/u keys_zone=u:1m; proxy_cache_path {}/p keys_zone=p:1m; proxy_cache p; proxy_cache_min_uses 3; proxy_cache_revalidate on; proxy_cache_lock on; proxy_cache_use_stale error; \
+            server {{ location / {{ uwsgi_pass 127.0.0.1:1; uwsgi_cache u; uwsgi_cache_key $uri; uwsgi_cache_valid 1m; uwsgi_cache_bypass $arg_a $arg_b; uwsgi_no_cache $arg_n; uwsgi_cache_min_uses 2; uwsgi_cache_methods POST; }} location /o {{ uwsgi_pass 127.0.0.1:1; }} }} }}", dir.display(), dir.display());
+        let c = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let l = grpc_level(&c.servers[0].locations[0].level, &r);
+        assert!(l.proxy_cache.is_some() && l.proxy_cache_key.is_some() && l.proxy_cache_valid.len() == 3);
+        assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate, l.proxy_cache_lock, l.proxy_cache_use_stale.len()), (2, 1, 2, true, false, false, 0));
+        let l = grpc_level(&c.servers[0].locations[1].level, &r);
+        assert!(l.proxy_cache.is_none() && l.proxy_cache_key.is_none());
+        assert_eq!((l.proxy_cache_min_uses, l.proxy_cache_post), (1, false));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
