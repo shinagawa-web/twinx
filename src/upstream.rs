@@ -192,7 +192,7 @@ fn samesite(v: &str) -> Option<&str> {
     ["strict", "lax", "none"].iter().any(|s| v.eq_ignore_ascii_case(s)).then_some(v)
 }
 
-fn cookie_time(t: i64) -> String {
+pub fn cookie_time(t: i64) -> String {
     use chrono::Datelike;
     let t = chrono::DateTime::from_timestamp(t, 0).unwrap_or_default();
     t.format(if t.year() > 2037 { "%a, %d-%b-%Y %H:%M:%S GMT" } else { "%a, %d-%b-%y %H:%M:%S GMT" }).to_string()

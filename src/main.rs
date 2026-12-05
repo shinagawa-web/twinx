@@ -49,6 +49,7 @@ mod symlinks;
 mod tls;
 mod unix;
 mod upstream;
+mod userid;
 mod vars;
 
 use std::fs::OpenOptions;
