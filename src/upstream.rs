@@ -29,6 +29,7 @@ impl std::fmt::Display for Addr {
 pub struct Peer {
     pub addr: Addr,
     pub name: Arc<str>,
+    pub route: Option<String>,
     pub weight: i64,
     pub max_fails: u64,
     pub fail_timeout: u64,
@@ -40,7 +41,7 @@ pub struct Peer {
 impl Peer {
     pub fn new(addr: impl Into<Addr>) -> Peer {
         let addr = addr.into();
-        Peer { name: addr.to_string().into(), addr, weight: 1, max_fails: 1, fail_timeout: 10, backup: false, down: false, max_conns: 0 }
+        Peer { name: addr.to_string().into(), addr, route: None, weight: 1, max_fails: 1, fail_timeout: 10, backup: false, down: false, max_conns: 0 }
     }
 }
 
@@ -48,12 +49,12 @@ impl Peer {
 pub enum Balance { #[default] RoundRobin, IpHash, LeastConn, Hash(Template), Consistent(Template, Vec<(u32, usize)>) }
 
 #[derive(Debug)]
-pub struct Hashed { addr: Vec<u8>, hash: u64, rehash: u64, tries: u32 }
+pub struct Hashed { addr: Vec<u8>, hash: u64, rehash: u64, tries: u32, pub route: Option<String> }
 
 impl Hashed {
     pub fn new(client: IpAddr) -> Hashed {
         let addr = match client { IpAddr::V4(a) => a.octets()[..3].to_vec(), IpAddr::V6(a) => a.octets().to_vec() };
-        Hashed { addr, hash: 89, rehash: 0, tries: 0 }
+        Hashed { addr, hash: 89, rehash: 0, tries: 0, route: None }
     }
 }
 
@@ -187,6 +188,7 @@ async fn watch(upstream: Weak<Upstream>) {
 #[derive(Debug)]
 pub struct Upstream {
     pub name: String,
+    pub sticky_route: Vec<Template>,
     pub peers: Vec<Peer>,
     pub keepalive: Option<Keepalive>,
     pub balance: Balance,
@@ -201,7 +203,7 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { name: String::new(), peers, keepalive: None, balance: Balance::RoundRobin, state: Mutex::new(state), cache: Mutex::default() }
+        Upstream { name: String::new(), sticky_route: Vec::new(), peers, keepalive: None, balance: Balance::RoundRobin, state: Mutex::new(state), cache: Mutex::default() }
     }
 
     pub fn tries(&self) -> usize {
@@ -231,19 +233,26 @@ impl Upstream {
         })
     }
 
-    pub fn hashed(&self, client: IpAddr, key: impl FnOnce(&Template) -> String) -> Hashed {
-        match &self.balance {
-            Balance::Hash(k) => Hashed { addr: key(k).into_bytes(), hash: 0, rehash: 0, tries: 0 },
+    pub fn hashed(&self, client: IpAddr, key: impl Fn(&Template) -> String) -> Hashed {
+        let route = self.sticky_route.iter().map(&key).find(|v| !v.is_empty());
+        let hashed = match &self.balance {
+            Balance::Hash(k) => Hashed { addr: key(k).into_bytes(), hash: 0, rehash: 0, tries: 0, route: None },
             Balance::Consistent(k, points) => {
                 let addr = key(k).into_bytes();
                 let hash = points.partition_point(|p| p.0 < crc32fast::hash(&addr)) as u64;
-                Hashed { addr, hash, rehash: 0, tries: 0 }
+                Hashed { addr, hash, rehash: 0, tries: 0, route: None }
             }
             _ => Hashed::new(client),
-        }
+        };
+        Hashed { route, ..hashed }
     }
 
     pub fn choose(&self, tried: &mut [bool], hashed: &mut Hashed) -> Option<usize> {
+        if let Some(route) = hashed.route.take() {
+            let (mut state, now) = (self.state.lock().unwrap(), now());
+            let routed = (0..self.peers.len()).find(|&i| self.peers[i].route.as_deref() == Some(&*route) && !tried[i] && self.usable(i, &state[i], now));
+            if let Some(i) = routed { return self.chosen(i, &mut state, tried, now) }
+        }
         match self.balance { Balance::IpHash => self.ip_hash(tried, hashed), Balance::LeastConn => self.least_conn(tried), Balance::RoundRobin => self.pick(tried), Balance::Hash(_) | Balance::Consistent(..) => self.hash(tried, hashed) }
     }
 
@@ -436,6 +445,20 @@ mod tests {
         let (three, two) = (up(3), up(2));
         let addr = |u: &Upstream, k: usize| { let i = u.choose(&mut vec![false; u.peers.len()], &mut u.hashed([127, 0, 0, 1].into(), |_| k.to_string())).unwrap(); u.peers[i].addr.clone() };
         assert!((0..50).all(|k| { let a = addr(&three, k); a == three.peers[2].addr || a == addr(&two, k) }));
+    }
+
+    #[test]
+    fn a_sticky_route_picks_its_server_while_it_can_take_the_request() {
+        let mut u = peers(3, 1);
+        (u.peers[1].route, u.peers[2].route, u.peers[2].max_conns) = (Some("b".into()), Some("c".into()), 1);
+        u.sticky_route = vec![Template::parse("$x").unwrap(), Template::parse("$y").unwrap()];
+        let pick = |u: &Upstream, values: [&str; 2], tried: &mut [bool]| u.choose(tried, &mut u.hashed([127, 0, 0, 1].into(), |t| values[(t != &u.sticky_route[0]) as usize].into()));
+        assert_eq!([(); 3].map(|_| pick(&u, ["", "b"], &mut [false; 3])), [Some(1); 3]);
+        assert_eq!(pick(&u, ["c", "b"], &mut [false; 3]), Some(2));
+        assert_ne!(pick(&u, ["c", ""], &mut [false; 3]), Some(2));
+        assert_ne!(pick(&u, ["b", ""], &mut [false, true, false]), Some(1));
+        u.done(1, true);
+        assert_ne!(pick(&u, ["b", ""], &mut [false; 3]), Some(1));
     }
 
     #[test]
