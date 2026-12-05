@@ -51,12 +51,12 @@ impl Peer {
 pub enum Balance { #[default] RoundRobin, IpHash, LeastConn, Random(bool), Hash(Template), Consistent(Template, Vec<(u32, usize)>) }
 
 #[derive(Debug)]
-pub struct Hashed { addr: Vec<u8>, hash: u64, rehash: u64, tries: u32, hint: Option<String> }
+pub struct Hashed { addr: Vec<u8>, hash: u64, rehash: u64, tries: u32, hint: Option<String>, pub session: Option<String> }
 
 impl Hashed {
     pub fn new(client: IpAddr) -> Hashed {
         let addr = match client { IpAddr::V4(a) => a.octets()[..3].to_vec(), IpAddr::V6(a) => a.octets().to_vec() };
-        Hashed { addr, hash: 89, rehash: 0, tries: 0, hint: None }
+        Hashed { addr, hash: 89, rehash: 0, tries: 0, hint: None, session: None }
     }
 }
 
@@ -124,6 +124,67 @@ impl StickyCookie {
         if let Some(given) = self.samesite.as_ref().map(&render).filter(|s| !s.is_empty()) { out += &format!("; samesite={}", samesite(&given).unwrap_or("strict")) }
         if let Some(path) = &self.path { out += &format!("; path={path}") }
         out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Learn {
+    pub lookup: Vec<Template>,
+    pub create: Vec<Template>,
+    pub zone: (String, u64),
+    pub timeout: u64,
+    pub header: bool,
+    pub memory: Option<&'static crate::shm::Zone>,
+}
+
+impl PartialEq for Learn {
+    fn eq(&self, other: &Learn) -> bool {
+        (&self.lookup, &self.create, &self.zone, self.timeout, self.header) == (&other.lookup, &other.create, &other.zone, other.timeout, other.header)
+    }
+}
+
+impl Learn {
+    pub fn parse(args: &[String]) -> Result<Learn, String> {
+        let (mut lookup, mut create, mut zone, mut timeout, mut header) = (Vec::new(), Vec::new(), None, None, false);
+        for a in args {
+            let var = |v: &str, name: &str| match v.strip_prefix('$') {
+                Some(_) => Template::parse(v),
+                None => Err(format!("\"sticky\" directive missing variable in the \"{name}\" parameter")),
+            };
+            if let Some(z) = a.strip_prefix("zone=") {
+                if zone.is_some() { return Err("\"sticky\" directive duplicate zone".into()) }
+                let Some((name, size)) = z.split_once(':') else { return Err("\"sticky\" directive zone size is not specified".into()) };
+                if name.is_empty() { return Err("\"sticky\" directive zone name is not specified".into()) }
+                let size = crate::conf::size(size).map_err(|_| "\"sticky\" directive invalid zone size")?;
+                if size < 8 * crate::conf::page_size() { return Err("\"sticky\" directive zone is too small".into()) }
+                zone = Some((name.to_string(), size));
+            } else if let Some(t) = a.strip_prefix("timeout=") {
+                if timeout.is_some() { return Err("\"sticky\" directive duplicate timeout".into()) }
+                timeout = Some(crate::conf::millis(t).ok().map(|t| t.as_millis() as u64).filter(|t| *t > 0).ok_or("\"sticky\" directive invalid timeout")?);
+            } else if let Some(v) = a.strip_prefix("create=") {
+                create.push(var(v, "create")?);
+            } else if let Some(v) = a.strip_prefix("lookup=") {
+                lookup.push(var(v, "lookup")?);
+            } else if a == "header" {
+                header = true;
+            } else {
+                return Err(format!("unknown parameter \"{a}\""))
+            }
+        }
+        if lookup.is_empty() { return Err("\"sticky\" directive \"lookup\" parameter is not specified".into()) }
+        if create.is_empty() { return Err("\"sticky\" directive \"create\" parameter is not specified".into()) }
+        let zone = zone.ok_or("\"sticky\" directive \"zone\" parameter is not specified")?;
+        Ok(Learn { lookup, create, zone, timeout: timeout.unwrap_or(600_000), header, memory: None })
+    }
+
+    pub fn server(&self, session: &str) -> Option<String> {
+        String::from_utf8(self.memory?.get(session.as_bytes(), crate::clock::msec()).filter(|v| !v.is_empty())?).ok()
+    }
+
+    pub fn learn(&self, session: &str, create: bool, server: &str) {
+        let Some(memory) = self.memory else { return };
+        let now = crate::clock::msec();
+        if create || memory.get(session.as_bytes(), now).is_some_and(|v| !v.is_empty()) { memory.put(session.as_bytes(), server.as_bytes(), now + self.timeout); }
     }
 }
 
@@ -269,6 +330,7 @@ pub struct Upstream {
     pub name: String,
     pub sticky_route: Vec<Template>,
     pub sticky_cookie: Option<StickyCookie>,
+    pub sticky_learn: Option<Arc<Learn>>,
     pub peers: Vec<Peer>,
     pub keepalive: Option<Keepalive>,
     pub balance: Balance,
@@ -332,7 +394,7 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: None, resolved: RwLock::default(), state: Mutex::new(state), zone: None, cache: Mutex::default() }
+        Upstream { name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: None, resolved: RwLock::default(), state: Mutex::new(state), zone: None, cache: Mutex::default() }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Upstream> {
@@ -345,7 +407,7 @@ impl Upstream {
             peers.extend(found.iter().map(|&(addr, weight, backup)| Peer { name: addr.to_string().into(), addr: addr.into(), weight, backup, ..r.peer.clone() }));
         }
         let mut up = Upstream::new(peers);
-        (up.name, up.sticky_route, up.sticky_cookie, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.sticky_cookie.clone(), self.keepalive.clone());
+        (up.name, up.sticky_route, up.sticky_cookie, up.sticky_learn, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.sticky_cookie.clone(), self.sticky_learn.clone(), self.keepalive.clone());
         up.balance = match &self.balance {
             Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)))),
             b => b.clone(),
@@ -475,17 +537,20 @@ impl Upstream {
 
     pub fn hashed(&self, client: IpAddr, headers: &[(String, String)], key: impl Fn(&Template) -> String) -> Hashed {
         let cookie = self.sticky_cookie.as_ref().and_then(|c| crate::vars::cookie(headers, &c.name));
-        let hint = self.sticky_route.iter().map(&key).find(|v| !v.is_empty()).or(cookie);
+        let first = |vars: &[Template]| vars.iter().map(&key).find(|v| !v.is_empty());
+        let session = self.sticky_learn.as_ref().and_then(|l| first(&l.lookup));
+        let learned = self.sticky_learn.as_ref().zip(session.as_deref()).and_then(|(l, id)| l.server(id));
+        let hint = first(&self.sticky_route).or(cookie).or(learned);
         let hashed = match &self.balance {
-            Balance::Hash(k) => Hashed { addr: key(k).into_bytes(), hash: 0, rehash: 0, tries: 0, hint: None },
+            Balance::Hash(k) => Hashed { addr: key(k).into_bytes(), hash: 0, rehash: 0, tries: 0, hint: None, session: None },
             Balance::Consistent(k, points) => {
                 let addr = key(k).into_bytes();
                 let hash = points.partition_point(|p| p.0 < crc32fast::hash(&addr)) as u64;
-                Hashed { addr, hash, rehash: 0, tries: 0, hint: None }
+                Hashed { addr, hash, rehash: 0, tries: 0, hint: None, session: None }
             }
             _ => Hashed::new(client),
         };
-        Hashed { hint, ..hashed }
+        Hashed { hint, session, ..hashed }
     }
 
     pub fn choose(&self, tried: &mut [bool], hashed: &mut Hashed) -> Option<usize> {
@@ -605,7 +670,14 @@ impl Upstream {
     }
 
     pub fn held(self: &Arc<Self>, i: usize) -> Held {
-        Held(self.clone(), i)
+        Held(self.clone(), i, None)
+    }
+
+    pub fn learn(&self, i: usize, created: Option<String>, looked_up: Option<&str>, held: &mut Held) {
+        let Some(l) = &self.sticky_learn else { return };
+        let Some((id, create)) = created.map(|c| (c, true)).or(looked_up.map(|s| (s.to_string(), false))) else { return };
+        let sid = self.peers[i].sticky_id();
+        if l.header { l.learn(&id, create, &sid) } else { held.2 = Some((id, create, sid)) }
     }
 
     pub fn done(&self, i: usize, failed: bool) -> bool {
@@ -661,11 +733,12 @@ impl Upstream {
 }
 
 #[derive(Debug)]
-pub struct Held(Arc<Upstream>, usize);
+pub struct Held(Arc<Upstream>, usize, Option<(String, bool, String)>);
 
 impl Drop for Held {
     fn drop(&mut self) {
         self.0.lock()[self.1].conns -= 1;
+        if let (Some(l), Some((id, create, sid))) = (&self.0.sticky_learn, self.2.take()) { l.learn(&id, create, &sid) }
     }
 }
 
@@ -767,6 +840,44 @@ mod tests {
         assert_eq!(count(&u, 100), [9, 20, 30, 41]);
         let mut gone = u.hashed([127, 0, 0, 1].into(), &cookie, |_| String::new());
         assert_eq!(u.choose(&mut [true, false, false, false], &mut gone).map(|i| i != 0), Some(true));
+    }
+
+    #[test]
+    fn a_learned_session_sends_its_requests_to_the_server_that_answered_it() {
+        let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
+        let mut learn = Learn::parse(&args("lookup=$arg_x create=$arg_y zone=learn_test:1m timeout=5")).unwrap();
+        learn.memory = Some(crate::shm::zone("learn test", 1 << 20).unwrap());
+        let mut u = Upstream::new(vec![Peer::new(SocketAddr::from(([127, 0, 0, 1], 1))), Peer::new(SocketAddr::from(([127, 0, 0, 1], 2)))]);
+        u.sticky_learn = Some(Arc::new(learn));
+        let u = Arc::new(u);
+        let pick = |v: &str| { let mut h = u.hashed([127, 0, 0, 1].into(), &[], |_| v.into()); (u.choose(&mut [false; 2], &mut h), h.session) };
+        assert_eq!(pick("s"), (Some(0), Some("s".to_string())));
+        let mut held = u.held(0);
+        u.learn(1, Some("s".into()), None, &mut held);
+        assert_eq!(pick("s").0, Some(1));
+        drop(held);
+        assert_eq!([(); 3].map(|_| pick("s").0), [Some(1); 3]);
+        let mut held = u.held(1);
+        u.learn(0, None, Some("t"), &mut held);
+        drop(held);
+        assert_eq!(u.sticky_learn.as_ref().unwrap().server("t"), None);
+        let mut held = u.held(1);
+        u.learn(0, None, Some("s"), &mut held);
+        drop(held);
+        assert_eq!(u.sticky_learn.as_ref().unwrap().server("s"), Some(u.peers[0].sticky_id()));
+        let err = |a: &str| Learn::parse(&args(a)).unwrap_err();
+        assert_eq!(err("create=$a zone=z:1m"), "\"sticky\" directive \"lookup\" parameter is not specified");
+        assert_eq!(err("lookup=$a zone=z:1m"), "\"sticky\" directive \"create\" parameter is not specified");
+        assert_eq!(err("lookup=$a create=$b"), "\"sticky\" directive \"zone\" parameter is not specified");
+        assert_eq!(err("lookup=a create=$b zone=z:1m"), "\"sticky\" directive missing variable in the \"lookup\" parameter");
+        assert_eq!(err("lookup=$a create=$b zone=z:1k"), "\"sticky\" directive zone is too small");
+        assert_eq!(err("lookup=$a create=$b zone=z"), "\"sticky\" directive zone size is not specified");
+        assert_eq!(err("lookup=$a create=$b zone=z:1m timeout=0"), "\"sticky\" directive invalid timeout");
+        assert_eq!(err("lookup=$a create=$b zone=z:1m bad"), "unknown parameter \"bad\"");
+        let expiring = Learn { timeout: 1, ..u.sticky_learn.as_deref().unwrap().clone() };
+        expiring.learn("e", true, "x");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(expiring.server("e"), None);
     }
 
     #[test]
