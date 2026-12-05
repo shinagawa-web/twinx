@@ -2155,6 +2155,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
     let limit = level.fastcgi_next_upstream_tries;
     let (mut tried, mut tries, mut timed, mut addrs, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Vec::new(), Instant::now());
+    let mut hashed = up.hashed(r.peer.ip(), |k| k.render(r, &Sent::default()));
     let gave = |status: u16, addrs: &[String]| Response { upstream_addr: (!addrs.is_empty()).then(|| addrs.join(", ")), ..special(status) };
     let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
     let within = || level.fastcgi_next_upstream_timeout.is_zero() || first.elapsed() < level.fastcgi_next_upstream_timeout;
@@ -2165,7 +2166,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let watch = !level.fastcgi_ignore_client_abort && stored.is_none();
     let (mut feeding, watching) = if streams { (client.as_deref_mut(), None) } else { (None, client.as_deref().filter(|_| watch)) };
     let (mut out, headers, at, url, streamed) = loop {
-        let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { if timed { fail("timeout") } return gave(if timed { 504 } else { 502 }, &addrs) };
+        let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else { if timed { fail("timeout") } return gave(if timed { 504 } else { 502 }, &addrs) };
         let (url, _held) = (format!("fastcgi://{}", up.peers[i].addr), up.held(i));
         addrs.push(up.peers[i].addr.to_string());
         tries -= 1;
@@ -2280,11 +2281,12 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
     let limit = level.memcached_next_upstream_tries;
     let (mut tried, mut tries, mut timed, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Instant::now());
+    let mut hashed = up.hashed(r.peer.ip(), |k| k.render(r, &Sent::default()));
     let [connect_timeout, send_timeout, read_timeout] = level.memcached_timeouts;
     let within = || level.memcached_next_upstream_timeout.is_zero() || first.elapsed() < level.memcached_next_upstream_timeout;
     let next = |cond: &str| level.memcached_next_upstream.iter().any(|c| c == cond) && within();
     loop {
-        let Some(i) = up.pick(&mut tried).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
+        let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else { return special(if timed { 504 } else { 502 }) };
         let (addr, _held) = (up.peers[i].addr.clone(), up.held(i));
         let url = format!("memcached://{addr}");
         tries -= 1;
@@ -4046,10 +4048,15 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or_else(|| host.clone(), |t| t.render(r, &sent))).to_string());
     // What tells the location from others in the cache of connections: its settings live as long as the worker.
     let tag = level as *const Level as usize;
-    let mut hashed = crate::upstream::Hashed::new(r.peer.ip());
+    let mut hashed = up.hashed(r.peer.ip(), |k| k.render(r, &sent));
     let url = |peer: &dyn std::fmt::Display, uri: &str| format!("{}://{peer}{uri}", if p.ssl { "https" } else { "http" });
     loop {
-        let Some(i) = up.choose(&mut tried, &mut hashed) else { log_at(level, r, "error", "no live upstreams while connecting to upstream", &url(&host, &uri)); break };
+        let Some(i) = up.choose(&mut tried, &mut hashed) else {
+            log_at(level, r, "error", "no live upstreams while connecting to upstream", &url(&host, &uri));
+            addrs.push(if up.name.is_empty() { host.clone() } else { up.name.clone() });
+            (statuses.push("502".into()), times.push([None, None, Some(0)]), bytes.push([0; 3]));
+            break
+        };
         let (addr, mut held) = (up.peers[i].addr.clone(), Some(up.held(i)));
         addrs.push(addr.to_string());
         let taken = up.take_for(&addr, tag, level.proxy_h2);
@@ -8618,7 +8625,7 @@ pub(crate) mod tests {
             (&[&[1], &[]], 2, once, "GET", &[(0, 502), (1, 200)]),
             (&[&[0], &[]], 0, "", "GET", &[(0, 502), (1, 200)]),
             (&[&[0], &[]], 0, once, "GET", &[(0, 502)]),
-            (&[&[1], &[1]], 2, "", "GET", &[(0, 502), (1, 502)]),
+            (&[&[1], &[1]], 2, "", "GET", &[(0, 502), (1, 502), (usize::MAX, 502)]),
         ];
         for (answers, kept, directives, method, want) in cases {
             let servers: Vec<_> = answers.iter().map(|a| dropping(a)).collect();
@@ -8640,7 +8647,7 @@ pub(crate) mod tests {
             let case = format!("{answers:?} {method} {directives}");
             assert_eq!(Some(resp.status), want.last().map(|w| w.1), "{case}");
             assert_eq!(resp.upstream_status, joined(&|w| w.1.to_string()), "{case}");
-            assert_eq!(resp.upstream_addr, joined(&|w| servers[w.0].0.to_string()), "{case}");
+            assert_eq!(resp.upstream_addr, joined(&|w| servers.get(w.0).map_or("u".into(), |s| s.0.to_string())), "{case}");
             for (i, (_, came)) in servers.iter().enumerate() {
                 assert_eq!(*came.lock().unwrap(), kept / servers.len() + want.iter().filter(|w| w.0 == i).count(), "{case}");
             }

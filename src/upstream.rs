@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::Interest;
 
 use crate::stream::Stream;
+use crate::vars::Template;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 /// Name is a host name kept as it is, unresolved: only reading a configuration for checking and explaining makes one.
@@ -27,6 +28,7 @@ impl std::fmt::Display for Addr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Peer {
     pub addr: Addr,
+    pub name: Arc<str>,
     pub weight: i64,
     pub max_fails: u64,
     pub fail_timeout: u64,
@@ -37,20 +39,21 @@ pub struct Peer {
 
 impl Peer {
     pub fn new(addr: impl Into<Addr>) -> Peer {
-        Peer { addr: addr.into(), weight: 1, max_fails: 1, fail_timeout: 10, backup: false, down: false, max_conns: 0 }
+        let addr = addr.into();
+        Peer { name: addr.to_string().into(), addr, weight: 1, max_fails: 1, fail_timeout: 10, backup: false, down: false, max_conns: 0 }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub enum Balance { #[default] RoundRobin, IpHash, LeastConn }
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Balance { #[default] RoundRobin, IpHash, LeastConn, Hash(Template), Consistent(Template, Vec<(u32, usize)>) }
 
 #[derive(Debug)]
-pub struct Hashed { addr: Vec<u8>, hash: u64, tries: u32 }
+pub struct Hashed { addr: Vec<u8>, hash: u64, rehash: u64, tries: u32 }
 
 impl Hashed {
     pub fn new(client: IpAddr) -> Hashed {
         let addr = match client { IpAddr::V4(a) => a.octets()[..3].to_vec(), IpAddr::V6(a) => a.octets().to_vec() };
-        Hashed { addr, hash: 89, tries: 0 }
+        Hashed { addr, hash: 89, rehash: 0, tries: 0 }
     }
 }
 
@@ -183,6 +186,7 @@ async fn watch(upstream: Weak<Upstream>) {
 
 #[derive(Debug)]
 pub struct Upstream {
+    pub name: String,
     pub peers: Vec<Peer>,
     pub keepalive: Option<Keepalive>,
     pub balance: Balance,
@@ -197,7 +201,7 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { peers, keepalive: None, balance: Balance::RoundRobin, state: Mutex::new(state), cache: Mutex::default() }
+        Upstream { name: String::new(), peers, keepalive: None, balance: Balance::RoundRobin, state: Mutex::new(state), cache: Mutex::default() }
     }
 
     pub fn tries(&self) -> usize {
@@ -227,8 +231,20 @@ impl Upstream {
         })
     }
 
+    pub fn hashed(&self, client: IpAddr, key: impl FnOnce(&Template) -> String) -> Hashed {
+        match &self.balance {
+            Balance::Hash(k) => Hashed { addr: key(k).into_bytes(), hash: 0, rehash: 0, tries: 0 },
+            Balance::Consistent(k, points) => {
+                let addr = key(k).into_bytes();
+                let hash = points.partition_point(|p| p.0 < crc32fast::hash(&addr)) as u64;
+                Hashed { addr, hash, rehash: 0, tries: 0 }
+            }
+            _ => Hashed::new(client),
+        }
+    }
+
     pub fn choose(&self, tried: &mut [bool], hashed: &mut Hashed) -> Option<usize> {
-        match self.balance { Balance::IpHash => self.ip_hash(tried, hashed), Balance::LeastConn => self.least_conn(tried), Balance::RoundRobin => self.pick(tried) }
+        match self.balance { Balance::IpHash => self.ip_hash(tried, hashed), Balance::LeastConn => self.least_conn(tried), Balance::RoundRobin => self.pick(tried), Balance::Hash(_) | Balance::Consistent(..) => self.hash(tried, hashed) }
     }
 
     fn usable(&self, i: usize, s: &State, now: u64) -> bool {
@@ -252,6 +268,42 @@ impl Upstream {
             let mut w = (h.hash % total) as i64;
             let i = primary.iter().copied().find(|i| { w -= self.peers[*i].weight; w < 0 }).unwrap_or(primary[0]);
             if !tried[i] && self.usable(i, &state[i], now) { return self.chosen(i, &mut state, tried, now) } h.tries += 1;
+        }
+    }
+
+    fn hash(&self, tried: &mut [bool], h: &mut Hashed) -> Option<usize> {
+        let primary: Vec<usize> = (0..self.peers.len()).filter(|i| !self.peers[*i].backup).collect();
+        let total = primary.iter().map(|i| self.peers[*i].weight).sum::<i64>() as u64;
+        if h.tries > 20 || primary.len() < 2 || h.addr.is_empty() || total == 0 { return self.pick(tried) }
+        let (mut state, now) = (self.state.lock().unwrap(), now());
+        loop {
+            match &self.balance {
+                Balance::Consistent(_, points) if !points.is_empty() => {
+                    let name = &self.peers[points[(h.hash % points.len() as u64) as usize].1].name;
+                    let (mut best, mut sum): (Option<(usize, i64)>, i64) = (None, 0);
+                    for &i in primary.iter().filter(|&&i| !tried[i] && self.peers[i].name == *name) {
+                        if !self.usable(i, &state[i], now) { continue }
+                        let (p, s) = (&self.peers[i], &mut state[i]);
+                        (s.current, sum) = (s.current + s.effective, sum + s.effective);
+                        s.effective += (s.effective < p.weight) as i64;
+                        if best.is_none_or(|(_, current)| s.current > current) { best = Some((i, s.current)) }
+                    }
+                    if let Some((b, _)) = best { state[b].current -= sum; return self.chosen(b, &mut state, tried, now) }
+                    h.hash = h.hash.wrapping_add(1);
+                }
+                _ => {
+                    let mut crc = crc32fast::Hasher::new();
+                    if h.rehash > 0 { crc.update(h.rehash.to_string().as_bytes()) }
+                    crc.update(&h.addr);
+                    h.hash = h.hash.wrapping_add(u64::from((crc.finalize() >> 16) & 0x7fff));
+                    h.rehash += 1;
+                    let mut w = (h.hash % total) as i64;
+                    let i = primary.iter().copied().find(|i| { w -= self.peers[*i].weight; w < 0 }).unwrap_or(primary[0]);
+                    if !tried[i] && self.usable(i, &state[i], now) { return self.chosen(i, &mut state, tried, now) }
+                }
+            }
+            h.tries += 1;
+            if h.tries > 20 { drop(state); return self.pick(tried) }
         }
     }
 
@@ -356,6 +408,34 @@ mod tests {
     fn peers(n: usize, max_fails: u64) -> Upstream {
         let peers = (0..n).map(|i| Peer { max_fails, ..Peer::new(SocketAddr::from(([127, 0, 0, 1], 1000 + i as u16))) });
         Upstream::new(peers.collect())
+    }
+
+    #[test]
+    fn a_hash_key_keeps_its_peer_and_rehashes_past_a_tried_or_failed_one() {
+        let points = |u: &Upstream| crate::stream_proxy::chash_points(u.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, p.weight as u64)));
+        for consistent in [false, true] {
+            let mut u = peers(3, 1);
+            let key = Template::parse("k").unwrap();
+            u.balance = if consistent { Balance::Consistent(key, points(&u)) } else { Balance::Hash(key) };
+            let pick = |u: &Upstream, k: &str, tried: &mut [bool]| { u.choose(tried, &mut u.hashed([127, 0, 0, 1].into(), |_| k.into())) };
+            let first = pick(&u, "a", &mut [false; 3]).unwrap();
+            assert!((0..5).all(|_| pick(&u, "a", &mut [false; 3]) == Some(first)));
+            let mut tried = [false; 3];
+            tried[first] = true;
+            let other = pick(&u, "a", &mut tried).unwrap();
+            assert_ne!(other, first);
+            u.done(first, true);
+            assert_eq!(pick(&u, "a", &mut [false; 3]), Some(other));
+            assert_eq!([(); 3].map(|_| pick(&u, "", &mut [false; 3])).iter().filter(|i| **i == Some(first)).count(), 0);
+        }
+    }
+
+    #[test]
+    fn consistent_hash_moves_only_the_keys_of_a_removed_peer() {
+        let up = |n: usize| { let mut u = peers(n, 1); let p = crate::stream_proxy::chash_points(u.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, 1))); u.balance = Balance::Consistent(Template::default(), p); u };
+        let (three, two) = (up(3), up(2));
+        let addr = |u: &Upstream, k: usize| { let i = u.choose(&mut vec![false; u.peers.len()], &mut u.hashed([127, 0, 0, 1].into(), |_| k.to_string())).unwrap(); u.peers[i].addr.clone() };
+        assert!((0..50).all(|k| { let a = addr(&three, k); a == three.peers[2].addr || a == addr(&two, k) }));
     }
 
     #[test]

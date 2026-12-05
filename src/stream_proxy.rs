@@ -134,9 +134,13 @@ pub struct Hashing {
 }
 
 pub fn points(peers: &[Peer]) -> Vec<(u32, usize)> {
+    chash_points(peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, p.name.as_str(), p.weight)))
+}
+
+pub fn chash_points<'a>(peers: impl Iterator<Item = (usize, &'a str, u64)>) -> Vec<(u32, usize)> {
     let mut points = Vec::new();
-    for (i, p) in peers.iter().enumerate().filter(|(_, p)| !p.backup) {
-        let name = p.name.as_bytes();
+    for (i, name, weight) in peers {
+        let name = name.as_bytes();
         let (host, port) = match name.get(..5).filter(|s| s.eq_ignore_ascii_case(b"unix:")) {
             Some(_) => (&name[5..], &b""[..]),
             None => {
@@ -152,7 +156,7 @@ pub fn points(peers: &[Peer]) -> Vec<(u32, usize)> {
         base.update(&[0]);
         base.update(port);
         let mut prev = 0u32;
-        for _ in 0..p.weight.saturating_mul(160) {
+        for _ in 0..weight.saturating_mul(160) {
             let mut h = base.clone();
             h.update(&prev.to_ne_bytes());
             prev = h.finalize();
