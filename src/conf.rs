@@ -4236,11 +4236,11 @@ fn peer(args: &[String]) -> Result<Peer, String> {
         (None, None) => listen(&args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),
     };
     if matches!(addr, Addr::Inet(a) if a.port() == 0) || matches!(addr, Addr::Name(_, 0)) { return Err(format!("invalid port in upstream \"{}\"", args[0])); }
-    let (mut values, mut backup, mut down, mut route) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false, None);
+    let (mut values, mut backup, mut down, mut drain, mut route) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false, false, None);
     for a in &args[1..] {
         if a == "backup" { backup = true; continue; }
         if let Some(r) = a.strip_prefix("route=") { route = Some(r.to_string()); continue; }
-        if a == "down" { down = true; continue; }
+        if a == "down" || a == "drain" { (down, drain) = (true, a == "drain"); continue; }
         let invalid = || format!("invalid parameter \"{a}\"");
         let (name, value) = a.split_once('=').ok_or_else(invalid)?;
         let slot = values.iter_mut().find(|v| v.0 == name).ok_or_else(invalid)?;
@@ -4248,7 +4248,7 @@ fn peer(args: &[String]) -> Result<Peer, String> {
         if name == "weight" && slot.1 == 0 { return Err(invalid()); }
     }
     let [weight, max_fails, fail_timeout, max_conns] = values.map(|v| v.1);
-    Ok(Peer { addr, name: args[0].as_str().into(), route, weight: weight as i64, max_fails, fail_timeout, backup, down, max_conns })
+    Ok(Peer { addr, name: args[0].as_str().into(), route, weight: weight as i64, max_fails, fail_timeout, backup, down, drain, max_conns })
 }
 
 fn http_peer(args: &[String]) -> Result<(Resolving, Peer), String> {
@@ -5999,6 +5999,9 @@ mod tests {
         let p = peer(&["127.0.0.1:1".into(), "max_fails=3".into(), "fail_timeout=5s".into()]).unwrap();
         assert_eq!((p.max_fails, p.fail_timeout, p.weight, p.backup), (3, 5, 1, false));
         assert!(peer(&["127.0.0.1:1".into(), "down".into()]).unwrap().down);
+        let drained = |args: &[&str]| peer(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).map(|p| (p.down, p.drain));
+        assert_eq!((drained(&["127.0.0.1:1", "drain"]), drained(&["127.0.0.1:1", "drain", "down"]), drained(&["127.0.0.1:1", "down", "drain"])), (Ok((true, true)), Ok((true, false)), Ok((true, true))));
+        assert_eq!(drained(&["127.0.0.1:1", "drain=1"]), Err("invalid parameter \"drain=1\"".into()));
         assert_eq!(peer(&["127.0.0.1:1".into(), "up".into()]).unwrap_err(), "invalid parameter \"up\"");
         assert_eq!(peer(&["127.0.0.1:1".into(), "max_conns=2".into()]).unwrap().max_conns, 2);
         assert_eq!(peer(&["unix:/a.sock".into()]).unwrap().addr.to_string(), "unix:/a.sock");
