@@ -200,6 +200,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("keepalive", UPS, 1, 2, false),
     ("ip_hash", UPS, 0, 0, false),
     ("hash", UPS, 1, 2, false),
+    ("sticky", UPS, 2, usize::MAX, false),
     ("least_conn", UPS, 0, 0, false),
     ("keepalive_requests", UPS, 1, 1, false),
     ("keepalive_time", UPS, 1, 1, false),
@@ -1709,7 +1710,8 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
         _ => return None,
     }));
     for d in block {
-        if !DIRECTIVES.iter().any(|s| s.0 == d.name) {
+        let partly = d.name == "sticky" && d.args.first().is_some_and(|a| a != "route");
+        if partly || !DIRECTIVES.iter().any(|s| s.0 == d.name) {
             let name = &d.name;
             if ctx.is_some_and(|c| !nginx_allows(name, c)) {
                 return Err(format!("\"{name}\" directive is not allowed here in {}", d.at));
@@ -2783,7 +2785,7 @@ impl Builder<'_> {
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, ssi_value_length: 256, scgi_store_access: 0o600, uwsgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, uwsgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], uwsgi_timeouts: [Duration::from_secs(60); 3], uwsgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], uwsgi_buffer_size: 4 << 10, uwsgi_buffers: (8, 4 << 10), uwsgi_max_temp_file_size: 1 << 30, uwsgi_temp_path: uwsgi_temp, uwsgi_temp_levels: vec![1, 2], uwsgi_buffering: true, uwsgi_request_buffering: true, proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
-        let mut hashes = Vec::new();
+        let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -2806,6 +2808,10 @@ impl Builder<'_> {
             upstream.keepalive = upstream_keepalive(block)?;
             let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn"));
             upstream.balance = match balancing.map(|d| d.name.as_str()) { Some("ip_hash") => Balance::IpHash, Some("least_conn") => Balance::LeastConn, _ => Balance::RoundRobin };
+            for st in block.iter().filter(|st| st.name == "sticky") {
+                if st.args[0] != "route" { return Err(format!("{} in {}", not_implemented("sticky"), st.at)) }
+                stickies.push((d.args[0].clone(), st));
+            }
             for h in block.iter().filter(|h| h.name == "hash") {
                 if let Some(a) = h.args.get(1).filter(|a| *a != "consistent") { return Err(format!("invalid parameter \"{a}\" in {}", h.at)) }
                 hashes.push((d.args[0].clone(), h, balancing.is_some_and(|b| std::ptr::eq(b, h))));
@@ -2843,6 +2849,10 @@ impl Builder<'_> {
         let splits = crate::split::declare(block)?;
         crate::map::declare(block)?;
         crate::split::define(splits)?;
+        for (name, st) in stickies {
+            let routes = st.args[1..].iter().map(|a| Template::parse(a).map_err(|e| format!("{e} in {}", st.at))).collect::<Result<_, _>>()?;
+            self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?.sticky_route = routes;
+        }
         for (name, h, used) in hashes {
             let key = Template::parse(&h.args[0]).map_err(|e| format!("{e} in {}", h.at))?;
             if !used { continue }
@@ -4184,9 +4194,10 @@ fn peer(args: &[String]) -> Result<Peer, String> {
         (None, None) => listen(&args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),
     };
     if matches!(addr, Addr::Inet(a) if a.port() == 0) || matches!(addr, Addr::Name(_, 0)) { return Err(format!("invalid port in upstream \"{}\"", args[0])); }
-    let (mut values, mut backup, mut down) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false);
+    let (mut values, mut backup, mut down, mut route) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false, None);
     for a in &args[1..] {
         if a == "backup" { backup = true; continue; }
+        if let Some(r) = a.strip_prefix("route=") { route = Some(r.to_string()); continue; }
         if a == "down" { down = true; continue; }
         let invalid = || format!("invalid parameter \"{a}\"");
         let (name, value) = a.split_once('=').ok_or_else(invalid)?;
@@ -4195,7 +4206,7 @@ fn peer(args: &[String]) -> Result<Peer, String> {
         if name == "weight" && slot.1 == 0 { return Err(invalid()); }
     }
     let [weight, max_fails, fail_timeout, max_conns] = values.map(|v| v.1);
-    Ok(Peer { addr, name: args[0].as_str().into(), weight: weight as i64, max_fails, fail_timeout, backup, down, max_conns })
+    Ok(Peer { addr, name: args[0].as_str().into(), route, weight: weight as i64, max_fails, fail_timeout, backup, down, max_conns })
 }
 
 fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
@@ -5989,6 +6000,10 @@ mod tests {
         assert_eq!(build_text("http { upstream u { hash $uri x; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
         assert!(build_text("http { upstream u { hash $nope; hash $uri; server 127.0.0.1:1; } }").unwrap_err().starts_with("unknown \"nope\" variable"));
         assert!(build_text("http { upstream u { hash $later; server 127.0.0.1:1; } server { set $later 1; } }").is_ok());
+        let c = build_text("http { upstream u { server 127.0.0.1:1 route=a; server 127.0.0.1:2; sticky route $later $arg_r; } server { set $later 1; location / { proxy_pass http://u; } } }").unwrap();
+        let up = &c.servers[0].locations[0].level.proxy.as_ref().unwrap().upstream;
+        assert_eq!((up.peers[0].route.as_deref(), up.peers[1].route.as_deref(), up.sticky_route.len()), (Some("a"), None, 2));
+        assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky cookie srv_id; } }").unwrap_err(), "\"sticky\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -7007,6 +7022,13 @@ mod tests {
         let parsed = parse(&names.join("\n"), Path::new("t.conf")).unwrap();
         let vars: Vec<Option<&str>> = parsed.iter().map(defined_variable).collect();
         assert_eq!(vars, [None, None, None, None, Some("v5"), Some("v6"), Some("v7"), Some("v8"), Some("v9"), None]);
+    }
+
+    #[test]
+    fn only_the_route_mode_of_sticky_is_implemented() {
+        let (built, notes) = analyzed("http { upstream u { server 127.0.0.1:1 route=a; sticky cookie s; } upstream v { server 127.0.0.1:1 route=a; sticky route $arg_r; } }");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(notes, ["t.conf:1: \"sticky\" directive is not implemented by twinx"]);
     }
 
     #[test]
