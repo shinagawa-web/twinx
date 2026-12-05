@@ -36,13 +36,14 @@ pub struct Peer {
     pub fail_timeout: u64,
     pub backup: bool,
     pub down: bool,
+    pub drain: bool,
     pub max_conns: u64,
 }
 
 impl Peer {
     pub fn new(addr: impl Into<Addr>) -> Peer {
         let addr = addr.into();
-        Peer { name: addr.to_string().into(), addr, route: None, weight: 1, max_fails: 1, fail_timeout: 10, backup: false, down: false, max_conns: 0 }
+        Peer { name: addr.to_string().into(), addr, route: None, weight: 1, max_fails: 1, fail_timeout: 10, backup: false, down: false, drain: false, max_conns: 0 }
     }
 }
 
@@ -402,7 +403,7 @@ impl Upstream {
     pub fn choose(&self, tried: &mut [bool], hashed: &mut Hashed) -> Option<usize> {
         if let Some(route) = hashed.route.take() {
             let (mut state, now) = (self.lock(), now());
-            let routed = (0..self.peers.len()).find(|&i| self.peers[i].route.as_deref() == Some(&*route) && !tried[i] && self.usable(i, &state[i], now));
+            let routed = (0..self.peers.len()).find(|&i| self.peers[i].route.as_deref() == Some(&*route) && !tried[i] && self.stickable(i, &state[i], now));
             if let Some(i) = routed { return self.chosen(i, &mut state, tried, now) }
         }
         match self.balance { Balance::IpHash => self.ip_hash(tried, hashed), Balance::LeastConn => self.least_conn(tried), Balance::RoundRobin => self.pick(tried), Balance::Random(two) => self.random(tried, hashed, two), Balance::Hash(_) | Balance::Consistent(..) => self.hash(tried, hashed) }
@@ -410,7 +411,12 @@ impl Upstream {
 
     fn usable(&self, i: usize, s: &State, now: u64) -> bool {
         let p = &self.peers[i];
-        !p.down && !(p.max_fails > 0 && s.fails >= p.max_fails && now - s.checked <= p.fail_timeout) && !(p.max_conns > 0 && s.conns >= p.max_conns)
+        !p.down && self.stickable(i, s, now)
+    }
+
+    fn stickable(&self, i: usize, s: &State, now: u64) -> bool {
+        let p = &self.peers[i];
+        (!p.down || p.drain) && !(p.max_fails > 0 && s.fails >= p.max_fails && now - s.checked <= p.fail_timeout) && !(p.max_conns > 0 && s.conns >= p.max_conns)
     }
 
     fn chosen(&self, i: usize, state: &mut [State], tried: &mut [bool], now: u64) -> Option<usize> {
@@ -619,6 +625,28 @@ mod tests {
         let (three, two) = (up(3), up(2));
         let addr = |u: &Upstream, k: usize| { let i = u.choose(&mut vec![false; u.peers.len()], &mut u.hashed([127, 0, 0, 1].into(), |_| k.to_string())).unwrap(); u.peers[i].addr.clone() };
         assert!((0..50).all(|k| { let a = addr(&three, k); a == three.peers[2].addr || a == addr(&two, k) }));
+    }
+
+    #[test]
+    fn a_drained_server_takes_only_sticky_requests() {
+        let mut u = peers(3, 1);
+        for (i, p) in u.peers.iter_mut().enumerate() { p.route = Some(i.to_string()) }
+        (u.peers[0].down, u.peers[0].drain) = (true, true);
+        u.sticky_route = vec![Template::parse("$x").unwrap()];
+        let pick = |u: &Upstream, route: &str| u.choose(&mut [false; 3], &mut u.hashed([127, 0, 0, 1].into(), |_| route.into()));
+        assert!((0..6).all(|_| pick(&u, "") != Some(0)));
+        assert_eq!([(); 3].map(|_| pick(&u, "0")), [Some(0); 3]);
+        assert_eq!(u.tries(), 2);
+        u.peers[0].drain = false;
+        assert_ne!(pick(&u, "0"), Some(0));
+        let mut one = peers(1, 1);
+        (one.peers[0].route, one.peers[0].down, one.peers[0].drain) = (Some("a".into()), true, true);
+        one.sticky_route = u.sticky_route.clone();
+        assert_eq!((pick_one(&one, "a"), pick_one(&one, "")), (Some(0), None));
+    }
+
+    fn pick_one(u: &Upstream, route: &str) -> Option<usize> {
+        u.choose(&mut [false], &mut u.hashed([127, 0, 0, 1].into(), |_| route.into()))
     }
 
     #[test]
