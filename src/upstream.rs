@@ -507,12 +507,12 @@ impl Upstream {
         self.pick_stuck(tried, None)
     }
 
-    fn pick_stuck(&self, tried: &mut [bool], stuck: Option<usize>) -> Option<usize> {
+    fn pick_stuck(&self, tried: &mut [bool], hint: Option<&str>) -> Option<usize> {
         let mut state = self.lock();
         let single = self.peers.len() == 1;
         let now = now();
         [false, true].into_iter().find_map(|backup| {
-            let stuck = stuck.filter(|&i| self.peers[i].backup == backup && !tried[i] && self.stickable(i, &state[i], now));
+            let stuck = hint.and_then(|h| self.peers.iter().position(|p| p.backup == backup && p.sticky_id() == h)).filter(|&i| !tried[i] && self.stickable(i, &state[i], now));
             if let Some(i) = stuck {
                 let weights: i64 = self.peers.iter().filter(|p| p.backup == backup).map(|p| p.weight).sum();
                 if single || state[i].current <= self.peers[i].weight - weights { return self.chosen(i, &mut state, tried, now) }
@@ -554,9 +554,9 @@ impl Upstream {
     }
 
     pub fn choose(&self, tried: &mut [bool], hashed: &mut Hashed) -> Option<usize> {
-        if let Some(hint) = hashed.hint.take() {
-            let found = self.peers.iter().position(|p| p.sticky_id() == hint);
-            if matches!(self.balance, Balance::RoundRobin) { return self.pick_stuck(tried, found) }
+        if let Some(hint) = hashed.hint.as_deref() {
+            if matches!(self.balance, Balance::RoundRobin) { return self.pick_stuck(tried, Some(hint)) }
+            let found = self.peers.iter().position(|p| !p.backup && p.sticky_id() == hint);
             let (mut state, now) = (self.lock(), now());
             if let Some(i) = found.filter(|&i| !tried[i] && !self.peers[i].backup && self.stickable(i, &state[i], now)) { return self.chosen(i, &mut state, tried, now) }
         }
@@ -912,6 +912,24 @@ mod tests {
         assert_ne!(pick(&u, ["b", ""], &mut [false, true, false]), Some(1));
         u.done(1, true);
         assert_ne!(pick(&u, ["b", ""], &mut [false; 3]), Some(1));
+    }
+
+    #[test]
+    fn a_sticky_route_reaches_a_backup_server_once_the_primary_ones_are_tried() {
+        let mut u = peers(4, 1);
+        (u.peers[2].backup, u.peers[3].backup) = (true, true);
+        (u.peers[0].route, u.peers[2].route, u.peers[3].route) = (Some("a".into()), Some("b".into()), Some("a".into()));
+        u.sticky_route = vec![Template::parse("$x").unwrap()];
+        let mut h = u.hashed([127, 0, 0, 1].into(), &[], |_| "b".into());
+        let mut tried = [false; 4];
+        let first = u.choose(&mut tried, &mut h).unwrap();
+        let second = u.choose(&mut tried, &mut h).unwrap();
+        assert_eq!(([first, second].contains(&0), [first, second].contains(&1), u.choose(&mut tried, &mut h)), (true, true, Some(2)));
+        let mut h = u.hashed([127, 0, 0, 1].into(), &[], |_| "a".into());
+        let mut tried = [false; 4];
+        assert_eq!(u.choose(&mut tried, &mut h), Some(0));
+        let next = u.choose(&mut tried, &mut h);
+        assert_eq!((next, u.choose(&mut tried, &mut h)), (Some(1), Some(3)));
     }
 
     #[test]
