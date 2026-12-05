@@ -87,7 +87,11 @@ impl Map {
         if let Some(v) = r.shared.geo.lock().unwrap().iter().find(|v| v.0 == key && !self.volatile) { return v.1.clone() }
         if EVALUATING.with_borrow(|e| e.contains(&key)) { return String::new() }
         EVALUATING.with_borrow_mut(|e| e.push(key));
-        let value = self.find(&self.source.render(r, s)).map(|t| t.render(r, s)).unwrap_or_default();
+        let value = self.lookup(&self.source.render(r, s)).map(|(t, captures)| {
+            if !captures.is_empty() { r.clear_captures() }
+            captures.into_iter().for_each(|(name, value)| r.set_var(&name, value));
+            t.render(r, s)
+        }).unwrap_or_default();
         EVALUATING.with_borrow_mut(|e| e.retain(|&k| k != key));
         if !self.volatile { r.shared.geo.lock().unwrap().push((key, value.clone())) }
         value
@@ -95,10 +99,6 @@ impl Map {
 }
 
 impl<T> Map<T> {
-    pub fn find(&self, key: &str) -> Option<&T> {
-        self.lookup(key).map(|found| found.0)
-    }
-
     pub fn lookup(&self, key: &str) -> Option<(&T, Vec<(String, String)>)> {
         let low = key.to_ascii_lowercase();
         let name = if self.hostnames { low.strip_suffix('.').unwrap_or(&low) } else { &low };
@@ -148,6 +148,15 @@ mod tests {
         assert_eq!(map.lookup("abc"), Some((&"re".to_string(), pairs(&[("0", "abc"), ("1", "a"), ("2", "bc"), ("rest", "bc")]))));
         assert_eq!(map.lookup("x"), Some((&"exact".to_string(), Vec::new())));
         assert_eq!(map.lookup("z"), Some((&"d".to_string(), Vec::new())));
+    }
+
+    #[test]
+    fn a_matched_regex_sets_its_captures_for_the_value() {
+        crate::vars::add_user("map_tail");
+        maps(r"map $args $map_captured { ~^(?P<map_tail>\w)(.*)$ $map_tail-$2; }").unwrap();
+        let mut r = crate::vars::tests::request();
+        r.target = "/?xyz".into();
+        assert_eq!(find("map_captured").unwrap().value(&r, &Sent::default()), Some("x-yz".into()));
     }
 
     #[test]

@@ -2880,6 +2880,7 @@ impl Builder<'_> {
             for d in block {
                 if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set" || d.name == "auth_request_set") { crate::vars::add_user(name); }
                 if REGEXES.contains(&d.name.as_str()) { d.args.iter().flat_map(|a| capture_names(a)).for_each(crate::vars::add_user); }
+                if d.name == "map" { d.block.iter().flatten().filter(|e| e.name.starts_with('~')).flat_map(|e| capture_names(&e.name)).for_each(crate::vars::add_user); }
                 declare(d.block.as_deref().unwrap_or_default());
             }
         }
