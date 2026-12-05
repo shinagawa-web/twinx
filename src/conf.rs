@@ -199,6 +199,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("server", UPS, 1, usize::MAX, false),
     ("keepalive", UPS, 1, 2, false),
     ("ip_hash", UPS, 0, 0, false),
+    ("hash", UPS, 1, 2, false),
     ("least_conn", UPS, 0, 0, false),
     ("keepalive_requests", UPS, 1, 1, false),
     ("keepalive_time", UPS, 1, 1, false),
@@ -712,7 +713,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 ];
 
 const REPEATED: &[&str] = &[
-    "error_log", "load_module", "thread_pool", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "least_conn",
+    "error_log", "load_module", "thread_pool", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream", "scgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid", "uwsgi_cache_path", "uwsgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header", "geoip_proxy",
@@ -2782,6 +2783,7 @@ impl Builder<'_> {
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, ssi_value_length: 256, scgi_store_access: 0o600, uwsgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, uwsgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], uwsgi_timeouts: [Duration::from_secs(60); 3], uwsgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], uwsgi_buffer_size: 4 << 10, uwsgi_buffers: (8, 4 << 10), uwsgi_max_temp_file_size: 1 << 30, uwsgi_temp_path: uwsgi_temp, uwsgi_temp_levels: vec![1, 2], uwsgi_buffering: true, uwsgi_request_buffering: true, proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
+        let mut hashes = Vec::new();
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -2790,8 +2792,9 @@ impl Builder<'_> {
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
                 if s.name == "resolver" { Resolver::parse(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { seconds(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
             }
-            let peers = block.iter().filter(|s| s.name == "server").map(|s| {
+            let peers = block.iter().enumerate().filter(|(_, s)| s.name == "server").map(|(i, s)| {
                 let p = peer(&s.args).map_err(|e| format!("{e} in {}", s.at))?;
+                if p.backup && block[..i].iter().any(|b| b.name == "hash") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
                 if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
                 Ok::<_, String>(p)
             });
@@ -2799,9 +2802,14 @@ impl Builder<'_> {
             if peers.is_empty() { return Err(format!("no servers are inside upstream in {}", d.at)); }
             if peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
             let mut upstream = Upstream::new(peers);
+            upstream.name = d.args[0].clone();
             upstream.keepalive = upstream_keepalive(block)?;
-            let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "least_conn")).map(|d| d.name.as_str());
-            upstream.balance = match balancing { Some("ip_hash") => Balance::IpHash, Some(_) => Balance::LeastConn, None => Balance::RoundRobin };
+            let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn"));
+            upstream.balance = match balancing.map(|d| d.name.as_str()) { Some("ip_hash") => Balance::IpHash, Some("least_conn") => Balance::LeastConn, _ => Balance::RoundRobin };
+            for h in block.iter().filter(|h| h.name == "hash") {
+                if let Some(a) = h.args.get(1).filter(|a| *a != "consistent") { return Err(format!("invalid parameter \"{a}\" in {}", h.at)) }
+                hashes.push((d.args[0].clone(), h, balancing.is_some_and(|b| std::ptr::eq(b, h))));
+            }
             self.upstreams.insert(d.args[0].clone(), Arc::new(upstream));
         }
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
@@ -2835,6 +2843,15 @@ impl Builder<'_> {
         let splits = crate::split::declare(block)?;
         crate::map::declare(block)?;
         crate::split::define(splits)?;
+        for (name, h, used) in hashes {
+            let key = Template::parse(&h.args[0]).map_err(|e| format!("{e} in {}", h.at))?;
+            if !used { continue }
+            let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
+            up.balance = match h.args.get(1) {
+                Some(_) => Balance::Consistent(key, crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)))),
+                None => Balance::Hash(key),
+            };
+        }
         self.limit_zones = crate::limit::declare(block, 8 * page_size())?;
         self.conn_zones = crate::limit::declare_conn(block, 8 * page_size())?;
         self.level(block, HTTP, &mut level)?;
@@ -3920,7 +3937,9 @@ impl Builder<'_> {
                 Some(name) => vec![Peer::new(Addr::Name(name.into(), port))],
                 None => addresses(name, port).into_iter().map(Peer::new).collect(),
             };
-            let up = Arc::new(Upstream::new(peers));
+            let mut up = Upstream::new(peers);
+            up.name = name.to_string();
+            let up = Arc::new(up);
             if up.peers.is_empty() { return Err(()); }
             implicit.insert(key, up.clone());
             Ok(up)
@@ -4176,7 +4195,7 @@ fn peer(args: &[String]) -> Result<Peer, String> {
         if name == "weight" && slot.1 == 0 { return Err(invalid()); }
     }
     let [weight, max_fails, fail_timeout, max_conns] = values.map(|v| v.1);
-    Ok(Peer { addr, weight: weight as i64, max_fails, fail_timeout, backup, down, max_conns })
+    Ok(Peer { addr, name: args[0].as_str().into(), weight: weight as i64, max_fails, fail_timeout, backup, down, max_conns })
 }
 
 fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
@@ -5953,7 +5972,7 @@ mod tests {
         let up = |block: &str| {
             let c = build_text(&format!("http {{ upstream u {{ server 127.0.0.1:8081; {block} }} server {{ location / {{ proxy_pass http://u; }} }} }}")).unwrap();
             let up = c.servers[0].locations[0].level.proxy.as_ref().unwrap().upstream.clone();
-            (up.balance, up.keepalive.is_some())
+            (up.balance.clone(), up.keepalive.is_some())
         };
         assert_eq!(up("keepalive 0;"), (Balance::RoundRobin, false));
         assert_eq!(up("ip_hash; keepalive 2;"), (Balance::IpHash, true));
@@ -5962,6 +5981,14 @@ mod tests {
         assert_eq!(up("ip_hash; least_conn; keepalive 0;"), (Balance::LeastConn, false));
         assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; ip_hash x; } }").unwrap_err(), "invalid number of arguments in \"ip_hash\" directive in t.conf:1");
         assert!(build_text("http { ip_hash; }").is_err());
+        assert_eq!(up("hash $arg_a; ip_hash; hash $uri; keepalive 0;"), (Balance::Hash(Template::parse("$uri").unwrap()), false));
+        let Balance::Consistent(key, points) = up("hash $arg_v consistent; server 127.0.0.1:8082 weight=2; keepalive 1;").0 else { panic!() };
+        assert_eq!((key, points.len(), points.iter().filter(|p| p.1 == 1).count()), (Template::parse("$arg_v").unwrap(), 480, 320));
+        assert!(build_text("http { upstream u { server 127.0.0.1:1 backup; server 127.0.0.1:2; hash $uri; } }").is_ok());
+        assert_eq!(build_text("http { upstream u { hash $uri; server 127.0.0.1:1; server 127.0.0.1:2 backup; } }").unwrap_err(), "balancing method does not support parameter \"backup\" in t.conf:1");
+        assert_eq!(build_text("http { upstream u { hash $uri x; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
+        assert!(build_text("http { upstream u { hash $nope; hash $uri; server 127.0.0.1:1; } }").unwrap_err().starts_with("unknown \"nope\" variable"));
+        assert!(build_text("http { upstream u { hash $later; server 127.0.0.1:1; } server { set $later 1; } }").is_ok());
     }
 
     #[test]
@@ -6995,9 +7022,9 @@ mod tests {
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { debug_connection 127.0.0.1; } http { upstream u { server 127.0.0.1:8081; hash $uri; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
+        let (built, notes) = analyzed("events { debug_connection 127.0.0.1; } http { upstream u { server 127.0.0.1:8081; random; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        let mut expected = ["debug_connection", "hash"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
+        let mut expected = ["debug_connection", "random"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
         expected.extend(["t.conf:1: unknown directive \"perl\""; 3].map(String::from));
         assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
