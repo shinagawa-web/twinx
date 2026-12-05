@@ -2156,7 +2156,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
     let limit = level.fastcgi_next_upstream_tries;
     let (mut tried, mut tries, mut timed, mut addrs, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Vec::new(), Instant::now());
-    let mut hashed = up.hashed(r.peer.ip(), |k| k.render(r, &Sent::default()));
+    let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let gave = |status: u16, addrs: &[String]| Response { upstream_addr: (!addrs.is_empty()).then(|| addrs.join(", ")), ..special(status) };
     let listed = |cond: &str| level.fastcgi_next_upstream.iter().any(|c| c == cond);
     let within = || level.fastcgi_next_upstream_timeout.is_zero() || first.elapsed() < level.fastcgi_next_upstream_timeout;
@@ -2282,7 +2282,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
     let limit = level.memcached_next_upstream_tries;
     let (mut tried, mut tries, mut timed, first) = (vec![false; up.peers.len()], if limit > 0 { up.tries().min(limit) } else { up.tries() }, false, Instant::now());
-    let mut hashed = up.hashed(r.peer.ip(), |k| k.render(r, &Sent::default()));
+    let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &Sent::default()));
     let [connect_timeout, send_timeout, read_timeout] = level.memcached_timeouts;
     let within = || level.memcached_next_upstream_timeout.is_zero() || first.elapsed() < level.memcached_next_upstream_timeout;
     let next = |cond: &str| level.memcached_next_upstream.iter().any(|c| c == cond) && within();
@@ -4050,7 +4050,8 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or_else(|| host.clone(), |t| t.render(r, &sent))).to_string());
     // What tells the location from others in the cache of connections: its settings live as long as the worker.
     let tag = level as *const Level as usize;
-    let mut hashed = up.hashed(r.peer.ip(), |k| k.render(r, &sent));
+    let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &sent));
+    let mut last = None;
     let url = |peer: &dyn std::fmt::Display, uri: &str| format!("{}://{peer}{uri}", if p.ssl { "https" } else { "http" });
     loop {
         let Some(i) = up.choose(&mut tried, &mut hashed) else {
@@ -4060,6 +4061,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             break
         };
         let (addr, mut held) = (up.peers[i].addr.clone(), Some(up.held(i)));
+        last = Some(i);
         addrs.push(addr.to_string());
         let taken = up.take_for(&addr, tag, level.proxy_h2);
         let cached = taken.is_some();
@@ -4181,6 +4183,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
     let kept = cache.map(|_| (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()));
     location_headers(r, level, &mut resp);
+    if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), c.header(&up.peers[i].sticky_id(), |t| t.render(r, &sent), crate::clock::seconds()))) }
     resp.unconditional = cache.is_none() || scarce;
     let no_cache = any_set(&level.proxy_no_cache);
     let vary = if ignored("vary") { Some(Vec::new()) } else { crate::cache::vary(&resp.upstream) };

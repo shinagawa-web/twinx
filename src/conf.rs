@@ -1714,7 +1714,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
         _ => return None,
     }));
     for d in block {
-        let partly = d.name == "sticky" && d.args.first().is_some_and(|a| a != "route");
+        let partly = d.name == "sticky" && d.args.first().is_some_and(|a| a != "route" && a != "cookie");
         if partly || !DIRECTIVES.iter().any(|s| s.0 == d.name) {
             let name = &d.name;
             if ctx.is_some_and(|c| !nginx_allows(name, c)) {
@@ -2845,8 +2845,10 @@ impl Builder<'_> {
                 upstream.resolving = resolving.into_iter().map(|(r, _)| r).collect();
                 remembering.push((d.args[0].clone(), zone.args[0].clone()));
             }
+            let mut sticky = block.iter().filter(|st| st.name == "sticky");
+            if let (Some(_), Some(again)) = (sticky.next(), sticky.next()) { return Err(format!("\"sticky\" directive is duplicate in {}", again.at)) }
             for st in block.iter().filter(|st| st.name == "sticky") {
-                if st.args[0] != "route" { return Err(format!("{} in {}", not_implemented("sticky"), st.at)) }
+                if !["route", "cookie"].contains(&st.args[0].as_str()) { return Err(format!("{} in {}", not_implemented("sticky"), st.at)) }
                 stickies.push((d.args[0].clone(), st));
             }
             for h in block.iter().filter(|h| h.name == "hash") {
@@ -2892,8 +2894,12 @@ impl Builder<'_> {
         crate::map::declare(block)?;
         crate::split::define(splits)?;
         for (name, st) in stickies {
-            let routes = st.args[1..].iter().map(|a| Template::parse(a).map_err(|e| format!("{e} in {}", st.at))).collect::<Result<_, _>>()?;
-            self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?.sticky_route = routes;
+            let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
+            if st.args[0] == "cookie" {
+                up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?);
+                continue
+            }
+            up.sticky_route = st.args[1..].iter().map(|a| Template::parse(a).map_err(|e| format!("{e} in {}", st.at))).collect::<Result<_, _>>()?;
         }
         for (name, h, used) in hashes {
             let key = Template::parse(&h.args[0]).map_err(|e| format!("{e} in {}", h.at))?;
@@ -6101,7 +6107,11 @@ mod tests {
         let c = build_text("http { upstream u { server 127.0.0.1:1 route=a; server 127.0.0.1:2; sticky route $later $arg_r; } server { set $later 1; location / { proxy_pass http://u; } } }").unwrap();
         let up = &c.servers[0].locations[0].level.proxy.as_ref().unwrap().upstream;
         assert_eq!((up.peers[0].route.as_deref(), up.peers[1].route.as_deref(), up.sticky_route.len()), (Some("a"), None, 2));
-        assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky cookie srv_id; } }").unwrap_err(), "\"sticky\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky cookie s; sticky cookie t; } }").unwrap_err(), "\"sticky\" directive is duplicate in t.conf:1");
+        assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky cookie s foo; } }").unwrap_err(), "unknown parameter \"foo\" in t.conf:1");
+        let c = build_text("http { upstream u { server 127.0.0.1:1; sticky cookie srv expires=max; } }").unwrap();
+        assert_eq!(c.upstreams.iter().find(|u| u.name == "u").unwrap().sticky_cookie.as_ref().map(|s| s.name.as_str()), Some("srv"));
+        assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky learn create=$a lookup=$b zone=z:1m; } }").unwrap_err(), "\"sticky\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -7123,8 +7133,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_route_mode_of_sticky_is_implemented() {
-        let (built, notes) = analyzed("http { upstream u { server 127.0.0.1:1 route=a; sticky cookie s; } upstream v { server 127.0.0.1:1 route=a; sticky route $arg_r; } }");
+    fn only_the_route_and_cookie_modes_of_sticky_are_implemented() {
+        let (built, notes) = analyzed("http { upstream u { server 127.0.0.1:1 route=a; sticky learn create=$a lookup=$b zone=z:1m; } upstream v { server 127.0.0.1:1 route=a; sticky route $arg_r; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:1: \"sticky\" directive is not implemented by twinx"]);
     }

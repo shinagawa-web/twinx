@@ -51,13 +51,90 @@ impl Peer {
 pub enum Balance { #[default] RoundRobin, IpHash, LeastConn, Random(bool), Hash(Template), Consistent(Template, Vec<(u32, usize)>) }
 
 #[derive(Debug)]
-pub struct Hashed { addr: Vec<u8>, hash: u64, rehash: u64, tries: u32, pub route: Option<String> }
+pub struct Hashed { addr: Vec<u8>, hash: u64, rehash: u64, tries: u32, hint: Option<String> }
 
 impl Hashed {
     pub fn new(client: IpAddr) -> Hashed {
         let addr = match client { IpAddr::V4(a) => a.octets()[..3].to_vec(), IpAddr::V6(a) => a.octets().to_vec() };
-        Hashed { addr, hash: 89, rehash: 0, tries: 0, route: None }
+        Hashed { addr, hash: 89, rehash: 0, tries: 0, hint: None }
     }
+}
+
+impl Peer {
+    pub fn sticky_id(&self) -> String {
+        use md5::Digest;
+        self.route.clone().unwrap_or_else(|| md5::Md5::digest(self.addr.to_string()).iter().map(|b| format!("{b:02x}")).collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expires { Max, In(i64) }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StickyCookie {
+    pub name: String,
+    pub expires: Option<Expires>,
+    pub domain: Option<Template>,
+    pub path: Option<String>,
+    pub samesite: Option<Template>,
+    pub secure: bool,
+    pub httponly: bool,
+}
+
+impl StickyCookie {
+    pub fn parse(args: &[String]) -> Result<StickyCookie, String> {
+        let mut c = StickyCookie { name: args[0].clone(), expires: None, domain: None, path: None, samesite: None, secure: false, httponly: false };
+        let mut seen: Vec<&str> = Vec::new();
+        for a in &args[1..] {
+            let (key, value) = a.split_once('=').map_or((a.as_str(), None), |(k, v)| (k, Some(v)));
+            let flag = matches!(key, "secure" | "httponly");
+            if !matches!(key, "expires" | "domain" | "path" | "samesite" | "secure" | "httponly") || flag == value.is_some() { return Err(format!("unknown parameter \"{a}\"")) }
+            if seen.contains(&key) { return Err(format!("\"sticky\" directive parameter \"{key}\" is duplicate")) }
+            seen.push(key);
+            let value = value.unwrap_or_default();
+            if value.is_empty() && !flag { return Err(format!("\"sticky\" directive no value for \"{key}\"")) }
+            let invalid = || format!("\"sticky\" directive invalid \"{key}\" parameter value");
+            match key {
+                "expires" if value == "max" => c.expires = Some(Expires::Max),
+                "expires" => c.expires = Some(Expires::In(crate::expires::parse_time(value).filter(|t| *t >= 0).ok_or_else(invalid)?)),
+                "domain" => c.domain = Some(Template::parse(value)?),
+                "path" => c.path = Some(value.to_string()),
+                "samesite" => {
+                    let t = Template::parse(value)?;
+                    if t.fixed().is_some_and(|f| samesite(f).is_none()) { return Err(invalid()) }
+                    c.samesite = Some(t)
+                }
+                "secure" => c.secure = true,
+                _ => c.httponly = true,
+            }
+        }
+        Ok(c)
+    }
+
+    pub fn header(&self, value: &str, render: impl Fn(&Template) -> String, now: i64) -> String {
+        let mut out = format!("{}={value}", self.name);
+        match self.expires {
+            Some(Expires::Max) => out += "; expires=Thu, 31-Dec-37 23:55:55 GMT; max-age=315360000",
+            Some(Expires::In(t)) => out += &format!("; expires={}; max-age={t}", cookie_time(now.saturating_add(t))),
+            None => {}
+        }
+        if let Some(domain) = self.domain.as_ref().map(&render).filter(|d| !d.is_empty()) { out += &format!("; domain={domain}") }
+        if self.httponly { out += "; httponly" }
+        if self.secure { out += "; secure" }
+        if let Some(given) = self.samesite.as_ref().map(&render).filter(|s| !s.is_empty()) { out += &format!("; samesite={}", samesite(&given).unwrap_or("strict")) }
+        if let Some(path) = &self.path { out += &format!("; path={path}") }
+        out
+    }
+}
+
+fn samesite(v: &str) -> Option<&str> {
+    ["strict", "lax", "none"].iter().any(|s| v.eq_ignore_ascii_case(s)).then_some(v)
+}
+
+fn cookie_time(t: i64) -> String {
+    use chrono::Datelike;
+    let t = chrono::DateTime::from_timestamp(t, 0).unwrap_or_default();
+    t.format(if t.year() > 2037 { "%a, %d-%b-%Y %H:%M:%S GMT" } else { "%a, %d-%b-%y %H:%M:%S GMT" }).to_string()
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -191,6 +268,7 @@ async fn watch(upstream: Weak<Upstream>) {
 pub struct Upstream {
     pub name: String,
     pub sticky_route: Vec<Template>,
+    pub sticky_cookie: Option<StickyCookie>,
     pub peers: Vec<Peer>,
     pub keepalive: Option<Keepalive>,
     pub balance: Balance,
@@ -254,7 +332,7 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { name: String::new(), sticky_route: Vec::new(), peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: None, resolved: RwLock::default(), state: Mutex::new(state), zone: None, cache: Mutex::default() }
+        Upstream { name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: None, resolved: RwLock::default(), state: Mutex::new(state), zone: None, cache: Mutex::default() }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Upstream> {
@@ -267,7 +345,7 @@ impl Upstream {
             peers.extend(found.iter().map(|&(addr, weight, backup)| Peer { name: addr.to_string().into(), addr: addr.into(), weight, backup, ..r.peer.clone() }));
         }
         let mut up = Upstream::new(peers);
-        (up.name, up.sticky_route, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.keepalive.clone());
+        (up.name, up.sticky_route, up.sticky_cookie, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.sticky_cookie.clone(), self.keepalive.clone());
         up.balance = match &self.balance {
             Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)))),
             b => b.clone(),
@@ -364,10 +442,19 @@ impl Upstream {
     }
 
     pub fn pick(&self, tried: &mut [bool]) -> Option<usize> {
+        self.pick_stuck(tried, None)
+    }
+
+    fn pick_stuck(&self, tried: &mut [bool], stuck: Option<usize>) -> Option<usize> {
         let mut state = self.lock();
         let single = self.peers.len() == 1;
         let now = now();
         [false, true].into_iter().find_map(|backup| {
+            let stuck = stuck.filter(|&i| self.peers[i].backup == backup && !tried[i] && self.stickable(i, &state[i], now));
+            if let Some(i) = stuck {
+                let weights: i64 = self.peers.iter().filter(|p| p.backup == backup).map(|p| p.weight).sum();
+                if single || state[i].current <= self.peers[i].weight - weights { return self.chosen(i, &mut state, tried, now) }
+            }
             let (mut best, mut total): (Option<(usize, i64)>, i64) = (None, 0);
             for (i, p) in self.peers.iter().enumerate().filter(|(i, p)| p.backup == backup && !p.down && (single || !tried[*i])) {
                 let s = &mut state[i];
@@ -378,7 +465,7 @@ impl Upstream {
                 s.effective += (s.effective < p.weight) as i64;
                 if best.is_none_or(|(_, current)| s.current > current) { best = Some((i, s.current)); }
             }
-            let (b, _) = best?;
+            let b = stuck.or(best.map(|b| b.0))?;
             (state[b].current, state[b].conns) = (state[b].current - total, state[b].conns + 1);
             if now - state[b].checked > self.peers[b].fail_timeout { state[b].checked = now; }
             tried[b] = true;
@@ -386,25 +473,27 @@ impl Upstream {
         })
     }
 
-    pub fn hashed(&self, client: IpAddr, key: impl Fn(&Template) -> String) -> Hashed {
-        let route = self.sticky_route.iter().map(&key).find(|v| !v.is_empty());
+    pub fn hashed(&self, client: IpAddr, headers: &[(String, String)], key: impl Fn(&Template) -> String) -> Hashed {
+        let cookie = self.sticky_cookie.as_ref().and_then(|c| crate::vars::cookie(headers, &c.name));
+        let hint = self.sticky_route.iter().map(&key).find(|v| !v.is_empty()).or(cookie);
         let hashed = match &self.balance {
-            Balance::Hash(k) => Hashed { addr: key(k).into_bytes(), hash: 0, rehash: 0, tries: 0, route: None },
+            Balance::Hash(k) => Hashed { addr: key(k).into_bytes(), hash: 0, rehash: 0, tries: 0, hint: None },
             Balance::Consistent(k, points) => {
                 let addr = key(k).into_bytes();
                 let hash = points.partition_point(|p| p.0 < crc32fast::hash(&addr)) as u64;
-                Hashed { addr, hash, rehash: 0, tries: 0, route: None }
+                Hashed { addr, hash, rehash: 0, tries: 0, hint: None }
             }
             _ => Hashed::new(client),
         };
-        Hashed { route, ..hashed }
+        Hashed { hint, ..hashed }
     }
 
     pub fn choose(&self, tried: &mut [bool], hashed: &mut Hashed) -> Option<usize> {
-        if let Some(route) = hashed.route.take() {
+        if let Some(hint) = hashed.hint.take() {
+            let found = self.peers.iter().position(|p| p.sticky_id() == hint);
+            if matches!(self.balance, Balance::RoundRobin) { return self.pick_stuck(tried, found) }
             let (mut state, now) = (self.lock(), now());
-            let routed = (0..self.peers.len()).find(|&i| self.peers[i].route.as_deref() == Some(&*route) && !tried[i] && self.stickable(i, &state[i], now));
-            if let Some(i) = routed { return self.chosen(i, &mut state, tried, now) }
+            if let Some(i) = found.filter(|&i| !tried[i] && !self.peers[i].backup && self.stickable(i, &state[i], now)) { return self.chosen(i, &mut state, tried, now) }
         }
         match self.balance { Balance::IpHash => self.ip_hash(tried, hashed), Balance::LeastConn => self.least_conn(tried), Balance::RoundRobin => self.pick(tried), Balance::Random(two) => self.random(tried, hashed, two), Balance::Hash(_) | Balance::Consistent(..) => self.hash(tried, hashed) }
     }
@@ -606,7 +695,7 @@ mod tests {
             let mut u = peers(3, 1);
             let key = Template::parse("k").unwrap();
             u.balance = if consistent { Balance::Consistent(key, points(&u)) } else { Balance::Hash(key) };
-            let pick = |u: &Upstream, k: &str, tried: &mut [bool]| { u.choose(tried, &mut u.hashed([127, 0, 0, 1].into(), |_| k.into())) };
+            let pick = |u: &Upstream, k: &str, tried: &mut [bool]| { u.choose(tried, &mut u.hashed([127, 0, 0, 1].into(), &[], |_| k.into())) };
             let first = pick(&u, "a", &mut [false; 3]).unwrap();
             assert!((0..5).all(|_| pick(&u, "a", &mut [false; 3]) == Some(first)));
             let mut tried = [false; 3];
@@ -623,7 +712,7 @@ mod tests {
     fn consistent_hash_moves_only_the_keys_of_a_removed_peer() {
         let up = |n: usize| { let mut u = peers(n, 1); let p = crate::stream_proxy::chash_points(u.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, 1))); u.balance = Balance::Consistent(Template::default(), p); u };
         let (three, two) = (up(3), up(2));
-        let addr = |u: &Upstream, k: usize| { let i = u.choose(&mut vec![false; u.peers.len()], &mut u.hashed([127, 0, 0, 1].into(), |_| k.to_string())).unwrap(); u.peers[i].addr.clone() };
+        let addr = |u: &Upstream, k: usize| { let i = u.choose(&mut vec![false; u.peers.len()], &mut u.hashed([127, 0, 0, 1].into(), &[], |_| k.to_string())).unwrap(); u.peers[i].addr.clone() };
         assert!((0..50).all(|k| { let a = addr(&three, k); a == three.peers[2].addr || a == addr(&two, k) }));
     }
 
@@ -633,7 +722,7 @@ mod tests {
         for (i, p) in u.peers.iter_mut().enumerate() { p.route = Some(i.to_string()) }
         (u.peers[0].down, u.peers[0].drain) = (true, true);
         u.sticky_route = vec![Template::parse("$x").unwrap()];
-        let pick = |u: &Upstream, route: &str| u.choose(&mut [false; 3], &mut u.hashed([127, 0, 0, 1].into(), |_| route.into()));
+        let pick = |u: &Upstream, route: &str| u.choose(&mut [false; 3], &mut u.hashed([127, 0, 0, 1].into(), &[], |_| route.into()));
         assert!((0..6).all(|_| pick(&u, "") != Some(0)));
         assert_eq!([(); 3].map(|_| pick(&u, "0")), [Some(0); 3]);
         assert_eq!(u.tries(), 2);
@@ -646,7 +735,58 @@ mod tests {
     }
 
     fn pick_one(u: &Upstream, route: &str) -> Option<usize> {
-        u.choose(&mut [false], &mut u.hashed([127, 0, 0, 1].into(), |_| route.into()))
+        u.choose(&mut [false], &mut u.hashed([127, 0, 0, 1].into(), &[], |_| route.into()))
+    }
+
+    #[test]
+    fn a_sticky_server_id_is_its_route_or_the_md5_of_its_address() {
+        let mut p = Peer::new(SocketAddr::from(([127, 0, 0, 1], 8081)));
+        assert_eq!(p.sticky_id(), "df2b80dc43705d28db9be6f29fe58da3");
+        p.route = Some("a".into());
+        assert_eq!(p.sticky_id(), "a");
+    }
+
+    #[test]
+    fn a_sticky_peer_in_round_robin_counts_once_in_a_row_against_the_weights() {
+        let mut u = peers(4, 1);
+        for (i, p) in u.peers.iter_mut().enumerate() { p.weight = i as i64 + 1 }
+        let mut u = Arc::new(Upstream::new(u.peers));
+        let first = u.peers[0].sticky_id();
+        let count = |u: &Arc<Upstream>, n| { let mut c = [0; 4]; for _ in 0..n { let i = u.choose(&mut [false; 4], &mut u.hashed([127, 0, 0, 1].into(), &[], |_| String::new())).unwrap(); c[i] += 1; drop(u.held(i)) } c };
+        assert_eq!(count(&u, 100), [10, 20, 30, 40]);
+        let cookie = vec![("Cookie".to_string(), "s=x; sticky=".to_string() + &first)];
+        let mut stuck = u.hashed([127, 0, 0, 1].into(), &cookie, |_| String::new());
+        assert_eq!(stuck.hint, None);
+        Arc::get_mut(&mut u).unwrap().sticky_cookie = Some(StickyCookie::parse(&["sticky".into()]).unwrap());
+        for _ in 0..100 {
+            stuck = u.hashed([127, 0, 0, 1].into(), &cookie, |_| String::new());
+            let i = u.choose(&mut [false; 4], &mut stuck).unwrap();
+            assert_eq!(i, 0);
+            drop(u.held(i));
+        }
+        assert_eq!(count(&u, 100), [9, 20, 30, 41]);
+        let mut gone = u.hashed([127, 0, 0, 1].into(), &cookie, |_| String::new());
+        assert_eq!(u.choose(&mut [true, false, false, false], &mut gone).map(|i| i != 0), Some(true));
+    }
+
+    #[test]
+    fn a_sticky_cookie_is_read_and_written_as_nginx_does() {
+        let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
+        let c = StickyCookie::parse(&["s".into(), "domain=$x".into(), "path=/".into(), "expires=1h 3m".into(), "secure".into(), "httponly".into(), "samesite=$y".into()]).unwrap();
+        let header = |x: &str, y: &str| c.header("id", |t| if t == &Template::parse("$x").unwrap() { x.into() } else { y.into() }, 0);
+        assert_eq!(header("a.b", "LAX"), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; domain=a.b; httponly; secure; samesite=LAX; path=/");
+        assert_eq!(header("", "bogus"), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; httponly; secure; samesite=strict; path=/");
+        assert_eq!(header("", ""), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; httponly; secure; path=/");
+        let max = StickyCookie::parse(&args("s expires=max")).unwrap();
+        assert_eq!(max.header("r1", |_| String::new(), 0), "s=r1; expires=Thu, 31-Dec-37 23:55:55 GMT; max-age=315360000");
+        assert_eq!(cookie_time(4_102_444_800), "Fri, 01-Jan-2100 00:00:00 GMT");
+        let err = |a: &str| StickyCookie::parse(&args(a)).unwrap_err();
+        assert_eq!(err("s foo"), "unknown parameter \"foo\"");
+        assert_eq!(err("s secure=1"), "unknown parameter \"secure=1\"");
+        assert_eq!(err("s expires=-1"), "\"sticky\" directive invalid \"expires\" parameter value");
+        assert_eq!(err("s samesite=bad"), "\"sticky\" directive invalid \"samesite\" parameter value");
+        assert_eq!(err("s domain="), "\"sticky\" directive no value for \"domain\"");
+        assert_eq!(err("s secure secure"), "\"sticky\" directive parameter \"secure\" is duplicate");
     }
 
     #[test]
@@ -654,7 +794,7 @@ mod tests {
         let mut u = peers(3, 1);
         (u.peers[1].route, u.peers[2].route, u.peers[2].max_conns) = (Some("b".into()), Some("c".into()), 1);
         u.sticky_route = vec![Template::parse("$x").unwrap(), Template::parse("$y").unwrap()];
-        let pick = |u: &Upstream, values: [&str; 2], tried: &mut [bool]| u.choose(tried, &mut u.hashed([127, 0, 0, 1].into(), |t| values[(t != &u.sticky_route[0]) as usize].into()));
+        let pick = |u: &Upstream, values: [&str; 2], tried: &mut [bool]| u.choose(tried, &mut u.hashed([127, 0, 0, 1].into(), &[], |t| values[(t != &u.sticky_route[0]) as usize].into()));
         assert_eq!([(); 3].map(|_| pick(&u, ["", "b"], &mut [false; 3])), [Some(1); 3]);
         assert_eq!(pick(&u, ["c", "b"], &mut [false; 3]), Some(2));
         assert_ne!(pick(&u, ["c", ""], &mut [false; 3]), Some(2));
