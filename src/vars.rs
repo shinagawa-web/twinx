@@ -616,7 +616,7 @@ fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String>
 }
 
 /// As in nginx, a pair that starts with the name but has no "=" after it hides the pair that follows.
-fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
+pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
     for (_, line) in headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("cookie")) {
         let (b, mut at) = (line.as_bytes(), 0);
         while at < b.len() {
