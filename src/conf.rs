@@ -202,6 +202,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("hash", UPS, 1, 2, false),
     ("sticky", UPS, 2, usize::MAX, false),
     ("least_conn", UPS, 0, 0, false),
+    ("random", UPS, 0, 2, false),
+    ("zone", UPS, 1, 2, false),
     ("keepalive_requests", UPS, 1, 1, false),
     ("keepalive_time", UPS, 1, 1, false),
     ("keepalive_timeout", UPS, 1, 1, false),
@@ -2786,6 +2788,7 @@ impl Builder<'_> {
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], uwsgi_timeouts: [Duration::from_secs(60); 3], uwsgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], uwsgi_buffer_size: 4 << 10, uwsgi_buffers: (8, 4 << 10), uwsgi_max_temp_file_size: 1 << 30, uwsgi_temp_path: uwsgi_temp, uwsgi_temp_levels: vec![1, 2], uwsgi_buffering: true, uwsgi_request_buffering: true, proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
+        let mut upstream_zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
@@ -2796,7 +2799,7 @@ impl Builder<'_> {
             }
             let peers = block.iter().enumerate().filter(|(_, s)| s.name == "server").map(|(i, s)| {
                 let p = peer(&s.args).map_err(|e| format!("{e} in {}", s.at))?;
-                if p.backup && block[..i].iter().any(|b| b.name == "hash") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
+                if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
                 if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
                 Ok::<_, String>(p)
             });
@@ -2806,8 +2809,25 @@ impl Builder<'_> {
             let mut upstream = Upstream::new(peers);
             upstream.name = d.args[0].clone();
             upstream.keepalive = upstream_keepalive(block)?;
-            let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn"));
-            upstream.balance = match balancing.map(|d| d.name.as_str()) { Some("ip_hash") => Balance::IpHash, Some("least_conn") => Balance::LeastConn, _ => Balance::RoundRobin };
+            let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn" | "random"));
+            upstream.balance = match balancing.map(|d| (d.name.as_str(), d)) { Some(("ip_hash", _)) => Balance::IpHash, Some(("least_conn", _)) => Balance::LeastConn, Some(("random", r)) => Balance::Random(!r.args.is_empty()), _ => Balance::RoundRobin };
+            for r in block.iter().filter(|r| r.name == "random") {
+                if let Some(a) = r.args.first().filter(|a| *a != "two").or_else(|| r.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", r.at)) }
+            }
+            for z in block.iter().filter(|z| z.name == "zone") {
+                let size = match z.args.get(1) {
+                    None => 0,
+                    Some(a) => {
+                        let n = size(a).map_err(|_| format!("invalid zone size \"{a}\" in {}", z.at))?;
+                        if n < 8 * page_size() { return Err(format!("zone \"{}\" is too small in {}", z.args[0], z.at)) }
+                        n
+                    }
+                };
+                let declared = upstream_zones.entry(z.args[0].clone()).or_insert(size);
+                if *declared == 0 { *declared = size }
+                if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{}\" conflicts with already declared size {declared} in {}", z.args[0], z.at)) }
+            }
+            if block.iter().any(|z| z.name == "zone") && !crate::config::analyzing() { upstream.share().map_err(|m| format!("{m} in {}", d.at))? }
             for st in block.iter().filter(|st| st.name == "sticky") {
                 if st.args[0] != "route" { return Err(format!("{} in {}", not_implemented("sticky"), st.at)) }
                 stickies.push((d.args[0].clone(), st));
@@ -5998,6 +6018,16 @@ mod tests {
         assert!(build_text("http { upstream u { server 127.0.0.1:1 backup; server 127.0.0.1:2; hash $uri; } }").is_ok());
         assert_eq!(build_text("http { upstream u { hash $uri; server 127.0.0.1:1; server 127.0.0.1:2 backup; } }").unwrap_err(), "balancing method does not support parameter \"backup\" in t.conf:1");
         assert_eq!(build_text("http { upstream u { hash $uri x; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
+        assert_eq!(up("random; keepalive 1;"), (Balance::Random(false), true));
+        assert_eq!(up("random two least_conn;").0, Balance::Random(true));
+        assert_eq!(up("random two; ip_hash;").0, Balance::IpHash);
+        assert_eq!(build_text("http { upstream u { random three; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"three\" in t.conf:1");
+        assert_eq!(build_text("http { upstream u { random two x; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
+        assert_eq!(build_text("http { upstream u { random; server 127.0.0.1:1; server 127.0.0.1:2 backup; } }").unwrap_err(), "balancing method does not support parameter \"backup\" in t.conf:1");
+        assert_eq!(up("zone z;").0, Balance::RoundRobin);
+        assert_eq!(build_text("http { upstream u { zone z 1k; server 127.0.0.1:1; } }").unwrap_err(), "zone \"z\" is too small in t.conf:1");
+        assert_eq!(build_text("http { upstream u { zone z x; server 127.0.0.1:1; } }").unwrap_err(), "invalid zone size \"x\" in t.conf:1");
+        assert_eq!(build_text("http { upstream u { zone z 1m; server 127.0.0.1:1; } upstream v { zone z 2m; server 127.0.0.1:1; } }").unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:1");
         assert!(build_text("http { upstream u { hash $nope; hash $uri; server 127.0.0.1:1; } }").unwrap_err().starts_with("unknown \"nope\" variable"));
         assert!(build_text("http { upstream u { hash $later; server 127.0.0.1:1; } server { set $later 1; } }").is_ok());
         let c = build_text("http { upstream u { server 127.0.0.1:1 route=a; server 127.0.0.1:2; sticky route $later $arg_r; } server { set $later 1; location / { proxy_pass http://u; } } }").unwrap();
@@ -7044,10 +7074,10 @@ mod tests {
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { debug_connection 127.0.0.1; } http { upstream u { server 127.0.0.1:8081; random; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
+        let (built, notes) = analyzed("events { debug_connection 127.0.0.1; } http { upstream u { server 127.0.0.1:8081; perl d; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        let mut expected = ["debug_connection", "random"].map(|n| format!("t.conf:1: \"{n}\" directive is not implemented by twinx")).to_vec();
-        expected.extend(["t.conf:1: unknown directive \"perl\""; 3].map(String::from));
+        let mut expected = vec!["t.conf:1: \"debug_connection\" directive is not implemented by twinx".to_string()];
+        expected.extend(["t.conf:1: unknown directive \"perl\""; 4].map(String::from));
         assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
