@@ -29,6 +29,7 @@ pub struct Shared {
     pub nodelay: std::sync::atomic::AtomicBool,
     pub rewritten: std::sync::atomic::AtomicBool,
     pub internal: std::sync::atomic::AtomicBool,
+    pub body_read: std::sync::atomic::AtomicBool,
     pub limit_req: std::sync::OnceLock<&'static str>,
     pub limited: std::sync::Mutex<Option<Box<crate::http::Response>>>,
     pub limit_conn: std::sync::OnceLock<&'static str>,
@@ -146,6 +147,12 @@ impl Request {
             body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None, upstream: Vec::new(), captures: Vec::new(),
             shared: Default::default(), ssl,
         }
+    }
+
+    pub fn read_length(&self) -> Option<u64> {
+        let chunked = self.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"));
+        if !chunked || !self.shared.body_read.load(std::sync::atomic::Ordering::Relaxed) { return None }
+        Some(self.body_file.as_ref().map_or(self.body.len() as u64, |f| std::fs::metadata(f).map_or(0, |m| m.len())))
     }
 
     pub fn rewritten(&self) -> bool { self.shared.rewritten.load(std::sync::atomic::Ordering::Relaxed) }
@@ -324,6 +331,7 @@ pub enum Var {
     Args,
     RequestBody,
     RequestBodyFile,
+    ContentLength,
     Connection,
     ConnectionRequests,
     ConnectionTime,
@@ -440,7 +448,7 @@ impl Var {
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
             ("proxy_protocol_addr", Var::ProxyProtocol(false, false)), ("proxy_protocol_port", Var::ProxyProtocol(false, true)), ("proxy_protocol_server_addr", Var::ProxyProtocol(true, false)),
             ("proxy_protocol_server_port", Var::ProxyProtocol(true, true)), ("realip_remote_addr", Var::RealipRemote(false)), ("realip_remote_port", Var::RealipRemote(true)),
-            ("content_length", Var::Http("content-length".into())), ("content_type", Var::Http("content-type".into())),
+            ("content_length", Var::ContentLength), ("content_type", Var::Http("content-type".into())),
         ];
         let prefixed: [(&str, fn(String) -> Var, bool); 9] = [
             ("http_", Var::Http, true), ("sent_http_", Var::SentHttp, true), ("sent_trailer_", Var::SentTrailer, true),
@@ -563,6 +571,7 @@ impl Var {
             Var::Args => r.target.get(r.args_at()? + 1..).filter(|a| !a.is_empty() || r.shared.unparsed.get().is_some())?.to_string(),
             Var::RequestBody => (!r.body.is_empty() && r.body_file.is_none()).then(|| String::from_utf8_lossy(&r.body).into_owned())?,
             Var::RequestBodyFile => r.body_file.as_ref()?.display().to_string(),
+            Var::ContentLength => joined(&r.headers, "content-length", ", ").or_else(|| r.read_length().map(|n| n.to_string()))?,
             Var::Arg(name) => {
                 let args = r.target.get(r.args_at()? + 1..)?.split('&');
                 args.filter_map(|a| a.split_once('=')).find(|(n, _)| n.eq_ignore_ascii_case(name))?.1.to_string()
@@ -811,6 +820,22 @@ pub(crate) mod tests {
         assert_eq!(t.render(&r, &Sent::default()), "[own]");
         r.set_var("http_x_set_test", "set".into());
         assert_eq!(t.render(&r, &Sent::default()), "[set]");
+    }
+
+    #[test]
+    fn content_length_of_a_chunked_body_once_read() {
+        let t = Template::parse("[$content_length]").unwrap();
+        let mut r = request();
+        assert_eq!(t.render(&r, &Sent::default()), "[]");
+        r.headers.push(("Transfer-Encoding".into(), "chunked".into()));
+        assert_eq!(t.render(&r, &Sent::default()), "[]");
+        r.shared.body_read.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(t.render(&r, &Sent::default()), "[2]");
+        r.body.clear();
+        assert_eq!(t.render(&r, &Sent::default()), "[0]");
+        let mut r = request();
+        r.headers.push(("Content-Length".into(), "7".into()));
+        assert_eq!(t.render(&r, &Sent::default()), "[7]");
     }
 
     #[test]

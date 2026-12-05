@@ -462,7 +462,7 @@ fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
         let [Part::Var(v)] = &t.0[..] else { return None };
         let request = matches!(v, Var::Uri | Var::RequestMethod | Var::Args | Var::IsArgs | Var::RequestUri | Var::Host | Var::Arg(_)
             | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_)
-            | Var::Scheme | Var::Https | Var::RemoteAddr)
+            | Var::Scheme | Var::Https | Var::RemoteAddr | Var::ContentLength)
             || matches!(v, Var::Http(h) if h == "content-type" || h == "content-length")
             // A variable set has given a value to, as serving's script sets it.
             || matches!(v, Var::User(_)) && !later(v, r);

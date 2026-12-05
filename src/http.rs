@@ -2136,6 +2136,7 @@ type FastcgiCache<'a> = (Option<&'a Arc<crate::cache::Zone>>, &'a str, Option<&'
 
 async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option<&mut Stream>, (zone, key, stored, revalidate): FastcgiCache<'_>, failed: &RefCell<String>) -> Response {
     let fail = |cause: &str| { *failed.borrow_mut() = cause.to_string(); };
+    body_read(r);
     let own: Vec<(String, Vec<u8>)> = level.fastcgi_param.iter().map(|(n, t, skip)| (n.clone(), crate::vars::bytes(&t.render(r, &Sent::default())), *skip)).filter(|p| !(p.2 && p.1.is_empty())).map(|p| (p.0, p.1)).collect();
     let mut hidden: Vec<&str> = level.fastcgi_param.iter().map(|p| p.0.as_str()).collect();
     if level.fastcgi_cache.is_some() { hidden.extend(CACHE_HIDDEN) }
@@ -3915,7 +3916,12 @@ fn passed(r: &Request) -> String {
     if r.shared.unparsed.get().is_none() { r.target.clone() } else { format!("{}{}", escape_uri(&r.uri), args(r)) }
 }
 
+fn body_read(r: &Request) {
+    if r.shared.unread.lock().unwrap().is_none() { r.shared.body_read.store(true, std::sync::atomic::Ordering::Relaxed) }
+}
+
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
+    body_read(r);
     let (host, uri, ssl) = match upstream_uri(p, r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
     let secured = (ssl != p.ssl).then(|| Proxy { ssl, ..p.clone() });
     let p = secured.as_ref().unwrap_or(p);
