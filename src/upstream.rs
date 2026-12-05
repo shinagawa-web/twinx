@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -193,9 +193,30 @@ pub struct Upstream {
     pub peers: Vec<Peer>,
     pub keepalive: Option<Keepalive>,
     pub balance: Balance,
+    pub resolving: Vec<Resolving>,
+    pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
+    pub memory: Option<&'static crate::shm::Zone>,
+    resolved: RwLock<Option<Arc<Upstream>>>,
     state: Mutex<Vec<State>>,
     zone: Option<Zone>,
     cache: Mutex<Cache>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Resolving {
+    pub peer: Peer,
+    pub host: String,
+    pub port: u16,
+    pub service: Option<String>,
+}
+
+type Found = (SocketAddr, i64, bool);
+
+fn same(a: &[Found], b: &[Found]) -> bool {
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    a.sort();
+    b.sort();
+    a == b
 }
 
 #[derive(Debug)]
@@ -232,11 +253,91 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { name: String::new(), sticky_route: Vec::new(), peers, keepalive: None, balance: Balance::RoundRobin, state: Mutex::new(state), zone: None, cache: Mutex::default() }
+        Upstream { name: String::new(), sticky_route: Vec::new(), peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: None, resolved: RwLock::default(), state: Mutex::new(state), zone: None, cache: Mutex::default() }
+    }
+
+    pub fn now(self: &Arc<Self>) -> Arc<Upstream> {
+        self.resolved.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| self.clone())
+    }
+
+    fn with(&self, resolved: &[Vec<Found>]) -> Upstream {
+        let mut peers = self.peers.clone();
+        for (r, found) in self.resolving.iter().zip(resolved) {
+            peers.extend(found.iter().map(|&(addr, weight, backup)| Peer { name: addr.to_string().into(), addr: addr.into(), weight, backup, ..r.peer.clone() }));
+        }
+        let mut up = Upstream::new(peers);
+        (up.name, up.sticky_route, up.keepalive) = (self.name.clone(), self.sticky_route.clone(), self.keepalive.clone());
+        up.balance = match &self.balance {
+            Balance::Consistent(key, _) => Balance::Consistent(key.clone(), crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)))),
+            b => b.clone(),
+        };
+        up
+    }
+
+    pub async fn keep_resolved(self: Arc<Self>) {
+        let Some((resolver, timeout)) = self.resolver.clone() else { return };
+        let mut known: Vec<Option<Vec<Found>>> = self.resolving.iter().map(|r| self.remembered(r)).collect();
+        if known.iter().any(Option::is_some) { self.publish(&known) }
+        loop {
+            let mut next = Instant::now() + Duration::from_secs(3600);
+            let mut changed = false;
+            for (i, r) in self.resolving.iter().enumerate() {
+                let (found, until) = self.lookup(&resolver, r, timeout).await;
+                if let Some(found) = found.filter(|f| known[i].as_deref().is_none_or(|k| !same(k, f))) {
+                    self.remember(r, &found);
+                    known[i] = Some(found);
+                    changed = true
+                }
+                next = next.min(until);
+            }
+            if changed { self.publish(&known) }
+            tokio::time::sleep_until(next.max(Instant::now() + Duration::from_millis(1)).into()).await;
+        }
+    }
+
+    async fn lookup(&self, resolver: &crate::resolver::Resolver, r: &Resolving, timeout: Duration) -> (Option<Vec<Found>>, Instant) {
+        let Some(name) = &r.service else {
+            let (addrs, until) = resolver.renew(&r.host, timeout).await;
+            return (addrs.map(|a| a.into_iter().map(|ip| (SocketAddr::new(ip, r.port), r.peer.weight, false)).collect()), until)
+        };
+        let (services, until) = resolver.service(name, timeout).await;
+        (services.map(|s| self.served(r, s)), until)
+    }
+
+    fn served(&self, r: &Resolving, services: Vec<crate::resolver::Service>) -> Vec<Found> {
+        let backups = matches!(self.balance, Balance::RoundRobin | Balance::LeastConn);
+        let first = services.iter().map(|s| s.2).min().unwrap_or_default();
+        let weight = |w: u16| if r.peer.weight != 1 { r.peer.weight } else { i64::from(w) };
+        services.into_iter().filter(|s| backups || s.2 == first).map(|(addr, w, priority)| (addr, weight(w), priority != first)).collect()
+    }
+
+    fn publish(&self, known: &[Option<Vec<Found>>]) {
+        let resolved: Vec<Vec<Found>> = known.iter().map(|a| a.clone().unwrap_or_default()).collect();
+        *self.resolved.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(self.with(&resolved)));
+    }
+
+    fn memory_key(&self, r: &Resolving) -> Vec<u8> {
+        format!("{}\0{}\0{}", self.name, r.host, r.service.as_deref().unwrap_or_default()).into_bytes()
+    }
+
+    fn remembered(&self, r: &Resolving) -> Option<Vec<Found>> {
+        let value = String::from_utf8(self.memory?.get(&self.memory_key(r), 0)?).ok()?;
+        value.split_whitespace().map(|e| {
+            let mut parts = e.split(',');
+            let (addr, weight, backup) = (parts.next()?.parse::<SocketAddr>().ok()?, parts.next()?.parse().ok()?, parts.next()? == "1");
+            Some(match r.service { None => (SocketAddr::new(addr.ip(), r.port), r.peer.weight, false), Some(_) => (addr, weight, backup) })
+        }).collect()
+    }
+
+    fn remember(&self, r: &Resolving, found: &[Found]) {
+        let Some(memory) = self.memory else { return };
+        let value = found.iter().map(|(addr, weight, backup)| format!("{addr},{weight},{}", u8::from(*backup))).collect::<Vec<_>>().join(" ");
+        memory.put(&self.memory_key(r), value.as_bytes(), u64::MAX);
     }
 
     pub fn share(&mut self) -> Result<(), String> {
         let state = self.state.get_mut().unwrap();
+        if state.is_empty() { return Ok(()) }
         let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
         // SAFETY: a new zero filled mapping, aligned to a page, with room for the lock and one state per peer, kept for the life of the process.
         unsafe {
@@ -586,6 +687,24 @@ mod tests {
         }
         assert_eq!(u.lock().iter().map(|s| s.conns).collect::<Vec<_>>(), [1, 0]);
         assert_eq!(u.choose(&mut [false; 2], &mut h), Some(1));
+    }
+
+    #[test]
+    fn resolved_names_join_the_static_servers() {
+        let mut u = peers(1, 1);
+        u.balance = Balance::LeastConn;
+        let template = Peer { max_fails: 0, weight: 3, ..Peer::new(SocketAddr::from(([0, 0, 0, 0], 80))) };
+        u.resolving = vec![Resolving { peer: template, host: "example.net".into(), port: 80, service: None }];
+        let u = Arc::new(u);
+        assert!(Arc::ptr_eq(&u.now(), &u));
+        u.publish(&[Some(vec![("127.0.0.5:80".parse().unwrap(), 3, false), ("[::1]:80".parse().unwrap(), 3, true)])]);
+        let now = u.now();
+        assert_eq!(now.peers.iter().map(|p| (&*p.name, p.weight, p.max_fails, p.backup)).collect::<Vec<_>>(), [("127.0.0.1:1000", 1, 1, false), ("127.0.0.5:80", 3, 0, false), ("[::1]:80", 3, 0, true)]);
+        assert!(matches!(now.balance, Balance::LeastConn) && now.resolving.is_empty());
+        u.publish(&[None]);
+        assert_eq!(u.now().peers.len(), 1);
+        let served = u.served(&u.resolving[0], vec![("127.0.0.6:81".parse().unwrap(), 5, 10), ("127.0.0.7:82".parse().unwrap(), 5, 20)]);
+        assert_eq!(served, [("127.0.0.6:81".parse().unwrap(), 3, false), ("127.0.0.7:82".parse().unwrap(), 3, true)]);
     }
 
     #[test]

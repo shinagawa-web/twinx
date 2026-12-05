@@ -195,6 +195,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
     let mut quic = crate::h3::serve(&config);
     quic.extend(crate::stream_udp::serve(&config));
     quic.extend(crate::stream_proxy::resolving(&config));
+    quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).map(|u| tokio::task::spawn_local(u.clone().keep_resolved())));
     Ok(quic.into_iter().chain([tokio::task::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
@@ -2148,7 +2149,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let req = crate::fastcgi::request(&params, body, (level.fastcgi_keep_conn, !streams));
     let tag = level as *const Level as usize;
     let up = match &f.url {
-        None => f.upstream.clone(),
+        None => f.upstream.now(),
         Some(_) => match async { let (host, uri, _) = upstream_uri(f, r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
     };
     let bind = level.fastcgi_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
@@ -2276,7 +2277,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     let Some(key) = set else { error_log(level, r, "the \"$memcached_key\" variable is not set"); return special(500) };
     let key = crate::memcached::escape(&key);
     let req = crate::memcached::request(&key);
-    let (up, tag) = (m.upstream.clone(), level as *const Level as usize);
+    let (up, tag) = (m.upstream.now(), level as *const Level as usize);
     let bind = level.memcached_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
     let limit = level.memcached_next_upstream_tries;
@@ -2487,7 +2488,8 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let url = ep.url.render(from, &Sent::default());
         let named = server.locations.iter().find(|l| matches!(l.kind, Match::Named) && l.path == url);
         if !url.starts_with('/') && named.is_none() {
-            *resp = if url.starts_with('@') { special(500) } else { redirect(ep.status.filter(|s| REDIRECTS.contains(s)).unwrap_or(302), url) };
+            let page = if url.starts_with('@') { special(500) } else { redirect(ep.status.filter(|s| REDIRECTS.contains(s)).unwrap_or(302), url) };
+            *resp = Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), ..page };
             break;
         }
         pages += 1;
@@ -3913,7 +3915,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let secured = (ssl != p.ssl).then(|| Proxy { ssl, ..p.clone() });
     let p = secured.as_ref().unwrap_or(p);
     let (host, mut uri, up) = match &p.url {
-        None => (host, uri, p.upstream.clone()),
+        None => (host, uri, p.upstream.now()),
         Some(_) => match resolved(&host, uri, p, level).await {
             Ok(t) => t,
             Err(status) => return special(status),
@@ -4351,7 +4353,7 @@ pub fn upstream_uri(p: &Proxy, r: &Request, prefix: &str) -> Result<(String, Str
 /// Where the host and URI `upstream_uri` gives for a proxy_pass with variables go.
 async fn resolved(host: &str, uri: String, p: &Proxy, level: &Level) -> Result<(String, String, Arc<Upstream>), u16> {
     if let Some(path) = host.strip_prefix("unix:") { return Ok(("localhost".into(), uri, Arc::new(Upstream::new(vec![Peer::new(Addr::Unix(std::path::Path::new(path).into()))])))) }
-    if let Some(up) = p.groups.get(host) { return Ok((host.to_string(), uri, up.clone())); }
+    if let Some(up) = p.groups.get(host) { return Ok((host.to_string(), uri, up.now())); }
     let (name, port) = crate::conf::host_port(host, if p.ssl { 443 } else { 80 }).ok_or(500u16)?;
     let implicit = p.implicit.lock().unwrap().get(&format!("{}:{port}", name.to_ascii_lowercase())).cloned();
     if let Some(up) = implicit { return Ok((host.to_string(), uri, up)); }
