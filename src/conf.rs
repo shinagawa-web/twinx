@@ -530,6 +530,15 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("secure_link", HSL, 1, 1, false),
     ("secure_link_md5", HSL, 1, 1, false),
     ("secure_link_secret", HSL, 1, 1, false),
+    ("userid", HSL, 1, 1, false),
+    ("userid_service", HSL, 1, 1, false),
+    ("userid_name", HSL, 1, 1, false),
+    ("userid_domain", HSL, 1, 1, false),
+    ("userid_path", HSL, 1, 1, false),
+    ("userid_expires", HSL, 1, 1, false),
+    ("userid_flags", HSL, 1, 3, false),
+    ("userid_p3p", HSL, 1, 1, false),
+    ("userid_mark", HSL, 1, 1, false),
     ("referer_hash_max_size", HSL, 1, 1, false),
     ("referer_hash_bucket_size", HSL, 1, 1, false),
     ("mp4", LOC, 0, 0, false),
@@ -1090,6 +1099,7 @@ pub struct Level {
     pub slice: u64,
     pub referers: Option<std::sync::Arc<crate::referer::Referers>>,
     pub secure_link: Option<Arc<crate::secure_link::SecureLink>>,
+    pub userid: Arc<crate::userid::Userid>,
     pub stub_status: bool,
     pub empty_gif: bool,
     pub mp4: bool,
@@ -3769,6 +3779,7 @@ impl Builder<'_> {
                 "secure_link" => { Template::parse(&d.args[0]).map_err(at)?; secure_link[0] = Some(d) }
                 "secure_link_md5" => { Template::parse(&d.args[0]).map_err(at)?; secure_link[1] = Some(d) }
                 "secure_link_secret" => secure_link[2] = Some(d),
+                "userid" | "userid_service" | "userid_name" | "userid_domain" | "userid_path" | "userid_expires" | "userid_flags" | "userid_p3p" | "userid_mark" => Arc::make_mut(&mut level.userid).directive(&d.name, &d.args).map_err(at)?,
                 "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&d.args).map_err(at)?)),
                 "referer_hash_max_size" | "referer_hash_bucket_size" => { d.args[0].parse::<usize>().map_err(|_| at("invalid number".into()))?; }
                 "mp4" => level.mp4 = true,
@@ -7114,13 +7125,13 @@ mod tests {
 
     #[test]
     fn analysis_knows_the_variables_of_nginx_that_twinx_does_not_provide() {
-        let text = "http {\nlog_format f '$upstream_cache_etag $uid_got';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${upstream_cache_last_modified}.$upstream_cache_etag;\nadd_header Y $uid_got;\n}\n}\n";
+        let text = "http {\nlog_format f '$upstream_cache_etag $grpc_internal_trailers';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${upstream_cache_last_modified}.$upstream_cache_etag;\nadd_header Y $grpc_internal_trailers;\n}\n}\n";
         let (built, notes) = analyzed(text);
         assert!(built.is_ok(), "{built:?}");
         // Each once, where it is first used.
         assert_eq!(notes, [
             "t.conf:2: the value of $upstream_cache_etag is not known: twinx does not provide it",
-            "t.conf:2: the value of $uid_got is not known: twinx does not provide it",
+            "t.conf:2: the value of $grpc_internal_trailers is not known: twinx does not provide it",
             "t.conf:5: the value of $upstream_cache_last_modified is not known: twinx does not provide it",
         ]);
         // An unknown variable still stops the reading, as in nginx.
@@ -7155,14 +7166,14 @@ mod tests {
 
     #[test]
     fn analysis_skips_what_twinx_does_not_implement() {
-        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nuserid_p3p x;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
+        let text = "http {\nperl_set $b 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nimage_filter_buffer x;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\nstream { server { listen 1; } }\n";
         let (built, notes) = analyzed(text);
         let config = built.unwrap();
         assert_eq!(config.servers[0].locations.len(), 2);
         assert_eq!(notes, [
             "t.conf:2: unknown directive \"perl_set\"",
             "t.conf:2: the value of $b (\"perl_set\") is not known",
-            "t.conf:6: \"userid_p3p\" directive is not implemented by twinx",
+            "t.conf:6: \"image_filter_buffer\" directive is not supported by twinx: it needs libgd",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
         // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
@@ -7173,7 +7184,6 @@ mod tests {
         assert_eq!(notes, expected);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
-        assert_eq!(build_text("http { server { location / { userid_p3p x; } } }").unwrap_err(), not_implemented("userid_p3p"));
         assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), not_implemented("debug_connection"));
         assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
         // A name nginx does not have stays unknown.
@@ -7213,8 +7223,6 @@ mod tests {
         }
         // nginx's own checks still come first.
         assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
-        // Others nginx has stay not implemented.
-        assert_eq!(build_text("http { userid_p3p x; }").unwrap_err(), "\"userid_p3p\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -7412,15 +7420,15 @@ mod tests {
         assert_eq!(refused("events { } http { server { location / { limit_except GET { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; userid_p3p x; } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
         // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events { }\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\nuserid_p3p y;\nserver {\nlocation / {\nuserid_p3p x;\n}\n}\n}");
+        let (built, notes) = analyzed("events {\ndebug_connection 127.0.0.1;\n}\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\n}");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:4: \"userid_p3p\" directive is not implemented by twinx", "t.conf:7: \"userid_p3p\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:2: \"debug_connection\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
         let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_socket_keepalive on; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:1: \"proxy_socket_keepalive\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
-        assert_eq!(build_text("userid_p3p x;").unwrap_err(), "\"userid_p3p\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), "\"debug_connection\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]

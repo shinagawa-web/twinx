@@ -1333,6 +1333,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     r.shared.referers.lock().unwrap().clone_from(&level.referers);
     r.shared.browser.lock().unwrap().clone_from(&level.browser);
     r.shared.secure_link.lock().unwrap().clone_from(&level.secure_link);
+    *r.shared.userid.lock().unwrap() = Some(level.userid.clone());
     if crate::vars::files_used() {
         let files = crate::vars::Files {
             root: level.root.clone(), root_vars: level.root_vars.clone(), alias: level.alias.clone(), alias_vars: level.alias_vars.clone(),
@@ -2573,6 +2574,9 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if ["etag", "last-modified"].contains(&name.to_ascii_lowercase().as_str()) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
         if !value.is_empty() { resp.headers.push((name.clone(), value)); }
     }
+    let (cookie, logs) = level.userid.headers(r);
+    logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
+    resp.headers.extend(cookie);
     if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }
     if adding { Box::pin(addition(server, level, r, &mut resp)).await; }
     if including { Box::pin(ssi(server, level, r, &mut resp)).await; }
@@ -3325,6 +3329,7 @@ async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found
     to.shared.referers.lock().unwrap().clone_from(&server.level.referers);
     to.shared.browser.lock().unwrap().clone_from(&server.level.browser);
     to.shared.secure_link.lock().unwrap().clone_from(&server.level.secure_link);
+    *to.shared.userid.lock().unwrap() = Some(server.level.userid.clone());
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
     match ended(to, s.level, "", stop, client).await {

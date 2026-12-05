@@ -39,6 +39,8 @@ pub struct Shared {
     pub secure_link: std::sync::Mutex<Option<std::sync::Arc<crate::secure_link::SecureLink>>>,
     pub secure_link_expires: std::sync::Mutex<Option<Vec<u8>>>,
     pub slice_range: std::sync::Mutex<Option<String>>,
+    pub userid: std::sync::Mutex<Option<std::sync::Arc<crate::userid::Userid>>>,
+    pub userid_ctx: std::sync::Mutex<Option<crate::userid::Ctx>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -360,6 +362,9 @@ pub enum Var {
     Msie,
     SecureLink,
     SecureLinkExpires,
+    UidGot,
+    UidSet,
+    UidReset,
     SliceRange,
     FastcgiScriptName,
     FastcgiPathInfo,
@@ -429,7 +434,7 @@ impl Var {
             ("ssl_client_raw_cert", Var::SslClient("raw_cert")), ("ssl_client_cert", Var::SslClient("cert")), ("ssl_client_escaped_cert", Var::SslClient("escaped_cert")),
             ("document_uri", Var::Uri), ("query_string", Var::Args), ("is_args", Var::IsArgs),
             ("document_root", Var::DocumentRoot), ("fastcgi_script_name", Var::FastcgiScriptName), ("fastcgi_path_info", Var::FastcgiPathInfo), ("realpath_root", Var::RealpathRoot), ("request_filename", Var::RequestFilename),
-            ("request_id", Var::RequestId), ("invalid_referer", Var::InvalidReferer), ("modern_browser", Var::Browser(true)), ("ancient_browser", Var::Browser(false)), ("msie", Var::Msie), ("secure_link", Var::SecureLink), ("secure_link_expires", Var::SecureLinkExpires), ("slice_range", Var::SliceRange), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
+            ("request_id", Var::RequestId), ("invalid_referer", Var::InvalidReferer), ("modern_browser", Var::Browser(true)), ("ancient_browser", Var::Browser(false)), ("msie", Var::Msie), ("secure_link", Var::SecureLink), ("secure_link_expires", Var::SecureLinkExpires), ("uid_got", Var::UidGot), ("uid_set", Var::UidSet), ("slice_range", Var::SliceRange), ("nginx_version", Var::NginxVersion), ("hostname", Var::Hostname), ("request_completion", Var::RequestCompletion), ("gzip_ratio", Var::GzipRatio), ("limit_req_status", Var::LimitReq), ("limit_conn_status", Var::LimitConn),
             ("connections_active", Var::Stat(crate::shm::Stat::Active)), ("connections_reading", Var::Stat(crate::shm::Stat::Reading)),
             ("connections_writing", Var::Stat(crate::shm::Stat::Writing)), ("connections_waiting", Var::Stat(crate::shm::Stat::Waiting)),
             ("tcpinfo_rtt", Var::TcpInfo(0)), ("tcpinfo_rttvar", Var::TcpInfo(1)), ("tcpinfo_snd_cwnd", Var::TcpInfo(2)), ("tcpinfo_rcv_space", Var::TcpInfo(3)),
@@ -446,7 +451,7 @@ impl Var {
         let is_prefixed = found.is_some();
         let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user);
+        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
         // A changeable variable that "set" assigns somewhere has the value "set" gave it, once set.
         let var = var.map(|v| if (kept(&v) || is_prefixed) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -524,6 +529,9 @@ impl Var {
             Var::Msie => if r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("user-agent")).is_some_and(|h| crate::browser::msie(&h.1)) { "1".to_string() } else { String::new() },
             Var::SecureLink => { let link = r.shared.secure_link.lock().unwrap().clone(); return link?.value(r, s) }
             Var::SecureLinkExpires => return r.shared.secure_link_expires.lock().unwrap().clone(),
+            Var::UidGot => { let u = r.shared.userid.lock().unwrap().clone(); return u?.got_value(r).map(String::into_bytes) }
+            Var::UidSet => { let u = r.shared.userid.lock().unwrap().clone(); return u?.set_value(r).map(String::into_bytes) }
+            Var::UidReset => String::new(),
             Var::SliceRange => r.shared.slice_range.lock().unwrap().clone()?,
             Var::IsArgs => (if Var::Args.value(r, s, now).is_some_and(|a| !a.is_empty()) { "?" } else { "" }).to_string(),
             Var::NginxVersion => env!("CARGO_PKG_VERSION").to_string(),
@@ -969,9 +977,9 @@ pub(crate) mod tests {
     fn variables_of_nginx_that_twinx_does_not_provide() {
         let parse = |s: &str| crate::config::analysis(|| (Template::parse(s), take_unprovided())).0;
         // When checking, they are known, each taken once, and have no value.
-        let (t, taken) = parse("$upstream_cache_last_modified $upstream_cache_etag $uid_got $upstream_cache_etag");
+        let (t, taken) = parse("$upstream_cache_last_modified $upstream_cache_etag $grpc_internal_trailers $upstream_cache_etag");
         assert_eq!(t.unwrap().render(&request(), &Sent::default()), "   ");
-        assert_eq!(taken, ["upstream_cache_last_modified", "upstream_cache_etag", "uid_got"]);
+        assert_eq!(taken, ["upstream_cache_last_modified", "upstream_cache_etag", "grpc_internal_trailers"]);
         // Those twinx provides, and nginx's prefixes twinx provides, are not taken.
         let (t, taken) = parse("$uri $sent_http_x_foo $upstream_http_x");
         assert!(t.is_ok() && taken.is_empty(), "{taken:?}");
