@@ -1397,6 +1397,7 @@ pub struct Config {
     pub servers: Vec<Server>,
     pub mail: Vec<Arc<crate::mail::Server>>,
     pub stream: Vec<Arc<crate::stream_proxy::Server>>,
+    pub upstreams: Vec<Arc<Upstream>>,
 }
 
 #[derive(Debug)]
@@ -1514,7 +1515,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), stream_resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -1596,6 +1597,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block)?;
+                config.upstreams = b.upstreams.values().cloned().collect();
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
@@ -2788,24 +2790,29 @@ impl Builder<'_> {
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], uwsgi_timeouts: [Duration::from_secs(60); 3], uwsgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], uwsgi_buffer_size: 4 << 10, uwsgi_buffers: (8, 4 << 10), uwsgi_max_temp_file_size: 1 << 30, uwsgi_temp_path: uwsgi_temp, uwsgi_temp_levels: vec![1, 2], uwsgi_buffering: true, uwsgi_request_buffering: true, proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
-        let mut upstream_zones: HashMap<String, u64> = HashMap::new();
+        let (mut upstream_zones, mut remembering): (HashMap<String, u64>, Vec<(String, String)>) = (HashMap::new(), Vec::new());
+        let http = block;
         for d in block.iter().filter(|d| d.name == "upstream") {
             let block = d.block.as_deref().unwrap_or_default();
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
             block.iter().enumerate().try_for_each(|(i, s)| self.check(s, UPS).and_then(|()| once(&block[..i], s)))?;
-            // Only servers marked "resolve" use them, and twinx refuses that parameter, so they are checked and kept nowhere.
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
                 if s.name == "resolver" { Resolver::parse(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { seconds(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
             }
-            let peers = block.iter().enumerate().filter(|(_, s)| s.name == "server").map(|(i, s)| {
-                let p = peer(&s.args).map_err(|e| format!("{e} in {}", s.at))?;
+            let (mut peers, mut resolving) = (Vec::new(), Vec::new());
+            for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
+                let (found, p) = http_peer(&s.args).map_err(|e| format!("{e} in {}", s.at))?;
                 if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
-                if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
-                Ok::<_, String>(p)
-            });
-            let peers: Vec<Peer> = peers.collect::<Result<_, _>>()?;
-            if peers.is_empty() { return Err(format!("no servers are inside upstream in {}", d.at)); }
-            if peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
+                match found {
+                    Some((host, port, service)) => resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
+                    None => {
+                        if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
+                        peers.push(p)
+                    }
+                }
+            }
+            if peers.is_empty() && resolving.is_empty() { return Err(format!("no servers are inside upstream in {}", d.at)); }
+            if resolving.is_empty() && peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
             let mut upstream = Upstream::new(peers);
             upstream.name = d.args[0].clone();
             upstream.keepalive = upstream_keepalive(block)?;
@@ -2828,6 +2835,16 @@ impl Builder<'_> {
                 if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{}\" conflicts with already declared size {declared} in {}", z.args[0], z.at)) }
             }
             if block.iter().any(|z| z.name == "zone") && !crate::config::analyzing() { upstream.share().map_err(|m| format!("{m} in {}", d.at))? }
+            if let Some((_, at)) = resolving.first() {
+                let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) };
+                let resolver = block.iter().rfind(|r| r.name == "resolver").or_else(|| http.iter().rfind(|r| r.name == "resolver")).filter(|r| r.args != ["off"]);
+                let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
+                let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| seconds(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
+                let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
+                upstream.resolver = Some((Arc::new(Resolver::parse(&resolver.args, &resolver.at).map_err(|m| format!("{m} in {}", resolver.at))?), timeout));
+                upstream.resolving = resolving.into_iter().map(|(r, _)| r).collect();
+                remembering.push((d.args[0].clone(), zone.args[0].clone()));
+            }
             for st in block.iter().filter(|st| st.name == "sticky") {
                 if st.args[0] != "route" { return Err(format!("{} in {}", not_implemented("sticky"), st.at)) }
                 stickies.push((d.args[0].clone(), st));
@@ -2837,6 +2854,11 @@ impl Builder<'_> {
                 hashes.push((d.args[0].clone(), h, balancing.is_some_and(|b| std::ptr::eq(b, h))));
             }
             self.upstreams.insert(d.args[0].clone(), Arc::new(upstream));
+        }
+        if let Some(name) = upstream_zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
+        for (name, zone) in remembering.into_iter().filter(|_| !crate::config::analyzing()) {
+            let memory = crate::shm::zone(&format!("http upstream {zone}"), upstream_zones[&zone]).map_err(|m| format!("{m} for zone \"{zone}\""))?;
+            self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?.memory = Some(memory);
         }
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
         for d in block.iter().filter(|d| ["proxy_cache_path", "fastcgi_cache_path", "scgi_cache_path", "uwsgi_cache_path"].contains(&d.name.as_str())) {
@@ -4227,6 +4249,28 @@ fn peer(args: &[String]) -> Result<Peer, String> {
     }
     let [weight, max_fails, fail_timeout, max_conns] = values.map(|v| v.1);
     Ok(Peer { addr, name: args[0].as_str().into(), route, weight: weight as i64, max_fails, fail_timeout, backup, down, max_conns })
+}
+
+fn http_peer(args: &[String]) -> Result<(Resolving, Peer), String> {
+    let (resolve, service) = (args[1..].iter().any(|a| a == "resolve"), args[1..].iter().find_map(|a| a.strip_prefix("service=")));
+    let rest = || args[1..].iter().filter(|a| *a != "resolve" && !a.starts_with("service="));
+    let host = &args[0];
+    if let Some(service) = service {
+        if service.is_empty() { return Err("service is empty".into()) }
+        if !resolve { return Err(format!("service upstream \"{host}\" requires \"resolve\" parameter")) }
+        if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
+        if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
+        let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
+        let p = peer(&std::iter::once("0.0.0.0:1".to_string()).chain(rest().cloned()).collect::<Vec<_>>())?;
+        return Ok((Some((host.clone(), 0, Some(name))), Peer { name: host.as_str().into(), ..p }))
+    }
+    if resolve && host.parse::<SocketAddr>().is_err() && !host.starts_with("unix:") {
+        let (name, port) = host.rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{host}\""))?;
+        let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{host}\""))?;
+        let p = peer(&std::iter::once(format!("0.0.0.0:{port}")).chain(rest().cloned()).collect::<Vec<_>>())?;
+        return Ok((Some((name.to_string(), port, None)), Peer { name: host.as_str().into(), ..p }))
+    }
+    Ok((None, peer(&std::iter::once(host.clone()).chain(rest().cloned()).collect::<Vec<_>>())?))
 }
 
 fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
@@ -6024,10 +6068,31 @@ mod tests {
         assert_eq!(build_text("http { upstream u { random three; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"three\" in t.conf:1");
         assert_eq!(build_text("http { upstream u { random two x; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
         assert_eq!(build_text("http { upstream u { random; server 127.0.0.1:1; server 127.0.0.1:2 backup; } }").unwrap_err(), "balancing method does not support parameter \"backup\" in t.conf:1");
-        assert_eq!(up("zone z;").0, Balance::RoundRobin);
+        assert_eq!(up("zone z 1m;").0, Balance::RoundRobin);
         assert_eq!(build_text("http { upstream u { zone z 1k; server 127.0.0.1:1; } }").unwrap_err(), "zone \"z\" is too small in t.conf:1");
         assert_eq!(build_text("http { upstream u { zone z x; server 127.0.0.1:1; } }").unwrap_err(), "invalid zone size \"x\" in t.conf:1");
         assert_eq!(build_text("http { upstream u { zone z 1m; server 127.0.0.1:1; } upstream v { zone z 2m; server 127.0.0.1:1; } }").unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:1");
+    }
+
+    #[test]
+    fn servers_resolved_at_run_time() {
+        let up = |text: &str| build_text(text).map(|c| c.upstreams.into_iter().next().unwrap());
+        let u = up("http { resolver 127.0.0.1:5353; upstream u { zone z 1m; server 127.0.0.1:1; server example.net:8080 resolve max_fails=0 weight=2; server example.org service=http resolve; } }").unwrap();
+        assert_eq!(u.peers.iter().map(|p| &*p.name).collect::<Vec<_>>(), ["127.0.0.1:1"]);
+        let found: Vec<_> = u.resolving.iter().map(|r| (r.host.as_str(), r.port, r.service.as_deref(), &*r.peer.name, r.peer.weight, r.peer.max_fails)).collect();
+        assert_eq!(found, [("example.net", 8080, None, "example.net:8080", 2, 0), ("example.org", 0, Some("_http._tcp.example.org"), "example.org", 1, 1)]);
+        assert_eq!(u.resolver.as_ref().unwrap().1, Duration::from_secs(30));
+        let own = up("http { resolver 127.0.0.1:5353; resolver_timeout 5s; upstream u { zone z 1m; server example.net:80 resolve; resolver 127.0.0.1:5354; resolver_timeout 2s; } }").unwrap();
+        assert_eq!(own.resolver.as_ref().unwrap().1, Duration::from_secs(2));
+        assert!(up("http { upstream u { server 127.0.0.1:1 resolve; } }").unwrap().resolving.is_empty());
+        let err = |text: &str| up(text).unwrap_err();
+        assert_eq!(err("http { resolver 127.0.0.1; upstream u { server example.net:80 resolve; } }"), "resolving names at run time requires upstream \"u\" in t.conf:1 to be in shared memory");
+        assert_eq!(err("http { upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
+        assert_eq!(err("http { resolver off; upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
+        assert_eq!(err("http { upstream u { zone z 1m; server example.net resolve; } }"), "no port in upstream \"example.net\" in t.conf:1");
+        assert_eq!(err("http { upstream u { zone z 1m; server example.net service=http; } }"), "service upstream \"example.net\" requires \"resolve\" parameter in t.conf:1");
+        assert_eq!(err("http { upstream u { zone z 1m; server example.net:80 service=http resolve; } }"), "service upstream \"example.net:80\" may not have port in t.conf:1");
+        assert_eq!(err("http { upstream u { zone z; server 127.0.0.1:1; } }"), "zero size shared memory zone \"z\"");
         assert!(build_text("http { upstream u { hash $nope; hash $uri; server 127.0.0.1:1; } }").unwrap_err().starts_with("unknown \"nope\" variable"));
         assert!(build_text("http { upstream u { hash $later; server 127.0.0.1:1; } server { set $later 1; } }").is_ok());
         let c = build_text("http { upstream u { server 127.0.0.1:1 route=a; server 127.0.0.1:2; sticky route $later $arg_r; } server { set $later 1; location / { proxy_pass http://u; } } }").unwrap();
