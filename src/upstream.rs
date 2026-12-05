@@ -2,7 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,7 +47,7 @@ impl Peer {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
-pub enum Balance { #[default] RoundRobin, IpHash, LeastConn, Hash(Template), Consistent(Template, Vec<(u32, usize)>) }
+pub enum Balance { #[default] RoundRobin, IpHash, LeastConn, Random(bool), Hash(Template), Consistent(Template, Vec<(u32, usize)>) }
 
 #[derive(Debug)]
 pub struct Hashed { addr: Vec<u8>, hash: u64, rehash: u64, tries: u32, pub route: Option<String> }
@@ -58,7 +59,7 @@ impl Hashed {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Copy)]
 struct State {
     current: i64,
     effective: i64,
@@ -193,7 +194,35 @@ pub struct Upstream {
     pub keepalive: Option<Keepalive>,
     pub balance: Balance,
     state: Mutex<Vec<State>>,
+    zone: Option<Zone>,
     cache: Mutex<Cache>,
+}
+
+#[derive(Debug)]
+struct Zone(&'static AtomicU32, *mut State);
+
+// SAFETY: the states it points to are read and written only while its lock is held.
+unsafe impl Send for Zone {}
+unsafe impl Sync for Zone {}
+
+struct Locked<'a>(&'a Upstream, MutexGuard<'a, Vec<State>>);
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = Vec<State>;
+    fn deref(&self) -> &Vec<State> { &self.1 }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Vec<State> { &mut self.1 }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        let Some(Zone(lock, states)) = &self.0.zone else { return };
+        // SAFETY: the mapping holds one state per peer and its lock is held.
+        unsafe { std::ptr::copy_nonoverlapping(self.1.as_ptr(), *states, self.1.len()) }
+        lock.store(0, Ordering::Release);
+    }
 }
 
 fn now() -> u64 {
@@ -203,7 +232,29 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { name: String::new(), sticky_route: Vec::new(), peers, keepalive: None, balance: Balance::RoundRobin, state: Mutex::new(state), cache: Mutex::default() }
+        Upstream { name: String::new(), sticky_route: Vec::new(), peers, keepalive: None, balance: Balance::RoundRobin, state: Mutex::new(state), zone: None, cache: Mutex::default() }
+    }
+
+    pub fn share(&mut self) -> Result<(), String> {
+        let state = self.state.get_mut().unwrap();
+        let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
+        // SAFETY: a new zero filled mapping, aligned to a page, with room for the lock and one state per peer, kept for the life of the process.
+        unsafe {
+            let states = p.cast::<u8>().add(8).cast::<State>();
+            std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
+            self.zone = Some(Zone(&*p.cast::<AtomicU32>(), states));
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Locked<'_> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(Zone(lock, states)) = &self.zone {
+            while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
+            // SAFETY: the mapping holds one state per peer and its lock is held.
+            unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), state.len()) }
+        }
+        Locked(self, state)
     }
 
     pub fn tries(&self) -> usize {
@@ -211,7 +262,7 @@ impl Upstream {
     }
 
     pub fn pick(&self, tried: &mut [bool]) -> Option<usize> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let single = self.peers.len() == 1;
         let now = now();
         [false, true].into_iter().find_map(|backup| {
@@ -249,11 +300,11 @@ impl Upstream {
 
     pub fn choose(&self, tried: &mut [bool], hashed: &mut Hashed) -> Option<usize> {
         if let Some(route) = hashed.route.take() {
-            let (mut state, now) = (self.state.lock().unwrap(), now());
+            let (mut state, now) = (self.lock(), now());
             let routed = (0..self.peers.len()).find(|&i| self.peers[i].route.as_deref() == Some(&*route) && !tried[i] && self.usable(i, &state[i], now));
             if let Some(i) = routed { return self.chosen(i, &mut state, tried, now) }
         }
-        match self.balance { Balance::IpHash => self.ip_hash(tried, hashed), Balance::LeastConn => self.least_conn(tried), Balance::RoundRobin => self.pick(tried), Balance::Hash(_) | Balance::Consistent(..) => self.hash(tried, hashed) }
+        match self.balance { Balance::IpHash => self.ip_hash(tried, hashed), Balance::LeastConn => self.least_conn(tried), Balance::RoundRobin => self.pick(tried), Balance::Random(two) => self.random(tried, hashed, two), Balance::Hash(_) | Balance::Consistent(..) => self.hash(tried, hashed) }
     }
 
     fn usable(&self, i: usize, s: &State, now: u64) -> bool {
@@ -271,7 +322,7 @@ impl Upstream {
     fn ip_hash(&self, tried: &mut [bool], h: &mut Hashed) -> Option<usize> {
         let primary: Vec<usize> = (0..self.peers.len()).filter(|i| !self.peers[*i].backup).collect();
         if primary.len() < 2 { return self.pick(tried) } let total = primary.iter().map(|i| self.peers[*i].weight).sum::<i64>() as u64;
-        let (mut state, now) = (self.state.lock().unwrap(), now());
+        let (mut state, now) = (self.lock(), now());
         loop {
             if h.tries > 20 { drop(state); return self.pick(tried) } h.hash = h.addr.iter().fold(h.hash, |hash, b| (hash * 113 + u64::from(*b)) % 6271);
             let mut w = (h.hash % total) as i64;
@@ -284,7 +335,7 @@ impl Upstream {
         let primary: Vec<usize> = (0..self.peers.len()).filter(|i| !self.peers[*i].backup).collect();
         let total = primary.iter().map(|i| self.peers[*i].weight).sum::<i64>() as u64;
         if h.tries > 20 || primary.len() < 2 || h.addr.is_empty() || total == 0 { return self.pick(tried) }
-        let (mut state, now) = (self.state.lock().unwrap(), now());
+        let (mut state, now) = (self.lock(), now());
         loop {
             match &self.balance {
                 Balance::Consistent(_, points) if !points.is_empty() => {
@@ -316,8 +367,30 @@ impl Upstream {
         }
     }
 
+    fn random(&self, tried: &mut [bool], h: &mut Hashed, two: bool) -> Option<usize> {
+        let total = self.peers.iter().map(|p| p.weight).sum::<i64>().max(0) as u64;
+        if h.tries > 20 || total == 0 || (if two { self.peers.len() < 2 } else { self.peers.len() == 1 }) { return self.pick(tried) }
+        let (mut state, now) = (self.lock(), now());
+        let mut prev = None;
+        loop {
+            let mut random = [0u8; 4];
+            let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
+            let mut w = (u64::from(u32::from_le_bytes(random)) % total) as i64;
+            let i = (0..self.peers.len()).find(|&i| { w -= self.peers[i].weight; w < 0 }).unwrap_or(0);
+            if !tried[i] && self.usable(i, &state[i], now) && prev != Some(i) {
+                match prev {
+                    None if two => prev = Some(i),
+                    Some(q) if i128::from(state[i].conns as i64) * i128::from(self.peers[q].weight) > i128::from(state[q].conns as i64) * i128::from(self.peers[i].weight) => return self.chosen(q, &mut state, tried, now),
+                    _ => return self.chosen(i, &mut state, tried, now),
+                }
+            }
+            h.tries += 1;
+            if h.tries > 20 { drop(state); return self.pick(tried) }
+        }
+    }
+
     fn least_conn(&self, tried: &mut [bool]) -> Option<usize> {
-        if self.peers.len() == 1 { return self.pick(tried) } let (mut state, now) = (self.state.lock().unwrap(), now());
+        if self.peers.len() == 1 { return self.pick(tried) } let (mut state, now) = (self.lock(), now());
         [false, true].into_iter().find_map(|backup| {
             let candidates: Vec<usize> = (0..self.peers.len()).filter(|&i| self.peers[i].backup == backup && !tried[i] && self.usable(i, &state[i], now)).collect();
             let load = |i: usize, of: usize| state[i].conns as i64 * self.peers[of].weight;
@@ -340,7 +413,7 @@ impl Upstream {
     }
 
     pub fn done(&self, i: usize, failed: bool) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock();
         let (p, s) = (&self.peers[i], &mut state[i]);
         if !failed {
             if s.accessed < s.checked { s.fails = 0; }
@@ -396,7 +469,7 @@ pub struct Held(Arc<Upstream>, usize);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap()[self.1].conns -= 1;
+        self.0.lock()[self.1].conns -= 1;
     }
 }
 
@@ -479,6 +552,40 @@ mod tests {
         let mut one = peers(1, 1);
         one.balance = Balance::IpHash;
         assert_eq!(one.choose(&mut [false], &mut client([1, 2, 3, 4])), Some(0));
+    }
+
+    #[test]
+    fn random_picks_usable_servers_and_two_takes_the_less_loaded() {
+        let mut h = Hashed::new([127, 0, 0, 1].into());
+        let mut u = peers(3, 1);
+        (u.balance, u.peers[2].down) = (Balance::Random(false), true);
+        let u = Arc::new(u);
+        for _ in 0..50 { let i = u.choose(&mut [false; 3], &mut h).unwrap(); assert!(i < 2); drop(u.held(i)); h.tries = 0 }
+        assert_eq!(u.choose(&mut [true, false, false], &mut h), Some(1));
+        let mut two = peers(2, 1);
+        two.balance = Balance::Random(true);
+        let two = Arc::new(two);
+        let held = two.held(two.choose(&mut [false; 2], &mut h).unwrap());
+        h.tries = 0;
+        for _ in 0..20 { let i = two.choose(&mut [false; 2], &mut h).unwrap(); assert_ne!(i, held.1); drop(two.held(i)); h.tries = 0 }
+        let mut one = peers(1, 1);
+        one.balance = Balance::Random(true);
+        assert_eq!([(); 2].map(|_| one.choose(&mut [false], &mut h)), [Some(0); 2]);
+    }
+
+    #[test]
+    fn a_zone_shares_the_state_of_its_servers_between_processes() {
+        let mut u = peers(2, 1);
+        u.balance = Balance::LeastConn;
+        u.share().unwrap();
+        let u = Arc::new(u);
+        let mut h = Hashed::new([127, 0, 0, 1].into());
+        match unsafe { libc::fork() } {
+            0 => { std::mem::forget(u.held(u.choose(&mut [false; 2], &mut h).unwrap())); unsafe { libc::_exit(0) } }
+            child => { let mut status = 0; unsafe { libc::waitpid(child, &mut status, 0) }; }
+        }
+        assert_eq!(u.lock().iter().map(|s| s.conns).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(u.choose(&mut [false; 2], &mut h), Some(1));
     }
 
     #[test]
