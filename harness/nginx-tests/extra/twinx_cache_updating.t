@@ -25,7 +25,7 @@ use IO::Select;
 use POSIX ();
 use Time::HiRes;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(22);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(24);
 my $d = $t->testdir();
 
 $t->run_daemon(\&http_daemon, port(8081), $d);
