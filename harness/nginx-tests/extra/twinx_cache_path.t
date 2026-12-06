@@ -139,6 +139,10 @@ is(start($t, $port++, 'proxy_cache_path %%TESTDIR%%/c levels=1:2 keys_zone=A:1m 
 is(start($t, $port++, 'proxy_cache_path %%TESTDIR%%/c keys_zone=A:1m; '
 	. 'proxy_cache_use_stale error non_idempotent;'), 'accepted', 'use_stale non_idempotent');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 sub get {

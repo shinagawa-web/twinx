@@ -244,6 +244,10 @@ for my $n (0 .. $#early) {
 		"$what: answer");
 }
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 # how many "buffered to a temporary file" warnings the error log has

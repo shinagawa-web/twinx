@@ -121,6 +121,10 @@ like(part($s, 0.7, qr/ab/), qr/\x0d\x0aab\x0d/, 'small, first part');
 like(part($s, 2, qr/(?!)/), qr/cd/, 'small, second part');
 is(state('/small') =~ /abcd|HIT/ ? 1 : 0, 1, 'small, hit');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 sub get {

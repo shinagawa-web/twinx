@@ -127,6 +127,10 @@ h2('/n?s=404+X&b=none&h=Accept-Ranges:+bytes');
 is(join(' ', map { $h->{$_} } qw/:status x-c/) . " $b", '404 HIT none', '404, hit');
 ok(!exists $h->{'accept-ranges'}, 'accept-ranges of a 404, hit');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 sub get {
