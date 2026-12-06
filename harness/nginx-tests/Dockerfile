@@ -25,6 +25,10 @@ RUN apt-get update -q \
 
 COPY tap.pl /nginx-tests/tap.pl
 
+# Subtests named in Perl's random hash order get a fixed one, for nginx and twinx.
+COPY order.pl /tmp/order.pl
+RUN perl /tmp/order.pl && rm /tmp/order.pl
+
 # twinx's own tests, beside nginx-tests' files: behaviour nginx-tests does not
 # check, written in its style and checked against nginx 1.30.6.
 COPY extra/*.t /nginx-tests/
