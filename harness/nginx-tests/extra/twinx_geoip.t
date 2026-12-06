@@ -160,6 +160,10 @@ is(body(get('127.0.0.1, 127.0.0.3')), $unknown, 'recursive, all trusted');
 is(body(get('10.0.0.1, 127.0.0.1', '127.0.0.2')), $unknown,
 	'recursive, untrusted proxy');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 sub write_conf {

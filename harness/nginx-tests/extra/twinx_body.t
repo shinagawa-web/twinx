@@ -101,6 +101,10 @@ like(http("POST / HTTP/1.0\r\nHost: localhost\r\nContent-Length: +0\r\n\r\n")
 	. http("POST / HTTP/1.0\r\nHost: localhost\r\nContent-Length: 9223372036854775808\r\n\r\nhello"),
 	qr/^HTTP\/1\.1 400 .*HTTP\/1\.1 400 /s, 'Content-Length +0 and past 2^63');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 sub post {

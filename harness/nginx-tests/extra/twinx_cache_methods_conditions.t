@@ -106,6 +106,10 @@ is(asked('GET', '/variable/', "$c\nX-Zone: NAME"), '', 'GET, zone of a variable'
 is(asked('GET', '/off/', $c), $all, 'GET, proxy_cache off');
 is(asked('GET', '/bypass/', $c), '', 'GET, proxy_cache_bypass');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 sub get {

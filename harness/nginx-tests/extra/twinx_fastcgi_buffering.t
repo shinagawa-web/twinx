@@ -194,6 +194,10 @@ for my $n (0 .. $#rows) {
 		if defined $slow;
 }
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 # how many "buffered to a temporary file" warnings the error log has

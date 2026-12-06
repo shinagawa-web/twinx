@@ -204,6 +204,10 @@ for my $n (0 .. $#rows) {
 my @levels = glob($t->testdir() . '/scgi_temp_744/?/??');
 is(scalar @levels, 1, 'scgi_temp_path: the level directories');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 # how many "buffered to a temporary file" warnings the error log has

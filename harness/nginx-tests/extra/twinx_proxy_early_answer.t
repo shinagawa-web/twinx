@@ -124,6 +124,10 @@ is("$r{server} $r{body}", 'open abcdefghij', 'buffering, rest sent, server conne
 %r = ask('/on/', $chunked . "4\r\nabcd\r\n", "2\r\nef\r\n0\r\n\r\n");
 is("$r{server} $r{body}", 'open abcdef', 'buffering, chunked, server connection');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 # The server writes the state file after it has closed the connection.  Wait

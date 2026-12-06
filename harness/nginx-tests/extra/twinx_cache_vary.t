@@ -133,6 +133,10 @@ is(seen('/valid/r4'), ' / ', 'empty etag');
 is(seen('/valid/r5'), ' / If-None-Match: W/"e"', 'weak etag');
 is(seen('/valid/r6'), ' / If-None-Match: "e"', 'two etags, revalidation');
 
+# the subs below hold it, so that its last checks would come too late
+
+undef $t;
+
 ###############################################################################
 
 sub get {
