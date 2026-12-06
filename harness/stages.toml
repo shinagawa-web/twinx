@@ -263,15 +263,15 @@ files = [
 
 # Stage 9: what stage 8 had not passed at the cut at v0.8.0 (2026-12-04),
 # grouped as stage 8 was, plus all HTTP/3 files (the QUIC key update, #880;
-# they stay here until they prove stable) and proxy_h2_keepalive.t (#865: it
-# misses rarely, as the test daemon writes DATA+END_STREAM and GOAWAY apart and
-# a request can slip between them, a window nginx has too; when stage 9 is cut,
-# leave it out of the completed stage or accept the rare miss). h3_bpf.t (needs
-# root) and h3_bpf_upgrade.t (needs TEST_NGINX_UNSAFE) are left out.
+# they stay here until they prove stable). h3_bpf.t (needs root) and
+# h3_bpf_upgrade.t (needs TEST_NGINX_UNSAFE) are left out. Stage 9 was completed
+# at v0.9.0 (2026-12-07), when every file passed on the judge (579 of 579,
+# #1006); proxy_h2_keepalive.t, which was here too (#865), moved to stage 10
+# (#983).
 [stage9]
 files = [
-  # http (39)
-  "proxy_h2_keepalive.t", "request_id.t", "rewrite_set.t", "scgi.t",
+  # http (38)
+  "request_id.t", "rewrite_set.t", "scgi.t",
   "scgi_body.t", "scgi_cache.t", "scgi_extra_data.t", "scgi_gzip.t",
   "scgi_merge_params.t", "scgi_request_buffering.t", "secure_link.t",
   "slice.t", "ssi.t", "ssi_if.t", "sub_filter_buffering.t",
@@ -332,4 +332,13 @@ files = [
   "stream_upstream_resolver.t", "stream_upstream_service.t",
   "stream_upstream_service_reload.t", "stream_upstream_zone.t",
   "stream_upstream_zone_ssl.t", "stream_variables.t",
+]
+
+# Stage 10: only proxy_h2_keepalive.t, held out of the completed stages (#983).
+# It misses rarely on the judge: the test daemon writes DATA+END_STREAM and
+# GOAWAY apart and a request can slip between them, a window nginx has too
+# (#865). The Fixer routines are off until the next stage is decided.
+[stage10]
+files = [
+  "proxy_h2_keepalive.t",
 ]

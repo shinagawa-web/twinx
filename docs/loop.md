@@ -1,6 +1,6 @@
 # One run of the loop
 
-The schedule was paused from 2026-11-26T10:17Z, after the stage 6 files added that day passed (256 of 256 files, #508), resumed on 2026-12-02 for stage 7 (#539), and runs stage 9 from 2026-12-04. A human may also start a run by hand; a run that has started goes ahead.
+The schedule was paused from 2026-11-26T10:17Z, after the stage 6 files added that day passed (256 of 256 files, #508), resumed on 2026-12-02 for stage 7 (#539), ran stage 9 from 2026-12-04 until it was completed on 2026-12-07 (v0.9.0), and is paused until the next stage is decided. A human may also start a run by hand; a run that has started goes ahead.
 
 Scheduled Claude Code sessions run the loop as the Fixer, with model `claude-opus-5-5`, following `docs/fixer.md`. Two routines run at once, each in its own lane (see "A Fixer run"); this is a trial approved on 2026-12-04.
 
