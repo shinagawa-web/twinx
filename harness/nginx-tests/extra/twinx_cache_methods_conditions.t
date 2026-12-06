@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use IO::Select;
 use POSIX ();
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(21);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(23);
 my $d = $t->testdir();
 
 $t->run_daemon(\&http_daemon, port(8081), $d);
