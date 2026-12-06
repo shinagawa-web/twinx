@@ -151,6 +151,7 @@ FLAGS = {
     "MSRV": "MailServer",
     "STREAM": "Stream",
     "SSRV": "StreamServer",
+    "SUPS": "StreamUpstream",
 }
 
 
