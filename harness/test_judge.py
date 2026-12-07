@@ -816,6 +816,35 @@ class Shards(unittest.TestCase):
         self.assertEqual(sorted(f for part in first for f in part), sorted(self.FILES))
         self.assertGreater(sum(1 for part in first if part), 1)
 
+    def test_handed_split_keeps_shards_disjoint_whatever_their_seconds(self):
+        first = {f: float(i) for i, f in enumerate(self.FILES)}
+        second = {f: float(len(self.FILES) - i) for i, f in enumerate(self.FILES)}
+        own = [run_tests.shard_files(self.FILES, 4, seconds)[i]
+               for i, seconds in enumerate((first, second, first, second))]
+        self.assertNotEqual(sorted(f for part in own for f in part), sorted(self.FILES))
+        for planned in (first, second, {}):
+            plan = json.loads(json.dumps(run_tests.plan_split(self.FILES, 4, planned)))
+            parts = [run_tests.handed_shard(self.FILES, i, 4, plan) for i in range(1, 5)]
+            self.assertEqual(sorted(f for part in parts for f in part), sorted(self.FILES))
+            self.assertEqual(parts, run_tests.shard_files(self.FILES, 4, planned))
+
+    def test_handed_split_places_files_it_does_not_know_by_name(self):
+        plan = run_tests.plan_split(self.FILES[:10], 3, {f: 1.0 for f in self.FILES[:5]})
+        files = self.FILES[2:] + ["twinx_new.t"]
+        parts = [run_tests.handed_shard(files, i, 3, plan) for i in range(1, 4)]
+        self.assertEqual(sorted(f for part in parts for f in part), sorted(files))
+        with self.assertRaisesRegex(ValueError, "not 4"):
+            run_tests.handed_shard(files, 1, 4, plan)
+
+    def test_shard_needs_a_handed_split(self):
+        script = str(Path(run_tests.__file__))
+        for args, says in ((["--shard", "1/2"], "--shard needs --split"),
+                           (["--split", "x.json"], "--split needs --shard"),
+                           (["--shard", "1/2", "--split", "/nonexistent/split.json"], "--split:")):
+            run = subprocess.run([sys.executable, script, "--nginx", *args], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn(says, run.stderr)
+
     def test_parse_shard(self):
         self.assertEqual(run_tests.parse_shard("2/4"), (2, 4))
         for bad in ("0/4", "5/4", "x", "1/", "/4"):
