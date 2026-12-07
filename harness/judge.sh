@@ -125,13 +125,35 @@ finish_unit_tests() {
 # succeeds only when cargo build does. The binary main's restored target holds is removed
 # first, so that a build that makes no twinx never leaves main's to be tested. The build's
 # output also goes to $JUDGE_DIR/build.log, for build_errors.
+# The pull request controls the tree, and test, rm and cp on this runner follow symbolic
+# links: a target, profile directory or twinx that is a link fails the build, before the
+# removal and before the copy, so that the runner never removes or copies a file of its
+# own outside the tree as the binary (#1109). No pull request code runs between the check
+# and the copy: cargo_in's container has ended.
 build() {
   local tree=$1 binary=$2
-  rm -f "$binary" "$tree/target/$TWINX_PROFILE/twinx" "$JUDGE_DIR/build.log"
+  rm -f "$binary" "$JUDGE_DIR/build.log"
+  no_link_on "$tree" target "$TWINX_PROFILE" twinx || return 1
+  rm -f "$tree/target/$TWINX_PROFILE/twinx"
   fetch "$tree" || return 1
   cargo_in "$tree" none build --profile "$TWINX_PROFILE" --offline --color never 2>&1 |
     tee "$JUDGE_DIR/build.log" || return 1
+  no_link_on "$tree" target "$TWINX_PROFILE" twinx || return 1
   [ ! -f "$tree/target/$TWINX_PROFILE/twinx" ] || cp "$tree/target/$TWINX_PROFILE/twinx" "$binary"
+}
+
+# Fails, and says so, when a path from the tree at $1 down through the names $2... is a
+# symbolic link at any step; a step that does not exist ends nothing.
+no_link_on() {
+  local path=$1 name
+  shift
+  for name in "$@"; do
+    path=$path/$name
+    if [ -L "$path" ]; then
+      echo "judge: ${path#"$JUDGE_DIR"/} is a symbolic link; the judge does not follow it (#1109)" >&2
+      return 1
+    fi
+  done
 }
 
 # The first error lines of the build log at $1, for the comment (#1120): each "error...:"
@@ -155,9 +177,17 @@ fetch() {
 }
 
 # The checksums of the files that name the dependencies in the tree at $1: Cargo.lock,
-# Cargo.toml and the vendored crates' Cargo.toml.
+# Cargo.toml and the vendored crates' Cargo.toml. sha256sum on this runner would follow a
+# symbolic link out of the tree (#1109): a file reached through one (vendor, a crate's
+# directory or the file itself) is named as a link instead, which matches no checksum.
 manifests() {
-  (cd "$1" && sha256sum Cargo.lock Cargo.toml vendor/*/Cargo.toml 2>/dev/null || true)
+  (cd "$1" && for f in Cargo.lock Cargo.toml vendor/*/Cargo.toml; do
+    if [ -L "$f" ] || { [ "$f" != "${f#vendor/}" ] && { [ -L vendor ] || [ -L "${f%/Cargo.toml}" ]; }; }; then
+      echo "link $f"
+    elif [ -f "$f" ]; then
+      sha256sum "$f"
+    fi
+  done)
 }
 
 fail_merge() {
