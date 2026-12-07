@@ -99,7 +99,19 @@ class Judge(unittest.TestCase):
         self.assertEqual(verdict["judged"], [DONE])
         self.assertEqual(verdict["pending"], [OPEN])
         self.assertEqual(verdict["failing"], [OPEN])
-        self.assertIn("- Judged: 1 files; pending (recorded, not judged): 1", comment)
+        self.assertIn("- 1 of 1 judged files pass", comment)
+        self.assertNotIn("stage", comment.lower())
+
+    def test_comment_layout(self):
+        pr = results({"1 - get": "ok", "2 - head": "ok"})
+        pr["files"][OPEN] = {"tests": {"1 - map": "not ok"}}
+        _, comment = self.judge(pr)
+        self.assertEqual(comment, "## judge: pass\n\n"
+                                  "- 1 of 1 judged files pass\n"
+                                  f"- Pending (recorded, not judged): `{OPEN}`\n"
+                                  f"- Failing: `{OPEN}`\n\n"
+                                  f"main `{'0' * 7}`, pull request head `{'1' * 7}`\n")
+        self.assertNotIn("|", comment)
         self.assertNotIn("stage", comment.lower())
 
     def test_subtest_nginx_fails_is_not_expected(self):
@@ -316,13 +328,7 @@ class Counts(unittest.TestCase):
         self.assertEqual(verdict["total"], {"files": 3, "files_passing": 1, "subtests": 5, "subtests_passing": 3,
                                             "skipped_on_nginx": 2, "files_skipped_whole": 1, "nginx_fails": 4,
                                             "skipped_on_twinx": 3})
-        self.assertIn("| State | Files passing | Subtests passing | Skipped on nginx | Files skipped whole "
-                      "| nginx fails | Skipped on twinx |", comment)
-        self.assertIn("| judged | 1 of 1 | 2 of 2 | 1 | 0 | 2 | 1 |", comment)
-        self.assertIn("| pending | 0 of 1 | 0 of 1 | 0 | 0 | 1 | 1 |", comment)
-        self.assertIn("| other | 0 of 1 | 1 of 2 | 1 | 1 | 1 | 1 |", comment)
-        self.assertIn("| Total | 1 of 3 | 3 of 5 | 2 | 1 | 4 | 3 |", comment)
-        self.assertIn("nginx-tests files passing with this pull request: 1 of 3 (3 of 5 subtests)", comment)
+        self.assertNotIn("| State |", comment)
 
     def test_counts_do_not_change_the_verdict(self):
         nginx = results({"1 - get": "ok", "2 - head": "ok"})
