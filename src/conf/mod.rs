@@ -18,15 +18,17 @@ use stream::{check_stream_variables, named_captures, stream_peer, stream_reads, 
 mod backends;
 use backends::fastcgi_traps;
 mod cache;
-use cache::{cache_path, temp_levels};
+use cache::cache_path;
 mod listen;
 use listen::{listen, listen_addr, listen_name, listen_ports, so_keepalive};
 mod log;
 use log::{log_buffer, log_cache, log_escape, log_level, log_parameters, syslog};
 mod proxy;
-use proxy::{cookie_flags, cookie_rewrite, proxy_pass_slashes};
+use proxy::proxy_pass_slashes;
 mod ssl;
-use ssl::{cert_cache, certified, conf_command_file, conf_commands, ocsp_cache, protocols, protocols_at, server_conf_commands, ssl_to, verify_client};
+use ssl::{cert_cache, certified, conf_command_file, conf_commands, ocsp_cache, protocols, protocols_at, server_conf_commands, verify_client};
+#[cfg(test)]
+use ssl::ssl_to;
 mod upstream;
 use upstream::{http_peer, upstream_keepalive};
 #[cfg(test)]
@@ -1994,6 +1996,37 @@ fn nginx_named(name: &str) -> impl Iterator<Item = &'static crate::nginx_directi
     NGINX_DIRECTIVES.iter().filter(move |d| d.name == name && !NOT_BUILT.contains(&name))
 }
 
+/// What an http level collects across its directives before it sets the fields of `Level`:
+/// the area methods of `Builder` (`ssl_directive`, `proxy_directive`, ...) add to it.
+#[derive(Default)]
+struct Pending {
+    certs: [Option<Vec<PathBuf>>; 2],
+    commands: Option<Vec<(String, String)>>,
+    ticket_keys: Option<Vec<PathBuf>>,
+    proxy_headers: Option<Vec<(String, Template, Written)>>,
+    grpc_headers: Option<Vec<(String, Template, Written)>>,
+    uwsgi_params: Option<Vec<(String, Template, bool)>>,
+    scgi_params: Option<Vec<(String, Template, bool)>>,
+    fastcgi_params: Option<Vec<(String, Template, bool)>>,
+    catch_stderr: Option<Vec<String>>,
+    hidden: Option<Vec<String>>,
+    passed: Option<Vec<String>>,
+    fastcgi_hidden: Option<Vec<String>>,
+    fastcgi_passed: Option<Vec<String>>,
+    grpc_hidden: Option<Vec<String>>,
+    grpc_passed: Option<Vec<String>>,
+    scgi_hidden: Option<Vec<String>>,
+    scgi_passed: Option<Vec<String>>,
+    uwsgi_hidden: Option<Vec<String>>,
+    uwsgi_passed: Option<Vec<String>>,
+    cookies: [Option<Option<Vec<CookieRewrite>>>; 2],
+    flags: Option<Option<Vec<CookieFlags>>>,
+    redirects: Option<Option<Vec<CookieRewrite>>>,
+    own_proxy: bool,
+    own_tls: [bool; 3],
+    own_commands: [bool; 3],
+}
+
 impl Builder<'_> {
     /// One resolver per `resolver` directive, so everything inheriting it shares its cache, as in nginx:
     /// upstreams that resolve the same name with the http level resolver ask once and see the same answer.
@@ -3155,16 +3188,8 @@ impl Builder<'_> {
         let mut errors: Option<Vec<(Arc<crate::log::Log>, usize)>> = None;
         let (mut headers, mut trailers): (Option<Vec<(String, Template, bool, Written)>>, Option<Vec<_>>) = (None, None);
         let mut pages: Option<Vec<ErrorPage>> = None;
-        let mut certs: [Option<Vec<PathBuf>>; 2] = [None, None];
-        let mut commands: Option<Vec<(String, String)>> = None;
-        let mut ticket_keys: Option<Vec<PathBuf>> = None;
-        let mut proxy_headers: Option<Vec<(String, Template, Written)>> = None;
         let mut mirrors: Option<Vec<String>> = None;
         let mut browser: Option<crate::browser::Browser> = None;
-        let mut grpc_headers: Option<Vec<(String, Template, Written)>> = None;
-        let mut uwsgi_params: Option<Vec<(String, Template, bool)>> = None;
-        let mut scgi_params: Option<Vec<(String, Template, bool)>> = None;
-        let (mut fastcgi_params, mut catch_stderr): (Option<Vec<(String, Template, bool)>>, Option<Vec<String>>) = (None, None);
         let mut auth_sets: Option<Vec<Op>> = None;
         let mut subs: Option<Vec<(Template, Template)>> = None;
         let mut disables: Option<Vec<regex::Regex>> = None;
@@ -3173,16 +3198,9 @@ impl Builder<'_> {
         let mut real_from: Option<Vec<crate::geo::Net>> = None;
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
         let mut types: Option<HashMap<String, String>> = None;
-        let (mut hidden, mut passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
-        let (mut fastcgi_hidden, mut fastcgi_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
-        let (mut grpc_hidden, mut grpc_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
-        let (mut scgi_hidden, mut scgi_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
-        let (mut uwsgi_hidden, mut uwsgi_passed): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
-        let mut cookies: [Option<Option<Vec<CookieRewrite>>>; 2] = [None, None];
-        let mut flags: Option<Option<Vec<CookieFlags>>> = None;
-        let (mut redirects, mut own_proxy): (Option<Option<Vec<CookieRewrite>>>, bool) = (None, false);
-        let (mut ifs, mut limit, mut own_tls, mut own_commands) = (Vec::new(), None, [false; 3], [false; 3]);
+        let (mut ifs, mut limit) = (Vec::new(), None);
         let mut secure_link: [Option<&Directive>; 3] = [None; 3];
+        let mut p = Pending::default();
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
@@ -3193,6 +3211,7 @@ impl Builder<'_> {
             }
             let at = |e: String| format!("{e} in {}", d.at);
             let invalid = || at(format!("\"{}\" directive invalid value", d.name));
+            if self.ssl_directive(block, i, d, ctx, level, &mut p)? || self.proxy_directive(block, i, d, ctx, level, &mut p)? || self.backends_directive(block, i, d, ctx, level, &mut p)? || self.cache_directive(block, i, d, ctx, level, &mut p)? { continue; }
             match d.name.as_str() {
                 "return" => level.script.push(ret(&d.args).map(|(code, text)| Op::Return(code, text, d.at.clone())).map_err(at)?),
                 "rewrite" => level.script.push(rewrite(&d.args).map(|rw| Op::Rewrite(Rewrite { written: Written { value: d.args.join(" "), at: d.at.clone() }, ..rw })).map_err(at)?),
@@ -3201,18 +3220,6 @@ impl Builder<'_> {
                 "if" => {
                     ifs.push((level.script.len(), d));
                     level.script.push(condition(&d.args).map(|c| Op::If(c, Vec::new(), Arc::default(), Written { value: d.args.join(" "), at: d.at.clone() })).map_err(at)?);
-                }
-                "proxy_cookie_domain" | "proxy_cookie_path" => {
-                    let (i, rewrite) = (d.name.ends_with("path") as usize, cookie_rewrite(&d.args, d.name.ends_with("domain")).map_err(at)?);
-                    match (&mut cookies[i], rewrite) {
-                        (None, rewrite) => cookies[i] = Some(rewrite.map(|r| vec![r])),
-                        (Some(Some(list)), Some(rewrite)) => list.push(rewrite), _ => return Err(at(format!("\"{}\" directive is duplicate", d.name))),
-                    }
-                }
-                "proxy_cookie_flags" => {
-                    let rule = cookie_flags(&d.args).map_err(at)?;
-                    if rule.is_none() && flags.is_some() || matches!(flags, Some(None)) { return Err(at("\"proxy_cookie_flags\" directive is duplicate".into())); }
-                    flags = Some(rule.map(|rule| flags.take().flatten().unwrap_or_default().into_iter().chain([rule]).collect()));
                 }
                 "root" => {
                     let path = self.path(&d.args[0]);
@@ -3244,7 +3251,6 @@ impl Builder<'_> {
                     let line = Template::parse(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
                     self.formats.insert(d.args[0].clone(), Arc::new(Format { line, escape: escape.unwrap_or(Escape::Default) }));
                 }
-                "open_log_file_cache" => level.log_cache = log_cache(&d.args).map_err(at)?,
                 "access_log" => logs.get_or_insert_default().extend(self.access_log(&d.args, &d.at).map_err(at)?),
                 "add_header" => headers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
                 "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
@@ -3254,90 +3260,12 @@ impl Builder<'_> {
                     level.add_inherit[usize::from(d.name == "add_trailer_inherit")] = value;
                 }
                 "error_page" => pages.get_or_insert_default().push(error_page(&d.args).map_err(at)?),
-                "proxy_pass" => {
-                    let proxy = self.proxy(&d.args[0]).map_err(at)?;
-                    let implicit = !self.upstreams.contains_key(&proxy.host);
-                    if let Some(Addr::Name(name, _)) = proxy.upstream.peers.first().map(|p| &p.addr).filter(|_| implicit) {
-                        crate::config::note(&d.at, format!("host \"{name}\" not resolved"));
-                    }
-                    if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
-                        return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
-                    }
-                    (level.proxy, own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, false, false);
-                    level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
-                }
-                "grpc_pass" => {
-                    let a = &d.args[0];
-                    let url = match (a.strip_prefix("grpc://"), a.strip_prefix("grpcs://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
-                    let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                    if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(Template::parse(a).map_err(at)?), true); }
-                    if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
-                    (level.proxy, own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, true, false, false);
-                }
-                "uwsgi_pass" => {
-                    let a = &d.args[0];
-                    let url = match (a.strip_prefix("uwsgi://"), a.strip_prefix("suwsgi://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
-                    let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                    if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
-                    if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
-                    (level.proxy, own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, true, false);
-                }
-                "scgi_pass" => {
-                    let a = &d.args[0];
-                    let url = format!("http://{a}");
-                    let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                    if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
-                    if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
-                    (level.proxy, own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, false, true);
-                }
-                "scgi_param" => {
-                    if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                    scgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
-                }
-                "scgi_pass_request_headers" => level.scgi_pass_request_headers = flag(d).map_err(at)?,
-                "scgi_pass_request_body" => level.scgi_pass_request_body = flag(d).map_err(at)?,
-                "scgi_buffering" => level.scgi_buffering = flag(d).map_err(at)?,
-                "scgi_request_buffering" => level.scgi_request_buffering = flag(d).map_err(at)?,
-                "scgi_temp_path" => {
-                    level.scgi_temp_path = self.path(&d.args[0]);
-                    level.scgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
-                    self.temp_path(&d.args[0], &level.scgi_temp_levels, Some(&d.at))?;
-                }
-                "uwsgi_param" => {
-                    if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                    uwsgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
-                }
-                "uwsgi_pass_request_headers" => level.uwsgi_pass_request_headers = flag(d).map_err(at)?,
-                "uwsgi_pass_request_body" => level.uwsgi_pass_request_body = flag(d).map_err(at)?,
-                "uwsgi_modifier1" | "uwsgi_modifier2" => level.uwsgi_modifier[usize::from(d.name == "uwsgi_modifier2")] = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
-                "uwsgi_temp_path" => {
-                    level.uwsgi_temp_path = self.path(&d.args[0]);
-                    level.uwsgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
-                    self.temp_path(&d.args[0], &level.uwsgi_temp_levels, Some(&d.at))?;
-                }
-                "uwsgi_buffering" => level.uwsgi_buffering = flag(d).map_err(at)?,
-                "uwsgi_request_buffering" => level.uwsgi_request_buffering = flag(d).map_err(at)?,
                 "limit_except" => {
                     const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "OPTIONS", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "PATCH"];
                     if let Some(m) = d.args.iter().find(|m| !METHODS.contains(&m.as_str())) { return Err(at(format!("invalid method \"{m}\""))); }
                     let get = d.args.iter().any(|m| m == "GET").then(|| "HEAD".to_string());
                     limit = Some((d.args.iter().cloned().chain(get).collect::<Vec<_>>(), d));
                 }
-                "ssl_certificate" | "ssl_certificate_key" => {
-                    let key = d.name == "ssl_certificate_key";
-                    certs[usize::from(key)].get_or_insert_default().push(if key && d.args[0].starts_with("store:") { PathBuf::from(&d.args[0]) } else { self.path(&d.args[0]) });
-                }
-                "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
-                "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),
-                // Of the protocols, twinx's TLS (rustls) has only TLS 1.2 and 1.3. The others are
-                // only checked: the reference nginx (OpenSSL 3.5 at its default security level)
-                // refuses TLS 1.0 and 1.1 even when they are listed, with a protocol_version
-                // alert where twinx closes the connection, and has no SSLv2 or SSLv3; neither
-                // makes a session with them (twinx_conf_refused.t).
-                "ssl_protocols" => level.ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
-                "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
-                "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
-                "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
                 "quic_retry" => level.quic_retry = flag(d).map_err(at)?,
                 "http3" => level.http3 = flag(d).map_err(at)?,
                 "http3_hq" => level.http3_hq = flag(d).map_err(at)?,
@@ -3351,54 +3279,6 @@ impl Builder<'_> {
                     level.quic_host_key = Some(key.into());
                 }
                 "http2" => level.http2 = flag(d).map_err(at)?,
-                "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
-                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.builtin, level.ssl_sessions.zone) = self.session_cache(d)?,
-                "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
-                "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
-                "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
-                "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
-                "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
-                "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
-                "ssl_ocsp_responder" | "ssl_stapling_responder" => {
-                    // nginx reads the URL of "ssl_ocsp_responder" only for a server that does TLS with "ssl_ocsp" on.
-                    let url = Some(d.args[0].clone());
-                    if d.name == "ssl_ocsp_responder" { level.ssl_ocsp_responder = url } else { level.ssl_stapling_responder = url }
-                }
-                "ssl_stapling" => level.ssl_stapling = flag(d).map_err(at)?,
-                "ssl_stapling_verify" => level.ssl_stapling_verify = flag(d).map_err(at)?,
-                "ssl_stapling_file" => level.ssl_stapling_file = Some(self.path(&d.args[0])),
-                "ssl_ocsp_cache" => level.ssl_ocsp_cache = ocsp_cache(&d.args[0]).map_err(at)?,
-                "ssl_trusted_certificate" => level.ssl_trusted_certificate = Some(self.path(&d.args[0])),
-                // Only checked: rustls has no DHE suites, so nginx's DH parameters are never used
-                // with the ECDHE clients both answer; the file must still be there, as nginx reads it.
-                "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
-                "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
-                "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
-                "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
-                "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
-                "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
-                "ssl_certificate_cache" => level.ssl_certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
-                n if ssl_to(n).is_some() => {
-                    let (module, rest) = ssl_to(n).unwrap_or_default();
-                    if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }
-                    let to = match module { 0 => &mut level.proxy_ssl, 1 => &mut level.grpc_ssl, _ => &mut level.uwsgi_ssl };
-                    // As ssl_protocols: each one at a level adds to the earlier ones.
-                    if rest == "protocols" { to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; } else { self.ssl_to(d, rest, to).map_err(at)?; }
-                    own_tls[module] = true;
-                }
-                "proxy_pass_trailers" => level.proxy_pass_trailers = flag(d).map_err(at)?,
-                "proxy_redirect" => {
-                    let rule = if d.args == ["default"] {
-                        let proxy = level.proxy.as_ref().filter(|_| own_proxy).ok_or_else(|| at("\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive".into()))?;
-                        Some(self.default_redirect(proxy).ok_or_else(|| at("\"proxy_redirect default\" cannot be used with \"proxy_pass\" directive with variables".into()))?)
-                    } else {
-                        cookie_rewrite(&d.args, false).map_err(at)?
-                    };
-                    match (&mut redirects, rule) {
-                        (None, rule) => redirects = Some(rule.map(|r| vec![r])),
-                        (Some(Some(list)), Some(rule)) => list.push(rule), _ => return Err(at("\"proxy_redirect\" directive is duplicate".into())),
-                    }
-                }
                 "client_max_body_size" => level.max_body = Some(offset(&d.args[0]).map_err(at)?).filter(|&n| n > 0).unwrap_or(u64::MAX),
                 // connection_pool_size is only checked: it sizes nginx's memory pool of a
                 // connection, which twinx has none of. The number of large_client_header_buffers
@@ -3428,121 +3308,19 @@ impl Builder<'_> {
                 "merge_slashes" => level.merge_slashes = flag(d).map_err(at)?,
                 "chunked_transfer_encoding" => level.chunked = flag(d).map_err(at)?,
                 "client_body_buffer_size" => level.body_buffer = size(&d.args[0]).map_err(at)?,
-                "proxy_buffer_size" => level.proxy_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "proxy_busy_buffers_size" => level.proxy_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-                "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-                "proxy_buffering" => level.proxy_buffering = flag(d).map_err(at)?,
-                "proxy_ignore_client_abort" => level.proxy_ignore_client_abort = flag(d).map_err(at)?,
-                "fastcgi_ignore_client_abort" => level.fastcgi_ignore_client_abort = flag(d).map_err(at)?,
-                "proxy_socket_keepalive" => level.proxy_socket_keepalive = flag(d).map_err(at)?,
-                "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
-                    let zone = match Template::parse(&d.args[0]).map_err(at)? {
-                    t if t.fixed().is_none() => Some(CacheZone::Named(t, Arc::new(self.zones.clone()))),
-                    _ => (d.args[0] != "off").then(|| self.zones.get(&d.args[0]).cloned().map(CacheZone::Fixed).ok_or_else(|| at(format!("\"{}\" zone \"{}\" is unknown", d.name, d.args[0])))).transpose()?,
-                    };
-                    match d.name.as_str() { "proxy_cache" => level.proxy_cache = zone, "scgi_cache" => level.scgi_cache = zone, "uwsgi_cache" => level.uwsgi_cache = zone, _ => level.fastcgi_cache = zone }
-                }
-                "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {
-                    let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
-                    let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
-                    match d.name.as_str() { "proxy_cache_valid" => level.proxy_cache_valid = valid, "scgi_cache_valid" => level.scgi_cache_valid = valid, "uwsgi_cache_valid" => level.uwsgi_cache_valid = valid, _ => level.fastcgi_cache_valid = valid }
-                }
-                "uwsgi_cache_key" => level.uwsgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
-                "scgi_cache_key" => level.scgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
-                "fastcgi_cache_key" => level.fastcgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
-                "proxy_cache_lock" => level.proxy_cache_lock = flag(d).map_err(at)?,
-                "proxy_cache_lock_timeout" => level.proxy_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
-                "proxy_cache_lock_age" => level.proxy_cache_lock_age = millis(&d.args[0]).map_err(at)?,
-                "proxy_cache_min_uses" | "fastcgi_cache_min_uses" | "scgi_cache_min_uses" | "uwsgi_cache_min_uses" => *match d.name.as_str() { "proxy_cache_min_uses" => &mut level.proxy_cache_min_uses, "scgi_cache_min_uses" => &mut level.scgi_cache_min_uses, "uwsgi_cache_min_uses" => &mut level.uwsgi_cache_min_uses, _ => &mut level.fastcgi_cache_min_uses } = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "proxy_cache_max_range_offset" => level.proxy_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
-                "proxy_cache_use_stale" => {
-                    const VALUES: &[&str] = &["error", "timeout", "invalid_header", "updating", "http_500", "http_502", "http_503", "http_504", "http_403", "http_404", "http_429", "non_idempotent", "off"];
-                    if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                    level.proxy_cache_use_stale = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
-                }
-                "proxy_no_cache" | "proxy_cache_bypass" | "fastcgi_no_cache" | "fastcgi_cache_bypass" | "scgi_no_cache" | "scgi_cache_bypass" | "uwsgi_no_cache" | "uwsgi_cache_bypass" => {
-                    let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| Template::parse(a).map_err(|e| format!("{e} in {}", v.at))));
-                    *match d.name.as_str() { "proxy_no_cache" => &mut level.proxy_no_cache, "proxy_cache_bypass" => &mut level.proxy_cache_bypass, "fastcgi_no_cache" => &mut level.fastcgi_no_cache, "scgi_no_cache" => &mut level.scgi_no_cache, "scgi_cache_bypass" => &mut level.scgi_cache_bypass, "uwsgi_no_cache" => &mut level.uwsgi_no_cache, "uwsgi_cache_bypass" => &mut level.uwsgi_cache_bypass, _ => &mut level.fastcgi_cache_bypass } = all.collect::<Result<_, _>>()?;
-                }
-                "proxy_cache_key" => level.proxy_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
-                "proxy_cache_background_update" => level.proxy_cache_background_update = flag(d).map_err(at)?,
-                "proxy_cache_convert_head" => level.proxy_cache_convert_head = flag(d).map_err(at)?,
-                "proxy_cache_methods" | "fastcgi_cache_methods" | "scgi_cache_methods" | "uwsgi_cache_methods" => {
-                    if let Some(a) = d.args.iter().find(|a| !["GET", "HEAD", "POST"].iter().any(|m| m.eq_ignore_ascii_case(a))) { return Err(at(format!("invalid value \"{a}\""))); }
-                    *match d.name.as_str() { "proxy_cache_methods" => &mut level.proxy_cache_post, "scgi_cache_methods" => &mut level.scgi_cache_post, "uwsgi_cache_methods" => &mut level.uwsgi_cache_post, _ => &mut level.fastcgi_cache_post } = d.args.iter().any(|a| a.eq_ignore_ascii_case("POST"));
-                }
-                "proxy_cache_revalidate" => level.proxy_cache_revalidate = flag(d).map_err(at)?,
-                "fastcgi_cache_revalidate" => level.fastcgi_cache_revalidate = flag(d).map_err(at)?,
-                "scgi_cache_revalidate" => level.scgi_cache_revalidate = flag(d).map_err(at)?,
-                "fastcgi_cache_background_update" => level.fastcgi_cache_background_update = flag(d).map_err(at)?,
-                "fastcgi_cache_lock" => level.fastcgi_cache_lock = flag(d).map_err(at)?,
-                "fastcgi_cache_lock_timeout" => level.fastcgi_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
-                "fastcgi_cache_lock_age" => level.fastcgi_cache_lock_age = millis(&d.args[0]).map_err(at)?,
-                "fastcgi_cache_max_range_offset" => level.fastcgi_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
-                "scgi_cache_background_update" => level.scgi_cache_background_update = flag(d).map_err(at)?,
-                "scgi_cache_lock" => level.scgi_cache_lock = flag(d).map_err(at)?,
-                "scgi_cache_lock_timeout" => level.scgi_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
-                "scgi_cache_lock_age" => level.scgi_cache_lock_age = millis(&d.args[0]).map_err(at)?,
-                "scgi_cache_max_range_offset" => level.scgi_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
-                "uwsgi_cache_revalidate" => level.uwsgi_cache_revalidate = flag(d).map_err(at)?,
-                "uwsgi_cache_background_update" => level.uwsgi_cache_background_update = flag(d).map_err(at)?,
-                "uwsgi_cache_lock" => level.uwsgi_cache_lock = flag(d).map_err(at)?,
-                "uwsgi_cache_lock_timeout" => level.uwsgi_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
-                "uwsgi_cache_lock_age" => level.uwsgi_cache_lock_age = millis(&d.args[0]).map_err(at)?,
-                "uwsgi_cache_max_range_offset" => level.uwsgi_cache_max_range_offset = Some(offset(&d.args[0]).map_err(|_| invalid())?),
-                "fastcgi_cache_use_stale" | "scgi_cache_use_stale" | "uwsgi_cache_use_stale" => {
-                    const VALUES: &[&str] = &["error", "timeout", "invalid_header", "updating", "http_500", "http_503", "http_403", "http_404", "http_429", "non_idempotent", "off"];
-                    if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                    *match d.name.as_str() { "scgi_cache_use_stale" => &mut level.scgi_cache_use_stale, "uwsgi_cache_use_stale" => &mut level.uwsgi_cache_use_stale, _ => &mut level.fastcgi_cache_use_stale } = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
-                }
-                "proxy_force_ranges" => level.proxy_force_ranges = flag(d).map_err(at)?,
                 "max_ranges" => level.max_ranges = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
                 "proxy_ignore_headers" | "fastcgi_ignore_headers" | "grpc_ignore_headers" | "scgi_ignore_headers" | "uwsgi_ignore_headers" => {
                     const VALUES: &[&str] = &["x-accel-redirect", "x-accel-expires", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset", "expires", "cache-control", "set-cookie", "vary"];
                     let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| (a, &v.at)));
                     *match d.name.as_str() { "proxy_ignore_headers" => &mut level.proxy_ignore_headers, "fastcgi_ignore_headers" => &mut level.fastcgi_ignore_headers, "scgi_ignore_headers" => &mut level.scgi_ignore_headers, "uwsgi_ignore_headers" => &mut level.uwsgi_ignore_headers, _ => &mut level.grpc_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
                 }
-                "proxy_request_buffering" => level.proxy_request_buffering = flag(d).map_err(at)?,
-                "proxy_http_version" => {
-                    let version = ["1.0", "1.1", "2"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"proxy_http_version\" directive, it must be \"1.0\", \"1.1\" or \"2\"", d.args[0])))?;
-                    (level.proxy_http_11, level.proxy_h2) = (version > 0, version == 2);
-                }
-                "proxy_max_temp_file_size" => level.proxy_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "proxy_temp_path" => {
-                    level.proxy_temp_path = self.path(&d.args[0]);
-                    level.proxy_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
-                    self.temp_path(&d.args[0], &level.proxy_temp_levels, Some(&d.at))?;
-                }
-                "fastcgi_temp_path" => {
-                    level.fastcgi_temp_path = self.path(&d.args[0]);
-                    level.fastcgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
-                    self.temp_path(&d.args[0], &level.fastcgi_temp_levels, Some(&d.at))?;
-                }
-                "proxy_bind" => level.proxy_bind = proxy_bind(&d.args).map_err(at)?,
-                "fastcgi_bind" => level.fastcgi_bind = proxy_bind(&d.args).map_err(at)?,
-                "grpc_bind" => level.grpc_bind = proxy_bind(&d.args).map_err(at)?,
-                "fastcgi_next_upstream_tries" => level.fastcgi_next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "fastcgi_next_upstream_timeout" => level.fastcgi_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
-                "fastcgi_send_timeout" => level.fastcgi_send_timeout = millis(&d.args[0]).map_err(at)?,
-                "fastcgi_connect_timeout" => level.fastcgi_connect_timeout = millis(&d.args[0]).map_err(at)?,
-                "fastcgi_socket_keepalive" => level.fastcgi_socket_keepalive = flag(d).map_err(at)?,
-                "grpc_socket_keepalive" => level.grpc_socket_keepalive = flag(d).map_err(at)?,
                 "fastcgi_send_lowat" | "proxy_send_lowat" => {
                     size(&d.args[0]).map_err(|_| invalid())?;
                     self.obsolete.push(format!("\"{}\" is not supported, ignored in {}", d.name, d.at));
                 }
-                "proxy_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
-                    (Ok(n @ 1..), Ok(size @ 1..)) => level.proxy_buffers = (n as usize, size as usize),
-                    _ => return Err(invalid()),
-                },
                 "client_body_in_file_only" => {
                     let value = ["off", "on", "clean"].iter().position(|v| v.eq_ignore_ascii_case(&d.args[0])).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))?;
                     (level.body_in_file_only, level.body_clean) = (value > 0, value == 2);
-                }
-                "client_body_temp_path" => {
-                    level.body_temp_path = self.path(&d.args[0]);
-                    level.body_temp_levels = temp_levels(&d.args[1..]).ok_or_else(|| at("invalid value".into()))?;
-                    self.temp_path(&d.args[0], &level.body_temp_levels, Some(&d.at))?;
                 }
                 "default_type" => level.default_type = d.args[0].clone(),
                 "types" => {
@@ -3552,93 +3330,9 @@ impl Builder<'_> {
                         types.extend(t.args.iter().map(|ext| (ext.to_ascii_lowercase(), t.name.clone())));
                     }
                 }
-                "grpc_set_header" => grpc_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
-                "grpc_buffer_size" => level.grpc_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "grpc_connect_timeout" | "grpc_read_timeout" | "grpc_send_timeout" => level.grpc_timeouts[["grpc_connect_timeout", "grpc_read_timeout", "grpc_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
-                "proxy_set_header" => proxy_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
                 "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => level.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
-                "proxy_connect_timeout" => level.proxy_connect_timeout = millis(&d.args[0]).map_err(at)?,
-                "proxy_read_timeout" => level.proxy_read_timeout = millis(&d.args[0]).map_err(at)?,
-                "proxy_send_timeout" => level.proxy_send_timeout = millis(&d.args[0]).map_err(at)?,
-                "fastcgi_read_timeout" => level.fastcgi_read_timeout = millis(&d.args[0]).map_err(at)?,
-                "fastcgi_buffer_size" => level.fastcgi_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "fastcgi_busy_buffers_size" => level.fastcgi_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-                "fastcgi_temp_file_write_size" => level.fastcgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-                "fastcgi_max_temp_file_size" => level.fastcgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "fastcgi_limit_rate" => level.fastcgi_limit_rate = size_value(&d.args[0]).map_err(|_| invalid())?,
-                "scgi_buffer_size" => level.scgi_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "scgi_busy_buffers_size" => level.scgi_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-                "scgi_temp_file_write_size" => level.scgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-                "scgi_max_temp_file_size" => level.scgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "scgi_limit_rate" => level.scgi_limit_rate = size_value(&d.args[0]).map_err(|_| invalid())?,
-                "uwsgi_buffer_size" => level.uwsgi_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "uwsgi_busy_buffers_size" => level.uwsgi_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-                "uwsgi_temp_file_write_size" => level.uwsgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-                "uwsgi_max_temp_file_size" => level.uwsgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "uwsgi_limit_rate" => level.uwsgi_limit_rate = size_value(&d.args[0]).map_err(|_| invalid())?,
-                "uwsgi_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
-                    (Ok(n @ 1..), Ok(size @ 1..)) => level.uwsgi_buffers = (n as usize, size as usize),
-                    _ => return Err(invalid()),
-                },
-                "scgi_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
-                    (Ok(n @ 1..), Ok(size @ 1..)) => level.scgi_buffers = (n as usize, size as usize),
-                    _ => return Err(invalid()),
-                },
-                "fastcgi_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
-                    (Ok(n @ 1..), Ok(size @ 1..)) => level.fastcgi_buffers = (n as usize, size as usize),
-                    _ => return Err(invalid()),
-                },
                 "send_timeout" => level.send_timeout = seconds(&d.args[0]).map_err(at)?,
-                "proxy_intercept_errors" => level.proxy_intercept_errors = flag(d).map_err(at)?,
-                "proxy_pass_request_headers" => level.proxy_pass_request_headers = flag(d).map_err(at)?,
-                "proxy_pass_request_body" => level.proxy_pass_request_body = flag(d).map_err(at)?,
-                "fastcgi_pass_request_body" => level.fastcgi_pass_request_body = flag(d).map_err(at)?,
-                "fastcgi_pass_request_headers" => level.fastcgi_pass_request_headers = flag(d).map_err(at)?,
-                "fastcgi_keep_conn" => level.fastcgi_keep_conn = flag(d).map_err(at)?,
-                "fastcgi_request_buffering" => level.fastcgi_request_buffering = flag(d).map_err(at)?,
-                "fastcgi_intercept_errors" => level.fastcgi_intercept_errors = flag(d).map_err(at)?,
-                "fastcgi_next_upstream" => {
-                    const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_503", "http_403", "http_404", "http_429", "non_idempotent", "updating", "off"];
-                    if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                    level.fastcgi_next_upstream = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
-                }
-                "fastcgi_param" => {
-                    if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                    // Analysis finds fastcgi_param among the directives it keeps, as it did when twinx left it out.
-                    if fastcgi_params.is_none() { level.skipped.retain(|s| s.name != "fastcgi_param"); }
-                    fastcgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
-                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
-                    let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
-                    SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
-                    level.skipped.push(kept);
-                    level.skipped_own += 1;
-                }
-                "fastcgi_catch_stderr" => catch_stderr.get_or_insert_default().push(d.args[0].clone()),
-                "fastcgi_split_path_info" | "fastcgi_index" => {
-                    if d.name == "fastcgi_index" {
-                        level.fastcgi_index = Some(d.args[0].clone());
-                    } else {
-                        let re = regex::Regex::new(&d.args[0]).map_err(|e| at(format!("pcre2_compile() failed: {e}")))?;
-                        if re.captures_len() != 3 { return Err(at(format!("pattern \"{}\" must have 2 captures", d.args[0]))); }
-                        level.fastcgi_split_path_info = Some(re);
-                    }
-                    // Analysis finds them among the directives it keeps, as it did when twinx left them out.
-                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
-                    let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
-                    SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
-                    level.skipped.push(kept);
-                    level.skipped_own += 1;
-                }
-                "fastcgi_pass" => {
-                    level.fastcgi = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?));
-                    // Analysis finds fastcgi_pass among the directives it keeps, as it did when twinx left it out.
-                    let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
-                    let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
-                    SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
-                    level.skipped.push(kept);
-                    level.skipped_own += 1;
-                }
                 "disable_symlinks" => {
                     const VALUES: [(&str, u8); 3] = [("off", crate::symlinks::OFF), ("on", crate::symlinks::ON), ("if_not_owner", crate::symlinks::IF_NOT_OWNER)];
                     let mut set = (None, None);
@@ -3653,68 +3347,6 @@ impl Builder<'_> {
                     if mode == crate::symlinks::OFF && set.1.is_some() { return Err(at("\"from=\" cannot be used with \"off\" parameter".into())) }
                     level.disable_symlinks = (mode, set.1);
                 }
-                "memcached_pass" => level.memcached = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?)),
-                "memcached_bind" => level.memcached_bind = proxy_bind(&d.args).map_err(at)?,
-                "memcached_socket_keepalive" => level.memcached_socket_keepalive = flag(d).map_err(at)?,
-                "memcached_buffer_size" => level.memcached_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "memcached_connect_timeout" => level.memcached_timeouts[0] = millis(&d.args[0]).map_err(at)?,
-                "memcached_send_timeout" => level.memcached_timeouts[1] = millis(&d.args[0]).map_err(at)?,
-                "memcached_read_timeout" => level.memcached_timeouts[2] = millis(&d.args[0]).map_err(at)?,
-                "memcached_next_upstream_tries" => level.memcached_next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "memcached_next_upstream_timeout" => level.memcached_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
-                "memcached_gzip_flag" => level.memcached_gzip_flag = d.args[0].parse().map_err(|_| invalid())?,
-                "memcached_next_upstream" => {
-                    const VALUES: &[&str] = &["error", "timeout", "invalid_response", "not_found", "off"];
-                    if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                    level.memcached_next_upstream = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
-                }
-                "proxy_next_upstream" => {
-                    const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_502", "http_503", "http_504", "http_403", "http_404", "http_429", "non_idempotent", "updating", "off"];
-                    if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                    level.proxy_next_upstream = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
-                }
-                "grpc_next_upstream" => {
-                    const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_502", "http_503", "http_504", "http_403", "http_404", "http_429", "non_idempotent", "off"];
-                    if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                    level.grpc_next_upstream.0 = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
-                }
-                "scgi_next_upstream" | "uwsgi_next_upstream" => {
-                    const VALUES: &[&str] = &["error", "timeout", "invalid_header", "http_500", "http_503", "http_403", "http_404", "http_429", "non_idempotent", "off"];
-                    if let Some(a) = d.args.iter().find(|a| !VALUES.contains(&a.as_str())) { return Err(at(format!("invalid value \"{a}\""))); }
-                    (if d.name == "uwsgi_next_upstream" { &mut level.uwsgi_next_upstream } else { &mut level.scgi_next_upstream }).0 = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
-                }
-                "uwsgi_next_upstream_tries" => level.uwsgi_next_upstream.1 = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "uwsgi_next_upstream_timeout" => level.uwsgi_next_upstream.2 = millis(&d.args[0]).map_err(at)?,
-                "uwsgi_bind" => level.uwsgi_bind = proxy_bind(&d.args).map_err(at)?,
-                "uwsgi_socket_keepalive" => level.uwsgi_socket_keepalive = flag(d).map_err(at)?,
-                "uwsgi_connect_timeout" | "uwsgi_read_timeout" | "uwsgi_send_timeout" => level.uwsgi_timeouts[["uwsgi_connect_timeout", "uwsgi_read_timeout", "uwsgi_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
-                "scgi_next_upstream_tries" => level.scgi_next_upstream.1 = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "scgi_next_upstream_timeout" => level.scgi_next_upstream.2 = millis(&d.args[0]).map_err(at)?,
-                "scgi_bind" => level.scgi_bind = proxy_bind(&d.args).map_err(at)?,
-                "scgi_socket_keepalive" => level.scgi_socket_keepalive = flag(d).map_err(at)?,
-                "scgi_connect_timeout" | "scgi_read_timeout" | "scgi_send_timeout" => level.scgi_timeouts[["scgi_connect_timeout", "scgi_read_timeout", "scgi_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
-                "grpc_next_upstream_tries" => level.grpc_next_upstream.1 = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "grpc_next_upstream_timeout" => level.grpc_next_upstream.2 = millis(&d.args[0]).map_err(at)?,
-                "grpc_intercept_errors" => level.grpc_intercept_errors = flag(d).map_err(at)?,
-                "proxy_next_upstream_tries" => level.proxy_next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "proxy_next_upstream_timeout" => level.proxy_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
-                "proxy_hide_header" => hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "proxy_pass_header" => passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "fastcgi_hide_header" => fastcgi_hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "fastcgi_pass_header" => fastcgi_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "grpc_hide_header" => grpc_hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "scgi_hide_header" => scgi_hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "scgi_pass_header" => scgi_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "scgi_intercept_errors" => level.scgi_intercept_errors = flag(d).map_err(at)?,
-                "scgi_force_ranges" => level.scgi_force_ranges = flag(d).map_err(at)?,
-                "scgi_ignore_client_abort" => level.scgi_ignore_client_abort = flag(d).map_err(at)?,
-                "uwsgi_hide_header" => uwsgi_hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "uwsgi_pass_header" => uwsgi_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-                "uwsgi_intercept_errors" => level.uwsgi_intercept_errors = flag(d).map_err(at)?,
-                "uwsgi_force_ranges" => level.uwsgi_force_ranges = flag(d).map_err(at)?,
-                "uwsgi_ignore_client_abort" => level.uwsgi_ignore_client_abort = flag(d).map_err(at)?,
-                "uwsgi_string" => level.uwsgi_string = Some(d.args[0].clone()),
-                "grpc_pass_header" => grpc_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
                 "gzip_static" => level.gzip_static = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"gzip_static\" directive, it must be \"on\", \"off\" or \"always\"", d.args[0])))?.1,
                 "gunzip" => level.gunzip = flag(d).map_err(at)?,
                 "gzip" => level.gzip = flag(d).map_err(at)?,
@@ -3813,32 +3445,6 @@ impl Builder<'_> {
                     a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                     _ => return Err(invalid()),
                 },
-                // nginx's cache keeps a file's descriptor and metadata for open_file_cache_valid
-                // (src/ofc.rs). A location shares the cache of the level it inherits it from.
-                "open_file_cache" => {
-                    let (mut off, mut max, mut inactive) = (false, 0, 60);
-                    for a in &d.args {
-                        let bad = || at(format!("invalid \"open_file_cache\" parameter \"{a}\""));
-                        let digits = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
-                        if let Some(v) = a.strip_prefix("max=") {
-                            max = Some(v).filter(|v| digits(v)).and_then(|v| v.parse::<i64>().ok()).filter(|&n| n > 0).ok_or_else(bad)?;
-                        } else if let Some(v) = a.strip_prefix("inactive=") {
-                            inactive = crate::expires::parse_time(v).filter(|&t| t >= 0).ok_or_else(bad)?;
-                        } else if a == "off" {
-                            off = true;
-                        } else {
-                            return Err(bad());
-                        }
-                    }
-                    level.open_file_cache = if off { None } else {
-                        if max == 0 { return Err(at("\"open_file_cache\" must have the \"max\" parameter".into())); }
-                        Some(Arc::new(crate::ofc::Cache::new(max as usize, inactive as u64)))
-                    };
-                }
-                "open_file_cache_valid" => level.open_file_cache_use.valid = seconds(&d.args[0]).map_err(|_| invalid())?.as_secs(),
-                "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
-                    .ok_or_else(|| at("\"open_file_cache_min_uses\" directive invalid number".into()))? as u64,
-                "open_file_cache_errors" => level.open_file_cache_use.errors = flag(d).map_err(at)?,
                 "sendfile" => level.sendfile = flag(d).map_err(at)?,
                 "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
@@ -3849,9 +3455,7 @@ impl Builder<'_> {
                 "expires" => level.expires = Some(expires(&d.args).map_err(at)?),
                 "limit_rate" => level.limit_rate = size_value(&d.args[0]).map_err(at)?,
                 "limit_rate_after" => level.limit_rate_after = size_value(&d.args[0]).map_err(at)?,
-                "proxy_method" => level.proxy_method = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "early_hints" => level.early_hints = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
-                "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
                 "autoindex" => level.autoindex = flag(d).map_err(at)?,
                 "stub_status" => level.stub_status = true,
                 "empty_gif" => level.empty_gif = true,
@@ -3880,8 +3484,6 @@ impl Builder<'_> {
                 "ssi_min_file_chunk" => { size(&d.args[0]).map_err(|_| invalid())?; }
                 "ssi_ignore_recycled_buffers" => level.ssi_ignore_recycled_buffers = flag(d).map_err(at)?,
                 "subrequest_output_buffer_size" => level.subrequest_output_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "fastcgi_buffering" => level.fastcgi_buffering = flag(d).map_err(at)?,
-                "fastcgi_force_ranges" => level.fastcgi_force_ranges = flag(d).map_err(at)?,
                 "autoindex_format" => level.autoindex_format = crate::autoindex::Format::parse(&d.args[0]).map_err(at)?,
                 "autoindex_exact_size" => level.autoindex_exact_size = flag(d).map_err(at)?,
                 "autoindex_localtime" => level.autoindex_localtime = flag(d).map_err(at)?,
@@ -3917,8 +3519,6 @@ impl Builder<'_> {
                     if a.eq_ignore_ascii_case("off") { return Ok(m); }
                     crate::dav::METHODS.iter().find(|x| x.0.eq_ignore_ascii_case(a)).map(|x| m | x.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
                 })?,
-                "proxy_store" | "fastcgi_store" | "scgi_store" | "uwsgi_store" => *match d.name.as_str() { "proxy_store" => &mut level.proxy_store, "scgi_store" => &mut level.scgi_store, "uwsgi_store" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store } = match d.args[0].as_str() { "off" => None, "on" => Some(None), a => Some(Some(Template::parse(a).map_err(at)?)) },
-                "proxy_store_access" | "fastcgi_store_access" | "scgi_store_access" | "uwsgi_store_access" => *match d.name.as_str() { "proxy_store_access" => &mut level.proxy_store_access, "scgi_store_access" => &mut level.scgi_store_access, "uwsgi_store_access" => &mut level.uwsgi_store_access, _ => &mut level.fastcgi_store_access } = crate::dav::access(&d.args).map_err(at)?,
                 "dav_access" => level.dav_access = crate::dav::access(&d.args).map_err(at)?,
                 "create_full_put_path" => level.create_full_put_path = flag(d).map_err(at)?,
                 "min_delete_depth" => level.min_delete_depth = d.args[0].parse().map_err(|_| at(format!("invalid number \"{}\"", d.args[0])))?,
@@ -3951,11 +3551,11 @@ impl Builder<'_> {
                 "client_header_timeout" => level.client_header_timeout = seconds(&d.args[0]).map_err(at)?,
                 "client_body_timeout" => level.client_body_timeout = seconds(&d.args[0]).map_err(at)?,
                 "auth_basic_user_file" => level.auth_basic_user_file = Some((Template::parse(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
-                "proxy_limit_rate" => level.proxy_limit_rate = size_value(&d.args[0]).map_err(at)?,
                 "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
                 _ => {}
             }
         }
+        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, .. } = p;
         if let Some(logs) = logs { level.access_log = logs; }
         if let Some(errors) = errors { level.error_log = errors; }
         level.add_header = inherited(level.add_inherit[0], std::mem::take(&mut level.add_header), headers);
