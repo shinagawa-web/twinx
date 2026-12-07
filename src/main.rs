@@ -257,7 +257,7 @@ fn run(a: &Args) -> Result<(), String> {
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
             // SAFETY: a plain system call on the process ids of the workers.
-            workers.iter().for_each(|&w| unsafe { libc::kill(w, SIGUSR1); });
+            workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGUSR1); });
             continue
         }
         if sig == SIGUSR2 {
@@ -280,8 +280,8 @@ fn run(a: &Args) -> Result<(), String> {
                 // nginx's cache manager goes with the workers.
                 managing = None;
                 // SAFETY: a plain system call on the process ids of the workers.
-                workers.iter().for_each(|&w| unsafe { libc::kill(w, SIGQUIT); });
-                old.append(&mut workers);
+                workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
+                old.extend(workers.drain(..).map(|(w, _)| w));
             }
             continue
         }
@@ -300,10 +300,10 @@ fn run(a: &Args) -> Result<(), String> {
         (config, listeners) = (new, open);
         managing = manager_start(&config);
         // SAFETY: a plain system call on the process ids of the workers being replaced.
-        replaced.iter().for_each(|&w| unsafe { libc::kill(w, SIGQUIT); });
-        old.extend(replaced);
+        replaced.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
+        old.extend(replaced.into_iter().map(|(w, _)| w));
     };
-    stop(&config, &[workers, old].concat(), sig);
+    stop(&config, &workers.into_iter().map(|(w, _)| w).chain(old).collect::<Vec<_>>(), sig);
     if up.new_binary > 0 {
         // The new binary runs on with the sockets and the pid file; the old master's goes.
         let _ = std::fs::remove_file(upgrade::oldbin(&pid));
@@ -337,24 +337,27 @@ fn daemon() -> Result<(), String> {
     Ok(())
 }
 
-fn spawn(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<Vec<pid_t>, String> {
+/// Starts the workers, each with its number next to its pid: a worker that dies is started again
+/// under the same number, whatever happened to the others (nginx's ngx_processes[i].data).
+fn spawn(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<Vec<(pid_t, usize)>, String> {
     log(&config.notice_logs, "notice", "start worker processes");
     let mut started = Vec::new();
-    for _ in 0..config.workers {
-        let w = start(config, listeners, set).inspect_err(|_| stop(config, &started, SIGTERM))?;
+    for n in 0..config.workers {
+        let w = start(config, listeners, set, n).inspect_err(|_| stop(config, &started, SIGTERM))?;
         started.push(w);
     }
-    Ok(started)
+    Ok(started.into_iter().zip(0..).collect())
 }
 
-fn start(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<pid_t, String> {
+/// Starts worker `n` (counted from 0), the number its CPUs go by.
+fn start(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, n: usize) -> Result<pid_t, String> {
     let mut gate = [-1; 2];
     // SAFETY: pipe() only writes the two descriptors it is given a place for.
     if unsafe { libc::pipe(gate.as_mut_ptr()) } == -1 { gate = [-1; 2] }
     // SAFETY: the master has no other threads, so the child starts in a consistent state.
     let child = unsafe { libc::fork() };
     if child == 0 { wait_for_master(gate) }
-    let w = forked(child, config, listeners, set);
+    let w = forked(child, config, listeners, set, n);
     if let Ok(w) = &w { log(&config.notice_logs, "notice", &format!("start worker process {w}")) }
     // SAFETY: both descriptors are this process's own and are not used again.
     gate.iter().filter(|&&fd| fd >= 0).for_each(|&fd| unsafe { libc::close(fd); });
@@ -373,7 +376,7 @@ fn wait_for_master([read, write]: [i32; 2]) {
     }
 }
 
-fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<pid_t>, old: &mut Vec<pid_t>, up: &mut Upgrade) {
+fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, old: &mut Vec<pid_t>, up: &mut Upgrade) {
     let mut status = 0;
     // SAFETY: waitpid() only writes the status it is given a place for.
     while let pid @ 1.. = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
@@ -384,14 +387,14 @@ fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set
         }
         exited(config, "worker process", pid, status);
         old.retain(|&w| w != pid);
-        let Some(slot) = workers.iter().position(|&w| w == pid) else { continue };
+        let Some(slot) = workers.iter().position(|&(w, _)| w == pid) else { continue };
         if libc::WEXITSTATUS(status) == 2 {
             alert(config, &format!("worker process {pid} exited with fatal code 2 and cannot be respawned"));
             workers.remove(slot);
             continue
         }
-        match start(config, listeners, set) {
-            Ok(w) => workers[slot] = w,
+        match start(config, listeners, set, workers[slot].1) {
+            Ok(w) => workers[slot].0 = w,
             Err(e) => { alert(config, &e); alert(config, "could not respawn worker process"); workers.remove(slot); }
         }
     }
@@ -399,7 +402,7 @@ fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set
 
 /// The new binary is gone: the old master takes its pid file back and, if it let its workers go,
 /// starts them again (ngx_reap_children).
-fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<pid_t>, up: &mut Upgrade) {
+fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, up: &mut Upgrade) {
     let old = upgrade::oldbin(&config.pid);
     if let Err(e) = std::fs::rename(&old, &config.pid) {
         let binary = std::env::args().next().unwrap_or_default();
@@ -452,12 +455,12 @@ fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
 
 /// Not inlined, so that each process counts what it runs here in its own coverage profile.
 #[inline(never)]
-fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<pid_t, String> {
-    if child == 0 { worker(config, listeners, set) }
+fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, n: usize) -> Result<pid_t, String> {
+    if child == 0 { worker(config, listeners, set, n) }
     (child > 0).then_some(child).ok_or_else(|| format!("fork() failed ({})", std::io::Error::last_os_error()))
 }
 
-fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> ! {
+fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, n: usize) -> ! {
     set_environment(config);
     let limit = config.rlimit_nofile.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
     // SAFETY: setrlimit() only reads the structure it is given.
@@ -472,6 +475,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         alert(config, &format!("setpriority({}) failed {}", config.priority, http::os_error(&std::io::Error::last_os_error())));
     }
     if let Some(u) = &config.user { switch_user(config, u) }
+    if let Some(cpus) = config.worker_cpus(n) { set_affinity(config, &cpus) }
     if let Some((dir, Err(e))) = config.working_directory.as_ref().map(|d| (d, std::env::set_current_dir(d))) {
         let reason = e.to_string().split(" (os error").next().unwrap_or_default().to_string();
         alert(config, &format!("chdir(\"{}\") failed ({}: {reason})", dir.display(), e.raw_os_error().unwrap_or(0)));
@@ -479,6 +483,22 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
     }
     serve(config, listeners, set);
     std::process::exit(0)
+}
+
+/// Binds this worker to `cpus`, as ngx_setaffinity: a notice for each CPU, then
+/// sched_setaffinity(), whose failure (an empty mask, or no such CPU online) is an alert.
+fn set_affinity(config: &conf::Config, cpus: &[usize]) {
+    // SAFETY: an all-zero cpu_set_t is the empty set CPU_ZERO makes.
+    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for &c in cpus {
+        log(&config.notice_logs, "notice", &format!("sched_setaffinity(): using cpu #{c}"));
+        // SAFETY: CPU_SET only writes the bit for a CPU below CPU_SETSIZE (1024), as the masks are.
+        unsafe { libc::CPU_SET(c, &mut mask) };
+    }
+    // SAFETY: sched_setaffinity() only reads the set it is given, for this process.
+    if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mask) } == -1 {
+        alert(config, &format!("sched_setaffinity() failed {}", http::os_error(&std::io::Error::last_os_error())));
+    }
 }
 
 /// What a worker (or the single process of "master_process off") runs with, as nginx's

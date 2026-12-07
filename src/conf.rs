@@ -1083,6 +1083,9 @@ pub struct Level {
     pub gunzip: bool,
     pub gzip_vary: bool,
     pub gzip_min_length: u64,
+    /// postpone_gzipping in bytes, 0 by default.
+    pub postpone_gzipping: usize,
+    pub gzip_no_buffer: bool,
     /// 0 is nginx's default, 1.
     pub gzip_comp_level: u32,
     /// log2 of gzip_window and gzip_hash's memory level; 0 is nginx's default, 15 and 8.
@@ -1105,6 +1108,7 @@ pub struct Level {
     pub send_timeout: Duration,
     pub sendfile: bool,
     pub sendfile_max_chunk: u64,
+    pub postpone_output: u64,
     pub open_file_cache: Option<Arc<crate::ofc::Cache>>,
     pub open_file_cache_use: crate::ofc::Use,
     pub tcp_nopush: bool,
@@ -1423,6 +1427,8 @@ pub struct Config {
     pub rlimit_nofile: Option<u64>,
     pub rlimit_core: Option<u64>,
     pub priority: i32,
+    /// worker_cpu_affinity: "auto", and the masks as the CPU numbers each one sets.
+    pub cpu_affinity: Option<(bool, Vec<Vec<usize>>)>,
     pub master_process: bool,
     pub shutdown_timeout: Option<Duration>,
     pub timer_resolution: Duration,
@@ -1593,7 +1599,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -1636,8 +1642,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             // SAFETY: sysconf() only reads a system value.
             "worker_processes" if d.args[0] == "auto" => config.workers = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize,
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
-            // Only checked: it binds workers to CPUs, which changes no answer.
-            "worker_cpu_affinity" => cpu_affinity(d)?,
+            "worker_cpu_affinity" => config.cpu_affinity = Some(cpu_affinity(d)?),
             "load_module" => load_module(&main[..i], d, prefix)?,
             // Only checked: twinx serves no QUIC, so there is no packet to route to a worker (#814).
             "quic_bpf" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
@@ -1738,6 +1743,10 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
     config.temp_paths = b.temp_paths.into_iter().map(|t| t.0).collect();
     config.logs = b.logs.into_iter().collect();
+    // As ngx_core_module_init_conf: one mask serves every worker, and the last one serves the rest.
+    if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers {
+        config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
+    }
     Ok(config)
 }
 
@@ -2974,7 +2983,7 @@ impl Builder<'_> {
         let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
         let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, ssi_value_length: 256, scgi_store_access: 0o600, uwsgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, uwsgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, uninitialized_variable_warn: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
-            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], uwsgi_timeouts: [Duration::from_secs(60); 3], uwsgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], uwsgi_buffer_size: 4 << 10, uwsgi_buffers: (8, 4 << 10), uwsgi_max_temp_file_size: 1 << 30, uwsgi_temp_path: uwsgi_temp, uwsgi_temp_levels: vec![1, 2], uwsgi_buffering: true, uwsgi_request_buffering: true, proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
+            resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], uwsgi_timeouts: [Duration::from_secs(60); 3], uwsgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], uwsgi_buffer_size: 4 << 10, uwsgi_buffers: (8, 4 << 10), uwsgi_max_temp_file_size: 1 << 30, uwsgi_temp_path: uwsgi_temp, uwsgi_temp_levels: vec![1, 2], uwsgi_buffering: true, uwsgi_request_buffering: true, proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, postpone_output: 1460, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
         let (mut upstream_zones, mut remembering): (HashMap<String, u64>, Vec<(String, String)>) = (HashMap::new(), Vec::new());
         let http = block;
@@ -3897,7 +3906,7 @@ impl Builder<'_> {
                     let bits = (9..=top).find(|b| n == 1 << b).ok_or_else(|| at(format!("\"{}\" directive must be {sizes}", d.name)))? as u8;
                     if d.name == "gzip_window" { level.gzip_window = bits } else { level.gzip_hash = bits - 8 }
                 }
-                "postpone_gzipping" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                "postpone_gzipping" => level.postpone_gzipping = size(&d.args[0]).map_err(|_| invalid())? as usize,
                 // Only checked: the number and size of the buffers nginx compresses or
                 // decompresses into; twinx's streams make the same bytes whatever they are, and
                 // only how the body is cut into chunks may differ.
@@ -3905,7 +3914,7 @@ impl Builder<'_> {
                     let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
                     if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
                 }
-                "gzip_no_buffer" => { flag(d).map_err(at)?; }
+                "gzip_no_buffer" => level.gzip_no_buffer = flag(d).map_err(at)?,
                 // Only checked: they tune how nginx closes timed-out connections and reads or writes
                 // files, not what a client gets. open_file_cache_events needs kqueue's vnode
                 // events, which Linux has not, so nginx itself never uses it there.
@@ -3975,8 +3984,7 @@ impl Builder<'_> {
                 "sendfile" => level.sendfile = flag(d).map_err(at)?,
                 "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
-                // Only checked: twinx writes an answer as soon as it has it.
-                "postpone_output" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                "postpone_output" => level.postpone_output = size(&d.args[0]).map_err(|_| invalid())?,
                 "tcp_nodelay" => level.tcp_nodelay = flag(d).map_err(at)?,
                 "gzip_http_version" => level.gzip_http_11 = ["1.0", "1.1"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? == 1,
                 "post_action" => level.post_action = Some(d.args[0].clone()).filter(|a| a != "off"),
@@ -4281,14 +4289,37 @@ fn account(user: &str, group: &str, at: &str) -> Result<User, String> {
 }
 
 /// nginx's checks of the masks: "auto" with at most one mask after it, each of 0, 1 and spaces.
-fn cpu_affinity(d: &Directive) -> Result<(), String> {
-    let masks = if d.args[0] == "auto" { &d.args[1..] } else { &d.args[..] };
-    if d.args[0] == "auto" && masks.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
-    for m in masks {
+/// The masks of "worker_cpu_affinity", as ngx_set_cpu_affinity reads them: each one from its last
+/// character (CPU 0) on, spaces skipped. With "auto" the first mask is every online CPU, and the
+/// one given after it, if any, comes last.
+fn cpu_affinity(d: &Directive) -> Result<(bool, Vec<Vec<usize>>), String> {
+    let auto = d.args[0] == "auto";
+    let given = if auto { &d.args[1..] } else { &d.args[..] };
+    if auto && given.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
+    let mut masks = Vec::new();
+    if auto {
+        // SAFETY: sysconf() only reads a system value.
+        let ncpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.clamp(1, 1024) as usize;
+        masks.push((0..ncpu).collect());
+    }
+    for m in given {
         if m.len() > 1024 { return Err(format!("\"worker_cpu_affinity\" supports up to 1024 CPUs only in {}", d.at)) }
         if let Some(c) = m.chars().rev().find(|c| !matches!(c, '0' | '1' | ' ')) { return Err(format!("invalid character \"{c}\" in \"worker_cpu_affinity\" in {}", d.at)) }
+        masks.push(m.bytes().rev().filter(|&c| c != b' ').enumerate().filter(|&(_, c)| c == b'1').map(|(i, _)| i).collect());
     }
-    Ok(())
+    Ok((auto, masks))
+}
+
+impl Config {
+    /// The CPUs worker `n` (counted from 0) binds to, as ngx_get_cpu_affinity: with "auto" the
+    /// n-th CPU of the last mask, going round it again past its end, and nothing for an empty
+    /// mask; otherwise the n-th mask, or the last one for the workers past them.
+    pub fn worker_cpus(&self, n: usize) -> Option<Vec<usize>> {
+        let (auto, masks) = self.cpu_affinity.as_ref()?;
+        let last = masks.last()?;
+        if !auto { return Some(masks.get(n).unwrap_or(last).clone()) }
+        (!last.is_empty()).then(|| vec![last[n % last.len()]])
+    }
 }
 
 fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
@@ -6403,6 +6434,26 @@ mod tests {
     }
 
     #[test]
+    fn worker_cpu_affinity() {
+        let c = build_text("worker_processes 3; worker_cpu_affinity 0101 10 10; events { }").unwrap();
+        assert_eq!((c.worker_cpus(0), c.worker_cpus(1), c.worker_cpus(2)), (Some(vec![0, 2]), Some(vec![1]), Some(vec![1])));
+        assert!(c.warnings.is_empty());
+        // Spaces do not count as CPUs; the last mask serves the workers past the masks.
+        let c = build_text("worker_processes 4; worker_cpu_affinity \"1 0\" 0001; events { }").unwrap();
+        assert_eq!((c.worker_cpus(0), c.worker_cpus(3)), (Some(vec![1]), Some(vec![0])));
+        assert_eq!(c.warnings, ["the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes"]);
+        // One mask for all workers is no mismatch.
+        assert!(build_text("worker_processes 4; worker_cpu_affinity 11; events { }").unwrap().warnings.is_empty());
+        // "auto" takes the n-th CPU of the mask, going round it.
+        let c = build_text("worker_processes 4; worker_cpu_affinity auto 1010; events { }").unwrap();
+        assert_eq!([0, 1, 2, 3].map(|n| c.worker_cpus(n)), [Some(vec![1]), Some(vec![3]), Some(vec![1]), Some(vec![3])]);
+        assert!(c.warnings.is_empty());
+        assert_eq!(build_text("worker_cpu_affinity auto 0000; events { }").unwrap().worker_cpus(0), None);
+        assert_eq!(build_text("worker_cpu_affinity auto; events { }").unwrap().worker_cpus(0), Some(vec![0]));
+        assert_eq!(build_text("events { }").unwrap().worker_cpus(0), None);
+    }
+
+    #[test]
     fn tuning() {
         let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; open_file_cache off; open_file_cache_valid 60s; open_file_cache_min_uses 3; open_file_cache_errors on; server { listen 80; location / { open_file_cache max=10 off; } } }";
         assert!(build_text(ok).is_ok());
@@ -7689,6 +7740,8 @@ mod tests {
         }
         assert!(of("location / { if ($args) { sendfile on; } }").is_ok());
         assert!(of("postpone_output 0; location / { postpone_output 2k; }").is_ok());
+        let postpone = |text: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; {text} }} }}")).unwrap().servers[0].level.postpone_output;
+        assert_eq!((postpone(""), postpone("postpone_output 0;"), postpone("postpone_output 2k;")), (1460, 0, 2048));
         for (text, error) in [
             ("postpone_output x;", "\"postpone_output\" directive invalid value"),
             ("postpone_output 1; postpone_output 1;", "\"postpone_output\" directive is duplicate"),
