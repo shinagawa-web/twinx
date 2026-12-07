@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const QUIC_DIRECTIVES: &[Spec] = &[
+    ("http3_stream_buffer_size", HTTP | SRV, 1, 1, false),
+    ("quic_retry", HTTP | SRV, 1, 1, false),
+    ("http3", HTTP | SRV, 1, 1, false),
+    ("http3_hq", HTTP | SRV, 1, 1, false),
+    ("http3_max_concurrent_streams", HTTP | SRV, 1, 1, false),
+    ("quic_active_connection_id_limit", HTTP | SRV, 1, 1, false),
+    ("quic_gso", HTTP | SRV, 1, 1, false),
+    ("quic_host_key", HTTP | SRV, 1, 1, false),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! quic_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub http3_stream_buffer_size: u64 = 64 << 10,

@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const HTTP2_DIRECTIVES: &[Spec] = &[
+    ("http2", HTTP | SRV, 1, 1, false),
+    // no-op `http2_max_field_size` / `http2_max_header_size` / `http2_max_requests`: obsolete in
+    // nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for
+    // `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and
+    // the answers are the same.
+    ("http2_max_field_size", HTTP | SRV, 1, 1, false),
+    ("http2_max_header_size", HTTP | SRV, 1, 1, false),
+    ("http2_max_requests", HTTP | SRV, 1, 1, false),
+    ("http2_idle_timeout", HTTP | SRV, 1, 1, false),
+    ("http2_recv_timeout", HTTP | SRV, 1, 1, false),
+    ("http2_max_concurrent_pushes", HTTP | SRV, 1, 1, false),
+    ("http2_push", HSL, 1, 1, false),
+    ("http2_push_preload", HSL, 1, 1, false),
+    ("http2_pool_size", HTTP | SRV, 1, 1, false),
+    ("http2_streams_index_size", HTTP | SRV, 1, 1, false),
+    ("http2_recv_buffer_size", HTTP, 1, 1, false),
+    ("http2_chunk_size", HSL, 1, 1, false),
+    ("http2_body_preread_size", HTTP | SRV, 1, 1, false),
+    ("http2_max_concurrent_streams", HTTP | SRV, 1, 1, false),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! http2_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub http2_chunk_size: usize = 8 << 10,

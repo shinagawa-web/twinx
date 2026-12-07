@@ -2,6 +2,49 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const PROXY_DIRECTIVES: &[Spec] = &[
+    ("proxy_pass", SSRV, 1, 1, false),
+    ("proxy_connect_timeout", SSM, 1, 1, false),
+    ("proxy_bind", SSM, 1, 2, false),
+    ("proxy_next_upstream", SSM, 1, 1, false),
+    ("proxy_socket_keepalive", SSM, 1, 1, false),
+    ("proxy_next_upstream_tries", SSM, 1, 1, false),
+    ("proxy_next_upstream_timeout", SSM, 1, 1, false),
+    ("proxy_buffer_size", SSM, 1, 1, false),
+    ("proxy_pass", LOC | LIF | LMT, 1, 1, false),
+    ("proxy_pass_trailers", HSL, 1, 1, false),
+    ("proxy_method", HSL, 1, 1, false),
+    ("proxy_set_body", HSL, 1, 1, false),
+    ("proxy_set_header", HSL, 2, 2, false),
+    ("proxy_hide_header", HSL, 1, 1, false),
+    ("proxy_pass_header", HSL, 1, 1, false),
+    ("proxy_next_upstream", HSL, 1, usize::MAX, false),
+    ("proxy_next_upstream_tries", HSL, 1, 1, false),
+    ("proxy_next_upstream_timeout", HSL, 1, 1, false),
+    ("proxy_intercept_errors", HSL, 1, 1, false),
+    ("proxy_pass_request_headers", HSL, 1, 1, false),
+    ("proxy_pass_request_body", HSL, 1, 1, false),
+    ("proxy_connect_timeout", HSL, 1, 1, false),
+    ("proxy_read_timeout", HSL, 1, 1, false),
+    ("proxy_send_timeout", HSL, 1, 1, false),
+    ("proxy_buffer_size", HSL, 1, 1, false),
+    ("proxy_buffering", HSL, 1, 1, false),
+    ("proxy_ignore_client_abort", HSL, 1, 1, false),
+    ("proxy_socket_keepalive", HSL, 1, 1, false),
+    ("proxy_force_ranges", HSL, 1, 1, false),
+    ("proxy_request_buffering", HSL, 1, 1, false),
+    ("proxy_http_version", HSL, 1, 1, false),
+    ("proxy_bind", HSL, 1, 2, false),
+    ("proxy_buffers", HSL, 2, 2, false),
+    ("proxy_busy_buffers_size", HSL, 1, 1, false),
+    ("proxy_cookie_domain", HSL, 1, 2, false),
+    ("proxy_cookie_path", HSL, 1, 2, false),
+    ("proxy_redirect", HSL, 1, 2, false),
+    ("proxy_cookie_flags", HSL, 1, 4, false),
+    ("proxy_limit_rate", HSL, 1, 1, false),
+];
+
 // The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub proxy_cookie_domain: Option<Vec<CookieRewrite>>,

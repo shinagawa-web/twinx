@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const GZIP_DIRECTIVES: &[Spec] = &[
+    ("gzip", HSL | LIF, 1, 1, false),
+    ("gzip_static", HSL, 1, 1, false),
+    ("gunzip", HSL, 1, 1, false),
+    ("gzip_vary", HSL, 1, 1, false),
+    ("gzip_http_version", HSL, 1, 1, false),
+    ("gzip_types", HSL, 1, usize::MAX, false),
+    ("gzip_min_length", HSL, 1, 1, false),
+    ("gzip_comp_level", HSL, 1, 1, false),
+    ("gzip_buffers", HSL, 2, 2, false),
+    ("gzip_no_buffer", HSL, 1, 1, false),
+    ("gzip_window", HSL, 1, 1, false),
+    ("gzip_hash", HSL, 1, 1, false),
+    ("postpone_gzipping", HSL, 1, 1, false),
+    ("gunzip_buffers", HSL, 2, 2, false),
+    ("gzip_proxied", HSL, 1, usize::MAX, false),
+    ("gzip_disable", HSL, 1, usize::MAX, false),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! gzip_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub gzip_static: Option<bool>,

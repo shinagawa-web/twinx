@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const MEDIA_DIRECTIVES: &[Spec] = &[
+    ("mp4", LOC, 0, 0, false),
+    ("flv", LOC, 0, 0, false),
+    ("mp4_buffer_size", HSL, 1, 1, false),
+    ("mp4_max_buffer_size", HSL, 1, 1, false),
+    ("mp4_start_key_frame", HSL, 1, 1, false),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! media_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub mp4: bool,
