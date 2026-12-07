@@ -107,6 +107,10 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("server_name", SSRV, 1, usize::MAX, false),
     ("server_names_hash_bucket_size", STREAM, 1, 1, false),
     ("server_names_hash_max_size", STREAM, 1, 1, false),
+    ("variables_hash_bucket_size", STREAM, 1, 1, false),
+    ("variables_hash_max_size", STREAM, 1, 1, false),
+    ("map_hash_bucket_size", STREAM, 1, 1, false),
+    ("map_hash_max_size", STREAM, 1, 1, false),
     ("ssl_preread", SSM, 1, 1, false),
     ("ssl_reject_handshake", SSM, 1, 1, false),
     ("ssl_stapling", SSM, 1, 1, false),
@@ -1721,6 +1725,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.stream = b.stream(block)?;
                 hash_numbers(block)?;
+                config.warnings.extend(map_hashes(block)?);
+                variables_hash(block)?;
                 let names: Vec<Vec<String>> = config.stream.iter()
                     .map(|s| if s.names.is_empty() && s.name_regexes.is_empty() { vec![String::new()] } else { s.names.clone() }).collect();
                 let sockets: Vec<Vec<(SocketAddr, bool)>> = config.stream.iter()
@@ -2578,8 +2584,10 @@ impl Builder<'_> {
                 "proxy_ssl_protocols" => { s.proxy_ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_ssl_ciphers" => { s.proxy_ssl_ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_socket_keepalive" => s.socket_keepalive = flag(d).map_err(at)?,
-                // Plain numbers, checked with the stream block and used for its server names hash.
-                "server_names_hash_bucket_size" | "server_names_hash_max_size" => {}
+                // Plain numbers, checked with the stream block and used for its server names,
+                // variables and map hashes.
+                "server_names_hash_bucket_size" | "server_names_hash_max_size" | "variables_hash_bucket_size" | "variables_hash_max_size"
+                | "map_hash_bucket_size" | "map_hash_max_size" => {}
                 "resolver" if d.args == ["off"] => s.resolver = None,
                 "resolver" => s.resolver = Some(self.resolver(d).map_err(at)?),
                 "resolver_timeout" => s.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
@@ -4980,16 +4988,25 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
         let around = http.headers.clone();
         walk(d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
     }
-    let map_bucket = hash_bucket(block.iter().rfind(|d| d.name == "map_hash_bucket_size"), cacheline())?;
-    let map_max = block.iter().rfind(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
+    out.extend(map_hashes(block)?);
+    Ok(out)
+}
+
+/// Builds the hash of each map of an http or stream block, as nginx's ngx_http_map_block() and
+/// ngx_stream_map() do with ngx_hash_init() and the block's `map_hash_*` sizes.
+fn map_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
+    let bucket = hash_bucket(block.iter().rfind(|d| d.name == "map_hash_bucket_size"), cacheline())?;
+    let max = block.iter().rfind(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
+    let mut out = Vec::new();
     for map in block.iter().filter(|d| d.name == "map") {
         let keys = map_keys(map);
-        if !keys.is_empty() { out.extend(keys.build("map_hash", map_max, map_bucket)?) }
+        if !keys.is_empty() { out.extend(keys.build("map_hash", max, bucket)?) }
     }
     Ok(out)
 }
 
-/// Checks the variables hash, which nginx builds of every variable it knows with ngx_hash_init():
+/// Checks the variables hash of an http or stream block, which nginx builds of every variable it
+/// knows with ngx_hash_init() (ngx_http_variables_init_vars(), ngx_stream_variables_init_vars()):
 /// a maximum size of 0, a bucket too large, or one that the name of a variable the configuration
 /// makes does not fit in (nginx's own names all fit in a bucket of one cache line). twinx does not
 /// know the full list of the reference nginx's variables, so it cannot tell when they fit in no
@@ -8232,6 +8249,15 @@ mod tests {
         assert_eq!(warned("server { proxy_cache Z; location / { proxy_headers_hash_max_size 1; proxy_set_header X 1; } }"), 2);
         assert_eq!(build_text(&format!("http {{ server {{ set ${} 1; }} }}", "v".repeat(47))).unwrap_err(), "could not build variables_hash, you should increase variables_hash_bucket_size: 64");
         assert_eq!(build_text("http { map_hash_bucket_size 1k; }").unwrap_err(), "\"map_hash_bucket_size\" directive invalid number in t.conf:1");
+        // The stream block builds its own variables and map hashes with its own sizes.
+        assert_eq!(build_text(&format!("stream {{ map $remote_addr ${} {{ default 1; }} }}", "v".repeat(47))).unwrap_err(), "could not build variables_hash, you should increase variables_hash_bucket_size: 64");
+        assert_eq!(build_text("stream { variables_hash_max_size 0; }").unwrap_err(), "could not build variables_hash, you should increase variables_hash_max_size: 0");
+        assert_eq!(build_text("stream { variables_hash_bucket_size 65536; }").unwrap_err(), "could not build variables_hash, too large variables_hash_bucket_size: 65536");
+        assert_eq!(build_text(&format!("stream {{ map $remote_addr $m {{ {} 1; }} }}", "k".repeat(47))).unwrap_err(), "could not build map_hash, you should increase map_hash_bucket_size: 64");
+        assert_eq!(build_text("stream { map_hash_max_size 0; map $remote_addr $m { a 1; } }").unwrap_err(), "could not build map_hash, you should increase map_hash_max_size: 0");
+        let c = build_text("stream { map_hash_max_size 1; map $remote_addr $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; } }").unwrap();
+        assert_eq!(c.warnings, ["could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size"]);
+        assert_eq!(build_text("stream { variables_hash_max_size +1; }").unwrap_err(), "\"variables_hash_max_size\" directive invalid number in t.conf:1");
     }
 
     #[test]
