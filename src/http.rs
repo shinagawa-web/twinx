@@ -582,11 +582,12 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                         Err(status) => break Err(status),
                     } }
                     // client_body_timeout is the time between two reads of the body. On expiry nginx
-                    // terminates the request with 408: no answer, 408 in the access log.
-                    let asked = Instant::now();
-                    if read_into(&mut stream, &mut buf, Some(level.client_body_timeout)).await == 0 {
+                    // terminates the request with 408: no answer, 408 in the access log. An HTTP/2
+                    // or HTTP/3 stream (a pipe) times its body out itself, with RST_STREAM.
+                    let (asked, wait) = (Instant::now(), (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout));
+                    if read_into(&mut stream, &mut buf, wait).await == 0 {
                         if let Some(s) = spill.take() { s.remove(level); }
-                        if asked.elapsed() < level.client_body_timeout { return; }
+                        if wait.is_none_or(|w| asked.elapsed() < w) { return; }
                         // TODO(#1057): mark the connection timed out (Shared.timedout) for reset_timedout_connection.
                         break Err(408);
                     }
