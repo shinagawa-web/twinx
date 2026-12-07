@@ -558,7 +558,6 @@ impl Connection {
         (s.ended, s.got) = (flags & END_STREAM != 0, s.got + data.len() as u64);
         if s.ended && s.reading.is_none() { s.early = Some(false); }
         if !s.bad && s.reading != Some(Reading::Discarded) && s.declared.is_some_and(|n| s.got > n || s.ended && s.got < n) {
-            // What follows the whole declared length tells a reader of an unbuffered body that it did not end there.
             if let Some(body) = s.body.as_ref().filter(|_| s.declared == Some(s.got - data.len() as u64)) { let _ = body.send(data.to_vec()); }
             (s.bad, s.body, s.exchange) = (true, None, s.exchange + 1);
             self.bad.push(sid);
@@ -802,7 +801,6 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
         if let Some(n) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break n }
         if pipe.read_buf(&mut buf).await.unwrap_or(0) == 0 { return }
     };
-    // The head is bytes: what is not UTF-8 in a header goes as it came.
     let head = &buf[..end];
     let mut lines = head.split(|&c| c == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let mut line = lines.next().unwrap_or_default().split(|&c| c == b' ');
@@ -869,9 +867,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                 return
             },
         }
-        // What a read gives is passed once all its frames are taken, so what fails the stream drops the data that came with it.
         let (mut to_pipe, mut head_end, mut done, mut reset, mut failed) = (Vec::new(), 0, false, false, false);
-        // Why the stream failed, in nginx's words.
         let mut why = String::new();
         while got.len() >= 9 {
             let (len, kind, flags, sid) = (u32::from_be_bytes([0, got[0], got[1], got[2]]) as usize, got[3], got[4], u32::from_be_bytes([got[5], got[6], got[7], got[8]]) & 0x7fff_ffff);
@@ -977,7 +973,6 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
         }
         if pipe.write_all(&to_pipe).await.is_err() || failed { return }
         if done {
-            // An upstream that skipped what was sent on streams it reset can count that against a flood limit, and the reset can come after the answer.
             skipped += data_sent;
             ended |= reset;
             keep &= skipped < 4 << 20;
@@ -1114,7 +1109,6 @@ impl Reply {
 }
 
 pub(crate) async fn exchange(config: Arc<Config>, (request, encode): (Vec<u8>, Encode), body: Option<UnboundedReceiver<Vec<u8>>>, (listen, local, peer, ssl): Addrs, origin: Origin, tell: impl Fn(Part), mut sent: watch::Receiver<usize>) {
-    // Room for a 16 KB head besides the body that may wait, so an answer that waits for nothing comes whole at once.
     let ((ours, end), (reads, reader)) = (tokio::io::duplex(WAITING + 16384), watch::channel(()));
     let theirs = Stream::Pipe(Pipe { end, reader: Some(Box::new(reader)), failed: None });
     let connection = Box::pin(crate::http::connection(&config, theirs, (listen, local, peer, ssl), Busy::new(), Some(Box::new(origin)), Vec::new()));
@@ -1146,7 +1140,6 @@ pub(crate) async fn exchange(config: Arc<Config>, (request, encode): (Vec<u8>, E
             }
         }
         tell.tell(part);
-        // The connection may have more to do after its answer, which it does as if it were still read.
         while ours.read_buf(&mut reply.buf).await.is_ok_and(|n| n > 0) { reply.buf.clear(); }
         recycle(reply.buf);
     };

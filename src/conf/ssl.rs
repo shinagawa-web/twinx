@@ -1,8 +1,5 @@
-//! The ssl module: the free functions that read the ssl directives, of servers and of proxied connections.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const SSL_DIRECTIVES: &[Spec] = &[
     ("ssl_session_cache", SSM, 1, 2, false),
     ("ssl_reject_handshake", SSM, 1, 1, false),
@@ -14,14 +11,9 @@ pub(super) const SSL_DIRECTIVES: &[Spec] = &[
     ("ssl_certificate_key", SSM, 1, 1, false),
     ("ssl_password_file", SSM, 1, 1, false),
     ("ssl_certificate_cache", SSM, 1, 3, false),
-    // no-op `ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1`: twinx has only TLS 1.2 and TLS
-    // 1.3. nginx's OpenSSL keeps the older protocols off at its default security level, so a TLS
-    // 1.0 client gets no answer from either.
     ("ssl_protocols", SSM, 1, usize::MAX, false),
     ("ssl_ciphers", SSM, 1, 1, false),
     ("ssl_prefer_server_ciphers", SSM, 1, 1, false),
-    // no-op `ssl_conf_command Options KTLS`: only lets OpenSSL hand TLS to the kernel; twinx keeps
-    // TLS in its own process, and the answers are the same.
     ("ssl_conf_command", SSM, 2, 2, false),
     ("ssl_verify_client", SSM, 1, 1, false),
     ("ssl_verify_depth", SSM, 1, 1, false),
@@ -33,12 +25,6 @@ pub(super) const SSL_DIRECTIVES: &[Spec] = &[
     ("ssl_ocsp_cache", SSM, 1, 1, false),
     ("ssl_session_tickets", SSM, 1, 1, false),
     ("ssl_certificate_compression", SSM, 1, 1, false),
-    // no-op `ssl_dhparam`: nginx uses the DH parameters only for DHE suites, which rustls has not;
-    // with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx
-    // refuses: a missing or unreadable file, a file of no DH parameters, and parameters below the
-    // 2048 bits OpenSSL's default security level asks for. A server whose `ssl_ciphers` allows only
-    // DHE suites with TLS 1.3 off would be left with none, so twinx refuses it as not implemented;
-    // with TLS 1.3 on it offers the TLS 1.3 suites alone.
     ("ssl_dhparam", SSM, 1, 1, false),
     ("ssl_ecdh_curve", SSM, 1, 1, false),
     ("ssl_session_ticket_key", SSM, 1, 1, false),
@@ -94,12 +80,29 @@ pub(super) const SSL_DIRECTIVES: &[Spec] = &[
     ("ssl_verify_depth", HTTP | SRV, 1, 1, false),
 ];
 
-// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
+#[allow(dead_code)]
+pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
+    (
+        "no-op",
+        "ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1",
+        "twinx has only TLS 1.2 and TLS 1.3. nginx's OpenSSL keeps the older protocols off at its default security level, so a TLS 1.0 client gets no answer from either.",
+    ),
+    (
+        "no-op",
+        "ssl_conf_command Options KTLS",
+        "only lets OpenSSL hand TLS to the kernel; twinx keeps TLS in its own process, and the answers are the same.",
+    ),
+    (
+        "no-op",
+        "ssl_dhparam",
+        "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3 suites alone.",
+    ),
+];
+
 macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub ssl_certificate: Vec<PathBuf>,
     pub ssl_certificate_key: Vec<PathBuf>,
     pub ssl_certificate_compression: bool,
-    /// The list and where it is set.
     pub ssl_ciphers: Option<(String, String)>,
     pub ssl_protocols: [bool; 2] = [true, true],
     pub ssl_prefer_server_ciphers: bool,
@@ -113,7 +116,6 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_verify_client: u8,
     pub ssl_trusted_certificate: Option<PathBuf>,
     pub ssl_dhparam: Option<PathBuf>,
-    /// "ssl_buffer_size": the most plaintext bytes nginx gathers before each SSL_write, and where it is.
     pub ssl_buffer_size: Option<(u64, String)>,
     pub ssl_client_certificate: Option<PathBuf>,
     pub ssl_crl: Option<PathBuf>,
@@ -160,10 +162,6 @@ pub(super) fn protocols(args: &[String]) -> Result<[bool; 2], String> {
     Ok(["TLSv1.2", "TLSv1.3"].map(|p| args.iter().any(|a| a.eq_ignore_ascii_case(p))))
 }
 
-/// ssl_protocols `d` after the directives `before` it at the same level, as
-/// ngx_conf_set_bitmask_slot reads it: each one at a level adds its protocols to those of the
-/// earlier ones, and a protocol named again only warns (nginx's `duplicate value "V"`, pushed to
-/// `warnings`). Whether TLS 1.2 and TLS 1.3 are on.
 pub(super) fn protocols_at(before: &[Directive], d: &Directive, warnings: &mut Vec<String>) -> Result<[bool; 2], String> {
     const NAMES: [&str; 6] = ["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
     protocols(&d.args)?;
@@ -179,8 +177,6 @@ pub(super) fn protocols_at(before: &[Directive], d: &Directive, warnings: &mut V
     Ok([set[4], set[5]])
 }
 
-/// The commands of OpenSSL's SSL_CONF_cmd that nginx can give in a configuration file (nginx sets
-/// the file, server, client and certificate flags), by the name OpenSSL takes in any case there.
 const SSL_CONF_COMMANDS: &[&str] = &[
     "SignatureAlgorithms", "ClientSignatureAlgorithms", "Curves", "Groups", "ECDHParameters", "CipherString", "Ciphersuites",
     "Protocol", "MinProtocol", "MaxProtocol", "Options", "VerifyMode", "Certificate", "PrivateKey", "ServerInfoFile",
@@ -188,7 +184,6 @@ const SSL_CONF_COMMANDS: &[&str] = &[
     "RequestCAPath", "ClientCAPath", "RequestCAStore", "ClientCAStore", "DHParameters", "RecordPadding", "NumTickets",
 ];
 
-/// The names "Options" takes in OpenSSL 3.
 const SSL_OPTIONS: &[&str] = &[
     "SessionTicket", "EmptyFragments", "Bugs", "Compression", "ServerPreference", "NoResumptionOnRenegotiation", "DHSingle", "ECDHSingle",
     "UnsafeLegacyRenegotiation", "UnsafeLegacyServerConnect", "NoRenegotiation", "AllowNoDHEKEX", "PreferNoDHEKEX", "PrioritizeChaCha",
@@ -196,20 +191,12 @@ const SSL_OPTIONS: &[&str] = &[
     "EncryptThenMac", "NoTxCertificateCompression", "NoRxCertificateCompression",
 ];
 
-/// The protocols OpenSSL's "Protocol", "MinProtocol" and "MaxProtocol" name, oldest first.
 const SSL_VERSIONS: &[&str] = &["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
 
-/// Whether the value of this command is a file name, which nginx takes from the prefix.
 pub(super) fn conf_command_file(name: &str) -> bool {
     ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
-/// The commands carried out in order, as OpenSSL's SSL_CONF_cmd carries them out on nginx's context,
-/// over the protocols the directive's "*_protocols" gives. A command OpenSSL does not know, or a
-/// value it does not take, fails as in nginx. A command or value OpenSSL takes that twinx does not
-/// carry out is refused as not implemented: twinx never drops one.
-/// Carried out: Certificate, PrivateKey, CipherString, Ciphersuites, Groups, Curves, Protocol,
-/// MinProtocol, MaxProtocol, and Options SessionTicket, ServerPreference, KTLS and -Compression.
 pub(super) fn conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
     let mut done = Commanded::default();
     let (mut mask, mut bounds) = (*protocols, [0, SSL_VERSIONS.len() - 1]);
@@ -217,7 +204,6 @@ pub(super) fn conf_commands(directive: &str, commands: &[(String, String)], prot
         let failed = || format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed");
         let refused = |what: String| format!("{what} in \"{directive}\" is not implemented by twinx");
         let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name)) else { return Err(failed()) };
-        // OpenSSL takes the names of a list in any case, each with "-" to clear it or "+" or nothing to set it.
         let list = |names: &[&'static str]| value.split(',').map(str::trim).map(|o| {
             let (on, word) = o.strip_prefix('-').map_or((true, o.strip_prefix('+').unwrap_or(o)), |o| (false, o));
             names.iter().copied().find(|n| n.eq_ignore_ascii_case(word)).map(|n| (on, n)).ok_or_else(failed)
@@ -228,7 +214,6 @@ pub(super) fn conf_commands(directive: &str, commands: &[(String, String)], prot
                 match (option, on) {
                     ("SessionTicket", _) => done.tickets = Some(on),
                     ("ServerPreference", _) => done.prefer = Some(on),
-                    // Kernel TLS only moves the work; rustls never compresses, as OpenSSL by default.
                     ("KTLS", _) | ("Compression", false) => {}
                     _ => return Err(refused(format!("\"{command} {}{option}\"", if on { "" } else { "-" }))),
                 }
@@ -238,7 +223,6 @@ pub(super) fn conf_commands(directive: &str, commands: &[(String, String)], prot
                     "ALL" if !on => mask = [false, false],
                     "TLSv1.2" => mask[0] = on,
                     "TLSv1.3" => mask[1] = on,
-                    // Clearing a protocol twinx never does changes nothing; SSLv2 is not in OpenSSL 3.
                     _ if !on || protocol == "SSLv2" => {}
                     _ => return Err(refused(format!("\"{command} {protocol}\""))),
                 }
@@ -268,14 +252,12 @@ pub(super) fn conf_commands(directive: &str, commands: &[(String, String)], prot
             _ => return Err(refused(format!("\"{command}\""))),
         }
     }
-    // An empty "Ciphersuites" leaves TLS 1.3 no suite, so it is not used, as in OpenSSL.
     if done.tls13.as_ref().is_some_and(Vec::is_empty) { (mask[1], done.tls13) = (false, None); }
     let within = |v: &str| SSL_VERSIONS.iter().position(|s| *s == v).is_some_and(|i| bounds[0] <= i && i <= bounds[1]);
     *protocols = [mask[0] && within("TLSv1.2"), mask[1] && within("TLSv1.3")];
     Ok(done)
 }
 
-/// "ssl_conf_command" carried out on a server's options; the certificate and key files it names.
 pub(super) fn server_conf_commands(directive: &str, commands: &[(String, String)], options: &mut crate::tls::Options) -> Result<[Vec<PathBuf>; 2], String> {
     let done = conf_commands(directive, commands, &mut options.protocols)?;
     if let Some(on) = done.tickets { options.sessions.tickets = on }
@@ -303,7 +285,6 @@ pub(super) fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
         let missing = if has(&servers[default]) { None } else if !servers[default].level.ssl_reject_handshake { Some(default) } else { on.into_iter().find(|&i| !has(&servers[i]) && !servers[i].level.ssl_reject_handshake) };
         let Some(i) = missing else { continue };
         let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
-        // Read for checking and explaining, the certificate may be in a file that includes this one.
         if !crate::config::analyzing() { return Err(format!("{what} in {}", at[i])) }
         if noted.insert(i) { crate::config::note(at[i], what.into()) }
     }
@@ -311,7 +292,6 @@ pub(super) fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
 }
 
 impl Builder<'_> {
-    /// Reads the ssl directives, of servers and of proxied connections (proxy_ssl_*, grpc_ssl_*, uwsgi_ssl_*) of an http level; false when `d` is not one of them.
     pub(super) fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
         let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
@@ -323,11 +303,6 @@ impl Builder<'_> {
             }
             "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
             "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),
-            // Of the protocols, twinx's TLS (rustls) has only TLS 1.2 and 1.3. The others are
-            // only checked: the reference nginx (OpenSSL 3.5 at its default security level)
-            // refuses TLS 1.0 and 1.1 even when they are listed, with a protocol_version
-            // alert where twinx closes the connection, and has no SSLv2 or SSLv3; neither
-            // makes a session with them (twinx_conf_refused.t).
             "ssl_protocols" => level.ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
             "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
             "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
@@ -341,7 +316,6 @@ impl Builder<'_> {
             "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
             "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
             "ssl_ocsp_responder" | "ssl_stapling_responder" => {
-                // nginx reads the URL of "ssl_ocsp_responder" only for a server that does TLS with "ssl_ocsp" on.
                 let url = Some(d.args[0].clone());
                 if d.name == "ssl_ocsp_responder" { level.ssl_ocsp_responder = url } else { level.ssl_stapling_responder = url }
             }
@@ -350,8 +324,6 @@ impl Builder<'_> {
             "ssl_stapling_file" => level.ssl_stapling_file = Some(self.path(&d.args[0])),
             "ssl_ocsp_cache" => level.ssl_ocsp_cache = ocsp_cache(&d.args[0]).map_err(at)?,
             "ssl_trusted_certificate" => level.ssl_trusted_certificate = Some(self.path(&d.args[0])),
-            // Only checked: rustls has no DHE suites, so nginx's DH parameters are never used
-            // with the ECDHE clients both answer; the file must still be there, as nginx reads it.
             "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
             "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
             "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
@@ -363,7 +335,6 @@ impl Builder<'_> {
                 let (module, rest) = ssl_to(n).unwrap_or_default();
                 if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }
                 let to = match module { 0 => &mut level.proxy_ssl, 1 => &mut level.grpc_ssl, _ => &mut level.uwsgi_ssl };
-                // As ssl_protocols: each one at a level adds to the earlier ones.
                 if rest == "protocols" { to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; } else { self.ssl_to(d, rest, to).map_err(at)?; }
                 own_tls[module] = true;
             }

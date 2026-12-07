@@ -1,8 +1,5 @@
-//! The location module: the free functions that read server names, locations, try_files and error pages.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const LOCATION_DIRECTIVES: &[Spec] = &[
     ("index", HSL, 1, usize::MAX, false),
     ("try_files", SRV | LOC, 2, usize::MAX, false),
@@ -15,14 +12,10 @@ pub(super) const LOCATION_DIRECTIVES: &[Spec] = &[
     ("types", HSL, 0, 0, true),
 ];
 
-// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! location_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub root: PathBuf,
     pub root_vars: Option<Template>,
-    /// The root or alias directive in effect, its name and where it is, as `twinx explain` says it;
-    /// none for nginx's default root.
     pub root_written: Option<(&'static str, Written)>,
-    /// The index directive in effect, as `twinx explain` says it; none for nginx's default index.html.
     pub index_written: Option<Written>,
     pub error_page: Vec<ErrorPage>,
     pub index: Vec<Template>,

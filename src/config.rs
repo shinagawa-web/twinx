@@ -22,7 +22,6 @@ pub struct Directive {
 
 pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (String, usize)> {
     let b = text.as_bytes();
-    // stmt: the index in out of the first token of the current directive.
     let (mut out, mut i, mut line, mut stmt) = (Vec::new(), 0, 1, 0);
     while i < b.len() {
         let c = b[i];
@@ -31,8 +30,6 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (String, usize)> {
             b' ' | b'\t' | b'\r' => {}
             b';' => out.push((Tok::Semi, line)),
             b'{' if matches!(out.get(stmt), Some((Tok::Word(w), _)) if w.ends_with("_by_lua_block")) => {
-                // As lua-nginx-module does, the body is read as Lua up to its closing brace.
-                // The Lua text becomes the last argument, and the block is empty.
                 let (start, end) = (line, lua_block(b, i + 1, &mut line)?);
                 out.push((Tok::Word(String::from_utf8_lossy(&b[i + 1..end]).into_owned()), start));
                 out.push((Tok::Open, start));
@@ -53,7 +50,6 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (String, usize)> {
                 }
                 if i >= b.len() { return Err(("unexpected end of file, expecting \";\" or \"}\"".into(), line)); }
                 let next = b.get(i + 1).copied().unwrap_or(b' ');
-                // ")" may follow, as a word of its own (the end of a condition of if).
                 if !b" \t\r\n;{})".contains(&next) { return Err((format!("unexpected \"{}\"", next as char), line)); }
                 out.push((Tok::Word(unescape(&raw)), start));
             }
@@ -77,9 +73,6 @@ pub fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, (String, usize)> {
     Ok(out)
 }
 
-/// Reads the Lua text that starts at i, just after the opening brace of a `*_by_lua_block`,
-/// and returns the index of the brace that closes it. Braces in Lua strings, long strings
-/// ("[[...]]", "[=[...]=]") and comments ("--...", "--[[...]]") do not count.
 fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Result<usize, (String, usize)> {
     let mut depth = 0;
     while i < b.len() {
@@ -111,13 +104,11 @@ fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Result<usize, (String,
     Err(("unexpected end of file, expecting \"}\"".into(), *line))
 }
 
-/// The level of the opening long bracket ("[[", "[==[") at i, if one is there.
 fn long_bracket(b: &[u8], i: usize) -> Option<usize> {
     let n = b.get(i + 1..)?.iter().take_while(|&&c| c == b'=').count();
     (b[i] == b'[' && b.get(i + 1 + n) == Some(&b'[')).then_some(n)
 }
 
-/// The index of the last byte of the closing long bracket of level n at or after i.
 fn long_end(b: &[u8], mut i: usize, n: usize, line: &mut usize) -> usize {
     while i < b.len() {
         let closes = b[i] == b']' && b.get(i + 1 + n) == Some(&b']') && b[i + 1..i + 1 + n].iter().all(|&c| c == b'=');
@@ -188,7 +179,6 @@ thread_local! {
     static NOTES: std::cell::RefCell<Option<Vec<Note>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// What reading a configuration for checking and explaining left out, and where.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
     pub at: String,
@@ -201,8 +191,6 @@ impl std::fmt::Display for Note {
     }
 }
 
-/// Runs `f` reading the configuration for checking and explaining, not for serving it:
-/// nothing outside is created, resolved or loaded, and what is left out is noted instead.
 pub fn analysis<T>(f: impl FnOnce() -> T) -> (T, Vec<Note>) {
     let old = NOTES.replace(Some(Vec::new()));
     let out = f();
@@ -210,17 +198,14 @@ pub fn analysis<T>(f: impl FnOnce() -> T) -> (T, Vec<Note>) {
     (out, notes)
 }
 
-/// Whether the configuration is being read for checking and explaining.
 pub fn analyzing() -> bool {
     NOTES.with_borrow(Option::is_some)
 }
 
-/// Notes what was left out at `at`, when the configuration is read for checking and explaining.
 pub fn note(at: &str, what: String) {
     NOTES.with_borrow_mut(|n| if let Some(n) = n { n.push(Note { at: at.to_string(), what }) });
 }
 
-/// Whether reading the configuration for checking and explaining left out an include it could not read.
 pub fn unread_includes() -> bool {
     NOTES.with_borrow(|n| n.iter().flatten().any(|n| n.what.starts_with("include \"") && n.what.contains("\" not read: ")))
 }
@@ -236,7 +221,6 @@ fn include(name: &str, dir: &Path, at: &str) -> Result<Vec<Directive>, String> {
     } else { vec![path] };
     let mut out = Vec::new();
     for file in files {
-        // Kept open while its own includes are read, so that a loop of includes ends when descriptors run out.
         let read = File::open(&file).map_err(|e| crate::spool::failed("open()", &file, &e)).and_then(|mut f| {
             let mut text = String::new();
             f.read_to_string(&mut text).map(|_| (f, text)).map_err(|e| crate::spool::failed("read()", &file, &e))
@@ -254,7 +238,6 @@ fn include(name: &str, dir: &Path, at: &str) -> Result<Vec<Directive>, String> {
 
 fn glob(pattern: &Path) -> Option<Vec<PathBuf>> {
     let c = CString::new(pattern.as_os_str().as_bytes()).ok()?;
-    // SAFETY: glob fills the zeroed glob_t; its paths are copied out before globfree releases them.
     unsafe {
         let mut g: libc::glob_t = std::mem::zeroed();
         let n = libc::glob(c.as_ptr(), 0, None, &mut g);
@@ -332,7 +315,6 @@ mod tests {
         assert_eq!((d[0].at.as_str(), d[1].at.as_str()), ("t.conf:1", "t.conf:6"));
         assert_eq!(p("http {\n access_by_lua_block { f({)\n}").unwrap_err(), "unexpected end of file, expecting \"}\" in t.conf:3");
         assert_eq!(p("a_by_lua_block { [[ } }").unwrap_err(), "unexpected end of file, expecting \"}\" in t.conf:1");
-        // Only the name of a directive opens Lua, not an argument.
         assert_eq!(p("a x_by_lua_block { b; }").unwrap()[0].block.as_ref().unwrap()[0].name, "b");
     }
 }

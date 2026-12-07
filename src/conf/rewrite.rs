@@ -1,8 +1,5 @@
-//! The rewrite module: the free functions that read rewrite, return, set and if.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const REWRITE_DIRECTIVES: &[Spec] = &[
     ("return", SSRV, 1, 1, false),
     ("set", SSRV, 2, 2, false),
@@ -15,10 +12,8 @@ pub(super) const REWRITE_DIRECTIVES: &[Spec] = &[
     ("uninitialized_variable_warn", HSL | SIF | LIF, 1, 1, false),
 ];
 
-// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! rewrite_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub rewrite_log: bool,
-    /// uninitialized_variable_warn: whether a variable "set" declares, read before it has a value, is warned of.
     pub uninitialized_variable_warn: bool = true,
 } } }
 
@@ -41,12 +36,9 @@ pub(super) fn ret(args: &[String]) -> Result<(u16, Template), String> {
     Ok((code, Template::parse(args.get(1).map_or("", |t| t.as_str()))?))
 }
 
-/// `at` is where it is, for the note when checking.
 pub(super) fn set(args: &[String], at: &str) -> Result<Op, String> {
     let name = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
     if crate::vars::builtin(name) && !crate::vars::changeable(name) { return Err(format!("the duplicate \"{name}\" variable")); }
-    // nginx accepts these, but rereads them when it proxies instead of keeping what "set" gave them.
-    // Serving stops at it; checking notes it and reads on.
     if matches!(name, "proxy_host" | "proxy_port") {
         let what = format!("\"set\" of the \"${name}\" variable is not implemented by twinx");
         if !crate::config::analyzing() { return Err(what); }

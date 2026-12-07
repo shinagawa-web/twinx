@@ -51,7 +51,6 @@ fn parse(source: &str, block: &[Directive], at: &str) -> Result<Split, String> {
     Ok(Split { source, parts: parts(block, at)? })
 }
 
-/// The upper bound of the hash of each value, 0 for the one of "*", in the order given.
 pub fn parts(block: &[Directive], at: &str) -> Result<Vec<(u32, String)>, String> {
     let (mut parts, mut sum, mut last) = (Vec::new(), 0u32, 0u32);
     for d in block {

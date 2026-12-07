@@ -33,7 +33,6 @@ mod lua_directives;
 mod mail;
 mod stream_proxy;
 mod mp4;
-// Only the names are read so far, not the contexts and arguments.
 #[allow(dead_code)]
 mod nginx_directives;
 mod ofc;
@@ -66,7 +65,6 @@ const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-htt
 --with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --with-http_mp4_module --with-http_flv_module --with-http_random_index_module --with-http_secure_link_module --with-http_slice_module \
 --with-mail --with-mail_ssl_module --with-stream --with-stream_realip_module --with-stream_ssl_module --with-stream_ssl_preread_module";
 
-/// nginx-tests reads "with OpenSSL <version>" to tell which TLS features there are.
 const TLS_LIBRARY: &str = "built with TLS by rustls, compatible with OpenSSL 3.5.7\nTLS SNI support enabled";
 
 const USAGE: &str = "usage: twinx [-h] [-v|-V] [-t|-T] [-q] [-s signal] [-p prefix] [-c filename] [-e filename] [-g directives]
@@ -158,7 +156,6 @@ fn load(a: &Args) -> Result<conf::Config, String> {
 }
 
 fn signal_set() -> sigset_t {
-    // SAFETY: the set is initialised by sigemptyset before it is used.
     unsafe {
         let mut set = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -169,54 +166,40 @@ fn signal_set() -> sigset_t {
 
 fn wait_signal(set: &sigset_t) -> c_int {
     let mut sig = 0;
-    // SAFETY: set is a valid signal set and sig a valid place for the result.
     unsafe { libc::sigwait(set, &mut sig) };
     sig
 }
 
-/// What the master knows of a binary upgrade: the new binary's process while it runs, and whether
-/// its own workers were let go by SIGWINCH (nginx's ngx_new_binary and ngx_noaccepting).
 #[derive(Default)]
 struct Upgrade {
     new_binary: pid_t,
     noaccepting: bool,
 }
 
-/// Waits for a signal of the set until the time given, if any: None when the time comes first.
 fn wait_signal_until(set: &sigset_t, until: Option<Instant>) -> Option<c_int> {
     let Some(until) = until else { return Some(wait_signal(set)) };
     loop {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() { return None }
         let ts = libc::timespec { tv_sec: left.as_secs() as libc::time_t, tv_nsec: left.subsec_nanos() as libc::c_long };
-        // SAFETY: set and ts are valid; no siginfo is asked for.
         let sig = unsafe { libc::sigtimedwait(set, std::ptr::null_mut(), &ts) };
         if sig > 0 { return Some(sig) }
     }
 }
 
-/// One run of nginx's cache manager over every cache (ngx_cache_manager_process_handler), which
-/// twinx runs in the master between signals: gives how long until the next run.
 fn manage(config: &conf::Config) -> Duration {
     let next = config.caches.iter().map(|z| z.manage()).min().unwrap_or(Duration::from_secs(3600));
     next.clamp(Duration::from_millis(1), Duration::from_secs(3600))
 }
 
-/// When nginx's cache manager process first runs: as it starts, with the master or after a
-/// reload, if there are caches.
 fn manager_start(config: &conf::Config) -> Option<Instant> {
     (!config.caches.is_empty()).then(Instant::now)
 }
 
-/// One run of nginx's cache loader over every cache that is still cold
-/// (ngx_cache_loader_process_handler), which twinx runs in the master between signals: gives how
-/// long until the next run, or None when every cache is loaded.
 fn load_caches(config: &conf::Config) -> Option<Duration> {
     config.caches.iter().filter_map(|z| z.load()).min().map(|d| d.clamp(Duration::from_millis(1), Duration::from_secs(3600)))
 }
 
-/// When nginx's cache loader process runs: a minute after it starts, with the master or after a
-/// reload, if there are caches.
 fn loader_start(config: &conf::Config) -> Option<Instant> {
     (!config.caches.is_empty()).then(|| Instant::now() + Duration::from_secs(60))
 }
@@ -234,21 +217,15 @@ fn run(a: &Args) -> Result<(), String> {
     let mut listeners = http::bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream))?;
     let inheriting = inherited.is_some();
     let taken = inherited.as_ref().map_or_else(Vec::new, upgrade::Inherited::unix);
-    // The inherited sockets the configuration does not name are closed here, as in nginx.
     drop(inherited);
     let set = signal_set();
     let mut master = set;
-    // SAFETY: the master is single-threaded here; blocking signals has no other effect on it.
     unsafe { for s in [SIGCHLD, SIGUSR2, SIGWINCH] { libc::sigaddset(&mut master, s); } libc::sigprocmask(libc::SIG_BLOCK, &master, std::ptr::null_mut()) };
-    // As ngx_parent: a SIGUSR2 is ignored while this parent runs, which is the old master for a
-    // new binary. A new binary does not become a daemon again, but counts as one, as in nginx.
-    // SAFETY: getppid() has no preconditions.
     let mut parent = unsafe { libc::getppid() };
     let daemonized = inheriting || config.daemon;
     if config.daemon && !inheriting { parent = std::process::id() as pid_t; daemon()? }
     let pid = config.pid.clone();
     std::fs::write(&pid, format!("{}\n", std::process::id())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
-    // nginx names itself at startup ("nginx/x.y.z", ngx_os_status); twinx writes its own name.
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
@@ -272,14 +249,10 @@ fn run(a: &Args) -> Result<(), String> {
         if sig == SIGCHLD { reap(&config, &listeners, &set, &mut workers, &mut old, &mut up); continue }
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
-            // SAFETY: a plain system call on the process ids of the workers.
             workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGUSR1); });
             continue
         }
         if sig == SIGUSR2 {
-            // nginx ignores it in a new binary while the old master runs, and in an old master
-            // while its new binary runs.
-            // SAFETY: getppid() has no preconditions.
             if unsafe { libc::getppid() } == parent || up.new_binary > 0 { continue }
             log(&config.notice_logs, "notice", "changing binary");
             let fds: Vec<_> = listeners.iter().map(|l| std::os::fd::AsRawFd::as_raw_fd(&l.0)).chain(h3::fds()).chain(stream_udp::fds()).collect();
@@ -290,12 +263,9 @@ fn run(a: &Args) -> Result<(), String> {
             continue
         }
         if sig == SIGWINCH {
-            // Only a daemon lets its workers go on SIGWINCH, as in nginx; the master stays.
             if daemonized {
                 up.noaccepting = true;
-                // nginx's cache manager and loader go with the workers.
                 (managing, loading) = (None, None);
-                // SAFETY: a plain system call on the process ids of the workers.
                 workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
                 old.extend(workers.drain(..).map(|(w, _)| w));
             }
@@ -303,8 +273,6 @@ fn run(a: &Args) -> Result<(), String> {
         }
         if sig != SIGHUP { break sig }
         if up.new_binary > 0 {
-            // With a new binary running, a reload starts workers again on the configuration the
-            // old master has, for going back to the old binary.
             workers.extend(spawn(&config, &listeners, &set)?);
             up.noaccepting = false;
             (managing, loading) = (manager_start(&config), loader_start(&config));
@@ -315,13 +283,11 @@ fn run(a: &Args) -> Result<(), String> {
         let replaced = std::mem::replace(&mut workers, spawn(&new, &open, &set)?);
         (config, listeners) = (new, open);
         (managing, loading) = (manager_start(&config), loader_start(&config));
-        // SAFETY: a plain system call on the process ids of the workers being replaced.
         replaced.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
         old.extend(replaced.into_iter().map(|(w, _)| w));
     };
     stop(&config, &workers.into_iter().map(|(w, _)| w).chain(old).collect::<Vec<_>>(), sig);
     if up.new_binary > 0 {
-        // The new binary runs on with the sockets and the pid file; the old master's goes.
         let _ = std::fs::remove_file(upgrade::oldbin(&pid));
         return Ok(())
     }
@@ -330,10 +296,7 @@ fn run(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// nginx's master removes the files of its unix sockets on exit (ngx_close_listening_sockets),
-/// but not those it took from an old master that still runs.
 fn remove_unix_sockets(config: &conf::Config, listeners: &[(TcpListener, SocketAddr)], taken: &[SocketAddr], parent: pid_t) {
-    // SAFETY: getppid() has no preconditions.
     let parent_runs = unsafe { libc::getppid() } == parent;
     for path in listeners.iter().filter(|l| !(parent_runs && taken.contains(&l.1))).filter_map(|l| unix::path(&l.1)) {
         if let Err(e) = std::fs::remove_file(&path) { log(&config.emerg_logs, "emerg", &format!("unlink() {} failed {}", path.display(), http::os_error(&e))) }
@@ -342,9 +305,7 @@ fn remove_unix_sockets(config: &conf::Config, listeners: &[(TcpListener, SocketA
 
 fn daemon() -> Result<(), String> {
     let failed = |call: &str| format!("{call} failed ({})", std::io::Error::last_os_error());
-    // SAFETY: the master has no other threads, and the parent only exits.
     match unsafe { libc::fork() } { -1 => return Err(failed("fork()")), 0 => {} _ => std::process::exit(0) }
-    // SAFETY: plain system calls on this process and its standard descriptors.
     if unsafe { libc::setsid() } == -1 { return Err(failed("setsid()")) }
     let null = OpenOptions::new().read(true).write(true).open("/dev/null").map_err(|e| format!("open(\"/dev/null\") failed ({e})"))?;
     for (fd, name) in [(0, "STDIN"), (1, "STDOUT")] {
@@ -353,8 +314,6 @@ fn daemon() -> Result<(), String> {
     Ok(())
 }
 
-/// Starts the workers, each with its number next to its pid: a worker that dies is started again
-/// under the same number, whatever happened to the others (nginx's ngx_processes[i].data).
 fn spawn(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<Vec<(pid_t, usize)>, String> {
     log(&config.notice_logs, "notice", "start worker processes");
     let mut started = Vec::new();
@@ -365,26 +324,20 @@ fn spawn(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], se
     Ok(started.into_iter().zip(0..).collect())
 }
 
-/// Starts worker `n` (counted from 0), the number its CPUs go by.
 fn start(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, n: usize) -> Result<pid_t, String> {
     let mut gate = [-1; 2];
-    // SAFETY: pipe() only writes the two descriptors it is given a place for.
     if unsafe { libc::pipe(gate.as_mut_ptr()) } == -1 { gate = [-1; 2] }
-    // SAFETY: the master has no other threads, so the child starts in a consistent state.
     let child = unsafe { libc::fork() };
     if child == 0 { wait_for_master(gate) }
     let w = forked(child, config, listeners, set, n);
     if let Ok(w) = &w { log(&config.notice_logs, "notice", &format!("start worker process {w}")) }
-    // SAFETY: both descriptors are this process's own and are not used again.
     gate.iter().filter(|&&fd| fd >= 0).for_each(|&fd| unsafe { libc::close(fd); });
     w
 }
 
-/// A worker answers only once the master has logged its start, so the log never lags its answers.
 fn wait_for_master([read, write]: [i32; 2]) {
     if read < 0 { return }
     let mut byte = 0u8;
-    // SAFETY: plain system calls on the pipe this process inherited, reading into a local byte.
     unsafe {
         libc::close(write);
         while libc::read(read, (&raw mut byte).cast(), 1) == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {}
@@ -394,7 +347,6 @@ fn wait_for_master([read, write]: [i32; 2]) {
 
 fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, old: &mut Vec<pid_t>, up: &mut Upgrade) {
     let mut status = 0;
-    // SAFETY: waitpid() only writes the status it is given a place for.
     while let pid @ 1.. = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
         if pid == up.new_binary {
             exited(config, "new binary process", pid, status);
@@ -416,8 +368,6 @@ fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set
     }
 }
 
-/// The new binary is gone: the old master takes its pid file back and, if it let its workers go,
-/// starts them again (ngx_reap_children).
 fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<(pid_t, usize)>, up: &mut Upgrade) {
     let old = upgrade::oldbin(&config.pid);
     if let Err(e) = std::fs::rename(&old, &config.pid) {
@@ -433,21 +383,15 @@ fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &[(TcpListener, S
     }
 }
 
-/// Passes `sig` on to the workers and waits for them to exit. A TERM or INT that arrives during a
-/// graceful shutdown is passed on too, so that it cuts the shutdown short, as in nginx.
 fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int) {
-    // SAFETY: a plain system call on the workers' process ids.
     let send = |left: &[pid_t], sig| left.iter().for_each(|&w| unsafe { libc::kill(w, sig); });
     send(workers, sig);
     let mut waiting = signal_set();
-    // SAFETY: the set is initialised; it and SIGCHLD are blocked in the master from its start.
     unsafe { libc::sigaddset(&mut waiting, SIGCHLD) };
     let mut left = workers.to_vec();
     loop {
-        // Checked before each wait: a worker that exits after this leaves a SIGCHLD pending.
         left.retain(|&w| {
             let mut status = 0;
-            // SAFETY: waitpid() only writes the status it is given a place for.
             let done = unsafe { libc::waitpid(w, &mut status, libc::WNOHANG) };
             if done == w { exited(config, "worker process", w, status) }
             done == 0
@@ -469,7 +413,6 @@ fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
     }
 }
 
-/// Not inlined, so that each process counts what it runs here in its own coverage profile.
 #[inline(never)]
 fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, n: usize) -> Result<pid_t, String> {
     if child == 0 { worker(config, listeners, set, n) }
@@ -479,14 +422,11 @@ fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[(TcpListener, S
 fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, n: usize) -> ! {
     set_environment(config);
     let limit = config.rlimit_nofile.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
-    // SAFETY: setrlimit() only reads the structure it is given.
     if let Some(l) = limit { unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) }; }
     if let Some(n) = config.rlimit_core {
         let l = libc::rlimit { rlim_cur: n, rlim_max: n };
-        // SAFETY: setrlimit() only reads the structure it is given.
         if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &l) } == -1 { alert(config, &format!("setrlimit(RLIMIT_CORE, {n}) failed {}", http::os_error(&std::io::Error::last_os_error()))) }
     }
-    // SAFETY: setpriority() changes only this process's nice value.
     if config.priority != 0 && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, config.priority) } == -1 {
         alert(config, &format!("setpriority({}) failed {}", config.priority, http::os_error(&std::io::Error::last_os_error())));
     }
@@ -502,37 +442,24 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
     std::process::exit(0)
 }
 
-/// Binds this worker to `cpus`, as ngx_setaffinity: a notice for each CPU, then
-/// sched_setaffinity(), whose failure (an empty mask, or no such CPU online) is an alert.
 fn set_affinity(config: &conf::Config, cpus: &[usize]) {
-    // SAFETY: an all-zero cpu_set_t is the empty set CPU_ZERO makes.
     let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     for &c in cpus {
         log(&config.notice_logs, "notice", &format!("sched_setaffinity(): using cpu #{c}"));
-        // SAFETY: CPU_SET only writes the bit for a CPU below CPU_SETSIZE (1024), as the masks are.
         unsafe { libc::CPU_SET(c, &mut mask) };
     }
-    // SAFETY: sched_setaffinity() only reads the set it is given, for this process.
     if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mask) } == -1 {
         alert(config, &format!("sched_setaffinity() failed {}", http::os_error(&std::io::Error::last_os_error())));
     }
 }
 
-/// What a worker (or the single process of "master_process off") runs with, as nginx's
-/// ngx_set_environment: only what "env" names, and TZ. TZ keeps the value the process started
-/// with, though: nginx's process has read its zone before the configuration
-/// (ngx_timezone_update) and glibc's localtime_r() does not read TZ again, so "env TZ=..." changes
-/// no time nginx writes, while chrono would read the new TZ on its next call.
 fn set_environment(config: &conf::Config) {
     let started = std::env::var_os("TZ");
     let mut env = config.environment(std::env::vars_os());
     env.retain(|(k, _)| k != "TZ");
     env.extend(started.map(|tz| ("TZ".into(), tz)));
-    // SAFETY: this process has no other threads yet (the master has none when it forks and the
-    // runtime starts after this), so nothing reads the environment while it changes.
     unsafe {
         libc::clearenv();
-        // A name set_var() refuses (empty, as of "env =x") is one nobody can look up anyway.
         env.iter().filter(|(k, _)| !k.is_empty()).for_each(|(k, v)| std::env::set_var(k, v));
     }
 }
@@ -553,13 +480,9 @@ fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], se
             quit(config, &signals, http::shut_down(accepting, config.shutdown_timeout)).await
         }
     });
-    // As nginx's worker does when it exits, on stop, quit and the end of a reload.
     crate::log::flush_all();
 }
 
-/// Runs a graceful shutdown, unless a TERM or INT comes first, whether it is pending already or
-/// arrives later: nginx's worker checks for terminating before quitting on each pass, so TERM wins
-/// over QUIT even when the kernel hands the lower-numbered QUIT over first.
 async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, shutting: impl Future<Output = ()>) {
     let terminate = async {
         loop {
@@ -577,7 +500,6 @@ fn reopen(config: &conf::Config, owner: Option<libc::uid_t>) {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     log(&config.notice_logs, "notice", "reopening logs");
-    // Buffered lines go to the file they were logged for, as nginx's ngx_reopen_files flushes first.
     crate::log::flush_all();
     for (path, file) in &config.logs {
         let new = match OpenOptions::new().create(true).append(true).open(path) {
@@ -592,7 +514,6 @@ fn reopen(config: &conf::Config, owner: Option<libc::uid_t>) {
             });
             if let Err(e) = owned { log(&config.emerg_logs, "emerg", &e); continue }
         }
-        // SAFETY: both are open descriptors of this process; the one every holder of the file writes to now names the new file.
         unsafe { libc::dup3(new.as_raw_fd(), file.file.as_raw_fd(), libc::O_CLOEXEC) };
     }
 }
@@ -603,7 +524,6 @@ fn switch_user(config: &conf::Config, u: &conf::User) {
         let text = e.to_string();
         log(&config.emerg_logs, "emerg", &format!("{call} failed ({}: {})", e.raw_os_error().unwrap_or(0), text.split(" (os error").next().unwrap_or_default()));
     };
-    // SAFETY: plain system calls with ids, and a name ended by a zero byte, that the configuration holds.
     if unsafe { libc::setgid(u.gid) } == -1 { failed(format!("setgid({})", u.gid)); std::process::exit(2) }
     if unsafe { libc::initgroups(u.name.as_ptr(), u.gid) } == -1 { failed(format!("initgroups({}, {})", u.name.to_string_lossy(), u.gid)) }
     if unsafe { libc::setuid(u.uid) } == -1 { failed(format!("setuid({})", u.uid)); std::process::exit(2) }
@@ -611,10 +531,8 @@ fn switch_user(config: &conf::Config, u: &conf::User) {
 
 fn signal_fd(set: &sigset_t) -> std::io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     use std::os::fd::FromRawFd;
-    // SAFETY: set is a valid signal set; the descriptor returned is owned by nothing else.
     let fd = unsafe { libc::signalfd(-1, set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
     if fd < 0 { return Err(std::io::Error::last_os_error()) }
-    // SAFETY: fd is a new descriptor of this process, which the AsyncFd owns and closes.
     unsafe { tokio::io::unix::AsyncFd::register_with_interest(std::os::fd::OwnedFd::from_raw_fd(fd), tokio::io::Interest::READABLE) }.map_err(|e| e.into_parts().1)
 }
 
@@ -622,7 +540,6 @@ async fn next_signal(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> c_i
     use std::os::fd::AsRawFd;
     loop {
         let Ok(mut ready) = fd.readable().await else { return SIGTERM };
-        // SAFETY: an all-zero signalfd_siginfo is valid, and the read writes at most its size into it.
         let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         let n = unsafe { libc::read(fd.as_raw_fd(), (&mut info as *mut libc::signalfd_siginfo).cast(), size_of::<libc::signalfd_siginfo>()) };
         if n == size_of::<libc::signalfd_siginfo>() as isize { return info.ssi_signo as c_int }
@@ -645,8 +562,6 @@ fn main() {
     if let Err(e) = run(&a) { fail(&e, Some(&a.prefix.join(&a.error_log))) }
 }
 
-/// `twinx check <file>`: reads a configuration for checking and explaining, without creating,
-/// resolving or loading anything it names, and says what it read and what it left out.
 fn check(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { println!("{CHECK_USAGE}"); return 0 }
     let [file] = list else { eprintln!("{}\nrun \"twinx check -h\" for more", CHECK_USAGE.lines().next().unwrap_or_default()); return 2 };
@@ -665,8 +580,6 @@ fn check(list: &[String]) -> i32 {
     read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| 0)
 }
 
-/// `twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]`: reads the configuration as
-/// `twinx check` does and says where the request goes; `explain::USAGE` tells the output.
 fn explain(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { println!("{}", explain::USAGE); return 0 }
     if list.len() < 3 { eprintln!("{}", explain::missing()); return 2 }
@@ -679,8 +592,6 @@ fn explain(list: &[String]) -> i32 {
     }
 }
 
-/// Reads and builds `file`, returning how many files were read and whether the file was taken as
-/// what an http block holds, as a site file of conf.d is, and what was built.
 fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), String> {
     let text = std::fs::read_to_string(file).map_err(|e| spool::failed("open()", file, &e))?;
     config::DUMP.set(Some(Vec::new()));
@@ -737,7 +648,6 @@ fn signal(a: &Args, sig: c_int) -> i32 {
         report("error", &format!("invalid PID number \"{text}\" in \"{}\"", pid.display()), Some(&log));
         return 1
     };
-    // SAFETY: kill() takes plain numbers.
     if unsafe { libc::kill(n, sig) } == 0 { return 0 }
     let e = std::io::Error::last_os_error();
     let reason = e.to_string().split(" (os error").next().unwrap_or_default().to_string();
@@ -878,19 +788,15 @@ mod tests {
         let limit = std::time::Duration::from_secs(1);
         stream::block_on(async {
             let fd = signal_fd(&set).unwrap();
-            // A request kept busy: the graceful shutdown never ends by itself.
             let busy = std::future::pending::<()>;
-            // Both pending at once: the kernel hands over QUIT first.
             unsafe { libc::raise(SIGTERM); libc::raise(SIGQUIT) };
             assert_eq!(next_signal(&fd).await, SIGQUIT);
             assert!(tokio::time::timeout(limit, quit(&config, &fd, busy())).await.is_ok());
-            // TERM arriving later, while the shutdown waits.
             unsafe { libc::raise(SIGQUIT) };
             assert_eq!(next_signal(&fd).await, SIGQUIT);
             let later = async { tokio::time::sleep(std::time::Duration::from_millis(50)).await; unsafe { libc::raise(SIGTERM) }; std::future::pending::<()>().await };
             let quitting = async { tokio::select! { () = quit(&config, &fd, busy()) => {}, () = later => {} } };
             assert!(tokio::time::timeout(limit, quitting).await.is_ok());
-            // Without TERM, the shutdown waits for the request.
             assert!(tokio::time::timeout(std::time::Duration::from_millis(50), quit(&config, &fd, busy())).await.is_err());
         });
     }

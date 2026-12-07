@@ -1,8 +1,5 @@
-//! The backends module: the free functions that read the fastcgi, grpc, uwsgi, scgi and memcached directives.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const BACKENDS_DIRECTIVES: &[Spec] = &[
     ("proxy_send_lowat", HSL, 1, 1, false),
     ("fastcgi_pass", LOC | LIF, 1, 1, false),
@@ -114,7 +111,6 @@ pub(super) const BACKENDS_DIRECTIVES: &[Spec] = &[
     ("uwsgi_modifier2", HSL, 1, 1, false),
 ];
 
-// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! backends_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub fastcgi: Option<Arc<Proxy>>,
     pub memcached: Option<Arc<Proxy>>,
@@ -209,13 +205,6 @@ macro_rules! backends_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [
     pub uwsgi_modifier: [u8; 2],
 } } }
 
-/// Finds the FastCGI traps at each level with its own `fastcgi_pass`, from the directives
-/// analysis kept: no `fastcgi_param SCRIPT_FILENAME` applies there (the stock `fastcgi_params`
-/// file has none, unlike `fastcgi.conf`), so PHP-FPM finds no script; or a regex location for
-/// `.php` passes the request on without checking that the script exists (`try_files`, or an
-/// `if` with `-f` or `-e`), so with `cgi.fix_pathinfo` a request such as `/uploads/x.jpg/a.php`
-/// runs `x.jpg` as PHP. Whether SCRIPT_FILENAME is passed is only noted as not known when an
-/// include was not read, since it may have set it.
 pub(super) fn fastcgi_traps(block: &[Directive]) -> Vec<(String, String)> {
     fn kept(block: &[Directive], name: &str) -> Vec<Skipped> {
         SKIPPED.with_borrow(|t| t.get(&(block.as_ptr() as usize)).map(|k| k.iter().filter(|s| s.name == name).cloned().collect()).unwrap_or_default())
@@ -252,7 +241,6 @@ pub(super) fn fastcgi_traps(block: &[Directive]) -> Vec<(String, String)> {
 }
 
 impl Builder<'_> {
-    /// Reads the fastcgi, grpc, uwsgi, scgi and memcached directives of an http level; false when `d` is not one of them.
     pub(super) fn backends_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
         let Pending { grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, own_proxy, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
@@ -345,7 +333,6 @@ impl Builder<'_> {
             }
             "fastcgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                // Analysis finds fastcgi_param among the directives it keeps, as it did when twinx left it out.
                 if fastcgi_params.is_none() { level.skipped.retain(|s| s.name != "fastcgi_param"); }
                 fastcgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
@@ -363,7 +350,6 @@ impl Builder<'_> {
                     if re.captures_len() != 3 { return Err(at(format!("pattern \"{}\" must have 2 captures", d.args[0]))); }
                     level.fastcgi_split_path_info = Some(re);
                 }
-                // Analysis finds them among the directives it keeps, as it did when twinx left them out.
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
                 SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
@@ -372,7 +358,6 @@ impl Builder<'_> {
             }
             "fastcgi_pass" => {
                 level.fastcgi = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?));
-                // Analysis finds fastcgi_pass among the directives it keeps, as it did when twinx left it out.
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
                 SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));

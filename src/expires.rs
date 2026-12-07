@@ -40,7 +40,6 @@ pub fn http_date(t: i64) -> String {
     let day = day - (365 * year + year / 4 - year / 100);
     let month = (5 * day + 2) / 153;
     let (day, year) = (day - (153 * month + 2) / 5 + 1, era * 400 + year + i64::from(month >= 10));
-    // The years chrono can hold; it gives the epoch for the others.
     if !(-262_143..=262_142).contains(&year) { return http_date(0) }
     let (w, m) = (days.rem_euclid(7) as usize * 3, month as usize * 3);
     let mut b = *b"Thu, 01 Jan 1970 00:00:00 GMT";
@@ -84,7 +83,6 @@ pub fn http_time(s: &str) -> Option<i64> {
     if fmt == 0 { year = digits(p + 10, 4).filter(|_| at(p + 9) == b' ')?; }
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     if hour > 23 || min > 59 || sec > 59 || day > MDAYS[month] || day == 29 && month == 1 && !leap { return None }
-    // Gauss's formula, with the year starting in March.
     let (month, year) = if month < 2 { (month as i64 + 11, year - 1) } else { (month as i64 - 1, year) };
     let days = 365 * year + year / 4 - year / 100 + year / 400 + 367 * month / 12 - 30 + day - 1 - 719_527 + 31 + 28;
     Some(days * 86_400 + hour * 3600 + min * 60 + sec)

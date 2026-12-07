@@ -1,8 +1,5 @@
-//! The access module: the free functions that read allow, deny and set_real_ip_from.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const ACCESS_DIRECTIVES: &[Spec] = &[
     ("set_real_ip_from", SSM, 1, 1, false),
     ("allow", SSM, 1, 1, false),
@@ -35,7 +32,6 @@ pub(super) const ACCESS_DIRECTIVES: &[Spec] = &[
     ("auth_request_set", HSL, 2, 2, false),
 ];
 
-// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub auth_basic: Option<Template>,
     pub secure_link: Option<Arc<crate::secure_link::SecureLink>>,
@@ -59,9 +55,6 @@ macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$(
 } } }
 use super::rewrite::set;
 
-/// KTLS changes nothing: twinx keeps TLS in user space.
-/// Like nginx, what is not an address or a network is a host name, resolved once when reading:
-/// so "1" is 0.0.0.1, as inet_aton() reads it.
 pub(super) fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
     if arg == "unix:" { return Ok(crate::geo::net(&crate::unix::PEER.ip().to_string()).into_iter().collect()) }
     if let Some(net) = crate::geo::net(arg) { return Ok(vec![net]) }
@@ -72,7 +65,6 @@ pub(super) fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
     if nets.is_empty() { Err(not_found()) } else { Ok(nets) }
 }
 
-/// The client an allow or deny rule takes, in http and in stream: None for "all".
 pub(super) fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
     match arg {
         "all" => Ok(None),

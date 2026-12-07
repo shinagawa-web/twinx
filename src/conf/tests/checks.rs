@@ -46,7 +46,6 @@ fn directives_given_twice() {
     ] {
         assert!(build_text(conf).is_ok(), "{conf}");
     }
-    // A quic listen is a socket of its own, so it is no duplicate of a TCP one on the same port.
     let conf = "http { server { listen 8080; listen 8080 quic; } }";
     assert!(crate::config::analysis(|| build_text(conf)).0.is_ok(), "{conf}");
     assert!(REPEATED.iter().all(|r| directives().any(|d| d.0 == *r)));
@@ -96,7 +95,6 @@ fn refuses_what_nginx_refuses() {
 #[test]
 fn errors() {
     assert_eq!(build_text("nope;").unwrap_err(), "unknown directive \"nope\" in t.conf:1");
-    // Lua is read to its end, and serving still refuses it.
     let e = build_text("http { server { location / {\ncontent_by_lua_block { ngx.say('}') } } } }").unwrap_err();
     assert_eq!(e, "unknown directive \"content_by_lua_block\" in t.conf:2");
     assert_eq!(build_text("listen 80;").unwrap_err(), "\"listen\" directive is not allowed here in t.conf:1");
@@ -120,7 +118,6 @@ fn errors() {
 
 #[test]
 fn directives_the_reference_nginx_is_not_built_with_are_unknown() {
-    // As the reference nginx answers them, whatever their arguments or context in nginx's source.
     for name in NOT_BUILT {
         let (built, notes) = analyzed(&format!("{name} a b c d;\nevents {{ }}\nhttp {{ server {{ listen 127.0.0.1:8080; }} }}"));
         assert!(built.is_ok(), "{name}: {built:?}");
@@ -149,13 +146,11 @@ fn directives_that_need_what_twinx_lacks_say_what_it_lacks() {
         assert!(built.is_ok(), "{name}: {built:?}");
         assert_eq!(notes, [format!("t.conf:1: {message}")]);
     }
-    // nginx's own checks still come first.
     assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
 }
 
 #[test]
 fn a_wrong_argument_count_is_refused_as_nginx_refuses_it() {
-    // As nginx 1.30.6 refuses each, whether twinx implements the directive or skips it.
     let refused = |text: &str| analyzed(text).0.unwrap_err();
     let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
     assert_eq!(refused("events { }\nhttp {\naio;\n}"), invalid("aio", 3));
@@ -185,11 +180,9 @@ fn a_wrong_argument_count_is_refused_as_nginx_refuses_it() {
     assert_eq!(refused("events { } http { types_hash_max_size; }"), invalid("types_hash_max_size", 1));
     assert_eq!(refused("events { } http { gzip_proxied; }"), invalid("gzip_proxied", 1));
     assert_eq!(refused("events { } http { keepalive_disable msie6 safari none; }"), invalid("keepalive_disable", 1));
-    // Serving refuses them too, by their count.
     assert_eq!(build_text("http { server { location / { satisfy; } } }").unwrap_err(), invalid("satisfy", 1));
     assert_eq!(build_text("http { gzip_proxied; }").unwrap_err(), invalid("gzip_proxied", 1));
     assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), invalid("break", 1));
-    // A valid count is accepted: a block, NGX_CONF_1MORE and NGX_CONF_2MORE, and skipped ones.
     let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\nread_ahead 0;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");
     assert!(built.is_ok(), "{built:?}");
     let (built, _) = analyzed("events { } http { log_format f '$uri' '$host' '$status'; server { listen 127.0.0.1:8080; location / { proxy_set_header A b; } } }");

@@ -49,22 +49,15 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
     let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or([None; 2], |b| b.1);
     let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && config.servers.iter().any(|s| s.reuseport.contains(&addr));
-    // As ngx_clone_listening: with reuseport, one socket for each worker, which accepts only on
-    // its own (see `own`), and the kernel spreads the connections over them. The n-th of the open
-    // sockets on an address, kept over a reload or passed to a new binary, is the n-th worker's.
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
     let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(Default::default, |o| o.1);
     let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr)), |o| -> std::io::Result<TcpListener> {
-        // A socket opened without reuseport takes it on, as nginx's add_reuseport on a reload.
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         o.0.try_clone()
     });
     addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
 }
 
-/// The listening sockets a worker accepts on: of the sockets of an address with reuseport, only
-/// its own. As nginx's ngx_event_process_init, which skips the other workers' sockets but does
-/// not close them, the worker still holds them all; it only polls its own.
 pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::Result<Vec<(TcpListener, SocketAddr)>> {
     let mut mine = Vec::new();
     for (i, (l, addr)) in listeners.iter().enumerate() {
@@ -88,12 +81,9 @@ fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Opt
     Ok(socket.into())
 }
 
-/// Sets the options of `listen` on a listening socket as nginx's ngx_configure_listening_sockets
-/// does, after listen(); a failure there is only an alert in nginx, which goes on, and twinx goes on too.
 fn sockopts(socket: &socket2::Socket, opts: crate::conf::SockOpts) {
     use std::os::fd::AsRawFd;
     let set = |level: i32, name: i32, value: libc::c_int| {
-        // SAFETY: the option value is a c_int that lives through the call.
         unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
     };
     if let Some((on, [idle, intvl, cnt])) = opts.keepalive {
@@ -103,8 +93,6 @@ fn sockopts(socket: &socket2::Socket, opts: crate::conf::SockOpts) {
         if cnt > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, cnt as libc::c_int); }
     }
     if let Some(n) = opts.fastopen { set(libc::IPPROTO_TCP, libc::TCP_FASTOPEN, n); }
-    // nginx gives TCP_DEFER_ACCEPT 1 second: it cannot know how long a connection waited, and
-    // one may skip the deferred queue with syncookies.
     if opts.deferred { set(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 1); }
 }
 
@@ -174,7 +162,6 @@ tokio::task_local! {
     static SEAT: Seat;
 }
 
-/// A place among worker_connections, or their number when there is none.
 pub(crate) fn seat() -> Result<Seat, usize> {
     PLACES.with_borrow_mut(|p| {
         if p.free <= p.total / 16 && !p.waiting.is_empty() {
@@ -232,7 +219,6 @@ fn number() -> u64 {
 }
 
 pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> Result<Vec<JoinHandle<()>>, String> {
-    // Each listening socket and the channel to the master take a place in nginx.
     PLACES.with_borrow_mut(|p| (p.total, p.free, p.logs) = (config.connections, config.connections.saturating_sub(listeners.len() + 1), config.warn_logs.clone()));
     let mut listening = Listening::new(listeners).map_err(|e| e.to_string())?;
     let addrs: Vec<(SocketAddr, bool)> = listeners.iter().map(|(_, a)| (*a, config.servers.iter().any(|s| s.ssl.contains(a)))).collect();
@@ -245,7 +231,6 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
             let (i, accepted) = listening.next().await;
             let (addr, tls) = addrs[i];
             if accepted.is_ok() { crate::shm::count(Stat::Accepted) }
-            // Out of descriptors, say: accept() is tried again a little later.
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| s.set_nonblocking(true).and_then(|()| TcpStream::from_std(s)).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
             let seat = match seat() {
                 Ok(seat) => seat,
@@ -284,7 +269,6 @@ pub async fn handed(config: Arc<Config>, client: Stream, addr: SocketAddr, (loca
     }
 }
 
-/// The listening sockets in an epoll of this worker's own, so that the kernel wakes one worker for each new connection.
 struct Listening {
     epoll: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     sockets: Vec<(TcpListener, u64, bool)>,
@@ -293,15 +277,11 @@ struct Listening {
 impl Listening {
     fn new(listeners: &[(TcpListener, SocketAddr)]) -> std::io::Result<Self> {
         use std::os::fd::FromRawFd;
-        // SAFETY: a plain system call; the descriptor it returns is owned by nothing else.
         let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if fd < 0 { return Err(std::io::Error::last_os_error()) }
-        // SAFETY: fd is a new descriptor of this process.
         let epoll = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        // The socket keeps the options it was opened with; the event loop needs it non-blocking.
         let sockets = listeners.iter().map(|(l, a)| l.try_clone().and_then(|l| l.set_nonblocking(true).map(|()| (l, 0, crate::unix::is(a))))).collect::<std::io::Result<Vec<_>>>()?;
         for (i, (l, ..)) in sockets.iter().enumerate() { watch(&epoll, l, i, libc::EPOLL_CTL_ADD)? }
-        // SAFETY: the AsyncFd owns the descriptor and closes it.
         let epoll = unsafe { tokio::io::unix::AsyncFd::register_with_interest(epoll, tokio::io::Interest::READABLE) }.map_err(|e| e.into_parts().1)?;
         Ok(Self { epoll, sockets })
     }
@@ -311,7 +291,6 @@ impl Listening {
         loop {
             let Ok(mut ready) = self.epoll.readable().await else { return std::future::pending().await };
             let mut event = libc::epoll_event { events: 0, u64: 0 };
-            // SAFETY: event has room for the one event asked for.
             if unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), &mut event, 1, 0) } < 1 { ready.clear_ready(); continue }
             let i = event.u64 as usize;
             let (listener, accepts, unix) = &mut self.sockets[i];
@@ -320,7 +299,6 @@ impl Listening {
                 Err(e) => return (i, Err(e)),
                 Ok(got) => {
                     *accepts += 1;
-                    // The kernel wakes the worker that added the socket first: adding it again now and then lets the others take their turn.
                     if *accepts % 16 == 1 && watch(self.epoll.get_ref(), listener, i, libc::EPOLL_CTL_DEL).is_ok() { let _ = watch(self.epoll.get_ref(), listener, i, libc::EPOLL_CTL_ADD); }
                     return (i, Ok(got))
                 }
@@ -332,7 +310,6 @@ impl Listening {
 fn watch(epoll: &std::os::fd::OwnedFd, listener: &TcpListener, i: usize, op: i32) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let mut event = libc::epoll_event { events: (libc::EPOLLIN | libc::EPOLLEXCLUSIVE) as u32, u64: i as u64 };
-    // SAFETY: both descriptors are open, and event is read only.
     if unsafe { libc::epoll_ctl(epoll.as_raw_fd(), op, listener.as_raw_fd(), &mut event) } < 0 { return Err(std::io::Error::last_os_error()) }
     Ok(())
 }
@@ -350,7 +327,6 @@ fn refused(config: &Config, addr: SocketAddr, n: usize) {
     server.level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
-/// Kept small, as it is copied when made, spawned and done: what few connections use is boxed where it is awaited.
 fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), fresh: Busy) -> impl Future<Output = ()> {
     async move {
         let _active = Counted::new(Stat::Active);
@@ -412,8 +388,6 @@ fn status_code(answer: &[u8]) -> Option<u16> {
 }
 
 fn line_end(buf: &[u8]) -> Option<usize> {
-    // SAFETY: memchr() reads the buffer's length from its start, and gives a
-    // place in it or null.
     let lf = unsafe { libc::memchr(buf.as_ptr().cast(), b'\n'.into(), buf.len()) };
     (!lf.is_null()).then(|| lf as usize - buf.as_ptr() as usize + 1)
 }
@@ -437,7 +411,6 @@ pub(crate) struct Origin {
 
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
     let mut fresh = Some(fresh);
-    // Early data, if the client sent any, is the start of the first request.
     let mut buf = early;
     let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((Instant::now(), 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
@@ -455,9 +428,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let mut phase = Phase::default();
         let default = config.servers.iter().find(|s| s.listen.contains(&listen)).unwrap_or(&config.servers[0]);
         let buffers = |host: Option<&str>| server(config, listen, host).0.level.large_header_buffers;
-        // Whether client_header_timeout ran out, and if so whether the request line had come.
         let mut timed_out = None;
-        // The room is one u32, so that the future of the connection stays small.
         let (end, overflowed, mut room) = loop {
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
             let empty = buf.iter().take_while(|&&c| c == b'\r' || c == b'\n').count();
@@ -481,8 +452,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 None => None,
             };
             let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
-            // client_header_timeout: as nginx, from the accept for the first request, from its
-            // first byte for a later one; between requests keepalive_timeout waits instead.
             let pipe = matches!(stream, Stream::Pipe(_));
             let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { connected } else { started }).checked_add(default.level.client_header_timeout)).flatten();
             let got = if let Some(n) = early { n } else {
@@ -497,8 +466,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 got
             };
             if got == 0 {
-                // nginx closes the request with 408 and no answer once part of it has come;
-                // a connection that sent nothing is just closed.
                 if !buf.is_empty() && head_by.is_some_and(|d| Instant::now() >= d) {
                     timed_out = Some(buf.contains(&b'\n'));
                     break (buf.len(), Some(408), 0);
@@ -544,7 +511,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let parsed = overflowed.map_or(parsed, Err);
         let parsed = origin.as_ref().and_then(|o| o.refuse).map_or(parsed, Err);
         if let Some(line_read) = timed_out {
-            // As ngx_http_read_request_header: c->timedout, so that reset_timedout_connection applies.
             r.shared.timedout.store(true, Ordering::Relaxed);
             let action = if line_read { "headers" } else { "line" };
             log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client request {action}"), "");
@@ -565,7 +531,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let reading = if !(reads_body(level, &server.level.script) || r.method == "PUT" && level.dav_methods & 1 != 0) { Reading::Discarded } else if !mirrored(level) && (level.proxy.is_some() && (level.grpc || streams_body(level, (level.scgi || level.uwsgi) && matches!(framing, Ok(None)))) || level.fastcgi.is_some() && !level.fastcgi_request_buffering) { Reading::Unbuffered } else { Reading::Buffered };
         if framing.is_ok() { if let Some(tell) = origin.as_mut().and_then(|o| o.reading.take()) { tell(reading, level.client_body_timeout, level.http2_chunk_size, level.limit_req.is_empty() && level.auth_request.is_none()); } }
         let discarded = origin.is_some() && reading == Reading::Discarded;
-        // As nginx discards a body it does not read: answer first, then drop what is still owed.
         let late = origin.is_none() && reading == Reading::Discarded;
         let limited = framing.is_ok_and(|n| origin.is_some() && matches!(take_body(&buf, n, level.max_body), Ok(None))) && preaccess(server, found, &r, &stream).await;
         let parsed = match framing {
@@ -597,7 +562,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                     let room = room as usize;
                     u32::try_from(in_memory(level.body_buffer, length.is_none(), buf.len().min(room), room)).unwrap_or(u32::MAX)
                 };
-                // A body bound for a file goes there as it comes, so that a connection holds little more than client_body_buffer_size of it.
                 let spills = length.filter(|&n| n > 0 && !unbuffered(level, false) && (level.body_in_file_only || n > room as u64 || (origin.is_some() && n > level.body_buffer)));
                 let mut spill: Option<Spill> = None;
                 loop {
@@ -626,15 +590,10 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                         }
                         Err(status) => break Err(status),
                     } }
-                    // client_body_timeout is the time between two reads of the body. On expiry nginx
-                    // terminates the request with 408: no answer, 408 in the access log. An HTTP/2
-                    // or HTTP/3 stream (a pipe) times its body out itself, with RST_STREAM.
                     let (asked, wait) = (Instant::now(), (!matches!(stream, Stream::Pipe(_))).then_some(level.client_body_timeout));
                     if read_into(&mut stream, &mut buf, wait).await == 0 {
                         if let Some(s) = spill.take() { s.remove(level); }
                         if wait.is_none_or(|w| asked.elapsed() < w) { return; }
-                        // As ngx_http_do_read_client_request_body: c->timedout, so that
-                        // reset_timedout_connection resets the connection instead of closing it.
                         r.shared.timedout.store(true, Ordering::Relaxed);
                         break Err(408);
                     }
@@ -655,9 +614,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let unread = r.shared.unread.lock().unwrap().take();
         let (unbuffered, cut) = (unread.is_some(), unread.as_ref().is_some_and(|u| u.cut));
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
-        // reset_timedout_connection: nginx sets SO_LINGER 0 on a timed-out connection (not on
-        // QUIC) and closes it at once, so the client gets an RST, not a FIN or close_notify.
-        // The setting is the final location's, which exchange leaves in Shared.
         let reset = r.shared.reset_timedout.load(Ordering::Relaxed) && idle.is_none() && r.shared.timedout.load(Ordering::Relaxed) && stream.tcp().is_some();
         if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing) && !reset) {
             let drained = if late { discard(&mut u, &mut stream, level.max_body, lingering(level)).await } else { pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_ok() };
@@ -671,7 +627,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         }
         if idle.is_none() || cut || SHUTTING.load(Ordering::SeqCst) || matches!(stream, Stream::Pipe(_)) {
             let lingers = match level.lingering_close {
-                // Closing with something unread resets the connection, which can destroy the answer before the client reads it.
                 Some(false) => !discarded && (parsed.is_err() || unbuffered || piped || !buf.is_empty() || stream.waiting()),
                 always => always.is_some(),
             };
@@ -958,7 +913,6 @@ pub(crate) struct Response {
     told: Option<Option<usize>>,
     unbuffered: bool,
     http09: bool,
-    /// Boxed twice, a thin pointer, to keep the answer small.
     status_line: Option<Box<Box<[u8]>>>,
 }
 
@@ -975,7 +929,6 @@ impl Response {
 const PIECE: u64 = 32768;
 
 #[derive(Debug)]
-/// directio: the alignment of reads when nginx's directio put O_DIRECT on the file, else 0.
 struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
 
 impl FileBody {
@@ -984,10 +937,6 @@ impl FileBody {
         self.got(self.file.read_at(buf, self.start + at), buf.len(), asked)
     }
 
-    /// A read of a file with O_DIRECT, as nginx's ngx_output_chain does it: a read at an offset
-    /// and of a length aligned to directio_alignment goes into a buffer aligned the same; any other
-    /// read turns O_DIRECT off while it reads, as ngx_output_chain_copy_buf does for an unaligned
-    /// buffer.
     fn read_direct(&self, from: u64, buf: &mut [u8], (r, level): (&Request, &Level)) -> std::io::Result<usize> {
         let align = self.directio;
         if from.is_multiple_of(align as u64) && buf.len().is_multiple_of(align) {
@@ -1013,10 +962,8 @@ impl FileBody {
             return read
         }
         let spare = buf.spare_capacity_mut()[..len].as_mut_ptr().cast();
-        // SAFETY: pread writes at most len bytes into the spare capacity.
         let got = usize::try_from(unsafe { libc::pread(std::os::fd::AsRawFd::as_raw_fd(&self.file), spare, len, (self.start + at) as libc::off_t) });
         let got = got.map_err(|_| std::io::Error::last_os_error());
-        // SAFETY: pread wrote that many bytes past the length.
         if let Ok(n) = got { unsafe { buf.set_len(buf.len() + n) } }
         self.got(got, len, asked)
     }
@@ -1035,13 +982,11 @@ impl FileBody {
 fn load(r: &Request, level: &Level, resp: &mut Response) {
     let Some(file) = resp.file.take() else { return };
     let mut body = Vec::with_capacity(file.len as usize);
-    // One read gives less than 2 GB.
     if (0..file.len).step_by(1 << 30).all(|at| file.read_spare(at, &mut body, (file.len - at).min(1 << 30) as usize, (r, level))) { resp.body = body; return }
     resp.cut = Some(Box::new(Cut { length: None, malformed: true, failed: None }));
 }
 
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
-    // With directio nginx reads the file instead of using sendfile (ngx_output_chain_as_is).
     let direct = asked.1.sendfile && file.coder.is_none() && file.directio == 0 && matches!(stream, Stream::Tcp(_));
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { file.len.min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending) = (send_timeout(asked.1), Some(ending));
@@ -1054,7 +999,6 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
             return sent
         }
         loop {
-            // With directio, first a read up to the next aligned offset, as ngx_output_chain_align_file_buf.
             let align = file.directio as u64;
             let n = if align > 0 && !file.start.is_multiple_of(align) { (align - file.start % align).min(file.len).min(PIECE) } else { file.len.min(PIECE) };
             let piece = &mut buf[..n as usize];
@@ -1179,9 +1123,7 @@ impl Store {
         }
         let Some(zone) = &self.zone else { return };
         let (status, ctype, headers) = self.head;
-        // A temporary file that cannot be made leaves the response uncached, as with nginx.
         let _ = zone.put((&self.keys.0, &self.keys.1), (status, ctype, headers, body), self.told, self.times, (self.vary.0, &self.vary.1), self.temp.as_ref().map(|t| (t.0.as_path(), t.1.as_slice())));
-        // Only then do the requests waiting for it go on.
         drop(self.lock);
     }
 }
@@ -1332,9 +1274,6 @@ fn redirect(status: u16, location: String) -> Response {
     resp
 }
 
-/// The state of a run of the rewrite module's script: the level the if blocks that hold give,
-/// whether a rewrite changed the URI (`moved`) and asks for a new location search (`changed`),
-/// and, for `twinx explain`, the lines of what the run does.
 pub(crate) struct Script<'a> {
     pub level: &'a Level,
     pub changed: bool,
@@ -1368,9 +1307,6 @@ fn assign(to: &mut Cow<'_, Request>, name: &str, value: String) {
     }
 }
 
-/// Runs the rewrite module's script `ops` on `to`, as serving does, and as `twinx explain` does
-/// when `s.said` is set: it then adds a line for each if that holds or that explain cannot
-/// evaluate, each rewrite that matches and the return that ends the run.
 pub(crate) fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> Stop<'a> {
     for op in ops {
         let rw = match op {
@@ -1526,7 +1462,6 @@ async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Optio
         crate::limit::Verdict::Pass(ms, e, zone) => {
             log_at(level, r, crate::conf::LEVELS[severity.saturating_sub(1).max(1)], &format!("delaying request{dry}, excess: {}, by zone \"{zone}\"", excess(e)), "");
             if !level.limit_req_dry_run && !delayed(Duration::from_millis(ms), client).await {
-                // As nginx's ngx_http_test_reading: a client that closes during the delay ends the request at once.
                 let _ = r.shared.limit_req.set("DELAYED");
                 log_at(level, r, "info", "client prematurely closed connection", "");
                 return Some(Box::new(Response { status: 499, ..Response::default() }));
@@ -1542,7 +1477,6 @@ async fn limit_req(level: &Level, r: &Request, client: Option<&Stream>) -> Optio
     (status == "REJECTED").then(|| Box::new(special(level.limit_req_status)))
 }
 
-/// Sleeps out a limit_req delay; false when the client went away first. A shutdown does not cut it short, as in nginx.
 async fn delayed(delay: Duration, client: Option<&Stream>) -> bool {
     let sleep = tokio::time::sleep(delay);
     match client {
@@ -1551,8 +1485,6 @@ async fn delayed(delay: Duration, client: Option<&Stream>) -> bool {
     }
 }
 
-/// Whether the allow and deny rules of `level` deny a client at `ip`: the first rule that takes it
-/// decides.
 pub fn denied(level: &Level, ip: std::net::IpAddr) -> bool {
     let ip = crate::geo::mapped(ip);
     level.access.iter().find(|(net, _)| crate::geo::takes(net.as_ref(), ip)).is_some_and(|(_, allow)| !*allow)
@@ -1666,8 +1598,6 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
     let (resp, at, moved) = answer(server, &sub, Ok(()), found, None).await;
     let mut done = moved.map_or(sub, |m| *m);
     done.upstream = resp.upstream.clone();
-    // As nginx does, the subrequest is logged when it ends, before the main request, by the level it ended at;
-    // $request_method is the main request's there.
     if at.log_subrequest && !at.access_log.is_empty() {
         let (logged, sent) = (Request { method: method.to_string(), ..done.clone() }, Sent { status: resp.status, headers: resp.headers.clone(), ..Sent::default() });
         at.access_log.iter().for_each(|log| log.write(at, &logged, &sent));
@@ -2156,7 +2086,6 @@ async fn stream_stdin(u: &mut Unread, client: &mut Stream, to: &mut Stream, max:
             raw.extend_from_slice(&buf[..got]);
         }
     }
-    // An HTTP/2 body ends with the stream, which may come after the declared length.
     let (streamed, mut out) = (matches!(client, Stream::Pipe(_)), Vec::new());
     while u.left > 0 || streamed {
         let waiting = u.left == 0 && !out.is_empty();
@@ -2284,7 +2213,6 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let rate = crate::conf::size(&level.fastcgi_limit_rate.render(r, &Sent::default())).unwrap_or(0);
     let watch = !level.fastcgi_ignore_client_abort && stored.is_none();
     let (mut feeding, watching) = if streams { (client.as_deref_mut(), None) } else { (None, client.as_deref().filter(|_| watch)) };
-    // A buffered answer to be cached, or to HEAD, is read whole; any other goes on as nginx's event pipe takes it once the head is in.
     let pipes = stored.is_none() && r.method != "HEAD";
     let (mut out, headers, at, url, streamed) = loop {
         let Some(i) = up.choose(&mut tried, &mut hashed).filter(|_| tries > 0) else { if timed { fail("timeout") } return gave(if timed { 504 } else { 502 }, &addrs) };
@@ -2356,7 +2284,6 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         break (out, headers, at, url, None);
     };
     let ctype = headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map(|h| h.1.clone());
-    // Content-Length is the body's own, sent once as for any answer.
     let kept: Vec<_> = headers.iter().filter(|h| !["status", "content-type", "content-length"].iter().any(|n| h.0.eq_ignore_ascii_case(n))).cloned().collect();
     let (status, mut body) = (crate::fastcgi::status(&headers), out.split_off(at));
     let upstream_addr = Some(addrs.join(", "));
@@ -2375,8 +2302,6 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let buffered = !unbuffered(&headers);
         let (mine, theirs) = tokio::io::duplex(65536);
         let home = Some((up.clone(), addr.clone(), tag)).filter(|_| level.fastcgi_keep_conn);
-        // The task waits a little longer than the reader, so that a timeout cuts the answer short rather than ending it.
-        // What the application says in stderr after the head is logged as nginx logs it, while reading upstream.
         let logs = level.error_log.iter().any(|l| crate::conf::LEVELS.iter().position(|v| *v == "error") >= Some(l.1));
         let stderr = logs.then(|| {
             let (logs, req, url) = (Level { error_log: level.error_log.clone(), ..Level::default() }, r.clone(), url.clone());
@@ -2509,7 +2434,6 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
     }
 }
 
-/// The sizes of the buffers a FastCGI answer is read into: those of fastcgi_buffer_size, fastcgi_buffers and fastcgi_busy_buffers_size when it is buffered.
 fn fastcgi_sizes(level: &Level, buffered: bool) -> Result<Sizes, usize> {
     let (first, (count, size)) = (level.fastcgi_buffer_size, level.fastcgi_buffers);
     if buffered { Ok(Sizes { first, count, size, busy: level.fastcgi_busy_buffers_size.unwrap_or(2 * first.max(size)) }) } else { Err(first) }
@@ -2517,14 +2441,6 @@ fn fastcgi_sizes(level: &Level, buffered: bool) -> Result<Sizes, usize> {
 
 type FastcgiTail = (Option<(Arc<Upstream>, Addr, usize)>, Option<Box<dyn Fn(&[u8])>>);
 
-/// Passes a FastCGI answer's stdout on after its head. When the connection fails before the answer
-/// is whole, the pipe is told so, and the answer is cut off as nginx cuts it: a failed read always,
-/// and the end of the connection only for a buffered answer with fastcgi_keep_conn, the one case
-/// where nginx's event pipe still waits for a record then. Otherwise the end of the connection ends
-/// the answer. A buffered answer without fastcgi_keep_conn is done at its empty stdout record, but
-/// nginx's event pipe only parses a buffer that is full or read to its end, so it does not close the
-/// connection there: it reads on to FCGI_END_REQUEST or the end, ignoring later stdout, and a failed
-/// read after that record no longer cuts the answer off.
 async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::DuplexStream, wait: Duration, (home, stderr): FastcgiTail, (failed, buffered): (crate::stream::Failed, bool)) {
     let (mut chunk, mut done) = (vec![0; 16384], false);
     loop {
@@ -2532,17 +2448,13 @@ async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::Dup
             if kind == crate::fastcgi::STDERR { if let Some(log) = &stderr { log(&buf[content.clone()]) } }
             let closed = content.is_empty();
             if kind == crate::fastcgi::STDOUT && !done && tokio::io::AsyncWriteExt::write_all(&mut to, &buf[content]).await.is_err() { return }
-            // nginx is done at the empty stdout record, but still logs the stderr records read with it.
             done |= kind == crate::fastcgi::STDOUT && closed && buffered && home.is_none();
             buf.drain(..total);
             if kind == crate::fastcgi::END_REQUEST {
-                // The whole answer was taken: with fastcgi_keep_conn the connection serves the next request.
                 if let Some((up, addr, tag)) = home.filter(|_| buf.is_empty()) { up.put(from, addr, tag) }
                 return
             }
         }
-        // Reading on after the empty stdout record keeps the connection open as nginx keeps it, so the
-        // application can still send FCGI_END_REQUEST.
         let lost = match tokio::time::timeout(wait, from.stream.read(&mut chunk)).await {
             Ok(Ok(n)) if n > 0 => { buf.extend_from_slice(&chunk[..n]); continue }
             Ok(Ok(_)) => (buffered && home.is_some()).then_some((None, std::io::ErrorKind::UnexpectedEof)),
@@ -2558,7 +2470,6 @@ async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::Dup
 async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, client: Option<&mut Stream>) -> Response {
     if let Some((name, path)) = tried_file(tf, level, r) {
         let to = Request { uri: name, ..r.clone() };
-        // A file found goes to the proxied or FastCGI server, as nginx's try_files only sets the URI.
         return upstream(level, &to, prefix, client, || if to.uri.ends_with('/') { index(level, &to, &path) } else { file_at(level, &to, path) }).await;
     }
     match &tf.fallback {
@@ -2567,13 +2478,10 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
     }
 }
 
-/// The directory try_files looks for its files in: the level's alias, or its root.
 pub(crate) fn try_files_dir(level: &Level, r: &Request) -> PathBuf {
     level.alias.clone().unwrap_or_else(|| root(level, r))
 }
 
-/// The first of try_files' files that exists, as the URI it sets and the path found; serving and
-/// explain both ask it.
 pub(crate) fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, PathBuf)> {
     tf.files.iter().find_map(|(name, dir)| {
         let name = name.render(r, &Sent::default());
@@ -2583,12 +2491,10 @@ pub(crate) fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(S
     })
 }
 
-/// A file opened without waiting for the other end of a named pipe.
 fn nonblocking(p: &std::path::Path) -> crate::ofc::Opened {
     std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).and_then(|f| f.metadata().map(|m| (f, m)))
 }
 
-/// The file at p, through the level's open_file_cache when it has one.
 fn opened(level: &Level, r: &Request, p: &std::path::Path) -> crate::ofc::Opened {
     unlinked(level, r, p, libc::O_RDONLY | libc::O_NONBLOCK)?;
     match &level.open_file_cache {
@@ -2597,10 +2503,6 @@ fn opened(level: &Level, r: &Request, p: &std::path::Path) -> crate::ofc::Opened
     }
 }
 
-/// What nginx's ngx_open_cached_file finds at p with test_only, as try_files and index ask it:
-/// with open_file_cache, the file as the cache has it (opened and kept, so within
-/// open_file_cache_valid a file deleted since is still found, and with open_file_cache_errors a
-/// file created since is not); without it, a stat.
 pub(crate) fn tested(level: &Level, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
     unlinked(level, r, p, libc::O_PATH)?;
     match level.open_file_cache {
@@ -2866,13 +2768,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let sent = Sent { status, bytes, body, complete: written && !cut && !silent, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
-    // As nginx's c->timedout: `return 444` (NGX_HTTP_CLOSE) closes the connection as a timeout
-    // does, and so does a send that did not finish (send_timeout; a client that left gets nothing
-    // either way). `return 408` closes with a FIN, as nginx's NGX_HTTP_REQUEST_TIME_OUT branch
-    // does not set c->timedout, and an upstream that failed mid-answer is not a timeout of the
-    // client. The read timeouts set it where they fire.
     if status == 444 || !written && !cut { r.shared.timedout.store(true, Ordering::Relaxed); }
-    // nginx reads reset_timedout_connection from the location the request ends in.
     r.shared.reset_timedout.store(level.reset_timedout_connection, Ordering::Relaxed);
     recycle(out);
     (written && keepalive && !silent && !cut).then_some(level.keepalive_timeout)
@@ -3137,7 +3033,6 @@ impl Incoming<'_> {
     }
 
     async fn ahead(&mut self) -> Result<(), Option<bool>> {
-        // finish() may have been dropped.
         if self.ended { self.finish().await; }
         if self.ended || self.unbuffered { std::future::pending::<()>().await; }
         let paced = self.intake.rate > 0;
@@ -3417,7 +3312,6 @@ async fn send_now<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], pace:
     let start = pace.sent;
     loop {
         let sent = at_once(send_from(stream, parts, pace.sent - start, pace, None)).await;
-        // It may be that the task is to yield, not that the client is behind.
         if sent.is_some() || tokio::task::coop::has_budget_remaining() { return sent }
         tokio::task::yield_now().await;
     }
@@ -3521,7 +3415,6 @@ async fn ended(to: &Request, level: &Level, prefix: &str, stop: Stop<'_>, client
     }
 }
 
-/// Whether `cond` of an `if` holds for `r`; a regex sets the captures, as nginx's does.
 pub fn holds(r: &Request, cond: &Condition, level: &Level) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let value = |t: &Template| t.render(r, &Sent::default());
@@ -3841,22 +3734,14 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, ..Response::default() })
 }
 
-/// The path of the file `r` maps to at `level`, in a location that matched `prefix`: root and
-/// the URI, or alias in place of the matched prefix, or the alias of a regex location as written,
-/// with its captures and variables and nothing of the URI. `twinx explain` says it with this same
-/// code.
 pub(crate) fn file_path(level: &Level, r: &Request, prefix: &str) -> PathBuf {
     match &level.alias {
         Some(alias) if level.alias_len.is_none() => level.alias_vars.as_ref().map_or_else(|| alias.clone(), |t| os_path(&t.render(r, &Sent::default()))),
-        // The part after the location where alias is written, as nginx's clcf->alias that a nested
-        // location inherits.
         Some(alias) => os_path(&format!("{}{}", alias.display(), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default())),
         None => os_path(&format!("{}{}", root(level, r).display(), r.uri)),
     }
 }
 
-/// The URI `index` sends `r` to when the first of the level's index files is an absolute URI or
-/// is in `dir`, for explain; None when serving would answer otherwise.
 pub(crate) fn index_target(level: &Level, r: &Request, dir: &std::path::Path) -> Option<String> {
     let name = level.index.iter().map(|t| t.render(r, &Sent::default())).find(|n| n.starts_with('/') || tested(level, r, &dir.join(n)).is_ok())?;
     Some(if name.starts_with('/') { format!("{name}{}", args(r)) } else { format!("{}{name}{}", r.uri, args(r)) })
@@ -3941,7 +3826,6 @@ fn error_log(level: &Level, r: &Request, msg: &str) {
     log_at(level, r, "error", msg, "")
 }
 
-/// The level whose uninitialized_variable_warn decides, as the location nginx reads a variable in.
 fn uninitialized_warn(r: &Request, level: &Level) {
     if crate::vars::set_used() { *r.shared.uninitialized.lock().unwrap() = level.uninitialized_variable_warn.then(|| level.error_log.clone()); }
 }
@@ -3950,7 +3834,6 @@ fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str)
     log_to(&level.error_log, r, severity, msg, upstream)
 }
 
-/// Writes the line to the error logs given, with the context nginx gives a line of a request.
 pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severity: &str, msg: &str, upstream: &str) {
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
     let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
@@ -3964,7 +3847,6 @@ pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severi
 }
 
 fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
-    // With open_file_cache, the file as the cache has it: its size is the length served.
     let open = |p: &std::path::Path| opened(level, r, p);
     let gz = level.gzip_static.filter(|_| r.method != "POST").and_then(|always| {
         let path = path.with_added_extension("gz");
@@ -4002,7 +3884,6 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
     let path = gz.unwrap_or(path);
-    // As ngx_open_and_stat_file: O_DIRECT on a file of at least the directio size.
     let directio = match level.directio.filter(|&size| size <= meta.len()).map(|_| directio_set(&file, true)) {
         Some(Ok(())) => (level.directio_alignment.max(1) as usize).next_power_of_two(),
         Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); 0 }
@@ -4012,16 +3893,13 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
 }
 
-/// nginx's ngx_directio_on and ngx_directio_off: O_DIRECT set on the file or taken off.
 fn directio_set(file: &std::fs::File, on: bool) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let fd = std::os::fd::AsRawFd::as_raw_fd(file);
-        // SAFETY: fcntl on an open descriptor, with flags only.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags == -1 { return Err(std::io::Error::last_os_error()) }
         let flags = if on { flags | libc::O_DIRECT } else { flags & !libc::O_DIRECT };
-        // SAFETY: as above.
         if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } == -1 { return Err(std::io::Error::last_os_error()) }
     }
     #[cfg(not(target_os = "linux"))]
@@ -4042,7 +3920,6 @@ fn exten(uri: &str) -> &str {
     uri.rsplit('/').next().and_then(|last| last.rsplit_once('.')).map_or("", |(_, ext)| ext)
 }
 
-/// nginx's ngx_http_gzip_ok, with the response's headers so far, none for gzip_static.
 fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
     let gzip = |c: &str| {
         let (name, q) = c.split_once(';').unwrap_or((c, ""));
@@ -4069,7 +3946,6 @@ fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
         let has = |token: &str| controls.iter().any(|h| h.1.split([',', ';']).any(|t| t.trim().split('=').next().is_some_and(|t| t.trim().eq_ignore_ascii_case(token))));
         return ["no-cache", "no-store", "private"].iter().any(|t| p(t) && has(t)) && !disabled();
     }
-    // nginx has a static file's Last-Modified only as a time until the header is written.
     if p("no_last_modified") && resp.is_some_and(|resp| resp.proxied) && sent("last-modified").is_some() { return false; }
     if p("no_etag") && sent("etag").is_some() { return false; }
     !disabled()
@@ -4266,7 +4142,6 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     let upgrade = r.headers.iter().any(|h| h.0.eq_ignore_ascii_case("upgrade"));
     let hints = (http11(&r.line) || multiplexed(&r.line)) && level.early_hints.iter().any(|t| !matches!(t.render(r, &sent).as_str(), "" | "0"));
     let name = ((level.proxy_ssl.verify || level.proxy_ssl.server_name) && p.ssl).then(|| ssl_name(&level.proxy_ssl.name.as_ref().map_or_else(|| host.clone(), |t| t.render(r, &sent))).to_string());
-    // What tells the location from others in the cache of connections: its settings live as long as the worker.
     let tag = level as *const Level as usize;
     let mut hashed = up.hashed(r.peer.ip(), &r.headers, |k| k.render(r, &sent));
     let mut last = None;
@@ -4342,7 +4217,6 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Err(NoAnswer::TimedOut(action)) => { why = format!("{TIMED_OUT} while {action}"); Some(special(504)) }
             Err(NoAnswer::Closed(msg) | NoAnswer::Other(msg)) => { why = msg; None }
         };
-        // A failed HTTP/2 stream says why itself, as nginx does.
         if stream_failed && !why.is_empty() { why = format!("{} while {READING_HEAD}", failed_over_h2(&slot)); }
         if !why.is_empty() { log_at(level, r, "error", &why, &url(&addr, &uri)); }
         if counted[0] > 0 && r.method != "HEAD" && answer.as_ref().is_some_and(|a| a.rest.is_none() && (ignored("x-accel-redirect") || !a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")))) {
@@ -4545,17 +4419,8 @@ fn cookie_value(r: &Request, rw: &CookieRewrite, value: &str, domain: bool) -> O
     }
 }
 
-/// The host proxy_pass `p` sends `r` to and the request line URI it sends, as written or as its
-/// variables give them: the URI as received with no URI part, else the URI part in place of
-/// `prefix`, the part of the URI the location matched, then the arguments. A host from variables
-/// is all between "http://" and the URI part, "unix:PATH" for a socket. An error is what serving
-/// logs before it answers 500. `twinx explain` says these too.
-/// The request's headers proxy_pass does not pass on.
 pub const PROXY_DROPPED: &[&str] = &["host", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "expect", "upgrade"];
 
-/// The headers proxy_set_header sets at `level`, with their values for `r`, in order; serving
-/// sends those with a value and leaves out the request's own headers of these names. `twinx
-/// explain` says them.
 pub fn proxy_set_headers<'a>(level: &'a Level, r: &Request, sent: &Sent) -> Vec<(&'a String, String)> {
     level.proxy_set_header.iter().map(|(n, v, _)| (n, v.render(r, sent))).collect()
 }
@@ -4575,7 +4440,6 @@ pub fn upstream_uri(p: &Proxy, r: &Request, prefix: &str) -> Result<(String, Str
     Ok((host.to_string(), uri.unwrap_or_else(|| passed(r)), ssl))
 }
 
-/// Where the host and URI `upstream_uri` gives for a proxy_pass with variables go.
 async fn resolved(host: &str, uri: String, p: &Proxy, level: &Level) -> Result<(String, String, Arc<Upstream>), u16> {
     if let Some(path) = host.strip_prefix("unix:") { return Ok(("localhost".into(), uri, Arc::new(Upstream::new(vec![Peer::new(Addr::Unix(std::path::Path::new(path).into()))])))) }
     if let Some(up) = p.groups.get(host) { return Ok((host.to_string(), uri, up.now())); }
@@ -4620,7 +4484,6 @@ async fn connect_within(peer: &Addr, socket: Option<socket2::Socket>, level: &Le
 pub async fn unix(path: &std::path::Path) -> std::io::Result<TcpStream> {
     use std::os::fd::{FromRawFd, IntoRawFd};
     let s = tokio::net::UnixStream::connect(path).await?.into_std()?;
-    // SAFETY: the descriptor is the connected socket's own, given over to the TcpStream, which closes it.
     TcpStream::from_std(unsafe { std::net::TcpStream::from_raw_fd(s.into_raw_fd()) })
 }
 
@@ -4711,7 +4574,6 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let (head, end, status) = loop {
         let end = loop {
             let buf = &answer[..answer.len().min(level.proxy_buffer_size)];
-            // SCGI and uwsgi answers without a status line are CGI-like, as in nginx; only a proxied one is HTTP/0.9.
             if !(level.scgi || level.uwsgi) && line_end(buf).is_some_and(|at| status_code(&buf[..at]).is_none()) { break None }
             if let Some(end) = line_end(buf).and_then(|at| lines_end(buf, at)) { break Some(end); }
             if answer.len() >= level.proxy_buffer_size { return Err(invalid("upstream sent too big header")); }
@@ -4802,7 +4664,6 @@ fn upstream_lines(head: &str) -> impl Iterator<Item = &str> {
     head.split('\n').skip(1).take_while(|l| !matches!(*l, "" | "\r")).filter(|l| !l.starts_with("HTTP/")).map(|l| l.trim_end_matches('\r'))
 }
 
-/// A head given as CGI gives it, with a Status header in place of the status line, as a status line and the other headers.
 fn cgi_head(head: &str) -> String {
     let fields: Vec<(String, String)> = upstream_lines(&format!("\n{head}")).filter_map(upstream_header).map(|(n, v)| (n.to_string(), v.to_string())).collect();
     let status = crate::fastcgi::status(&fields);
@@ -4893,7 +4754,6 @@ pub fn bound(peer: &SocketAddr, (local, transparent): (SocketAddr, bool)) -> Opt
     let s = socket2::Socket::new(socket2::Domain::for_address(*peer), socket2::Type::STREAM, None).ok()?;
     let set = |level: i32, name: i32| {
         let on: libc::c_int = 1;
-        // SAFETY: the option value is a c_int that lives through the call.
         unsafe { libc::setsockopt(s.as_raw_fd(), level, name, (&on as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) == 0 }
     };
     let v4 = peer.is_ipv4();
@@ -5098,10 +4958,6 @@ pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) ->
     named(config, listen, host).map_or_else(|| (default_server(config, listen), Vec::new()), |(s, _, c)| (s, c))
 }
 
-/// The server on `listen` that one of its server names gives `host` to, as nginx searches them:
-/// exact names, then the longest leading wildcard, then the longest trailing one, then the
-/// regexes in order. Gives the name that matched and the regex's captures; None when no name
-/// matches and the request goes to the default server.
 pub fn named<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> Option<(&'a Server, &'a ServerName, Vec<(String, String)>)> {
     name_search(config.servers.iter().filter(|s| s.listen.contains(&listen)).map(|s| (s, &s.names[..])), host)
 }
@@ -5127,13 +4983,6 @@ pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> 
     })
 }
 
-/// Chooses the server and the location for a request head that comes in on `listen`, as serving
-/// does: the head is read with the default server's settings, the server is chosen by the host,
-/// and the location by the URI, with its percent-encoding, double slashes and dot segments
-/// resolved. Gives the index of the location in the server's locations, or None when the request
-/// is answered at server level, and the request as serving has it then, with the server's name
-/// and the captures of the server name and of a regex location. An error is the status serving
-/// answers the head with.
 pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(&'a Server, Option<usize>, Request), u16> {
     let default = default_server(config, listen);
     let mut r = Request {
@@ -5154,8 +5003,6 @@ pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(
     Ok((server, search.found, r))
 }
 
-/// The index of the location that takes `r` in `server` after a rewrite changed its URI, with
-/// the captures of a regex location set on `r`, as `located` finds it.
 pub fn relocated(server: &Server, r: &Request) -> Option<usize> {
     let mut search = Search { found: None, regex: None };
     search.level(&server.locations, &server.children, &r.uri);
@@ -5203,8 +5050,6 @@ fn located<'a>(server: &'a Server, r: &Request, uri: &str) -> Found<'a> {
     (found.0, limited(found.1, r).unwrap_or(found.1), found.2)
 }
 
-/// The level of the location level `level`'s limit_except when it applies to `r`: when the
-/// request's method is not one it lists (GET lists HEAD too), as nginx's.
 pub fn limited<'a>(level: &'a Level, r: &Request) -> Option<&'a Level> {
     level.limit_except.as_ref().filter(|(methods, ..)| !methods.contains(&r.method)).map(|(_, l, _)| &**l)
 }
@@ -5265,8 +5110,6 @@ fn page(status: u16) -> String {
     page_with(status, page_reason(status), "")
 }
 
-/// The reason a generated page shows: the status line's, but for 401, whose
-/// page nginx titles "Authorization Required".
 fn page_reason(status: u16) -> &'static str {
     if status == 401 { "Authorization Required" } else { reason(status) }
 }
@@ -5395,7 +5238,6 @@ pub(crate) mod tests {
         for (n, v) in [("1", "reg"), ("name", "exp"), ("v", "1")] { assert!(vars.contains(&(n.to_string(), v.to_string())), "{n}"); }
     }
 
-    /// What tests run under that count in BUSY: meanwhile nothing is shutting down.
     pub(crate) fn serving_on() -> std::sync::RwLockReadGuard<'static, ()> {
         SERVING.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -5451,7 +5293,6 @@ pub(crate) mod tests {
             let client = TcpStream::connect(addrs[1]).unwrap();
             let (i, got) = listening.next().await;
             assert_eq!((i, got.unwrap().1), (1, client.local_addr().unwrap()));
-            // Past the sixteenth, the socket has been added again.
             for _ in 0..17 {
                 let client = TcpStream::connect(addrs[0]).unwrap();
                 let (i, got) = listening.next().await;
@@ -5487,7 +5328,6 @@ pub(crate) mod tests {
         block_on(async {
             let Stream::Tcp(stream) = pair().await.0 else { unreachable!() };
             let addr = "127.0.0.1:80".parse().unwrap();
-            // Not counted in BUSY, which another test waits for, so not dropped either.
             let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy));
             let size = size_of_val(&future);
             assert!(size < 4096, "{size} bytes");
@@ -6155,7 +5995,6 @@ pub(crate) mod tests {
             let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
             let listeners = bind(&config, &[]).unwrap();
             let reuse: Vec<bool> = listeners.iter().map(|l| socket2::SockRef::from(&l.0).reuse_port().unwrap()).collect();
-            // Kept as they are over a reload.
             assert_eq!(bind(&config, &listeners).unwrap().len(), listeners.len());
             reuse
         };
@@ -6664,7 +6503,6 @@ pub(crate) mod tests {
             if resets { socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO)).unwrap(); }
         });
         let ((reset, _r), (closed, _c)) = (upstream(true), upstream(false));
-        // A failed read cuts every answer off; the end of the connection only a buffered one with fastcgi_keep_conn.
         for (addr, directives, cut) in [
             (reset, "", true), (reset, "fastcgi_buffering off;", true), (reset, "fastcgi_keep_conn on;", true), (reset, "fastcgi_keep_conn on; fastcgi_buffering off;", true),
             (closed, "", false), (closed, "fastcgi_buffering off;", false), (closed, "fastcgi_keep_conn on;", true), (closed, "fastcgi_keep_conn on; fastcgi_buffering off;", false),
@@ -6867,7 +6705,6 @@ pub(crate) mod tests {
             location /c {{ fastcgi_cache F; fastcgi_cache_valid 302 1m; fastcgi_pass {addr}; }} location /n {{ fastcgi_cache F; fastcgi_cache_valid 200 1m; fastcgi_pass {addr}; }} \
             location /v {{ fastcgi_cache $arg_z; fastcgi_cache_valid 1m; fastcgi_pass {addr}; }} location /o {{ fastcgi_cache off; fastcgi_pass {addr}; }} }} }}", dir.display());
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
-        // As at startup: with use_temp_path=on the cache writes through fastcgi_temp_path.
         crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
         let first = exchanged(s, "/c");
@@ -7488,7 +7325,6 @@ pub(crate) mod tests {
 
     fn arrived(server: &tokio::net::TcpStream) -> bool {
         let mut waiting: libc::c_int = 0;
-        // SAFETY: TIOCOUTQ writes an int.
         assert_eq!(unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(server), libc::TIOCOUTQ, &mut waiting) }, 0);
         waiting == 0
     }
@@ -7502,7 +7338,6 @@ pub(crate) mod tests {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => idle = if !last && due(&text) && arrived(server) { idle + 1 } else { 0 },
                 Err(e) => panic!("{e}"),
             }
-            // A turn of the event loop, which twinx runs in too and finds there what has arrived.
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         text
@@ -8038,7 +7873,6 @@ pub(crate) mod tests {
     #[test]
     fn failures_to_reach_servers_are_logged() {
         let _busy = serving_on();
-        // Nothing listens on these, and nothing else takes their ports.
         let bound = [(); 2].map(|_| socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap());
         let [a, b] = [0, 1].map(|i| {
             bound[i].bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
@@ -8273,8 +8107,6 @@ pub(crate) mod tests {
         let numbers: Vec<u64> = got.iter().map(|g| g.split(['*', ' ']).nth(2).unwrap().parse().unwrap()).collect();
         assert_eq!(got, numbers.iter().map(|n| format!("error *{n} {failed}")).collect::<Vec<_>>());
         assert_eq!(numbers.len(), 2, "{got:?}");
-        // The connection to the upstream takes a number between the two clients, as in nginx; tests that
-        // run at the same time take numbers from the same counter too, so the gap is at least 2, not exactly 2.
         assert!(numbers[1] >= numbers[0] + 2, "{numbers:?}");
     }
 
@@ -8554,7 +8386,6 @@ pub(crate) mod tests {
             assert!(s.read(&mut [0u8; 1024]).unwrap() > 0);
             s.write_all(answer.as_bytes()).unwrap();
             if resets {
-                // After what was sent has come.
                 thread::sleep(Duration::from_millis(50));
                 socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO)).unwrap();
             } else {
@@ -8945,7 +8776,6 @@ pub(crate) mod tests {
             let ((a, _sent), before) = (closing(first.clone().leak()), *again.lock().unwrap());
             assert_eq!((passed_to([a, b], directives, "GET / HTTP/1.0\n\n", None), *again.lock().unwrap() - before), (want, !directives.is_empty() as usize), "{first:?} {directives}");
         }
-        // Its port is bound, but nothing listens.
         let refusing = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         refusing.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
         let a = refusing.local_addr().unwrap().as_socket().unwrap();
@@ -9540,7 +9370,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!((resp.ctype, resp.headers), (None, vec![("X-B".to_string(), "2".to_string())]));
     }
 
-    /// `resolved` for a proxy_pass whose URL with variables gives `url`.
     async fn resolved_url(url: &str, p: &Proxy, level: &Level, r: &Request) -> Result<(String, String, Arc<Upstream>), u16> {
         let p = Proxy { url: Some(crate::vars::Template(vec![crate::vars::Part::Text(url.into())])), ..p.clone() };
         let (host, uri, _) = upstream_uri(&p, r, "").map_err(|_| 500u16)?;
@@ -10033,8 +9862,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     #[test]
     fn set_of_changeable_variables() {
-        // As in nginx 1.30.6: "set" may assign the variables of "map" and "geo", and once it has,
-        // the value it gave is read back, while what was read before keeps the variable's own.
         let text = "http { map $uri $cm { default from-map; } geo $cg { default from-geo; } server {
             location /before { return 200 \"$cm $cg\"; }
             location /after { set $cm from-set; set $cg set-geo; return 200 \"$cm $cg\"; }
@@ -10048,7 +9875,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(body("/before"), "from-map from-geo");
         assert_eq!(body("/after"), "from-set set-geo");
         assert_eq!(body("/both"), "from-map from-set");
-        // "$proxy_host" and "$proxy_port" are accepted when checking, as nginx accepts them.
         let text = "events { } http { server { set $proxy_host h; set $proxy_port 1; } }";
         let (built, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).map(drop));
         assert_eq!(built, Ok(()));
@@ -10316,7 +10142,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let ok = |head: &str, level: &Level| gzip_ok(&request(head).1, level, None);
         let proxied = |p: &str| Level { gzip_proxied: crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == p).unwrap().1, ..level.clone() };
         assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &proxied("any")));
-        // Without Expires, Cache-Control, Last-Modified or ETag, nginx gzips for any value.
         assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &proxied("expired")));
         let disabled = Level { gzip_disable: vec![regex::Regex::new("(?i)^curl/").unwrap()], gzip_disable_msie6: true, ..level.clone() };
         assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: CURL/8\n\n", &disabled));
@@ -10918,7 +10743,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert!((resp.status, resp.file.is_none(), resp.len()) == (304, true, 0));
         }
         let fifo = std::ffi::CString::new(dir.join("p").display().to_string()).unwrap();
-        // SAFETY: the path ends with a NUL.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         for (target, method, status) in [("/p", "GET", 404), ("/none", "GET", 404), ("/d", "GET", 301), ("/d", "POST", 301), ("/small", "POST", 405), ("/small/x", "GET", 404)] {
             let (.., resp) = unread(&dir, &format!("{method} {target} HTTP/1.0\n\n"));

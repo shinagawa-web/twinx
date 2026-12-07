@@ -104,11 +104,6 @@ pub fn variant(names: &[String], request: &[(String, String)]) -> String {
     }).collect()
 }
 
-/// What nginx's cache manager reads from the manager_files=, manager_sleep= and
-/// manager_threshold= parameters of proxy_cache_path: at most how many entries one run removes,
-/// how long it sleeps after a run so cut short, and at most how long one run lasts. The cache
-/// loader reads the same from loader_files=, loader_sleep= and loader_threshold=, with the same
-/// defaults: at most how many files it adds before it sleeps, and for how long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Manager {
     pub files: u64,
@@ -127,14 +122,10 @@ pub struct Zone {
     dir: Option<std::path::PathBuf>,
     levels: Vec<usize>,
     inactive: i64,
-    /// max_size= and min_free=, in bytes: past them the manager removes the least recently used entries.
     limits: (u64, u64),
     manager: Manager,
     loader: Manager,
-    /// The files the cache loader has yet to add, once it has walked the cache directory.
     pending: Mutex<Option<Vec<std::path::PathBuf>>>,
-    /// use_temp_path=: on, a response is written in the location's *_temp_path before it moves
-    /// into the cache; off, in the cache's own directory.
     pub use_temp: bool,
     entries: Mutex<HashMap<String, Entry>>,
     keys: Keys,
@@ -149,37 +140,25 @@ struct Slot {
     since: i64,
     refreshing: bool,
     accessed: i64,
-    /// What the entry's file takes on disk, in blocks of the file system.
     blocks: u64,
-    /// Whether the entry's file was written, read or found by the cache loader, as nginx's
-    /// fcn->exists: once the loader has run, nginx reads the file only of such an entry.
     exists: bool,
-    /// The slots used just after and just before this one, as indexes plus one; 0 is none.
     newer: usize,
     older: usize,
 }
 
 impl Slot {
-    /// Whether a request is using the entry, which nginx's cache manager then leaves.
     fn busy(&self) -> bool {
         self.held || self.refreshing
     }
 }
 
-/// What the zone keeps besides its entries, as nginx's ngx_http_file_cache_sh_t does.
 #[derive(Clone, Copy, Default)]
 struct Head {
     count: usize,
-    /// Set when the zone was last full, to seven eighths of the entries it held: the manager
-    /// removes entries until fewer are left. 0 until then.
     watermark: usize,
-    /// The blocks of all entries' files.
     size: u64,
-    /// The most and the least recently used slots, as indexes plus one; 0 is none.
     newest: usize,
     oldest: usize,
-    /// Set when the cache loader has added the files of the cache directory; until then the
-    /// cache is cold, as nginx's sh->cold says, and a request reads the file of any key.
     warm: bool,
 }
 
@@ -189,20 +168,14 @@ struct Keys {
     head: *mut Head,
     slots: *mut Slot,
     n: usize,
-    /// How many entries fit in the zone.
     capacity: usize,
 }
 
-// SAFETY: the head and the slots are only touched while the lock is held.
 unsafe impl Send for Keys {}
 unsafe impl Sync for Keys {}
 
 static TABLES: Mutex<Vec<(String, Keys)>> = Mutex::new(Vec::new());
 
-/// How many entries nginx keeps in a keys zone of size bytes: the pages its slab allocator makes
-/// of the zone (ngx_slab_init: a 200-byte pool, then for each size class below a page a slot and
-/// its statistics, then a descriptor for each page), less one page for the zone's name in log
-/// lines, at 128 bytes an entry, less one for the zone's header (ngx_http_file_cache_init).
 fn capacity(size: u64, page: u64) -> usize {
     let pool = 200 + u64::from(page.trailing_zeros()).saturating_sub(3) * (24 + 32);
     let pages = size.saturating_sub(pool) / (page + 24);
@@ -217,7 +190,6 @@ fn digest(key: &str) -> [u8; 16] {
 }
 
 impl Keys {
-    /// Made while the master reads the configuration, so that the workers it forks next share it.
     fn shared(dir: &std::path::Path, name: &str, size: u64) -> Result<Keys, String> {
         let (id, mut tables) = (format!("{name}:{size}:{}", dir.display()), TABLES.lock().unwrap());
         if let Some(t) = tables.iter().find(|t| t.0 == id) { return Ok(t.1) }
@@ -228,24 +200,20 @@ impl Keys {
 
     fn new(size: u64) -> Result<Keys, String> {
         let capacity = capacity(size, crate::conf::page_size());
-        // Twice the slots that may be taken, so that a key finds a free one near its own place.
         let n = capacity.saturating_mul(2);
         let memory = crate::shm::zeroed(size_of::<Head>().saturating_add(n.saturating_mul(size_of::<Slot>())))?;
-        // SAFETY: the mapping holds the head and then the slots; both are 8-byte aligned.
         let slots = unsafe { memory.cast::<u8>().add(size_of::<Head>()) }.cast();
         Ok(Keys { lock: crate::shm::shared(AtomicBool::new(false))?, head: memory.cast(), slots, n, capacity })
     }
 
     fn locked<R>(self, f: impl FnOnce(&mut Table) -> R) -> R {
         while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
-        // SAFETY: zeroed memory is an empty table, and the lock gives this thread the only access to it.
         let mut table = unsafe { Table { head: &mut *self.head, slots: std::slice::from_raw_parts_mut(self.slots, self.n), capacity: self.capacity } };
         let r = f(&mut table);
         self.lock.store(false, Ordering::Release);
         r
     }
 
-    /// Runs f on the key's slot, if the key has one.
     fn existing(self, key: &str, f: impl FnOnce(&mut Slot)) {
         let md5 = digest(key);
         self.locked(|t| if let Some(i) = t.find(&md5) { f(&mut t.slots[i]) });
@@ -259,7 +227,6 @@ struct Table<'a> {
 }
 
 impl Table<'_> {
-    /// The slots a key may take: from its own place on, at most 64.
     fn window(&self, md5: &[u8; 16]) -> impl Iterator<Item = usize> + use<> {
         let (n, home) = (self.slots.len(), u64::from_le_bytes(md5[..8].try_into().unwrap()) as usize);
         (0..n.min(64)).map(move |i| (home % n + i) % n)
@@ -276,13 +243,11 @@ impl Table<'_> {
         (self.slots[i].newer, self.slots[i].older) = (0, 0);
     }
 
-    /// Makes the taken slot the most recently used.
     fn push(&mut self, i: usize) {
         self.unlink(i);
         self.link(i);
     }
 
-    /// Puts a slot that is not in the order of use first in it.
     fn link(&mut self, i: usize) {
         let newest = self.head.newest;
         self.slots[i].older = newest;
@@ -290,7 +255,6 @@ impl Table<'_> {
         self.head.newest = i + 1;
     }
 
-    /// Frees the slot, and gives the name of the entry it held.
     fn forget(&mut self, i: usize) -> [u8; 16] {
         self.unlink(i);
         self.head.count = self.head.count.saturating_sub(1);
@@ -334,11 +298,6 @@ impl Zone {
         Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, entries: Mutex::default() })
     }
 
-    /// One run of nginx's cache loader on the zone (ngx_http_file_cache_loader), which walks the
-    /// cache directory once and adds each entry's file to the zone, so that the cache manager
-    /// holds them against max_size and removes them when inactive. After loader_files files, or
-    /// about loader_threshold, it sleeps for loader_sleep: gives how long, or None when it is
-    /// done. A zone kept warm across a reload is not loaded again.
     pub fn load(&self) -> Option<Duration> {
         let dir = self.dir.as_ref()?;
         if self.keys.locked(|t| t.head.warm) { return None }
@@ -355,9 +314,6 @@ impl Zone {
         None
     }
 
-    /// Adds a file of the cache directory to the zone, as ngx_http_file_cache_add_file does:
-    /// a temporary file is left; a file whose name is not an entry's, or too small to be one, or
-    /// one the zone has no room for, is removed.
     fn add_file(&self, file: &std::path::Path) {
         if file.extension().is_some_and(|e| e == "tmp") { return }
         let Some(md5) = loaded_key(file) else { return };
@@ -377,9 +333,6 @@ impl Zone {
         if !added { let _ = std::fs::remove_file(file); }
     }
 
-    /// Runs f on the key's slot, made if the key has none. A zone that is full first loses its
-    /// least recently used entry, and sets the watermark the cache manager removes entries
-    /// down to, as nginx does when it cannot allocate a node (ngx_http_file_cache_exists).
     fn with<R>(&self, key: &str, f: impl FnOnce(&mut Table, usize) -> R) -> R {
         let md5 = digest(key);
         self.keys.locked(|t| {
@@ -391,7 +344,6 @@ impl Zone {
                         self.forced(t);
                     }
                     let free = t.window(&md5).find(|&i| !t.slots[i].taken);
-                    // With no free slot near the key's place, the key takes over its first one.
                     let i = free.unwrap_or_else(|| { let home = t.window(&md5).next().unwrap_or(0); self.remove(t, home); home });
                     t.slots[i] = Slot { taken: true, md5, accessed: crate::clock::seconds(), ..Slot::default() };
                     t.head.count += 1;
@@ -403,16 +355,11 @@ impl Zone {
         })
     }
 
-    /// Frees the slot and removes its entry's file.
     fn remove(&self, t: &mut Table, i: usize) {
         let md5 = t.forget(i);
         if let Some(dir) = &self.dir { let _ = std::fs::remove_file(self.named(dir, &md5)); }
     }
 
-    /// Removes the least recently used entry that no request is using, as nginx's
-    /// ngx_http_file_cache_forced_expire does. Gives the seconds the manager waits after:
-    /// 0 when an entry was removed, 1 when the 20 least recently used are all in use, 10 when
-    /// the zone is empty.
     fn forced(&self, t: &mut Table) -> u64 {
         let (mut at, mut tries) = (t.head.oldest, 0);
         while let Some(i) = at.checked_sub(1) {
@@ -424,11 +371,6 @@ impl Zone {
         10
     }
 
-    /// One run of nginx's cache manager on the zone (ngx_http_file_cache_manager): it removes
-    /// the entries not used for inactive, then the least recently used ones while the cache is
-    /// past max_size or min_free, or the zone holds as many entries as its watermark. A run
-    /// removes at most manager_files entries and lasts at most about manager_threshold; then
-    /// the manager sleeps for manager_sleep. Gives how long until the next run.
     pub fn manage(&self) -> Duration {
         let (start, mut files) = (Instant::now(), 0);
         let mut paced = || { files += 1; files >= self.manager.files || start.elapsed() >= self.manager.threshold };
@@ -438,7 +380,6 @@ impl Zone {
                 let Some(i) = t.head.oldest.checked_sub(1) else { return Some(10) };
                 let left = t.slots[i].accessed.saturating_add(self.inactive).saturating_sub(now);
                 if left > 0 { return Some(left.min(10) as u64) }
-                // An entry still in use counts as used now.
                 if t.slots[i].busy() { t.slots[i].accessed = now; t.push(i) } else { self.remove(t, i) }
                 None
             });
@@ -460,11 +401,8 @@ impl Zone {
         Duration::from_secs(wait)
     }
 
-    /// Notes a use of the key, and whether it was used within inactive before: as nginx's
-    /// cache manager does, what is not used for that long is removed.
     fn touched(&self, key: &str) -> bool {
         let now = crate::clock::seconds();
-        // A key not seen yet, such as one read from the cache directory at start, counts as used now.
         self.with(key, |t, i| { t.push(i); let before = std::mem::replace(&mut t.slots[i].accessed, now); before == 0 || now - before <= self.inactive })
     }
 
@@ -487,8 +425,6 @@ impl Zone {
             return None;
         }
         let Some(dir) = &self.dir else { return entries.get(key) };
-        // Once the cache is warm, a key the zone holds no file for is not looked for on disk, as
-        // in nginx's ngx_http_file_cache_open; while it is cold, any key's file is read.
         let md5 = digest(key);
         if !self.keys.locked(|t| !t.head.warm || t.find(&md5).is_some_and(|i| t.slots[i].exists)) { entries.remove(key); return None }
         let file = std::fs::File::open(self.file(dir, key)).ok();
@@ -515,12 +451,8 @@ impl Zone {
         let _ = std::fs::create_dir_all(file.parent().unwrap_or(dir)).and_then(|()| std::fs::write(&temp, encode(key, e))).and_then(|()| std::fs::rename(&temp, &file));
     }
 
-    /// Writes a new entry as nginx does with use_temp_path=on: into a temporary file in the
-    /// *_temp_path, then moved (or copied, across file systems) into the cache. When the
-    /// temporary file cannot be made, nothing is cached and the error is given back.
     fn save_through(&self, key: &str, e: &Entry, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<(), String> {
         let Some(dir) = &self.dir else { return Ok(()) };
-        // As ngx_create_temp_file: only the levels are made, never the temp directory itself.
         if !temp_dir.is_dir() {
             let at = crate::spool::temp_path(temp_dir, levels);
             let first = at.strip_prefix(temp_dir).ok().and_then(|p| p.components().next()).map_or_else(|| at.clone(), |c| temp_dir.join(c));
@@ -531,8 +463,6 @@ impl Zone {
         let file = self.file(dir, key);
         let moved = std::io::Write::write_all(&mut f, &encode(key, e)).and_then(|()| { drop(f); std::fs::create_dir_all(file.parent().unwrap_or(dir)) })
             .and_then(|()| std::fs::rename(&temp, &file).or_else(|_| {
-                // As ngx_ext_rename_file across file systems: copied beside the entry, then
-                // renamed, so that a reader never sees a partly copied file.
                 let part = file.with_extension("tmp");
                 let copied = std::fs::copy(&temp, &part).and_then(|_| std::fs::rename(&part, &file));
                 if copied.is_err() { let _ = std::fs::remove_file(&part); }
@@ -584,8 +514,6 @@ impl Zone {
         None
     }
 
-    /// Notes what the key's file takes on disk, in blocks of the file system, which the cache
-    /// manager holds against max_size.
     fn record(&self, key: &str) {
         let Some(dir) = &self.dir else { return };
         let Some((bsize, _)) = fs(dir) else { return };
@@ -615,17 +543,12 @@ impl Zone {
     }
 }
 
-/// What a file takes on disk, in blocks of bsize bytes, as nginx counts it (ngx_file_fs_size).
 fn blocks(m: &std::fs::Metadata, bsize: u64) -> u64 {
     let on_disk = m.blocks() * 512;
     let size = if on_disk > m.len() && on_disk < m.len() + 8 * m.blksize() { on_disk } else { m.len() };
     size.div_ceil(bsize)
 }
 
-/// The key the cache loader reads from a file's path, as ngx_http_file_cache_add_file does:
-/// None for a temporary file of nginx's, whose path ends in a dot and 10 more characters, which
-/// is left; Some(None) for a path shorter than 32 bytes or whose last 32 are not hex digits,
-/// which is removed; else the key, from the last 32 bytes of the path.
 fn loaded_key(file: &std::path::Path) -> Option<Option<[u8; 16]>> {
     use std::os::unix::ffi::OsStrExt;
     let path = file.as_os_str().as_bytes();
@@ -641,10 +564,6 @@ fn loaded_key(file: &std::path::Path) -> Option<Option<[u8; 16]>> {
     Some(Some(md5))
 }
 
-/// The files under dir, as nginx's cache loader walks them (ngx_walk_tree): what is neither a
-/// file nor a directory is removed, and a directory whose path ends in "/temp" is not walked
-/// (ngx_http_file_cache_manage_directory), as it may hold the temporary files of a
-/// *_temp_path.
 fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
     use std::os::unix::ffi::OsStrExt;
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -657,12 +576,10 @@ fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// The block size of the file system that holds dir, and the bytes left on it, as nginx counts them.
-#[allow(clippy::unnecessary_cast)] // the types of statvfs differ between systems
+#[allow(clippy::unnecessary_cast)]
 fn fs(dir: &std::path::Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    // SAFETY: statvfs fills the zeroed struct it is given, and path is a C string.
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 { return None }
     let bsize = st.f_bsize as u64;
@@ -967,7 +884,6 @@ mod tests {
         assert!(z.file(&dir, "0").exists() && !z.file(&dir, "1").exists());
         (64..100).for_each(|n| store(&z, &n.to_string()));
         assert_eq!(files(&dir), 63);
-        // The manager then removes entries until fewer than seven eighths are left.
         assert_eq!(z.manage(), Duration::from_secs(10));
         assert_eq!(files(&dir), 55);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1009,10 +925,8 @@ mod tests {
         ["a", "b", "c"].iter().for_each(|k| store(&z, k));
         std::fs::write(dir.join("junk"), b"x").unwrap();
         std::fs::write(z.file(&dir, "d").with_extension("tmp"), b"x").unwrap();
-        // A zone of another name has fresh keys, as after a restart.
         let loader = Manager { files: 2, sleep: Duration::from_secs(5), threshold: Duration::from_secs(10) };
         let again = Zone::at(dir.clone(), &[], ("load2", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), loader, false)).unwrap();
-        // While cold, the file of a key the zone does not hold yet is read.
         assert!(again.get("a").is_some());
         assert_eq!(again.load(), Some(Duration::from_secs(5)));
         assert_eq!(again.load(), Some(Duration::from_secs(5)));
@@ -1020,7 +934,6 @@ mod tests {
         assert!(!dir.join("junk").exists() && z.file(&dir, "d").with_extension("tmp").exists());
         assert_eq!(again.keys.locked(|t| (t.head.count, t.head.warm, t.head.size > 0)), (3, true, true));
         assert!(again.get("b").is_some() && again.get("c").is_some());
-        // Once warm, a file the zone holds no entry for is not read.
         store(&z, "e");
         assert!(z.get("e").is_some() && again.get("e").is_none());
         assert_eq!(again.load(), None);
@@ -1033,11 +946,8 @@ mod tests {
         let key = |p: &str| loaded_key(std::path::Path::new(p));
         let want = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89];
         assert_eq!(key(&format!("/c/{md5}")), Some(Some(want)));
-        // The key is the last 32 characters of the path, whatever comes before them.
         assert_eq!(key(&format!("/c/x-{md5}")), Some(Some(want)));
-        // nginx's temporary files, a dot and 10 digits after the name, are left.
         assert_eq!(key(&format!("/c/{md5}.0000000001")), None);
-        // Too short, or not hex digits in the last 32: removed.
         assert_eq!(key("/c/0123"), Some(None));
         assert_eq!(key(&format!("/c/{}", "g".repeat(32))), Some(None));
         assert_eq!(key(&format!("/c/+1{}", &md5[2..])), Some(None));

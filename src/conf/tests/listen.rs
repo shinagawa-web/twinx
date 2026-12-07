@@ -96,11 +96,9 @@ fn listen_quic_is_a_socket_of_its_own() {
 
 #[test]
 fn listen_setfib_is_refused_as_nginx_on_linux_does() {
-    // nginx 1.30.6 on Linux: invalid parameter "setfib=1". Checking refuses it too.
     let want = "invalid parameter \"setfib=1\" in t.conf:1";
     assert_eq!(build_text("http { server { listen 8080 setfib=1; } }").unwrap_err(), want);
     assert_eq!(analyzed("http { server { listen 8080 setfib=1; } }").0.unwrap_err(), want);
-    // nginx on Linux accepts accept_filter=, only saying it is ignored.
     let c = build_text("http { server { listen 8080 accept_filter=dataready; } }").unwrap();
     assert_eq!(c.ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:1"]);
 }

@@ -17,7 +17,6 @@ fn mail_buffers_and_the_auth_http_timeout_are_inherited_by_servers() {
 #[test]
 fn mail_servers_are_refused_as_nginx_refuses_them() {
     let err = |t: &str| build_text(t).unwrap_err();
-    // auth_http may be given again, as nginx's handler sets it each time: the last is taken.
     let c = build_text("mail { server { listen 127.0.0.1:8025; protocol imap; auth_http 127.0.0.1:81; auth_http 127.0.0.1:82; } }").unwrap();
     assert_eq!(c.mail[0].auth_http.as_ref().map(|a| a.addr.port()), Some(82));
     assert_eq!(err("mail { server { listen 127.0.0.1:8025; protocol smtp; } }"), "no \"auth_http\" is defined for server in t.conf:1");
@@ -72,16 +71,12 @@ fn mail_ssl_options_are_read_and_checked_as_nginx_does() {
     let tls = "auth_http 127.0.0.1:80; ssl_certificate mail-ssl.crt; ssl_certificate_key mail-ssl.key;";
     let build = |mail: &str, server: &str| build_text(&format!("mail {{ {tls} {mail} server {{ listen 127.0.0.1:8993 ssl; protocol imap; {server} }} }}"));
     let err = |mail: &str, server: &str| build(mail, server).err().unwrap_or_default();
-    // Each is accepted in mail and in a mail server, as nginx accepts it.
     let all = "ssl_certificate_compression on; ssl_ecdh_curve X25519:prime256v1; ssl_session_ticket_key mail-ssl.ticket; ssl_verify_depth 2; ssl_verify_client on; ssl_client_certificate mail-ssl.crt; proxy on;";
     assert!(build(all, "").is_ok());
     assert!(build("", all).is_ok());
-    // The values reach the server's TLS, which refuses what OpenSSL refuses.
     assert_eq!(err("ssl_ecdh_curve nosuch;", ""), "SSL_CTX_set1_curves_list(\"nosuch\") failed");
     assert!(err("", "ssl_session_ticket_key nosuch.key;").starts_with("open() \""), "{}", err("", "ssl_session_ticket_key nosuch.key;"));
-    // A server's ticket keys replace those of mail.
     assert!(build("ssl_session_ticket_key nosuch.key;", "ssl_session_ticket_key mail-ssl.ticket;").is_ok());
-    // nginx reads the CRL only when it verifies clients, and the DH parameters only for a server that does TLS.
     assert!(build("ssl_crl nosuch.pem;", "").is_ok());
     assert!(err("ssl_crl nosuch.pem; ssl_verify_client on; ssl_client_certificate mail-ssl.crt;", "").starts_with("cannot load CRL \""));
     assert!(err("ssl_dhparam nosuch.pem;", "").starts_with("BIO_new_file(\""));
@@ -100,6 +95,5 @@ fn mail_ssl_options_are_read_and_checked_as_nginx_does() {
         assert_eq!(err(conf, ""), e, "{conf}");
         assert_eq!(err("", conf), e, "{conf}");
     }
-    // mail's "proxy" is a mail directive only.
     assert_eq!(build_text("http { proxy on; }").unwrap_err(), "\"proxy\" directive is not allowed here in t.conf:1");
 }

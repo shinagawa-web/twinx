@@ -1,8 +1,5 @@
-//! The dav module: the WebDAV directives.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const DAV_DIRECTIVES: &[Spec] = &[
     ("dav_methods", HSL, 1, usize::MAX, false),
     ("dav_access", HSL, 1, 3, false),
@@ -10,7 +7,6 @@ pub(super) const DAV_DIRECTIVES: &[Spec] = &[
     ("min_delete_depth", HSL, 1, 1, false),
 ];
 
-// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! dav_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub dav_methods: u8,
     pub dav_access: u32 = 0o600,

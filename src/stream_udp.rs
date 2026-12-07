@@ -10,13 +10,11 @@ use crate::conf::Config;
 
 static SOCKETS: Mutex<Vec<(UdpSocket, SocketAddr)>> = Mutex::new(Vec::new());
 
-/// Takes the sockets a new master inherits, for bind() to keep those the configuration names.
 pub fn inherit(list: &[(UdpSocket, SocketAddr)]) {
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     sockets.extend(list.iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))));
 }
 
-/// The descriptors of the bound sockets, for a new binary to inherit.
 pub fn fds() -> Vec<std::os::fd::RawFd> {
     SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| std::os::fd::AsRawFd::as_raw_fd(&s.0)).collect()
 }
@@ -48,17 +46,13 @@ pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
     }).collect()
 }
 
-/// A client is told apart by its address and, on a wildcard socket, by the address it sent to.
 type Sessions = Rc<RefCell<HashMap<(SocketAddr, Option<IpAddr>), (u64, usize, UnboundedSender<Vec<u8>>)>>>;
 
-/// Asks a wildcard socket for the address each datagram was sent to, as nginx sets IP_PKTINFO and
-/// IPV6_RECVPKTINFO on it: the answer then leaves from that address, not one the kernel picks.
 #[cfg(target_os = "linux")]
 fn want_pktinfo(socket: &tokio::net::UdpSocket, addr: SocketAddr) -> bool {
     use std::os::fd::AsRawFd;
     let (level, name) = if addr.is_ipv6() { (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO) } else { (libc::IPPROTO_IP, libc::IP_PKTINFO) };
     let on: libc::c_int = 1;
-    // SAFETY: the option value is a c_int that lives for the call.
     let set = unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, std::ptr::from_ref(&on).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
     set == 0
 }
@@ -66,7 +60,6 @@ fn want_pktinfo(socket: &tokio::net::UdpSocket, addr: SocketAddr) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn want_pktinfo(_: &tokio::net::UdpSocket, _: SocketAddr) -> bool { false }
 
-/// Receives a datagram with its source and, when the socket gives it, the address it was sent to.
 pub async fn recv(socket: &tokio::net::UdpSocket, buf: &mut [u8], pktinfo: bool) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
     #[cfg(target_os = "linux")]
     if pktinfo {
@@ -77,7 +70,6 @@ pub async fn recv(socket: &tokio::net::UdpSocket, buf: &mut [u8], pktinfo: bool)
     socket.recv_from(buf).await.map(|(n, peer)| (n, peer, None))
 }
 
-/// Sends a datagram to peer from source, the address the client sent to, when one is known.
 pub async fn send(socket: &tokio::net::UdpSocket, data: &[u8], peer: SocketAddr, source: Option<IpAddr>) -> std::io::Result<usize> {
     #[cfg(target_os = "linux")]
     if let Some(source) = source {
@@ -97,12 +89,10 @@ mod sys {
     fn name(addr: &libc::sockaddr_storage) -> Option<SocketAddr> {
         match libc::c_int::from(addr.ss_family) {
             libc::AF_INET => {
-                // SAFETY: the family says the storage holds a sockaddr_in.
                 let a = unsafe { &*std::ptr::from_ref(addr).cast::<libc::sockaddr_in>() };
                 Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr)), u16::from_be(a.sin_port))))
             }
             libc::AF_INET6 => {
-                // SAFETY: the family says the storage holds a sockaddr_in6.
                 let a = unsafe { &*std::ptr::from_ref(addr).cast::<libc::sockaddr_in6>() };
                 Some(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(a.sin6_addr.s6_addr), u16::from_be(a.sin6_port), a.sin6_flowinfo, a.sin6_scope_id)))
             }
@@ -111,11 +101,9 @@ mod sys {
     }
 
     fn storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
-        // SAFETY: an all-zero sockaddr_storage is valid.
         let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let len = match addr {
             SocketAddr::V4(a) => {
-                // SAFETY: sockaddr_storage is large and aligned enough for a sockaddr_in.
                 let s = unsafe { &mut *std::ptr::from_mut(&mut storage).cast::<libc::sockaddr_in>() };
                 s.sin_family = libc::AF_INET as libc::sa_family_t;
                 s.sin_port = a.port().to_be();
@@ -123,7 +111,6 @@ mod sys {
                 std::mem::size_of::<libc::sockaddr_in>()
             }
             SocketAddr::V6(a) => {
-                // SAFETY: sockaddr_storage is large and aligned enough for a sockaddr_in6.
                 let s = unsafe { &mut *std::ptr::from_mut(&mut storage).cast::<libc::sockaddr_in6>() };
                 s.sin6_family = libc::AF_INET6 as libc::sa_family_t;
                 s.sin6_port = a.port().to_be();
@@ -137,11 +124,9 @@ mod sys {
     }
 
     pub fn recv(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
-        // SAFETY: an all-zero sockaddr_storage is valid.
         let mut from: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut control = [0u64; 16];
         let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-        // SAFETY: an all-zero msghdr is valid.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = std::ptr::from_mut(&mut from).cast();
         msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -149,12 +134,10 @@ mod sys {
         msg.msg_iovlen = 1;
         msg.msg_control = control.as_mut_ptr().cast();
         msg.msg_controllen = std::mem::size_of_val(&control) as _;
-        // SAFETY: every pointer in msg points at a live buffer of the length given.
         let n = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
         if n < 0 { return Err(io::Error::last_os_error()) }
         let peer = name(&from).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "recvmsg() gave no inet address"))?;
         let mut to = None;
-        // SAFETY: the control messages are walked with the CMSG macros over the buffer recvmsg filled.
         unsafe {
             let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
             while !c.is_null() {
@@ -179,7 +162,6 @@ mod sys {
         let (mut to, len) = storage(peer);
         let mut control = [0u64; 8];
         let mut iov = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
-        // SAFETY: an all-zero msghdr is valid.
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_name = std::ptr::from_mut(&mut to).cast();
         msg.msg_namelen = len;
@@ -187,7 +169,6 @@ mod sys {
         msg.msg_iovlen = 1;
         msg.msg_control = control.as_mut_ptr().cast();
         let size = match source { IpAddr::V4(_) => std::mem::size_of::<libc::in_pktinfo>(), IpAddr::V6(_) => std::mem::size_of::<libc::in6_pktinfo>() } as libc::c_uint;
-        // SAFETY: the one control message fits the aligned buffer; its data is written unaligned.
         unsafe {
             msg.msg_controllen = libc::CMSG_SPACE(size) as _;
             let c = libc::CMSG_FIRSTHDR(&raw const msg);
@@ -207,7 +188,6 @@ mod sys {
                 }
             }
         }
-        // SAFETY: every pointer in msg points at a live buffer of the length given.
         let n = unsafe { libc::sendmsg(fd, &raw const msg, 0) };
         if n < 0 { return Err(io::Error::last_os_error()) }
         Ok(n as usize)
@@ -289,7 +269,6 @@ mod tests {
             let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
             let addr = socket.local_addr().unwrap();
             assert!(want_pktinfo(&socket, addr));
-            // A connected socket only takes datagrams from the address it is connected to.
             let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             client.connect(("127.0.0.2", addr.port())).await.unwrap();
             client.send(b"q").await.unwrap();

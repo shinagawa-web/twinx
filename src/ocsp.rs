@@ -39,12 +39,10 @@ struct Zone {
     n: usize,
 }
 
-// SAFETY: the entries are only touched while the lock in head is held.
 unsafe impl Send for Zone {}
 
 static ZONES: Mutex<Vec<(String, u64, Zone)>> = Mutex::new(Vec::new());
 
-/// Made while the master reads the configuration, so that the workers it forks next share it.
 pub fn zone(name: &str, size: u64) -> Result<(), String> {
     let mut zones = ZONES.lock().unwrap();
     if zones.iter().any(|z| z.0 == name && z.1 == size) { return Ok(()) }
@@ -63,7 +61,6 @@ impl Zone {
 
     fn locked<R>(&self, f: impl FnOnce(&mut [Entry]) -> R) -> R {
         while self.head.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
-        // SAFETY: zeroed memory is a table of empty entries, and the lock gives this thread the only access to it.
         let r = f(unsafe { std::slice::from_raw_parts_mut(self.entries, self.n) });
         self.head.lock.store(false, Ordering::Release);
         r

@@ -14,7 +14,6 @@ enum State {
 #[derive(Debug)]
 pub struct Body { state: State, left: u64, followed: bool, kept: Option<Vec<u8>> }
 
-/// NGX_MAX_OFF_T_VALUE, the bound nginx puts on a chunk size.
 const MAX: u64 = i64::MAX as u64;
 
 const KEPT: usize = 64 << 10;
@@ -184,7 +183,6 @@ impl Buffers {
                 if let Came::Whole { .. } = self.came { self.came = self.body.take(piece, &mut self.data); }
                 return;
             }
-            // More than there are buffers for may come with the head.
             if let Some(s) = self.sizes.filter(|_| self.room == 0) {
                 self.more = self.more.saturating_sub(1);
                 self.free.push_back(s.size);

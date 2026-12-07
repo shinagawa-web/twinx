@@ -38,14 +38,10 @@ pub fn find(name: &str) -> Option<Arc<Geo>> {
     GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone())
 }
 
-/// The rule "unix:" of allow and deny: the clients of unix sockets, which twinx holds as addresses of
-/// the prefix of crate::unix.
 pub fn unix() -> Net {
     Net { addr: mapped(crate::unix::PEER.ip()), len: 64 }
 }
 
-/// Whether an allow or deny rule takes a client at `addr`, as in nginx: "all" (None) takes every
-/// client, "unix:" only the clients of unix sockets, and an address or a network only inet clients.
 pub fn takes(rule: Option<&Net>, addr: u128) -> bool {
     rule.is_none_or(|n| n.holds(addr) && (*n == unix()) == unix().holds(addr))
 }
@@ -132,8 +128,6 @@ impl Geo {
     }
 
     pub fn value(&self, r: &Request, s: &Sent) -> String {
-        // As in nginx, a client of a unix socket, or a source that is no address, is looked up as
-        // 255.255.255.255 and is never replaced by X-Forwarded-For.
         let found = match &self.source {
             Some(t) => ip(&t.render(r, s)),
             None => Some(mapped(r.peer.ip())).filter(|a| !unix().holds(*a)),
@@ -149,7 +143,6 @@ impl Geo {
         let found = match &self.kind {
             Kind::Nets(nets) => nets.iter().rev().filter(|e| e.0.holds(addr)).max_by_key(|e| e.0.len).map(|e| Some(e.1.clone())),
             Kind::Ranges(ranges) => {
-                // nginx looks up an address that is not IPv4 as 255.255.255.255 in ranges.
                 let addr = if addr >> 32 == 0xffff { addr } else { self::addr("") };
                 ranges.iter().rev().find(|e| e.0 <= addr && addr <= e.1).map(|e| e.2.clone())
             }

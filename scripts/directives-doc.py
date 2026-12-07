@@ -15,9 +15,10 @@ date). Pull requests do not regenerate it, since every directive pull
 request then edited the same file and they conflicted (#1092); it is
 regenerated apart from them from time to time, so it may lag behind src/.
 
-The no-op and validated options are the markers on the rows of those tables
-(see `Spec` in src/conf/mod.rs), so a directive pull request writes its own
-entry on its own row and edits no list here (#1092).
+The no-op and validated options are the rows of the `<AREA>_NOTES` table next
+to each area's `<AREA>_DIRECTIVES` table: (kind, option, reason), so a
+directive pull request writes its own entry in its own area and edits no list
+here (#1092).
 
 Usage: scripts/directives-doc.py
 """
@@ -31,6 +32,7 @@ NGINX = os.path.join(ROOT, "src", "nginx_directives.rs")
 CONF = os.path.join(ROOT, "src", "conf", "mod.rs")
 CONF_DIR = os.path.join(ROOT, "src", "conf")
 TABLE = re.compile(r"^(?:pub\(super\) )?const \w+_DIRECTIVES: &\[Spec\] = &\[\n(.*?)^\];", re.M | re.S)
+NOTES = re.compile(r"^(?:pub\(super\) )?const \w+_NOTES: &\[\(&str, &str, &str\)\] = &\[\n(.*?)^\];", re.M | re.S)
 OUT = os.path.join(ROOT, "docs", "directives.md")
 
 # Directives the configuration parser reads itself (src/config.rs), wherever they are.
@@ -100,13 +102,14 @@ def tables():
 
 
 def marked():
-    """(option, reason) of each `// no-op` and of each `// validated` marker on a row, by option."""
+    """(option, reason) of each no-op and each validated option of the `<AREA>_NOTES` tables, by kind."""
     out = {"no-op": [], "validated": []}
-    for table in tables():
-        for block in re.findall(r"^ *// (?:no-op|validated) .*\n(?: *// (?!no-op |validated ).*\n)*", table, re.M):
-            text = " ".join(line.strip()[3:] for line in block.splitlines())
-            kind, option, reason = re.fullmatch(r"(no-op|validated) `(.*?)`: (.*)", text).groups()
-            out[kind].append((option, reason))
+    for file in sorted(os.listdir(CONF_DIR)):
+        if file.endswith(".rs"):
+            for notes in NOTES.findall(open(os.path.join(CONF_DIR, file)).read()):
+                strings = [re.sub(r"\\(.)", r"\1", s) for s in re.findall(r'"((?:[^"\\]|\\.)*)"', notes)]
+                for kind, option, reason in zip(strings[0::3], strings[1::3], strings[2::3]):
+                    out[kind].append((option, reason))
     return {kind: sorted(entries) for kind, entries in out.items()}
 
 

@@ -7,7 +7,6 @@ static RESOLUTION: AtomicU64 = AtomicU64::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
 
 fn read(clock: libc::clockid_t) -> Duration {
-    // SAFETY: an all-zero timespec is valid, and clock_gettime() only writes to it.
     let mut t: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(clock, &mut t) };
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
@@ -50,7 +49,6 @@ pub fn msec() -> u64 {
 }
 
 pub fn coarse() -> Instant {
-    // An Instant can only be made from another, and Instant reads CLOCK_MONOTONIC.
     static BASE: OnceLock<(Duration, Instant)> = OnceLock::new();
     let (read_at, base) = BASE.get_or_init(|| (read(libc::CLOCK_MONOTONIC), Instant::now()));
     *base + read(libc::CLOCK_MONOTONIC_COARSE).saturating_sub(*read_at)

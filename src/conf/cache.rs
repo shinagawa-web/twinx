@@ -1,8 +1,5 @@
-//! The cache module: the free functions that read cache paths and temp file levels.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const CACHE_DIRECTIVES: &[Spec] = &[
     ("open_log_file_cache", HSL, 1, 4, false),
     ("client_body_temp_path", HTTP | SRV | LOC, 1, 4, false),
@@ -89,7 +86,6 @@ pub(super) const CACHE_DIRECTIVES: &[Spec] = &[
     ("uwsgi_temp_path", HTTP | SRV | LOC, 1, 4, false),
 ];
 
-// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub log_cache: Option<Arc<Cache>>,
     pub body_temp_path: PathBuf,
@@ -221,7 +217,6 @@ pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
 }
 
 impl Builder<'_> {
-    /// Reads the cache and temp file directives of an http level; false when `d` is not one of them.
     pub(super) fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
@@ -320,8 +315,6 @@ impl Builder<'_> {
             "scgi_max_temp_file_size" => level.scgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "uwsgi_temp_file_write_size" => level.uwsgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "uwsgi_max_temp_file_size" => level.uwsgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-            // nginx's cache keeps a file's descriptor and metadata for open_file_cache_valid
-            // (src/ofc.rs). A location shares the cache of the level it inherits it from.
             "open_file_cache" => {
                 let (mut off, mut max, mut inactive) = (false, 0, 60);
                 for a in &d.args {

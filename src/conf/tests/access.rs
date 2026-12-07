@@ -105,7 +105,6 @@ fn real_ip_settings() {
     assert_eq!(c.servers[0].proxy_protocol, ["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]);
     assert_eq!(build_text("http { set_real_ip_from no-such-host.invalid; }").unwrap_err(), "host not found in set_real_ip_from \"no-such-host.invalid\" in t.conf:1");
     assert_eq!(build_text("http { set_real_ip_from 1/8; }").unwrap_err(), "host not found in set_real_ip_from \"1/8\" in t.conf:1");
-    // nginx resolves what is not an address as a host name, and "1" is 0.0.0.1 then.
     for text in ["http { set_real_ip_from 1; server { } }", "http { server { set_real_ip_from 1; } }", "http { server { location / { set_real_ip_from 1; } } }"] {
         let c = build_text(text).unwrap();
         let s = &c.servers[0];

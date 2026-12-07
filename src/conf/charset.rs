@@ -1,8 +1,5 @@
-//! The charset module: the charset directives.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const CHARSET_DIRECTIVES: &[Spec] = &[
     ("charset", HSL | LIF, 1, 1, false),
     ("source_charset", HSL | LIF, 1, 1, false),
@@ -11,7 +8,6 @@ pub(super) const CHARSET_DIRECTIVES: &[Spec] = &[
     ("charset_map", HTTP, 2, 2, true),
 ];
 
-// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! charset_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub charset: Option<Template>,
     pub source_charset: Option<Template>,
@@ -29,7 +25,6 @@ impl Builder<'_> {
             "override_charset" => level.override_charset = flag(d).map_err(at)?,
             "charset_types" => level.charset_types = Some(d.args.iter().map(|t| t.to_ascii_lowercase()).collect()),
             "charset_map" => match crate::charset::map(&d.args, d.block.as_deref().unwrap_or_default(), &level.charset_maps) {
-                // What twinx does not implement is only noted when checking, and the rest is still read.
                 Err(e) if crate::config::analyzing() && e.ends_with("is not implemented by twinx") => crate::config::note(&d.at, e),
                 map => { let map = map.map_err(at)?; Arc::make_mut(&mut level.charset_maps).push(map); }
             },

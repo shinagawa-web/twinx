@@ -1,6 +1,3 @@
-//! `twinx explain`: says what twinx, as nginx, does with a request under a configuration. It
-//! chooses the server and the location with the code serving uses, `http::route`.
-
 use std::net::{IpAddr, SocketAddr};
 
 use crate::conf::{Condition, Config, Fallback, Level, Location, Match, Proxy, Server, ServerName};
@@ -171,10 +168,8 @@ such as $status, $upstream_* or $sent_http_*, or one that other
 request processing gives, the line says \"unevaluated\" and VALUE is
 the value as written.";
 
-/// The statuses add_header without "always" adds its header to.
 const ADDED_FOR: &str = "status=200,201,204,206,301,302,303,304,307,308";
 
-/// The parts of a `twinx explain` command line after the configuration file.
 #[derive(Debug, PartialEq)]
 pub struct Ask {
     pub method: String,
@@ -182,7 +177,6 @@ pub struct Ask {
     pub headers: Vec<(String, String)>,
 }
 
-/// What `twinx explain` says when arguments are missing: the usage line and where the rest is.
 pub fn missing() -> String {
     format!("{}\nrun \"twinx explain -h\" for more", USAGE.lines().next().unwrap_or_default())
 }
@@ -199,7 +193,6 @@ pub fn ask(list: &[String]) -> Result<Ask, String> {
     Ok(Ask { method: method.clone(), url: url.clone(), headers })
 }
 
-/// Splits an http or https URL into its authority, host, port and target.
 fn url(u: &str) -> Result<(&str, &str, u16, String), String> {
     let example = if u.starts_with('/') { format!("http://example.com{u}") } else if !u.contains("://") { format!("http://{u}") } else { "http://example.com/".into() };
     let invalid = || format!("invalid URL \"{u}\": give an absolute URL such as {example}");
@@ -215,7 +208,6 @@ fn url(u: &str) -> Result<(&str, &str, u16, String), String> {
     Ok((authority, host, port, target))
 }
 
-/// The address a request to `host` on `port` comes in on.
 fn listen(config: &Config, host: &str, port: u16) -> Result<SocketAddr, String> {
     let on: Vec<SocketAddr> = config.servers.iter().flat_map(|s| s.listen.iter().copied()).filter(|a| a.port() == port).collect();
     let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
@@ -223,7 +215,6 @@ fn listen(config: &Config, host: &str, port: u16) -> Result<SocketAddr, String> 
     exact.or_else(|| on.iter().find(|a| a.ip().is_unspecified())).or_else(|| on.first()).copied().ok_or_else(|| format!("no server listens on port {port}"))
 }
 
-/// Says which server and location `ask` goes to, as the lines the usage describes.
 pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     let (authority, host, port, target) = url(&ask.url)?;
     let listen = listen(config, host, port)?;
@@ -233,7 +224,6 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     ask.headers.iter().for_each(|(n, v)| head += &format!("{n}: {v}\r\n"));
     head += "\r\n";
     let (server, location, mut r) = crate::http::route(config, listen, &head).map_err(|status| format!("the request is answered with status {status}"))?;
-    // A connection to a listen ... ssl address is a TLS one, as serving takes it: $scheme is https.
     if config.servers.iter().any(|s| s.ssl.contains(&listen)) { r.ssl = Some(Default::default()) }
     let mut location = location.map(|i| &server.locations[i]);
     let mut lines = vec![server_line(server)];
@@ -241,7 +231,6 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     lines.push(location_line(location));
     let mut to = std::borrow::Cow::Owned(r);
     let (mut ended, mut moved) = (false, false);
-    // The server's script runs first, and a rewrite there searches the location again.
     if !server.level.script.is_empty() {
         let mut s = Script { proxied: false, ..Script::new(&server.level, true) };
         let stop = crate::http::script(&mut to, &server.level.script, &mut s);
@@ -253,9 +242,7 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
         }
     }
     let mut level = None;
-    // A rewrite ... last searches the location again, up to nginx's 10 cycles.
     let mut cycles = 0;
-    // Whether try_files was run against the filesystem; it is not when its directory is not here.
     let mut tried = false;
     'search: loop {
         while let (Some(l), false) = (location, ended) {
@@ -277,8 +264,6 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
             lines.push(location_line(location));
             level = None;
         }
-        // try_files runs after the access phase, with serving's own `http::tried_file`; a fallback URI
-        // searches the location again, as serving's internal redirect does.
         let Some(lv) = level.filter(|_| !ended) else { break };
         let Some(tf) = lv.try_files.as_deref() else { break };
         if access_line(lv).is_some_and(|a| a.ends_with("status=403")) { break }
@@ -291,7 +276,6 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
         let target = if let Some((name, path)) = crate::http::tried_file(tf, lv, &to) {
             lines.push(format!("{head} {name} (file {})", path.display()));
             to.to_mut().uri = name;
-            // A directory found is served by the index module when the location passes nowhere.
             let passes = lv.proxy.is_some() || lv.skipped_here("fastcgi_pass").next().is_some();
             match crate::http::index_target(lv, &to, &path).filter(|_| to.uri.ends_with('/') && !passes) {
                 Some(target) => { lines.push(format!("index -> {target}")); target }
@@ -334,8 +318,6 @@ fn location_line(location: Option<&Location>) -> String {
     location.map_or_else(|| "location none".to_string(), |l| format!("location {} {}", l.at, l.args.join(" ")))
 }
 
-/// Whether explain cannot evaluate the if condition `cond` for `r`: -f, -d, -e and -x ask the
-/// filesystem, and some variables are known only later.
 pub(crate) fn unknown(cond: &Condition, r: &crate::vars::Request) -> bool {
     let vars = match cond {
         Condition::Var(t) | Condition::Match(t, ..) => vec![t],
@@ -345,18 +327,12 @@ pub(crate) fn unknown(cond: &Condition, r: &crate::vars::Request) -> bool {
     vars.iter().any(|t| t.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r))))
 }
 
-/// The line of what the allow and deny rules of `level` do, as serving's access phase does with
-/// `http::denied`: "access status=403" when they deny every client, "access unevaluated" when the
-/// first names addresses, as the client's address decides then, or satisfy is any, and none when
-/// they allow every client or there are none.
 fn access_line(level: &Level) -> Option<String> {
     let (net, _) = level.access.first()?;
     if net.is_some() || level.satisfy_any { return Some("access unevaluated".into()) }
     crate::http::denied(level, IpAddr::from([127, 0, 0, 1])).then(|| "access status=403".into())
 }
 
-/// The lines of where the location's proxy_pass sends `r` and the URI it sends, as serving builds
-/// them with `http::upstream_uri`.
 fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: bool, tried: bool) -> Vec<String> {
     let (Some(p), Some(w)) = (&level.proxy, &level.proxy_pass) else { return Vec::new() };
     if p.url.as_ref().is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
@@ -364,7 +340,6 @@ fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: boo
         lines.extend(proxy_header_lines(level, r, None));
         return lines;
     }
-    // After a rewrite, serving sends the URI as rewritten, without proxy_pass's URI part.
     let unparted = Proxy { uri: None, ..(**p).clone() };
     let sent = if moved && p.uri.is_some() && level.try_files.is_none() { &unparted } else { &**p };
     let (host, uri, ssl) = match crate::http::upstream_uri(sent, r, &l.path) {
@@ -375,17 +350,12 @@ fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: boo
         None => w.value.strip_suffix(p.uri.as_deref().unwrap_or_default()).unwrap_or(&w.value).to_string(),
         Some(_) => format!("{}://{host}", if ssl { "https" } else { "http" }),
     };
-    // try_files, which asks the filesystem, can change the URI; it is not run when its directory is not here.
     let uri = if level.try_files.is_some() && !tried { "unevaluated".to_string() } else { uri };
     let mut lines = vec![format!("upstream {} {upstream}", w.at), format!("uri {} {uri}", w.at)];
     lines.extend(proxy_header_lines(level, r, Some(host)));
     lines
 }
 
-/// The lines of the file a location that serves files maps `r` to, as serving's `http::file`
-/// maps it with `http::file_path`: the root or alias in effect, then the file, or for a URI
-/// ending in "/" the index in effect and the files it tries. None when the location proxies,
-/// passes to FastCGI or has try_files.
 fn file_lines(l: &Location, level: &Level, r: &crate::vars::Request) -> Vec<String> {
     if level.proxy.is_some() || level.fastcgi.is_some() || level.memcached.is_some() || level.try_files.is_some() { return Vec::new() }
     let mut lines = vec![match &level.root_written {
@@ -404,15 +374,12 @@ fn file_lines(l: &Location, level: &Level, r: &crate::vars::Request) -> Vec<Stri
     let at = level.index_written.as_ref().map_or("default", |w| &w.at);
     lines.push(format!("index {at} {}", level.index_written.as_ref().map_or("index.html", |w| &w.value)));
     for name in level.index.iter().map(|t| t.render(r, &Sent::default())) {
-        // A name that starts with "/" is a URI the request is redirected to internally, as serving does.
         if name.starts_with('/') { lines.push(format!("internal {at} {name}")); break }
         lines.push(format!("file {}", path.join(&name).display()));
     }
     lines
 }
 
-/// The lines of the request headers serving sends upstream at `level`, as `http::proxy` builds
-/// them, with `host`, the value of $proxy_host, when it is known.
 fn proxy_header_lines(level: &Level, r: &crate::vars::Request, host: Option<String>) -> Vec<String> {
     let known = host.is_some();
     let sent = Sent { proxy_host: host.clone(), ..Sent::default() };
@@ -433,12 +400,9 @@ fn proxy_header_lines(level: &Level, r: &crate::vars::Request, host: Option<Stri
     lines
 }
 
-/// The lines of where the location's fastcgi_pass sends `r` and the fastcgi_param values it sends,
-/// as nginx computes them; twinx does not speak FastCGI, so they come from the skipped directives.
 fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
     let Some(pass) = level.skipped_here("fastcgi_pass").next() else { return Vec::new() };
     let mut lines = vec![format!("fastcgi {}:{} {}", pass.file, pass.line, pass.args.join(" "))];
-    // $fastcgi_script_name and $fastcgi_path_info, as ngx_http_fastcgi_split gives them.
     let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| regex::Regex::new(s.args.first()?).ok());
     let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri)) {
         Some(c) if c.len() >= 3 => (c.get(1).map_or("", |m| m.as_str()).to_string(), c.get(2).map_or("", |m| m.as_str()).to_string()),
@@ -464,7 +428,6 @@ fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
             | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_)
             | Var::Scheme | Var::Https | Var::RemoteAddr | Var::ContentLength)
             || matches!(v, Var::Http(h) if h == "content-type" || h == "content-length")
-            // A variable set has given a value to, as serving's script sets it.
             || matches!(v, Var::User(_)) && !later(v, r);
         request.then(|| t.render(r, &Sent::default()))
     };
@@ -480,8 +443,6 @@ fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
     lines
 }
 
-/// `value` with each of its variables replaced by what `known` gives, or None when one of them
-/// is not known.
 fn evaluate(value: &str, known: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let (mut out, mut rest) = (String::new(), value);
     while let Some(i) = rest.find('$') {
@@ -498,7 +459,6 @@ fn evaluate(value: &str, known: &dyn Fn(&str) -> Option<String>) -> Option<Strin
     Some(out)
 }
 
-/// The lines of the headers add_header adds at `level`, with their values for `r`.
 fn header_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
     level.add_header.iter().map(|(name, value, always, written)| {
         let when = if *always { "always" } else { ADDED_FOR };
@@ -509,9 +469,6 @@ fn header_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
     }).collect()
 }
 
-/// Whether a variable's value is known only once the response is made, or is given by request
-/// processing that explain does not do, such as set and rewrite; a capture of the server name or
-/// of a regex location is known.
 fn later(v: &Var, r: &crate::vars::Request) -> bool {
     if let Var::User(name) = v { return !r.shared.vars.lock().unwrap().iter().any(|v| v.0 == *name) }
     matches!(v,
@@ -521,8 +478,6 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
         | Var::ProxyHost | Var::ProxyPort | Var::RequestFilename | Var::RealpathRoot | Var::Set(..))
 }
 
-/// When no server name on `listen` matches `host`, says that the server is the default one there,
-/// by the listen ... default_server directive or as the first server on the address.
 fn default_line(config: &Config, listen: SocketAddr, host: Option<&str>) -> Option<String> {
     if crate::http::named(config, listen, host).is_some() { return None }
     let server = crate::http::default_server(config, listen);
@@ -547,7 +502,6 @@ fn server_line(s: &Server) -> String {
 mod tests {
     use super::*;
 
-    /// The lines of explain but the default_server line, which the tests of the other lines leave out.
     fn explained(conf: &str, method: &str, url: &str, headers: &[&str]) -> Vec<String> {
         explained_all(conf, method, url, headers).into_iter().filter(|l| !l.starts_with("default_server ")).collect()
     }
@@ -623,7 +577,6 @@ mod tests {
             "default_server implicit 127.0.0.1:8080 (the first server there): no server_name matched \"other\"",
         ]);
         assert_eq!(explained_all(implicit, "GET", "http://127.0.0.1:8080/", &["Host: Other:80"])[1], "default_server implicit 127.0.0.1:8080 (the first server there): no server_name matched \"other\"");
-        // A name that matches, the default server's own too, gives no default_server line.
         for (conf, host) in [(explicit, "a"), (explicit, "_"), (implicit, "a"), (implicit, "b")] {
             assert_eq!(explained_all(conf, "GET", &format!("http://{host}:8080/"), &[])[1], "location none");
         }
@@ -657,9 +610,7 @@ mod tests {
 
     #[test]
     fn says_the_uri_proxy_pass_sends_without_a_uri_part() {
-        // As received, with the query string.
         assert_eq!(proxied("location /a/ { proxy_pass http://127.0.0.1:9000; }", "http://127.0.0.1:8080/a/b%20c?x=1"), ["upstream t:4 http://127.0.0.1:9000", "uri t:4 /a/b%20c?x=1"]);
-        // Not normalized, as nginx sends it, though the location is chosen by the normalized URI.
         let conf = "upstream u { server 127.0.0.1:9000; }\nserver { listen 127.0.0.1:8080;\nlocation /a/ { proxy_pass http://u; }\n}";
         assert_eq!(explained(conf, "GET", "http://127.0.0.1:8080/x/../a/b", &[])[2..4], ["upstream t:5 http://u", "uri t:5 /x/../a/b"]);
     }
@@ -676,9 +627,7 @@ mod tests {
         let conf = "location ~ ^/r/(.*)$ { proxy_pass http://$host:9000/s/$1$is_args$args; }";
         assert_eq!(proxied(conf, "http://a:8080/r/z?k=v"), ["upstream t:4 http://a:9000", "uri t:4 /s/z?k=v"]);
         assert_eq!(proxied("location / { proxy_pass http://$arg_h; }", "http://a:8080/p?h=u"), ["upstream t:4 http://u", "uri t:4 /p?h=u"]);
-        // A variable that set gives, as serving runs set first.
         assert_eq!(proxied("location / { set $b u; proxy_pass http://$b; }", "http://a:8080/p"), ["upstream t:4 http://u", "uri t:4 /p"]);
-        // One that only the response gives is not known.
         assert_eq!(proxied("location / { proxy_pass http://$status; }", "http://a:8080/p"), ["upstream t:4 unevaluated http://$status", "uri t:4 unevaluated"]);
     }
 
@@ -697,7 +646,6 @@ mod tests {
     fn runs_rewrite_last_and_searches_the_location_again() {
         let conf = "server { listen 127.0.0.1:8080;\nlocation /a/ {\nrewrite ^/a/(.*)$ /b/$1 last;\n}\nlocation /b/ {\nproxy_pass http://127.0.0.1:9000;\n}\n}";
         assert_eq!(script_of(conf, "http://a:8080/a/z"), ["location t:4 /a/", "rewrite t:5 /a/z -> /b/z (last)", "location t:7 /b/", "upstream t:8 http://127.0.0.1:9000", "uri t:8 /b/z"]);
-        // A loop ends after nginx's 10 cycles.
         let looped = "server { listen 127.0.0.1:8080;\nlocation / {\nrewrite ^ /x last;\n}\n}";
         assert_eq!(explained(looped, "GET", "http://a:8080/", &[]).last().unwrap(), "rewrite cycles status=500");
     }
@@ -722,7 +670,6 @@ mod tests {
         let conf = "upstream u { server 127.0.0.1:9000; }\nserver { listen 127.0.0.1:8080;\nlocation / { proxy_pass http://u; proxy_pass_request_headers off; }\n}";
         let lines: Vec<String> = explained(conf, "GET", "http://a:8080/", &[])[4..].to_vec();
         assert_eq!(lines, ["proxy_header default Host: u"]);
-        // Not known when the upstream is not.
         assert_eq!(proxy_headers_of("location / { proxy_pass http://$status; }", "http://a:8080/"), ["proxy_header default unevaluated Host: $proxy_host", PASSED]);
     }
 
@@ -750,8 +697,6 @@ mod tests {
         assert_eq!(proxy_headers_of(conf, "http://a:8080/"), ["proxy_header t:5 Accept: ", "proxy_header t:6 unevaluated X-S: $status", "proxy_header default Host: 127.0.0.1:9000", PASSED]);
     }
 
-    /// The fastcgi lines for a server holding `conf`, read as `twinx check` reads, which keeps the
-    /// fastcgi_* directives twinx skips.
     fn fastcgi_of(conf: &str, url: &str, headers: &[&str]) -> Vec<String> {
         let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
         let (config, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()));
@@ -801,7 +746,6 @@ mod tests {
             "fastcgi t:11 127.0.0.1:9000".into(), "fastcgi_param t:9 Q: x=1".into(), "fastcgi_param t:10 U: /index.php".into()]);
         assert_eq!(file, ["location t:5 /".to_string(), format!("{tf} /x.html (file {}/x.html)", dir.display())]);
         assert_eq!(directory, ["location t:5 /".to_string(), format!("{tf} /d (file {}/d)", dir.display())]);
-        // a directory goes on to its index file, which searches the location again
         assert_eq!(index, ["location t:5 /".to_string(), format!("{tf} / (file {}/)", dir.display()), "index -> /index.html".into(),
             "location t:5 /".into(), format!("{tf} /index.html (file {}/index.html)", dir.display())]);
         assert_eq!(status, ["location t:13 /s/", "try_files t:14 $uri =404 -> =404 (fallback)"]);
@@ -825,7 +769,6 @@ mod tests {
     fn splits_the_path_info_off_the_script_name() {
         let conf = "location ~ \\.php(/|$) {\nfastcgi_split_path_info ^(.+\\.php)(/.*)$;\nfastcgi_param SCRIPT_NAME $fastcgi_script_name;\nfastcgi_param PATH_INFO $fastcgi_path_info;\nfastcgi_pass 127.0.0.1:9000;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/a.php/b/c?q", &[]), ["fastcgi t:8 127.0.0.1:9000", "fastcgi_param t:6 SCRIPT_NAME: /a.php", "fastcgi_param t:7 PATH_INFO: /b/c"]);
-        // When the regex does not match, the script name is the URI.
         assert_eq!(fastcgi_of(conf, "http://a:8080/a.php", &[]), ["fastcgi t:8 127.0.0.1:9000", "fastcgi_param t:6 SCRIPT_NAME: /a.php", "fastcgi_param t:7 PATH_INFO: "]);
     }
 
@@ -834,7 +777,6 @@ mod tests {
         let conf = "fastcgi_param A a;\nfastcgi_param B $server_port;\nlocation / {\nfastcgi_param C $uri;\nfastcgi_pass 127.0.0.1:9000;\n}\nlocation /i/ {\nfastcgi_pass 127.0.0.1:9000;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/x", &[]), ["fastcgi t:8 127.0.0.1:9000", "fastcgi_param t:7 C: /x"]);
         assert_eq!(fastcgi_of(conf, "http://a:8080/i/", &[]), ["fastcgi t:11 127.0.0.1:9000", "fastcgi_param t:4 A: a", "fastcgi_param t:5 B: 8080"]);
-        // No fastcgi_pass, no lines.
         assert!(fastcgi_of("fastcgi_param A a;\nlocation / { }", "http://a:8080/", &[]).is_empty());
     }
 
@@ -855,7 +797,6 @@ mod tests {
         let conf = "location / {\nproxy_pass http://127.0.0.1:9000;\nif ($request_method) { }\nlimit_except GET {\nproxy_pass http://127.0.0.1:9001;\n}\n}";
         assert_eq!(limits_of(conf, "GET"), ["limit_except t:7 (GET) not applied", "if t:6 ($request_method)", "upstream t:5 http://127.0.0.1:9000"]);
         assert_eq!(limits_of(conf, "HEAD"), ["limit_except t:7 (GET) not applied", "if t:6 ($request_method)", "upstream t:5 http://127.0.0.1:9000"]);
-        // Its level replaces the location's, with no if blocks.
         assert_eq!(limits_of(conf, "POST"), ["limit_except t:7 (GET) applies", "upstream t:8 http://127.0.0.1:9001"]);
         let conf = "location / {\nproxy_pass http://127.0.0.1:9000;\nlimit_except GET POST {\ndeny all;\n}\n}";
         assert_eq!(limits_of(conf, "POST"), ["limit_except t:6 (GET POST) not applied", "upstream t:5 http://127.0.0.1:9000"]);
@@ -873,11 +814,9 @@ mod tests {
         let conf = "location / {\nproxy_pass http://127.0.0.1:9000;\nif ($arg_x = 1) {\nproxy_pass http://127.0.0.1:9001;\n}\nif ($http_x_y ~* ^a\\d+$) {\nadd_header X-I i;\n}\n}";
         assert_eq!(ifs_of(conf, "http://a:8080/?x=1", &[]), ["if t:6 ($arg_x = 1)", "upstream t:7 http://127.0.0.1:9001"]);
         assert_eq!(ifs_of(conf, "http://a:8080/?x=2", &[]), ["upstream t:5 http://127.0.0.1:9000"]);
-        // The last that holds gives the level.
         assert_eq!(ifs_of(conf, "http://a:8080/?x=1", &["X-Y: A12"]), [
             "if t:6 ($arg_x = 1)".to_string(), "if t:9 ($http_x_y ~* ^a\\d+$)".into(), "upstream t:5 http://127.0.0.1:9000".into(), format!("header t:10 {ADDED_FOR} X-I: i"),
         ]);
-        // Not an if that a return comes before.
         assert_eq!(ifs_of("location / {\nif ($request_method = GET) {\nreturn 204;\n}\nif ($request_method = GET) { }\n}", "http://a:8080/", &[]), ["if t:5 ($request_method = GET)"]);
     }
 
@@ -949,7 +888,6 @@ mod tests {
 
     #[test]
     fn strips_the_aliased_location_in_a_nested_location() {
-        // nginx strips the prefix of the location where alias is written, not the nested one's (#713).
         let conf = "location /i/ {\nalias /d/;\nlocation /i/n/ { }\n}";
         assert_eq!(files_of(conf, "GET", "http://a:8080/i/n/b"), ["alias t:5 /d/", "file /d/n/b"]);
     }

@@ -26,7 +26,6 @@ pub fn make_dirs(dirs: &[PathBuf], owner: Option<u32>) -> Result<(), String> {
     for dir in dirs {
         match DirBuilder::new().mode(0o700).create(dir) {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(failed("mkdir()", dir, &e)),
-            // A link whose directory is missing, as when an empty volume is mounted where the image's links lead.
             Err(_) if !dir.exists() => {
                 let to = std::fs::read_link(dir).map(|to| dir.parent().unwrap_or(dir).join(to)).map_err(|e| failed("readlink()", dir, &e))?;
                 DirBuilder::new().mode(0o700).create(&to).map_err(|e| failed("mkdir()", &to, &e))?;
@@ -94,7 +93,6 @@ pub fn open_new(dir: &Path, levels: &[usize]) -> Result<(File, PathBuf), String>
     loop {
         match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
             Ok(file) => return Ok((file, path)),
-            // Taken by another worker or left behind: skip ahead rather than try each next number.
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 crate::shm::temp_number(std::process::id().into());
                 path = temp_path(dir, levels);

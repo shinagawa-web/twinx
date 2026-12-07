@@ -134,7 +134,6 @@ fn ssi_value_length_min_file_chunk_and_recycled_buffers() {
 
 #[test]
 fn referer_directives_are_not_allowed_in_http() {
-    // As nginx 1.30.6's referer module takes them: in server and location only.
     for d in ["valid_referers none", "referer_hash_max_size 2048", "referer_hash_bucket_size 64"] {
         let name = d.split(' ').next().unwrap();
         assert_eq!(build_text(&format!("http {{ {d}; server {{ }} }}")).unwrap_err(), format!("\"{name}\" directive is not allowed here in t.conf:1"));
@@ -145,7 +144,6 @@ fn referer_directives_are_not_allowed_in_http() {
 
 #[test]
 fn types_referer_and_map_hashes() {
-    // As nginx 1.30.6 answers on a machine whose cache line is 64 bytes.
     if cacheline() != 64 { return }
     let (e46, e47) = ("e".repeat(46), "e".repeat(47));
     assert!(build_text(&format!("http {{ types {{ a/b {e46}; }} server {{ }} }}")).is_ok());
@@ -160,19 +158,15 @@ fn types_referer_and_map_hashes() {
     assert_eq!(referers("", &format!("{e47}/path")).unwrap_err(), refused);
     assert_eq!(referers("", &format!(".{e47}")).unwrap_err(), refused);
     assert!(referers("", &format!("~{e47}")).is_ok());
-    // A wildcard is a hash of its labels, each of which must fit.
     assert_eq!(referers("", &format!("*.{e47}")).unwrap_err(), refused);
     assert!(referers("", &format!("*.{e46}.com")).is_ok());
     let c = referers("referer_hash_max_size 1;", "*.a.com *.b.com *.c.com *.d.com").unwrap();
     assert_eq!(c.warnings, ["could not build optimal referer_hash, you should increase either referer_hash_max_size: 1 or referer_hash_bucket_size: 64; ignoring referer_hash_bucket_size"]);
-    // Plain numbers, as nginx's ngx_conf_set_num_slot() reads them.
     assert_eq!(referers("referer_hash_bucket_size 1k;", "a").unwrap_err(), "\"referer_hash_bucket_size\" directive invalid number in t.conf:1");
     assert!(referers("referer_hash_bucket_size 128;", &e47).is_ok());
     let c = referers("referer_hash_max_size 1;", "a b c d e f g").unwrap();
     assert_eq!(c.warnings, ["could not build optimal referer_hash, you should increase either referer_hash_max_size: 1 or referer_hash_bucket_size: 64; ignoring referer_hash_bucket_size"]);
     assert!(referers("", "a b c d e f g").unwrap().warnings.is_empty());
-    // nginx adds the server names when it merges the levels: all of them, wherever
-    // server_name is, or "" for a server without one.
     assert_eq!(build_text(&format!("http {{ server {{ valid_referers server_names; server_name {e47}; }} }}")).unwrap_err(), refused);
     assert_eq!(build_text(&format!("http {{ server {{ location / {{ valid_referers server_names; }} server_name a {e47}; }} }}")).unwrap_err(), refused);
     let c = build_text("http { map_hash_max_size 1; map $uri $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; ~h 8; default 0; } server { } }").unwrap();
@@ -182,36 +176,29 @@ fn types_referer_and_map_hashes() {
 
 #[test]
 fn server_names_hash() {
-    // As nginx 1.30.6 answers on a machine whose cache line is 64 bytes.
     if cacheline() != 64 { return }
     let two = |pre: &str, name: &str| build_text(&format!("http {{ {pre} server {{ listen 127.0.0.1:8080; server_name {name}; }} server {{ listen 127.0.0.1:8080; server_name b; }} }}"));
     let refused = "could not build server_names_hash, you should increase server_names_hash_bucket_size: 64";
     let (n46, n47) = ("a".repeat(46), "a".repeat(47));
     assert!(two("", &n46).unwrap().warnings.is_empty());
     assert_eq!(two("", &n47).unwrap_err(), refused);
-    // The bucket size is rounded up to the cache line.
     assert_eq!(two("server_names_hash_bucket_size 32;", &n47).unwrap_err(), refused);
     assert!(two("server_names_hash_bucket_size 65;", &"a".repeat(110)).is_ok());
     assert_eq!(two("server_names_hash_bucket_size 65;", &"a".repeat(111)).unwrap_err(), refused.replace("64", "128"));
-    // A wildcard name fits when each label does; ".name" is also the exact "name".
     assert!(two("", &format!(".{n46}")).is_ok());
     assert_eq!(two("", &format!(".{n47}")).unwrap_err(), refused);
     assert_eq!(two("", &format!("*.{}", "a".repeat(60))).unwrap_err(), refused);
     assert_eq!(two("", &format!("{n47}.*")).unwrap_err(), refused);
-    // Regular expressions are not in the hash.
     assert!(two("", &format!("~^{n47}$")).is_ok());
-    // Only an address that two servers listen on has a hash.
     assert!(build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; server_name {n47}; }} }}")).is_ok());
     assert!(build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; server_name {n47}; }} server {{ listen 127.0.0.1:8081; }} }}")).is_ok());
     assert_eq!(two("server_names_hash_max_size 0;", "a").unwrap_err(), "could not build server_names_hash, you should increase server_names_hash_max_size: 0");
     assert_eq!(two("server_names_hash_bucket_size 65536;", "a").unwrap_err(), "could not build server_names_hash, too large server_names_hash_bucket_size: 65536");
-    // A hash that cannot keep the bucket size within its maximum size is only a warning.
     let c = two("server_names_hash_max_size 1;", "a c d e f g").unwrap();
     assert_eq!(c.warnings, ["could not build optimal server_names_hash, you should increase either server_names_hash_max_size: 1 or server_names_hash_bucket_size: 64; ignoring server_names_hash_bucket_size"]);
     assert!(two("server_names_hash_max_size 2;", "a c").unwrap().warnings.is_empty());
     assert_eq!(two("server_names_hash_max_size +2;", "a").unwrap_err(), "\"server_names_hash_max_size\" directive invalid number in t.conf:1");
     assert_eq!(two("server_names_hash_bucket_size 1k;", "a").unwrap_err(), "\"server_names_hash_bucket_size\" directive invalid number in t.conf:1");
-    // Stream servers on one address have a hash of their names too.
     let stream = |pre: &str, name: &str| build_text(&format!("stream {{ {pre} server {{ listen 127.0.0.1:8090; server_name {name}; return x; }} server {{ listen 127.0.0.1:8090; server_name b; return x; }} }}"));
     assert!(stream("", &n46).is_ok());
     assert_eq!(stream("", &n47).unwrap_err(), refused);
@@ -221,14 +208,11 @@ fn server_names_hash() {
 
 #[test]
 fn hash_init_as_nginx() {
-    // As nginx 1.30.6 answers on a machine whose cache line is 64 bytes.
     if cacheline() != 64 { return }
     assert_eq!(hash_init("h", &[Some("a")], 1, 64), Ok(None));
-    // A key that nginx counts but leaves out takes no room.
     assert_eq!(hash_init("h", &[Some("a"), None, None, None, None], 1, 64), Ok(None));
     let warned = "could not build optimal h, you should increase either h_max_size: 1 or h_bucket_size: 64; ignoring h_bucket_size";
     assert_eq!(hash_init("h", &[Some("a"), Some("b"), Some("c"), Some("d")], 1, 64), Ok(Some(warned.to_string())));
-    // At the maximum size a bucket may not grow past 64k less a cache line.
     let many: Vec<String> = (0..5000).map(|i| format!("k{i}")).collect();
     let keys: Vec<Option<&str>> = many.iter().map(|k| Some(k.as_str())).collect();
     assert_eq!(hash_init("h", &keys, 1, 64).unwrap_err(), "could not build h, you should increase h_max_size: 1");
@@ -239,22 +223,14 @@ fn hash_init_as_nginx() {
     assert_eq!(wildcards.tail, [b"www.c".to_vec()]);
     let c = build_text("http { proxy_headers_hash_max_size 1; server { } }").unwrap();
     assert!(c.warnings.iter().all(|w| w.starts_with("could not build optimal proxy_headers_hash")) && c.warnings.len() == 2);
-    // With proxy_cache on, a second set headers hash: built where the cache is turned on, and
-    // shared by the levels that take the set headers of the level around.
     let warned = |text: &str| build_text(&format!("http {{ proxy_cache_path c keys_zone=Z:1m; {text} }}")).unwrap().warnings.len();
     assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { }"), 3);
-    // Without proxy_set_header in the http block, each server builds its own set headers
-    // hashes; only the hidden headers hash is shared.
     assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { } server { }"), 5);
     assert_eq!(warned("proxy_headers_hash_max_size 1; server { proxy_cache Z; } server { proxy_cache Z; }"), 5);
     assert_eq!(warned("proxy_headers_hash_max_size 1; server { } server { proxy_cache Z; } server { proxy_cache Z; }"), 6);
-    // With it, the servers share them: the first builds both, as its cache is on.
     assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; proxy_cache Z; server { } server { }"), 3);
     assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; server { proxy_cache Z; } server { proxy_cache Z; }"), 3);
-    // The first gives back the set headers hash without the cache one, which each later server
-    // with the cache on then builds.
     assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; server { } server { proxy_cache Z; } server { proxy_cache Z; }"), 4);
-    // So a later server's sizes count unless the http block has proxy_set_header.
     let second = "server { } server { proxy_headers_hash_max_size 0; }";
     assert_eq!(build_text(&format!("http {{ {second} }}")).unwrap_err(), "could not build proxy_headers_hash, you should increase proxy_headers_hash_max_size: 0");
     assert!(build_text(&format!("http {{ proxy_set_header X 1; {second} }}")).is_ok());
@@ -265,7 +241,6 @@ fn hash_init_as_nginx() {
     assert_eq!(warned("server { proxy_cache Z; location / { proxy_headers_hash_max_size 1; proxy_set_header X 1; } }"), 2);
     assert_eq!(build_text(&format!("http {{ server {{ set ${} 1; }} }}", "v".repeat(47))).unwrap_err(), "could not build variables_hash, you should increase variables_hash_bucket_size: 64");
     assert_eq!(build_text("http { map_hash_bucket_size 1k; }").unwrap_err(), "\"map_hash_bucket_size\" directive invalid number in t.conf:1");
-    // The stream block builds its own variables and map hashes with its own sizes.
     assert_eq!(build_text(&format!("stream {{ map $remote_addr ${} {{ default 1; }} }}", "v".repeat(47))).unwrap_err(), "could not build variables_hash, you should increase variables_hash_bucket_size: 64");
     assert_eq!(build_text("stream { variables_hash_max_size 0; }").unwrap_err(), "could not build variables_hash, you should increase variables_hash_max_size: 0");
     assert_eq!(build_text("stream { variables_hash_bucket_size 65536; }").unwrap_err(), "could not build variables_hash, too large variables_hash_bucket_size: 65536");

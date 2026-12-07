@@ -11,7 +11,6 @@ static COUNTERS: OnceLock<&'static Counters> = OnceLock::new();
 
 pub fn shared<T: Sync>(value: T) -> Result<&'static T, String> {
     let p = zeroed(size_of::<T>())?.cast::<T>();
-    // SAFETY: a new mapping, page aligned and as large as T, is written before it is read.
     unsafe {
         p.write(value);
         Ok(&*p)
@@ -19,7 +18,6 @@ pub fn shared<T: Sync>(value: T) -> Result<&'static T, String> {
 }
 
 pub fn zeroed(size: usize) -> Result<*mut libc::c_void, String> {
-    // SAFETY: an anonymous mapping touches no memory that is in use.
     let p = unsafe { libc::mmap(std::ptr::null_mut(), size.max(1), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANONYMOUS | libc::MAP_SHARED, -1, 0) };
     if p == libc::MAP_FAILED { return Err(format!("mmap(MAP_ANON|MAP_SHARED, {size}) failed ({})", std::io::Error::last_os_error())) }
     Ok(p)
@@ -119,7 +117,6 @@ pub struct Zone {
     slots: usize,
 }
 
-// SAFETY: every access to the mapping goes through the lock in it.
 unsafe impl Sync for Zone {}
 unsafe impl Send for Zone {}
 
@@ -137,7 +134,6 @@ pub fn zone(name: &str, size: u64) -> Result<&'static Zone, String> {
     if let Some(z) = zones.iter().find(|z| z.0 == name && z.1 == size) { return Ok(z.2) }
     let len = size as usize;
     let slots = len.saturating_sub(HEAD + size_of::<State>()) / (SLOT + 4);
-    // SAFETY: a new anonymous mapping, zero filled, which is what an empty zone is.
     let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANONYMOUS | libc::MAP_SHARED, -1, 0) };
     if p == libc::MAP_FAILED { return Err(format!("mmap(MAP_ANON|MAP_SHARED, {len}) failed ({})", std::io::Error::last_os_error())) }
     let z: &'static Zone = Box::leak(Box::new(Zone { base: p.cast(), slots }));
@@ -151,7 +147,6 @@ fn hash(key: &[u8]) -> u32 {
 
 impl Zone {
     fn locked<R>(&self, f: impl FnOnce(&mut State, &mut [u32], &mut [u8]) -> R) -> R {
-        // SAFETY: the mapping holds the lock at its start, then State, the hashes and the slots, none of them overlapping.
         unsafe {
             let lock = &*self.base.cast::<AtomicU32>();
             while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }

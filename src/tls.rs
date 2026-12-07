@@ -197,7 +197,6 @@ impl Crl {
     }
 }
 
-/// Resumes a session made under another server name, which rustls refuses and OpenSSL does when the session context is the same.
 #[derive(Debug)]
 struct Renamed<T: ?Sized>(Arc<T>, Option<String>, Arc<Mutex<Option<String>>>);
 
@@ -302,7 +301,6 @@ pub fn noting(config: &mut ServerConfig) {
     config.ticketer = Arc::new(Noted(config.ticketer.clone()));
 }
 
-/// Keeps a session a TLS 1.3 client resumes, as OpenSSL does; rustls's cache would drop it.
 #[derive(Debug)]
 struct Kept(Arc<dyn rustls::server::StoresServerSessions>);
 
@@ -324,10 +322,6 @@ impl rustls::server::StoresServerSessions for Kept {
     }
 }
 
-/// nginx's builtin session cache: OpenSSL's internal cache, which holds as many sessions as
-/// SSL_CTX_sess_set_cache_size gives (0 is no limit) and, when it is full, drops the oldest one to
-/// add a new one. Nothing is allocated ahead, unlike rustls's ServerSessionMemoryCache, so a large
-/// "builtin:N" costs only the sessions kept.
 #[derive(Debug)]
 struct Builtin {
     max: usize,
@@ -385,15 +379,12 @@ pub struct ServerTls {
     ocsp: Option<crate::ocsp::Ocsp>,
 }
 
-/// The number of sessions nginx's builtin cache holds when ssl_session_cache gives no size:
-/// OpenSSL's SSL_SESSION_CACHE_MAX_SIZE_DEFAULT.
 pub const BUILTIN: usize = 20480;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Sessions {
     pub tickets: bool,
     pub cache: bool,
-    /// The sessions the builtin cache holds, from "builtin:N"; 0 means no limit, as in OpenSSL.
     pub builtin: usize,
     pub zone: Option<&'static crate::shm::Zone>,
     pub timeout: u64,
@@ -441,7 +432,6 @@ struct Rotated {
 }
 
 impl Rotated {
-    /// Made in the master, so that the workers forked from it start with the same key.
     fn new(zone: Option<(&'static crate::shm::Zone, u64)>, file: Vec<TicketKey>) -> Result<Rotated, String> {
         Ok(Rotated { zone, file, fixed: TicketKey::random()? })
     }
@@ -466,7 +456,6 @@ impl Rotated {
     }
 }
 
-/// Servers with other certificates or client CAs keep their sessions apart in a zone or ticket keys they share.
 fn context(keys: &[Arc<rustls::sign::CertifiedKey>], names: &[&Path], cas: &[DistinguishedName]) -> [u8; 32] {
     let mut c = ring::digest::Context::new(&ring::digest::SHA256);
     keys.iter().flat_map(|k| &k.cert).for_each(|d| c.update(d));
@@ -627,8 +616,6 @@ impl Staple {
     }
 }
 
-/// The smallest "ssl_buffer_size" twinx can carry out: rustls makes no record smaller than 32
-/// bytes with its 5-byte header.
 pub const MIN_BUFFER: u64 = 27;
 
 #[derive(Debug, Clone)]
@@ -646,12 +633,9 @@ pub struct Options {
     pub ticket_keys: Vec<PathBuf>,
     pub stapling: Option<Stapling>,
     pub client_ca: Option<PathBuf>,
-    /// The TLS 1.3 suites "ssl_conf_command Ciphersuites" names, in its order; all of them if none.
     pub tls13: Option<Vec<rustls::SupportedCipherSuite>>,
 }
 
-/// The TLS 1.2 suites rustls has, in the order OpenSSL keeps them before the rules of a cipher
-/// list: by strength, then ECDSA before RSA and AES-GCM before CHACHA20.
 const CIPHER_NAMES: &[(rustls::CipherSuite, &str)] = &[
     (rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, "ECDHE-ECDSA-AES256-GCM-SHA384"),
     (rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, "ECDHE-RSA-AES256-GCM-SHA384"),
@@ -661,10 +645,6 @@ const CIPHER_NAMES: &[(rustls::CipherSuite, &str)] = &[
     (rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, "ECDHE-RSA-AES128-GCM-SHA256"),
 ];
 
-/// OpenSSL aliases by the CIPHER_NAMES suites they take (bit i for suite i), as OpenSSL 3.5 takes
-/// them. An alias of 0 takes only suites rustls does not have, so it changes nothing here. Words
-/// that take no suite at all in OpenSSL 3.5 (RC4, DES, LOW, EXPORT, AEAD, ...) are left out: OpenSSL
-/// skips them as it skips a word it does not know.
 const CIPHER_ALIASES: &[(&str, u8)] = &[
     ("ALL", 0x3f), ("HIGH", 0x3f), ("ECDH", 0x3f), ("ECDHE", 0x3f), ("EECDH", 0x3f), ("kECDHE", 0x3f), ("kEECDH", 0x3f), ("TLSv1.2", 0x3f),
     ("aRSA", 0x2a), ("aECDSA", 0x15), ("ECDSA", 0x15), ("AES", 0x33), ("AESGCM", 0x33), ("AES256", 0x03), ("AES128", 0x30), ("CHACHA20", 0x0c), ("FIPS", 0x33),
@@ -676,17 +656,9 @@ const CIPHER_ALIASES: &[(&str, u8)] = &[
     ("PSK", 0), ("kPSK", 0), ("aPSK", 0), ("kRSAPSK", 0), ("kECDHEPSK", 0), ("kDHEPSK", 0), ("SRP", 0), ("kSRP", 0), ("aSRP", 0),
 ];
 
-/// The suites of an OpenSSL cipher list, carried out as OpenSSL does over the TLS 1.2 suites
-/// rustls has: names and aliases, "A+B" for the suites in both, "!" to remove for good, "-" to
-/// remove, "+" to move to the end, "@STRENGTH", and "DEFAULT" at the start. A word OpenSSL does not
-/// know is skipped as OpenSSL skips it; the rest of the syntax is refused as not implemented. The
-/// TLS 1.3 suites are always all on: ssl_ciphers does not touch them.
 pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
     let refuse = || format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
-    // OpenSSL's list of (suite, active), in order; a suite removed for good is taken out.
     let mut order: Vec<(usize, bool)> = (0..CIPHER_NAMES.len()).map(|i| (i, false)).collect();
-    // OpenSSL's DHE aliases and suites, which rustls has not; whether the words that add only
-    // suites rustls has not add DHE ones alone.
     let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || CIPHERS.iter().any(|c| c.1 == part && part.starts_with("DHE-"));
     let mut only_dhe: Option<bool> = None;
     let (rest, mut known) = match list.strip_prefix("DEFAULT") {
@@ -702,20 +674,16 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
         } else {
             body.split('+').map(|part| match CIPHER_NAMES.iter().position(|n| n.1 == part) {
                 Some(i) => Some(1u8 << i),
-                // A DHE suite OpenSSL has and rustls has not takes none here.
                 None if dhe(part) && part.contains('-') => Some(0),
                 None => CIPHER_ALIASES.iter().find(|a| a.0 == part).map(|a| a.1),
             }).try_fold(0x3fu8, |set, part| Some(set & part?))
         };
-        // OpenSSL skips a word with a part it does not know.
         let Some(set) = set else { continue };
-        // A word that adds only suites rustls has not: DHE ones, or others.
         if op == b'=' && set == 0 && word != "@STRENGTH" {
             if body.split('+').any(dhe) { only_dhe = Some(only_dhe.unwrap_or(true)) } else { only_dhe = Some(false) }
         }
         let has = |e: &(usize, bool)| set & (1 << e.0) != 0;
         let (picked, others): (Vec<(usize, bool)>, Vec<_>) = match (word, op) {
-            // Active suites move to the end by strength, highest first; the sort is stable.
             ("@STRENGTH", _) => order.iter().copied().partition(|e| e.1),
             (_, b'!') => { order.retain(|e| !has(e)); continue }
             (_, b'=') => order.iter().copied().partition(|e| has(e) && !e.1),
@@ -724,7 +692,6 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
         known |= op == b'=' && word != "@STRENGTH";
         order = match (word, op) {
             ("@STRENGTH", _) => { let mut picked = picked; picked.sort_by_key(|e| std::cmp::Reverse(!CIPHER_NAMES[e.0].1.contains("AES128"))); others.into_iter().chain(picked).collect() }
-            // Removed suites go first, where a later word that adds them takes them from.
             (_, b'-') => picked.into_iter().map(|e| (e.0, false)).chain(others).collect(),
             (_, b'+') => others.into_iter().chain(picked).collect(),
             _ => others.into_iter().chain(picked.into_iter().map(|e| (e.0, true))).collect(),
@@ -733,19 +700,13 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
     let all = rustls::crypto::ring::DEFAULT_CIPHER_SUITES;
     let suite = |i: usize| all.iter().find(|s| s.suite() == CIPHER_NAMES[i].0).copied();
     let tls12: Vec<_> = order.iter().filter(|e| e.1).filter_map(|e| suite(e.0)).collect();
-    // nginx takes a list of only suites rustls does not have.
     if tls12.is_empty() && known && only_dhe == Some(true) { return Err(DHE_ONLY.to_string()) }
     if tls12.is_empty() { return Err(if known { refuse() } else { format!("SSL_CTX_set_cipher_list(\"{list}\") failed") }) }
     Ok(all.iter().filter(|s| s.tls13().is_some()).copied().chain(tls12).collect())
 }
 
-/// The refusal of a cipher list that allows only DHE suites, which rustls has not.
 pub const DHE_ONLY: &str = "\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx";
 
-/// The suites of a server's "ssl_ciphers" with its "ssl_protocols" (TLS 1.2, TLS 1.3). OpenSSL
-/// takes a list of only DHE suites, and with TLS 1.3 on nginx always offers the TLS 1.3 suites as
-/// well: twinx offers those alone, since rustls has no DHE suite (and so does not use
-/// "ssl_dhparam"). With TLS 1.3 off nothing would be left, so that list is refused.
 pub fn server_ciphers(list: &str, protocols: [bool; 2]) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
     match ciphers(list) {
         Err(e) if e == DHE_ONLY && protocols[1] => Ok(rustls::crypto::ring::DEFAULT_CIPHER_SUITES.iter().filter(|s| s.tls13().is_some()).copied().collect()),
@@ -753,9 +714,6 @@ pub fn server_ciphers(list: &str, protocols: [bool; 2]) -> Result<Vec<rustls::Su
     }
 }
 
-/// The TLS 1.3 suites of an OpenSSL "Ciphersuites" list, in its order. A name OpenSSL does not know
-/// is skipped as OpenSSL skips it, but a list of only such names fails as in OpenSSL; a suite
-/// OpenSSL has and rustls does not is refused as not implemented.
 pub fn ciphersuites(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
     let all = rustls::crypto::ring::ALL_CIPHER_SUITES;
     let mut suites = Vec::new();
@@ -769,7 +727,6 @@ pub fn ciphersuites(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, Str
     Ok(suites)
 }
 
-/// The suites with the TLS 1.3 ones replaced by these, which OpenSSL puts first.
 pub fn with_tls13(suites: Vec<rustls::SupportedCipherSuite>, tls13: Option<&[rustls::SupportedCipherSuite]>) -> Vec<rustls::SupportedCipherSuite> {
     let Some(tls13) = tls13 else { return suites };
     tls13.iter().copied().chain(suites.into_iter().filter(|s| s.tls13().is_none())).collect()
@@ -782,7 +739,6 @@ struct Named {
     cache: Option<Arc<CertCache>>,
 }
 
-/// A key that does not match its certificate may come from a cache updated between the two loads.
 fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Path>), cache: Option<&CertCache>, check: &dyn Fn(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) -> Result<T, rustls::Error>) -> Result<Result<T, rustls::Error>, String> {
     let fetch = |key: bool, path: &Path, invalidate: bool, create: &dyn Fn() -> Result<(Object, bool), String>| match cache { Some(c) => c.fetch(key, path, invalidate, create), None => create().map(|o| o.0) };
     let mut invalidate = false;
@@ -873,14 +829,6 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     config.ignore_client_order = options.prefer;
     config.cert_compressors = if options.compress { vec![rustls::compress::ZLIB_COMPRESSOR] } else { Vec::new() };
     let sessions = options.sessions;
-    // rustls accepts 0-RTT only on a session resumed from the server's own store: it refuses early
-    // data whenever a ticketer is enabled. nginx with ssl_early_data on accepts it on a resumed
-    // ticket too, so with early data on, twinx keeps the session on the server instead, and the
-    // client still resumes: ssl_session_cache's shared zone when there is one, else an in-memory
-    // cache, even with "ssl_session_cache off" or "none", and with no ticketer even when
-    // ssl_session_tickets is on. In TLS 1.3 the client then gets a ticket that only names the
-    // stored session, which it resumes the same way. ssl_session_ticket_key with early data on is
-    // refused at load (src/conf/mod.rs), so no keys are dropped here unless tickets are off.
     let stored = sessions.cache || sessions.early_data;
     config.session_storage = match sessions.zone {
         Some(zone) => Arc::new(Shared(zone, sessions.timeout, context)),
@@ -890,7 +838,6 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let file = options.ticket_keys.iter().map(|f| TicketKey::load(f)).collect::<Result<Vec<_>, _>>()?;
     let keys = Rotated::new(sessions.zone.map(|z| (z, sessions.timeout)), file)?;
     if sessions.tickets && !sessions.early_data { config.ticketer = Arc::new(Timed(keys, sessions.timeout, context)); }
-    // nginx's TLS 1.3 tickets allow 16384 bytes of early data when ssl_early_data is on.
     if sessions.early_data { config.max_early_data_size = 16384; }
     Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp })
 }
@@ -907,9 +854,6 @@ impl ServerTls {
         self
     }
 
-    /// "ssl_buffer_size": nginx gathers at most this many bytes before each SSL_write, so no TLS
-    /// record carries more plaintext. rustls counts the 5-byte record header in its fragment size;
-    /// a size of a full record or more (16k, the default) changes nothing.
     pub fn with_buffer(mut self, size: Option<u64>) -> ServerTls {
         let Some(size) = size.filter(|s| *s < 16384) else { return self };
         let mut config = (*self.config).clone();
@@ -922,7 +866,6 @@ impl ServerTls {
         if self.named.is_some() { return None }
         let mut config = (*self.config).clone();
         config.alpn_protocols = alpn;
-        // QUIC packets are not TLS records: nginx's ssl_buffer_size does not size them.
         config.max_fragment_size = None;
         if config.max_early_data_size > 0 {
             config.max_early_data_size = u32::MAX;
@@ -931,8 +874,6 @@ impl ServerTls {
         Some(config)
     }
 
-    /// The configuration with the certificates and keys of these files, loaded with the passphrases
-    /// and through the cache this was built with: for a server whose files have variables.
     pub fn with_files(&self, files: &[(PathBuf, PathBuf)]) -> Option<Arc<ServerConfig>> {
         let n = self.named.as_ref()?;
         let keys = files.iter().map(|(c, k)| cached((c, k, n.passwords.as_deref()), n.cache.as_deref(), &certified).ok()?.ok()).collect::<Option<Vec<_>>>()?;
@@ -973,7 +914,6 @@ pub struct Session {
     pub alpn: String,
     pub sigalg: String,
     pub client_sigalg: String,
-    // The early data the client sent in its first flight: the start of its first request.
     pub early_data: Vec<u8>,
     pub early: bool,
 }
@@ -1041,10 +981,6 @@ fn name(name: &x509_parser::x509::X509Name, legacy: bool) -> String {
     attrs.iter().rev().enumerate().map(|(n, (i, a))| if n == 0 { a.clone() } else { format!("{}{a}", if attrs[attrs.len() - n].0 == *i { "+" } else { "," }) }).collect()
 }
 
-/// Checks the DH parameters of "ssl_dhparam" as nginx's OpenSSL does when a server that does TLS
-/// starts: the first PEM block of "DH PARAMETERS" (PKCS #3) or "X9.42 DH PARAMETERS" (from
-/// `openssl dhparam -dsaparam`) must hold them, and they must give the 112 bits of security
-/// OpenSSL's default security level 2 asks for.
 pub fn dhparam(file: &Path) -> Result<(), String> {
     let text = std::fs::read(file).map_err(|_| format!("BIO_new_file(\"{}\") failed", file.display()))?;
     let text = String::from_utf8_lossy(&text);
@@ -1058,7 +994,6 @@ pub fn dhparam(file: &Path) -> Result<(), String> {
     let der = body.and_then(|b| crate::vars::decode_base64(&b.split_whitespace().collect::<String>()));
     let ints = der.as_deref().and_then(der_integers).filter(|i| i.len() >= 2);
     let Some(ints) = ints else { return Err(read("error:0488000D:PEM routines::ASN1 lib")) };
-    // PKCS #3 is p, g and an optional private value length; X9.42 is p, g, q and more.
     let l = bits(ints[0]);
     let n = if x942 { ints.get(2).map(|q| bits(q)) } else { ints.get(2).map(|v| v.iter().fold(0usize, |n, b| n << 8 | usize::from(*b))).filter(|&v| v > 0) };
     if dh_security_bits(l, n) < 112 {
@@ -1067,8 +1002,6 @@ pub fn dhparam(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// OpenSSL's BN_security_bits: the security of a group of `l` bits with a subgroup or private
-/// value of `n` bits.
 fn dh_security_bits(l: usize, n: Option<usize>) -> usize {
     let secbits = match l { 15360.. => 256, 7680.. => 192, 3072.. => 128, 2048.. => 112, 1024.. => 80, _ => return 0 };
     match n { None => secbits, Some(n) if n / 2 < 80 => 0, Some(n) => secbits.min(n / 2) }
@@ -1079,7 +1012,6 @@ fn bits(int: &[u8]) -> usize {
     int.first().map_or(0, |b| 8 * int.len() - b.leading_zeros() as usize)
 }
 
-/// The INTEGERs at the top of a DER SEQUENCE, up to the first element that is not one.
 fn der_integers(der: &[u8]) -> Option<Vec<&[u8]>> {
     fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         let (&tag, rest) = der.split_first()?;
@@ -1165,7 +1097,6 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr) -> Opti
 }
 
 async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls) -> Option<String> {
-    // An OCSP responder is asked over the network, which may take long, so not on the event loop.
     match tls.ocsp.clone().filter(|_| !chain.is_empty()) {
         Some(ocsp) => {
             let (trusted, crls, depth) = (tls.trusted.clone(), tls.crls.clone(), tls.depth);
@@ -1175,21 +1106,17 @@ async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls) ->
     }
 }
 
-/// $ssl_client_verify of a connection whose handshake was made with this configuration.
 pub async fn client_verify(stream: &crate::stream::Stream, tls: &ServerTls) -> String {
     let crate::stream::Stream::Server(s) = stream else { return "NONE".to_string() };
     let chain = s.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
     chain_verified(chain, tls).await.unwrap_or_else(|| "FAILED:certificate status request failed".to_string())
 }
 
-/// Answers a ClientHello of TLS 1.1 or older that rustls refused as OpenSSL does (see too_old);
-/// any other refused hello is closed without an alert, as before.
 async fn refuse_old(tcp: &mut TcpStream, came: &[u8]) {
     if let Some(alert) = too_old(came) { let _ = tcp.write_all(&alert).await; }
 }
 
 pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration) -> Option<(Stream, Session)> {
-    // A hello of TLS 1.1 or older is small enough to come whole at once.
     let mut first = [0u8; 2048];
     let n = tokio::time::timeout(timeout, tcp.peek(&mut first)).await.ok()?.ok()?;
     if too_old(&first[..n]).is_some() { refuse_old(&mut tcp, &first[..n]).await; return None }
@@ -1219,12 +1146,6 @@ pub fn sni(records: &[u8]) -> Option<String> {
     hello_name(&msg)
 }
 
-/// The protocol_version alert OpenSSL answers a ClientHello of TLS 1.1 or older with (no
-/// supported_versions extension and a version below TLS 1.2), in a record of the version the
-/// hello names, as tls_early_post_process_client_hello does before any other check: twinx, like
-/// the OpenSSL of nginx at its default security level, makes no TLS 1.0 or 1.1 session. rustls
-/// first asks such a hello for the signature_algorithms extension, which TLS 1.0 and 1.1 have not,
-/// so it would answer handshake_failure instead. None for any other hello, or for one not all come.
 pub fn too_old(records: &[u8]) -> Option<[u8; 7]> {
     let (mut msg, mut rest) = (Vec::new(), records);
     while let [0x16, _, _, hi, lo, more @ ..] = rest {
@@ -1237,7 +1158,6 @@ pub fn too_old(records: &[u8]) -> Option<[u8; 7]> {
     Some([0x15, hi, lo, 0x00, 0x02, 0x02, 0x46])
 }
 
-/// Extension `kind` of a whole ClientHello handshake message: Some(None) when it has none.
 fn hello_extension(msg: &[u8], kind: u16) -> Option<Option<&[u8]>> {
     let take = |at: &mut usize, n: usize| { let part = msg.get(*at..*at + n); *at += n; part };
     let u16_at = |b: &[u8]| usize::from(u16::from_be_bytes([b[0], b[1]]));
@@ -1246,7 +1166,6 @@ fn hello_extension(msg: &[u8], kind: u16) -> Option<Option<&[u8]>> {
     let n = usize::from(*take(&mut at, 1)?.first()?); take(&mut at, n)?;
     let n = u16_at(take(&mut at, 2)?); take(&mut at, n)?;
     let n = usize::from(*take(&mut at, 1)?.first()?); take(&mut at, n)?;
-    // A hello of TLS 1.0 may have no extensions at all.
     let Some(n) = take(&mut at, 2) else { return Some(None) };
     let end = u16_at(n) + at;
     while at + 4 <= end {
@@ -1257,7 +1176,6 @@ fn hello_extension(msg: &[u8], kind: u16) -> Option<Option<&[u8]>> {
     Some(None)
 }
 
-/// The cipher suites of a ClientHello handshake message, or the one of a ServerHello.
 pub fn hello_ciphers(msg: &[u8]) -> Option<Vec<u16>> {
     let at = 4 + 2 + 32;
     let at = at + 1 + usize::from(*msg.get(at)?);
@@ -1282,8 +1200,6 @@ pub fn hello_name(msg: &[u8]) -> Option<String> {
     None
 }
 
-/// What a ClientHello tells before the handshake: $ssl_preread_server_name, $ssl_preread_alpn_protocols
-/// and the version of $ssl_preread_protocol.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Hello {
     pub server_name: Option<String>,
@@ -1297,8 +1213,6 @@ impl Hello {
     }
 }
 
-/// None while more data is needed; Some(None) when it is no ClientHello, or one that cannot be read.
-/// Only whole records are read, and the handshake message goes on from one record into the next.
 pub fn preread(data: &[u8]) -> Option<Option<Hello>> {
     let (mut msg, mut rest) = (Vec::new(), data);
     while let [first, _, third, ..] = rest {
@@ -1317,7 +1231,6 @@ pub fn preread(data: &[u8]) -> Option<Option<Hello>> {
     None
 }
 
-/// Ok(None) while the message goes on past these bytes.
 fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
     struct Reader<'a> { msg: &'a [u8], at: usize, left: usize }
     impl Reader<'_> {
@@ -1426,7 +1339,6 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
         }
     };
     let hello = accepted.client_hello();
-    // rustls gives the name in lower case and not at all for an address; $ssl_server_name is the name as sent.
     let sent = sni(&came);
     let chosen = sent.as_deref().map(|n| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase());
     let name = hello.server_name().map(str::to_string).or_else(|| chosen.clone()).unwrap_or_default();
@@ -1457,7 +1369,6 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     let alpn = String::from_utf8_lossy(conn.alpn_protocol().unwrap_or_default()).into_owned();
     let id = id.iter().map(|b| format!("{b:02x}")).collect();
     let resumed_name = (reused && protocol == "TLSv1.2").then(|| was.lock().unwrap().take()).flatten();
-    // tokio-rustls finishes the handshake with the early data still kept apart from the stream.
     let mut stream = stream;
     let mut early_data = Vec::new();
     if let Some(mut early) = stream.get_mut().1.early_data() { std::io::Read::read_to_end(&mut early, &mut early_data).ok()?; }
@@ -1489,7 +1400,6 @@ impl ClientCertVerifier for AnyClient {
         Ok(ClientCertVerified::assertion())
     }
 
-    // Only a client that does not take TLS 1.3 has this called.
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
         signed(1, dss.scheme);
         rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0)
@@ -1606,8 +1516,6 @@ pub fn client(options: (bool, bool, [bool; 2]), cert: Option<(&Path, &Path, Opti
     client_suites(options, Commanded::default(), cert, verify)
 }
 
-/// What "*_ssl_conf_command" sets on an upstream connection besides the protocols and files: the
-/// suites, the groups ("Groups" or "Curves") and whether TLS 1.2 session tickets are asked for.
 #[derive(Debug, Clone, Default)]
 pub struct Commanded {
     pub suites: Option<Vec<rustls::SupportedCipherSuite>>,
@@ -1623,7 +1531,6 @@ pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded
         None => builder.with_no_client_auth(),
     };
     c.enable_sni = sni;
-    // OpenSSL's "Options -SessionTicket" on a client asks for no TLS 1.2 ticket.
     if commanded.no_tickets { c.resumption = c.resumption.tls12_resumption(rustls::client::Tls12Resumption::SessionIdOnly); }
     if !reuse { c.resumption = rustls::client::Resumption::disabled(); }
     Ok(Arc::new(c))
@@ -1955,7 +1862,6 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
 
     fn dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("twinx-tls-{}", std::process::id()));
-        // Written once: the tests run at the same time, and read them.
         static WRITTEN: std::sync::Once = std::sync::Once::new();
         WRITTEN.call_once(|| {
             std::fs::create_dir_all(&dir).unwrap();
@@ -2077,24 +1983,20 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384").unwrap(), "RSA-AES128-GCM-SHA256:RSA-AES256-GCM-SHA384");
         assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:@STRENGTH").unwrap(), "RSA-AES256-GCM-SHA384:RSA-AES128-GCM-SHA256");
         assert_eq!(tls12("aRSA:+AES256").unwrap(), "RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:RSA-AES256-GCM-SHA384");
-        // A suite removed with "-" may be added again, at the place it was removed to.
         assert_eq!(tls12("aRSA:-AES128:AES128").unwrap(), "RSA-AES256-GCM-SHA384:RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:ECDSA-AES128-GCM-SHA256");
         assert_eq!(tls12("aRSA:!AES128:AES128").unwrap(), "RSA-AES256-GCM-SHA384:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES128-GCM-SHA256:AES128-SHA").unwrap(), "RSA-AES128-GCM-SHA256");
-        // A list of only DHE suites: refused with TLS 1.3 off, the TLS 1.3 suites alone with it on.
         for list in ["DHE", "kDHE:EDH", "DHE-RSA-AES128-GCM-SHA256", "DHE-RSA-AES128-GCM-SHA256:DHE-RSA-CHACHA20-POLY1305", "DHE+AESGCM", "EDH:unknown"] {
             assert_eq!(ciphers(list).unwrap_err(), DHE_ONLY, "{list}");
             assert_eq!(server_ciphers(list, [true, false]).unwrap_err(), DHE_ONLY, "{list}");
             assert!(server_ciphers(list, [true, true]).unwrap().iter().all(|s| s.tls13().is_some()), "{list}");
         }
         assert_eq!(tls12("DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256").unwrap(), "RSA-AES128-GCM-SHA256");
-        // A list that adds other suites rustls has not is not of only DHE ones.
         assert_eq!(server_ciphers("DHE:RSA", [true, true]).unwrap_err(), "\"ssl_ciphers\" value \"DHE:RSA\" is not implemented by twinx");
         let refused = |list: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
         for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL"] {
             assert_eq!(tls12(list).unwrap_err(), refused(list));
         }
-        // Checked against "openssl ciphers -s -tls1_2" of OpenSSL 3.5.
         assert_eq!(tls12("EECDH+AESGCM:EECDH+CHACHA20:EECDH").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("AES128:AES256").unwrap(), "ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384");
         assert_eq!(tls12("CHACHA20:AES:@STRENGTH").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
@@ -2319,7 +2221,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         });
     }
 
-    /// A ClientHello record of `version` with the extensions `ext` (none at all when None).
     fn old_hello(version: [u8; 2], ext: Option<&[u8]>) -> Vec<u8> {
         let mut body = [&version[..], &[7; 32], &[0], &[0, 2, 0, 0x2f], &[1, 0]].concat();
         if let Some(ext) = ext { body.extend_from_slice(&(ext.len() as u16).to_be_bytes()); body.extend_from_slice(ext); }
@@ -2329,16 +2230,13 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     #[test]
     fn a_hello_of_tls_1_1_or_older_gets_a_protocol_version_alert() {
-        // As OpenSSL: fatal protocol_version, in a record of the version the hello names.
         assert_eq!(too_old(&old_hello([3, 2], None)), Some([0x15, 3, 2, 0, 2, 2, 70]));
         assert_eq!(too_old(&old_hello([3, 1], Some(&[0, 0x0d, 0, 0]))), Some([0x15, 3, 1, 0, 2, 2, 70]));
-        // A hello of TLS 1.2, or one that names its versions, goes on to rustls; so does a part of one.
         assert_eq!(too_old(&old_hello([3, 3], None)), None);
         assert_eq!(too_old(&old_hello([3, 1], Some(&[0, 43, 0, 3, 2, 3, 4]))), None);
         let whole = old_hello([3, 2], None);
         assert_eq!(too_old(&whole[..whole.len() - 1]), None);
         assert_eq!(too_old(b"GET / HTTP/1.1\r\n"), None);
-        // And a server answers it so, where rustls alone would have closed without a word.
         crate::stream::block_on(async {
             let (l, addr) = listener().await;
             let accepted = tokio::task::spawn_local(async move {
@@ -2637,7 +2535,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     #[test]
     fn dhparam_refused_as_openssl_refuses() {
-        // a DER SEQUENCE of INTEGERs of the bit lengths given, each with its top bit set
         let der = |lens: &[usize]| {
             let len = |n: usize| if n < 0x80 { vec![n as u8] } else if n < 0x100 { vec![0x81, n as u8] } else { vec![0x82, (n >> 8) as u8, n as u8] };
             let body: Vec<u8> = lens.iter().flat_map(|&bits| {
@@ -2659,9 +2556,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(check("c", &pem("DH PARAMETERS", &der(&[2047, 2]))).unwrap_err(), small);
         assert_eq!(check("d", &pem("X9.42 DH PARAMETERS", &der(&[2048, 2048, 224]))), Ok(()));
         assert_eq!(check("e", &pem("X9.42 DH PARAMETERS", &der(&[1024, 1024, 160]))).unwrap_err(), small);
-        // a subgroup of 200 bits gives only 100 bits of security
         assert_eq!(check("f", &pem("X9.42 DH PARAMETERS", &der(&[2048, 2048, 200]))).unwrap_err(), small);
-        // a private value length of 128 bits gives 64
         assert_eq!(check("g", &pem("DH PARAMETERS", &der(&[2048, 2, 8]))).unwrap_err(), small);
         assert_eq!(check("h", &format!("{}{}", pem("CERTIFICATE", &der(&[8])), pem("DH PARAMETERS", &der(&[3072, 2])))), Ok(()));
         assert_eq!(check("i", &pem("CERTIFICATE", &der(&[2048, 2]))).unwrap_err(), none);

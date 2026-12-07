@@ -1,13 +1,5 @@
-//! The stream module: the free functions that read the stream block and its directives.
-
 use super::*;
 
-/// Refuses a variable that a stream block uses and nginx 1.30.6 does not know there, as
-/// ngx_stream_variables_init_vars refuses it once the block is read: one is known if nginx has it
-/// in stream (crate::vars::nginx_has) or if the block defines it, anywhere in it, with set, map,
-/// geo, split_clients or a named capture of a regex, as these are registered while the block is
-/// parsed. Only the arguments nginx compiles for variables are looked at; one a directive takes as
-/// a plain string is left alone.
 pub(super) fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     let mut defined = Vec::new();
     stream_defined(block, &mut defined);
@@ -22,8 +14,6 @@ pub(super) fn check_stream_variables(block: &[Directive]) -> Result<(), String> 
     Ok(())
 }
 
-/// The variables a stream block defines: with set, map, geo and split_clients, and by the named
-/// captures of a regex in a map entry or in server_name.
 fn stream_defined(block: &[Directive], out: &mut Vec<String>) {
     for d in block {
         let var = match (d.name.as_str(), d.args.len()) {
@@ -48,7 +38,6 @@ fn stream_defined(block: &[Directive], out: &mut Vec<String>) {
     }
 }
 
-/// The names of the named captures of a PCRE regex: (?<name>...), (?'name'...) and (?P<name>...).
 pub(super) fn named_captures(regex: &str, out: &mut Vec<String>) {
     let b = regex.as_bytes();
     for i in 0..b.len() {
@@ -64,11 +53,6 @@ pub(super) fn named_captures(regex: &str, out: &mut Vec<String>) {
     }
 }
 
-/// The variables a stream block uses, with where, in the arguments that nginx 1.30.6 compiles
-/// for variables: the complex values of set, map (its source and the values of its entries),
-/// split_clients, return, pass, limit_conn_zone, hash, proxy_pass, proxy_bind, the proxy_ and
-/// ssl_ certificates, proxy_ssl_name and the proxy rates; the source of geo; the path and the
-/// if= condition of access_log; and the format of log_format.
 fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
     for d in block {
         let a = &d.args;
@@ -79,7 +63,6 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
             | "proxy_upload_rate" | "proxy_download_rate" => a.first().into_iter().map(String::as_str).collect(),
             "proxy_bind" => a.first().filter(|v| *v != "off").into_iter().map(String::as_str).collect(),
             "geo" if a.len() == 2 => {
-                // The source is a variable name after "$", as ngx_stream_geo_block takes it.
                 if let Some(name) = a[0].strip_prefix('$') { out.push((name, &d.at)); }
                 Vec::new()
             }
@@ -103,8 +86,6 @@ fn stream_used<'a>(block: &'a [Directive], out: &mut Vec<(&'a str, &'a str)>) {
     }
 }
 
-/// The variable names in a value, as ngx_stream_script_compile reads them: "$" and then a name of
-/// letters, digits and "_", or one in braces; "$1" to "$9" are captures, not variables.
 fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a str)>) {
     let b = value.as_bytes();
     let mut i = 0;

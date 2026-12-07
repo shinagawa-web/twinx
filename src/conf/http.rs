@@ -1,8 +1,5 @@
-//! The http module: the free functions that read other core http directives: expires and add_header.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
     ("resolver", SSM | SUPS, 1, usize::MAX, false),
     ("resolver_timeout", SSM | SUPS, 1, 1, false),
@@ -14,8 +11,6 @@ pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
     ("keepalive_timeout", UPS, 1, 1, false),
     ("client_header_buffer_size", HTTP | SRV, 1, 1, false),
     ("large_client_header_buffers", HTTP | SRV, 2, 2, false),
-    // no-op `connection_pool_size`: only sizes a connection's memory pool; the response is the
-    // same.
     ("connection_pool_size", HTTP | SRV, 1, 1, false),
     ("max_headers", HTTP | SRV, 1, 1, false),
     ("ignore_invalid_headers", HTTP | SRV, 1, 1, false),
@@ -23,8 +18,6 @@ pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
     ("merge_slashes", HTTP | SRV, 1, 1, false),
     ("client_body_buffer_size", HSL, 1, 1, false),
     ("client_body_in_file_only", HSL, 1, 1, false),
-    // no-op `client_body_in_single_buffer`: only decides how nginx holds a request body in memory;
-    // `$request_body` and the answers are the same.
     ("client_body_in_single_buffer", HSL, 1, 1, false),
     ("client_max_body_size", HSL, 1, 1, false),
     ("add_header", HSL | LIF, 2, 3, false),
@@ -60,18 +53,10 @@ pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
     ("tcp_nodelay", HSL, 1, 1, false),
     ("etag", HSL, 1, 1, false),
     ("reset_timedout_connection", HSL, 1, 1, false),
-    // validated `aio`: only makes nginx read files asynchronously or in a thread pool; no answer
-    // changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a
-    // pool that `thread_pool` defines or `default`, or a pool name with variables
-    // (`threads=$pool`), whose variables are checked and whose pool nginx looks up at run time.
     ("aio", HSL, 1, 1, false),
-    // validated `aio_write`: only makes nginx write temporary files in a thread pool; no answer
-    // changes. twinx checks the value as nginx does.
     ("aio_write", HSL, 1, 1, false),
     ("directio", HSL, 1, 1, false),
     ("directio_alignment", HSL, 1, 1, false),
-    // validated `read_ahead`: on Linux nginx only passes it to posix_fadvise(), which nothing
-    // outside the kernel sees; no answer changes. twinx checks the size as nginx does.
     ("read_ahead", HSL, 1, 1, false),
     ("open_file_cache_events", HSL, 1, 1, false),
     ("send_lowat", HSL, 1, 1, false),
@@ -105,14 +90,45 @@ pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
     ("ancient_browser", HSL, 1, usize::MAX, false),
     ("modern_browser_value", HSL, 1, 1, false),
     ("ancient_browser_value", HSL, 1, 1, false),
-    // no-op `output_buffers`: only sets the buffers nginx reads a file from disk with; twinx reads
-    // in its own pieces, and the response is the same.
     ("output_buffers", HSL, 2, 2, false),
     ("client_header_timeout", HTTP | SRV, 1, 1, false),
     ("client_body_timeout", HSL, 1, 1, false),
 ];
 
-// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
+#[allow(dead_code)]
+pub(super) const HTTP_NOTES: &[(&str, &str, &str)] = &[
+    (
+        "no-op",
+        "connection_pool_size",
+        "only sizes a connection's memory pool; the response is the same.",
+    ),
+    (
+        "no-op",
+        "client_body_in_single_buffer",
+        "only decides how nginx holds a request body in memory; `$request_body` and the answers are the same.",
+    ),
+    (
+        "validated",
+        "aio",
+        "only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and whose pool nginx looks up at run time.",
+    ),
+    (
+        "validated",
+        "aio_write",
+        "only makes nginx write temporary files in a thread pool; no answer changes. twinx checks the value as nginx does.",
+    ),
+    (
+        "validated",
+        "read_ahead",
+        "on Linux nginx only passes it to posix_fadvise(), which nothing outside the kernel sees; no answer changes. twinx checks the size as nginx does.",
+    ),
+    (
+        "no-op",
+        "output_buffers",
+        "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the response is the same.",
+    ),
+];
+
 macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub add_header: Vec<(String, Template, bool, Written)>,
     pub add_trailer: Vec<(String, Template, bool, Written)>,
@@ -154,7 +170,6 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub send_timeout: Duration = Duration::from_secs(60),
     pub sendfile: bool,
     pub sendfile_max_chunk: u64 = 2 << 20,
-    /// directio: the size from which a file is read with O_DIRECT; None for off.
     pub directio: Option<u64>,
     pub directio_alignment: u64 = 512,
     pub postpone_output: u64 = 1460,
@@ -217,9 +232,6 @@ impl Builder<'_> {
                 level.add_inherit[usize::from(d.name == "add_trailer_inherit")] = value;
             }
             "client_max_body_size" => level.max_body = Some(offset(&d.args[0]).map_err(at)?).filter(|&n| n > 0).unwrap_or(u64::MAX),
-            // connection_pool_size is only checked: it sizes nginx's memory pool of a
-            // connection, which twinx has none of. The number of large_client_header_buffers
-            // as ngx_atoi reads it: digits only, no sign.
             "large_client_header_buffers" | "connection_pool_size" | "client_header_buffer_size" => {
                 let number = d.args.len() == 1 || atoi(&d.args[0]) && d.args[0].parse::<u64>().is_ok_and(|n| n > 0);
                 let bytes = size(d.args.last().unwrap()).ok().filter(|_| number);
@@ -273,27 +285,17 @@ impl Builder<'_> {
                 (level.keepalive_disable_msie6, level.keepalive_disable_safari) = (d.args.iter().any(|a| a == "msie6"), d.args.iter().any(|a| a == "safari"));
             }
             "etag" => level.etag = flag(d).map_err(at)?,
-            // A connection closed for a timeout or `return 444` is reset, not closed with a FIN.
             "reset_timedout_connection" => level.reset_timedout_connection = flag(d).map_err(at)?,
-            // Only checked: they tune how nginx reads or writes files, not what a client gets.
-            // open_file_cache_events needs kqueue's vnode events, which Linux has not, so
-            // nginx itself never uses it there.
             "aio_write" | "open_file_cache_events" => { flag(d).map_err(at)?; }
-            // Only checked: nginx reads a body into one buffer to spare a copy; $request_body
-            // and what is passed upstream are the same without it.
             "client_body_in_single_buffer" => { flag(d).map_err(at)?; }
             "directio" if d.args[0] == "off" => level.directio = None,
             "directio" => level.directio = Some(offset(&d.args[0]).map_err(|_| invalid())?),
             "directio_alignment" => level.directio_alignment = offset(&d.args[0]).map_err(|_| invalid())?,
-            // request_pool_size is only checked: it sizes nginx's memory pool of a request,
-            // which twinx has none of.
             "read_ahead" | "request_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
             "send_lowat" => {
                 size(&d.args[0]).map_err(|_| invalid())?;
                 self.obsolete.push(format!("\"send_lowat\" is not supported, ignored in {}", d.at));
             }
-            // nginx compiles a pool name with variables as a complex value and looks the pool
-            // up at run time, so only the variables are checked at load.
             "aio" => match d.args[0].as_str() {
                 "on" | "off" | "threads" | "threads=default" => {}
                 a if a.starts_with("threads=") && a[8..].contains('$') => { Template::parse(&a[8..]).map_err(at)?; }
@@ -318,7 +320,6 @@ impl Builder<'_> {
             "slice" => level.slice = size(&d.args[0]).map_err(at)?,
             "userid" | "userid_service" | "userid_name" | "userid_domain" | "userid_path" | "userid_expires" | "userid_flags" | "userid_p3p" | "userid_mark" => Arc::make_mut(&mut level.userid).directive(&d.name, &d.args).map_err(at)?,
             "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&d.args).map_err(at)?)),
-            // Plain numbers, checked with the http block and used for the referer hash.
             "referer_hash_max_size" | "referer_hash_bucket_size" => {}
             "msie_refresh" => level.msie_refresh = flag(d).map_err(at)?,
             "subrequest_output_buffer_size" => level.subrequest_output_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
@@ -326,8 +327,6 @@ impl Builder<'_> {
             "autoindex_exact_size" => level.autoindex_exact_size = flag(d).map_err(at)?,
             "autoindex_localtime" => level.autoindex_localtime = flag(d).map_err(at)?,
             "modern_browser" | "ancient_browser" | "modern_browser_value" | "ancient_browser_value" => browser.get_or_insert_default().directive(&d.name, &d.args).map_err(at)?,
-            // Only checked: the buffers nginx reads a file into when it does not use
-            // sendfile; the bytes are the same. As ngx_conf_set_bufs_slot reads it.
             "output_buffers" => { d.args[0].parse::<u64>().ok().filter(|&n| n > 0 && atoi(&d.args[0])).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(invalid)?; }
             "client_header_timeout" => level.client_header_timeout = seconds(&d.args[0]).map_err(at)?,
             "client_body_timeout" => level.client_body_timeout = seconds(&d.args[0]).map_err(at)?,

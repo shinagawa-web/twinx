@@ -30,8 +30,6 @@ const MAX_TABLE_CAPACITY: usize = 4096;
 const MAX_BLOCKED_STREAMS: usize = 16;
 
 static SOCKETS: Mutex<Vec<(UdpSocket, SocketAddr)>> = Mutex::new(Vec::new());
-/// The host key of servers without "quic_host_key": made at random by the master once per
-/// configuration it loads, as nginx does, so that the workers it forks share it.
 static HOST_KEY: Mutex<[u8; 32]> = Mutex::new([0; 32]);
 
 static STATIC: [(&str, &str); 99] = [
@@ -65,13 +63,11 @@ static STATIC: [(&str, &str); 99] = [
     ("x-forwarded-for", ""), ("x-frame-options", "deny"), ("x-frame-options", "sameorigin"),
 ];
 
-/// Takes the sockets a new master inherits, for bind() to keep those the configuration names.
 pub fn inherit(list: &[(UdpSocket, SocketAddr)]) {
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     sockets.extend(list.iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))));
 }
 
-/// The descriptors of the bound sockets, for a new binary to inherit.
 pub fn fds() -> Vec<std::os::fd::RawFd> {
     SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| std::os::fd::AsRawFd::as_raw_fd(&s.0)).collect()
 }
@@ -118,7 +114,6 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let choice = |s: &crate::conf::Server| Choice { names: s.names.clone(), reject: s.level.ssl_reject_handshake, quic: tls_of(s).and_then(quic) };
     let servers = config.servers.iter().filter(|s| s.listen.contains(&addr)).map(choice).collect();
     let level = &default_server.level;
-    // quinn keeps this many connection IDs of the peer and closes the connection over more.
     let id_limit = level.quic_active_connection_id_limit.min(5);
     let crypto = Crypto { default, servers, fallback: Some(choice(default_server)), id_limit };
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -129,14 +124,10 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let (reset, token) = host_keys(level.quic_host_key.as_deref().unwrap_or(&random));
     server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token()).token_key(token);
     socket.set_nonblocking(true).ok()?;
-    // nginx takes "quic_gso" of the default server of the address, as twinx does "quic_retry".
     let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
     quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::new(reset), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
 }
 
-/// The socket an endpoint sends with: with "quic_gso" on, quinn sends several datagrams in one
-/// call with UDP_SEGMENT where the system has it, as nginx does; off, one datagram a call, as
-/// nginx does by default.
 fn segmenting(socket: Arc<dyn quinn::AsyncUdpSocket>, gso: bool) -> Arc<dyn quinn::AsyncUdpSocket> {
     if gso { socket } else { Arc::new(NoGso(socket)) }
 }
@@ -174,8 +165,6 @@ impl quinn::AsyncUdpSocket for NoGso {
     }
 }
 
-/// The stateless reset key and the address validation token key, both derived from the host key as
-/// nginx does, so that resets and tokens hold across workers and, with "quic_host_key", reloads.
 fn host_keys(host_key: &[u8]) -> (Arc<ring::hmac::Key>, Arc<ring::hkdf::Prk>) {
     let derive = |label: &[u8]| ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, label).extract(host_key);
     let mut reset = [0; 32];
@@ -487,7 +476,6 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let session = crate::tls::Session { protocol: "TLSv1.3".into(), server_name: data.server_name.clone().unwrap_or_default(), reused: data.reused, alpn: String::from_utf8_lossy(&data.alpn).into(), cipher: data.cipher.clone(), ciphers: data.ciphers.clone(), ..crate::tls::Session::default() };
     let early = Arc::new(crate::tls::Session { early: true, ..session.clone() });
     let addrs: crate::h2::Addrs = (listen, local, (peer, crate::shm::connection_number()), Some(Arc::new(session)));
-    // The peer is read per stream, so a request after a validated migration sees the new address (#906).
     if data.alpn == HQ { return hq(config, conn, addrs).await }
     let session_for = move |addrs: &crate::h2::Addrs, peer| (addrs.0, addrs.1, (peer, addrs.2.1), if handshaking.get() { Some(early.clone()) } else { addrs.3.clone() });
     let Ok(mut control) = conn.open_uni().await else { return };
@@ -529,7 +517,6 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     }
     let _ = control.write_all(&goaway(next)).await;
     while active.count.get() > 0 { active.done.notified().await; }
-    // Closing discards stream data not yet acknowledged, the GOAWAY among it.
     let grace = conn.rtt() * 3 + std::time::Duration::from_millis(100);
     let _ = tokio::time::timeout(grace, conn.closed()).await;
     conn.close(NO_ERROR.into(), b"");

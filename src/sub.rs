@@ -7,7 +7,6 @@ pub struct Matches {
 }
 
 impl Matches {
-    /// Patterns, lowercase and not empty, each with the number `replace` gives its value by.
     pub fn new(mut pairs: Vec<(Vec<u8>, usize)>) -> Option<Matches> {
         let min = pairs.iter().map(|p| p.0.len()).min()?;
         pairs.sort_by_key(|p| p.0[min - 1]);
@@ -27,8 +26,6 @@ impl Matches {
         Some(Matches { pairs, min, shift, index })
     }
 
-    /// The body with each match replaced by `value` of its pattern's position, each pattern
-    /// only once when `once`. A match the body ends in the middle of leaves the rest as it is.
     pub fn replace(&self, body: &[u8], once: bool, value: impl FnMut(usize) -> Vec<u8>) -> Vec<u8> {
         let (mut out, kept) = self.replace_in(body, once, &mut vec![false; self.pairs.len()], value);
         out.extend_from_slice(&body[kept..]);

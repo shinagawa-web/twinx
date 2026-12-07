@@ -3,8 +3,6 @@ use std::os::fd::{FromRawFd, IntoRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-// A unix socket takes its place among the listening addresses as an address of the discard
-// prefix 100::/64 (RFC 6666), which no host holds; the client of one is that prefix's first address.
 const PREFIX: [u16; 4] = [0x100, 0, 0, 0];
 
 static PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -43,18 +41,15 @@ pub fn ip(addr: &SocketAddr) -> String {
     if is(addr) { show(addr) } else { addr.ip().to_string() }
 }
 
-/// A listening unix socket, held as a TcpListener: the worker reads and writes it as it does a TCP socket.
 pub fn bind(path: &Path, backlog: i32) -> std::io::Result<TcpListener> {
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
     socket.bind(&socket2::SockAddr::unix(path)?)?;
     socket.listen(backlog)?;
-    // SAFETY: the descriptor is a listening socket owned by nothing else.
     Ok(unsafe { TcpListener::from_raw_fd(socket.into_raw_fd()) })
 }
 
 pub fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
     let socket = socket2::SockRef::from(listener).accept()?.0;
-    // SAFETY: the descriptor is a connected socket owned by nothing else.
     Ok((unsafe { TcpStream::from_raw_fd(socket.into_raw_fd()) }, PEER))
 }
 

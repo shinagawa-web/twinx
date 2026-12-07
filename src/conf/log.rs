@@ -1,8 +1,5 @@
-//! The log module: the free functions that read error_log, access_log and their parameters.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const LOG_DIRECTIVES: &[Spec] = &[
     ("error_log", MAIN | HSL, 1, usize::MAX, false),
     ("log_not_found", HSL, 1, 1, false),
@@ -15,21 +12,17 @@ pub(super) const LOG_DIRECTIVES: &[Spec] = &[
     ("log_subrequest", HSL, 1, 1, false),
 ];
 
-// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub access_log: Vec<Arc<AccessLog>>,
     pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
     pub log_not_found: bool = true,
-    /// log_subrequest: a subrequest answered at this level is also written to its access logs.
     pub log_subrequest: bool,
 } } }
 
 const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
 
-/// A syslog target: severity= counts only for access logs, an error log line goes with its own level.
 pub(super) fn syslog(params: &str, access: bool) -> Result<Arc<crate::log::Log>, String> {
     let mut buf = [0u8; 256];
-    // SAFETY: the buffer is writable and its length is given.
     let host = (unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0).then(|| String::from_utf8_lossy(buf.split(|&b| b == 0).next().unwrap_or_default()).to_lowercase());
     let mut s = crate::log::Syslog { facility: 23, severity: access.then_some(6), tag: "nginx".into(), hostname: host };
     let mut server = None;
@@ -47,7 +40,6 @@ pub(super) fn syslog(params: &str, access: bool) -> Result<Arc<crate::log::Log>,
     }
     let server = server.ok_or("no syslog server specified")?;
     let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
-    // Read for checking and explaining, nothing is resolved and the log goes nowhere.
     let file = if crate::config::analyzing() { File::open("/dev/null").map_err(|e| e.to_string())? } else { connect(&named).ok_or_else(|| format!("host not found in \"{server}\""))? };
     Ok(Arc::new(crate::log::Log { file, syslog: Some(s) }))
 }
@@ -60,8 +52,6 @@ fn connect(server: &str) -> Option<File> {
     Some(File::from(std::os::fd::OwnedFd::from(socket)))
 }
 
-/// The level an error_log directive names, if any. A debug_* word, which only a build with
-/// debug support writes for, reads as debug.
 pub(super) fn log_level(d: &Directive) -> Result<Option<usize>, String> {
     const DEBUG: &[&str] = &["debug_core", "debug_alloc", "debug_mutex", "debug_event", "debug_http", "debug_mail", "debug_stream"];
     let (mut level, mut debug) = (None, false);
@@ -78,8 +68,6 @@ pub(super) fn log_level(d: &Directive) -> Result<Option<usize>, String> {
     Ok(level.or(debug.then_some(0)))
 }
 
-/// The `buffer=`, `flush=`, `gzip` and `if=` parameters of an access_log. As nginx does, `gzip`
-/// without `buffer=` buffers 64k.
 pub(super) fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     let (mut buffer, mut flush, mut gzip, mut condition) = (None, None, None, None);
     for a in args.iter().skip(2) {
@@ -96,8 +84,6 @@ pub(super) fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
 }
 
-/// The buffer of an access log to a file; lines to a syslog server or to a path with variables
-/// are written as they come.
 pub(super) fn log_buffer(file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>) -> Option<Arc<crate::log::Buffer>> {
     let file = file.as_ref().filter(|f| f.syslog.is_none())?;
     buffer.map(|(size, flush)| Arc::new(crate::log::Buffer::new(file.clone(), size, flush)))

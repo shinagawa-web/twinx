@@ -104,20 +104,8 @@ const SUPS: u16 = 8192;
 
 pub const LEVELS: &[&str] = &["debug", "info", "notice", "warn", "error", "crit", "alert", "emerg"];
 
-/// A directive twinx reads: its name, the contexts it is allowed in, its least and most arguments,
-/// and whether it takes a block. A name may have a row for each set of contexts; the first row whose
-/// contexts hold the directive's is used, so the rows of one name stay together in one table.
-///
-/// A row may carry a marker for scripts/directives-doc.py, a comment above it: `// no-op `option`:
-/// reason` for an option twinx accepts and does not carry out (a case in
-/// harness/nginx-tests/extra/twinx_noop.t or twinx_tuning.t shows nginx and twinx answer the same),
-/// or `// validated `option`: reason` for one twinx checks as nginx does but that has no effect in
-/// twinx (#1017). The reason runs on in the comment lines that follow.
 type Spec = (&'static str, u16, usize, usize, bool);
 
-/// The directives twinx reads, a table for each area: the area's own in src/conf/<area>.rs, next to
-/// its `<area>_directive` arms, and MOD_DIRECTIVES for those read here in mod.rs (main, events,
-/// the blocks, upstream, stream and mail). A directive pull request adds its row to its area's table.
 const DIRECTIVES: &[&[Spec]] = &[
     MOD_DIRECTIVES,
     access::ACCESS_DIRECTIVES,
@@ -140,12 +128,10 @@ const DIRECTIVES: &[&[Spec]] = &[
     ssl::SSL_DIRECTIVES,
 ];
 
-/// Every row of DIRECTIVES.
 fn directives() -> impl Iterator<Item = &'static Spec> {
     DIRECTIVES.iter().copied().flatten()
 }
 
-/// The directives read in mod.rs.
 const MOD_DIRECTIVES: &[Spec] = &[
     ("daemon", MAIN, 1, 1, false),
     ("pid", MAIN, 1, 1, false),
@@ -164,25 +150,14 @@ const MOD_DIRECTIVES: &[Spec] = &[
     ("worker_shutdown_timeout", MAIN, 1, 1, false),
     ("events", MAIN, 0, 0, true),
     ("worker_connections", EVENTS, 1, 1, false),
-    // no-op `multi_accept`: only decides whether a worker accepts all new connections at once or
-    // one at a time; the answers are the same. twinx checks the value as nginx does.
     ("multi_accept", EVENTS, 1, 1, false),
-    // no-op `accept_mutex`: only makes nginx's workers take turns accepting connections; the
-    // answers are the same. twinx checks the value as nginx does.
     ("accept_mutex", EVENTS, 1, 1, false),
     ("accept_mutex_delay", EVENTS, 1, 1, false),
     ("epoll_events", EVENTS, 1, 1, false),
     ("worker_aio_requests", EVENTS, 1, 1, false),
     ("debug_connection", EVENTS, 1, 1, false),
-    // validated `thread_pool`: only sets the threads and queue of the pool nginx reads files in
-    // with `aio threads`; twinx's I/O threads are tokio's, so a thread count can never match, and
-    // no answer changes. twinx checks the name, `threads=` and `max_queue=` as nginx does.
     ("thread_pool", MAIN, 2, 3, false),
     ("timer_resolution", MAIN, 1, 1, false),
-    // no-op `use`: only chooses nginx's connection processing method; twinx has its own, and the
-    // answers are the same. twinx refuses every method but `epoll`, as the reference nginx does: it
-    // has not `kqueue`, `/dev/poll` or `eventport` on Linux, and is built without `poll` and
-    // `select`.
     ("use", EVENTS, 1, 1, false),
     ("worker_cpu_affinity", MAIN, 1, usize::MAX, false),
     ("load_module", MAIN, 1, 1, false),
@@ -191,12 +166,6 @@ const MOD_DIRECTIVES: &[Spec] = &[
     ("mail", MAIN, 0, 0, true),
     ("stream", MAIN, 0, 0, true),
     ("server", STREAM, 0, 0, true),
-    // no-op `listen ... rcvbuf=` / `sndbuf=`: only size the socket's kernel buffers; the answers
-    // are the same. twinx checks the values as nginx does.
-    // no-op `listen ... multipath`: only opens the socket as Multipath TCP; a plain TCP socket
-    // gives the same answers.
-    // no-op `listen ... bind`: only gives an address a socket of its own beside a wildcard listen
-    // on the port; twinx always does, and the server chosen is the same.
     ("listen", SSRV, 1, usize::MAX, false),
     ("proxy_protocol", SSM, 1, 1, false),
     ("proxy_timeout", SSM, 1, 1, false),
@@ -220,10 +189,6 @@ const MOD_DIRECTIVES: &[Spec] = &[
     ("proxy_ssl_crl", SSM, 1, 1, false),
     ("proxy_ssl_verify_depth", SSM, 1, 1, false),
     ("server_name", SSRV, 1, usize::MAX, false),
-    // no-op `server_names_hash_bucket_size` / `server_names_hash_max_size`: only size the hash
-    // nginx finds a server name in; servers are found by the same names. nginx refuses to start
-    // when the names do not fit (two or more servers on one address, a name longer than the
-    // bucket), and twinx refuses them as nginx does.
     ("server_names_hash_bucket_size", STREAM, 1, 1, false),
     ("server_names_hash_max_size", STREAM, 1, 1, false),
     ("variables_hash_bucket_size", STREAM, 1, 1, false),
@@ -290,12 +255,6 @@ const MOD_DIRECTIVES: &[Spec] = &[
     ("server_name", SRV, 1, usize::MAX, false),
     ("server_names_hash_bucket_size", HTTP, 1, 1, false),
     ("server_names_hash_max_size", HTTP, 1, 1, false),
-    // no-op `types_hash_max_size` / `proxy_headers_hash_bucket_size` /
-    // `proxy_headers_hash_max_size` / `variables_hash_bucket_size` / `variables_hash_max_size` /
-    // `map_hash_bucket_size`: only size the hashes nginx finds MIME types, hidden proxy headers,
-    // variables and map keys in; the same are found. A maximum size too small only makes nginx
-    // warn. nginx refuses to start with a size of 0 or a map key longer than the bucket, and twinx
-    // refuses them as nginx does, for the sizes set in the http and stream blocks.
     ("types_hash_max_size", HSL, 1, 1, false),
     ("types_hash_bucket_size", HSL, 1, 1, false),
     ("map_hash_max_size", HTTP, 1, 1, false),
@@ -364,6 +323,55 @@ const MOD_DIRECTIVES: &[Spec] = &[
     ("limit_conn_zone", HTTP, 2, 2, false),
 ];
 
+#[allow(dead_code)]
+const MOD_NOTES: &[(&str, &str, &str)] = &[
+    (
+        "no-op",
+        "multi_accept",
+        "only decides whether a worker accepts all new connections at once or one at a time; the answers are the same. twinx checks the value as nginx does.",
+    ),
+    (
+        "no-op",
+        "accept_mutex",
+        "only makes nginx's workers take turns accepting connections; the answers are the same. twinx checks the value as nginx does.",
+    ),
+    (
+        "validated",
+        "thread_pool",
+        "only sets the threads and queue of the pool nginx reads files in with `aio threads`; twinx's I/O threads are tokio's, so a thread count can never match, and no answer changes. twinx checks the name, `threads=` and `max_queue=` as nginx does.",
+    ),
+    (
+        "no-op",
+        "use",
+        "only chooses nginx's connection processing method; twinx has its own, and the answers are the same. twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`, `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`.",
+    ),
+    (
+        "no-op",
+        "listen ... rcvbuf=` / `sndbuf=",
+        "only size the socket's kernel buffers; the answers are the same. twinx checks the values as nginx does.",
+    ),
+    (
+        "no-op",
+        "listen ... multipath",
+        "only opens the socket as Multipath TCP; a plain TCP socket gives the same answers.",
+    ),
+    (
+        "no-op",
+        "listen ... bind",
+        "only gives an address a socket of its own beside a wildcard listen on the port; twinx always does, and the server chosen is the same.",
+    ),
+    (
+        "no-op",
+        "server_names_hash_bucket_size` / `server_names_hash_max_size",
+        "only size the hash nginx finds a server name in; servers are found by the same names. nginx refuses to start when the names do not fit (two or more servers on one address, a name longer than the bucket), and twinx refuses them as nginx does.",
+    ),
+    (
+        "no-op",
+        "types_hash_max_size` / `proxy_headers_hash_bucket_size` / `proxy_headers_hash_max_size` / `variables_hash_bucket_size` / `variables_hash_max_size` / `map_hash_bucket_size",
+        "only size the hashes nginx finds MIME types, hidden proxy headers, variables and map keys in; the same are found. A maximum size too small only makes nginx warn. nginx refuses to start with a size of 0 or a map key longer than the bucket, and twinx refuses them as nginx does, for the sizes set in the http and stream blocks.",
+    ),
+];
+
 const REPEATED: &[&str] = &[
     "error_log", "env", "debug_connection", "load_module", "thread_pool", "index", "auth_http", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream", "scgi_next_upstream",
@@ -405,7 +413,6 @@ pub struct Rewrite {
     pub add_args: bool,
     pub redirect: bool,
     pub flag: Flag,
-    /// The directive's FILE:LINE and its arguments as written.
     pub written: Written,
 }
 
@@ -419,11 +426,9 @@ pub enum Flag {
 #[derive(Debug, Clone)]
 pub enum Op {
     Rewrite(Rewrite),
-    /// The status, the text or URL, and the directive's FILE:LINE.
     Return(u16, Template, String),
     Break,
     Set(String, Template),
-    /// The condition, the block's script and level, and the directive's arguments as written.
     If(Condition, Vec<Op>, Arc<Level>, Written),
 }
 
@@ -461,16 +466,12 @@ pub enum CacheZone {
     Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
-/// An add_header, add_trailer, proxy_set_header, proxy_pass, if or limit_except directive's value as written and where it is, FILE:LINE, as
-/// `twinx explain` says them.
 #[derive(Debug, Clone, Default)]
 pub struct Written {
     pub value: String,
     pub at: String,
 }
 
-/// A directive nginx has that twinx does not implement, kept when checking so that later checks
-/// can see it. `level` is where it is written: http, server, location, if or limit_except.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skipped {
     pub name: String,
@@ -485,18 +486,14 @@ impl Level {
         (self.gzip_comp_level.max(1), if self.gzip_window == 0 { 15 } else { self.gzip_window }, if self.gzip_hash == 0 { 8 } else { self.gzip_hash })
     }
 
-    /// The skipped directives of this name written at this level.
     pub fn skipped_here<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
         self.skipped[self.skipped.len() - self.skipped_own..].iter().filter(move |s| s.name == name)
     }
 
-    /// The skipped directives of this name that apply at this level, as nginx merges an array:
-    /// this level's own if it has any, otherwise those of the level around it.
     pub fn skipped_inherited<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
         self.skipped.iter().filter(move |s| s.name == name)
     }
 
-    /// Takes the skipped directives written in `block`, over those inherited.
     fn take_skipped(&mut self, block: &[Directive]) {
         let own = SKIPPED.with_borrow(|t| t.get(&(block.as_ptr() as usize)).cloned()).unwrap_or_default();
         self.skipped.retain(|s| !own.iter().any(|o| o.name == s.name));
@@ -506,23 +503,9 @@ impl Level {
 }
 
 thread_local! {
-    /// When checking, the skipped directives of each block, by the address of the block that
-    /// skip_unimplemented returns, until the configuration is built.
     static SKIPPED: std::cell::RefCell<HashMap<usize, Vec<Skipped>>> = std::cell::RefCell::new(HashMap::new());
 }
 
-// `level!` declares `Level` and `Level::nginx()` from lists of fields. A field is written as in a
-// struct, with nginx's http-level default after `=` when that is not the type's default, and ends
-// with a comma: `pub gzip_min_length: u64 = 20,`. `Level::default()` stays all zeros and empty;
-// `Level::nginx()` has nginx's defaults except the fields `Builder::http` builds at run time.
-//
-// The brackets name macros that add more fields, so an area file can declare its fields next to
-// its directives. Each takes the names left and the fields so far, and passes them on to `level!`
-// with its own fields added; its file is declared with `#[macro_use] mod` above the invocation:
-//
-//     macro_rules! gzip_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-//         pub gzip_min_length: u64 = 20,
-//     } } }
 macro_rules! level {
     ([$next:ident $($rest:ident)*] $($fields:tt)*) => { $next! { [$($rest)*] $($fields)* } };
     ([] $( $(#[$attr:meta])* $vis:vis $name:ident : $ty:ty $(= $default:expr)? , )*) => {
@@ -532,7 +515,6 @@ macro_rules! level {
         }
 
         impl Level {
-            /// nginx's defaults at the http level, except the fields `Builder::http` builds at run time.
             pub fn nginx() -> Level {
                 Level { $($( $name: $default, )?)* ..Level::default() }
             }
@@ -542,8 +524,6 @@ macro_rules! level {
 
 level! {
     [gzip_level http2_level quic_level ssi_level filter_level charset_level dav_level mirror_level media_level rewrite_level log_level ssl_level access_level location_level http_level proxy_level cache_level backends_level]
-    /// When checking, the directives nginx has that twinx skips, as nginx merges an array: those
-    /// of the nearest level that has any of the name. The last `skipped_own` are this level's own.
     pub skipped: Vec<Skipped>,
     pub skipped_own: usize,
     pub script: Vec<Op>,
@@ -574,7 +554,6 @@ pub struct SslTo {
 pub struct TryFiles {
     pub files: Vec<(Template, bool)>,
     pub fallback: Fallback,
-    /// Where the directive is and its arguments as written, for explain.
     pub at: String,
     pub written: String,
 }
@@ -601,7 +580,6 @@ pub struct Location {
     pub level: Level,
     pub auto_redirect: bool,
     pub children: Vec<usize>,
-    /// Where the location directive is, FILE:LINE, and its arguments, as `twinx explain` says them.
     pub at: String,
     pub args: Vec<String>,
 }
@@ -625,41 +603,28 @@ pub struct Server {
     pub ssl: Vec<SocketAddr>,
     pub tls: Option<crate::tls::ServerTls>,
     pub defaults: Vec<SocketAddr>,
-    /// The FILE:LINE of the listen directive that makes the server the default for each of `defaults`.
     pub defaults_at: Vec<(SocketAddr, String)>,
     pub backlogs: Vec<(SocketAddr, i32)>,
     pub buffers: Vec<(SocketAddr, [Option<usize>; 2])>,
     pub ipv6only_off: Vec<SocketAddr>,
-    /// The TCP addresses `listen ... reuseport` names: each worker gets a socket of its own there.
     pub reuseport: Vec<SocketAddr>,
-    /// `listen ... so_keepalive=`, `deferred` and `fastopen=` of each address that has any.
     pub sockopts: Vec<(SocketAddr, SockOpts)>,
     pub http2: Vec<SocketAddr>,
     pub proxy_protocol: Vec<SocketAddr>,
-    /// Each address listened on, and whether it is QUIC, which is UDP and so apart from TCP.
     pub sockets: Vec<(SocketAddr, bool)>,
     pub named: bool,
-    /// Where the server directive is, FILE:LINE, as `twinx explain` says it.
     pub at: String,
 }
 
-/// The directives naming a file that TLS loads, which reading for checking and explaining does not;
-/// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl", "uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_password_file", "uwsgi_ssl_trusted_certificate", "uwsgi_ssl_crl"];
-/// The socket options of `listen` that nginx sets in ngx_configure_listening_sockets.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SockOpts {
-    /// SO_KEEPALIVE on or off, and TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT, each set when not 0.
     pub keepalive: Option<(bool, [u32; 3])>,
-    /// TCP_DEFER_ACCEPT.
     pub deferred: bool,
-    /// TCP_FASTOPEN with the queue length.
     pub fastopen: Option<i32>,
 }
 
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
-// setfib= is left out: nginx has it only where SO_SETFIB exists, and on Linux it says
-// "invalid parameter".
 const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
 
 pub const LISTEN_BACKLOG: i32 = 511;
@@ -671,20 +636,15 @@ pub struct Config {
     pub rlimit_nofile: Option<u64>,
     pub rlimit_core: Option<u64>,
     pub priority: i32,
-    /// worker_cpu_affinity: "auto", and the masks as the CPU numbers each one sets.
     pub cpu_affinity: Option<(bool, Vec<Vec<usize>>)>,
     pub master_process: bool,
     pub shutdown_timeout: Option<Duration>,
     pub timer_resolution: Duration,
     pub working_directory: Option<PathBuf>,
-    /// The arguments of "env", in order: a name to keep, or a NAME=value to set (environment()).
     pub env: Vec<String>,
     pub user: Option<User>,
     pub warnings: Vec<String>,
-    /// What nginx says it ignores at the level "emerg", yet goes on: accept filters, which Linux has not.
     pub ignored: Vec<String>,
-    /// Server names that an earlier server has on the same address: the place of the server whose
-    /// name is ignored, and nginx's warning for it.
     pub conflicts: Vec<(String, String)>,
     pub emerg_logs: Vec<Arc<crate::log::Log>>,
     pub alert_logs: Vec<Arc<crate::log::Log>>,
@@ -698,15 +658,10 @@ pub struct Config {
     pub mail: Vec<Arc<crate::mail::Server>>,
     pub stream: Vec<Arc<crate::stream_proxy::Server>>,
     pub upstreams: Vec<Arc<Upstream>>,
-    /// The zones of proxy_cache_path and its kin, which the cache manager looks after.
     pub caches: Vec<Arc<crate::cache::Zone>>,
 }
 
 impl Config {
-    /// The environment nginx gives its workers and a new binary (ngx_set_environment): the
-    /// variables "env" names, in its order, each NAME=value as set and each NAME with its value in
-    /// `current` if it has one, and TZ from `current` unless "env" names TZ. Everything else is
-    /// left out. A name given twice is kept once, first as getenv() finds it.
     pub fn environment(&self, current: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         let current: Vec<_> = current.into_iter().collect();
         let tz = !self.env.iter().any(|e| e == "TZ" || e.starts_with("TZ="));
@@ -745,7 +700,6 @@ struct Builder<'a> {
     limit_zones: Vec<Arc<crate::limit::Zone>>,
     conn_zones: Vec<Arc<crate::limit::ConnZone>>,
     ignored: Vec<String>,
-    /// nginx's warnings for obsolete or unsupported directives, in the order they are read.
     obsolete: Vec<String>,
     stream_formats: HashMap<String, Arc<crate::stream_proxy::Format>>,
     stream_maps: Vec<String>,
@@ -808,7 +762,6 @@ impl Default for MailLevel {
 
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let built = build_main(main, prefix);
-    // When checking, a variable nginx has and twinx does not provide is noted where it is first used.
     for name in crate::vars::take_unprovided() {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
         crate::config::note(&at, format!("the value of ${name} is not known: twinx does not provide it"));
@@ -816,7 +769,6 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     built
 }
 
-/// Where the first directive whose arguments use the variable is.
 fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     let ends = |r: &str| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
     let uses = |a: &str| a.match_indices('$').any(|(i, _)| match a[i + 1..].strip_prefix('{') {
@@ -839,21 +791,17 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
-    // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
-    // So are the error logs, which the http block inherits wherever they are.
     for d in main.iter().filter(|d| d.name == "error_log") {
         b.check(d, MAIN)?;
         let log = b.error_log(d)?;
         b.errors.push(log);
     }
-    // SAFETY: geteuid() always succeeds.
     let root = unsafe { libc::geteuid() } == 0;
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
         if d.name == "user" && !root {
-            // Whether it applies depends on how the server is started, not on the configuration.
             if !crate::config::analyzing() { config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at)) }
             continue;
         }
@@ -868,32 +816,23 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.priority = if minus { -n } else { n };
             }
             "master_process" => config.master_process = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
-            // Only checked: with atomic operations nginx makes no lock file, and twinx needs none.
             "lock_file" => {}
-            // Only checked: they act on nginx's own ngx_debug_point() calls (stop or abort the
-            // process on an internal error), which twinx has none of. An enum, as
-            // ngx_conf_set_enum_slot reads it: in any case.
             "debug_points" if ["stop", "abort"].iter().any(|v| v.eq_ignore_ascii_case(&d.args[0])) => {}
             "debug_points" => return Err(format!("invalid value \"{}\" in {}", d.args[0], d.at)),
-            // Only checked: regular expressions match the same with or without JIT.
             "pcre_jit" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "worker_rlimit_nofile" => config.rlimit_nofile = Some(d.args[0].parse().map_err(|_| format!("invalid number in {}", d.at))?),
-            // SAFETY: sysconf() only reads a system value.
             "worker_processes" if d.args[0] == "auto" => config.workers = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize,
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
             "worker_cpu_affinity" => config.cpu_affinity = Some(cpu_affinity(d)?),
             "load_module" => load_module(&main[..i], d, prefix)?,
-            // Only checked: twinx serves no QUIC, so there is no packet to route to a worker (#814).
             "quic_bpf" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
-            // Kept as written; nginx reads no more of it here either (ngx_set_env).
             "env" => config.env.push(d.args[0].clone()),
             "user" if crate::config::analyzing() => {}
             "user" => config.user = Some(user(d)?),
             "error_log" => {
-                // Opened above, in the same order.
                 let level = log_level(d)?;
                 let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
                 config.emerg_logs.push(file.clone());
@@ -909,23 +848,11 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                         let n = Some(&e.args[0]).filter(|v| v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse().ok());
                         config.connections = n.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
                     }
-                    // Only checked: they tune how workers accept connections (one accept() or
-                    // all pending, and whether workers take turns), not what a client gets;
-                    // twinx's workers share the listening sockets through the kernel.
                     "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
-                    // Only checked: the wait of a worker that did not get the accept mutex, which
-                    // twinx has no mutex for.
                     "accept_mutex_delay" => { millis(&e.args[0]).map_err(|m| format!("\"{}\" directive {m} in {}", e.name, e.at))?; }
-                    // Only checked: epoll_events sizes the array of nginx's epoll_wait() and
-                    // worker_aio_requests the Linux AIO ring of "aio on"; twinx has neither, and
-                    // neither changes an answer. Numbers as ngx_atoi reads them: digits only.
                     "epoll_events" | "worker_aio_requests" => if !atoi(&e.args[0]) {
                         return Err(format!("\"{}\" directive invalid number in {}", e.name, e.at))
                     },
-                    // The only method the reference nginx is built with on Linux (not poll or select); twinx uses its own.
-                    // The reference nginx is not built --with-debug, so ngx_event_debug_connection
-                    // only warns, with any argument (the address is read only under NGX_DEBUG),
-                    // and no connection gets debug logging: twinx has no debug level to give it.
                     "debug_connection" => config.warnings.push(format!("\"debug_connection\" is ignored, you need to rebuild nginx using --with-debug option to enable it in {}", e.at)),
                     "use" if e.args[0] != "epoll" => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
                     _ => {}
@@ -947,7 +874,6 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.warnings.extend(level_hashes(block)?);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
-                // Not an error or a warning of nginx: only "twinx check" says it.
                 if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
                 config.conflicts.extend(skipped_try_files(block));
                 if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block)) }
@@ -984,28 +910,15 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
     config.temp_paths = b.temp_paths.into_iter().map(|t| t.0).collect();
     config.logs = b.logs.into_iter().collect();
-    // As ngx_core_module_init_conf: one mask serves every worker, and the last one serves the rest.
     if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
     Ok(config)
 }
 
-/// The blocks that hold entries, not directives, and so are not looked into for what twinx does
-/// not implement. They are the directives that, in nginx 1.30.6, parse their own block by setting
-/// cf->handler: types (ngx_http_core_type), map, geo and split_clients in http and in stream
-/// (ngx_http_map, ngx_stream_map, ngx_http_geo, ngx_stream_geo, ngx_http_split_clients,
-/// ngx_stream_split_clients) and charset_map (ngx_http_charset_map).
 const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
 
-/// Read for checking and explaining, leaves out each directive that twinx does not implement,
-/// with everything inside it, and notes it: as not implemented if nginx has it, as Lua if
-/// lua-nginx-module has it (LUA_DIRECTIVES), and as unknown otherwise. Serving stops at it as
-/// not implemented if nginx has it, and as unknown otherwise.
-/// One that nginx has is first refused, as nginx refuses it, where nginx does not allow it.
-/// `ctx` is where `block` is, if it is somewhere nginx reads directives.
 fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<Directive>, String> {
-    // Allocated, so that its address names the block among those kept in SKIPPED.
     let mut out = Vec::with_capacity(block.len());
     let mut kept = Vec::new();
     let level = ctx.and_then(|c| Some(match c {
@@ -1032,14 +945,10 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
                 }
             }
             crate::config::note(&d.at, unimplemented(name));
-            // A variable it defines is known, with its value unknown, as in nginx it is defined.
             if let Some(var) = defined_variable(d) {
                 crate::vars::add_user(var);
                 crate::config::note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
             }
-            // What is inside a block twinx does not read, as stream and mail, is still refused
-            // where nginx refuses it, and noted.
-            // Only a block nginx reads directives in: one from a third-party module may hold data.
             if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
                 check_unread(inner, Some(inner_ctx))?;
                 if inner_ctx == Context::Stream {
@@ -1056,8 +965,6 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
     Ok(out)
 }
 
-/// The note for a directive twinx leaves out: as not implemented if nginx has it, as Lua if
-/// lua-nginx-module has it (LUA_DIRECTIVES), and as unknown otherwise.
 fn unimplemented(name: &str) -> String {
     if nginx_has(name) {
         not_implemented(name)
@@ -1070,8 +977,6 @@ fn unimplemented(name: &str) -> String {
     }
 }
 
-/// The message for a directive nginx has that twinx does not implement, the same in checking
-/// and in serving.
 fn not_implemented(name: &str) -> String {
     let lacks = |n: &&str| name == *n || n.strip_suffix('*').is_some_and(|start| name.starts_with(start));
     match LACKS.iter().find(|l| l.0.iter().any(lacks)) {
@@ -1080,8 +985,6 @@ fn not_implemented(name: &str) -> String {
     }
 }
 
-/// Directives nginx has that need what twinx does not have, a C library or OpenSSL, with what
-/// each needs (#814). A name ending in `*` stands for every name it starts.
 const LACKS: &[(&[&str], &str)] = &[
     (&["xslt_*", "xml_entities"], "libxslt"),
     (&["image_filter*"], "libgd"),
@@ -1089,19 +992,11 @@ const LACKS: &[(&[&str], &str)] = &[
     (&["ssl_ech_file"], "ECH keys"),
 ];
 
-/// Directives in nginx's source whose modules the reference nginx 1.30.6 is not built with: perl
-/// and degradation are left out of its build, and the event modules are not of Linux. nginx
-/// answers each as unknown, and so does twinx (#814).
 const NOT_BUILT: &[&str] = &[
     "acceptex_read", "degradation", "degrade", "devpoll_changes", "devpoll_events", "eventport_events", "iocp_threads",
     "kqueue_changes", "kqueue_events", "perl", "perl_modules", "perl_require", "perl_set", "post_acceptex",
 ];
 
-/// Reads, for checking and explaining, a block that twinx leaves out as a whole, as stream and
-/// mail: each directive in it is refused where nginx does not allow it or by its argument count,
-/// as nginx refuses it, and is noted, whether or not twinx has one of that name in http. Only the
-/// blocks nginx reads directives in are looked into, not the entries of a data block. `ctx` is
-/// where `block` is, if nginx reads directives there.
 fn check_unread(block: &[Directive], ctx: Option<Context>) -> Result<(), String> {
     for d in block {
         let name = &d.name;
@@ -1119,8 +1014,6 @@ fn check_unread(block: &[Directive], ctx: Option<Context>) -> Result<(), String>
     Ok(())
 }
 
-/// Where the directives in the block of `name` are, for a block at `ctx`, as nginx 1.30.6 sets
-/// cf->cmd_type for them; None for a block nginx does not have there.
 fn inner_context(ctx: Context, name: &str) -> Option<Context> {
     use Context::*;
     Some(match (ctx, name) {
@@ -1141,15 +1034,11 @@ fn inner_context(ctx: Context, name: &str) -> Option<Context> {
     })
 }
 
-/// Whether nginx allows a directive it has at `ctx`, in any module that has it. One nginx does
-/// not have is left to be noted as unknown.
 fn nginx_allows(name: &str, ctx: Context) -> bool {
     let mut named = nginx_named(name).peekable();
     named.peek().is_none() || named.any(|d| d.contexts.iter().any(|&c| c == ctx || c == Context::Any))
 }
 
-/// Whether nginx takes this number of arguments for a directive, in any module that has it, as
-/// ngx_conf_handler checks it. One nginx does not have takes any number.
 fn nginx_takes(name: &str, n: usize) -> bool {
     let mut named = nginx_named(name).peekable();
     named.peek().is_none() || named.any(|d| match d.args {
@@ -1161,8 +1050,6 @@ fn nginx_takes(name: &str, n: usize) -> bool {
     })
 }
 
-/// The variable a directive defines, for one that twinx leaves out: perl_set, js_set and
-/// set_by_lua.
 fn defined_variable(d: &Directive) -> Option<&str> {
     let arg = match d.name.as_str() {
         "perl_set" | "js_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
@@ -1173,18 +1060,14 @@ fn defined_variable(d: &Directive) -> Option<&str> {
     (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(name)
 }
 
-/// Whether nginx has a directive of this name, in any module the reference nginx is built with.
 fn nginx_has(name: &str) -> bool {
     !NOT_BUILT.contains(&name) && NGINX_DIRECTIVES.binary_search_by(|d| d.name.cmp(name)).is_ok()
 }
 
-/// nginx's directives of this name, in the modules the reference nginx is built with.
 fn nginx_named(name: &str) -> impl Iterator<Item = &'static crate::nginx_directives::Directive> + '_ {
     NGINX_DIRECTIVES.iter().filter(move |d| d.name == name && !NOT_BUILT.contains(&name))
 }
 
-/// What an http level collects across its directives before it sets the fields of `Level`:
-/// the area methods of `Builder` (`ssl_directive`, `proxy_directive`, ...) add to it.
 #[derive(Default)]
 struct Pending<'d> {
     certs: [Option<Vec<PathBuf>>; 2],
@@ -1232,8 +1115,6 @@ struct Pending<'d> {
 }
 
 impl Builder<'_> {
-    /// One resolver per `resolver` directive, so everything inheriting it shares its cache, as in nginx:
-    /// upstreams that resolve the same name with the http level resolver ask once and see the same answer.
     fn resolver(&mut self, d: &Directive) -> Result<Arc<Resolver>, String> {
         let key = std::ptr::from_ref(d) as usize;
         if let Some(r) = self.resolvers.get(&key) { return Ok(r.clone()) }
@@ -1293,7 +1174,6 @@ impl Builder<'_> {
             if let Some((mode, at)) = ssl_at.as_ref().map(|at| ("listen ... ssl", at)).or(starttls) {
                 if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")) }
                 if [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
-                // nginx reads the DH parameters of a server that does TLS when it starts.
                 if let Some(file) = l.dhparam.as_ref().filter(|_| !crate::config::analyzing()) {
                     crate::tls::dhparam(file)?;
                 }
@@ -1305,7 +1185,6 @@ impl Builder<'_> {
                 let files: Vec<(&Path, &Path)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.as_path(), k.as_path())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
                 let trust: Vec<&Path> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
-                // nginx reads the CRL only for a server that verifies clients.
                 let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone(), tls13: None };
                 if let Some((list, at)) = &l.ciphers {
                     crate::tls::server_ciphers(list, l.protocols).map_err(|e| format!("{e} in {at}"))?;
@@ -1523,7 +1402,6 @@ impl Builder<'_> {
                 if let Some(url) = server.ocsp_responder.as_ref().filter(|u| server.ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
             }
             if !server.certificates.is_empty() || server.reject_handshake {
-                // nginx reads the DH parameters of a server that does TLS when it starts.
                 if let Some(file) = server.dhparam.as_ref().filter(|_| !crate::config::analyzing()) { crate::tls::dhparam(file)?; }
                 if server.stapling.0 && server.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
             }
@@ -1658,8 +1536,6 @@ impl Builder<'_> {
                 "proxy_ssl_protocols" => { s.proxy_ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_ssl_ciphers" => { s.proxy_ssl_ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_socket_keepalive" => s.socket_keepalive = flag(d).map_err(at)?,
-                // Plain numbers, checked with the stream block and used for its server names,
-                // variables and map hashes.
                 "server_names_hash_bucket_size" | "server_names_hash_max_size" | "variables_hash_bucket_size" | "variables_hash_max_size"
                 | "map_hash_bucket_size" | "map_hash_max_size" => {}
                 "resolver" if d.args == ["off"] => s.resolver = None,
@@ -1709,7 +1585,6 @@ impl Builder<'_> {
                 "ssl_ecdh_curve" => s.curves = Some(d.args[0].clone()),
                 "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
                 "ssl_certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
-                // Only TLS 1.2 and 1.3 have an effect, as in http's ssl_protocols.
                 "ssl_protocols" => s.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                 "ssl_ciphers" => s.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => s.prefer = flag(d).map_err(at)?,
@@ -1781,14 +1656,12 @@ impl Builder<'_> {
         if let Some(keys) = keys { s.keys = keys }
         if let Some(commands) = commands { s.proxy_ssl_commands = commands }
         if let Some(commands) = ssl_commands { s.conf_commands = commands }
-        // As certificates: the keys of a level replace those it inherits (ngx_conf_merge_ptr_value).
         if let Some(keys) = ticket_keys { s.ticket_keys = keys }
         if let Some(on) = proxy_ssl {
             let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
             let names = s.proxy_ssl_files.0.clone().zip(s.proxy_ssl_files.1.clone()).filter(|(c, _)| !c.is_empty());
             let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
             s.proxy_ssl_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-            // nginx carries the commands out only on the context it makes when proxy_ssl is on.
             let mut protocols = s.proxy_ssl_protocols;
             let done = if on { conf_commands("proxy_ssl_conf_command", &s.proxy_ssl_commands, &mut protocols)? } else { Commanded::default() };
             let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
@@ -1798,8 +1671,6 @@ impl Builder<'_> {
             let cert = fixed.as_ref().filter(|_| !crate::config::analyzing()).map(|(c, k)| (c.as_path(), k.as_path(), s.proxy_ssl_files.2.as_deref()));
             let v = &s.proxy_ssl_verify;
             let verify = (on && v.0 && !crate::config::analyzing()).then(|| crate::tls::verify(v.1.as_deref(), v.2.as_deref(), v.3)).transpose()?;
-            // nginx reads the cipher list only when it proxies over TLS (ngx_stream_proxy_set_ssl),
-            // and a CipherString command replaces it, as in http.
             let suites = done.ciphers.as_deref().or(s.proxy_ssl_ciphers.as_deref()).filter(|_| on).map(crate::tls::ciphers).transpose().map_err(|e| e.replace("\"ssl_ciphers\"", "\"proxy_ssl_ciphers\""))?;
             let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
             let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false) };
@@ -1809,9 +1680,6 @@ impl Builder<'_> {
         Ok(s)
     }
 
-    /// The session cache of ssl_session_cache: whether sessions are kept, how many sessions the
-    /// builtin cache holds (nginx leaves OpenSSL's default of 20480 for "builtin" and calls
-    /// SSL_CTX_sess_set_cache_size(N) for "builtin:N"; the last one given wins), and the shared zone.
     fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<&'static crate::shm::Zone>), String> {
         let at = |m: String| format!("{m} in {}", d.at);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
@@ -1877,7 +1745,6 @@ impl Builder<'_> {
                 "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
                 "ssl_password_file" => l.password_file = Some(self.path(&d.args[0])),
-                // Only TLS 1.2 and 1.3 have an effect, as in http's ssl_protocols.
                 "ssl_protocols" => l.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                 "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
@@ -1895,15 +1762,10 @@ impl Builder<'_> {
                 "ssl_dhparam" => l.dhparam = Some(self.path(&d.args[0])),
                 "ssl_ecdh_curve" => l.curves = Some(d.args[0].clone()),
                 "ssl_session_ticket_key" => {
-                    // As certificates: the keys of a level replace those inherited.
                     if !keys_set { l.ticket_keys.clear(); keys_set = true; }
                     l.ticket_keys.push(self.path(&d.args[0]));
                 }
-                // nginx reads it with ngx_atoi: digits only, no sign.
                 "ssl_verify_depth" => l.depth = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok()).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?,
-                // ngx_mail_proxy_module sets a flag from it and merges it, but nothing reads the flag
-                // (ngx_mail_proxy_module.c): a mail server proxies whatever it says. So it changes
-                // nothing in twinx either; the value is checked as nginx checks it.
                 "proxy" => { flag(d).map_err(at)?; }
                 "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
                 "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
@@ -1936,8 +1798,6 @@ impl Builder<'_> {
         let at = &d.at;
         let named = || directives().filter(|s| s.0 == d.name);
         let spec = named().find(|s| s.1 & ctx != 0).or_else(|| named().next());
-        // One that nginx has is not implemented by twinx, not unknown: serving stops at it as such.
-        // nginx counts its arguments first.
         let (_, where_, min, max, block) = spec.ok_or_else(|| match nginx_has(&d.name) {
             true if !nginx_takes(&d.name, d.args.len()) => format!("invalid number of arguments in \"{}\" directive in {at}", d.name),
             true => format!("{} in {at}", not_implemented(&d.name)),
@@ -1974,9 +1834,7 @@ impl Builder<'_> {
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
         let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-        // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
         let analyzing = crate::config::analyzing();
-        // nginx carries the commands out only on a context it makes, for a module that is used.
         let mut protocols = s.protocols;
         let done = match conf_commands(&format!("{module}_ssl_conf_command"), &s.conf_commands, &mut protocols) {
             Err(e) if used => return Err(e),
@@ -1995,9 +1853,6 @@ impl Builder<'_> {
         };
         let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
         let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false) };
-        // nginx makes no context for a module that is not used, so what rustls cannot make, as
-        // protocols of none of TLS 1.2 and 1.3, is let be there: a lower level that uses it makes
-        // it again, and fails then (#1046).
         s.tls = match crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify) {
             Ok(tls) => Some(tls),
             Err(e) if used => return Err(e),
@@ -2032,7 +1887,6 @@ impl Builder<'_> {
     fn open(&mut self, p: &str) -> Result<Arc<crate::log::Log>, String> {
         let path = self.path(p);
         if let Some(f) = self.logs.get(&path) { return Ok(f.clone()); }
-        // Read for checking and explaining, a log goes nowhere and no file is made.
         let target = if crate::config::analyzing() { Path::new("/dev/null") } else { path.as_path() };
         let file = OpenOptions::new().create(true).append(true).open(target);
         let file = Arc::new(crate::log::Log::file(file.map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))?));
@@ -2040,7 +1894,6 @@ impl Builder<'_> {
         Ok(file)
     }
 
-    /// Where an error log goes: standard error, a syslog server, or a file under the prefix.
     fn error_log_file(&mut self, d: &Directive) -> Result<Arc<crate::log::Log>, String> {
         let p = &d.args[0];
         if p == "stderr" {
@@ -2048,7 +1901,6 @@ impl Builder<'_> {
             let fd = std::io::stderr().as_fd().try_clone_to_owned().map_err(|e| format!("dup() failed ({e}) in {}", d.at))?;
             return Ok(Arc::new(crate::log::Log::file(File::from(fd))));
         }
-        // nginx 1.30.6 as built for the reference has no debug support.
         if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {}", d.at)); }
         if let Some(params) = p.strip_prefix("syslog:") { return syslog(params, false).map_err(|e| format!("{e} in {}", d.at)); }
         self.open(p).map_err(|e| format!("{e} in {}", d.at))
@@ -2148,7 +2000,6 @@ impl Builder<'_> {
             let zone = crate::cache::Zone::at(path, &levels, (&name, size), inactive, limits, manager)?;
             self.zones.insert(name, Arc::new(zone));
         }
-        // Named captures of server names are variables everywhere, so they are known first.
         let names = block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "server_name");
         names.flat_map(|d| d.args.iter()).filter(|n| n.starts_with('~')).for_each(|n| drop(server_name(n)));
         fn declare(block: &[Directive]) {
@@ -2235,7 +2086,6 @@ impl Builder<'_> {
                     let quic = d.args[1..].iter().any(|a| a == "quic");
                     let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
                     if let Some(a) = d.args[1..].iter().find(|a| !LISTEN_WORDS.contains(&a.as_str()) && !valued(a)) { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                    // nginx on Linux says so at the level "emerg", and goes on.
                     if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {
                         self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", d.at));
                     }
@@ -2260,13 +2110,11 @@ impl Builder<'_> {
                     }
                     let buffer = |name: &str| d.args[1..].iter().rev().find_map(|a| a.strip_prefix(name)).and_then(|v| size(v).ok()).map(|n| n as usize);
                     if let b @ [Some(_), _] | b @ [_, Some(_)] = [buffer("rcvbuf="), buffer("sndbuf=")] { s.buffers.extend(addrs.iter().map(|addr| (*addr, b))); }
-                    // nginx checks each value, and sets the last one given, as ngx_http_core_listen does.
                     let mut opts = SockOpts::default();
                     for a in &d.args[1..] {
                         let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
                         let ok = match name {
                             "rcvbuf" | "sndbuf" => size(value).is_ok(),
-                            // nginx keeps the number in an int, as these casts do.
                             "fastopen" => value.parse::<i64>().ok().filter(|_| atoi(value)).map(|n| opts.fastopen = Some(n as i32)).is_some(),
                             "so_keepalive" => so_keepalive(value).map(|k| opts.keepalive = Some(k)).is_some(),
                             "deferred" => { opts.deferred = true; true }
@@ -2306,15 +2154,12 @@ impl Builder<'_> {
             if [1, 2].contains(&l.ssl_verify_client) && l.ssl_client_certificate.is_none() && l.ssl_trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
             if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
-            // nginx reads the DH parameters of a server that does TLS when it starts.
             if let Some(file) = l.ssl_dhparam.as_ref().filter(|_| !crate::config::analyzing()) {
                 crate::tls::dhparam(file)?;
             }
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
-        // nginx reads the list only for a server that does TLS; what twinx does not carry out is
-        // refused there, or only noted when checking.
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             match crate::tls::server_ciphers(list, l.ssl_protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") && crate::config::analyzing() => crate::config::note(at, e),
@@ -2322,9 +2167,6 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        // rustls offers no early data on a ticket from its own ticketer, so twinx cannot encrypt
-        // tickets with the keys and still take early data on them as nginx does: refused in a server
-        // that does TLS, or only noted when checking. Either may come from the http level.
         let sessions = &l.ssl_sessions;
         if sessions.early_data && sessions.tickets && !l.ssl_session_ticket_key.is_empty() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             let what = "\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx".to_string();
@@ -2332,7 +2174,6 @@ impl Builder<'_> {
             if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
         }
         let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone(), tls13: None };
-        // nginx applies "ssl_conf_command" only to a server that does TLS, so a bad one elsewhere is never seen.
         let extra = match server_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut options) {
             Err(_) if l.ssl_certificate.is_empty() && !l.ssl_reject_handshake => [Vec::new(), Vec::new()],
             r => r?,
@@ -2340,10 +2181,6 @@ impl Builder<'_> {
         let pairs = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).chain(extra[0].iter().zip(&extra[1]));
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
-        // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
-        // nginx gathers at most ssl_buffer_size bytes before each SSL_write, so no TLS record carries
-        // more plaintext. rustls cannot make records of fewer than 27 plaintext bytes (32 with the
-        // header), so such a size is refused in a server that does TLS, or only noted when checking.
         if let Some((size, at)) = l.ssl_buffer_size.as_ref().filter(|b| b.0 < crate::tls::MIN_BUFFER && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake)) {
             let what = format!("\"ssl_buffer_size\" below {} bytes ({size}) is not implemented by twinx", crate::tls::MIN_BUFFER);
             if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
@@ -2511,7 +2348,6 @@ impl Builder<'_> {
         let name = args.get(1).map_or("combined", |n| n.as_str());
         let format = match self.formats.get(name) {
             Some(format) => format.clone(),
-            // Read for checking and explaining, the format may be in a file that includes this one.
             None if crate::config::analyzing() => {
                 crate::config::note(at, format!("unknown log format \"{name}\", read as \"combined\""));
                 self.formats["combined"].clone()
@@ -2570,9 +2406,6 @@ impl Builder<'_> {
 }
 
 impl Config {
-    /// The CPUs worker `n` (counted from 0) binds to, as ngx_get_cpu_affinity: with "auto" the
-    /// n-th CPU of the last mask, going round it again past its end, and nothing for an empty
-    /// mask; otherwise the n-th mask, or the last one for the workers past them.
     pub fn worker_cpus(&self, n: usize) -> Option<Vec<usize>> {
         let (auto, masks) = self.cpu_affinity.as_ref()?;
         let last = masks.last()?;
@@ -2607,9 +2440,6 @@ pub fn host_port(host: &str, default: u16) -> Option<(&str, u16)> {
 pub fn addresses(name: &str, port: u16) -> Vec<SocketAddr> {
     if let Ok(ip) = name.parse::<IpAddr>() { return vec![SocketAddr::new(ip, port)]; }
     let Ok(c) = std::ffi::CString::new(name) else { return Vec::new() };
-    // SAFETY: the hints are zeroed but for the fields set, the list getaddrinfo()
-    // returns is read only before it is freed, and each address is read as
-    // the structure its family says it is.
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
     (hints.ai_family, hints.ai_socktype, hints.ai_flags) = (libc::AF_UNSPEC, libc::SOCK_STREAM, libc::AI_ADDRCONFIG);
     let (mut list, mut ips) = (std::ptr::null_mut(), Vec::<IpAddr>::new());
@@ -2650,9 +2480,6 @@ fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
 }
 
-/// A time in milliseconds, as nginx's ngx_parse_time(s, 0) reads it: units from weeks down to
-/// "ms", each once and in that order ("10s5ms"), no years or months, and a number without a unit
-/// is seconds.
 pub(crate) fn millis(s: &str) -> Result<Duration, String> {
     let (b, mut i, mut total, mut value, mut valid, mut step, mut unit) = (s.as_bytes(), 0, 0i64, 0i64, false, 0, false);
     while i < b.len() {
@@ -2680,10 +2507,6 @@ fn seconds(s: &str) -> Result<Duration, String> {
     crate::expires::parse_time(s).filter(|t| *t >= 0).map(|t| Duration::from_secs(t as u64)).ok_or_else(|| "invalid value".to_string())
 }
 
-/// The keys of a hash that can hold wildcard names, as nginx's ngx_hash_add_key() keeps them:
-/// exact names; ".example.com" as "example.com" and the head wildcard "com.example";
-/// "*.example.com" as the head wildcard "com.example."; "www.example.*" as the tail wildcard
-/// "www.example"; each once, in lower case.
 #[derive(Default)]
 struct HashKeys { exact: Vec<String>, head: Vec<Vec<u8>>, tail: Vec<Vec<u8>> }
 
@@ -2708,15 +2531,12 @@ impl HashKeys {
 
     fn is_empty(&self) -> bool { self.exact.is_empty() && self.head.is_empty() && self.tail.is_empty() }
 
-    /// Builds the exact hash and the two wildcard ones, as nginx does for server names, map
-    /// hostnames and valid_referers.
     fn build(mut self, name: &str, max: u64, bucket: u64) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         if !self.exact.is_empty() {
             let keys: Vec<Option<&str>> = self.exact.iter().map(|k| Some(k.as_str())).collect();
             out.extend(hash_init(name, &keys, max, bucket)?);
         }
-        // Sorted as ngx_dns_strcmp() sorts them, with '.' below every other character.
         let dns = |k: &Vec<u8>| k.iter().map(|&c| if c == b'.' { b' ' } else { c }).collect::<Vec<u8>>();
         for list in [&mut self.head, &mut self.tail] {
             if list.is_empty() { continue }
@@ -2750,7 +2570,6 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<regex::bytes::Regex, regex
     regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" }))
 }
 
-/// gzip_proxied's values and nginx's bits for them.
 pub const GZIP_PROXIED: [(&str, u16); 9] = [("off", 1 << 1), ("expired", 1 << 2), ("no-cache", 1 << 3), ("no-store", 1 << 4), ("private", 1 << 5), ("no_last_modified", 1 << 6), ("no_etag", 1 << 7), ("auth", 1 << 8), ("any", 1 << 9)];
 
 pub(crate) fn pcre(p: &str) -> String {
@@ -2763,7 +2582,6 @@ pub(crate) fn pcre(p: &str) -> String {
     out + rest
 }
 
-/// What a list of "ssl_conf_command" or of an upstream "*_ssl_conf_command" sets.
 #[derive(Debug, Default)]
 struct Commanded {
     files: [Vec<PathBuf>; 2],
@@ -2786,7 +2604,6 @@ fn size_value(s: &str) -> Result<Template, String> {
     Ok(t)
 }
 
-/// Products wrap around as nginx's do.
 fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy, write, max): (Option<usize>, Option<usize>, usize)) -> Result<(), String> {
     let largest = first.max(size);
     let busy = busy.unwrap_or(2 * largest);
@@ -2800,11 +2617,9 @@ fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy
 }
 
 pub(crate) fn page_size() -> u64 {
-    // SAFETY: sysconf only reads a value of the system.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
 
-/// Whether nginx's ngx_atoi takes the string: digits only, at least one, and no overflow.
 fn atoi(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
 }
@@ -2842,7 +2657,6 @@ fn inherited<T>(how: Inherit, around: Vec<T>, own: Option<Vec<T>>) -> Vec<T> {
     }
 }
 
-/// A host name that reading for checking and explaining keeps as it is, instead of resolving it.
 fn unresolved(name: &str) -> Option<&str> {
     (crate::config::analyzing() && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
 }
