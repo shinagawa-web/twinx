@@ -1182,6 +1182,8 @@ pub struct Level {
     pub http3_stream_buffer_size: u64,
     pub quic_retry: bool,
     pub quic_gso: bool,
+    /// The contents of the "quic_host_key" file: the stateless reset and address validation token keys derive from it.
+    pub quic_host_key: Option<std::sync::Arc<[u8]>>,
     pub http3: bool,
     pub http3_hq: bool,
     pub http3_max_concurrent_streams: u64,
@@ -3455,6 +3457,7 @@ impl Builder<'_> {
                     let path = self.path(&d.args[0]);
                     let key = std::fs::read(&path).map_err(|e| at(crate::spool::failed("open()", &path, &e)))?;
                     if key.is_empty() { return Err(at(format!("\"{}\" zero key size", path.display()))) }
+                    level.quic_host_key = Some(key.into());
                 }
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
@@ -8864,7 +8867,7 @@ mod tests {
         std::fs::write(dir.join("host.key"), "x".repeat(32)).unwrap();
         std::fs::write(dir.join("empty.key"), "").unwrap();
         let built = |name: &str| build(&crate::config::parse(&format!("events {{ }} http {{ server {{ quic_host_key {name}; }} }}"), Path::new("t.conf")).unwrap(), &dir);
-        assert!(built("host.key").is_ok());
+        assert_eq!(built("host.key").unwrap().servers[0].level.quic_host_key.as_deref(), Some("x".repeat(32).as_bytes()));
         let empty = dir.join("empty.key");
         assert_eq!(built("empty.key").unwrap_err(), format!("\"{}\" zero key size in t.conf:1", empty.display()));
         let missing = dir.join("missing.key");
