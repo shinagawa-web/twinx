@@ -36,6 +36,11 @@ stages.toml's lists; a file named twice counts only in the lowest stage. For the
 pull request's marker counts only for the open stage (pr_staged_files); completed stages
 come from main's files.
 
+With --over and --nginx (the judge, #1097), nginx runs only the files of $NGINX_TESTS_EXTRA
+that are in the stage's files, and --out gets the results at --over (main's, restored from
+the cache) with those files' results laid over them (merge_results). main's results of
+every other file hold, since the image differs from main's only in those files.
+
 With --durations, the files start in the order of the seconds each took in
 those earlier results, longest first, and files the results do not have start
 before all of them, since a new file may be slow. A long file that starts late
@@ -257,6 +262,26 @@ def stage_files(stage):
     return files
 
 
+def extra_rerun(stage):
+    """The files of $NGINX_TESTS_EXTRA that run in stages 1 to stage, in the stages' order:
+    the only files whose results on nginx can differ from main's."""
+    names = {p.name for p in extra_files()}
+    return [f for f in stage_files(stage) if f in names]
+
+
+def merge_results(base, fresh, replaced):
+    """base's results (from --out) with each file named in replaced taken out, and fresh's
+    results laid over them: a file of replaced that fresh does not have keeps no result,
+    so no result of a file that changed is left over. The summary is base's, with fresh's
+    image and the files counted again."""
+    files = {name: r for name, r in base["files"].items() if name not in set(replaced)}
+    files.update(fresh["files"])
+    summary = dict(base.get("summary", {}))
+    summary.update({"image": fresh["summary"]["image"], "files": len(files),
+                    "rerun": sorted(fresh["files"])})
+    return {"summary": summary, "files": files}
+
+
 def longest_first(files, path):
     """The positions of files, in the order to start them: unknown files first, then longest first.
 
@@ -363,17 +388,21 @@ def main():
     parser.add_argument("--durations", help="earlier results (from --out) whose seconds decide the order files start in")
     parser.add_argument("--check-configs", action="store_true",
                         help="run twinx check on each configuration a test starts twinx with (twinx only)")
+    parser.add_argument("--over", help="with --nginx: run only the files of $NGINX_TESTS_EXTRA in the stage, "
+                        "and write these results (from --out) with theirs laid over them to --out")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("NGINX_TESTS_JOBS", 8)))
     args = parser.parse_args()
     if args.check_configs and not args.twinx:
         parser.error("--check-configs needs --twinx")
+    if args.over and (not args.nginx or args.files or not args.out):
+        parser.error("--over needs --nginx and --out, and no files")
 
     if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
         print("harness: cannot reach the Docker daemon", file=sys.stderr)
         return 2
     stage = args.stage or int((REPO / "status" / "stage.txt").read_text().strip())
     known = stage_files(stage)
-    files = args.files or known
+    files = extra_rerun(stage) if args.over else args.files or known
     unknown = [f for f in files if f not in known]
     if unknown:
         print(f"harness: not in stages 1-{stage}: {unknown}", file=sys.stderr)
@@ -382,7 +411,8 @@ def main():
     binary = None
     if args.twinx:
         binary = Path(args.twinx).resolve()
-    tag = build_image("nginx" if binary is None else "twinx")
+    # With --over and no file to run, no image is needed: main's results hold as they are.
+    tag = image("nginx") if args.over and not files else build_image("nginx" if binary is None else "twinx")
     started = time.monotonic()
     if binary is not None and not binary.is_file():
         results = [{"file": f, "planned": None, "skip_all": None, "tests": {}, "exit": None,
@@ -417,8 +447,11 @@ def main():
         "seconds": round(time.monotonic() - started, 1),
         "files": len(results),
     }
+    out = {"summary": summary, "files": {r["file"]: r for r in results}}
+    if args.over:
+        out = merge_results(json.loads(Path(args.over).read_text()), out, [p.name for p in extra_files()])
     if args.out:
-        Path(args.out).write_text(json.dumps({"summary": summary, "files": {r["file"]: r for r in results}}, indent=2))
+        Path(args.out).write_text(json.dumps(out, indent=2))
     return 0
 
 

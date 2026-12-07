@@ -6,7 +6,8 @@
 #                       the merged tree and run nginx-tests against it; nginx-tests
 #                       against nginx (the reference) runs
 #                       beside the build only when $OUT/reference.json is not there
-#                       (judge.yml restores it, keyed on the nginx image's tag)
+#                       (judge.yml restores main's, keyed on main's nginx image's tag),
+#                       and otherwise only on the pull request's extra files
 #   judge.sh verdict    judge the pull request's results by nginx's (reference.json
 #                       in $JUDGE_DIR/out) on the completed stages, and write the verdict
 #   judge.sh deps       build main (HEAD) and set its dependencies apart in $DEPS_OUT,
@@ -172,12 +173,19 @@ pr() {
   fi
 
   # nginx's results, the reference, unless judge.yml restored them: then beside the build,
-  # on main's stage. run_tests.py makes the nginx image ready itself.
+  # on main's stage. run_tests.py makes the nginx image ready itself. judge.yml restores
+  # main's results (#1097); the pull request's extra files ($NGINX_TESTS_EXTRA, those that
+  # differ from main's) are then measured on nginx again and laid over them (--over).
   local reference=restored
   if [ ! -f "$OUT/reference.json" ]; then
     reference=measured
     start_job reference python3 "$HARNESS/run_tests.py" --nginx \
       --stage "$(git show "$BASE:status/stage.txt")" --out "$OUT/reference.json"
+  elif [ -n "${NGINX_TESTS_EXTRA:-}" ]; then
+    reference=extra
+    mv "$OUT/reference.json" "$OUT/reference-main.json"
+    start_job reference python3 "$HARNESS/run_tests.py" --nginx \
+      --stage "$(git show "$BASE:status/stage.txt")" --over "$OUT/reference-main.json" --out "$OUT/reference.json"
   fi
   start_pulls twinx
 
@@ -200,9 +208,9 @@ pr() {
   fi
 
   await_job tests-image
-  if [ "$reference" = measured ]; then
+  if [ "$reference" != restored ]; then
     await_job reference
-    echo "reference=measured" >> "${GITHUB_OUTPUT:-/dev/null}"
+    echo "reference=$reference" >> "${GITHUB_OUTPUT:-/dev/null}"
   fi
   [ "$build" != success ] || start_unit_tests "$tree"
   # --durations: longest first, by the seconds each file took against nginx just now.
