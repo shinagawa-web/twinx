@@ -35,3 +35,13 @@ if ! out=$(conftest ngx_http_geoip_module.so); then
     exit 1
 fi
 echo "twinx -t accepted load_module modules/ngx_http_geoip_module.so"
+
+# A module file that is not there fails with nginx's dlopen() text.
+missing=/usr/local/twinx/modules/ngx_missing_module.so
+want="dlopen() \"$missing\" failed ($missing: cannot open shared object file: No such file or directory)"
+if out=$(conftest ngx_missing_module.so) || ! printf '%s\n' "$out" | grep -qF "$want"; then
+    echo "twinx -t did not refuse load_module modules/ngx_missing_module.so with: $want" >&2
+    echo "$out" >&2
+    exit 1
+fi
+echo "twinx -t refused load_module modules/ngx_missing_module.so as nginx does"
