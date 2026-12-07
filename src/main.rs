@@ -48,6 +48,7 @@ mod stream_udp;
 mod symlinks;
 mod tls;
 mod unix;
+mod upgrade;
 mod upstream;
 mod userid;
 mod vars;
@@ -58,7 +59,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, c_int, pid_t, sigset_t};
+use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, c_int, pid_t, sigset_t};
 
 const CONFIGURE: &str = "--with-http_ssl_module --with-http_v2_module --with-http_v3_module \
 --with-http_gunzip_module --with-http_gzip_static_module --with-http_addition_module --with-http_sub_module --with-http_dav_module --with-http_auth_request_module --with-http_realip_module --with-http_stub_status_module --with-http_mp4_module --with-http_flv_module --with-http_random_index_module --with-http_secure_link_module --with-http_slice_module \
@@ -172,36 +173,92 @@ fn wait_signal(set: &sigset_t) -> c_int {
     sig
 }
 
+/// What the master knows of a binary upgrade: the new binary's process while it runs, and whether
+/// its own workers were let go by SIGWINCH (nginx's ngx_new_binary and ngx_noaccepting).
+#[derive(Default)]
+struct Upgrade {
+    new_binary: pid_t,
+    noaccepting: bool,
+}
+
 fn run(a: &Args) -> Result<(), String> {
     let mut config = Arc::new(load(a)?);
     shm::share_counters()?;
-    let mut listeners = http::bind(&config, &[])?;
+    let mut notices = Vec::new();
+    let inherited = upgrade::inherit(&mut notices);
+    for (level, msg) in &notices {
+        let logs = match *level { "notice" => &config.notice_logs, "emerg" => &config.emerg_logs, _ => &config.alert_logs };
+        log(logs, level, msg)
+    }
+    if let Some(i) = &inherited { h3::inherit(&i.datagram); stream_udp::inherit(&i.datagram) }
+    let mut listeners = http::bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream))?;
+    let inheriting = inherited.is_some();
+    let taken = inherited.as_ref().map_or_else(Vec::new, upgrade::Inherited::unix);
+    // The inherited sockets the configuration does not name are closed here, as in nginx.
+    drop(inherited);
     let set = signal_set();
     let mut master = set;
     // SAFETY: the master is single-threaded here; blocking signals has no other effect on it.
-    unsafe { libc::sigaddset(&mut master, SIGCHLD); libc::sigprocmask(libc::SIG_BLOCK, &master, std::ptr::null_mut()) };
-    if config.daemon { daemon()? }
+    unsafe { for s in [SIGCHLD, SIGUSR2, SIGWINCH] { libc::sigaddset(&mut master, s); } libc::sigprocmask(libc::SIG_BLOCK, &master, std::ptr::null_mut()) };
+    // As ngx_parent: a SIGUSR2 is ignored while this parent runs, which is the old master for a
+    // new binary. A new binary does not become a daemon again, but counts as one, as in nginx.
+    // SAFETY: getppid() has no preconditions.
+    let mut parent = unsafe { libc::getppid() };
+    let daemonized = inheriting || config.daemon;
+    if config.daemon && !inheriting { parent = std::process::id() as pid_t; daemon()? }
     let pid = config.pid.clone();
     std::fs::write(&pid, format!("{}\n", std::process::id())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
     // nginx names itself at startup ("nginx/x.y.z", ngx_os_status); twinx writes its own name.
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         serve(&config, &listeners, &set);
+        remove_unix_sockets(&config, &listeners, &taken, parent);
         let _ = std::fs::remove_file(&pid);
         return Ok(())
     }
     let mut workers = spawn(&config, &listeners, &set)?;
     let mut old = Vec::new();
+    let mut up = Upgrade::default();
     let sig = loop {
         let sig = wait_signal(&master);
-        if sig == SIGCHLD { reap(&config, &listeners, &set, &mut workers, &mut old); continue }
+        if sig == SIGCHLD { reap(&config, &listeners, &set, &mut workers, &mut old, &mut up); continue }
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
             // SAFETY: a plain system call on the process ids of the workers.
             workers.iter().for_each(|&w| unsafe { libc::kill(w, SIGUSR1); });
             continue
         }
+        if sig == SIGUSR2 {
+            // nginx ignores it in a new binary while the old master runs, and in an old master
+            // while its new binary runs.
+            // SAFETY: getppid() has no preconditions.
+            if unsafe { libc::getppid() } == parent || up.new_binary > 0 { continue }
+            log(&config.notice_logs, "notice", "changing binary");
+            let fds: Vec<_> = listeners.iter().map(|l| std::os::fd::AsRawFd::as_raw_fd(&l.0)).chain(h3::fds()).chain(stream_udp::fds()).collect();
+            match upgrade::exec(&config, &fds) {
+                Ok(p) => { log(&config.notice_logs, "notice", &format!("start new binary process {p}")); up.new_binary = p }
+                Err(e) => alert(&config, &e),
+            }
+            continue
+        }
+        if sig == SIGWINCH {
+            // Only a daemon lets its workers go on SIGWINCH, as in nginx; the master stays.
+            if daemonized {
+                up.noaccepting = true;
+                // SAFETY: a plain system call on the process ids of the workers.
+                workers.iter().for_each(|&w| unsafe { libc::kill(w, SIGQUIT); });
+                old.append(&mut workers);
+            }
+            continue
+        }
         if sig != SIGHUP { break sig }
+        if up.new_binary > 0 {
+            // With a new binary running, a reload starts workers again on the configuration the
+            // old master has, for going back to the old binary.
+            workers.extend(spawn(&config, &listeners, &set)?);
+            up.noaccepting = false;
+            continue
+        }
         log(&config.notice_logs, "notice", "reconfiguring");
         let Ok((new, open)) = load(a).map(Arc::new).and_then(|c| Ok((c.clone(), http::bind(&c, &listeners)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
         let replaced = std::mem::replace(&mut workers, spawn(&new, &open, &set)?);
@@ -211,8 +268,24 @@ fn run(a: &Args) -> Result<(), String> {
         old.extend(replaced);
     };
     stop(&config, &[workers, old].concat(), sig);
+    if up.new_binary > 0 {
+        // The new binary runs on with the sockets and the pid file; the old master's goes.
+        let _ = std::fs::remove_file(upgrade::oldbin(&pid));
+        return Ok(())
+    }
+    remove_unix_sockets(&config, &listeners, &taken, parent);
     let _ = std::fs::remove_file(&pid);
     Ok(())
+}
+
+/// nginx's master removes the files of its unix sockets on exit (ngx_close_listening_sockets),
+/// but not those it took from an old master that still runs.
+fn remove_unix_sockets(config: &conf::Config, listeners: &[(TcpListener, SocketAddr)], taken: &[SocketAddr], parent: pid_t) {
+    // SAFETY: getppid() has no preconditions.
+    let parent_runs = unsafe { libc::getppid() } == parent;
+    for path in listeners.iter().filter(|l| !(parent_runs && taken.contains(&l.1))).filter_map(|l| unix::path(&l.1)) {
+        if let Err(e) = std::fs::remove_file(&path) { log(&config.emerg_logs, "emerg", &format!("unlink() {} failed {}", path.display(), http::os_error(&e))) }
+    }
 }
 
 fn daemon() -> Result<(), String> {
@@ -264,11 +337,16 @@ fn wait_for_master([read, write]: [i32; 2]) {
     }
 }
 
-fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<pid_t>, old: &mut Vec<pid_t>) {
+fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<pid_t>, old: &mut Vec<pid_t>, up: &mut Upgrade) {
     let mut status = 0;
     // SAFETY: waitpid() only writes the status it is given a place for.
     while let pid @ 1.. = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
-        exited(config, pid, status);
+        if pid == up.new_binary {
+            exited(config, "new binary process", pid, status);
+            back_from_new_binary(config, listeners, set, workers, up);
+            continue
+        }
+        exited(config, "worker process", pid, status);
         old.retain(|&w| w != pid);
         let Some(slot) = workers.iter().position(|&w| w == pid) else { continue };
         if libc::WEXITSTATUS(status) == 2 {
@@ -279,6 +357,23 @@ fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set
         match start(config, listeners, set) {
             Ok(w) => workers[slot] = w,
             Err(e) => { alert(config, &e); alert(config, "could not respawn worker process"); workers.remove(slot); }
+        }
+    }
+}
+
+/// The new binary is gone: the old master takes its pid file back and, if it let its workers go,
+/// starts them again (ngx_reap_children).
+fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, workers: &mut Vec<pid_t>, up: &mut Upgrade) {
+    let old = upgrade::oldbin(&config.pid);
+    if let Err(e) = std::fs::rename(&old, &config.pid) {
+        let binary = std::env::args().next().unwrap_or_default();
+        alert(config, &format!("rename() {} back to {} failed {} after the new binary process \"{binary}\" exited", old.display(), config.pid.display(), http::os_error(&e)));
+    }
+    up.new_binary = 0;
+    if std::mem::take(&mut up.noaccepting) {
+        match spawn(config, listeners, set) {
+            Ok(w) => workers.extend(w),
+            Err(e) => alert(config, &e),
         }
     }
 }
@@ -299,7 +394,7 @@ fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int) {
             let mut status = 0;
             // SAFETY: waitpid() only writes the status it is given a place for.
             let done = unsafe { libc::waitpid(w, &mut status, libc::WNOHANG) };
-            if done == w { exited(config, w, status) }
+            if done == w { exited(config, "worker process", w, status) }
             done == 0
         });
         if left.is_empty() { break }
@@ -310,12 +405,12 @@ fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int) {
     }
 }
 
-fn exited(config: &conf::Config, pid: pid_t, status: c_int) {
+fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
     if libc::WIFSIGNALED(status) {
         let core = if libc::WCOREDUMP(status) { " (core dumped)" } else { "" };
-        alert(config, &format!("worker process {pid} exited on signal {}{core}", libc::WTERMSIG(status)))
+        alert(config, &format!("{name} {pid} exited on signal {}{core}", libc::WTERMSIG(status)))
     } else {
-        log(&config.notice_logs, "notice", &format!("worker process {pid} exited with code {}", libc::WEXITSTATUS(status)))
+        log(&config.notice_logs, "notice", &format!("{name} {pid} exited with code {}", libc::WEXITSTATUS(status)))
     }
 }
 
