@@ -20,7 +20,7 @@ use Test::More;
 
 use Fcntl qw/ O_RDONLY /;
 use IO::Socket::INET;
-use Socket qw/ SOL_SOCKET SO_RCVBUF sockaddr_in inet_aton /;
+use Socket qw/ CRLF SOL_SOCKET SO_RCVBUF sockaddr_in inet_aton /;
 use Time::HiRes qw/ sleep /;
 
 BEGIN { use FindBin; chdir($FindBin::Bin); }
