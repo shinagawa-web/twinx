@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(125);
+	->has_daemon('openssl')->plan(131);
 
 ###############################################################################
 
@@ -233,6 +233,22 @@ my @texts = (
 	'ssl_protocols value given twice in mail'
 		=> '{ events { } mail { ssl_protocols TLSv1.3 TLSv1.3; } }',
 	'warn duplicate value "TLSv1.3"',
+	'ssl_session_timeout not a time' => 'ssl_session_timeout x;',
+	'emerg "ssl_session_timeout" directive invalid value',
+	'ssl_session_timeout not a time in mail'
+		=> '{ events { } mail { ssl_session_timeout 1x; } }',
+	'emerg "ssl_session_timeout" directive invalid value',
+	'proxy_ssl_protocols value given again in another proxy_ssl_protocols'
+		=> 'proxy_ssl_protocols TLSv1.2; proxy_ssl_protocols TLSv1.3 TLSv1.2;',
+	'warn duplicate value "TLSv1.2"',
+	'grpc_ssl_protocols value given twice' => 'grpc_ssl_protocols TLSv1.3 tlsv1.3;',
+	'warn duplicate value "tlsv1.3"',
+	'uwsgi_ssl_protocols value given again in a location'
+		=> 'server { location / { uwsgi_ssl_protocols TLSv1; uwsgi_ssl_protocols TLSv1; } }',
+	'warn duplicate value "TLSv1"',
+	'proxy_ssl_protocols value given again in stream'
+		=> '{ events { } stream { proxy_ssl_protocols TLSv1.2; proxy_ssl_protocols TLSv1.2; } }',
+	'warn duplicate value "TLSv1.2"',
 );
 
 # files for ssl_dhparam: DH parameters of 1024 bits, which nginx refuses at

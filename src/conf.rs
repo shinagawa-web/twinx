@@ -2489,7 +2489,7 @@ impl Builder<'_> {
                 "proxy_ssl_password_file" => { s.proxy_ssl_files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_ssl_certificate_cache" => s.proxy_ssl_cache = cert_cache(&d.name, &d.args).map_err(at)?,
                 "proxy_ssl_server_name" => { s.proxy_ssl_server_name = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
-                "proxy_ssl_protocols" => { s.proxy_ssl_protocols = protocols(&d.args).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "proxy_ssl_protocols" => { s.proxy_ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_ssl_ciphers" => { s.proxy_ssl_ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_socket_keepalive" => s.socket_keepalive = flag(d).map_err(at)?,
                 "server_names_hash_bucket_size" | "server_names_hash_max_size" => { size(&d.args[0]).map_err(|_| at("invalid value".into()))?; }
@@ -2710,7 +2710,7 @@ impl Builder<'_> {
                 "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
                 "ssl_session_tickets" => l.sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_cache" => (l.sessions.cache, l.sessions.zone) = self.session_cache(d)?,
-                "ssl_session_timeout" => l.sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
+                "ssl_session_timeout" => l.sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_conf_command" => {
                     if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
@@ -3387,7 +3387,7 @@ impl Builder<'_> {
                 "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
-                "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
+                "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
                 "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
@@ -3414,7 +3414,9 @@ impl Builder<'_> {
                 n if ssl_to(n).is_some() => {
                     let (module, rest) = ssl_to(n).unwrap_or_default();
                     if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }
-                    self.ssl_to(d, rest, [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module]).map_err(at)?;
+                    let to = match module { 0 => &mut level.proxy_ssl, 1 => &mut level.grpc_ssl, _ => &mut level.uwsgi_ssl };
+                    // As ssl_protocols: each one at a level adds to the earlier ones.
+                    if rest == "protocols" { to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; } else { self.ssl_to(d, rest, to).map_err(at)?; }
                     own_tls[module] = true;
                 }
                 "proxy_pass_trailers" => level.proxy_pass_trailers = flag(d).map_err(at)?,
@@ -7268,6 +7270,32 @@ mod tests {
         assert_eq!(build_text("events { } stream { ssl_protocols TLSv1.2; ssl_protocols x; }").unwrap_err(), "invalid value \"x\" in t.conf:1");
         let c = build_text("http { ssl_protocols TLSv1.2; server { listen 127.0.0.1:8080; } }").unwrap();
         assert_eq!(c.servers[0].level.ssl_protocols, [true, false]);
+    }
+
+    #[test]
+    fn upstream_ssl_protocols_add_up_and_warn_as_nginx_does() {
+        // proxy_ssl_protocols, grpc_ssl_protocols and uwsgi_ssl_protocols are bitmasks too: each
+        // one at a level adds to the earlier ones, a protocol named again only warns.
+        for m in ["proxy", "grpc", "uwsgi"] {
+            let c = build_text(&format!("events {{ }} http {{ server {{ location / {{ {m}_ssl_protocols TLSv1.2; {m}_ssl_protocols TLSv1.3 tlsv1.2; }} }} }}")).unwrap();
+            assert_eq!(c.warnings, ["duplicate value \"tlsv1.2\" in t.conf:1"], "{m}");
+            let l = &c.servers[0].locations[0].level;
+            assert_eq!([&l.proxy_ssl, &l.grpc_ssl, &l.uwsgi_ssl][["proxy", "grpc", "uwsgi"].iter().position(|n| *n == m).unwrap()].protocols, [true, true], "{m}");
+            // A lower level starts again from nothing.
+            let c = build_text(&format!("events {{ }} http {{ {m}_ssl_protocols TLSv1.2; server {{ location / {{ {m}_ssl_protocols TLSv1.3; }} }} }}")).unwrap();
+            assert!(c.warnings.is_empty(), "{m}");
+            assert_eq!(build_text(&format!("http {{ {m}_ssl_protocols TLSv1.2; {m}_ssl_protocols x; }}")).unwrap_err(), "invalid value \"x\" in t.conf:1");
+        }
+        let c = build_text("events { } stream { proxy_ssl_protocols TLSv1.3; server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9001; proxy_ssl on; proxy_ssl_protocols TLSv1.2; proxy_ssl_protocols TLSv1.2 TLSv1; } }").unwrap();
+        assert_eq!(c.warnings, ["duplicate value \"TLSv1.2\" in t.conf:1"]);
+        assert_eq!(c.stream[0].proxy_ssl_protocols, [true, false]);
+    }
+
+    #[test]
+    fn ssl_session_timeout_invalid_value_is_told_as_nginx_does() {
+        for conf in ["http { ssl_session_timeout x; }", "http { server { ssl_session_timeout -1; } }", "mail { auth_http 127.0.0.1:80; ssl_session_timeout x; }", "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; ssl_session_timeout 1y1x; } }"] {
+            assert_eq!(build_text(conf).unwrap_err(), "\"ssl_session_timeout\" directive invalid value in t.conf:1", "{conf}");
+        }
     }
 
     #[test]
