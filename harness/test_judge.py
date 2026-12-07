@@ -107,7 +107,7 @@ class Judge(unittest.TestCase):
             "changed": ["twinx_a.t", "twinx_b.t"], "added": ["twinx_new.t"],
             "deleted": ["twinx_gone.t"], "ignored": ["twinx_link.t"]})
         self.assertIn("- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on "
-                      "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where main's stages.toml lists them, or the pull request's under the open stage) "
+                      "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where main's stages list them, or under the open stage by the pull request's stages.toml or marker) "
                       "`twinx_new.t`; deleted (main's copy runs) `twinx_gone.t`; "
                       "not a regular file (main's copy runs) `twinx_link.t`\n", comment)
 
@@ -366,6 +366,73 @@ class StagedExtra(unittest.TestCase):
             self.assertTrue(verdict["passed"])
             self.assertEqual(verdict["stages"][-1]["stage"], "other")
             self.assertNotIn("added_by_pr", verdict["stages"][0])
+
+
+class StageMarkers(unittest.TestCase):
+    """An extra file names its stage with "# twinx-stage: <n>", so no pull request edits a shared list."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.harness = Path(self.tmp.name)
+        self.extra = self.harness / "nginx-tests" / "extra"
+        self.extra.mkdir(parents=True)
+
+    def write(self, name, text):
+        (self.extra / name).write_text(text)
+
+    def test_markers(self):
+        self.write("twinx_a.t", "#!/usr/bin/perl\n\n# twinx-stage: 3\n\n# twinx-stage: 5\n")
+        self.write("twinx_b.t", "#!/usr/bin/perl\n# twinx-stage:10\r\nuse warnings;\n")
+        self.write("twinx_none.t", "#!/usr/bin/perl\n# not a twinx-stage: 3 line\n")
+        self.write("twinx_bad.t", "# twinx-stage: x\n  # twinx-stage: 2\n# twinx-stage: 2 and more\n")
+        self.write("twinx_zero.t", "# twinx-stage: 0\n# twinx-stage: 03\n# twinx-stage: 12345\n")
+        self.write("notes.txt", "# twinx-stage: 3\n")
+        self.assertEqual(run_tests.stage_markers(self.extra), {3: ["twinx_a.t"], 10: ["twinx_b.t"]})
+        self.assertEqual(run_tests.stage_markers(self.harness / "missing"), {})
+
+    def test_lists_take_markers_and_the_lower_stage_of_a_file_named_twice(self):
+        (self.harness / "stages.toml").write_text(
+            '[stage1]\nfiles = ["low.t", "x.t"]\n[stage3]\nfiles = ["high.t", "y.t"]\n')
+        self.write("low.t", "# twinx-stage: 5\n")
+        self.write("high.t", "# twinx-stage: 2\n")
+        self.write("new.t", "# twinx-stage: 4\n")
+        self.assertEqual(run_tests.stage_lists(self.harness),
+                         {1: ["low.t", "x.t"], 2: ["high.t"], 3: ["y.t"], 4: ["new.t"]})
+
+    def test_main_marks_the_extra_files_of_stage10(self):
+        stages = run_tests.tomllib.loads((run_tests.HARNESS / "stages.toml").read_text())
+        for name in ("twinx_directives.t", "twinx_access_log_buffer.t", "twinx_upstream_cut_off.t",
+                     "twinx_gzip_postpone.t", "twinx_listen_options.t", "twinx_postpone_output.t",
+                     "twinx_ssl_buffer_size.t", "twinx_uninitialized_variable_warn.t",
+                     "twinx_worker_cpu_affinity.t"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, stages["stage10"]["files"])
+                self.assertIn(name, run_tests.stage_lists()[10])
+        files = [f for n in run_tests.stage_lists().values() for f in n]
+        self.assertEqual(len(files), len(set(files)))
+
+    def test_pull_request_markers_count_for_the_open_stage_only(self):
+        lists = run_tests.stage_lists()
+        open_stage = max(lists)
+        self.write("twinx_new.t", f"# twinx-stage: {open_stage}\n")
+        self.write("twinx_done.t", f"# twinx-stage: {open_stage - 1}\n")
+        self.write("twinx_later.t", f"# twinx-stage: {open_stage + 1}\n")
+        self.write(lists[open_stage][0], f"# twinx-stage: {open_stage}\n")
+        self.assertEqual(run_tests.pr_staged_files("", open_stage, self.extra),
+                         {"stage": open_stage, "files": ["twinx_new.t"]})
+        # Malformed stages.toml text still lets the marker count.
+        self.assertEqual(run_tests.pr_staged_files("[stage", open_stage, self.extra)["files"], ["twinx_new.t"])
+        # Listed both ways, once.
+        text = f'[stage{open_stage}]\nfiles = ["twinx_new.t"]\n'
+        self.assertEqual(run_tests.pr_staged_files(text, open_stage, self.extra)["files"], ["twinx_new.t"])
+
+    def test_judge_completed_stages_come_from_mains_harness(self):
+        sys.path.insert(0, str(JUDGE.parent))
+        import judge as judge_module
+        self.assertEqual(judge_module.stage_files(), run_tests.stage_lists())
+        self.write("twinx_sneaky.t", "# twinx-stage: 1\n")
+        self.assertNotIn("twinx_sneaky.t", judge_module.completed_files(2))
 
 
 class SameAsMain(unittest.TestCase):

@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: access_log buffer= and
 # flush= (#1017). A buffered line stays out of the file until flush time has
 # passed since it was logged, or until the process stops; a log without

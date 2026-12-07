@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: postpone_gzipping takes
 # effect (#1017, piece 14). The backend sends 60000 pseudo-random letters,
 # waits two seconds, then sends the last line and closes; nginx proxies it
