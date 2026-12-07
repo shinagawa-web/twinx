@@ -107,7 +107,7 @@ class Judge(unittest.TestCase):
             "changed": ["twinx_a.t", "twinx_b.t"], "added": ["twinx_new.t"],
             "deleted": ["twinx_gone.t"], "ignored": ["twinx_link.t"]})
         self.assertIn("- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on "
-                      "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where main's stages.toml lists them) "
+                      "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where main's stages.toml lists them, or the pull request's under the open stage) "
                       "`twinx_new.t`; deleted (main's copy runs) `twinx_gone.t`; "
                       "not a regular file (main's copy runs) `twinx_link.t`\n", comment)
 
@@ -184,6 +184,59 @@ class Counts(unittest.TestCase):
         self.assertEqual(verdict["problems"], [])
 
 
+class DidNotRun(unittest.TestCase):
+    """A file that dies before its subtests on nginx is broken, not passing (#1085)."""
+
+    DEAD = {"planned": None, "skip_all": None, "tests": {}, "exit": 255,
+            "stderr": '\nBareword "CRLF" not allowed while "strict subs" in use at x.t line 9.\n'
+                      "Execution of x.t aborted due to compilation errors.\n"}
+    WHY = 'Bareword "CRLF" not allowed while "strict subs" in use at x.t line 9.'
+
+    def with_done(self, name, file):
+        return {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}}, name: file}}
+
+    def test_open_stage_file_that_did_not_run_is_named(self):
+        verdict, comment = judge(self, self.with_done(OPEN, self.DEAD), self.with_done(OPEN, self.DEAD))
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["did_not_run"], {OPEN: self.WHY})
+        self.assertEqual(verdict["files"], 1)  # not counted as a file, passing or not
+        self.assertIn(f"- Files that did not run on nginx, so nothing of them is compared: `{OPEN}` ({self.WHY})",
+                      comment)
+
+    def test_completed_stage_file_that_did_not_run_fails(self):
+        nginx = {"files": {DONE: self.DEAD}}
+        verdict, comment = judge(self, {"files": {DONE: self.DEAD}}, nginx)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], [f"{DONE} did not run on nginx: {self.WHY}"])
+        self.assertIn("## judge: fail", comment)
+
+    def test_timeout_and_silent_death(self):
+        nginx = {"files": {DONE: {"tests": {}, "exit": None, "stderr": ""},
+                           OPEN: {"planned": None, "tests": {}, "exit": 2, "stderr": ""}}}
+        verdict, _ = judge(self, nginx, nginx)
+        self.assertEqual(verdict["problems"], [f"{DONE} did not run on nginx: timed out or never finished"])
+        self.assertEqual(verdict["did_not_run"][OPEN], "exit 2, no output on stderr")
+
+    def test_skip_all_and_clean_runs_are_not_named(self):
+        nginx = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}, "exit": 0},
+                           "body.t": {"planned": 0, "skip_all": "no body", "tests": {}, "exit": 0},
+                           OPEN: {"planned": 0, "skip_all": "no map", "tests": {}, "exit": 0}}}
+        verdict, comment = judge(self, nginx, nginx)
+        self.assertTrue(verdict["passed"])
+        self.assertNotIn("did_not_run", verdict)
+        self.assertNotIn("did not run", comment)
+
+    def test_file_that_runs_on_nginx_and_dies_on_twinx_fails(self):
+        verdict, comment = judge(self, {"files": {DONE: self.DEAD}}, None)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], [f"subtests of completed stages fail: {DONE} (1, 2)"])
+        self.assertNotIn("did_not_run", verdict)
+        verdict, _ = judge(self, self.with_done(OPEN, self.DEAD), None)
+        self.assertTrue(verdict["passed"])  # the open stage may fail
+        self.assertIn(OPEN, verdict["failing"])
+        self.assertEqual(verdict["files_passing_after"], 1)
+
+
 class ParseTap(unittest.TestCase):
     """How parse_tap reads each TAP result line (#1014)."""
 
@@ -253,6 +306,66 @@ class ExtraImage(unittest.TestCase):
         (command,), options = runs[0]
         self.assertEqual(command, ["docker", "build", "-q", "--network", "none", "-t", tag, "-f", "-", str(self.extra)])
         self.assertEqual(options["input"], b"FROM base:tag\nCOPY twinx_a.t twinx_b.t /nginx-tests/\n")
+
+
+class StagedExtra(unittest.TestCase):
+    """The extra files a pull request's stages.toml adds to the open stage run there, and only there (#1069)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.extra = Path(self.tmp.name) / "extra"
+        self.extra.mkdir()
+        for name in ("twinx_new.t", "twinx_other.t"):
+            (self.extra / name).write_text("new")
+        stages = run_tests.tomllib.loads((run_tests.HARNESS / "stages.toml").read_text())
+        self.open = max(int(k[len("stage"):]) for k in stages if k[len("stage"):].isdigit())
+
+    def staged(self, text, stage=None):
+        return run_tests.pr_staged_files(text, stage or self.open, self.extra)
+
+    def test_only_names_under_the_open_stage_that_are_extra_files(self):
+        mains = run_tests.main_stage_files(self.open)
+        text = (f'[stage1]\nfiles = ["twinx_other.t"]\n'
+                f'[stage{self.open}]\nfiles = ["{mains[0]}", "twinx_new.t", "missing.t", "../x.t", '
+                f'"a b.t", "twinx_new.t", 5]\n')
+        self.assertEqual(self.staged(text), {"stage": self.open, "files": ["twinx_new.t"]})
+
+    def test_malformed_stages_give_none(self):
+        for text in ("[stage", f'stage{self.open} = 3', f'[stage{self.open}]\nfiles = "twinx_new.t"'):
+            with self.subTest(text=text):
+                self.assertEqual(self.staged(text)["files"], [])
+
+    def test_run_tests_adds_them_to_the_open_stage_only(self):
+        listed = Path(self.tmp.name) / "staged.json"
+        listed.write_text(json.dumps({"stage": self.open, "files": ["twinx_new.t", "../evil.t", "missing.t"]}))
+        env = {"NGINX_TESTS_EXTRA": str(self.extra), "NGINX_TESTS_EXTRA_STAGED": str(listed)}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(run_tests.stage_files(self.open),
+                             run_tests.main_stage_files(self.open) + ["twinx_new.t"])
+            self.assertEqual(run_tests.stage_files(self.open - 1), run_tests.main_stage_files(self.open - 1))
+        with mock.patch.dict(os.environ, {"NGINX_TESTS_EXTRA_STAGED": str(listed)}):
+            os.environ.pop("NGINX_TESTS_EXTRA", None)
+            self.assertEqual(run_tests.stage_files(self.open), run_tests.main_stage_files(self.open))
+
+    def test_judge_counts_them_in_the_open_stage_and_never_judges_them(self):
+        nginx = {"files": {DONE: {"tests": {"1 - get": "ok"}}, "twinx_new.t": {"tests": {"1 - new": "ok"}}}}
+        pr = {"files": {DONE: {"tests": {"1 - get": "ok"}}, "twinx_new.t": {"tests": {"1 - new": "not ok"}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            listed = Path(tmp) / "staged.json"
+            listed.write_text(json.dumps({"stage": 2, "files": ["twinx_new.t", "../evil.t"]}))
+            verdict, comment = judge(self, pr, nginx, stage=2, extra=["--pr-staged-tests", str(listed)])
+            self.assertTrue(verdict["passed"])
+            self.assertEqual(verdict["stages"][1]["added_by_pr"], ["twinx_new.t"])
+            self.assertEqual(verdict["stages"][1]["files"], 1)
+            self.assertNotIn("other", [row["stage"] for row in verdict["stages"]])
+            self.assertIn("| 2 (open), with this pull request's `twinx_new.t` | 0 of 1 |", comment)
+            # Named for another stage than the open one, they are not counted in any stage.
+            listed.write_text(json.dumps({"stage": 1, "files": ["twinx_new.t"]}))
+            verdict, _ = judge(self, pr, nginx, stage=2, extra=["--pr-staged-tests", str(listed)])
+            self.assertTrue(verdict["passed"])
+            self.assertEqual(verdict["stages"][-1]["stage"], "other")
+            self.assertNotIn("added_by_pr", verdict["stages"][0])
 
 
 class SameAsMain(unittest.TestCase):
