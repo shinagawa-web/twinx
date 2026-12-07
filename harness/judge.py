@@ -29,9 +29,9 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
+import run_tests
 import same_as_main
 
 # The repository the scripts work on. The judge runs copies of these scripts taken from
@@ -44,7 +44,7 @@ FIXER_MAY_TOUCH = ("src/", "tests/", "benches/", "Cargo.toml", "Cargo.lock")
 # the lines "<state>\t<name>" it writes: the label the comment gives each state.
 PR_EXTRA_STATES = {
     "changed": "changed",
-    "added": "added (run where main's stages.toml lists them, or the pull request's under the open stage)",
+    "added": "added (run where main's stages list them, or under the open stage by the pull request's stages.toml or marker)",
     "deleted": "deleted (main's copy runs)",
     "ignored": "not a regular file (main's copy runs)",
 }
@@ -95,10 +95,9 @@ def did_not_run(file):
 
 
 def stage_files():
-    """Stage number -> its files, from harness/stages.toml."""
-    stages = tomllib.loads((Path(__file__).resolve().parent / "stages.toml").read_text())
-    return {int(k[len("stage"):]): v.get("files", []) for k, v in stages.items()
-            if k.startswith("stage") and k[len("stage"):].isdigit()}
+    """Stage number -> its files, from this harness (main's): harness/stages.toml and the
+    "# twinx-stage:" markers of its nginx-tests/extra/*.t (run_tests.stage_lists)."""
+    return run_tests.stage_lists(Path(__file__).resolve().parent)
 
 
 def completed_files(stage):

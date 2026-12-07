@@ -71,8 +71,10 @@ jobs:
       # then never run (#1069): of the merged stages.toml, read as data only (tomllib), the
       # names under the open stage (main's status/stage.txt) that match the name above and
       # are among the files taken are run too, as files of that stage
-      # ($NGINX_TESTS_EXTRA_STAGED, run_tests.pr_staged_files). The completed stages stay
-      # main's lists, so a pull request cannot change what is judged.
+      # ($NGINX_TESTS_EXTRA_STAGED, run_tests.pr_staged_files). So are the files taken whose
+      # "# twinx-stage: <n>" line names the open stage; a marker naming another stage is
+      # ignored. The completed stages stay main's lists and markers, so a pull request
+      # cannot change what is judged.
       - name: Take the pull request's extra tests
         run: |
           extra=harness/nginx-tests/extra

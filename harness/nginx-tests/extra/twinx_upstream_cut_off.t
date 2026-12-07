@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: answers whose upstream
 # connection fails after the head (#1036). The upstream servers written here
 # answer a head without Content-Length and the body "partial", then either
