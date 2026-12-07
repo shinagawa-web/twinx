@@ -3,11 +3,13 @@
 # An extra test for twinx, not part of nginx-tests: postpone_output (#1017).
 # nginx's write filter holds output back while less than postpone_output
 # bytes (1460 by default) are pending and no buffer flushes or ends the
-# answer. A buffered proxied answer passes its pieces without a flush, so
-# its head and a first short piece wait for the rest; postpone_output 0
-# sends them at once. An unbuffered proxied answer flushes each piece, so
-# postpone_output does not hold it back. The upstream here sends its head
-# and 100 bytes, waits 2 seconds, then sends the rest.
+# answer. The head of a proxied answer is sent without a flush, so by
+# default it waits; postpone_output 0 sends it at once. With proxy_buffering
+# on, the event pipe passes a body buffer on only when it is full or holds
+# the rest of a known length, so a first short piece waits for the rest
+# whatever postpone_output says. An unbuffered proxied answer flushes each
+# piece, so postpone_output does not hold it back. The upstream here sends
+# its head and 100 bytes, waits 2 seconds, then sends the rest.
 # Checked against nginx 1.30.6.
 
 ###############################################################################
@@ -79,7 +81,7 @@ is($early, '', 'default: nothing during the pause');
 like($all, qr/\x0d\x0a\x0d\x0a$first$rest$/, 'default: whole answer');
 
 ($early, $all) = early('/zero');
-like($early, qr/\x0d\x0a\x0d\x0a$first$/, 'postpone_output 0: first piece at once');
+like($early, qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0a$/s, 'postpone_output 0: head alone at once');
 like($all, qr/\x0d\x0a\x0d\x0a$first$rest$/, 'postpone_output 0: whole answer');
 
 ($early, $all) = early('/unbuffered');
