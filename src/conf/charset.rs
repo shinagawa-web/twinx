@@ -2,6 +2,15 @@
 
 use super::*;
 
+// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
+macro_rules! charset_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub charset: Option<Template>,
+    pub source_charset: Option<Template>,
+    pub override_charset: bool,
+    pub charset_types: Option<Vec<String>>,
+    pub charset_maps: Arc<Vec<crate::charset::Map>>,
+} } }
+
 impl Builder<'_> {
     pub(super) fn charset_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);

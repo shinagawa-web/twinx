@@ -2,6 +2,12 @@
 
 use super::*;
 
+// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
+macro_rules! mirror_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub mirror: Vec<String>,
+    pub mirror_request_body: bool = true,
+} } }
+
 impl Builder<'_> {
     pub(super) fn mirror_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
         let Pending { mirrors, .. } = p;

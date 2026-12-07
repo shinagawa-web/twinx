@@ -21,6 +21,7 @@ mod cache;
 use cache::cache_path;
 mod listen;
 use listen::{listen, listen_addr, listen_name, listen_ports, so_keepalive};
+#[macro_use]
 mod log;
 use log::{log_buffer, log_cache, log_escape, log_level, log_parameters, syslog};
 mod proxy;
@@ -50,20 +51,30 @@ mod analysis;
 use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_files};
 #[cfg(test)]
 use analysis::regex_sample;
+#[macro_use]
 mod rewrite;
 #[cfg(test)]
 use rewrite::{condition, rewrite};
 mod access;
 use access::{access_net, real_ip_from};
 mod http;
+#[macro_use]
 mod gzip;
+#[macro_use]
 mod http2;
+#[macro_use]
 mod quic;
+#[macro_use]
 mod ssi;
+#[macro_use]
 mod filter;
+#[macro_use]
 mod charset;
+#[macro_use]
 mod dav;
+#[macro_use]
 mod mirror;
+#[macro_use]
 mod media;
 
 const MAIN: u16 = 1;
@@ -978,7 +989,7 @@ macro_rules! level {
 }
 
 level! {
-    []
+    [gzip_level http2_level quic_level ssi_level filter_level charset_level dav_level mirror_level media_level rewrite_level log_level]
     /// When checking, the directives nginx has that twinx skips, as nginx merges an array: those
     /// of the nearest level that has any of the name. The last `skipped_own` are this level's own.
     pub skipped: Vec<Skipped>,
@@ -988,7 +999,6 @@ level! {
     pub proxy_cookie_path: Option<Vec<CookieRewrite>>,
     pub proxy_cookie_flags: Option<Vec<CookieFlags>>,
     pub proxy_redirect: Option<Vec<CookieRewrite>> = Some(Vec::new()),
-    pub access_log: Vec<Arc<AccessLog>>,
     pub log_cache: Option<Arc<Cache>>,
     pub root: PathBuf,
     pub root_vars: Option<Template>,
@@ -1002,11 +1012,6 @@ level! {
     pub add_inherit: [Inherit; 2],
     pub error_page: Vec<ErrorPage>,
     pub index: Vec<Template>,
-    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
-    pub log_not_found: bool = true,
-    pub rewrite_log: bool,
-    /// uninitialized_variable_warn: whether a variable "set" declares, read before it has a value, is warned of.
-    pub uninitialized_variable_warn: bool = true,
     pub proxy: Option<Arc<Proxy>>,
     /// The proxy_pass directive's URL as written and where it is, as `twinx explain` says them.
     pub proxy_pass: Option<Written>,
@@ -1164,31 +1169,7 @@ level! {
     pub proxy_next_upstream: Vec<String> = vec!["error".into(), "timeout".into()],
     pub proxy_next_upstream_tries: usize,
     pub proxy_next_upstream_timeout: Duration,
-    pub gzip_static: Option<bool>,
-    pub gzip: bool,
-    pub gzip_types: Vec<String>,
-    pub gunzip: bool,
-    pub gzip_vary: bool,
-    pub gzip_min_length: u64 = 20,
-    /// postpone_gzipping in bytes, 0 by default.
-    pub postpone_gzipping: usize,
-    pub gzip_no_buffer: bool,
-    /// gzip_buffers' number and size; (0, 0) is nginx's default, 32 4k.
-    pub gzip_buffers: (usize, usize),
-    /// 0 is nginx's default, 1.
-    pub gzip_comp_level: u32,
-    /// log2 of gzip_window and gzip_hash's memory level; 0 is nginx's default, 15 and 8.
-    pub gzip_window: u8,
-    pub gzip_hash: u8,
-    pub gzip_http_11: bool = true,
-    /// gzip_proxied as nginx's bits of GZIP_PROXIED, for requests with Via.
-    pub gzip_proxied: u16 = GZIP_PROXIED[0].1,
-    /// gzip_disable: the caseless regexes of the User-Agent, and "msie6".
-    pub gzip_disable: Vec<regex::Regex>,
-    pub gzip_disable_msie6: bool,
     pub etag: bool = true,
-    /// log_subrequest: a subrequest answered at this level is also written to its access logs.
-    pub log_subrequest: bool,
     pub resolver: Option<Arc<Resolver>>,
     pub resolver_timeout: Duration = Duration::from_secs(30),
     pub proxy_connect_timeout: Duration = Duration::from_secs(60),
@@ -1220,18 +1201,7 @@ level! {
     pub userid: Arc<crate::userid::Userid>,
     pub stub_status: bool,
     pub empty_gif: bool,
-    pub mp4: bool,
-    pub flv: bool,
     pub msie_refresh: bool,
-    pub mp4_buffer_size: u64 = 512 << 10,
-    pub mp4_max_buffer_size: u64 = 10 << 20,
-    pub mp4_start_key_frame: bool,
-    pub ssi: bool,
-    pub ssi_types: Vec<String>,
-    pub ssi_last_modified: bool,
-    pub ssi_silent_errors: bool,
-    pub ssi_value_length: usize = 256,
-    pub ssi_ignore_recycled_buffers: bool,
     pub subrequest_output_buffer_size: usize = 4 << 10,
     pub fastcgi_buffering: bool = true,
     pub fastcgi_force_ranges: bool,
@@ -1250,40 +1220,11 @@ level! {
     pub autoindex_exact_size: bool = true,
     pub autoindex_localtime: bool,
     pub browser: Option<Arc<crate::browser::Browser>>,
-    pub charset: Option<Template>,
-    pub source_charset: Option<Template>,
-    pub override_charset: bool,
-    pub charset_types: Option<Vec<String>>,
-    pub charset_maps: Arc<Vec<crate::charset::Map>>,
     pub auth_basic_user_file: Option<(Template, PathBuf)>,
     pub auth_delay: Duration,
     pub auth_request: Option<String>,
-    pub mirror: Vec<String>,
-    pub mirror_request_body: bool = true,
     pub auth_request_set: Vec<Op>,
-    pub addition: [String; 2],
-    pub addition_types: Vec<String>,
-    pub sub_filter: Vec<(Template, Template)>,
-    pub sub_filter_once: bool = true,
-    pub sub_filter_last_modified: bool,
-    pub sub_filter_types: Vec<String>,
-    pub dav_methods: u8,
-    pub dav_access: u32 = 0o600,
-    pub create_full_put_path: bool,
-    pub min_delete_depth: usize,
     pub limit_req: Vec<crate::limit::Limit>,
-    pub http2_chunk_size: usize = 8 << 10,
-    pub http2_body_preread_size: i64 = 1 << 16,
-    pub http2_max_concurrent_streams: usize = 128,
-    pub http3_stream_buffer_size: u64 = 64 << 10,
-    pub quic_retry: bool,
-    pub quic_gso: bool,
-    /// The contents of the "quic_host_key" file: the stateless reset and address validation token keys derive from it.
-    pub quic_host_key: Option<std::sync::Arc<[u8]>>,
-    pub http3: bool = true,
-    pub http3_hq: bool,
-    pub http3_max_concurrent_streams: u64 = 128,
-    pub quic_active_connection_id_limit: u64 = 2,
     pub client_header_timeout: Duration = Duration::from_secs(60),
     pub client_body_timeout: Duration = Duration::from_secs(60),
     pub limit_req_log_level: usize = 4,
@@ -1308,7 +1249,6 @@ level! {
     pub ssl_protocols: [bool; 2] = [true, true],
     pub ssl_prefer_server_ciphers: bool,
     pub ssl_reject_handshake: bool,
-    pub http2: bool,
     pub ssl_ecdh_curve: Option<String>,
     pub ssl_session_ticket_key: Vec<PathBuf>,
     pub ssl_conf_command: Vec<(String, String)>,

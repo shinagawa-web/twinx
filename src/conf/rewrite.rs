@@ -2,6 +2,13 @@
 
 use super::*;
 
+// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
+macro_rules! rewrite_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub rewrite_log: bool,
+    /// uninitialized_variable_warn: whether a variable "set" declares, read before it has a value, is warned of.
+    pub uninitialized_variable_warn: bool = true,
+} } }
+
 pub(super) fn rewrite(args: &[String]) -> Result<Rewrite, String> {
     if args[1].is_empty() { return Err("empty replacement".into()); }
     let regex = regex::Regex::new(&args[0]).map_err(|e| format!("invalid regular expression \"{}\": {e}", args[0]))?;
