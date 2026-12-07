@@ -510,6 +510,9 @@ pub struct Server {
     pub proxy_ssl_cache: Option<Arc<crate::tls::CertCache>>,
     pub proxy_ssl_commands: Vec<(String, String)>,
     pub proxy_ssl_server_name: bool,
+    pub proxy_ssl_protocols: [bool; 2],
+    pub proxy_ssl_ciphers: Option<String>,
+    pub socket_keepalive: bool,
     pub proxy_ssl_name: Option<Vec<Piece>>,
     pub pass_name: Option<String>,
     pub proxy_ssl_verify: (bool, Option<std::path::PathBuf>, Option<std::path::PathBuf>, usize),
@@ -527,7 +530,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), udp_listen: Vec::new(), requests: 0, responses: None, proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, buffer: BUFFER, nodelay: true, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), sets: Vec::new() }
+        Server { listen: Vec::new(), udp_listen: Vec::new(), requests: 0, responses: None, proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, buffer: BUFFER, nodelay: true, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_protocols: [true, true], proxy_ssl_ciphers: None, socket_keepalive: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), sets: Vec::new() }
     }
 }
 
@@ -1127,6 +1130,14 @@ fn ssl_name(name: &str) -> &str {
 const INFO: usize = 1;
 const ERROR: usize = 4;
 
+/// The socket options nginx sets on an upstream TCP connection: TCP_NODELAY, and SO_KEEPALIVE
+/// with proxy_socket_keepalive.
+fn tcp_up(s: TcpStream, server: &Server) -> Up {
+    let _ = s.set_nodelay(true);
+    if server.socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); }
+    Up::Tcp(s)
+}
+
 async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)> {
     let (group, addrs) = match &server.pass_var {
         None => (server.group.clone(), server.pass.into_iter().collect()),
@@ -1208,7 +1219,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
         let up = match crate::unix::path(&addr) {
             Some(path) if server.proxy_ssl.is_some() => tokio::time::timeout(server.connect_timeout, crate::http::unix(&path)).await.map(|r| r.map(Up::Tcp)),
             Some(path) => tokio::time::timeout(server.connect_timeout, tokio::net::UnixStream::connect(path)).await.map(|r| r.map(Up::Unix)),
-            None => tokio::time::timeout(server.connect_timeout, tcp).await.map(|r| r.map(|s| { let _ = s.set_nodelay(true); Up::Tcp(s) })),
+            None => tokio::time::timeout(server.connect_timeout, tcp).await.map(|r| r.map(|s| tcp_up(s, server))),
         };
         match up {
             Ok(Ok(up)) => {
@@ -1448,6 +1459,17 @@ pub async fn pipe(client: &mut (impl AsyncRead + AsyncWrite + Unpin), up: &mut (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_upstream_connection_has_so_keepalive_with_proxy_socket_keepalive() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for on in [false, true] {
+            let server = Server { socket_keepalive: on, ..Server::default() };
+            let Up::Tcp(s) = tcp_up(TcpStream::connect(l.local_addr().unwrap()).await.unwrap(), &server) else { panic!() };
+            assert_eq!(socket2::SockRef::from(&s).keepalive().unwrap(), on);
+            assert!(s.nodelay().unwrap());
+        }
+    }
 
     #[test]
     fn a_server_is_named_exactly_then_by_the_longest_wildcard() {
