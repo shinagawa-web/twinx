@@ -11,6 +11,15 @@
 # "twinx/x.y.z" there; and Test::Nginx's version checks (has_version) answer
 # for twinx as for nginx 1.30.6 (harness/nginx-tests/rename.pl); nginx runs
 # them as they are.
+#
+# An extra file (harness/nginx-tests/extra/*.t, twinx's own tests) names its
+# stage itself with a line "# twinx-stage: <n>" in the file, so a pull request
+# that adds one does not edit a list here that every such pull request edits.
+# The harness adds it to that stage's files (run_tests.stage_lists). The lists
+# here are for nginx-tests' own files, which cannot carry a marker, and for the
+# extra files listed before markers. A file both listed and marked counts only
+# in the lower of the two stages. The judge takes a pull request's marker only
+# for the open stage (status/stage.txt); the completed stages are main's.
 
 # Stage 1, static files and reverse proxying over HTTP/1.1, was cut at v0.1.0
 # (2026-11-20): these are the files that passed then, and those nginx passes no
@@ -371,22 +380,20 @@ files = [
 [stage10]
 files = [
   "proxy_h2_keepalive.t",
-  "access.t", "geo_unix.t", "twinx_directives.t",
+  "access.t", "geo_unix.t",
   "stream_udp_wildcard.t",
-  # answers whose upstream connection fails after the head (#1036)
-  "twinx_upstream_cut_off.t",
-  # postpone_gzipping holds the input before deflate starts (#1017)
-  "twinx_gzip_postpone.t",
-  # listen so_keepalive=, deferred and fastopen= set on the socket (#1017)
-  "twinx_listen_options.t",
-  # postpone_output holds back a buffered proxied answer (#1017)
-  "twinx_postpone_output.t",
-  # reset_timedout_connection: RST, not FIN, after a timeout or 444 (#1017)
-  "twinx_reset_timedout.t",
-  # uninitialized_variable_warn warns of a "set" variable read unset (#1017)
-  "twinx_uninitialized_variable_warn.t",
-  # workers bound to the CPUs of worker_cpu_affinity (#1017)
-  "twinx_worker_cpu_affinity.t",
+  # Extra files of this stage are not listed here: each has "# twinx-stage: 10"
+  # (see the top of this file). twinx_directives.t; twinx_access_log_buffer.t,
+  # access_log buffer= and flush= write lines when nginx does (#1017);
+  # twinx_upstream_cut_off.t, answers whose upstream connection fails after the
+  # head (#1036); twinx_gzip_postpone.t, postpone_gzipping holds the input
+  # before deflate starts (#1017); twinx_listen_options.t, listen so_keepalive=,
+  # deferred and fastopen= set on the socket (#1017); twinx_postpone_output.t,
+  # postpone_output holds back a buffered proxied answer (#1017);
+  # twinx_ssl_buffer_size.t, TLS records sized by ssl_buffer_size (#1017);
+  # twinx_uninitialized_variable_warn.t, a "set" variable read unset (#1017);
+  # twinx_worker_cpu_affinity.t, workers bound to the CPUs of
+  # worker_cpu_affinity (#1017).
 ]
 
 # The nginx-tests files no stage lists (#1018): nginx skips each of them whole

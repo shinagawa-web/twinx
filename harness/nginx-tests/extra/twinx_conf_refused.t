@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(169);
+	->has_daemon('openssl');
 
 ###############################################################################
 
@@ -360,6 +360,11 @@ my @texts = (
 		. ' map $remote_addr $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; } } }',
 	'warn could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size',
 );
+
+# one test for each case above, and four for what nginx does not refuse
+# below; the count follows the lists, so adding a case leaves this line alone
+
+$t->plan(@http / 2 + @server / 2 + @texts / 3 + 4);
 
 # files for ssl_dhparam: DH parameters of 1024 bits, which nginx refuses at
 # OpenSSL's default security level 2, a certificate and an empty file, which

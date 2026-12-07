@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: reset_timedout_connection
 # (#1017). With it on, nginx closes a connection it gives up on for a timeout
 # with SO_LINGER 0, so the client gets an RST and its read fails with

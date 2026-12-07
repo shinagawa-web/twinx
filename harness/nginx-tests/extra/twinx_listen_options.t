@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: the socket options of the
 # http listen directive, so_keepalive=, deferred and fastopen= (#1017), as an
 # unprivileged client sees them. The server side of each connection is read
