@@ -38,8 +38,6 @@ NOOPS = [
     ("access_log ... buffer=` / `flush=",
      "twinx writes each line when its request ends, so lines appear earlier than with nginx, never later;"
      " the response is the same."),
-    ("postpone_output",
-     "only decides how a response is split into writes; the bytes the client gets are the same."),
     ("output_buffers",
      "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the"
      " response is the same."),
@@ -65,7 +63,7 @@ NOOPS = [
      "only size the hashes nginx finds MIME types, hidden proxy headers, variables and map keys in; the"
      " same are found. A maximum size too small only makes nginx warn. nginx refuses to start with a size"
      " of 0 or a map key longer than the bucket, and twinx refuses them as nginx does, for the sizes set"
-     " in the http block."),
+     " in the http and stream blocks."),
     ("listen ... reuseport",
      "only spreads connections over the workers, each with a socket of its own; twinx's workers share"
      " one socket, and the answers are the same."),
@@ -87,8 +85,6 @@ NOOPS = [
      "only chooses nginx's connection processing method; twinx has its own, and the answers are the same."
      " twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`,"
      " `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`."),
-    ("worker_cpu_affinity",
-     "only binds worker processes to CPUs; the answers are the same. twinx checks the masks as nginx does."),
     ("reset_timedout_connection",
      "only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx"
      " checks the value as nginx does."),
