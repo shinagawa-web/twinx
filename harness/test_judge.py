@@ -766,5 +766,93 @@ class Shards(unittest.TestCase):
             run_tests.merge_shards([part])
 
 
+class BuildCopyTest(unittest.TestCase):
+    """judge.sh's build removes and copies the binary on the runner: never through a symbolic
+    link the pull request's tree or build made (#1109). build and no_link_on run in bash as
+    judge.sh has them, with fetch stubbed and cargo_in running the case's shell line instead."""
+
+    @staticmethod
+    def function(name):
+        text = (JUDGE.parent / "judge.sh").read_text()
+        found = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S)
+        assert found, name
+        return found.group(0)
+
+    def build(self, before=":", cargo=":"):
+        """Run build on a fresh tree, before's line first in it and cargo's as the build; the
+        exit status, stderr, the binary copied (or None) and the runner's own files after it.
+        $OUTSIDE is a directory of the runner's, with its twinx and fast/twinx."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            judge_dir, outside = tmp / "judge", tmp / "runner"
+            (judge_dir / "pr").mkdir(parents=True)
+            (outside / "fast").mkdir(parents=True)
+            (outside / "twinx").write_text("secret\n")
+            (outside / "fast/twinx").write_text("secret\n")
+            script = "\n".join([
+                "set -euo pipefail", "TWINX_PROFILE=fast",
+                self.function("build"), self.function("no_link_on"),
+                "fetch() { :; }",
+                f'cargo_in() {{ (cd "$1" && {cargo}); }}',
+                f'(cd "$JUDGE_DIR/pr" && {before})',
+                'status=0; build "$JUDGE_DIR/pr" "$JUDGE_DIR/pr-twinx" || status=$?',
+                'exit "$status"'])
+            run = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                 env={**os.environ, "JUDGE_DIR": str(judge_dir), "OUTSIDE": str(outside)})
+            binary = judge_dir / "pr-twinx"
+            copied = binary.read_text() if binary.exists() else None
+            left = sorted(str(p.relative_to(outside)) for p in outside.rglob("*") if p.is_file())
+            return run.returncode, run.stderr, copied, left
+
+    def test_a_built_binary_is_copied(self):
+        status, _, copied, left = self.build(cargo="mkdir -p target/fast && echo built > target/fast/twinx")
+        self.assertEqual((status, copied, left), (0, "built\n", ["fast/twinx", "twinx"]))
+
+    def test_no_binary_copies_nothing(self):
+        status, _, copied, _ = self.build()
+        self.assertEqual((status, copied), (0, None))
+
+    def test_a_linked_binary_is_refused(self):
+        status, err, copied, _ = self.build(cargo='mkdir -p target/fast && ln -s "$OUTSIDE/twinx" target/fast/twinx')
+        self.assertEqual((status, copied), (1, None))
+        self.assertIn("pr/target/fast/twinx is a symbolic link", err)
+
+    def test_a_linked_directory_on_the_way_is_refused(self):
+        for cargo, link in (('mkdir target && ln -s "$OUTSIDE" target/fast', "pr/target/fast"),
+                            ('ln -s "$OUTSIDE" target', "pr/target")):
+            with self.subTest(cargo=cargo):
+                status, err, copied, _ = self.build(cargo=cargo)
+                self.assertEqual((status, copied), (1, None))
+                self.assertIn(f"{link} is a symbolic link", err)
+
+    def test_a_linked_target_in_the_tree_is_refused_before_the_removal(self):
+        # rm -f through target -> the runner's directory would remove its fast/twinx.
+        status, err, copied, left = self.build(before='ln -s "$OUTSIDE" target', cargo="exit 3")
+        self.assertEqual((status, copied, left), (1, None, ["fast/twinx", "twinx"]))
+        self.assertIn("pr/target is a symbolic link", err)
+
+    def test_manifests_never_read_through_a_link(self):
+        # A link's target is never hashed on the runner; a regular file is.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tree, outside = tmp / "pr", tmp / "runner"
+            (tree / "vendor/own").mkdir(parents=True)
+            (outside / "crate").mkdir(parents=True)
+            (outside / "secret").write_text("secret\n")
+            (outside / "crate/Cargo.toml").write_text("secret\n")
+            (tree / "Cargo.toml").write_text("[package]\n")
+            (tree / "Cargo.lock").symlink_to(outside / "secret")
+            (tree / "vendor/own/Cargo.toml").write_text("[package]\n")
+            (tree / "vendor/linked").symlink_to(outside / "crate")
+            script = self.function("manifests") + 'manifests "$1"'
+            run = subprocess.run(["bash", "-c", script, "bash", str(tree)], capture_output=True, text=True)
+            lines = run.stdout.splitlines()
+            self.assertIn("link Cargo.lock", lines)
+            self.assertIn("link vendor/linked/Cargo.toml", lines)
+            self.assertEqual(len([line for line in lines if line.endswith("  Cargo.toml")]), 1)
+            self.assertEqual(len([line for line in lines if line.endswith("  vendor/own/Cargo.toml")]), 1)
+            self.assertEqual(len(lines), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
