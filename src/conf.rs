@@ -1091,6 +1091,8 @@ pub struct Level {
     /// postpone_gzipping in bytes, 0 by default.
     pub postpone_gzipping: usize,
     pub gzip_no_buffer: bool,
+    /// gzip_buffers' number and size; (0, 0) is nginx's default, 32 4k.
+    pub gzip_buffers: (usize, usize),
     /// 0 is nginx's default, 1.
     pub gzip_comp_level: u32,
     /// log2 of gzip_window and gzip_hash's memory level; 0 is nginx's default, 15 and 8.
@@ -3925,12 +3927,14 @@ impl Builder<'_> {
                     if d.name == "gzip_window" { level.gzip_window = bits } else { level.gzip_hash = bits - 8 }
                 }
                 "postpone_gzipping" => level.postpone_gzipping = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                // Only checked: the number and size of the buffers nginx compresses or
-                // decompresses into; twinx's streams make the same bytes whatever they are, and
+                // gunzip_buffers is only checked: the number and size of the buffers nginx
+                // decompresses into; twinx's stream makes the same bytes whatever they are, and
                 // only how the body is cut into chunks may differ.
                 "gzip_buffers" | "gunzip_buffers" => {
-                    let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
-                    if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
+                    let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0);
+                    let (Some(n), Ok(s)) = (n, size(&d.args[1])) else { return Err(invalid()) };
+                    if s == 0 { return Err(invalid()) }
+                    if d.name == "gzip_buffers" { level.gzip_buffers = (n.min(usize::MAX as u64) as usize, s as usize); }
                 }
                 "gzip_no_buffer" => level.gzip_no_buffer = flag(d).map_err(at)?,
                 // A connection closed for a timeout or `return 444` is reset, not closed with a FIN.

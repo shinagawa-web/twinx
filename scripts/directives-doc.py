@@ -82,9 +82,6 @@ NOOPS = [
      "only chooses nginx's connection processing method; twinx has its own, and the answers are the same."
      " twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`,"
      " `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`."),
-    ("gzip_buffers",
-     "only sizes the buffers nginx compresses a response into; twinx compresses in its own, and the body"
-     " after decoding is the same. twinx checks the values as nginx does."),
     ("ssl_dhparam",
      "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are"
      " the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable"

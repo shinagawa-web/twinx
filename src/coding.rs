@@ -13,8 +13,10 @@ enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate:
 // postpone and waiting are postpone_gzipping: input is kept in waiting, not deflated, until more
 // than postpone bytes came, a flush or the end (nginx's ngx_http_gzip_filter_buffer); from is how
 // much of it deflate took once it started. no_buffer is gzip_no_buffer: once deflate took all the
-// input it has, what it wrote goes on without waiting for a full buffer.
-struct Gzip { deflate: Deflate, crc: Crc, held: bool, filled: bool, postpone: usize, waiting: Option<Vec<u8>>, from: usize, no_buffer: bool }
+// input it has, what it wrote goes on without waiting for a full buffer. size and number are
+// gzip_buffers: what is written goes on in whole buffers of size bytes, and deflate stops once
+// number of them are full, as nginx's ngx_http_gzip_filter_get_buf, until they are written.
+struct Gzip { deflate: Deflate, crc: Crc, held: bool, filled: bool, postpone: usize, waiting: Option<Vec<u8>>, from: usize, no_buffer: bool, size: usize, number: usize }
 
 impl std::fmt::Debug for Gzip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,17 +55,20 @@ impl Deflate {
         self.0.total_out as u64
     }
 
-    fn compress(&mut self, data: &[u8], out: &mut Vec<u8>, flush: i32) -> Result<i32, String> {
+    /// Writes into out up to its capacity or top, whichever is less; true with the status if
+    /// that left no room.
+    fn compress(&mut self, data: &[u8], out: &mut Vec<u8>, flush: i32, top: usize) -> Result<(i32, bool), String> {
         let len = out.len();
-        out.resize(out.capacity(), 0);
+        out.resize(out.capacity().min(top).max(len), 0);
         let (stream, room) = (&mut *self.0, out.len() - len);
         (stream.next_in, stream.avail_in) = (data.as_ptr().cast_mut(), data.len().min(u32::MAX as usize) as u32);
         (stream.next_out, stream.avail_out) = (out[len..].as_mut_ptr(), room.min(u32::MAX as usize) as u32);
         let rc = unsafe { libz_sys::deflate(stream, flush) };
+        let full = stream.avail_out == 0;
         out.truncate(len + room - stream.avail_out as usize);
         (stream.next_in, stream.avail_in, stream.next_out, stream.avail_out) = (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
         match rc {
-            libz_sys::Z_OK | libz_sys::Z_STREAM_END | libz_sys::Z_BUF_ERROR => Ok(rc),
+            libz_sys::Z_OK | libz_sys::Z_STREAM_END | libz_sys::Z_BUF_ERROR => Ok((rc, full)),
             _ => Err(format!("deflate() failed: {flush}, {rc}")),
         }
     }
@@ -93,13 +98,15 @@ impl Coder {
             while (length as i64) < (1i64 << (window - 1)) - 262 { (window, memory) = (window - 1, memory.saturating_sub(1)); }
         }
         let out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 3];
-        Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Deflate::new(level as i32, window, memory.max(1)), crc: Crc::new(), held: true, filled: false, postpone: 0, waiting: None, from: 0, no_buffer: false }), out) }
+        Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Deflate::new(level as i32, window, memory.max(1)), crc: Crc::new(), held: true, filled: false, postpone: 0, waiting: None, from: 0, no_buffer: false, size: BUFFER, number: ALL / BUFFER }), out) }
     }
 
-    /// With postpone_gzipping and gzip_no_buffer.
-    pub fn shaped(mut self, (postpone, no_buffer): (usize, bool)) -> Coder {
+    /// With postpone_gzipping, gzip_no_buffer and gzip_buffers' number and size; a number or
+    /// size of 0 is nginx's default, 32 4k.
+    pub fn shaped(mut self, (postpone, no_buffer, (number, size)): (usize, bool, (usize, usize))) -> Coder {
         if let Coding::Gzip(gzip) = &mut self.coding {
             (gzip.postpone, gzip.no_buffer) = (postpone, no_buffer);
+            if number > 0 && size > 0 { (gzip.number, gzip.size) = (number, size); }
             if postpone > 0 { gzip.waiting = Some(Vec::new()); }
         }
         self
@@ -135,12 +142,12 @@ impl Coder {
                     }
                 }
                 if !gzip.started(&mut self.out)? {
-                    self.ready = self.out.len() / BUFFER * BUFFER;
+                    self.ready = self.out.len() / gzip.size * gzip.size;
                     return Ok(false)
                 }
                 let sync = if flush && (gzip.held || !data.is_empty()) { SYNC } else { NO_FLUSH };
                 let all = gzip.code(&mut self.out, data, &mut self.taken, sync)?;
-                self.ready = if all && (flush || gzip.no_buffer) { self.out.len() } else { self.out.len() / BUFFER * BUFFER };
+                self.ready = if all && (flush || gzip.no_buffer) { self.out.len() } else { self.out.len() / gzip.size * gzip.size };
                 all
             }
             Coding::Gunzip(gunzip) => {
@@ -207,17 +214,18 @@ impl Gzip {
 
     fn code(&mut self, out: &mut Vec<u8>, data: &[u8], taken: &mut usize, flush: i32) -> Result<bool, String> {
         let end = flush == FINISH;
+        let top = if end { usize::MAX } else { self.number.saturating_mul(self.size) };
         loop {
-            if out.len() >= ALL && !end { return Ok(false) }
+            if out.len() >= top { return Ok(false) }
             grow(out);
             let before = self.deflate.total_in();
-            let status = self.deflate.compress(&data[*taken..], out, flush)?;
+            let (status, full) = self.deflate.compress(&data[*taken..], out, flush, top)?;
             let used = (self.deflate.total_in() - before) as usize;
             self.crc.update(&data[*taken..*taken + used]);
             *taken += used;
             self.held |= used > 0;
             // After a write that left no room, it is not told whether the flush was done.
-            let filled = std::mem::replace(&mut self.filled, out.len() == out.capacity());
+            let filled = std::mem::replace(&mut self.filled, full);
             let all = !self.filled && *taken == data.len() && (!filled || flush == NO_FLUSH);
             if all && flush == SYNC { self.held = false; }
             if status == libz_sys::Z_STREAM_END || all && !end { return Ok(true) }
@@ -399,6 +407,36 @@ mod tests {
         assert!(coded(&mut coder, &text(90), false).unwrap().is_empty());
         assert_eq!(coder.code(&text(90), false, true), Ok(true));
         assert_eq!(so_far(coder.ready()), [text(90), text(90)].concat());
+    }
+
+    #[test]
+    fn gzip_buffers_cut_what_goes_on() {
+        let data = noise(400_000);
+        for (number, size) in [(0, 0), (32, 4096), (1, 65536), (2, 4096), (3, 5000), (4, 1024)] {
+            let (one, whole) = if number == 0 { (BUFFER, ALL) } else { (size, number * size) };
+            for piece in [1000, 400_000] {
+                let (mut coder, mut all) = (Coder::gzip(None).shaped((0, false, (number, size))), Vec::new());
+                for part in data.chunks(piece) {
+                    // What is written goes on in whole buffers, at most number of them at a time;
+                    // the whole input at once fills all of them.
+                    let parts = coded(&mut coder, part, false).unwrap();
+                    if piece == data.len() { assert_eq!(parts[0].len(), whole, "{number} {size}"); }
+                    for part in parts {
+                        assert!(part.len() % one == 0 && part.len() <= whole, "{number} {size} {piece} {}", part.len());
+                        all.extend(part);
+                    }
+                }
+                assert!(all.len() > 300_000, "{number} {size} {piece}");
+                all.extend(ended(&mut coder));
+                let mut got = Vec::new();
+                flate2::read::GzDecoder::new(&all[..]).read_to_end(&mut got).unwrap();
+                assert!(got == data, "{number} {size} {piece}");
+            }
+        }
+        let mut coder = Coder::gzip(None).shaped((0, false, (1, 65536)));
+        assert_eq!(coded(&mut coder, &noise(30000), false).unwrap(), Vec::<Vec<u8>>::new());
+        let parts = coded(&mut coder, &noise(1000), true).unwrap();
+        assert!(parts.len() == 1 && parts[0].len() > 30000 && parts[0].len() < 65536);
     }
 
     #[test]
