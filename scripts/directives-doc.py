@@ -82,9 +82,6 @@ NOOPS = [
      "only chooses nginx's connection processing method; twinx has its own, and the answers are the same."
      " twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`,"
      " `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`."),
-    ("gzip_buffers",
-     "only sizes the buffers nginx compresses a response into; twinx compresses in its own, and the body"
-     " after decoding is the same. twinx checks the values as nginx does."),
     ("reset_timedout_connection",
      "only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx"
      " checks the value as nginx does."),
