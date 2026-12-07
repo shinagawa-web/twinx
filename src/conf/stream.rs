@@ -130,7 +130,7 @@ pub(super) fn stream_unimplemented(at: &str, what: String) -> Result<(), String>
 }
 
 pub(super) fn stream_reads(d: &Directive, ctx: u16) -> bool {
-    DIRECTIVES.iter().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
+    directives().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
 
 pub(super) fn stream_peer(args: &[String]) -> Result<Result<(crate::stream_proxy::Peer, Resolving), String>, String> {
