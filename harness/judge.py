@@ -111,13 +111,37 @@ def capped(items, limit):
     return items[:limit] + [f"… and {len(items) - limit} more"]
 
 
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def visible(char):
+    """char, or an escape for it when it is not printable: a control or format character,
+    a line or paragraph separator or any other that could start a new line or hide text."""
+    if char.isprintable():
+        return char
+    if char == "\t":
+        return " "
+    return f"\\x{ord(char):02x}" if ord(char) < 0x100 else f"\\u{ord(char):04x}"
+
+
 def build_errors(path):
-    """The first compiler error lines judge.sh saved from a failed build, bounded."""
+    """The first compiler error lines judge.sh saved from a failed build, bounded.
+
+    The pull request controls this text (a build script's stderr, compile_error!), so a
+    line is only what ends in "\n", as awk read it, and every character that is not
+    printable is escaped: no line can end the code block it is shown in (#1121).
+    """
     if not path or not Path(path).is_file():
         return []
-    text = Path(path).read_text(errors="replace")
-    lines = [line.rstrip()[:MAX_BUILD_ERROR_WIDTH] for line in text.splitlines() if line.strip()]
-    return lines[:MAX_BUILD_ERROR_LINES]
+    text = Path(path).read_bytes().decode(errors="replace")
+    lines = ("".join(map(visible, ANSI_ESCAPE.sub("", line))).rstrip() for line in text.split("\n"))
+    return [line[:MAX_BUILD_ERROR_WIDTH] for line in lines if line.strip()][:MAX_BUILD_ERROR_LINES]
+
+
+def fence(lines):
+    """A code fence longer than every run of backticks in lines, so that none closes it."""
+    longest = max((len(run) for line in lines for run in re.findall(r"`+", line)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 def stage_files():
@@ -210,9 +234,10 @@ def markdown(verdict):
     if verdict["problems"]:
         lines += ["Problems:", ""] + [f"- {p}" for p in verdict["problems"]] + [""]
     if verdict.get("build_errors"):
-        # Four backticks, so that no line of the compiler's closes the block.
-        lines += [f"The compiler's first errors (at most {MAX_BUILD_ERROR_LINES} lines):", "", "````",
-                  *verdict["build_errors"], "````", ""]
+        # A fence no line of the compiler's can close (fence); build_errors left each line one line.
+        mark = fence(verdict["build_errors"])
+        lines += [f"The compiler's first errors (at most {MAX_BUILD_ERROR_LINES} lines):", "", mark,
+                  *verdict["build_errors"], mark, ""]
     role = f"- Role: {verdict['role'] or 'unknown'}" + (f", target `{verdict['target']}`" if verdict["target"] else "")
     if verdict.get("docs_only"):
         lines += [role, *pr_extra_lines(verdict),

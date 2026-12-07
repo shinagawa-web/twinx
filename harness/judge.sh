@@ -129,14 +129,17 @@ build() {
   local tree=$1 binary=$2
   rm -f "$binary" "$tree/target/$TWINX_PROFILE/twinx" "$JUDGE_DIR/build.log"
   fetch "$tree" || return 1
-  cargo_in "$tree" none build --profile "$TWINX_PROFILE" --offline 2>&1 | tee "$JUDGE_DIR/build.log" || return 1
+  cargo_in "$tree" none build --profile "$TWINX_PROFILE" --offline --color never 2>&1 |
+    tee "$JUDGE_DIR/build.log" || return 1
   [ ! -f "$tree/target/$TWINX_PROFILE/twinx" ] || cp "$tree/target/$TWINX_PROFILE/twinx" "$binary"
 }
 
 # The first error lines of the build log at $1, for the comment (#1120): each "error...:"
-# line and the "-->" location after it, at most 20 lines of at most 300 characters.
+# line and the "-->" location after it, at most 20 lines of at most 300 characters. Colour
+# codes are dropped, should any be there despite --color never; judge.py escapes the rest.
 build_errors() {
-  awk '/^error(\[E[0-9]+\])?:/ { print; err = 1; next }
+  awk '{ gsub(/\033\[[0-9;]*m/, "") }
+       /^error(\[E[0-9]+\])?:/ { print; err = 1; next }
        /^[a-z]+(\[[A-Za-z0-9_-]+\])?:/ { err = 0 }
        err && /^ *--> / { print; err = 0 }' "$1" 2>/dev/null | cut -c1-300 | head -n 20 || true
 }
