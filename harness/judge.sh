@@ -137,8 +137,7 @@ deps() {
 }
 
 reference() {
-  python3 "$HARNESS/run_tests.py" --nginx \
-    --stage "$(git show HEAD:status/stage.txt)" --out "$OUT/reference.json"
+  python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
 }
 
 merge_pr() {
@@ -215,13 +214,12 @@ pr() {
     :
   elif [ ! -f "$OUT/reference.json" ]; then
     reference=measured
-    start_job reference python3 "$HARNESS/run_tests.py" --nginx \
-      --stage "$(git show "$BASE:status/stage.txt")" --out "$OUT/reference.json"
+    start_job reference python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
   elif [ -n "${NGINX_TESTS_EXTRA:-}" ]; then
     reference=extra
     mv "$OUT/reference.json" "$OUT/reference-main.json"
     start_job reference python3 "$HARNESS/run_tests.py" --nginx \
-      --stage "$(git show "$BASE:status/stage.txt")" --over "$OUT/reference-main.json" --out "$OUT/reference.json"
+      --over "$OUT/reference-main.json" --out "$OUT/reference.json"
   fi
   start_pulls twinx
 

@@ -40,7 +40,14 @@ def extra_files():
     directory = os.environ.get("NGINX_TESTS_EXTRA")
     if not directory:
         return []
-    return sorted((p for p in Path(directory).glob("*.t") if p.is_file()), key=lambda p: p.name)
+    found = {}
+    for path in [*Path(directory).glob("*.t"), *Path(directory).glob("pending/*.t")]:
+        if not path.is_file():
+            continue
+        if path.name in found:
+            raise ValueError(f"{path.name} is both in extra/ and in extra/pending/")
+        found[path.name] = path
+    return [found[name] for name in sorted(found)]
 
 
 def base_image(target):
@@ -72,8 +79,10 @@ def build_image(target):
     if not files:
         return build_base_image(target)
     base = build_base_image(target)
-    dockerfile = f"FROM {base}\nCOPY {' '.join(p.name for p in files)} /nginx-tests/\n"
-    subprocess.run(["docker", "build", "-q", "--network", "none", "-t", tag, "-f", "-", str(files[0].parent)],
+    directory = Path(os.environ["NGINX_TESTS_EXTRA"])
+    sources = " ".join(p.relative_to(directory).as_posix() for p in files)
+    dockerfile = f"FROM {base}\nCOPY {sources} /nginx-tests/\n"
+    subprocess.run(["docker", "build", "-q", "--network", "none", "-t", tag, "-f", "-", str(directory)],
                    input=dockerfile.encode(), check=True, stdout=subprocess.DEVNULL)
     return tag
 
@@ -135,6 +144,9 @@ def stage_lists(harness=HARNESS):
 
 def states(harness=HARNESS):
     data = tomllib.loads((Path(harness) / "tests.toml").read_text())
+    unknown = sorted(set(data) - {"judged", "pending", "out"})
+    if unknown:
+        raise ValueError(f"tests.toml: unknown keys {unknown}")
     found = {}
 
     def place(name, state):
@@ -184,7 +196,7 @@ def pr_staged_files(stages_text, stage, extra_dir):
     if not isinstance(listed, list):
         listed = []
     listed = listed + stage_markers(extra_dir).get(stage, [])
-    mains = set(main_stage_files(stage))
+    mains = {f for n, names in stage_lists().items() if n <= stage for f in names}
     files = []
     for name in listed:
         if (isinstance(name, str) and EXTRA_NAME.fullmatch(name) and name not in mains
@@ -194,39 +206,27 @@ def pr_staged_files(stages_text, stage, extra_dir):
 
 
 def staged_extra():
-    path, directory = os.environ.get("NGINX_TESTS_EXTRA_STAGED"), os.environ.get("NGINX_TESTS_EXTRA")
-    if not path or not directory:
-        return None, []
+    path = os.environ.get("NGINX_TESTS_EXTRA_STAGED")
+    if not path or not os.environ.get("NGINX_TESTS_EXTRA"):
+        return []
     try:
-        found = json.loads(Path(path).read_text())
-        stage, names = found["stage"], found["files"]
+        names = json.loads(Path(path).read_text())["files"]
     except (OSError, ValueError, KeyError, TypeError):
-        return None, []
-    if not isinstance(stage, int) or not isinstance(names, list):
-        return None, []
-    return stage, [n for n in names if isinstance(n, str) and EXTRA_NAME.fullmatch(n)
-                   and (Path(directory) / n).is_file()]
+        return []
+    if not isinstance(names, list):
+        return []
+    present = {p.name for p in extra_files()}
+    return [n for n in names if isinstance(n, str) and EXTRA_NAME.fullmatch(n) and n in present]
 
 
-def main_stage_files(stage):
-    lists = stage_lists()
-    files = []
-    for n in range(1, stage + 1):
-        files += lists.get(n, [])
-    return files
+def run_files(harness=HARNESS):
+    files = sorted(name for name, state in states(harness).items() if state in ("judged", "pending"))
+    return files + [f for f in staged_extra() if f not in files]
 
 
-def stage_files(stage):
-    files = main_stage_files(stage)
-    open_stage, added = staged_extra()
-    if open_stage is not None and open_stage <= stage:
-        files += [f for f in added if f not in files]
-    return files
-
-
-def extra_rerun(stage):
+def extra_rerun(harness=HARNESS):
     names = {p.name for p in extra_files()}
-    return [f for f in stage_files(stage) if f in names]
+    return [f for f in run_files(harness) if f in names]
 
 
 def merge_results(base, fresh, replaced):
@@ -302,7 +302,7 @@ def merge_shards(parts):
         missing, extra = sorted(set(split) - set(files)), sorted(set(files) - set(split))
         raise ValueError(f"the shards do not cover the files split: missing {missing}, not split {extra}")
     first = shards[1]["part"]["summary"]
-    summary = {key: first.get(key) for key in ("target", "image", "stage")}
+    summary = {key: first.get(key) for key in ("target", "image")}
     summary.update({
         "finished_at": max(s["part"]["summary"].get("finished_at", "") for s in shards.values()),
         "seconds": max(s["part"]["summary"].get("seconds", 0) for s in shards.values()),
@@ -390,14 +390,14 @@ def main():
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--twinx", help="the twinx binary to test")
     target.add_argument("--nginx", action="store_true", help="test the reference nginx instead")
-    parser.add_argument("files", nargs="*", help="test files (default: every file up to the current stage)")
-    parser.add_argument("--stage", type=int, help="the stage whose files to run (default: status/stage.txt)")
+    parser.add_argument("files", nargs="*", help="test files (default: the judged and pending files of tests.toml "
+                        "and extra/, never the out ones)")
     parser.add_argument("--out", help="write the results as JSON to this file")
     parser.add_argument("--reference", help="results for nginx to compare with (from --nginx --out)")
     parser.add_argument("--durations", help="earlier results (from --out) whose seconds decide the order files start in")
     parser.add_argument("--check-configs", action="store_true",
                         help="run twinx check on each configuration a test starts twinx with (twinx only)")
-    parser.add_argument("--over", help="with --nginx: run only the files of $NGINX_TESTS_EXTRA in the stage, "
+    parser.add_argument("--over", help="with --nginx: run only the files of $NGINX_TESTS_EXTRA that run, "
                         "and write these results (from --out) with theirs laid over them to --out")
     parser.add_argument("--shard", help="I/N: run only the I-th of N parts of the files (shard_files), "
                         "split by the seconds in --durations")
@@ -419,12 +419,11 @@ def main():
     if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
         print("harness: cannot reach the Docker daemon", file=sys.stderr)
         return 2
-    stage = args.stage or int((REPO / "status" / "stage.txt").read_text().strip())
-    known = stage_files(stage)
-    files = extra_rerun(stage) if args.over else args.files or known
+    known = run_files()
+    files = extra_rerun() if args.over else args.files or known
     unknown = [f for f in files if f not in known]
     if unknown:
-        print(f"harness: not in stages 1-{stage}: {unknown}", file=sys.stderr)
+        print(f"harness: neither judged nor pending: {unknown}", file=sys.stderr)
         return 2
     split = None
     if shard:
@@ -462,7 +461,6 @@ def main():
     summary = {
         "target": "nginx" if binary is None else "twinx",
         "image": tag,
-        "stage": stage,
         "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "seconds": round(time.monotonic() - started, 1),
         "files": len(results),
