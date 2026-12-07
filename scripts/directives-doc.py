@@ -51,9 +51,6 @@ NOOPS = [
     ("ssl_conf_command Options KTLS",
      "only lets OpenSSL hand TLS to the kernel; twinx keeps TLS in its own process, and the answers are the"
      " same."),
-    ("ssl_session_cache builtin:",
-     "the size is not kept: twinx's builtin cache always holds 20480 sessions, so it differs only past"
-     " the size given. Sessions are resumed as with nginx. twinx checks the size as nginx does."),
     ("ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1",
      "twinx has only TLS 1.2 and TLS 1.3. nginx's OpenSSL keeps the older protocols off at its default"
      " security level, so a TLS 1.0 client gets no answer from either."),
@@ -117,10 +114,6 @@ NOOPS = [
      " level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be"
      " left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3"
      " suites alone."),
-    ("uninitialized_variable_warn",
-     "only decides whether nginx warns in its error log of a variable used before it is set; twinx never"
-     " writes that warning, as nginx with `off`, and the response is the same. twinx checks the value as"
-     " nginx does."),
     ("http2_max_field_size` / `http2_max_header_size` / `http2_max_requests",
      "obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for"
      " `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the"
@@ -136,8 +129,8 @@ VALIDATED = [
     ("aio",
      "only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the"
      " value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines"
-     " or `default`. nginx also takes a pool name with variables (`threads=$pool`), which twinx still"
-     " refuses (#1017)."),
+     " or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and"
+     " whose pool nginx looks up at run time."),
     ("aio_write",
      "only makes nginx write temporary files in a thread pool; no answer changes. twinx checks the value"
      " as nginx does."),

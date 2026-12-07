@@ -377,6 +377,8 @@ files = [
   "twinx_upstream_cut_off.t",
   # workers bound to the CPUs of worker_cpu_affinity (#1017)
   "twinx_worker_cpu_affinity.t",
+  # uninitialized_variable_warn warns of a "set" variable read unset (#1017)
+  "twinx_uninitialized_variable_warn.t",
 ]
 
 # The nginx-tests files no stage lists (#1018): nginx skips each of them whole
