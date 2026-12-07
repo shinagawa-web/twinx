@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(155);
+	->has_daemon('openssl')->plan(156);
 
 ###############################################################################
 
@@ -122,6 +122,9 @@ my @http = (
 	'types_hash_max_size 0' => 'types_hash_max_size 0;',
 	'types_hash_max_size not a number' => 'types_hash_max_size x;',
 	'proxy_headers_hash_max_size 0' => 'proxy_headers_hash_max_size 0;',
+	'proxy_headers_hash_max_size 0 in a later server, without proxy_set_header in http'
+		=> 'server { listen 127.0.0.1:8080; }'
+		. ' server { listen 127.0.0.1:8080; proxy_headers_hash_max_size 0; }',
 	'proxy_headers_hash_max_size not a number' => 'proxy_headers_hash_max_size x;',
 	'proxy_headers_hash_bucket_size 0' => 'proxy_headers_hash_bucket_size 0;',
 	'proxy_headers_hash_bucket_size not a size' => 'proxy_headers_hash_bucket_size x;',

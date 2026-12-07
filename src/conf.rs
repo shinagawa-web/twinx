@@ -4764,7 +4764,7 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
     #[derive(Clone, Copy)]
     struct Sizes { types: (u64, u64), referer: (u64, u64), proxy: (u64, u64) }
     type Headers<'a> = (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>);
-    struct Http<'a> { types: Option<Vec<&'a str>>, headers: Headers<'a>, built: [bool; 3], cache_built: bool }
+    struct Http<'a> { types: Option<Vec<&'a str>>, headers: Headers<'a>, set_given: bool, built: [bool; 3], cache_built: bool }
     fn own<'a>(block: &'a [Directive], name: &str) -> Option<Vec<&'a str>> {
         let found: Vec<&Directive> = block.iter().filter(|d| d.name == name).collect();
         (!found.is_empty()).then(|| found.iter().flat_map(|d| d.args.first()).map(String::as_str).collect())
@@ -4842,16 +4842,19 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
         }
         // With proxy_cache on, nginx builds a second set headers hash, which goes along with the
         // first: a level that takes the set headers of the level around takes it too, built or
-        // not, and the first server that takes those of the http block gives it back to it.
+        // not, and the first server that takes those of the http block gives it back to it. A
+        // server takes them only when the http block has proxy_set_header of its own: without,
+        // nginx leaves the http block's unset while the server's become none, which differ, so
+        // each server builds its own.
         let cache = cache_on(block).unwrap_or(around_cache.0);
         let (mut cache_built, mut give_back) = (around_cache.1, false);
         if let Some(given) = given {
             headers.2 = given;
             out.extend(proxy_hash(&set(&headers.2, &PROXY_SET_HEADERS))?);
             cache_built = false;
-        } else if server.is_some() && !http.built[2] {
+        } else if server.is_some() && !(http.set_given && http.built[2]) {
             out.extend(proxy_hash(&set(&headers.2, &PROXY_SET_HEADERS))?);
-            (cache_built, give_back) = (false, true);
+            (cache_built, give_back) = (false, http.set_given);
         } else if server.is_some() {
             cache_built = http.cache_built;
         }
@@ -4880,8 +4883,9 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
     }
     let default = 64u64.div_ceil(cacheline()) * cacheline();
     let sizes = sizes_of(block, Sizes { types: (1024, default), referer: (2048, default), proxy: (512, default) })?;
-    let headers: Headers = (own(block, "proxy_hide_header").unwrap_or_default(), own(block, "proxy_pass_header").unwrap_or_default(), own(block, "proxy_set_header").unwrap_or_default());
-    let mut http = Http { types: types(block), headers: headers.clone(), built: [false; 3], cache_built: false };
+    let set_given = own(block, "proxy_set_header");
+    let headers: Headers = (own(block, "proxy_hide_header").unwrap_or_default(), own(block, "proxy_pass_header").unwrap_or_default(), set_given.clone().unwrap_or_default());
+    let mut http = Http { types: types(block), headers: headers.clone(), set_given: set_given.is_some(), built: [false; 3], cache_built: false };
     let cache = cache_on(block).unwrap_or(false);
     let mut out = Vec::new();
     for d in block.iter().filter(|d| d.name == "server") {
@@ -8057,9 +8061,21 @@ mod tests {
         // shared by the levels that take the set headers of the level around.
         let warned = |text: &str| build_text(&format!("http {{ proxy_cache_path c keys_zone=Z:1m; {text} }}")).unwrap().warnings.len();
         assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { }"), 3);
-        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { } server { }"), 3);
-        assert_eq!(warned("proxy_headers_hash_max_size 1; server { proxy_cache Z; } server { proxy_cache Z; }"), 3);
-        assert_eq!(warned("proxy_headers_hash_max_size 1; server { } server { proxy_cache Z; } server { proxy_cache Z; }"), 4);
+        // Without proxy_set_header in the http block, each server builds its own set headers
+        // hashes; only the hidden headers hash is shared.
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { } server { }"), 5);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; server { proxy_cache Z; } server { proxy_cache Z; }"), 5);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; server { } server { proxy_cache Z; } server { proxy_cache Z; }"), 6);
+        // With it, the servers share them: the first builds both, as its cache is on.
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; proxy_cache Z; server { } server { }"), 3);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; server { proxy_cache Z; } server { proxy_cache Z; }"), 3);
+        // The first gives back the set headers hash without the cache one, which each later server
+        // with the cache on then builds.
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; server { } server { proxy_cache Z; } server { proxy_cache Z; }"), 4);
+        // So a later server's sizes count unless the http block has proxy_set_header.
+        let second = "server { } server { proxy_headers_hash_max_size 0; }";
+        assert_eq!(build_text(&format!("http {{ {second} }}")).unwrap_err(), "could not build proxy_headers_hash, you should increase proxy_headers_hash_max_size: 0");
+        assert!(build_text(&format!("http {{ proxy_set_header X 1; {second} }}")).is_ok());
         assert_eq!(warned("server { location / { proxy_headers_hash_max_size 1; proxy_cache Z; } }"), 1);
         assert_eq!(warned("server { location / { proxy_headers_hash_max_size 1; proxy_cache off; } }"), 0);
         assert_eq!(warned("proxy_cache Z; server { location / { proxy_headers_hash_max_size 1; } }"), 0);
