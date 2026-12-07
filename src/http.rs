@@ -48,11 +48,12 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map_or(crate::conf::LISTEN_BACKLOG, |b| b.1);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
     let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or([None; 2], |b| b.1);
-    let get = |addr| open.iter().find(|o| o.1 == addr).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr)), |o| o.0.try_clone());
+    let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(Default::default, |o| o.1);
+    let get = |addr| open.iter().find(|o| o.1 == addr).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), sockopts(addr)), |o| o.0.try_clone());
     addrs.into_iter().map(|addr| get(addr).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
 }
 
-fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2]) -> std::io::Result<TcpListener> {
+fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], opts: crate::conf::SockOpts) -> std::io::Result<TcpListener> {
     if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
     socket.set_reuse_address(true)?;
@@ -61,7 +62,28 @@ fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Opt
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
     socket.bind(&addr.into())?;
     socket.listen(backlog)?;
+    sockopts(&socket, opts);
     Ok(socket.into())
+}
+
+/// Sets the options of `listen` on a listening socket as nginx's ngx_configure_listening_sockets
+/// does, after listen(); a failure there is only an alert in nginx, which goes on, and twinx goes on too.
+fn sockopts(socket: &socket2::Socket, opts: crate::conf::SockOpts) {
+    use std::os::fd::AsRawFd;
+    let set = |level: i32, name: i32, value: libc::c_int| {
+        // SAFETY: the option value is a c_int that lives through the call.
+        unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+    };
+    if let Some((on, [idle, intvl, cnt])) = opts.keepalive {
+        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, on.into());
+        if idle > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle as libc::c_int); }
+        if intvl > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, intvl as libc::c_int); }
+        if cnt > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, cnt as libc::c_int); }
+    }
+    if let Some(n) = opts.fastopen { set(libc::IPPROTO_TCP, libc::TCP_FASTOPEN, n); }
+    // nginx gives TCP_DEFER_ACCEPT 1 second: it cannot know how long a connection waited, and
+    // one may skip the deferred queue with syncookies.
+    if opts.deferred { set(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 1); }
 }
 
 static SHUTTING: AtomicBool = AtomicBool::new(false);
