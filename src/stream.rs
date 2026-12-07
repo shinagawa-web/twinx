@@ -16,11 +16,29 @@ pub enum Stream {
 }
 
 #[derive(Debug)]
-pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<tokio::sync::watch::Receiver<()>>> }
+pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<tokio::sync::watch::Receiver<()>>>, pub failed: Option<Failed> }
+
+/// How the connection behind a pipe failed, if it did: once the pipe is read to its end, reading it
+/// fails so, rather than ending as a whole answer would.
+pub type Failed = std::sync::Arc<std::sync::OnceLock<(Option<i32>, std::io::ErrorKind)>>;
 
 impl From<tokio::io::DuplexStream> for Pipe {
     fn from(end: tokio::io::DuplexStream) -> Pipe {
-        Pipe { end, reader: None }
+        Pipe { end, reader: None, failed: None }
+    }
+}
+
+impl Pipe {
+    fn poll_read(&mut self, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.end).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() == before && buf.remaining() > 0 => match self.failed.as_ref().and_then(|f| f.get()) {
+                Some((Some(code), _)) => Poll::Ready(Err(std::io::Error::from_raw_os_error(*code))),
+                Some((None, kind)) => Poll::Ready(Err((*kind).into())),
+                None => Poll::Ready(Ok(())),
+            },
+            read => read,
+        }
     }
 }
 
@@ -57,7 +75,7 @@ macro_rules! each {
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => Pin::new(&mut s.end).poll_read(cx, buf) };
+        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf) };
         // A TLS alert answering what was read would otherwise wait for the next write.
         let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) => false, Stream::Server(s) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }

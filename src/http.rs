@@ -2266,10 +2266,11 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             let (logs, req, url) = (Level { error_log: level.error_log.clone(), ..Level::default() }, r.clone(), url.clone());
             Box::new(move |said: &[u8]| log_at(&logs, &req, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", String::from_utf8_lossy(said).trim_end()), &url)) as Box<dyn Fn(&[u8])>
         });
-        tokio::task::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout.saturating_add(Duration::from_secs(1)), (home, stderr)));
+        let failed = crate::stream::Failed::default();
+        tokio::task::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout.saturating_add(Duration::from_secs(1)), (home, stderr), (failed.clone(), buffered)));
         let sizes = fastcgi_sizes(level, buffered);
         out.append(&mut body);
-        let rest = Rest { conn: Conn::new(Stream::Pipe(theirs.into()), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: Instant::now(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None };
+        let rest = Rest { conn: Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: Instant::now(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None };
         return Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, rest: Some(Box::new(rest)), unbuffered: !buffered, upstream_addr, fastcgi: true, ..Response::default() };
     }
     let short = length.filter(|n| *n > body.len());
@@ -2398,12 +2399,19 @@ fn fastcgi_sizes(level: &Level, buffered: bool) -> Result<Sizes, usize> {
 
 type FastcgiTail = (Option<(Arc<Upstream>, Addr, usize)>, Option<Box<dyn Fn(&[u8])>>);
 
-async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::DuplexStream, wait: Duration, (home, stderr): FastcgiTail) {
+/// Passes a FastCGI answer's stdout on after its head. When the connection fails before the answer
+/// is whole, the pipe is told so, and the answer is cut off as nginx cuts it: a failed read always,
+/// and the end of the connection only for a buffered answer with fastcgi_keep_conn, the one case
+/// where nginx's event pipe still waits for a record then. Otherwise the end of the connection, or
+/// for a buffered answer without fastcgi_keep_conn its empty stdout record, ends the answer.
+async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::DuplexStream, wait: Duration, (home, stderr): FastcgiTail, (failed, buffered): (crate::stream::Failed, bool)) {
     let mut chunk = vec![0; 16384];
     loop {
         while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
             if kind == crate::fastcgi::STDERR { if let Some(log) = &stderr { log(&buf[content.clone()]) } }
+            let closed = content.is_empty();
             if kind == crate::fastcgi::STDOUT && tokio::io::AsyncWriteExt::write_all(&mut to, &buf[content]).await.is_err() { return }
+            if kind == crate::fastcgi::STDOUT && closed && buffered && home.is_none() { return }
             buf.drain(..total);
             if kind == crate::fastcgi::END_REQUEST {
                 // The whole answer was taken: with fastcgi_keep_conn the connection serves the next request.
@@ -2411,10 +2419,14 @@ async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::Dup
                 return
             }
         }
-        match tokio::time::timeout(wait, from.stream.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&chunk[..n]),
-            _ => return,
-        }
+        let lost = match tokio::time::timeout(wait, from.stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => { buf.extend_from_slice(&chunk[..n]); continue }
+            Ok(Ok(_)) => (buffered && home.is_some()).then_some((None, std::io::ErrorKind::UnexpectedEof)),
+            Ok(Err(e)) => Some((e.raw_os_error(), e.kind())),
+            Err(_) => Some((None, std::io::ErrorKind::TimedOut)),
+        };
+        if let Some(lost) = lost { let _ = failed.set(lost); }
+        return
     }
 }
 
@@ -4531,7 +4543,8 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
     let (head, end, status) = loop {
         let end = loop {
             let buf = &answer[..answer.len().min(level.proxy_buffer_size)];
-            if !level.scgi && line_end(buf).is_some_and(|at| status_code(&buf[..at]).is_none()) { break None }
+            // SCGI and uwsgi answers without a status line are CGI-like, as in nginx; only a proxied one is HTTP/0.9.
+            if !(level.scgi || level.uwsgi) && line_end(buf).is_some_and(|at| status_code(&buf[..at]).is_none()) { break None }
             if let Some(end) = line_end(buf).and_then(|at| lines_end(buf, at)) { break Some(end); }
             if answer.len() >= level.proxy_buffer_size { return Err(invalid("upstream sent too big header")); }
             let room = (level.proxy_buffer_size - answer.len()).min(4096);
@@ -4561,7 +4574,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
         let mut head = crate::vars::text(&answer[..end]);
-        let cgi = level.scgi && status_code(&answer[..end]).is_none();
+        let cgi = (level.scgi || level.uwsgi) && status_code(&answer[..end]).is_none();
         if cgi { head = cgi_head(&head) }
         let first = head.split('\n').next().unwrap_or_default().trim_end_matches('\r');
         let status = status_code(head.as_bytes()).unwrap_or_default();
@@ -6410,6 +6423,67 @@ pub(crate) mod tests {
         let at = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         assert!(got.starts_with(b"HTTP/1.1 200 "), "{}", String::from_utf8_lossy(&got[..at]));
         assert!(got[at..] == body[..], "{} of {} bytes", got.len() - at, body.len());
+    }
+
+    #[test]
+    fn uwsgi_answers_without_a_status_line_are_cgi_like() {
+        let _busy = serving_on();
+        let (addr, _told) = listening(|_, mut s, _: &Arc<Mutex<()>>| {
+            let mut head = [0u8; 4];
+            s.read_exact(&mut head).unwrap();
+            let mut vars = vec![0; usize::from(u16::from_le_bytes([head[1], head[2]]))];
+            s.read_exact(&mut vars).unwrap();
+            s.write_all(b"Status: 404 Not Found\r\nX-A: 1\r\nContent-Type: text/x\r\n\r\nbody").unwrap();
+        });
+        let text = format!("events {{ }} http {{ server {{ location / {{ uwsgi_pass {addr}; }} }} }}");
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let got = exchanged(&config.servers[0], "/");
+        assert!(got.starts_with("HTTP/1.1 404 ") && got.contains("X-A: 1\r\n") && got.contains("Content-Type: text/x\r\n") && got.ends_with("\r\n\r\nbody"), "{got}");
+        assert!(!got.contains("Status:"), "{got}");
+    }
+
+    #[test]
+    fn fastcgi_answers_whose_connection_fails_are_cut_off_as_nginx_cuts_them() {
+        let _busy = serving_on();
+        let upstream = |resets: bool| listening(move |_, mut s, _: &Arc<Mutex<()>>| {
+            let (mut req, mut chunk) = (Vec::new(), [0u8; 1024]);
+            while !req.ends_with(&[1, 5, 0, 1, 0, 0, 0, 0]) {
+                let k = s.read(&mut chunk).unwrap();
+                if k == 0 { return }
+                req.extend_from_slice(&chunk[..k]);
+            }
+            let mut out = Vec::new();
+            crate::fastcgi::record(crate::fastcgi::STDOUT, b"Content-Type: text/plain\n\n", &mut out);
+            s.write_all(&out).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let mut out = Vec::new();
+            crate::fastcgi::record(crate::fastcgi::STDOUT, b"partial", &mut out);
+            s.write_all(&out).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            if resets { socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO)).unwrap(); }
+        });
+        let ((reset, _r), (closed, _c)) = (upstream(true), upstream(false));
+        // A failed read cuts every answer off; the end of the connection only a buffered one with fastcgi_keep_conn.
+        for (addr, directives, cut) in [
+            (reset, "", true), (reset, "fastcgi_buffering off;", true), (reset, "fastcgi_keep_conn on;", true), (reset, "fastcgi_keep_conn on; fastcgi_buffering off;", true),
+            (closed, "", false), (closed, "fastcgi_buffering off;", false), (closed, "fastcgi_keep_conn on;", true), (closed, "fastcgi_keep_conn on; fastcgi_buffering off;", false),
+        ] {
+            let text = format!("events {{ }} http {{ server {{ location / {{ fastcgi_pass {addr}; {directives} }} }} }}");
+            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let s = &config.servers[0];
+            let got = block_on(async {
+                let (mut stream, mut out) = pair().await;
+                let (_, r) = request("GET / HTTP/1.1\nHost: a\nConnection: close\n\n");
+                exchange(&mut stream, s, &r, Ok(()), location(s, &r.uri), "127.0.0.1:8080".parse().unwrap(), &[]).await;
+                drop(stream);
+                let mut got = Vec::new();
+                out.read_to_end(&mut got).await.unwrap();
+                String::from_utf8(got).unwrap()
+            });
+            assert!(got.starts_with("HTTP/1.1 200 ") && got.contains("Transfer-Encoding: chunked\r\n"), "{directives} {got}");
+            assert_eq!(!got.ends_with("\r\n0\r\n\r\n"), cut, "{addr} {directives} {got}");
+            if !cut { assert!(got.ends_with("\r\n\r\n7\r\npartial\r\n0\r\n\r\n"), "{directives} {got}") }
+        }
     }
 
     #[test]
