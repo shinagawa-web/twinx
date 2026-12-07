@@ -2191,7 +2191,7 @@ impl Builder<'_> {
                 // nginx reads the CRL only for a server that verifies clients.
                 let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone(), tls13: None };
                 if let Some((list, at)) = &l.ciphers {
-                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    crate::tls::server_ciphers(list, l.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
                 let extra = server_conf_commands("ssl_conf_command", &l.conf_commands, &mut options)?;
@@ -2417,7 +2417,7 @@ impl Builder<'_> {
                 let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
                 let trust: Vec<&Path> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
                 if let Some((list, at)) = &server.ciphers {
-                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    crate::tls::server_ciphers(list, server.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
                 let extra = server_conf_commands("ssl_conf_command", &server.conf_commands, &mut options)?;
@@ -3186,7 +3186,7 @@ impl Builder<'_> {
         // nginx reads the list only for a server that does TLS; what twinx does not carry out is
         // refused there, or only noted when checking.
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
-            match crate::tls::ciphers(list) {
+            match crate::tls::server_ciphers(list, l.ssl_protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") && crate::config::analyzing() => crate::config::note(at, e),
                 Err(e) if e.ends_with("is not implemented by twinx") => return Err(format!("{e} in {at}")),
                 _ => {}
@@ -7450,6 +7450,19 @@ mod tests {
         let c = build_text("http { ssl_session_ticket_key a; ssl_session_ticket_key b; server { } server { ssl_session_ticket_key c; } }").unwrap();
         let names = |i: usize| c.servers[i].level.ssl_session_ticket_key.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!((names(0), names(1)), (vec!["a".to_string(), "b".to_string()], vec!["c".to_string()]));
+    }
+
+    #[test]
+    fn ssl_ciphers_of_only_dhe_suites_are_refused_without_tls13() {
+        // rustls has no DHE suite: with TLS 1.3 off nothing is left, so the list is refused; with
+        // it on, as nginx always offers the TLS 1.3 suites, twinx offers those alone.
+        let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
+        let refused = |at: &str| format!("\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx in t.conf:{at}");
+        assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nserver {{ {tls}\nssl_ciphers DHE-RSA-AES128-GCM-SHA256; }} }}")).unwrap_err(), refused("3"));
+        assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nssl_ciphers kDHE;\nserver {{ {tls} }} }}")).unwrap_err(), refused("2"));
+        for text in [format!("http {{ ssl_ciphers DHE; server {{ {tls} }} }}"), format!("http {{ ssl_protocols TLSv1.2 TLSv1.3; ssl_ciphers DHE-RSA-AES128-GCM-SHA256; server {{ {tls} }} }}"), "http { ssl_protocols TLSv1.2; ssl_ciphers DHE; server { listen 127.0.0.1:8080; } }".to_string()] {
+            assert!(build_text(&text).is_ok(), "{text}");
+        }
     }
 
     #[test]
