@@ -47,6 +47,7 @@ pub struct AccessLog {
     pub format: Arc<Format>,
     pub condition: Option<Vec<Piece>>,
     pub gzip: Option<u32>,
+    pub buffer: Option<Arc<crate::log::Buffer>>,
 }
 
 #[derive(Debug, Clone)]
@@ -768,9 +769,10 @@ impl Session<'_> {
                 let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
                 line = gz.write_all(&line).and_then(|()| gz.finish()).unwrap_or_default();
             }
-            match &log.target {
-                Target::File(file) => drop(file.write_all(&line)),
-                Target::Path(path) => {
+            match (&log.target, &log.buffer) {
+                (Target::File(_), Some(buffer)) => buffer.write(&line),
+                (Target::File(file), None) => drop(file.write_all(&line)),
+                (Target::Path(path), _) => {
                     let path = std::path::PathBuf::from(String::from_utf8_lossy(&self.eval(path, &now)).into_owned());
                     drop(std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(&line)));
                 }

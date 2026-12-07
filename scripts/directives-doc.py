@@ -34,9 +34,6 @@ PARSER = {"include"}
 # harness/nginx-tests/extra/twinx_tuning.t, which show nginx and twinx give the
 # same response with it set: add a row there and an entry here together.
 NOOPS = [
-    ("access_log ... buffer=` / `flush=",
-     "twinx writes each line when its request ends, so lines appear earlier than with nginx, never later;"
-     " the response is the same."),
     ("postpone_output",
      "only decides how a response is split into writes; the bytes the client gets are the same."),
     ("output_buffers",
