@@ -1,7 +1,9 @@
 name: judge-caches
 
-# Builds main's dependencies and measures nginx on every push to main, and saves
-# both in the Actions cache under the keys judge.yml restores (harness/judge-keys.sh).
+# Builds main, with and without its unit tests, and measures nginx on every push to
+# main, and saves them in the Actions cache under the keys judge.yml restores
+# (harness/judge-keys.sh). The builds are saved under main's commit, every push, so that
+# a pull request builds incrementally on the newest main (#1097).
 # judge.yml cannot save them itself: runs on pull_request_target may only read the
 # cache ("Cache mode: read", "cache write denied: token has no writable scopes",
 # #727), and runs on a push to main may write it. A push whose keys are already
@@ -24,11 +26,16 @@ permissions:
   contents: read
 
 jobs:
+  # build: the whole target directory after cargo build (judge.yml's shards);
+  # unit: after cargo test --no-run as well (judge.yml's unit job).
   deps:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       TWINX_REPO: ${{ github.workspace }}
+    strategy:
+      matrix:
+        kind: [build, unit]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,26 +45,29 @@ jobs:
         id: keys
         run: harness/judge-keys.sh >> "$GITHUB_OUTPUT"
 
-      - name: Look for main's dependencies
+      - name: Look for main's build
         id: cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/deps
-          key: ${{ steps.keys.outputs.deps }}
+          key: ${{ steps.keys.outputs[matrix.kind] }}${{ github.sha }}
           lookup-only: true
 
-      - name: Build main's dependencies
+      # From scratch, not on an older cache: nothing stale piles up in what is saved.
+      - name: Build main
         if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          DEPS_TESTS: ${{ matrix.kind == 'unit' && '1' || '' }}
         run: |
           cp -r harness "$RUNNER_TEMP/harness"
           JUDGE_DIR="$RUNNER_TEMP/judge" DEPS_OUT="$RUNNER_TEMP/deps" "$RUNNER_TEMP/harness/judge.sh" deps
 
-      - name: Save main's dependencies
+      - name: Save main's build
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/deps
-          key: ${{ steps.keys.outputs.deps }}
+          key: ${{ steps.keys.outputs[matrix.kind] }}${{ github.sha }}
 
   reference:
     runs-on: ubuntu-24.04

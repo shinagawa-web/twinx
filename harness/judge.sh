@@ -8,11 +8,20 @@
 #                       beside the build only when $OUT/reference.json is not there
 #                       (judge.yml restores main's, keyed on main's nginx image's tag),
 #                       and otherwise only on the pull request's extra files
+#                       With SHARD=I/N (judge.yml's shard jobs, #1097) only the I-th of N
+#                       parts of the files runs on twinx, split by main's seconds in
+#                       $OUT/durations.json; only shard 1 measures nginx, and no shard runs
+#                       the unit tests
+#   judge.sh unit       merge as pr does, then build and run the unit tests (cargo test)
+#                       only; the status in $OUT/unit-status (judge.yml's unit job)
+#   judge.sh aggregate  put the shards' results ($PARTS/shard-<i>/) and the unit job's
+#                       status ($PARTS/unit/) together in $OUT, then give the verdict
 #   judge.sh verdict    judge the pull request's results by nginx's (reference.json
 #                       in $JUDGE_DIR/out) on the completed stages, and write the verdict
-#   judge.sh deps       build main (HEAD) and set its dependencies apart in $DEPS_OUT,
-#                       for judge-caches.yml to save on a push to main (runs on
-#                       pull_request_target may only read the cache)
+#   judge.sh deps       build main (HEAD) and set its whole target directory and the
+#                       cargo registry apart in $DEPS_OUT, with DEPS_TESTS=1 after
+#                       cargo test --no-run too, for judge-caches.yml to save on a push
+#                       to main (runs on pull_request_target may only read the cache)
 #   judge.sh reference  nginx-tests against nginx on HEAD's stage, into
 #                       $OUT/reference.json, for judge-caches.yml to save
 #
@@ -25,7 +34,8 @@
 # Environment: TWINX_REPO, JUDGE_DIR (scratch space, outputs in $JUDGE_DIR/out),
 # and for the pr phase BRANCH, PR_NUMBER, PR_HEAD and BASE (main's commit).
 # PR_REF names a local ref to merge instead of fetching the pull request.
-# DEPS, if set, has main's compiled dependencies; the pr phase moves them away.
+# DEPS, if set, has main's target directory and registry (judge.sh deps); the pr and unit
+# phases move them away and build incrementally on them.
 # A pull request that changes only paths nothing the judge builds, runs or reads comes from
 # (harness/same_as_main.py) is neither built nor measured: it passes as docs only.
 # The verdict phase takes BRANCH, PR_HEAD and BASE; the completed stages are those below
@@ -105,13 +115,30 @@ finish_unit_tests() {
 
 # Build twinx in the tree at $1 with $TWINX_PROFILE, without its unit tests (unit_tests
 # builds them beside nginx-tests), and copy it to $2, apart from the tests' container;
-# succeeds only when cargo build does.
+# succeeds only when cargo build does. The binary main's restored target holds is removed
+# first, so that a build that makes no twinx never leaves main's to be tested.
 build() {
   local tree=$1 binary=$2
-  rm -f "$binary"
-  cargo_in "$tree" net fetch || return 1
+  rm -f "$binary" "$tree/target/$TWINX_PROFILE/twinx"
+  fetch "$tree" || return 1
   cargo_in "$tree" none build --profile "$TWINX_PROFILE" --offline || return 1
   [ ! -f "$tree/target/$TWINX_PROFILE/twinx" ] || cp "$tree/target/$TWINX_PROFILE/twinx" "$binary"
+}
+
+# cargo fetch with the network, unless main's registry was restored for the same Cargo.lock
+# and manifests: then every crate is already there and the build runs --offline as it is.
+fetch() {
+  local tree=$1
+  if [ -n "${DEPS_MANIFESTS:-}" ] && manifests "$tree" | cmp -s "$DEPS_MANIFESTS" -; then
+    return 0
+  fi
+  cargo_in "$tree" net fetch
+}
+
+# The checksums of the files that name the dependencies in the tree at $1: Cargo.lock,
+# Cargo.toml and the vendored crates' Cargo.toml.
+manifests() {
+  (cd "$1" && sha256sum Cargo.lock Cargo.toml vendor/*/Cargo.toml 2>/dev/null || true)
 }
 
 fail_merge() {
@@ -129,17 +156,24 @@ same_as_main() {
   [ "$status" -eq 0 ]
 }
 
-# As baseline.yml did: main built as a pull request is, its build scripts' outputs and the
-# cargo registry moved (cargo compares the files' times) to $DEPS_OUT.
+# main built as a pull request is, and with DEPS_TESTS=1 its unit tests compiled too; the
+# whole target directory (the dependencies, the vendored quinn crates and twinx's incremental
+# state, #1097) and the cargo registry moved to $DEPS_OUT, with the commit and the manifests
+# they come from. Built at the path the pr and unit phases build at ($JUDGE_DIR/pr), so the
+# paths cargo and rustc record are the same there.
 deps() {
-  local tree="$JUDGE_DIR/main"
+  local tree="$JUDGE_DIR/pr"
   docker pull -q "$IMAGE" >/dev/null
-  rm -rf "$tree" "$DEPS_OUT" && mkdir -p "$tree" "$DEPS_OUT/target/$TWINX_PROFILE" "$DEPS_OUT/cargo"
+  rm -rf "$tree" "$DEPS_OUT" && mkdir -p "$tree" "$DEPS_OUT/cargo"
   git archive HEAD | tar -x -C "$tree"
   build "$tree" "$JUDGE_DIR/main-twinx"
-  rm -rf "$tree/target/$TWINX_PROFILE/build"/twinx-*
-  mv "$tree/target/$TWINX_PROFILE/build" "$DEPS_OUT/target/$TWINX_PROFILE/"
+  if [ -n "${DEPS_TESTS:-}" ]; then
+    cargo_in "$tree" none test --profile "$TWINX_PROFILE" --offline --no-run
+  fi
+  mv "$tree/target" "$DEPS_OUT/target"
   mv "$JUDGE_DIR/cargo/registry" "$DEPS_OUT/cargo/"
+  git rev-parse HEAD > "$DEPS_OUT/built-from"
+  manifests . > "$DEPS_OUT/manifests"
 }
 
 # nginx's results on HEAD's stage, as pr measures them where judge.yml restored none.
@@ -148,7 +182,8 @@ reference() {
     --stage "$(git show HEAD:status/stage.txt)" --out "$OUT/reference.json"
 }
 
-pr() {
+# Merge the pull request into the checkout without committing, or fail it.
+merge_pr() {
   git config user.name "twinx-judge"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
   if [ -n "${PR_REF:-}" ]; then
@@ -160,6 +195,66 @@ pr() {
   fi
   [ "$head" = "$PR_HEAD" ] || fail_merge
   git merge -q --no-ff --no-commit "$head" || fail_merge
+}
+
+# A copy of the merged tree in $1 for the containers, never the checkout and its .git,
+# with main's target directory and registry ($DEPS) moved in.
+copy_tree() {
+  local tree=$1
+  rm -rf "$tree" && mkdir -p "$tree"
+  tar -C "$TWINX_REPO" --exclude=./.git -cf - . | tar -C "$tree" -xf -
+  # -T: whatever the pull request has at target is neither replaced nor followed.
+  [ -z "${DEPS:-}" ] || ! mv -T "$DEPS/cargo/registry" "$JUDGE_DIR/cargo/registry" ||
+    [ ! -s "$DEPS/manifests" ] || export DEPS_MANIFESTS="$DEPS/manifests"
+  if [ -n "${DEPS:-}" ] && mv -T "$DEPS/target" "$tree/target"; then
+    stamp_unchanged "$tree" "$(cat "$DEPS/built-from" 2>/dev/null || true)"
+  fi
+}
+
+# cargo rebuilds a local crate (twinx, the vendored quinn-proto) when one of its files is newer
+# than its last build, and every file of the copy is. The files the same as at main's commit
+# $2 the restored target was built from get the oldest time, so cargo keeps their crates as
+# built; every other file gets the time now, newer than anything in the cache, so its crate
+# is built again (incrementally). Both lists come from git on this runner, the pull request's
+# names only as data; nothing is stamped unless $2 is a commit here. The commit is read from
+# $DEPS, never from the tree, which the pull request controls. Nothing is stamped either when
+# the tree holds a symbolic link outside target: cargo reads the time of the file a link
+# points to, which stamping the link alone would leave old; every crate is then built again.
+stamp_unchanged() {
+  local tree=$1 built=$2
+  [ -n "$built" ] && git -C "$TWINX_REPO" rev-parse -q --verify "$built^{commit}" >/dev/null || return 0
+  local changed="$JUDGE_DIR/changed-files"
+  git -C "$TWINX_REPO" diff --no-renames --name-only -z "$built" -- > "$changed"
+  # Files neither tracked nor ignored: none after a merge, but never stamped old.
+  git -C "$TWINX_REPO" ls-files -z --others --exclude-standard >> "$changed"
+  git -C "$TWINX_REPO" ls-files -z |
+    python3 -I -c '
+import os, sys
+tree, changed = sys.argv[1], set(open(sys.argv[2], "rb").read().split(b"\0"))
+for top, dirs, files in os.walk(tree.encode()):
+    if top == tree.encode():
+        dirs[:] = [d for d in dirs if d != b"target"]
+    if any(os.path.islink(os.path.join(top, n)) for n in dirs + files):
+        print("judge: a symbolic link in the tree; nothing stamped, every crate built again")
+        sys.exit(0)
+for name in sys.stdin.buffer.read().split(b"\0"):
+    path = os.path.join(tree.encode(), name)
+    if not name or name.startswith(b"target/") or not os.path.lexists(path):
+        continue
+    if name in changed:
+        os.utime(path, follow_symlinks=False)
+    else:
+        os.utime(path, (1, 1), follow_symlinks=False)' "$tree" "$changed"
+}
+
+pr() {
+  merge_pr
+  # With SHARD=I/N: this runner's part of the files; only shard 1 measures nginx.
+  local shard_args=() first_shard=yes
+  if [ -n "${SHARD:-}" ]; then
+    shard_args=(--shard "$SHARD" --durations "$OUT/durations.json")
+    [ "${SHARD%%/*}" = 1 ] || first_shard=no
+  fi
 
   if same_as_main; then
     echo "judge: the pull request changes only paths that nothing builds or measures; not measured"
@@ -177,7 +272,9 @@ pr() {
   # main's results (#1097); the pull request's extra files ($NGINX_TESTS_EXTRA, those that
   # differ from main's) are then measured on nginx again and laid over them (--over).
   local reference=restored
-  if [ ! -f "$OUT/reference.json" ]; then
+  if [ "$first_shard" = no ]; then
+    :
+  elif [ ! -f "$OUT/reference.json" ]; then
     reference=measured
     start_job reference python3 "$HARNESS/run_tests.py" --nginx \
       --stage "$(git show "$BASE:status/stage.txt")" --out "$OUT/reference.json"
@@ -189,15 +286,8 @@ pr() {
   fi
   start_pulls twinx
 
-  # The containers get a copy of the merged tree, never the checkout and its .git.
   local tree="$JUDGE_DIR/pr" binary="$JUDGE_DIR/pr-twinx" build=skipped test=skipped
-  rm -rf "$tree" && mkdir -p "$tree"
-  tar -C "$TWINX_REPO" --exclude=./.git -cf - . | tar -C "$tree" -xf -
-  # -T: whatever the pull request has at target is neither replaced nor followed.
-  if [ -n "${DEPS:-}" ]; then
-    mv -T "$DEPS/target" "$tree/target" || true
-    mv -T "$DEPS/cargo/registry" "$JUDGE_DIR/cargo/registry" || true
-  fi
+  copy_tree "$tree"
   await_job rust-image
   if [ -f "$tree/Cargo.toml" ]; then
     if build "$tree" "$binary"; then
@@ -212,12 +302,18 @@ pr() {
     await_job reference
     echo "reference=$reference" >> "${GITHUB_OUTPUT:-/dev/null}"
   fi
-  [ "$build" != success ] || start_unit_tests "$tree"
-  # --durations: longest first, by the seconds each file took against nginx just now.
-  python3 "$HARNESS/run_tests.py" \
-    --twinx "$binary" --durations "$OUT/reference.json" --out "$OUT/results.json" || true
+  [ "$build" != success ] || [ -n "${SHARD:-}" ] || start_unit_tests "$tree"
+  # --durations: longest first, by the seconds each file took against nginx just now; a
+  # shard by main's restored seconds, the same on every shard, so the parts do not overlap.
+  if [ -n "${SHARD:-}" ]; then
+    python3 "$HARNESS/run_tests.py" \
+      --twinx "$binary" "${shard_args[@]}" --out "$OUT/results.json" || true
+  else
+    python3 "$HARNESS/run_tests.py" \
+      --twinx "$binary" --durations "$OUT/reference.json" --out "$OUT/results.json" || true
+  fi
 
-  if [ "$build" = success ]; then
+  if [ "$build" = success ] && [ -z "${SHARD:-}" ]; then
     finish_unit_tests && test=success || test=failure
   fi
   printf 'build=%s\ntest=%s\n' "$build" "$test" > "$OUT/pr-status"
@@ -229,6 +325,49 @@ pr() {
   if [ -z "${VERDICT_STEP:-}" ]; then
     verdict
   fi
+}
+
+# judge.yml's unit job: the unit tests of the merged tree, on a runner of their own.
+unit() {
+  merge_pr
+  if same_as_main; then
+    echo "test=skipped" > "$OUT/unit-status"
+    return
+  fi
+  local tree="$JUDGE_DIR/pr" test=failure
+  copy_tree "$tree"
+  docker pull -q "$IMAGE" >/dev/null
+  if [ -f "$tree/Cargo.toml" ]; then
+    fetch "$tree" && unit_tests "$tree" && test=success || test=failure
+  else
+    test=skipped
+  fi
+  echo "test=$test" > "$OUT/unit-status"
+}
+
+# judge.yml's judge job: the shards' results in one, the build's status from the shards (it
+# succeeded only if it did on every one), the unit tests' from the unit job, and the
+# reference and the pull request's extra files from shard 1. Then the verdict.
+aggregate() {
+  local docs build test
+  docs=$(sed -n 's/^docs_only=//p' "$PARTS/shard-1/pr-status")
+  for f in reference.json pr-extra-tests pr-staged-tests; do
+    [ ! -f "$PARTS/shard-1/$f" ] || cp "$PARTS/shard-1/$f" "$OUT/$f"
+  done
+  if [ -n "$docs" ]; then
+    printf 'build=skipped\ntest=skipped\ndocs_only=true\n' > "$OUT/pr-status"
+  else
+    build=$(cat "$PARTS"/shard-*/pr-status | sed -n 's/^build=//p' | sort -u)
+    case "$build" in success|skipped) ;; *) build=failure ;; esac
+    test=$(sed -n 's/^test=//p' "$PARTS/unit/unit-status")
+    [ -n "$test" ] || test=failure
+    printf 'build=%s\ntest=%s\n' "$build" "$test" > "$OUT/pr-status"
+    python3 -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import run_tests
+parts = [json.load(open(p)) for p in sys.argv[3:]]
+open(sys.argv[2], "w").write(json.dumps(run_tests.merge_shards(parts), indent=2))' \
+      "$HARNESS" "$OUT/results.json" "$PARTS"/shard-*/results.json
+  fi
+  verdict
 }
 
 verdict() {
