@@ -126,10 +126,12 @@ sub workers {
 		for my $stat (glob '/proc/[0-9]*/stat') {
 			open my $fh, '<', $stat or next;
 			my $line = <$fh>;
-			next unless defined $line && $line =~ /\) \S+ (\d+)(?: \S+){17} (\d+)/;
-			next unless $1 == $master;
+			next unless defined $line
+				&& $line =~ /\) \S+ (\d+)(?: \S+){17} (\d+)/;
+			my ($ppid, $start) = ($1, $2);
+			next unless $ppid == $master;
 			my ($pid) = $stat =~ m!/proc/(\d+)/!;
-			push @w, [$pid, $2];
+			push @w, [$pid, $start];
 		}
 		last if @w == $n && !grep { my @c = allowed($_->[0]); @c != 1 } @w;
 		select undef, undef, undef, 0.1;
