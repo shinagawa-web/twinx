@@ -148,6 +148,7 @@ fn v4(addr: u128) -> u32 {
 pub struct Conf { country: Option<Db>, city: Option<Db>, org: Option<Db>, proxies: Vec<Net>, recursive: bool }
 
 static CONF: Mutex<Option<Arc<Conf>>> = Mutex::new(None);
+static STREAM_CONF: Mutex<Option<Arc<Conf>>> = Mutex::new(None);
 
 fn open(d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
     let path = &d.args[0];
@@ -159,6 +160,18 @@ fn open(d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
 }
 
 pub fn configure(block: &[Directive]) -> Result<(), String> {
+    *CONF.lock().unwrap() = Some(Arc::new(parse(block)?));
+    Ok(())
+}
+
+/// The databases of the stream block: geoip_country, geoip_city and geoip_org, as
+/// ngx_stream_geoip_module opens them (it has no geoip_proxy).
+pub fn configure_stream(block: &[Directive]) -> Result<(), String> {
+    *STREAM_CONF.lock().unwrap() = Some(Arc::new(parse(block)?));
+    Ok(())
+}
+
+fn parse(block: &[Directive]) -> Result<Conf, String> {
     let mut conf = Conf::default();
     for d in block {
         match d.name.as_str() {
@@ -173,8 +186,7 @@ pub fn configure(block: &[Directive]) -> Result<(), String> {
             _ => {}
         }
     }
-    *CONF.lock().unwrap() = Some(Arc::new(conf));
-    Ok(())
+    Ok(conf)
 }
 
 fn float(v: f32) -> Vec<u8> {
@@ -190,6 +202,17 @@ pub fn value(name: &str, r: &Request) -> Option<Vec<u8>> {
     let conf = CONF.lock().unwrap().clone()?;
     let peer = crate::geo::mapped(r.peer.ip());
     let addr = match crate::vars::header(r, "x-forwarded-for") { Some(xff) if !conf.proxies.is_empty() => crate::geo::forwarded(peer, &xff, &conf.proxies, conf.recursive), _ => peer };
+    lookup(&conf, name, addr)
+}
+
+/// A stream $geoip_* variable of the client address, mapped as geo::mapped maps it; a client on a
+/// unix socket is 0, which libGeoIP takes as INADDR_NONE in an IPv4 database and as :: in an IPv6 one.
+pub fn stream_value(name: &str, addr: u128) -> Option<Vec<u8>> {
+    let conf = STREAM_CONF.lock().unwrap().clone()?;
+    lookup(&conf, name, addr)
+}
+
+fn lookup(conf: &Conf, name: &str, addr: u128) -> Option<Vec<u8>> {
     let name = name.strip_prefix("geoip_")?;
     if let Some(field) = name.strip_prefix("country_") {
         let country = conf.country.as_ref()?;
@@ -248,6 +271,23 @@ mod tests {
         assert_eq!((float(r.latitude), float(r.longitude), r.metro, r.area), (b"55.7543".to_vec(), b"37.6202".to_vec(), 0, 0));
         assert_eq!(db.record(at([10, 0, 0, 2])), None);
         assert_eq!(db.record(u128::from(std::net::Ipv6Addr::LOCALHOST)), None);
+    }
+
+    #[test]
+    fn stream_variables_look_up_the_connection_address() {
+        let conf = Conf { city: Some(city()), ..Conf::default() };
+        let at = |a: [u8; 4]| crate::geo::mapped(std::net::IpAddr::from(a));
+        let get = |name: &str, addr: u128| lookup(&conf, name, addr);
+        assert_eq!(get("geoip_city", at([10, 0, 0, 1])).as_deref(), Some(&b"Moscow"[..]));
+        assert_eq!(get("geoip_city_country_code", at([10, 0, 0, 1])).as_deref(), Some(&b"RU"[..]));
+        assert_eq!(get("geoip_region_name", at([10, 0, 0, 1])).as_deref(), Some(&b"Moscow City"[..]));
+        assert_eq!(get("geoip_latitude", at([10, 0, 0, 1])).as_deref(), Some(&b"55.7543"[..]));
+        assert_eq!(get("geoip_city", at([10, 0, 0, 2])), None);
+        // A client on a unix socket is INADDR_NONE to an IPv4 database.
+        assert_eq!(get("geoip_city", 0), None);
+        // A database that is not configured gives no value.
+        assert_eq!(get("geoip_country_code", at([10, 0, 0, 1])), None);
+        assert_eq!(get("geoip_org", at([10, 0, 0, 1])), None);
     }
 
     #[test]

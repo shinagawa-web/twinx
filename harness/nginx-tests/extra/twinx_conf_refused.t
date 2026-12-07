@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(131);
+	->has_daemon('openssl')->plan(132);
 
 ###############################################################################
 
@@ -354,11 +354,13 @@ $t->run();
 like(http_get('/a'), qr/SEE-THIS$/, 'accepted');
 
 # a client that offers only TLS 1.1 or TLS 1.2, at security level 0 so that its
-# own OpenSSL offers TLS 1.1; nginx answers TLS 1.1 with a protocol_version
-# alert, twinx closes the connection, and neither makes a session
+# own OpenSSL offers TLS 1.1; TLS 1.1 is answered with a protocol_version
+# alert and makes no session
 
-like(handshake('-tls1_1'), qr/New, \(NONE\), Cipher is \(NONE\)/,
+my $old = handshake('-tls1_1');
+like($old, qr/New, \(NONE\), Cipher is \(NONE\)/,
 	'ssl_protocols TLSv1.1, refused');
+like($old, qr/alert protocol version/, 'ssl_protocols TLSv1.1, alert');
 like(handshake('-tls1_2'), qr/New, TLSv1\.2, Cipher is (?!\(NONE\))/,
 	'ssl_protocols TLSv1.2, accepted');
 
