@@ -8252,8 +8252,12 @@ pub(crate) mod tests {
         });
         let failed = "upstream prematurely closed connection while reading response header from upstream";
         let got = messages(&errors);
-        let first: u64 = got[0].split(['*', ' ']).nth(2).unwrap().parse().unwrap();
-        assert_eq!(got, [first, first + 2].map(|n| format!("error *{n} {failed}")));
+        let numbers: Vec<u64> = got.iter().map(|g| g.split(['*', ' ']).nth(2).unwrap().parse().unwrap()).collect();
+        assert_eq!(got, numbers.iter().map(|n| format!("error *{n} {failed}")).collect::<Vec<_>>());
+        assert_eq!(numbers.len(), 2, "{got:?}");
+        // The connection to the upstream takes a number between the two clients, as in nginx; tests that
+        // run at the same time take numbers from the same counter too, so the gap is at least 2, not exactly 2.
+        assert!(numbers[1] >= numbers[0] + 2, "{numbers:?}");
     }
 
     #[test]
