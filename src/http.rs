@@ -3083,7 +3083,7 @@ async fn pass_pieces(stream: &mut Stream, (rest, read, passed): (&mut Option<Box
     };
     let intake = Intake::new(rate, *read);
     let mut incoming = Incoming { rest, read, resp, buffers, spool, of, buf: Vec::new(), intake, came, ended: false, failed: false, malformed: false, unbuffered, why: String::new() };
-    let postponed = !matches!(stream, Stream::Pipe(_)) && head.len() < 1460 && (!unbuffered || came);
+    let postponed = !matches!(stream, Stream::Pipe(_)) && (head.len() as u64) < level.postpone_output && (!unbuffered || came);
     while incoming.rest.is_some() {
         while incoming.buffers.came() == Came::More && !incoming.ended {
             if incoming.buffers.room() == 0 || incoming.came && (unbuffered || rate > 0 || whole_at.is_some_and(|n| *incoming.read >= n)) { break }
