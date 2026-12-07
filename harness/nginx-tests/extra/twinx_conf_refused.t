@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(153);
+	->has_daemon('openssl')->plan(155);
 
 ###############################################################################
 
@@ -312,6 +312,13 @@ my @texts = (
 	'proxy headers that fit no proxy_headers_hash_max_size'
 		=> 'server { location / { proxy_headers_hash_max_size 1; proxy_hide_header X-A; } }',
 	'warn could not build optimal proxy_headers_hash, you should increase either proxy_headers_hash_max_size: 1 or proxy_headers_hash_bucket_size: 64; ignoring proxy_headers_hash_bucket_size',
+	'proxy_cache headers that fit no proxy_headers_hash_max_size'
+		=> 'proxy_cache_path c keys_zone=Z:1m;'
+		. ' server { location / { proxy_headers_hash_max_size 1; proxy_cache Z; } }',
+	'warn could not build optimal proxy_headers_hash, you should increase either proxy_headers_hash_max_size: 1 or proxy_headers_hash_bucket_size: 64; ignoring proxy_headers_hash_bucket_size',
+	'valid_referers server_names before a server_name too long for referer_hash_bucket_size'
+		=> 'server { valid_referers server_names; server_name ' . ('a' x 47) . '; }',
+	'emerg could not build referer_hash, you should increase referer_hash_bucket_size: 64',
 	'variable name too long for variables_hash_bucket_size'
 		=> 'server { set $' . ('v' x 47) . ' 1; }',
 	'emerg could not build variables_hash, you should increase variables_hash_bucket_size: 64',

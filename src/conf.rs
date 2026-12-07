@@ -4704,7 +4704,9 @@ impl HashKeys {
 }
 
 /// The names of a server block as nginx puts them into its hashes: its exact and wildcard names,
-/// or "" for a server without `server_name`; regular expressions are apart.
+/// or "" for a server without `server_name`; regular expressions are apart. nginx 1.30.6's
+/// referer module takes them as they are at merge, after the core module's merge has added the
+/// "", so `valid_referers server_names` takes them all, wherever `server_name` is.
 fn block_server_names(d: &Directive) -> Vec<String> {
     let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
     if given.is_empty() { return vec![String::new()] }
@@ -4746,10 +4748,14 @@ fn map_keys(map: &Directive) -> HashKeys {
 /// The headers nginx's proxy module hides by default, and those it sets by default.
 const PROXY_HIDE_HEADERS: [&str; 8] = ["Date", "Server", "X-Pad", "X-Accel-Expires", "X-Accel-Redirect", "X-Accel-Limit-Rate", "X-Accel-Buffering", "X-Accel-Charset"];
 const PROXY_SET_HEADERS: [&str; 8] = ["Host", "Connection", "Content-Length", "Transfer-Encoding", "TE", "Keep-Alive", "Expect", "Upgrade"];
+/// The headers nginx's proxy module sets by default on a request it may cache
+/// (ngx_http_proxy_cache_headers).
+const PROXY_CACHE_HEADERS: [&str; 14] = ["Host", "Connection", "Content-Length", "Transfer-Encoding", "TE", "Keep-Alive", "Expect", "Upgrade", "If-Modified-Since", "If-Unmodified-Since", "If-None-Match", "If-Match", "Range", "If-Range"];
 
 /// Builds the hashes nginx builds per level of the http block with ngx_hash_init() when it merges
 /// the levels: the types hash (the types of the level, those of the http block, or the three
-/// default ones), the proxy module's hidden headers and set headers hashes, the valid_referers
+/// default ones), the proxy module's hidden headers and set headers hashes (with `proxy_cache`
+/// on, a second set headers hash of the headers for a request it may cache), the valid_referers
 /// hash, and each map's hash. A level builds a hash of its own keys; the servers that take the
 /// keys of the http block share one hash, built with the sizes of the first of them; a location
 /// without keys of its own takes the hash of the level around it. nginx builds no hash of the
@@ -4758,7 +4764,7 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
     #[derive(Clone, Copy)]
     struct Sizes { types: (u64, u64), referer: (u64, u64), proxy: (u64, u64) }
     type Headers<'a> = (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>);
-    struct Http<'a> { types: Option<Vec<&'a str>>, headers: Headers<'a>, built: [bool; 3] }
+    struct Http<'a> { types: Option<Vec<&'a str>>, headers: Headers<'a>, built: [bool; 3], cache_built: bool }
     fn own<'a>(block: &'a [Directive], name: &str) -> Option<Vec<&'a str>> {
         let found: Vec<&Directive> = block.iter().filter(|d| d.name == name).collect();
         (!found.is_empty()).then(|| found.iter().flat_map(|d| d.args.first()).map(String::as_str).collect())
@@ -4777,8 +4783,14 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
         for h in hidden { if !keys.iter().any(|k| k.eq_ignore_ascii_case(h)) { keys.push(h) } }
         keys.into_iter().map(|k| (!passed.iter().any(|p| p.eq_ignore_ascii_case(k))).then_some(k)).collect()
     }
-    fn set<'a>(given: &[&'a str]) -> Vec<Option<&'a str>> {
-        let defaults = PROXY_SET_HEADERS.iter().filter(|h| !given.iter().any(|g| g.eq_ignore_ascii_case(h))).copied();
+    /// Whether the level turns proxy_cache on or off: `proxy_store` on turns it off.
+    fn cache_on(block: &[Directive]) -> Option<bool> {
+        let on = |d: &&Directive| d.args.first().is_some_and(|a| a != "off");
+        if let Some(d) = block.iter().find(|d| d.name == "proxy_cache") { return Some(on(&d)) }
+        block.iter().find(|d| d.name == "proxy_store").filter(on).map(|_| false)
+    }
+    fn set<'a>(given: &[&'a str], defaults: &[&'static str]) -> Vec<Option<&'a str>> {
+        let defaults = defaults.iter().filter(|h| !given.iter().any(|g| g.eq_ignore_ascii_case(h))).copied();
         given.iter().copied().chain(defaults).map(Some).collect()
     }
     fn sizes_of(block: &[Directive], mut sizes: Sizes) -> Result<Sizes, String> {
@@ -4797,7 +4809,7 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
         Ok(sizes)
     }
     #[allow(clippy::too_many_arguments)]
-    fn walk<'a>(block: &'a [Directive], sizes: Sizes, server: Option<&[String]>, names: &[String], http: &mut Http<'a>, around: &Headers<'a>, out: &mut Vec<String>) -> Result<(), String> {
+    fn walk<'a>(block: &'a [Directive], sizes: Sizes, server: Option<&[String]>, names: &[String], http: &mut Http<'a>, around: &Headers<'a>, around_cache: (bool, bool), out: &mut Vec<String>) -> Result<(), String> {
         let sizes = sizes_of(block, sizes)?;
         let some = |v: &[&'a str]| v.iter().map(|k| Some(*k)).collect::<Vec<_>>();
         let (types_size, proxy_size) = (sizes.types, sizes.proxy);
@@ -4828,12 +4840,28 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
             out.extend(proxy_hash(&hide(&headers.0, &headers.1))?);
             http.built[1] = true;
         }
+        // With proxy_cache on, nginx builds a second set headers hash, which goes along with the
+        // first: a level that takes the set headers of the level around takes it too, built or
+        // not, and the first server that takes those of the http block gives it back to it.
+        let cache = cache_on(block).unwrap_or(around_cache.0);
+        let (mut cache_built, mut give_back) = (around_cache.1, false);
         if let Some(given) = given {
             headers.2 = given;
-            out.extend(proxy_hash(&set(&headers.2))?);
+            out.extend(proxy_hash(&set(&headers.2, &PROXY_SET_HEADERS))?);
+            cache_built = false;
         } else if server.is_some() && !http.built[2] {
-            out.extend(proxy_hash(&set(&headers.2))?);
+            out.extend(proxy_hash(&set(&headers.2, &PROXY_SET_HEADERS))?);
+            (cache_built, give_back) = (false, true);
+        } else if server.is_some() {
+            cache_built = http.cache_built;
+        }
+        if cache && !cache_built {
+            out.extend(proxy_hash(&set(&headers.2, &PROXY_CACHE_HEADERS))?);
+            cache_built = true;
+        }
+        if give_back {
             http.built[2] = true;
+            http.cache_built = cache_built;
         }
         let names = server.unwrap_or(names);
         let referers: Vec<&Directive> = block.iter().filter(|d| d.name == "valid_referers").collect();
@@ -4846,19 +4874,20 @@ fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
             if !keys.is_empty() { out.extend(keys.build("referer_hash", sizes.referer.0, sizes.referer.1)?) }
         }
         for d in block.iter().filter(|d| d.name == "location") {
-            walk(d.block.as_deref().unwrap_or_default(), sizes, None, names, http, &headers, out)?;
+            walk(d.block.as_deref().unwrap_or_default(), sizes, None, names, http, &headers, (cache, cache_built), out)?;
         }
         Ok(())
     }
     let default = 64u64.div_ceil(cacheline()) * cacheline();
     let sizes = sizes_of(block, Sizes { types: (1024, default), referer: (2048, default), proxy: (512, default) })?;
     let headers: Headers = (own(block, "proxy_hide_header").unwrap_or_default(), own(block, "proxy_pass_header").unwrap_or_default(), own(block, "proxy_set_header").unwrap_or_default());
-    let mut http = Http { types: types(block), headers: headers.clone(), built: [false; 3] };
+    let mut http = Http { types: types(block), headers: headers.clone(), built: [false; 3], cache_built: false };
+    let cache = cache_on(block).unwrap_or(false);
     let mut out = Vec::new();
     for d in block.iter().filter(|d| d.name == "server") {
         let names = block_server_names(d);
         let around = http.headers.clone();
-        walk(d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, &mut out)?;
+        walk(d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
     }
     let map_bucket = hash_bucket(block.iter().rfind(|d| d.name == "map_hash_bucket_size"), cacheline())?;
     let map_max = block.iter().rfind(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
@@ -7944,6 +7973,10 @@ mod tests {
         let c = referers("referer_hash_max_size 1;", "a b c d e f g").unwrap();
         assert_eq!(c.warnings, ["could not build optimal referer_hash, you should increase either referer_hash_max_size: 1 or referer_hash_bucket_size: 64; ignoring referer_hash_bucket_size"]);
         assert!(referers("", "a b c d e f g").unwrap().warnings.is_empty());
+        // nginx adds the server names when it merges the levels: all of them, wherever
+        // server_name is, or "" for a server without one.
+        assert_eq!(build_text(&format!("http {{ server {{ valid_referers server_names; server_name {e47}; }} }}")).unwrap_err(), refused);
+        assert_eq!(build_text(&format!("http {{ server {{ location / {{ valid_referers server_names; }} server_name a {e47}; }} }}")).unwrap_err(), refused);
         let c = build_text("http { map_hash_max_size 1; map $uri $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; ~h 8; default 0; } server { } }").unwrap();
         assert_eq!(c.warnings, ["could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size"]);
         assert!(build_text("http { map_hash_max_size 1; map $uri $m { a 1; ~b 2; default 0; } server { } }").unwrap().warnings.is_empty());
@@ -8020,6 +8053,18 @@ mod tests {
         assert_eq!(wildcards.tail, [b"www.c".to_vec()]);
         let c = build_text("http { proxy_headers_hash_max_size 1; server { } }").unwrap();
         assert!(c.warnings.iter().all(|w| w.starts_with("could not build optimal proxy_headers_hash")) && c.warnings.len() == 2);
+        // With proxy_cache on, a second set headers hash: built where the cache is turned on, and
+        // shared by the levels that take the set headers of the level around.
+        let warned = |text: &str| build_text(&format!("http {{ proxy_cache_path c keys_zone=Z:1m; {text} }}")).unwrap().warnings.len();
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { }"), 3);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { } server { }"), 3);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; server { proxy_cache Z; } server { proxy_cache Z; }"), 3);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; server { } server { proxy_cache Z; } server { proxy_cache Z; }"), 4);
+        assert_eq!(warned("server { location / { proxy_headers_hash_max_size 1; proxy_cache Z; } }"), 1);
+        assert_eq!(warned("server { location / { proxy_headers_hash_max_size 1; proxy_cache off; } }"), 0);
+        assert_eq!(warned("proxy_cache Z; server { location / { proxy_headers_hash_max_size 1; } }"), 0);
+        assert_eq!(warned("proxy_cache Z; server { location / { proxy_headers_hash_max_size 1; proxy_store on; } }"), 0);
+        assert_eq!(warned("server { proxy_cache Z; location / { proxy_headers_hash_max_size 1; proxy_set_header X 1; } }"), 2);
         assert_eq!(build_text(&format!("http {{ server {{ set ${} 1; }} }}", "v".repeat(47))).unwrap_err(), "could not build variables_hash, you should increase variables_hash_bucket_size: 64");
         assert_eq!(build_text("http { map_hash_bucket_size 1k; }").unwrap_err(), "\"map_hash_bucket_size\" directive invalid number in t.conf:1");
     }
