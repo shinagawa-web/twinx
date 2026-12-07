@@ -22,7 +22,7 @@ def results(tests, name=DONE):
     return {"files": {name: {"tests": tests}}}
 
 
-def judge(test, pr, nginx=None, stage=2, extra=()):
+def judge(test, pr, nginx=None, stage=2, extra=(), branch="human"):
     nginx = nginx or {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}},
                                 OPEN: {"tests": {"1 - map": "ok"}}}}
     with tempfile.TemporaryDirectory() as tmp:
@@ -30,7 +30,7 @@ def judge(test, pr, nginx=None, stage=2, extra=()):
         for name, data in (("nginx", nginx), ("pr", pr)):
             (tmp / f"{name}.json").write_text(json.dumps(data))
         run = subprocess.run(
-            [sys.executable, str(JUDGE), "--branch", "human", "--base", "0" * 40, "--head", "1" * 40,
+            [sys.executable, str(JUDGE), "--branch", branch, "--base", "0" * 40, "--head", "1" * 40,
              "--build", "success", "--test", "success", "--stage", str(stage),
              "--reference", str(tmp / "nginx.json"), "--results", str(tmp / "pr.json"),
              "--verdict", str(tmp / "verdict.json"), "--comment", str(tmp / "comment.md"), *extra],
@@ -42,8 +42,19 @@ def judge(test, pr, nginx=None, stage=2, extra=()):
 
 
 class Judge(unittest.TestCase):
-    def judge(self, pr, nginx=None, stage=2, extra=()):
-        return judge(self, pr, nginx, stage, extra)
+    def judge(self, pr, nginx=None, stage=2, extra=(), branch="human"):
+        return judge(self, pr, nginx, stage, extra, branch)
+
+    def test_the_branch_name_sets_no_role(self):
+        for branch in ("claude/fix-stage1-get", "claude/other", "feature"):
+            for extra in ((), ("--docs-only",)):
+                verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}),
+                                              extra=extra, branch=branch)
+                self.assertTrue(verdict["passed"], (branch, extra))
+                self.assertEqual(verdict["branch"], branch)
+                self.assertNotIn("role", verdict)
+                self.assertNotIn("target", verdict)
+                self.assertNotIn("Role:", comment)
 
     def test_completed_stage_subtest_that_fails_fails(self):
         verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "not ok"}))
