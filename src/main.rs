@@ -238,6 +238,7 @@ fn run(a: &Args) -> Result<(), String> {
     // nginx names itself at startup ("nginx/x.y.z", ngx_os_status); twinx writes its own name.
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
+        set_environment(&config);
         serve(&config, &listeners, &set);
         remove_unix_sockets(&config, &listeners, &taken, parent);
         let _ = std::fs::remove_file(&pid);
@@ -457,6 +458,7 @@ fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[(TcpListener, S
 }
 
 fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> ! {
+    set_environment(config);
     let limit = config.rlimit_nofile.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
     // SAFETY: setrlimit() only reads the structure it is given.
     if let Some(l) = limit { unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) }; }
@@ -477,6 +479,25 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
     }
     serve(config, listeners, set);
     std::process::exit(0)
+}
+
+/// What a worker (or the single process of "master_process off") runs with, as nginx's
+/// ngx_set_environment: only what "env" names, and TZ. TZ keeps the value the process started
+/// with, though: nginx's process has read its zone before the configuration
+/// (ngx_timezone_update) and glibc's localtime_r() does not read TZ again, so "env TZ=..." changes
+/// no time nginx writes, while chrono would read the new TZ on its next call.
+fn set_environment(config: &conf::Config) {
+    let started = std::env::var_os("TZ");
+    let mut env = config.environment(std::env::vars_os());
+    env.retain(|(k, _)| k != "TZ");
+    env.extend(started.map(|tz| ("TZ".into(), tz)));
+    // SAFETY: this process has no other threads yet (the master has none when it forks and the
+    // runtime starts after this), so nothing reads the environment while it changes.
+    unsafe {
+        libc::clearenv();
+        // A name set_var() refuses (empty, as of "env =x") is one nobody can look up anyway.
+        env.iter().filter(|(k, _)| !k.is_empty()).for_each(|(k, v)| std::env::set_var(k, v));
+    }
 }
 
 fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) {
