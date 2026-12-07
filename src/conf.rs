@@ -8047,7 +8047,8 @@ mod tests {
         assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_password_file p; ssl_password_file q; }"), "\"ssl_password_file\" directive is duplicate in t.conf:1");
-        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command Protocol TLSv1.2; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.2\") failed");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command Protocol TLSv1.4; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.4\") failed");
+        assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command NumTickets 1; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_protocols TLSv9; }"), "invalid value \"TLSv9\" in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:x; }"), "invalid session cache \"shared:x\" in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:MAILSSL:1m; server { listen 127.0.0.1:8993; ssl_session_cache shared:MAILSSL:2m; } }"), "the size 2097152 of shared memory zone \"MAILSSL\" conflicts with already declared size 1048576 in t.conf:1");
