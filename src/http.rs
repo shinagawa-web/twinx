@@ -1354,6 +1354,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
     r.shared.referers.lock().unwrap().clone_from(&level.referers);
     r.shared.browser.lock().unwrap().clone_from(&level.browser);
+    uninitialized_warn(r, level);
     r.shared.secure_link.lock().unwrap().clone_from(&level.secure_link);
     *r.shared.userid.lock().unwrap() = Some(level.userid.clone());
     if crate::vars::files_used() {
@@ -1369,6 +1370,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     let mut s = Script::new(level, false);
     let stop = script(&mut to, &level.script, &mut s);
     let (level, moved) = (s.level, s.moved);
+    uninitialized_warn(r, level);
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
@@ -3397,6 +3399,7 @@ async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found
     if server.level.script.is_empty() { return Ok(found); }
     to.shared.referers.lock().unwrap().clone_from(&server.level.referers);
     to.shared.browser.lock().unwrap().clone_from(&server.level.browser);
+    uninitialized_warn(&**to, &server.level);
     to.shared.secure_link.lock().unwrap().clone_from(&server.level.secure_link);
     *to.shared.userid.lock().unwrap() = Some(server.level.userid.clone());
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
@@ -3836,9 +3839,19 @@ fn error_log(level: &Level, r: &Request, msg: &str) {
     log_at(level, r, "error", msg, "")
 }
 
+/// The level whose uninitialized_variable_warn decides, as the location nginx reads a variable in.
+fn uninitialized_warn(r: &Request, level: &Level) {
+    if crate::vars::set_used() { *r.shared.uninitialized.lock().unwrap() = level.uninitialized_variable_warn.then(|| level.error_log.clone()); }
+}
+
 fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str) {
+    log_to(&level.error_log, r, severity, msg, upstream)
+}
+
+/// Writes the line to the error logs given, with the context nginx gives a line of a request.
+pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severity: &str, msg: &str, upstream: &str) {
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
-    let mut logs = level.error_log.iter().filter(|l| least >= Some(l.1)).peekable();
+    let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
     if logs.peek().is_none() { return }
     let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
     let host = header(r, "host").map(|h| format!(", host: \"{h}\"")).unwrap_or_default();

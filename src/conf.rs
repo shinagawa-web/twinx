@@ -919,6 +919,8 @@ pub struct Level {
     pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
     pub log_not_found: bool,
     pub rewrite_log: bool,
+    /// uninitialized_variable_warn: whether a variable "set" declares, read before it has a value, is warned of.
+    pub uninitialized_variable_warn: bool,
     pub proxy: Option<Arc<Proxy>>,
     /// The proxy_pass directive's URL as written and where it is, as `twinx explain` says them.
     pub proxy_pass: Option<Written>,
@@ -2578,7 +2580,7 @@ impl Builder<'_> {
                     commands.get_or_insert_default().push((d.args[0].clone(), value));
                     proxy_ssl.get_or_insert(s.proxy_ssl.is_some());
                 }
-                "ssl_session_cache" => (s.sessions.cache, s.sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (s.sessions.cache, s.sessions.builtin, s.sessions.zone) = self.session_cache(d)?,
                 "proxy_next_upstream_tries" => s.next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "proxy_next_upstream_timeout" => s.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_bind" => {
@@ -2703,7 +2705,10 @@ impl Builder<'_> {
         Ok(s)
     }
 
-    fn session_cache(&mut self, d: &Directive) -> Result<(bool, Option<&'static crate::shm::Zone>), String> {
+    /// The session cache of ssl_session_cache: whether sessions are kept, how many sessions the
+    /// builtin cache holds (nginx leaves OpenSSL's default of 20480 for "builtin" and calls
+    /// SSL_CTX_sess_set_cache_size(N) for "builtin:N"; the last one given wins), and the shared zone.
+    fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<&'static crate::shm::Zone>), String> {
         let at = |m: String| format!("{m} in {}", d.at);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;
@@ -2715,7 +2720,8 @@ impl Builder<'_> {
             zone = Some(crate::shm::zone(name, n).map_err(at)?);
         }
         let cache = d.args.iter().all(|a| a != "off" && a != "none");
-        Ok((cache, zone.filter(|_| cache)))
+        let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(crate::tls::BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });
+        Ok((cache, builtin.unwrap_or(crate::tls::BUILTIN), zone.filter(|_| cache)))
     }
 
     fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
@@ -2772,7 +2778,7 @@ impl Builder<'_> {
                 "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
                 "ssl_session_tickets" => l.sessions.tickets = flag(d).map_err(at)?,
-                "ssl_session_cache" => (l.sessions.cache, l.sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (l.sessions.cache, l.sessions.builtin, l.sessions.zone) = self.session_cache(d)?,
                 "ssl_session_timeout" => l.sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_conf_command" => {
                     if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
@@ -2953,7 +2959,7 @@ impl Builder<'_> {
     fn http(&mut self, block: &[Directive]) -> Result<Vec<Server>, String> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"), self.path("uwsgi_temp"));
         let ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], tls: Some(crate::tls::client((true, false, [true, true]), None, None)?), ..SslTo::default() };
-        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, ssi_value_length: 256, scgi_store_access: 0o600, uwsgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, uwsgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
+        let mut level = Level { error_log: self.errors.clone(), limit_req_log_level: 4, limit_req_status: 503, limit_conn_log_level: 4, limit_conn_status: 503, real_ip_header: "X-Real-IP".into(), http2_chunk_size: 8 << 10, http2_body_preread_size: 1 << 16, http2_max_concurrent_streams: 128, http3_stream_buffer_size: 64 << 10, http3: true, http3_max_concurrent_streams: 128, quic_active_connection_id_limit: 2, client_header_timeout: Duration::from_secs(60), client_body_timeout: Duration::from_secs(60), root: self.path("html"), default_type: "text/plain".into(), gzip_http_11: true, sub_filter_once: true, dav_access: 0o600, proxy_store_access: 0o600, fastcgi_store_access: 0o600, ssi_value_length: 256, scgi_store_access: 0o600, uwsgi_store_access: 0o600, fastcgi_pass_request_headers: true, gzip_proxied: GZIP_PROXIED[0].1, etag: true, gzip_min_length: 20, proxy_cache_min_uses: 1, fastcgi_cache_min_uses: 1, scgi_cache_min_uses: 1, uwsgi_cache_min_uses: 1, proxy_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, proxy_cache_lock_age: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, fastcgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, scgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_timeout: crate::cache::LOCK_TIMEOUT, uwsgi_cache_lock_age: crate::cache::LOCK_TIMEOUT, proxy_cache_convert_head: true, max_body: 1 << 20, max_headers: 1000, header_buffer: 1 << 10, proxy_http_11: true, proxy_buffer_size: 4 << 10, subrequest_output_buffer_size: 4 << 10, proxy_buffering: true, proxy_buffers: (8, 4 << 10), proxy_max_temp_file_size: 1 << 30, proxy_temp_path: proxy_temp, proxy_temp_levels: vec![1, 2], large_header_buffers: (4, 8 << 10), ignore_invalid_headers: true, merge_slashes: true, if_modified_since: Some(false), log_not_found: true, uninitialized_variable_warn: true, index: vec![Template::parse("index.html")?], body_buffer: 16 << 10, body_temp_path: temp, absolute_redirect: true, server_tokens: true, chunked: true, port_in_redirect: true,
             keepalive_requests: 1000, keepalive_timeout: Duration::from_secs(75), keepalive_time: Duration::from_secs(3600), keepalive_disable_msie6: true, lingering_close: Some(false), lingering_time: Duration::from_secs(30), lingering_timeout: Duration::from_secs(5), msie_padding: true,
             resolver_timeout: Duration::from_secs(30), proxy_connect_timeout: Duration::from_secs(60), proxy_pass_request_headers: true, proxy_pass_request_body: true, fastcgi_pass_request_body: true, fastcgi_request_buffering: true, fastcgi_buffering: true, grpc_buffer_size: 4 << 10, grpc_timeouts: [Duration::from_secs(60); 3], grpc_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_timeouts: [Duration::from_secs(60); 3], uwsgi_timeouts: [Duration::from_secs(60); 3], uwsgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), scgi_next_upstream: (vec!["error".into(), "timeout".into()], 0, Duration::ZERO), proxy_request_buffering: true, mirror_request_body: true, proxy_redirect: Some(Vec::new()), ssl_verify_depth: 1, ssl_protocols: [true, true], proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, uwsgi_pass_request_headers: true, uwsgi_pass_request_body: true, scgi_pass_request_headers: true, scgi_pass_request_body: true, scgi_buffering: true, scgi_request_buffering: true, proxy_next_upstream: vec!["error".into(), "timeout".into()], fastcgi_next_upstream: vec!["error".into(), "timeout".into()], memcached_next_upstream: vec!["error".into(), "timeout".into()], memcached_buffer_size: 4 << 10, memcached_timeouts: [Duration::from_secs(60); 3], proxy_read_timeout: Duration::from_secs(60), fastcgi_read_timeout: Duration::from_secs(60), fastcgi_send_timeout: Duration::from_secs(60), fastcgi_connect_timeout: Duration::from_secs(60), fastcgi_buffer_size: 4 << 10, fastcgi_buffers: (8, 4 << 10), fastcgi_max_temp_file_size: 1 << 30, fastcgi_temp_path: fastcgi_temp, fastcgi_temp_levels: vec![1, 2], scgi_buffer_size: 4 << 10, scgi_buffers: (8, 4 << 10), scgi_max_temp_file_size: 1 << 30, scgi_temp_path: scgi_temp, scgi_temp_levels: vec![1, 2], uwsgi_buffer_size: 4 << 10, uwsgi_buffers: (8, 4 << 10), uwsgi_max_temp_file_size: 1 << 30, uwsgi_temp_path: uwsgi_temp, uwsgi_temp_levels: vec![1, 2], uwsgi_buffering: true, uwsgi_request_buffering: true, proxy_send_timeout: Duration::from_secs(60), send_timeout: Duration::from_secs(60), sendfile_max_chunk: 2 << 20, mp4_buffer_size: 512 << 10, mp4_max_buffer_size: 10 << 20, tcp_nodelay: true, open_file_cache_use: crate::ofc::Use { valid: 60, min_uses: 1, errors: false }, autoindex_exact_size: true, ..Level::default() };
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
@@ -3046,7 +3052,10 @@ impl Builder<'_> {
         fn declare(block: &[Directive]) {
             const REGEXES: &[&str] = &["location", "if", "rewrite", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path", "proxy_cookie_flags"];
             for d in block {
-                if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set" || d.name == "auth_request_set") { crate::vars::add_user(name); }
+                if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set" || d.name == "auth_request_set") {
+                    if d.name == "set" { crate::vars::add_set(name); }
+                    crate::vars::add_user(name);
+                }
                 if REGEXES.contains(&d.name.as_str()) { d.args.iter().flat_map(|a| capture_names(a)).for_each(crate::vars::add_user); }
                 if d.name == "map" { d.block.iter().flatten().filter(|e| e.name.starts_with('~')).flat_map(|e| capture_names(&e.name)).for_each(crate::vars::add_user); }
                 declare(d.block.as_deref().unwrap_or_default());
@@ -3466,7 +3475,7 @@ impl Builder<'_> {
                 }
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
-                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.builtin, level.ssl_sessions.zone) = self.session_cache(d)?,
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
@@ -3536,6 +3545,7 @@ impl Builder<'_> {
                 }
                 "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
                 "rewrite_log" => level.rewrite_log = flag(d).map_err(at)?,
+                "uninitialized_variable_warn" => level.uninitialized_variable_warn = flag(d).map_err(at)?,
                 "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
                 "ignore_invalid_headers" => level.ignore_invalid_headers = flag(d).map_err(at)?,
                 "underscores_in_headers" => level.underscores_in_headers = flag(d).map_err(at)?,
@@ -3898,9 +3908,6 @@ impl Builder<'_> {
                     size(&d.args[0]).map_err(|_| invalid())?;
                     self.obsolete.push(format!("\"send_lowat\" is not supported, ignored in {}", d.at));
                 }
-                // Only checked: it decides whether nginx warns in its error log of a variable used
-                // before it is set, which twinx never does; the response is the same.
-                "uninitialized_variable_warn" => { flag(d).map_err(at)?; }
                 // Obsolete: nginx only warns, whatever the value.
                 "http2_max_field_size" | "http2_max_header_size" | "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" => {
                     let instead = match d.name.as_str() { "http2_max_requests" => "keepalive_requests", "http2_idle_timeout" => "keepalive_timeout", "http2_recv_timeout" => "client_header_timeout", _ => "large_client_header_buffers" };
@@ -3916,8 +3923,11 @@ impl Builder<'_> {
                     let n: u64 = d.args[0].parse().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
                     if !n.is_power_of_two() { return Err(at(format!("\"{}\" directive must be a power of two", d.name))) }
                 }
+                // nginx compiles a pool name with variables as a complex value and looks the pool
+                // up at run time, so only the variables are checked at load.
                 "aio" => match d.args[0].as_str() {
                     "on" | "off" | "threads" | "threads=default" => {}
+                    a if a.starts_with("threads=") && a[8..].contains('$') => { Template::parse(&a[8..]).map_err(at)?; }
                     a if a.starts_with("threads=") && self.thread_pools.iter().any(|p| *p == a[8..]) => {}
                     a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                     _ => return Err(invalid()),
@@ -6906,6 +6916,9 @@ mod tests {
         let c = build_text("thread_pool p threads=2 max_queue=16; timer_resolution 100ms; events { epoll_events 1; worker_aio_requests 16; accept_mutex on; accept_mutex_delay 100ms; } http { aio threads=p; server { location / { aio threads=default; } } } thread_pool q threads=1;").unwrap();
         assert_eq!(c.timer_resolution, Duration::from_millis(100));
         assert_eq!(build_text("events { }").unwrap().timer_resolution, Duration::ZERO);
+        // A pool name with variables is looked up at run time, as nginx does.
+        assert!(build_text("events { } http { aio threads=$host; server { location / { aio threads=pool_${uri}; } } }").is_ok());
+        assert!(build_text("events { } http { aio threads=$nope; }").unwrap_err().starts_with("unknown \"nope\" variable"));
         for (conf, err) in [
             ("thread_pool p threads=2; thread_pool p threads=3; events { }", "duplicate thread pool \"p\""),
             ("thread_pool p threads=0; events { }", "invalid threads value \"threads=0\""),
@@ -7082,6 +7095,12 @@ mod tests {
         assert_eq!(refused("ssl_session_cache builtin:1k;"), "invalid session cache \"builtin:1k\" in t.conf:1");
         assert_eq!(refused("ssl_session_cache builtin:;"), "invalid session cache \"builtin:\" in t.conf:1");
         assert!(build_text("http { ssl_session_cache builtin:1000; }").is_ok());
+        let builtin = |conf: &str| build_text(&format!("http {{ server {{ {conf} }} }}")).unwrap().servers[0].level.ssl_sessions.builtin;
+        assert_eq!(builtin("ssl_session_cache builtin:1000;"), 1000);
+        assert_eq!(builtin("ssl_session_cache builtin;"), 20480);
+        assert_eq!(builtin("ssl_session_cache builtin:1 builtin;"), 20480);
+        assert_eq!(builtin("ssl_session_cache builtin builtin:7;"), 7);
+        assert_eq!(builtin("ssl_session_cache shared:B:1m builtin:7;"), 7);
         assert_eq!(refused("ssl_session_cache shared:S:1m; server { ssl_session_cache builtin shared:S:2m; }"), "the size 2097152 of shared memory zone \"S\" conflicts with already declared size 1048576 in t.conf:1");
         assert!(build_text("http { ssl_session_cache shared:S:1m; server { ssl_session_cache shared:S:1m; } }").is_ok());
     }

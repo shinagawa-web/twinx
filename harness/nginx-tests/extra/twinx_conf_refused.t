@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(132);
+	->has_daemon('openssl')->plan(139);
 
 ###############################################################################
 
@@ -183,6 +183,21 @@ my @texts = (
 	'emerg "debug_points" directive is duplicate',
 	'pcre_jit not on or off' => '{ pcre_jit yes; events { } }',
 	'emerg invalid value "yes" in "pcre_jit" directive, it must be "on" or "off"',
+	'thread_pool given twice' => '{ thread_pool p threads=1; thread_pool p threads=2; events { } }',
+	'emerg duplicate thread pool "p"',
+	'thread_pool of no threads' => '{ thread_pool p threads=0; events { } }',
+	'emerg invalid threads value "threads=0"',
+	'thread_pool threads not a number' => '{ thread_pool p threads=x; events { } }',
+	'emerg invalid threads value "threads=x"',
+	'thread_pool max_queue not a number'
+		=> '{ thread_pool p threads=1 max_queue=x; events { } }',
+	'emerg invalid max_queue value "max_queue=x"',
+	'thread_pool without threads' => '{ thread_pool p max_queue=1; events { } }',
+	'emerg "thread_pool" must have "threads" parameter',
+	'aio in a thread pool not defined, said' => 'aio threads=nosuch;',
+	'emerg unknown thread pool "nosuch"',
+	'read_ahead in gigabytes' => 'read_ahead 2g;',
+	'emerg "read_ahead" directive invalid value',
 	'open_file_cache_events not on or off' => 'open_file_cache_events Yes;',
 	'emerg invalid value "Yes" in "open_file_cache_events" directive, it must be "on" or "off"',
 	'connection_pool_size not a multiple of 16' => 'connection_pool_size 120;',

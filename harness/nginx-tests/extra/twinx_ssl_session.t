@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use Socket qw/ CRLF /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl rewrite socket_ssl/)
-	->has_daemon('openssl')->plan(16);
+	->has_daemon('openssl')->plan(20);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -87,6 +87,18 @@ http {
             return 200 "$ssl_session_reused";
         }
     }
+
+    server {
+        listen       127.0.0.1:8447 ssl;
+        server_name  localhost;
+
+        ssl_session_cache builtin:1;
+        ssl_session_tickets off;
+
+        location / {
+            return 200 "$ssl_session_reused";
+        }
+    }
 }
 
 EOF
@@ -139,6 +151,21 @@ like((get(8443, 0x0303, $ses))[0], qr/^r/m, 'tickets, second time, TLSv1.2');
 
 like((get(8444, 0x0303, $ses))[0], qr/^r/m, 'shared, first time, TLSv1.2');
 like((get(8444, 0x0303, $ses))[0], qr/^r/m, 'shared, second time, TLSv1.2');
+
+# builtin:N holds N sessions: with builtin:1, a second session takes the
+# place of the first, so only the newest one is resumed
+
+foreach my $version (0x0304, 0x0303) {
+	my $name = $version == 0x0304 ? 'TLSv1.3' : 'TLSv1.2';
+
+	my (undef, $first) = get(8447, $version);
+	my (undef, $second) = get(8447, $version);
+
+	like((get(8447, $version, $second))[0], qr/^r/m,
+		"builtin:1, newest resumed, $name");
+	like((get(8447, $version, $first))[0], qr/^\.$/m,
+		"builtin:1, older not resumed, $name");
+}
 
 ###############################################################################
 
