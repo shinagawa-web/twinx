@@ -7,13 +7,15 @@
 # nginx gives (status and body).
 #
 # thread_pool makes a pool that "aio threads=<pool>" reads files with; its row
-# serves files from such a location. epoll_events, worker_aio_requests (with
-# "aio on" in a location of its own) and accept_mutex_delay (with accept_mutex
-# on) change nothing a client sees: their rows check that the answers are the
-# same (no-ops). timer_resolution makes nginx update its clock only every
-# interval, not after each event: with 60s, $msec and the Date header stay the
-# same over a second, where without it they move on. It runs in a second run of
-# its own, since it changes the clock of every answer.
+# serves files from such a location, and from one that names the pool with a
+# variable, which nginx looks up at run time. epoll_events,
+# worker_aio_requests (with "aio on" in a location of its own) and
+# accept_mutex_delay (with accept_mutex on) change nothing a client sees:
+# their rows check that the answers are the same (no-ops). timer_resolution
+# makes nginx update its clock only every interval, not after each event: with
+# 60s, $msec and the Date header stay the same over a second, where without it
+# they move on. It runs in a second run of its own, since it changes the clock
+# of every answer.
 # Checked against nginx 1.30.6.
 
 ###############################################################################
@@ -51,13 +53,16 @@ my @rows = (
 my $large = join('', map { sprintf "%06d\n", $_ } 1 .. 20000);
 
 # the requests of the "same" rows and nginx's answers: status and body;
-# /pool/ reads with "aio threads=pool1", /aio/ with "aio on"
+# /pool/ reads with "aio threads=pool1", /var/ with "aio threads=$arg_pool",
+# /aio/ with "aio on"
 
 my @answers = (
 	[ '/index.html', 200, 'index' ],
 	[ '/pool/large.html', 200, $large ],
 	[ '/pool/index.html', 200, 'index' ],
 	[ '/pool/missing.html', 404, undef ],
+	[ '/var/large.html?pool=pool1', 200, $large ],
+	[ '/var/index.html?pool=pool1', 200, 'index' ],
 	[ '/aio/large.html', 200, $large ],
 	[ '/aio/index.html', 200, 'index' ],
 );
@@ -72,7 +77,7 @@ for (my $n = 0; $n < @rows / 4; $n++) {
 	}
 }
 
-for my $dir ('', 'pool/', 'aio/') {
+for my $dir ('', 'pool/', 'var/', 'aio/') {
 	mkdir $t->testdir() . "/$dir" if $dir;
 	$t->write_file("${dir}index.html", 'index');
 	$t->write_file("${dir}large.html", $large);
@@ -123,12 +128,14 @@ diag("events: " . (grep { $_ } values %passed) . " of " . @names);
 ###############################################################################
 
 # the configuration with what is set in main and in events; a run without the
-# thread pool reads /pool/ and /aio/ without aio; a sub that names $t would
-# keep it alive past the end of the tests, and its checks of error.log with it
+# thread pool reads /pool/, /var/ and /aio/ without aio; a sub that names $t
+# would keep it alive past the end of the tests, and its checks of error.log
+# with it
 
 sub conf {
 	my ($main, $events, $plain) = @_;
 	my $pool = $plain ? '' : 'aio threads=pool1;';
+	my $var = $plain ? '' : 'aio threads=$arg_pool;';
 	my $aio = $plain ? '' : 'aio on;';
 
 	return <<"END";
@@ -153,6 +160,7 @@ http {
 
         location = /msec { return 200 \$msec; }
         location /pool/ { $pool }
+        location /var/ { $var }
         location /aio/ { $aio }
     }
 }
