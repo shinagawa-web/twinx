@@ -6676,6 +6676,8 @@ pub(crate) mod tests {
             location /c {{ fastcgi_cache F; fastcgi_cache_valid 302 1m; fastcgi_pass {addr}; }} location /n {{ fastcgi_cache F; fastcgi_cache_valid 200 1m; fastcgi_pass {addr}; }} \
             location /v {{ fastcgi_cache $arg_z; fastcgi_cache_valid 1m; fastcgi_pass {addr}; }} location /o {{ fastcgi_cache off; fastcgi_pass {addr}; }} }} }}", dir.display());
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        // As at startup: with use_temp_path=on the cache writes through fastcgi_temp_path.
+        crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
         let first = exchanged(s, "/c");
         assert!(first.starts_with("HTTP/1.1 302 ") && first.ends_with("\r\n\r\n0\n"), "{first}");
@@ -6743,6 +6745,7 @@ pub(crate) mod tests {
         let text = format!("http {{ fastcgi_cache_path {} keys_zone=F:1m; server {{ fastcgi_cache_key $uri; fastcgi_cache F; fastcgi_cache_valid 1m; \
             location /s {{ fastcgi_cache_use_stale http_500 error; fastcgi_pass {addr}; }} location /p {{ fastcgi_pass {addr}; }} }} }}", dir.display());
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
         assert!(exchanged(s, "/s").ends_with("\r\n\r\n0\n"));
         let stale = exchanged(s, "/s");
@@ -6775,6 +6778,7 @@ pub(crate) mod tests {
             location /m {{ fastcgi_cache_min_uses 2; fastcgi_pass {addr}; }} location /b {{ fastcgi_cache_bypass $arg_b; fastcgi_pass {addr}; }} \
             location /n {{ fastcgi_no_cache $arg_n; fastcgi_pass {addr}; }} }} }}", dir.display());
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
         let count = || *told.told.lock().unwrap();
         exchanged(s, "/m");
