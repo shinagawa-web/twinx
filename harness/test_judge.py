@@ -402,9 +402,10 @@ class StageMarkers(unittest.TestCase):
 
     def test_main_marks_the_extra_files_of_stage10(self):
         stages = run_tests.tomllib.loads((run_tests.HARNESS / "stages.toml").read_text())
-        for name in ("twinx_directives.t", "twinx_upstream_cut_off.t", "twinx_gzip_postpone.t",
-                     "twinx_listen_options.t", "twinx_postpone_output.t",
-                     "twinx_uninitialized_variable_warn.t", "twinx_worker_cpu_affinity.t"):
+        for name in ("twinx_directives.t", "twinx_access_log_buffer.t", "twinx_upstream_cut_off.t",
+                     "twinx_gzip_postpone.t", "twinx_listen_options.t", "twinx_postpone_output.t",
+                     "twinx_ssl_buffer_size.t", "twinx_uninitialized_variable_warn.t",
+                     "twinx_worker_cpu_affinity.t"):
             with self.subTest(name=name):
                 self.assertNotIn(name, stages["stage10"]["files"])
                 self.assertIn(name, run_tests.stage_lists()[10])
