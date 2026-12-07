@@ -2840,7 +2840,14 @@ impl Builder<'_> {
         };
         let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
         let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false) };
-        s.tls = Some(crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify)?);
+        // nginx makes no context for a module that is not used, so what rustls cannot make, as
+        // protocols of none of TLS 1.2 and 1.3, is let be there: a lower level that uses it makes
+        // it again, and fails then (#1046).
+        s.tls = match crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify) {
+            Ok(tls) => Some(tls),
+            Err(e) if used => return Err(e),
+            Err(_) => None,
+        };
         Ok(())
     }
 
@@ -4054,7 +4061,8 @@ impl Builder<'_> {
         if let Some(redirects) = redirects { level.proxy_redirect = redirects; }
         let ssl = level.proxy.as_ref().is_some_and(|p| p.ssl);
         let used = [ssl && !level.grpc && !level.uwsgi, ssl && level.grpc, ssl && level.uwsgi];
-        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0]) {
+        let unmade = [&level.proxy_ssl, &level.grpc_ssl, &level.uwsgi_ssl].map(|s| s.tls.is_none());
+        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0] || (used[m.0] && unmade[m.0])) {
             self.ssl_to_tls([&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module], used[module], name)?;
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
@@ -7307,6 +7315,17 @@ mod tests {
         let c = build_text("events { } stream { proxy_ssl_protocols TLSv1.3; server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9001; proxy_ssl on; proxy_ssl_protocols TLSv1.2; proxy_ssl_protocols TLSv1.2 TLSv1; } }").unwrap();
         assert_eq!(c.warnings, ["duplicate value \"TLSv1.2\" in t.conf:1"]);
         assert_eq!(c.stream[0].proxy_ssl_protocols, [true, false]);
+    }
+
+    #[test]
+    fn upstream_ssl_protocols_twinx_cannot_speak_are_refused_only_where_used() {
+        // nginx makes no context where the module is not used: only TLS 1.0 there still warns (#1046).
+        for m in ["proxy", "grpc", "uwsgi"] {
+            let c = build_text(&format!("events {{ }} http {{ server {{ location / {{ {m}_ssl_protocols TLSv1; {m}_ssl_protocols TLSv1; }} }} }}")).unwrap();
+            assert_eq!(c.warnings, ["duplicate value \"TLSv1\" in t.conf:1"], "{m}");
+        }
+        // A lower level that uses it makes it again, and is refused.
+        assert!(build_text("events { } http { server { location / { proxy_ssl_protocols TLSv1; location /a { proxy_pass https://127.0.0.1:8081; } } } }").is_err());
     }
 
     #[test]
