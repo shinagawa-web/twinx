@@ -63,7 +63,9 @@ TIMEOUT = 300
 
 PLAN = re.compile(r"^1\.\.(\d+)(?:\s*#\s*skip\S*\s*(.*))?$", re.IGNORECASE)
 RESULT = re.compile(r"^(not )?ok (\d+)\b(.*)$")
-SKIP = re.compile(r"#\s*skip", re.IGNORECASE)
+# A skipped subtest: "# skip reason", or "# TODO & SKIP reason", which Test::More
+# prints for todo_skip, a subtest that never ran, as "not ok".
+SKIP = re.compile(r"#\s*(?:todo\s*&\s*)?skip", re.IGNORECASE)
 DIRECTIVE = re.compile(r"\s#\s*(todo|skip)\b.*$", re.IGNORECASE)
 
 

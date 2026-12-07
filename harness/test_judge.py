@@ -16,6 +16,7 @@ from pathlib import Path
 JUDGE = Path(__file__).resolve().parent / "judge.py"
 sys.path.insert(0, str(JUDGE.parent))
 import same_as_main  # noqa: E402
+import run_tests  # noqa: E402
 DONE = "access_log_variables.t"  # stage 1
 OPEN = "map.t"  # not in stage 1
 
@@ -91,6 +92,26 @@ class Judge(unittest.TestCase):
         self.assertTrue(verdict["passed"])
         self.assertNotIn("docs_only", verdict)
         self.assertNotIn("Docs only", comment)
+
+
+class ParseTap(unittest.TestCase):
+    """How parse_tap reads each TAP result line (#1014)."""
+
+    def test_lines(self):
+        cases = [
+            ("ok 2 - name", {"2 name": "ok"}),
+            ("ok 3 # skip reason", {"3": "skip"}),
+            ("ok 3 # SKIP reason", {"3": "skip"}),
+            ("not ok 5 # TODO & SKIP reason", {"5": "skip"}),  # Test::More todo_skip: never ran
+            ("not ok 5 # todo & skip reason", {"5": "skip"}),
+            ("not ok 4 - name # TODO reason", {"4 name": "not ok"}),  # ran and failed
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                tests, planned, skip_all = run_tests.parse_tap(f"1..6\n{line}\n")
+                self.assertEqual(tests, expected)
+                self.assertEqual(planned, 6)
+                self.assertIsNone(skip_all)
 
 
 class SameAsMain(unittest.TestCase):
