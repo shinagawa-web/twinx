@@ -378,6 +378,32 @@ def shard_files(files, count, seconds):
     return [sorted(part, key=position.get) for part in parts]
 
 
+def plan_split(files, count, seconds):
+    parts = shard_files(files, count, seconds)
+    return {"count": count, "files": {name: i + 1 for i, part in enumerate(parts) for name in part}}
+
+
+def read_split(path):
+    plan = json.loads(Path(path).read_text())
+    count, placed = plan["count"], plan["files"]
+    if not isinstance(count, int) or count < 1 or not isinstance(placed, dict):
+        raise ValueError(f"not a split: {path}")
+    return plan
+
+
+def handed_shard(files, index, count, plan):
+    if plan["count"] != count:
+        raise ValueError(f"the split is for {plan['count']} shards, not {count}")
+
+    def place(name):
+        part = plan["files"].get(name)
+        if isinstance(part, int) and 1 <= part <= count:
+            return part
+        return int(hashlib.sha256(name.encode()).hexdigest(), 16) % count + 1
+
+    return [name for name in files if place(name) == index]
+
+
 def merge_shards(parts):
     shards = {}
     for part in parts:
@@ -500,8 +526,9 @@ def main():
                         help="run twinx check on each configuration a test starts twinx with (twinx only)")
     parser.add_argument("--over", help="with --nginx: run only the files of $NGINX_TESTS_EXTRA that run, "
                         "and write these results (from --out) with theirs laid over them to --out")
-    parser.add_argument("--shard", help="I/N: run only the I-th of N parts of the files (shard_files), "
-                        "split by the seconds in --durations")
+    parser.add_argument("--shard", help="I/N: run only the I-th of N parts of the files, as --split places them")
+    parser.add_argument("--split", help="the split every shard is handed (from plan_split); "
+                        "files it does not place go by the hash of their name")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("NGINX_TESTS_JOBS", 8)))
     args = parser.parse_args()
     if args.check_configs and not args.twinx:
@@ -516,6 +543,14 @@ def main():
             parser.error("--shard needs I/N with 1 <= I <= N")
         if args.over:
             parser.error("--shard does not go with --over")
+        if not args.split:
+            parser.error("--shard needs --split")
+        try:
+            plan = read_split(args.split)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"--split: {error}")
+    elif args.split:
+        parser.error("--split needs --shard")
 
     if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
         print("harness: cannot reach the Docker daemon", file=sys.stderr)
@@ -529,7 +564,11 @@ def main():
     split = None
     if shard:
         split = sorted(files)
-        files = shard_files(files, shard[1], read_seconds(args.durations))[shard[0] - 1]
+        try:
+            files = handed_shard(files, shard[0], shard[1], plan)
+        except ValueError as error:
+            print(f"harness: {error}", file=sys.stderr)
+            return 2
 
     binary = None
     if args.twinx:

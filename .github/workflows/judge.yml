@@ -19,6 +19,7 @@ jobs:
       contents: read
     outputs:
       sha: ${{ steps.main.outputs.sha }}
+      split: ${{ steps.split.outputs.split }}
     steps:
       - name: Read main's commit
         id: main
@@ -28,6 +29,33 @@ jobs:
           sha=$(gh api "repos/${{ github.repository }}/commits/main" --jq .sha)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "judge: no commit for main ($sha)" >&2; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.main.outputs.sha }}
+          persist-credentials: false
+
+      - name: Name nginx's results
+        id: keys
+        shell: bash
+        run: 'harness/judge-keys.sh >> "$GITHUB_OUTPUT"'
+
+      - name: Restore nginx's results
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/judge/out/reference.json
+          key: ${{ steps.keys.outputs.reference }}
+
+      - name: Split the files once for every shard
+        id: split
+        run: |
+          split=$(python3 -I -c '
+          import json, sys
+          sys.path.insert(0, sys.argv[1])
+          import run_tests
+          print(json.dumps(run_tests.plan_split(run_tests.run_files(), 4, run_tests.read_seconds(sys.argv[2]))))' \
+            "$PWD/harness" "$RUNNER_TEMP/judge/out/reference.json")
+          echo "split=$split" >> "$GITHUB_OUTPUT"
 
   shard:
     name: nginx-tests ${{ matrix.shard }}/4
@@ -133,8 +161,12 @@ jobs:
           path: ${{ runner.temp }}/judge/out/reference.json
           key: ${{ steps.keys.outputs.reference }}
 
-      - name: Keep main's seconds for the split
-        run: '[ ! -f "$JUDGE_DIR/out/reference.json" ] || cp "$JUDGE_DIR/out/reference.json" "$JUDGE_DIR/out/durations.json"'
+      - name: Keep main's seconds for the order and the handed split
+        env:
+          SPLIT: ${{ needs.main.outputs.split }}
+        run: |
+          [ ! -f "$JUDGE_DIR/out/reference.json" ] || cp "$JUDGE_DIR/out/reference.json" "$JUDGE_DIR/out/durations.json"
+          printf '%s\n' "$SPLIT" > "$JUDGE_DIR/out/split.json"
 
       - name: Measure the pull request
         id: measure
