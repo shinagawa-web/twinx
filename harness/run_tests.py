@@ -105,41 +105,6 @@ def build_base_image(target):
 
 
 EXTRA_NAME = re.compile(r"[A-Za-z0-9_.-]+\.t")
-STAGE_MARKER = re.compile(rb"^#[ \t]*twinx-stage:[ \t]*([1-9][0-9]{0,3})[ \t]*\r?$", re.MULTILINE)
-
-
-def stage_markers(extra_dir):
-    found = {}
-    directory = Path(extra_dir)
-    if not directory.is_dir():
-        return found
-    for path in sorted(directory.glob("*.t")):
-        if not EXTRA_NAME.fullmatch(path.name) or not path.is_file():
-            continue
-        try:
-            match = STAGE_MARKER.search(path.read_bytes())
-        except OSError:
-            continue
-        if match:
-            found.setdefault(int(match.group(1)), []).append(path.name)
-    return found
-
-
-def stage_lists(harness=HARNESS):
-    stages = tomllib.loads((Path(harness) / "stages.toml").read_text())
-    lists = {int(k[len("stage"):]): list(v.get("files", [])) for k, v in stages.items()
-             if k.startswith("stage") and k[len("stage"):].isdigit()}
-    for n, names in stage_markers(Path(harness) / "nginx-tests" / "extra").items():
-        lists.setdefault(n, []).extend(names)
-    seen = set()
-    for n in sorted(lists):
-        kept = []
-        for name in lists[n]:
-            if name not in seen:
-                seen.add(name)
-                kept.append(name)
-        lists[n] = kept
-    return {n: lists[n] for n in sorted(lists) if lists[n]}
 
 
 def place_states(data, extra):

@@ -71,7 +71,7 @@ class Judge(unittest.TestCase):
         return judge(self, pr, nginx, extra, branch)
 
     def test_the_branch_name_sets_no_role(self):
-        for branch in ("claude/fix-stage1-get", "claude/other", "feature"):
+        for branch in ("claude/fix-get", "claude/other", "feature"):
             for extra in ((), ("--docs-only",)):
                 verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}),
                                               extra=extra, branch=branch)
@@ -81,17 +81,17 @@ class Judge(unittest.TestCase):
                 self.assertNotIn("target", verdict)
                 self.assertNotIn("Role:", comment)
 
-    def test_completed_stage_subtest_that_fails_fails(self):
+    def test_judged_subtest_that_fails_fails(self):
         verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "not ok"}))
         self.assertFalse(verdict["passed"])
         self.assertEqual(verdict["problems"], [f"subtests of judged files fail: {DONE} (2)"])
         self.assertIn("## judge: fail", comment)
 
-    def test_completed_stage_file_missing_fails(self):
+    def test_judged_file_missing_fails(self):
         verdict, _ = self.judge({"files": {}})
         self.assertEqual(verdict["problems"], [f"subtests of judged files fail: {DONE} (1, 2)"])
 
-    def test_open_stage_file_may_fail(self):
+    def test_pending_file_may_fail(self):
         pr = results({"1 - get": "ok", "2 - head": "ok"})
         pr["files"][OPEN] = {"tests": {"1 - map": "not ok"}}
         verdict, comment = self.judge(pr)
@@ -100,7 +100,6 @@ class Judge(unittest.TestCase):
         self.assertEqual(verdict["pending"], [OPEN])
         self.assertEqual(verdict["failing"], [OPEN])
         self.assertIn("- 1 of 1 judged files pass", comment)
-        self.assertNotIn("stage", comment.lower())
 
     def test_comment_layout(self):
         pr = results({"1 - get": "ok", "2 - head": "ok"})
@@ -112,7 +111,6 @@ class Judge(unittest.TestCase):
                                   f"- Failing: `{OPEN}`\n\n"
                                   f"main `{'0' * 7}`, pull request head `{'1' * 7}`\n")
         self.assertNotIn("|", comment)
-        self.assertNotIn("stage", comment.lower())
 
     def test_subtest_nginx_fails_is_not_expected(self):
         nginx = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "not ok"}}}}
@@ -351,7 +349,7 @@ class DidNotRun(unittest.TestCase):
     def with_done(self, name, file):
         return {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}}, name: file}}
 
-    def test_open_stage_file_that_did_not_run_is_named(self):
+    def test_pending_file_that_did_not_run_is_named(self):
         verdict, comment = judge(self, self.with_done(OPEN, self.DEAD), self.with_done(OPEN, self.DEAD))
         self.assertTrue(verdict["passed"])
         self.assertEqual(verdict["did_not_run"], {OPEN: self.WHY})
@@ -359,7 +357,7 @@ class DidNotRun(unittest.TestCase):
         self.assertIn(f"- Files that did not run on nginx, so nothing of them is compared: `{OPEN}` ({self.WHY})",
                       comment)
 
-    def test_completed_stage_file_that_did_not_run_fails(self):
+    def test_judged_file_that_did_not_run_fails(self):
         nginx = {"files": {DONE: self.DEAD}}
         verdict, comment = judge(self, {"files": {DONE: self.DEAD}}, nginx)
         self.assertFalse(verdict["passed"])
@@ -500,7 +498,7 @@ class ReferenceOverMain(unittest.TestCase):
         changed = [f for f in self.mains if f.startswith("twinx_")][-1]
         (self.extra / changed).write_text("changed")
         (self.extra / "proxy_h2_keepalive.t").write_text("out")
-        (self.extra / "twinx_unstaged_new.t").write_text("added, in no state of main")
+        (self.extra / "twinx_unlisted_new.t").write_text("added, in no state of main")
         with mock.patch.dict(os.environ, {"NGINX_TESTS_EXTRA": str(self.extra)}):
             os.environ.pop("NGINX_TESTS_PR_STATES", None)
             self.assertEqual(run_tests.extra_rerun(), [changed])
@@ -508,16 +506,16 @@ class ReferenceOverMain(unittest.TestCase):
             os.environ.pop("NGINX_TESTS_EXTRA", None)
             self.assertEqual(run_tests.extra_rerun(), [])
 
-    def test_staged_new_files_run_too(self):
+    def test_listed_new_files_run_too(self):
         (self.extra / "twinx_new.t").write_text("new")
-        listed = self.extra / "staged.json"
+        listed = self.extra / "listed.json"
         listed.write_text(json.dumps({"states": {}, "files": ["twinx_new.t"]}))
         env = {"NGINX_TESTS_EXTRA": str(self.extra), "NGINX_TESTS_PR_STATES": str(listed)}
         with mock.patch.dict(os.environ, env):
             self.assertEqual(run_tests.extra_rerun(), ["twinx_new.t"])
 
     def test_merge_lays_fresh_results_over_mains_and_leaves_no_stale_one(self):
-        base = {"summary": {"target": "nginx", "image": "main", "stage": 8, "files": 3},
+        base = {"summary": {"target": "nginx", "image": "main", "files": 3},
                 "files": {"a.t": {"tests": {"1": "ok"}}, "b.t": {"tests": {"1": "ok"}},
                           "gone.t": {"tests": {"1": "ok"}}}}
         fresh = {"summary": {"image": "main-extra"}, "files": {"b.t": {"tests": {"1": "not ok"}},
@@ -528,12 +526,11 @@ class ReferenceOverMain(unittest.TestCase):
         self.assertEqual(merged["summary"]["image"], "main-extra")
         self.assertEqual(merged["summary"]["files"], 3)
         self.assertEqual(merged["summary"]["rerun"], ["b.t", "new.t"])
-        self.assertEqual(merged["summary"]["stage"], 8)
         self.assertEqual(base["files"]["b.t"], {"tests": {"1": "ok"}})
 
     def test_the_reference_key_does_not_name_the_extra_files(self):
         (self.extra / [f for f in self.mains if f.startswith("twinx_")][-1]).write_text("changed")
-        listed = self.extra / "staged.json"
+        listed = self.extra / "listed.json"
         listed.write_text(json.dumps({"states": {}, "files": []}))
 
         def keys(env):
@@ -735,49 +732,6 @@ class JudgeByState(unittest.TestCase):
         self.assertIn("… and 5 more", problems)
 
 
-class StageMarkers(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.harness = Path(self.tmp.name)
-        self.extra = self.harness / "nginx-tests" / "extra"
-        self.extra.mkdir(parents=True)
-
-    def write(self, name, text):
-        (self.extra / name).write_text(text)
-
-    def test_markers(self):
-        self.write("twinx_a.t", "#!/usr/bin/perl\n\n# twinx-stage: 3\n\n# twinx-stage: 5\n")
-        self.write("twinx_b.t", "#!/usr/bin/perl\n# twinx-stage:10\r\nuse warnings;\n")
-        self.write("twinx_none.t", "#!/usr/bin/perl\n# not a twinx-stage: 3 line\n")
-        self.write("twinx_bad.t", "# twinx-stage: x\n  # twinx-stage: 2\n# twinx-stage: 2 and more\n")
-        self.write("twinx_zero.t", "# twinx-stage: 0\n# twinx-stage: 03\n# twinx-stage: 12345\n")
-        self.write("notes.txt", "# twinx-stage: 3\n")
-        self.assertEqual(run_tests.stage_markers(self.extra), {3: ["twinx_a.t"], 10: ["twinx_b.t"]})
-        self.assertEqual(run_tests.stage_markers(self.harness / "missing"), {})
-
-    def test_lists_take_markers_and_the_lower_stage_of_a_file_named_twice(self):
-        (self.harness / "stages.toml").write_text(
-            '[stage1]\nfiles = ["low.t", "x.t"]\n[stage3]\nfiles = ["high.t", "y.t"]\n')
-        self.write("low.t", "# twinx-stage: 5\n")
-        self.write("high.t", "# twinx-stage: 2\n")
-        self.write("new.t", "# twinx-stage: 4\n")
-        self.assertEqual(run_tests.stage_lists(self.harness),
-                         {1: ["low.t", "x.t"], 2: ["high.t"], 3: ["y.t"], 4: ["new.t"]})
-
-    def test_main_marks_the_extra_files_of_stage10(self):
-        stages = run_tests.tomllib.loads((run_tests.HARNESS / "stages.toml").read_text())
-        for name in ("twinx_directives.t", "twinx_access_log_buffer.t", "twinx_upstream_cut_off.t",
-                     "twinx_gzip_postpone.t", "twinx_listen_options.t", "twinx_postpone_output.t",
-                     "twinx_ssl_buffer_size.t", "twinx_uninitialized_variable_warn.t",
-                     "twinx_worker_cpu_affinity.t"):
-            with self.subTest(name=name):
-                self.assertNotIn(name, stages["stage10"]["files"])
-                self.assertIn(name, run_tests.stage_lists()[10])
-        files = [f for n in run_tests.stage_lists().values() for f in n]
-        self.assertEqual(len(files), len(set(files)))
-
-
 class SameAsMain(unittest.TestCase):
     def test_table(self):
         cases = [
@@ -798,7 +752,6 @@ class SameAsMain(unittest.TestCase):
             (["README.mdx"], False),
             ([".gitattributes"], False),
             (["Cargo.lock"], False),
-            (["status/stage.txt"], False),
             (["docs/loop.md", "src/main.rs"], False),
             (["src/x.rs\ndocs/a.md"], False),
         ]
@@ -870,7 +823,7 @@ class Shards(unittest.TestCase):
                 run_tests.parse_shard(bad)
 
     def part(self, shard, files, split=("a.t", "b.t")):
-        return {"summary": {"target": "twinx", "image": "i", "stage": 8, "shard": shard,
+        return {"summary": {"target": "twinx", "image": "i", "shard": shard,
                             "seconds": 10, "finished_at": "t", "split": list(split)},
                 "files": {f: {"file": f, "tests": {"1 - x": "ok"}} for f in files}}
 
@@ -996,16 +949,20 @@ class TestStates(unittest.TestCase):
         "xslt_external_entities.t", "xslt_params.t", "h3_bpf.t", "h3_bpf_upgrade.t", "ssl_provider_keys.t",
     }
 
+    UPSTREAM_COMMIT = "cf2b5bf5f98f578a0a3da13c8c507c996f5f74fe"
+    UPSTREAM_FILES = 512
+
     def setUp(self):
         self.data = run_tests.tomllib.loads((run_tests.HARNESS / "tests.toml").read_text())
         self.states = run_tests.states()
 
     def test_every_upstream_file_has_exactly_one_state(self):
+        dockerfile = (run_tests.TESTS_DIR / "Dockerfile").read_text()
+        self.assertIn(f"ARG NGINX_TESTS_COMMIT={self.UPSTREAM_COMMIT}\n", dockerfile)
         listed = self.data["judged"] + self.data["pending"] + list(self.data["out"])
         self.assertEqual(len(listed), len(set(listed)))
-        staged = {f for files in run_tests.stage_lists().values() for f in files}
-        upstream = {f for f in staged if not f.startswith("twinx_")} | self.SKIPPED_WHOLE
-        self.assertEqual(set(listed), upstream)
+        self.assertEqual(len(listed), self.UPSTREAM_FILES)
+        self.assertFalse([n for n in listed if not run_tests.EXTRA_NAME.fullmatch(n) or "/" in n])
 
     def test_lists_are_sorted_and_hold_no_extra_file(self):
         for state in ("judged", "pending"):
@@ -1019,13 +976,11 @@ class TestStates(unittest.TestCase):
             self.assertTrue(reason.strip(), name)
         self.assertEqual(set(self.data["out"]), self.SKIPPED_WHOLE | {"proxy_h2_keepalive.t"})
 
-    def test_judged_is_the_old_stages_without_proxy_h2_keepalive(self):
-        staged = {f for files in run_tests.stage_lists().values() for f in files}
+    def test_judged_is_the_listed_and_the_extra_files(self):
         judged = {n for n, s in self.states.items() if s == "judged"}
-        self.assertEqual(judged, staged - {"proxy_h2_keepalive.t"})
-        self.assertEqual(self.data["pending"], [])
         extra = {p.name for p in (run_tests.TESTS_DIR / "extra").glob("*.t")}
-        self.assertEqual({n for n in judged if n.startswith("twinx_")}, extra)
+        self.assertEqual(judged, set(self.data["judged"]) | extra)
+        self.assertEqual(self.data["pending"], [])
 
     def write(self, tmp, toml, files=()):
         (tmp / "tests.toml").write_text(toml)
@@ -1053,19 +1008,19 @@ class TestStates(unittest.TestCase):
                         ("out/twinx_c.reason", "why\n")])
             self.assertEqual(run_tests.run_files(tmp), ["a.t", "b.t", "twinx_a.t", "twinx_b.t"])
 
-    def test_main_runs_the_old_stages_without_proxy_h2_keepalive(self):
-        staged = {f for files in run_tests.stage_lists().values() for f in files}
+    def test_main_runs_the_judged_and_pending_files(self):
         with mock.patch.dict(os.environ, {}):
             os.environ.pop("NGINX_TESTS_EXTRA", None)
             files = run_tests.run_files()
         self.assertEqual(len(files), len(set(files)))
-        self.assertEqual(set(files), staged - {"proxy_h2_keepalive.t"})
+        self.assertEqual(set(files), {n for n, s in self.states.items() if s in ("judged", "pending")})
+        self.assertNotIn("proxy_h2_keepalive.t", files)
 
-    def test_the_reference_key_hashes_tests_toml_not_stages(self):
+    def test_the_reference_key_hashes_tests_toml(self):
         with tempfile.TemporaryDirectory() as tmp:
             harness = Path(tmp) / "harness"
             harness.mkdir()
-            for name in ("judge-keys.sh", "judge.sh", "run_tests.py", "tests.toml", "stages.toml"):
+            for name in ("judge-keys.sh", "judge.sh", "run_tests.py", "tests.toml"):
                 (harness / name).write_bytes((run_tests.HARNESS / name).read_bytes())
             (harness / "nginx-tests").symlink_to(run_tests.TESTS_DIR)
 
@@ -1075,8 +1030,6 @@ class TestStates(unittest.TestCase):
                 return dict(line.split("=", 1) for line in out.splitlines())["reference"]
 
             first = reference()
-            with (harness / "stages.toml").open("a") as f:
-                f.write("\n[stage99]\nfiles = []\n")
             self.assertEqual(reference(), first)
             with (harness / "tests.toml").open("a") as f:
                 f.write("\n")

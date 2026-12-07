@@ -105,7 +105,7 @@ The location has an `add_header` of its own, so it does not inherit the server's
 
 ## How it is built
 
-twinx is built by a loop: Claude Code sessions change the code, and a judge compares twinx with nginx 1.30.6 through nginx's own tests, nginx-tests, before anything merges. [docs/experiment.md](docs/experiment.md) describes the stages, the loop and what a human decides.
+twinx is built by a loop: Claude Code sessions change the code, and a judge compares twinx with nginx 1.30.6 through nginx's own tests, nginx-tests, before anything merges. [docs/experiment.md](docs/experiment.md) describes which files are judged, the loop and what a human decides.
 
 ## More
 
@@ -115,6 +115,6 @@ twinx is built by a loop: Claude Code sessions change the code, and a judge comp
 - [docs/compose.md](docs/compose.md): docker-compose files for nginx 1.30.6 that run twinx with one line changed
 - [docs/directives.md](docs/directives.md): the directives twinx accepts when serving, per nginx module
 - [docs/proxy.md](docs/proxy.md): what twinx has as a reverse proxy, what it does not have yet, and what is out of scope
-- [docs/experiment.md](docs/experiment.md): the approach, the stages and the loop
+- [docs/experiment.md](docs/experiment.md): the approach, the judged files and the loop
 - [docs/loop.md](docs/loop.md): how one change reaches main
 - [docs/performance.md](docs/performance.md): twinx measured against nginx under the same load, by hand and outside the judge (`perf/`)
