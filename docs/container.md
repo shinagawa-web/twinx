@@ -11,6 +11,8 @@
 | `/etc/nginx/conf.d/default.conf` | the official image's server on port 80, unchanged |
 | `/etc/nginx/mime.types` | the MIME types |
 | `/etc/nginx/fastcgi_params` | nginx's FastCGI parameters, for `include fastcgi_params;` |
+| `/usr/lib/nginx/modules`, `/etc/nginx/modules` | the official nginx 1.30.6 image's dynamic modules, for the same arch, and the link to them, so `load_module modules/ngx_http_geoip_module.so;` finds its file as in nginx; twinx only checks the file and loads nothing, as its modules are built in |
+| `/usr/share/doc/twinx/nginx*.copyright` | the copyright and licence files of the official image's `nginx` and `nginx-module-*` packages those modules come from |
 | `/usr/share/nginx/html` | the default `index.html` and `50x.html` |
 | `/var/log/nginx/access.log`, `error.log` | links to `/dev/stdout` and `/dev/stderr`, so `docker logs` shows both |
 | `/var/cache/nginx` | the directories for request bodies and proxied responses written to disk |
@@ -76,7 +78,7 @@ In a running container, `docker exec web twinx check /etc/nginx/nginx.conf` chec
 ## What differs from the nginx image
 
 - The command is `twinx`. There is no `nginx` and no `nginx-debug` in the image, so a `CMD` or `docker exec` that names them has to name `twinx` instead (`CMD ["twinx", "-g", "daemon off;"]`).
-- Of the files the official image has in `/etc/nginx`, only `nginx.conf`, `conf.d/default.conf`, `mime.types` and `fastcgi_params` are here.
+- Of the files the official image has in `/etc/nginx`, only `nginx.conf`, `conf.d/default.conf`, `mime.types`, `fastcgi_params` and the `modules` link are here.
 - twinx has no uwsgi or scgi module and no stream module, and refuses a configuration that uses their directives as nginx refuses a directive it does not know. In the official image's examples that means:
   - `uwsgi_temp_path` and `scgi_temp_path` in the docker-library example for running as a user other than root (`pid`, `client_body_temp_path`, `proxy_temp_path` and `fastcgi_temp_path` are fine);
   - stream templates (`*.stream-template`), for which the entrypoint adds a `stream` block to `nginx.conf`.
