@@ -233,8 +233,9 @@ def main():
         " \"directive is not supported by twinx\" and what it needs for one that needs a library or OpenSSL"
         " twinx has not (xslt, image_filter, `ssl_engine`, `ssl_ech_file`); and with nginx's own"
         " \"unknown directive\" for one whose module the reference nginx is not built with (perl,"
-        " degradation, and the event modules of other systems than Linux). `load_module` is accepted only for"
-        " a module twinx has built in: `ngx_http_geoip_module.so` and `ngx_stream_geoip_module.so`.",
+        " degradation, and the event modules of other systems than Linux). `load_module` is accepted and"
+        " loads nothing, as twinx has its modules built in: a file that is there must be one dlopen() could"
+        " open, as nginx checks it, and a directive of a module twinx lacks is still refused where it is used.",
         "",
         "A directive is counted once for each module that has it, in that module's contexts:"
         " `server` of `ngx_http_upstream_module` is accepted, `server` of `ngx_stream_upstream_module` is not."

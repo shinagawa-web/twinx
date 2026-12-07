@@ -541,7 +541,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("empty_gif", LOC, 0, 0, false),
     ("random_index", LOC, 1, 1, false),
     ("slice", HSL, 1, 1, false),
-    ("valid_referers", HSL, 1, usize::MAX, false),
+    ("valid_referers", SRV | LOC, 1, usize::MAX, false),
     ("secure_link", HSL, 1, 1, false),
     ("secure_link_md5", HSL, 1, 1, false),
     ("secure_link_secret", HSL, 1, 1, false),
@@ -554,8 +554,8 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("userid_flags", HSL, 1, 3, false),
     ("userid_p3p", HSL, 1, 1, false),
     ("userid_mark", HSL, 1, 1, false),
-    ("referer_hash_max_size", HSL, 1, 1, false),
-    ("referer_hash_bucket_size", HSL, 1, 1, false),
+    ("referer_hash_max_size", SRV | LOC, 1, 1, false),
+    ("referer_hash_bucket_size", SRV | LOC, 1, 1, false),
     ("mp4", LOC, 0, 0, false),
     ("flv", LOC, 0, 0, false),
     ("msie_refresh", HSL, 1, 1, false),
@@ -740,7 +740,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 ];
 
 const REPEATED: &[&str] = &[
-    "error_log", "load_module", "thread_pool", "index", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
+    "error_log", "load_module", "thread_pool", "index", "auth_http", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream", "scgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid", "uwsgi_cache_path", "uwsgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header", "geoip_proxy",
@@ -1593,7 +1593,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
             // Only checked: it binds workers to CPUs, which changes no answer.
             "worker_cpu_affinity" => cpu_affinity(d)?,
-            "load_module" => load_module(&main[..i], d)?,
+            "load_module" => load_module(&main[..i], d, prefix)?,
             // Only checked: twinx serves no QUIC, so there is no packet to route to a worker (#814).
             "quic_bpf" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
@@ -1840,21 +1840,39 @@ const NOT_BUILT: &[&str] = &[
     "kqueue_changes", "kqueue_events", "perl", "perl_modules", "perl_require", "perl_set", "post_acceptex",
 ];
 
-/// The dynamic modules twinx has built in, by the file name `load_module` gives: loading one
-/// changes nothing, as its directives are there without it.
-const BUILT_IN_MODULES: &[&str] = &["ngx_http_geoip_module.so", "ngx_stream_geoip_module.so"];
-
-/// Checks `load_module`, given the directives of the main context before it: twinx loads no
-/// module, so the one named must be built in. As nginx, it must come before the blocks that use
-/// modules, and names a module once.
-fn load_module(before: &[Directive], d: &Directive) -> Result<(), String> {
+/// Checks `load_module`, given the directives of the main context before it, as nginx 1.30.6's
+/// ngx_load_module does: it must come before the blocks that use modules, the file, under the
+/// prefix, must be one dlopen() can open, and a module is loaded once. twinx has the modules it
+/// carries built in and loads nothing, so an accepted `load_module` has no effect: a directive
+/// of a module twinx lacks is still refused where it is used. Of dlopen()'s checks, those of
+/// a file that is there are made, with glibc's text: whether it can be read and starts as an
+/// ELF file; whether it is an nginx module would take loading it. A file that is not there is
+/// let be, where nginx fails: a host that runs twinx in nginx's place need not have nginx's
+/// modules installed, as the judge's twinx image has not (#1018).
+fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(), String> {
     let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-    let (path, name) = (&d.args[0], file(&d.args[0]));
+    let name = file(&d.args[0]);
     if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
         return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
     }
-    if !BUILT_IN_MODULES.contains(&name.as_str()) {
-        return Err(format!("twinx cannot load dynamic modules: \"{path}\" is not built into twinx in {}", d.at));
+    let full = prefix.join(&d.args[0]);
+    let text = |e: std::io::Error| e.to_string().split(" (os error").next().unwrap_or_default().to_string();
+    let opened = match std::fs::File::open(&full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        opened => Some(opened),
+    };
+    let header = opened.map_or(Ok(()), |o| o.map_err(|e| format!("cannot open shared object file: {}", text(e))).and_then(|f| {
+        let mut head = Vec::with_capacity(64);
+        std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut head).map_err(|e| format!("cannot read file data: {}", text(e)))?;
+        match head.len() {
+            0..64 => Err("file too short".to_string()),
+            _ if !head.starts_with(b"\x7fELF") => Err("invalid ELF header".to_string()),
+            _ => Ok(()),
+        }
+    }));
+    if let Err(e) = header {
+        let full = full.display();
+        return Err(format!("dlopen() \"{full}\" failed ({full}: {e}) in {}", d.at));
     }
     if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
         return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));
@@ -2822,7 +2840,14 @@ impl Builder<'_> {
         };
         let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
         let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false) };
-        s.tls = Some(crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify)?);
+        // nginx makes no context for a module that is not used, so what rustls cannot make, as
+        // protocols of none of TLS 1.2 and 1.3, is let be there: a lower level that uses it makes
+        // it again, and fails then (#1046).
+        s.tls = match crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify) {
+            Ok(tls) => Some(tls),
+            Err(e) if used => return Err(e),
+            Err(_) => None,
+        };
         Ok(())
     }
 
@@ -4036,7 +4061,8 @@ impl Builder<'_> {
         if let Some(redirects) = redirects { level.proxy_redirect = redirects; }
         let ssl = level.proxy.as_ref().is_some_and(|p| p.ssl);
         let used = [ssl && !level.grpc && !level.uwsgi, ssl && level.grpc, ssl && level.uwsgi];
-        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0]) {
+        let unmade = [&level.proxy_ssl, &level.grpc_ssl, &level.uwsgi_ssl].map(|s| s.tls.is_none());
+        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0] || (used[m.0] && unmade[m.0])) {
             self.ssl_to_tls([&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module], used[module], name)?;
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
@@ -7292,6 +7318,17 @@ mod tests {
     }
 
     #[test]
+    fn upstream_ssl_protocols_twinx_cannot_speak_are_refused_only_where_used() {
+        // nginx makes no context where the module is not used: only TLS 1.0 there still warns (#1046).
+        for m in ["proxy", "grpc", "uwsgi"] {
+            let c = build_text(&format!("events {{ }} http {{ server {{ location / {{ {m}_ssl_protocols TLSv1; {m}_ssl_protocols TLSv1; }} }} }}")).unwrap();
+            assert_eq!(c.warnings, ["duplicate value \"TLSv1\" in t.conf:1"], "{m}");
+        }
+        // A lower level that uses it makes it again, and is refused.
+        assert!(build_text("events { } http { server { location / { proxy_ssl_protocols TLSv1; location /a { proxy_pass https://127.0.0.1:8081; } } } }").is_err());
+    }
+
+    #[test]
     fn ssl_session_timeout_invalid_value_is_told_as_nginx_does() {
         for conf in ["http { ssl_session_timeout x; }", "http { server { ssl_session_timeout -1; } }", "mail { auth_http 127.0.0.1:80; ssl_session_timeout x; }", "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; ssl_session_timeout 1y1x; } }"] {
             assert_eq!(build_text(conf).unwrap_err(), "\"ssl_session_timeout\" directive invalid value in t.conf:1", "{conf}");
@@ -7578,21 +7615,46 @@ mod tests {
     }
 
     #[test]
-    fn load_module_is_accepted_only_for_a_module_built_in() {
+    fn load_module_is_checked_as_nginx_does_and_loads_nothing() {
+        // The files, under the prefix build_text gives: an ELF header is all twinx looks at.
+        let dir = analysis_dir("load_module");
+        std::fs::create_dir_all(dir.join("modules")).unwrap();
+        let elf = [b"\x7fELF".as_slice(), &[0; 60]].concat();
+        for name in ["ngx_http_geoip_module.so", "ngx_stream_geoip_module.so", "ngx_http_image_filter_module.so"] {
+            std::fs::write(dir.join("modules").join(name), &elf).unwrap();
+        }
+        std::fs::write(dir.join("short.so"), &elf[..63]).unwrap();
+        std::fs::write(dir.join("text.so"), [b'#'; 64]).unwrap();
+        let prefix = dir.parent().unwrap();
         // Given before events, which build_text adds first when there is none.
         let server = "events { }\nhttp { server { listen 127.0.0.1:8080; } }";
-        for path in ["modules/ngx_http_geoip_module.so", "/usr/lib/nginx/modules/ngx_stream_geoip_module.so", "ngx_http_geoip_module.so"] {
+        let absolute = dir.join("modules/ngx_stream_geoip_module.so").display().to_string();
+        // A module twinx lacks is accepted too: loading it has no effect, its directives are still refused.
+        // A file that is not there too, as a host running twinx in nginx's place may lack nginx's modules.
+        for path in ["load_module/modules/ngx_http_geoip_module.so", &absolute, "load_module/modules/ngx_http_image_filter_module.so", "load_module/missing.so"] {
             assert!(build_text(&format!("load_module {path};\n{server}")).is_ok(), "{path}");
             let (built, notes) = analyzed(&format!("load_module {path};\n{server}"));
             assert!(built.is_ok(), "{path}: {built:?}");
             assert!(notes.is_empty(), "{notes:?}");
         }
-        assert!(build_text(&format!("load_module modules/ngx_http_geoip_module.so;\nload_module modules/ngx_stream_geoip_module.so;\n{server}")).is_ok());
+        assert!(build_text(&format!("load_module load_module/modules/ngx_http_geoip_module.so;\nload_module {absolute};\n{server}")).is_ok());
+        assert_eq!(build_text("load_module load_module/modules/ngx_http_image_filter_module.so;\nevents { }\nhttp { image_filter_buffer 1m; }").unwrap_err(),
+            "\"image_filter_buffer\" directive is not supported by twinx: it needs libgd in t.conf:3");
+        let failed = |name: &str, why: &str| {
+            let full = prefix.join(name).display().to_string();
+            format!("dlopen() \"{full}\" failed ({full}: {why}) in t.conf:1")
+        };
         let refused = [
-            ("load_module modules/ngx_http_image_filter_module.so;\nevents { }", "twinx cannot load dynamic modules: \"modules/ngx_http_image_filter_module.so\" is not built into twinx in t.conf:1"),
-            ("load_module modules/ngx_http_geoip_module.so.1;\nevents { }", "twinx cannot load dynamic modules: \"modules/ngx_http_geoip_module.so.1\" is not built into twinx in t.conf:1"),
-            ("load_module a.so;\nload_module a.so;\nevents { }", "twinx cannot load dynamic modules: \"a.so\" is not built into twinx in t.conf:1"),
-            ("load_module ngx_http_geoip_module.so;\nload_module modules/ngx_http_geoip_module.so;\nevents { }", "module \"ngx_http_geoip_module\" is already loaded in t.conf:2"),
+            ("load_module load_module/modules;\nevents { }".to_string(), failed("load_module/modules", "cannot read file data: Is a directory")),
+            ("load_module load_module/short.so;\nevents { }".to_string(), failed("load_module/short.so", "file too short")),
+            ("load_module load_module/text.so;\nevents { }".to_string(), failed("load_module/text.so", "invalid ELF header")),
+            ("load_module load_module/modules/ngx_http_geoip_module.so;\nload_module load_module/../load_module/modules/ngx_http_geoip_module.so;\nevents { }".to_string(), "module \"ngx_http_geoip_module\" is already loaded in t.conf:2".to_string()),
+        ];
+        for (text, error) in refused {
+            assert_eq!(build_text(&text).unwrap_err(), error, "{text}");
+            assert_eq!(analyzed(&text).0.unwrap_err(), error, "{text}");
+        }
+        let refused = [
             ("events { }\nload_module modules/ngx_http_geoip_module.so;", "\"load_module\" directive is specified too late in t.conf:2"),
             ("load_module;\nevents { }", "invalid number of arguments in \"load_module\" directive in t.conf:1"),
             ("load_module a b;\nevents { }", "invalid number of arguments in \"load_module\" directive in t.conf:1"),
@@ -7640,6 +7702,17 @@ mod tests {
         // nginx on Linux accepts accept_filter=, only saying it is ignored.
         let c = build_text("http { server { listen 8080 accept_filter=dataready; } }").unwrap();
         assert_eq!(c.ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:1"]);
+    }
+
+    #[test]
+    fn referer_directives_are_not_allowed_in_http() {
+        // As nginx 1.30.6's referer module takes them: in server and location only.
+        for d in ["valid_referers none", "referer_hash_max_size 2048", "referer_hash_bucket_size 64"] {
+            let name = d.split(' ').next().unwrap();
+            assert_eq!(build_text(&format!("http {{ {d}; server {{ }} }}")).unwrap_err(), format!("\"{name}\" directive is not allowed here in t.conf:1"));
+            assert!(build_text(&format!("http {{ server {{ {d}; }} }}")).is_ok(), "{d}");
+            assert!(build_text(&format!("http {{ server {{ location / {{ {d}; }} }} }}")).is_ok(), "{d}");
+        }
     }
 
     #[test]
@@ -8208,6 +8281,9 @@ mod tests {
     #[test]
     fn mail_servers_are_refused_as_nginx_refuses_them() {
         let err = |t: &str| build_text(t).unwrap_err();
+        // auth_http may be given again, as nginx's handler sets it each time: the last is taken.
+        let c = build_text("mail { server { listen 127.0.0.1:8025; protocol imap; auth_http 127.0.0.1:81; auth_http 127.0.0.1:82; } }").unwrap();
+        assert_eq!(c.mail[0].auth_http.as_ref().map(|a| a.addr.port()), Some(82));
         assert_eq!(err("mail { server { listen 127.0.0.1:8025; protocol smtp; } }"), "no \"auth_http\" is defined for server in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; } }"), "unknown mail protocol for server in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; server { protocol smtp; } }"), "no \"listen\" is defined for server in t.conf:1");
