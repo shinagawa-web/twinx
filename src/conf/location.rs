@@ -81,3 +81,42 @@ pub(super) fn error_page(args: &[String]) -> Result<ErrorPage, String> {
     let codes = codes.collect::<Result<Vec<u16>, String>>()?;
     Ok(ErrorPage { codes, status, url: Template::parse(url)? })
 }
+
+impl Builder<'_> {
+    pub(super) fn location_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+        let Pending { pages, types, .. } = p;
+        let at = |e: String| format!("{e} in {}", d.at);
+        match d.name.as_str() {
+            "root" => {
+                let path = self.path(&d.args[0]);
+                let vars = Template::parse(&path.to_string_lossy()).map_err(at)?;
+                (level.root, level.root_vars, level.alias, level.alias_vars) = (path, vars.0.iter().any(|p| matches!(p, Part::Var(_))).then_some(vars), None, None);
+                level.root_written = Some(("root", Written { value: d.args[0].clone(), at: d.at.clone() }));
+            }
+            "alias" => {
+                let path = self.path(&d.args[0]);
+                level.alias_vars = d.args[0].contains('$').then(|| Template::parse(&path.to_string_lossy())).transpose().map_err(at)?;
+                level.alias = Some(path);
+                level.root_written = Some(("alias", Written { value: d.args[0].clone(), at: d.at.clone() }));
+            }
+            "try_files" => level.try_files = Some(Arc::new(TryFiles { at: d.at.clone(), written: d.args.join(" "), ..try_files(&d.args).map_err(at)? })),
+            "internal" => level.internal = true,
+            "recursive_error_pages" => level.recursive_error_pages = flag(d).map_err(at)?,
+            "error_page" => pages.get_or_insert_default().push(error_page(&d.args).map_err(at)?),
+            "index" => {
+                level.index = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?;
+                level.index_written = Some(Written { value: d.args.join(" "), at: d.at.clone() });
+            }
+            "default_type" => level.default_type = d.args[0].clone(),
+            "types" => {
+                let types = types.get_or_insert_default();
+                for t in d.block.as_deref().unwrap_or_default() {
+                    if t.block.is_some() { return Err(format!("unexpected \"{{\" in {}", t.at)); }
+                    types.extend(t.args.iter().map(|ext| (ext.to_ascii_lowercase(), t.name.clone())));
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}

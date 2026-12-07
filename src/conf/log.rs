@@ -100,3 +100,24 @@ pub(super) fn log_cache(args: &[String]) -> Result<Option<Arc<Cache>>, String> {
     let secs = |s: i64| Duration::from_secs(s as u64);
     Ok(Some(Arc::new(Cache::new(max as usize, secs(inactive), min_uses as u32, secs(valid)))))
 }
+
+impl Builder<'_> {
+    pub(super) fn log_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+        let Pending { logs, errors, .. } = p;
+        let at = |e: String| format!("{e} in {}", d.at);
+        match d.name.as_str() {
+            "log_format" => {
+                if self.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
+                let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
+                let line = Template::parse(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
+                self.formats.insert(d.args[0].clone(), Arc::new(Format { line, escape: escape.unwrap_or(Escape::Default) }));
+            }
+            "access_log" => logs.get_or_insert_default().extend(self.access_log(&d.args, &d.at).map_err(at)?),
+            "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
+            "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
+            "log_subrequest" => level.log_subrequest = flag(d).map_err(at)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
