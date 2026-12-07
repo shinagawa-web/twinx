@@ -359,9 +359,12 @@ files = [
 # Then three files no stage had listed that nginx passes and twinx does not yet
 # (#1018): access.t (twinx refuses `allow unix:` / `deny unix:`), geo_unix.t
 # ($geo of a unix-socket client, and the socket file left at exit) and
-# twinx_directives.t (directives nginx accepts and twinx refuses, among them
-# image_filter, xslt and load_module, which need a decision first, and three
-# referer directives twinx accepts in http where nginx refuses them).
+# twinx_directives.t (directives nginx accepts and twinx refuses, and three
+# referer directives twinx accepts in http where nginx refuses them). Of the
+# refused ones, image_filter and xslt stay refused on purpose (twinx carries
+# neither), so their cases will change to expect twinx's refusal; load_module
+# will be accepted with its value checked as nginx checks it (twinx has its
+# modules built in).
 [stage10]
 files = [
   "proxy_h2_keepalive.t",
