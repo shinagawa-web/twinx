@@ -1427,6 +1427,8 @@ pub struct Config {
     pub rlimit_nofile: Option<u64>,
     pub rlimit_core: Option<u64>,
     pub priority: i32,
+    /// worker_cpu_affinity: "auto", and the masks as the CPU numbers each one sets.
+    pub cpu_affinity: Option<(bool, Vec<Vec<usize>>)>,
     pub master_process: bool,
     pub shutdown_timeout: Option<Duration>,
     pub timer_resolution: Duration,
@@ -1597,7 +1599,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -1640,8 +1642,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             // SAFETY: sysconf() only reads a system value.
             "worker_processes" if d.args[0] == "auto" => config.workers = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize,
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
-            // Only checked: it binds workers to CPUs, which changes no answer.
-            "worker_cpu_affinity" => cpu_affinity(d)?,
+            "worker_cpu_affinity" => config.cpu_affinity = Some(cpu_affinity(d)?),
             "load_module" => load_module(&main[..i], d, prefix)?,
             // Only checked: twinx serves no QUIC, so there is no packet to route to a worker (#814).
             "quic_bpf" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
@@ -1742,6 +1743,10 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
     config.temp_paths = b.temp_paths.into_iter().map(|t| t.0).collect();
     config.logs = b.logs.into_iter().collect();
+    // As ngx_core_module_init_conf: one mask serves every worker, and the last one serves the rest.
+    if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers {
+        config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
+    }
     Ok(config)
 }
 
@@ -4282,14 +4287,37 @@ fn account(user: &str, group: &str, at: &str) -> Result<User, String> {
 }
 
 /// nginx's checks of the masks: "auto" with at most one mask after it, each of 0, 1 and spaces.
-fn cpu_affinity(d: &Directive) -> Result<(), String> {
-    let masks = if d.args[0] == "auto" { &d.args[1..] } else { &d.args[..] };
-    if d.args[0] == "auto" && masks.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
-    for m in masks {
+/// The masks of "worker_cpu_affinity", as ngx_set_cpu_affinity reads them: each one from its last
+/// character (CPU 0) on, spaces skipped. With "auto" the first mask is every online CPU, and the
+/// one given after it, if any, comes last.
+fn cpu_affinity(d: &Directive) -> Result<(bool, Vec<Vec<usize>>), String> {
+    let auto = d.args[0] == "auto";
+    let given = if auto { &d.args[1..] } else { &d.args[..] };
+    if auto && given.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
+    let mut masks = Vec::new();
+    if auto {
+        // SAFETY: sysconf() only reads a system value.
+        let ncpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.clamp(1, 1024) as usize;
+        masks.push((0..ncpu).collect());
+    }
+    for m in given {
         if m.len() > 1024 { return Err(format!("\"worker_cpu_affinity\" supports up to 1024 CPUs only in {}", d.at)) }
         if let Some(c) = m.chars().rev().find(|c| !matches!(c, '0' | '1' | ' ')) { return Err(format!("invalid character \"{c}\" in \"worker_cpu_affinity\" in {}", d.at)) }
+        masks.push(m.bytes().rev().filter(|&c| c != b' ').enumerate().filter(|&(_, c)| c == b'1').map(|(i, _)| i).collect());
     }
-    Ok(())
+    Ok((auto, masks))
+}
+
+impl Config {
+    /// The CPUs worker `n` (counted from 0) binds to, as ngx_get_cpu_affinity: with "auto" the
+    /// n-th CPU of the last mask, going round it again past its end, and nothing for an empty
+    /// mask; otherwise the n-th mask, or the last one for the workers past them.
+    pub fn worker_cpus(&self, n: usize) -> Option<Vec<usize>> {
+        let (auto, masks) = self.cpu_affinity.as_ref()?;
+        let last = masks.last()?;
+        if !auto { return Some(masks.get(n).unwrap_or(last).clone()) }
+        (!last.is_empty()).then(|| vec![last[n % last.len()]])
+    }
 }
 
 fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
@@ -6381,6 +6409,26 @@ mod tests {
         assert_eq!(build_text("worker_processes 2; events { }").unwrap().workers, 2);
         assert!(build_text("worker_processes auto; events { }").unwrap().workers >= 1);
         assert_eq!(build_text("worker_processes x;").unwrap_err(), "invalid value \"x\" in \"worker_processes\" directive in t.conf:1");
+    }
+
+    #[test]
+    fn worker_cpu_affinity() {
+        let c = build_text("worker_processes 3; worker_cpu_affinity 0101 10 10; events { }").unwrap();
+        assert_eq!((c.worker_cpus(0), c.worker_cpus(1), c.worker_cpus(2)), (Some(vec![0, 2]), Some(vec![1]), Some(vec![1])));
+        assert!(c.warnings.is_empty());
+        // Spaces do not count as CPUs; the last mask serves the workers past the masks.
+        let c = build_text("worker_processes 4; worker_cpu_affinity \"1 0\" 0001; events { }").unwrap();
+        assert_eq!((c.worker_cpus(0), c.worker_cpus(3)), (Some(vec![1]), Some(vec![0])));
+        assert_eq!(c.warnings, ["the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes"]);
+        // One mask for all workers is no mismatch.
+        assert!(build_text("worker_processes 4; worker_cpu_affinity 11; events { }").unwrap().warnings.is_empty());
+        // "auto" takes the n-th CPU of the mask, going round it.
+        let c = build_text("worker_processes 4; worker_cpu_affinity auto 1010; events { }").unwrap();
+        assert_eq!([0, 1, 2, 3].map(|n| c.worker_cpus(n)), [Some(vec![1]), Some(vec![3]), Some(vec![1]), Some(vec![3])]);
+        assert!(c.warnings.is_empty());
+        assert_eq!(build_text("worker_cpu_affinity auto 0000; events { }").unwrap().worker_cpus(0), None);
+        assert_eq!(build_text("worker_cpu_affinity auto; events { }").unwrap().worker_cpus(0), Some(vec![0]));
+        assert_eq!(build_text("events { }").unwrap().worker_cpus(0), None);
     }
 
     #[test]
