@@ -4196,7 +4196,7 @@ impl Builder<'_> {
             None if crate::config::analyzing() => return Ok(None),
             None => return Err(Err(format!("unknown log format \"{name}\""))),
         };
-        let (gzip, condition) = log_parameters(args).map_err(Err)?;
+        let LogParameters { buffer, gzip, condition } = log_parameters(args).map_err(Err)?;
         let template = |v: &str| crate::stream_proxy::template_with(v, &self.stream_maps).map_err(Ok);
         let condition = condition.map(|c| template(&c)).transpose()?;
         let path = template(&self.path(&args[0]).to_string_lossy())?;
@@ -4208,10 +4208,10 @@ impl Builder<'_> {
         } else {
             crate::stream_proxy::Target::Path(path)
         };
-        Ok(Some(Arc::new(crate::stream_proxy::AccessLog { target, format, condition, gzip })))
+        let buffer = log_buffer(&target_file(&target), buffer);
+        Ok(Some(Arc::new(crate::stream_proxy::AccessLog { target, format, condition, gzip, buffer })))
     }
 
-    /// Lines are written as soon as requests end, so buffer and flush are only checked.
     fn access_log(&mut self, args: &[String], at: &str) -> Result<Option<Arc<AccessLog>>, String> {
         if args[0] == "off" { return Ok(None); }
         let name = args.get(1).map_or("combined", |n| n.as_str());
@@ -4224,12 +4224,14 @@ impl Builder<'_> {
             }
             None => return Err(format!("unknown log format \"{name}\"")),
         };
-        let (gzip, condition) = log_parameters(args)?;
+        let LogParameters { buffer, gzip, condition } = log_parameters(args)?;
         let condition = condition.map(|c| Template::parse(&c)).transpose()?;
         let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
         let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(syslog(params, true)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
-        Ok(Some(Arc::new(AccessLog { target, format, condition, gzip })))
+        let file = match &target { Target::File(f) => Some(f.clone()), Target::Path(_) => None };
+        let buffer = log_buffer(&file, buffer);
+        Ok(Some(Arc::new(AccessLog { target, format, condition, gzip, buffer })))
     }
 
     fn default_redirect(&self, p: &Proxy) -> Option<CookieRewrite> {
@@ -4437,19 +4439,39 @@ pub fn local_addr(s: &str) -> Option<SocketAddr> {
     ip(s).or_else(|| s.strip_prefix('[')?.strip_suffix(']').and_then(ip)).or_else(|| s.parse().ok())
 }
 
-fn log_parameters(args: &[String]) -> Result<(Option<u32>, Option<String>), String> {
-    let (mut buffer, mut flush, mut gzip, mut condition) = (false, false, None, None);
+/// The `buffer=`, `flush=`, `gzip` and `if=` parameters of an access_log. As nginx does, `gzip`
+/// without `buffer=` buffers 64k.
+fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
+    let (mut buffer, mut flush, mut gzip, mut condition) = (None, None, None, None);
     for a in args.iter().skip(2) {
         match a.split_once('=').unwrap_or((a, "")) {
-            ("buffer", v) => buffer = size(v).map_err(|_| format!("invalid buffer size \"{v}\""))? > 0,
-            ("flush", v) => flush = crate::expires::parse_time(v.strip_suffix("ms").unwrap_or(v)).ok_or_else(|| format!("invalid flush time \"{v}\""))? >= 0,
+            ("buffer", v) => buffer = Some(size(v).map_err(|_| format!("invalid buffer size \"{v}\""))?).filter(|s| *s > 0),
+            ("flush", v) => flush = Some(millis(v).map_err(|_| format!("invalid flush time \"{v}\""))?),
             ("gzip", v) => gzip = Some(if v.is_empty() { 1 } else { v.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| format!("invalid compression level \"{v}\""))? }),
             ("if", v) => condition = Some(v.to_string()),
             _ => return Err(format!("invalid parameter \"{a}\"")),
         }
     }
-    if flush && !buffer && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
-    Ok((gzip, condition))
+    if flush.is_some() && buffer.is_none() && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
+    let buffer = buffer.or(gzip.map(|_| 64 * 1024));
+    Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
+}
+
+/// The buffer of an access log to a file; lines to a syslog server or to a path with variables
+/// are written as they come.
+fn log_buffer(file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>) -> Option<Arc<crate::log::Buffer>> {
+    let file = file.as_ref().filter(|f| f.syslog.is_none())?;
+    buffer.map(|(size, flush)| Arc::new(crate::log::Buffer::new(file.clone(), size, flush)))
+}
+
+fn target_file(target: &crate::stream_proxy::Target) -> Option<Arc<crate::log::Log>> {
+    match target { crate::stream_proxy::Target::File(f) => Some(f.clone()), crate::stream_proxy::Target::Path(_) => None }
+}
+
+struct LogParameters {
+    buffer: Option<(usize, Option<Duration>)>,
+    gzip: Option<u32>,
+    condition: Option<String>,
 }
 
 fn log_escape(e: &str) -> Result<Escape, String> {

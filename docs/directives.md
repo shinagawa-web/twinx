@@ -110,7 +110,6 @@ Of the 628 directive names nginx has, twinx accepts 599 and does not accept 29. 
 
 twinx accepts these options and does nothing with them, because what they change is not seen by a client. Each has a case in `harness/nginx-tests/extra/twinx_noop.t` showing that nginx 1.30.6 and twinx give the same response with it set.
 
-- `access_log ... buffer=` / `flush=`: twinx writes each line when its request ends, so lines appear earlier than with nginx, never later; the response is the same.
 - `output_buffers`: only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the response is the same.
 - `proxy_cache_path ... loader_files=` / `loader_sleep=` / `loader_threshold=`: only pace nginx's cache loader process, which twinx does not have; the answers, from the upstream and from the cache, are the same. twinx checks the values as nginx does.
 - `ssl_conf_command Options KTLS`: only lets OpenSSL hand TLS to the kernel; twinx keeps TLS in its own process, and the answers are the same.

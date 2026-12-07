@@ -373,6 +373,8 @@ files = [
   "proxy_h2_keepalive.t",
   "access.t", "geo_unix.t", "twinx_directives.t",
   "stream_udp_wildcard.t",
+  # access_log buffer= and flush= write lines when nginx does (#1017)
+  "twinx_access_log_buffer.t",
   # answers whose upstream connection fails after the head (#1036)
   "twinx_upstream_cut_off.t",
   # postpone_gzipping holds the input before deflate starts (#1017)
