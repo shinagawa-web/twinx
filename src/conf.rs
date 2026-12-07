@@ -194,6 +194,13 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_session_cache", MSM, 1, 2, false),
     ("ssl_session_timeout", MSM, 1, 1, false),
     ("ssl_conf_command", MSM, 2, 2, false),
+    ("ssl_certificate_compression", MSM, 1, 1, false),
+    ("ssl_crl", MSM, 1, 1, false),
+    ("ssl_dhparam", MSM, 1, 1, false),
+    ("ssl_ecdh_curve", MSM, 1, 1, false),
+    ("ssl_session_ticket_key", MSM, 1, 1, false),
+    ("ssl_verify_depth", MSM, 1, 1, false),
+    ("proxy", MSM, 1, 1, false),
     ("server", HTTP, 0, 0, true),
     ("upstream", HTTP, 1, 1, true),
     ("server", UPS, 1, usize::MAX, false),
@@ -1480,11 +1487,17 @@ struct MailLevel {
     prefer: bool,
     sessions: crate::tls::Sessions,
     conf_commands: Vec<(String, String)>,
+    compress: bool,
+    crl: Option<PathBuf>,
+    dhparam: Option<PathBuf>,
+    curves: Option<String>,
+    ticket_keys: Vec<PathBuf>,
+    depth: usize,
 }
 
 impl Default for MailLevel {
     fn default() -> MailLevel {
-        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, imap_client_buffer: 4096, proxy_buffer: 4096, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), conf_commands: Vec::new() }
+        MailLevel { server_name: None, timeout: Duration::from_secs(60), auth_http: None, protocol: None, capabilities: [None, None, None], auth: [None; 3], starttls: None, certificates: Vec::new(), keys: Vec::new(), verify: 0, client_certificate: None, trusted_certificate: None, pass_client_cert: false, max_errors: 5, proxy_timeout: Duration::from_secs(24 * 3600), pass_error_message: false, error_log: None, proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: None, real_ip_from: None, resolver: None, resolver_timeout: Duration::from_secs(30), client_buffer: 4096, imap_client_buffer: 4096, proxy_buffer: 4096, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, password_file: None, protocols: [true, true], ciphers: None, prefer: false, sessions: crate::tls::Sessions::default(), conf_commands: Vec::new(), compress: false, crl: None, dhparam: None, curves: None, ticket_keys: Vec::new(), depth: 1 }
     }
 }
 
@@ -2092,6 +2105,10 @@ impl Builder<'_> {
             if let Some((mode, at)) = ssl_at.as_ref().map(|at| ("listen ... ssl", at)).or(starttls) {
                 if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")) }
                 if [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
+                // nginx reads the DH parameters of a server that does TLS when it starts.
+                if let Some(file) = l.dhparam.as_ref().filter(|_| !crate::config::analyzing()) {
+                    crate::tls::dhparam(file)?;
+                }
             }
             (server.ssl, server.verify, server.pass_client_cert) = (ssl, l.verify, l.pass_client_cert);
             if !l.certificates.is_empty() && !crate::config::analyzing() {
@@ -2100,7 +2117,8 @@ impl Builder<'_> {
                 let files: Vec<(&Path, &Path)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.as_path(), k.as_path())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
                 let trust: Vec<&Path> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
-                let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: false, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: l.client_certificate.clone() };
+                // nginx reads the CRL only for a server that verifies clients.
+                let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone() };
                 if let Some((list, at)) = &l.ciphers {
                     crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
@@ -2592,7 +2610,7 @@ impl Builder<'_> {
 
     fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
         use crate::mail::{Protocol, Starttls};
-        let (mut caps_set, mut certs_set, mut logs_set, mut headers_set, mut real_set) = ([false; 3], [false; 2], false, false, false);
+        let (mut caps_set, mut certs_set, mut logs_set, mut headers_set, mut real_set, mut keys_set) = ([false; 3], [false; 2], false, false, false, false);
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
@@ -2651,6 +2669,21 @@ impl Builder<'_> {
                     l.conf_commands.push((d.args[0].clone(), value));
                 }
                 "ssl_trusted_certificate" => l.trusted_certificate = Some(self.path(&d.args[0])),
+                "ssl_certificate_compression" => l.compress = flag(d).map_err(at)?,
+                "ssl_crl" => l.crl = Some(self.path(&d.args[0])),
+                "ssl_dhparam" => l.dhparam = Some(self.path(&d.args[0])),
+                "ssl_ecdh_curve" => l.curves = Some(d.args[0].clone()),
+                "ssl_session_ticket_key" => {
+                    // As certificates: the keys of a level replace those inherited.
+                    if !keys_set { l.ticket_keys.clear(); keys_set = true; }
+                    l.ticket_keys.push(self.path(&d.args[0]));
+                }
+                // nginx reads it with ngx_atoi: digits only, no sign.
+                "ssl_verify_depth" => l.depth = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse::<i64>().ok()).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?,
+                // ngx_mail_proxy_module sets a flag from it and merges it, but nothing reads the flag
+                // (ngx_mail_proxy_module.c): a mail server proxies whatever it says. So it changes
+                // nothing in twinx either; the value is checked as nginx checks it.
+                "proxy" => { flag(d).map_err(at)?; }
                 "auth_http_pass_client_cert" => l.pass_client_cert = flag(d).map_err(at)?,
                 "max_errors" => l.max_errors = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "proxy_protocol" => l.proxy_protocol = flag(d).map_err(at)?,
@@ -7818,6 +7851,48 @@ mod tests {
         assert_eq!(built.mail.iter().map(|s| s.greeting_delay.as_millis()).collect::<Vec<_>>(), [500, 0]);
         assert_eq!(err("mail { auth_http 127.0.0.1:80; smtp_client_buffer x; }"), "invalid value in t.conf:1");
         assert_eq!(err("mail { auth_http 127.0.0.1:80; proxy_smtp_auth maybe; }"), "invalid value \"maybe\" in \"proxy_smtp_auth\" directive, it must be \"on\" or \"off\" in t.conf:1");
+    }
+
+    #[test]
+    fn mail_ssl_options_are_read_and_checked_as_nginx_does() {
+        let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mail-ssl.crt"), crate::http::tests::CERT).unwrap();
+        std::fs::write(dir.join("mail-ssl.key"), crate::http::tests::KEY).unwrap();
+        std::fs::write(dir.join("mail-ssl.ticket"), [7u8; 80]).unwrap();
+        let tls = "auth_http 127.0.0.1:80; ssl_certificate mail-ssl.crt; ssl_certificate_key mail-ssl.key;";
+        let build = |mail: &str, server: &str| build_text(&format!("mail {{ {tls} {mail} server {{ listen 127.0.0.1:8993 ssl; protocol imap; {server} }} }}"));
+        let err = |mail: &str, server: &str| build(mail, server).err().unwrap_or_default();
+        // Each is accepted in mail and in a mail server, as nginx accepts it.
+        let all = "ssl_certificate_compression on; ssl_ecdh_curve X25519:prime256v1; ssl_session_ticket_key mail-ssl.ticket; ssl_verify_depth 2; ssl_verify_client on; ssl_client_certificate mail-ssl.crt; proxy on;";
+        assert!(build(all, "").is_ok());
+        assert!(build("", all).is_ok());
+        // The values reach the server's TLS, which refuses what OpenSSL refuses.
+        assert_eq!(err("ssl_ecdh_curve nosuch;", ""), "SSL_CTX_set1_curves_list(\"nosuch\") failed");
+        assert!(err("", "ssl_session_ticket_key nosuch.key;").starts_with("open() \""), "{}", err("", "ssl_session_ticket_key nosuch.key;"));
+        // A server's ticket keys replace those of mail.
+        assert!(build("ssl_session_ticket_key nosuch.key;", "ssl_session_ticket_key mail-ssl.ticket;").is_ok());
+        // nginx reads the CRL only when it verifies clients, and the DH parameters only for a server that does TLS.
+        assert!(build("ssl_crl nosuch.pem;", "").is_ok());
+        assert!(err("ssl_crl nosuch.pem; ssl_verify_client on; ssl_client_certificate mail-ssl.crt;", "").starts_with("cannot load CRL \""));
+        assert!(err("ssl_dhparam nosuch.pem;", "").starts_with("BIO_new_file(\""));
+        assert!(build_text(&format!("mail {{ {tls} ssl_dhparam nosuch.pem; server {{ listen 127.0.0.1:8025; protocol smtp; }} }}")).is_ok());
+        for (conf, e) in [
+            ("ssl_certificate_compression maybe;", "invalid value \"maybe\" in \"ssl_certificate_compression\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("ssl_verify_depth x;", "\"ssl_verify_depth\" directive invalid number in t.conf:1"),
+            ("ssl_verify_depth -1;", "\"ssl_verify_depth\" directive invalid number in t.conf:1"),
+            ("ssl_crl a; ssl_crl b;", "\"ssl_crl\" directive is duplicate in t.conf:1"),
+            ("ssl_dhparam a; ssl_dhparam b;", "\"ssl_dhparam\" directive is duplicate in t.conf:1"),
+            ("ssl_ecdh_curve auto; ssl_ecdh_curve auto;", "\"ssl_ecdh_curve\" directive is duplicate in t.conf:1"),
+            ("ssl_verify_depth 1 2;", "invalid number of arguments in \"ssl_verify_depth\" directive in t.conf:1"),
+            ("proxy maybe;", "invalid value \"maybe\" in \"proxy\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("proxy on; proxy off;", "\"proxy\" directive is duplicate in t.conf:1"),
+        ] {
+            assert_eq!(err(conf, ""), e, "{conf}");
+            assert_eq!(err("", conf), e, "{conf}");
+        }
+        // mail's "proxy" is a mail directive only.
+        assert_eq!(build_text("http { proxy on; }").unwrap_err(), "\"proxy\" directive is not allowed here in t.conf:1");
     }
 
     #[test]
