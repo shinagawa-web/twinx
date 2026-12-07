@@ -375,6 +375,8 @@ files = [
   "stream_udp_wildcard.t",
   # answers whose upstream connection fails after the head (#1036)
   "twinx_upstream_cut_off.t",
+  # listen so_keepalive=, deferred and fastopen= set on the socket (#1017)
+  "twinx_listen_options.t",
   # reset_timedout_connection: RST, not FIN, after a timeout or 444 (#1017)
   "twinx_reset_timedout.t",
   # uninitialized_variable_warn warns of a "set" variable read unset (#1017)

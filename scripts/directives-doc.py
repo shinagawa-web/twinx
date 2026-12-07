@@ -71,18 +71,9 @@ NOOPS = [
     ("listen ... reuseport",
      "only spreads connections over the workers, each with a socket of its own; twinx's workers share"
      " one socket, and the answers are the same."),
-    ("listen ... deferred",
-     "only sets `TCP_DEFER_ACCEPT`, so the connection is accepted once the request arrives; the answers"
-     " are the same."),
-    ("listen ... so_keepalive=",
-     "only sets TCP keepalive probes on idle connections; the answers are the same. twinx checks the"
-     " value as nginx does."),
     ("listen ... rcvbuf=` / `sndbuf=",
      "only size the socket's kernel buffers; the answers are the same. twinx checks the values as nginx"
      " does."),
-    ("listen ... fastopen=",
-     "only sets `TCP_FASTOPEN`, so data may come with the SYN; the answers are the same. twinx checks"
-     " the value as nginx does."),
     ("listen ... multipath",
      "only opens the socket as Multipath TCP; a plain TCP socket gives the same answers."),
     ("listen ... bind",

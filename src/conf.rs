@@ -1183,6 +1183,8 @@ pub struct Level {
     pub http3_stream_buffer_size: u64,
     pub quic_retry: bool,
     pub quic_gso: bool,
+    /// The contents of the "quic_host_key" file: the stateless reset and address validation token keys derive from it.
+    pub quic_host_key: Option<std::sync::Arc<[u8]>>,
     pub http3: bool,
     pub http3_hq: bool,
     pub http3_max_concurrent_streams: u64,
@@ -1383,6 +1385,8 @@ pub struct Server {
     pub backlogs: Vec<(SocketAddr, i32)>,
     pub buffers: Vec<(SocketAddr, [Option<usize>; 2])>,
     pub ipv6only_off: Vec<SocketAddr>,
+    /// `listen ... so_keepalive=`, `deferred` and `fastopen=` of each address that has any.
+    pub sockopts: Vec<(SocketAddr, SockOpts)>,
     pub http2: Vec<SocketAddr>,
     pub proxy_protocol: Vec<SocketAddr>,
     /// Each address listened on, and whether it is QUIC, which is UDP and so apart from TCP.
@@ -1395,6 +1399,17 @@ pub struct Server {
 /// The directives naming a file that TLS loads, which reading for checking and explaining does not;
 /// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl", "uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_password_file", "uwsgi_ssl_trusted_certificate", "uwsgi_ssl_crl"];
+/// The socket options of `listen` that nginx sets in ngx_configure_listening_sockets.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SockOpts {
+    /// SO_KEEPALIVE on or off, and TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT, each set when not 0.
+    pub keepalive: Option<(bool, [u32; 3])>,
+    /// TCP_DEFER_ACCEPT.
+    pub deferred: bool,
+    /// TCP_FASTOPEN with the queue length.
+    pub fastopen: Option<i32>,
+}
+
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
 // setfib= is left out: nginx has it only where SO_SETFIB exists, and on Linux it says
 // "invalid parameter".
@@ -1681,8 +1696,11 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
-                config.warnings.extend(server_names_hash(block, &config.servers)?);
-                hash_sizes(block)?;
+                hash_numbers(block)?;
+                let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
+                let sockets: Vec<Vec<(SocketAddr, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
+                config.warnings.extend(server_names_hash(block, &names, &sockets)?);
+                variables_hash(block)?;
                 config.warnings.extend(level_hashes(block)?);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
@@ -1696,7 +1714,14 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.warnings.append(&mut b.obsolete);
             }
             "stream" => {
-                config.stream = b.stream(d.block.as_deref().unwrap_or_default())?;
+                let block = d.block.as_deref().unwrap_or_default();
+                config.stream = b.stream(block)?;
+                hash_numbers(block)?;
+                let names: Vec<Vec<String>> = config.stream.iter()
+                    .map(|s| if s.names.is_empty() && s.name_regexes.is_empty() { vec![String::new()] } else { s.names.clone() }).collect();
+                let sockets: Vec<Vec<(SocketAddr, bool)>> = config.stream.iter()
+                    .map(|s| s.listen.iter().map(|a| (*a, false)).chain(s.udp_listen.iter().map(|a| (*a, true))).collect()).collect();
+                config.warnings.extend(server_names_hash(block, &names, &sockets)?);
                 config.warnings.append(&mut b.obsolete);
             }
             _ => {}
@@ -2545,7 +2570,8 @@ impl Builder<'_> {
                 "proxy_ssl_protocols" => { s.proxy_ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_ssl_ciphers" => { s.proxy_ssl_ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_socket_keepalive" => s.socket_keepalive = flag(d).map_err(at)?,
-                "server_names_hash_bucket_size" | "server_names_hash_max_size" => { size(&d.args[0]).map_err(|_| at("invalid value".into()))?; }
+                // Plain numbers, checked with the stream block and used for its server names hash.
+                "server_names_hash_bucket_size" | "server_names_hash_max_size" => {}
                 "resolver" if d.args == ["off"] => s.resolver = None,
                 "resolver" => s.resolver = Some(self.resolver(d).map_err(at)?),
                 "resolver_timeout" => s.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
@@ -3108,7 +3134,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level, at: &str) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -3145,19 +3171,23 @@ impl Builder<'_> {
                     }
                     let buffer = |name: &str| d.args[1..].iter().rev().find_map(|a| a.strip_prefix(name)).and_then(|v| size(v).ok()).map(|n| n as usize);
                     if let b @ [Some(_), _] | b @ [_, Some(_)] = [buffer("rcvbuf="), buffer("sndbuf=")] { s.buffers.extend(addrs.iter().map(|addr| (*addr, b))); }
-                    // twinx sets none of the others, but checks their values as nginx does.
+                    // nginx checks each value, and sets the last one given, as ngx_http_core_listen does.
+                    let mut opts = SockOpts::default();
                     for a in &d.args[1..] {
                         let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
                         let ok = match name {
                             "rcvbuf" | "sndbuf" => size(value).is_ok(),
-                            "fastopen" => atoi(value),
-                            "so_keepalive" => so_keepalive(value),
+                            // nginx keeps the number in an int, as these casts do.
+                            "fastopen" => value.parse::<i64>().ok().filter(|_| atoi(value)).map(|n| opts.fastopen = Some(n as i32)).is_some(),
+                            "so_keepalive" => so_keepalive(value).map(|k| opts.keepalive = Some(k)).is_some(),
+                            "deferred" => { opts.deferred = true; true }
                             _ => true,
                         };
                         if ok { continue }
                         if name == "so_keepalive" { return Err(format!("invalid so_keepalive value: \"{value}\" in {}", d.at)); }
                         return Err(format!("invalid {name} \"{a}\" in {}", d.at));
                     }
+                    if opts != SockOpts::default() { s.sockopts.extend(addrs.iter().filter(|_| !quic).map(|addr| (*addr, opts))); }
                     let mut ipv6only = true;
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("ipv6only=")) {
                         ipv6only = match a {
@@ -3456,6 +3486,7 @@ impl Builder<'_> {
                     let path = self.path(&d.args[0]);
                     let key = std::fs::read(&path).map_err(|e| at(crate::spool::failed("open()", &path, &e)))?;
                     if key.is_empty() { return Err(at(format!("\"{}\" zero key size", path.display()))) }
+                    level.quic_host_key = Some(key.into());
                 }
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
@@ -3968,7 +3999,8 @@ impl Builder<'_> {
                 "secure_link_secret" => secure_link[2] = Some(d),
                 "userid" | "userid_service" | "userid_name" | "userid_domain" | "userid_path" | "userid_expires" | "userid_flags" | "userid_p3p" | "userid_mark" => Arc::make_mut(&mut level.userid).directive(&d.name, &d.args).map_err(at)?,
                 "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&d.args).map_err(at)?)),
-                "referer_hash_max_size" | "referer_hash_bucket_size" => { d.args[0].parse::<usize>().map_err(|_| at("invalid number".into()))?; }
+                // Plain numbers, checked with the http block and used for the referer hash.
+                "referer_hash_max_size" | "referer_hash_bucket_size" => {}
                 "mp4" => level.mp4 = true,
                 "flv" => level.flv = true,
                 "msie_refresh" => level.msie_refresh = flag(d).map_err(at)?,
@@ -4594,178 +4626,368 @@ fn cacheline() -> u64 {
     if size > 0 { size as u64 } else { 64 }
 }
 
-/// Builds the server names hash of each address that two or more servers listen on, as nginx's
-/// ngx_http_server_names() and ngx_hash_init() do: refuses a name that does not fit in a bucket,
-/// and returns nginx's warning when the hash cannot have the given bucket size within its maximum
-/// size. A name such as "*.example.com" fits when each of its labels does.
-fn server_names_hash(block: &[Directive], servers: &[Server]) -> Result<Vec<String>, String> {
+/// The value of a `*_hash_max_size` or `*_hash_bucket_size` directive, a plain number as nginx's
+/// ngx_conf_set_num_slot() reads it: digits only, no sign and no unit.
+fn hash_number(d: &Directive) -> Result<u64, String> {
+    if atoi(&d.args[0]) { Ok(d.args[0].parse().unwrap_or_default()) } else { Err(format!("\"{}\" directive invalid number in {}", d.name, d.at)) }
+}
+
+/// Checks every `*_hash_max_size` and `*_hash_bucket_size` value at every level before any hash
+/// is built, as nginx reads them all while it parses the file.
+fn hash_numbers(block: &[Directive]) -> Result<(), String> {
+    for d in block {
+        if d.name.ends_with("_hash_max_size") || d.name.ends_with("_hash_bucket_size") { hash_number(d)?; }
+        if let Some(inner) = d.block.as_deref() { if !matches!(d.name.as_str(), "types" | "map" | "geo" | "split_clients") { hash_numbers(inner)? } }
+    }
+    Ok(())
+}
+
+/// The size of a bucket as nginx keeps it: the given number, or the default, rounded up to the
+/// cache line.
+fn hash_bucket(d: Option<&Directive>, default: u64) -> Result<u64, String> {
     let line = cacheline();
-    let last = |name: &str| block.iter().rfind(|d| d.name == name);
-    let bucket = match last("server_names_hash_bucket_size") {
-        Some(d) => size(&d.args[0]).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at))?,
-        None => line,
-    }.div_ceil(line) * line;
-    let max = match last("server_names_hash_max_size") {
-        Some(d) => d.args[0].parse::<u64>().ok().filter(|&n| n <= i64::MAX as u64).ok_or_else(|| format!("invalid number in {}", d.at))?,
-        None => 512,
-    };
-    let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
-    let names: Vec<Vec<String>> = blocks.iter().map(|d| {
-        let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
-        if given.is_empty() { return vec![String::new()] }
-        given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_lowercase()).collect()
-    }).collect();
-    // ngx_hash_init() keeps each name with a pointer, both aligned to one, in a bucket that ends with a pointer.
+    Ok(d.map(hash_number).transpose()?.unwrap_or(default).div_ceil(line) * line)
+}
+
+/// nginx's ngx_hash_init(): refuses a maximum size of 0, a bucket larger than 64k less a cache
+/// line, or one that a key does not fit in; finds the smallest number of buckets, from its start
+/// up to the maximum size, that holds every key, and warns when none does and takes the maximum
+/// size, then refuses when a bucket of that grows past 64k less a cache line. A key of None is
+/// one that nginx counts but leaves out (a hidden header that proxy_pass_header lets through).
+fn hash_init(name: &str, keys: &[Option<&str>], max: u64, bucket: u64) -> Result<Option<String>, String> {
+    let line = cacheline();
+    if max == 0 { return Err(format!("could not build {name}, you should increase {name}_max_size: 0")) }
+    if bucket > 65536 - line { return Err(format!("could not build {name}, too large {name}_bucket_size: {bucket}")) }
+    // NGX_HASH_ELT_SIZE: a pointer, then the name with its length, aligned to a pointer.
     let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
-    let refuse = || format!("could not build server_names_hash, you should increase server_names_hash_bucket_size: {bucket}");
-    let mut sockets: Vec<(SocketAddr, bool)> = Vec::new();
-    for a in servers.iter().flat_map(|s| &s.sockets) { if !sockets.contains(a) { sockets.push(*a) } }
-    let mut warnings = Vec::new();
-    for socket in sockets {
-        let on: Vec<usize> = servers.iter().enumerate().filter(|(_, s)| s.sockets.contains(&socket)).map(|(i, _)| i).collect();
-        if on.len() < 2 { continue }
-        let (mut exact, mut labels) = (Vec::<&str>::new(), Vec::<&str>::new());
-        for n in on.iter().flat_map(|&i| &names[i]) {
-            let wildcard = if let Some(rest) = n.strip_prefix('.').filter(|r| !r.is_empty()) {
-                if !exact.contains(&rest) { exact.push(rest) }
-                Some(rest)
-            } else if n.len() > 2 && n.starts_with("*.") { Some(&n[2..]) }
-            else if n.len() > 2 && n.ends_with(".*") { Some(&n[..n.len() - 2]) }
-            else { None };
-            match wildcard {
-                Some(w) => labels.extend(w.split('.')),
-                None => if !exact.contains(&n.as_str()) { exact.push(n) },
-            }
+    let hashed: Vec<(u64, u64)> = keys.iter().flatten()
+        .map(|k| (k.bytes().fold(0u64, |h, c| h.wrapping_mul(31).wrapping_add(c.to_ascii_lowercase() as u64)), elt(k.len()))).collect();
+    if hashed.iter().any(|&(_, e)| bucket < e + 8) {
+        return Err(format!("could not build {name}, you should increase {name}_bucket_size: {bucket}"));
+    }
+    // Unsigned in nginx: a bucket of 0, which no key fits in, leaves a huge room.
+    let room = bucket.wrapping_sub(8);
+    let nelts = keys.len() as u64;
+    let mut start = (nelts / (room / 16).max(1)).max(1);
+    if max > 10000 && nelts > 0 && max / nelts < 100 { start = max - 1000 }
+    let fits = |size: u64| {
+        let mut test = vec![0u64; size as usize];
+        hashed.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
+    };
+    let (size, warning) = match (start..=max).find(|&s| fits(s)) {
+        Some(size) => (size, None),
+        None => (max, Some(format!("could not build optimal {name}, you should increase either {name}_max_size: {max} or {name}_bucket_size: {bucket}; ignoring {name}_bucket_size"))),
+    };
+    let mut test = vec![8u64; size as usize];
+    for &(k, e) in &hashed {
+        let b = &mut test[(k % size) as usize];
+        *b += e;
+        if *b > 65536 - line { return Err(format!("could not build {name}, you should increase {name}_max_size: {max}")) }
+    }
+    Ok(warning)
+}
+
+/// nginx's ngx_hash_wildcard_init(): a hash of the first labels of the names, and below each
+/// label one of the rest of the names that start with it, deepest first.
+fn wildcard_init(name: &str, names: &[Vec<u8>], max: u64, bucket: u64, out: &mut Vec<String>) -> Result<(), String> {
+    let mut curr: Vec<String> = Vec::new();
+    let mut n = 0;
+    while n < names.len() {
+        let key = &names[n];
+        let (label, dot) = match key.iter().position(|&c| c == b'.') { Some(p) => (p, true), None => (key.len(), false) };
+        curr.push(String::from_utf8_lossy(&key[..label]).into_owned());
+        let len = label + usize::from(dot);
+        let mut next: Vec<Vec<u8>> = Vec::new();
+        if key.len() != len { next.push(key[len..].to_vec()) }
+        let mut i = n + 1;
+        while i < names.len() {
+            let other = &names[i];
+            if other.len() < len || other[..len] != key[..len] { break }
+            if !dot && other.len() > len && other[len] != b'.' { break }
+            next.push(other.get(label + 1..).unwrap_or_default().to_vec());
+            i += 1;
         }
-        if exact.is_empty() && labels.is_empty() { continue }
-        if max == 0 { return Err(format!("could not build server_names_hash, you should increase server_names_hash_max_size: {max}")) }
-        if bucket > 65536 - line { return Err(format!("could not build server_names_hash, too large server_names_hash_bucket_size: {bucket}")) }
-        if exact.iter().chain(&labels).any(|n| bucket < elt(n.len()) + 8) { return Err(refuse()) }
-        if exact.is_empty() { continue }
-        warnings.extend(optimal("server_names_hash", &exact, max, bucket));
+        if !next.is_empty() { wildcard_init(name, &next, max, bucket, out)? }
+        n = i;
+    }
+    let curr: Vec<Option<&str>> = curr.iter().map(|k| Some(k.as_str())).collect();
+    out.extend(hash_init(name, &curr, max, bucket)?);
+    Ok(())
+}
+
+/// The keys of a hash that can hold wildcard names, as nginx's ngx_hash_add_key() keeps them:
+/// exact names; ".example.com" as "example.com" and the head wildcard "com.example";
+/// "*.example.com" as the head wildcard "com.example."; "www.example.*" as the tail wildcard
+/// "www.example"; each once, in lower case.
+#[derive(Default)]
+struct HashKeys { exact: Vec<String>, head: Vec<Vec<u8>>, tail: Vec<Vec<u8>> }
+
+impl HashKeys {
+    fn add(&mut self, key: &str, wildcard: bool) {
+        let key = key.to_ascii_lowercase();
+        let reversed = |s: &str| s.split('.').rev().collect::<Vec<_>>().join(".");
+        let (head, k) = if wildcard && key.len() > 1 && key.starts_with('.') {
+            if !self.exact.contains(&key[1..].to_string()) { self.exact.push(key[1..].to_string()) }
+            (true, reversed(&key[1..]))
+        } else if wildcard && key.len() > 2 && key.starts_with("*.") {
+            (true, reversed(&key[2..]) + ".")
+        } else if wildcard && key.len() > 2 && key.ends_with(".*") {
+            (false, key[..key.len() - 2].to_string())
+        } else {
+            if !self.exact.contains(&key) { self.exact.push(key) }
+            return
+        };
+        let list = if head { &mut self.head } else { &mut self.tail };
+        if !list.contains(&k.as_bytes().to_vec()) { list.push(k.into_bytes()) }
+    }
+
+    fn is_empty(&self) -> bool { self.exact.is_empty() && self.head.is_empty() && self.tail.is_empty() }
+
+    /// Builds the exact hash and the two wildcard ones, as nginx does for server names, map
+    /// hostnames and valid_referers.
+    fn build(mut self, name: &str, max: u64, bucket: u64) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        if !self.exact.is_empty() {
+            let keys: Vec<Option<&str>> = self.exact.iter().map(|k| Some(k.as_str())).collect();
+            out.extend(hash_init(name, &keys, max, bucket)?);
+        }
+        // Sorted as ngx_dns_strcmp() sorts them, with '.' below every other character.
+        let dns = |k: &Vec<u8>| k.iter().map(|&c| if c == b'.' { b' ' } else { c }).collect::<Vec<u8>>();
+        for list in [&mut self.head, &mut self.tail] {
+            if list.is_empty() { continue }
+            list.sort_by_key(dns);
+            wildcard_init(name, list, max, bucket, &mut out)?;
+        }
+        Ok(out)
+    }
+}
+
+/// The names of a server block as nginx puts them into its hashes: its exact and wildcard names,
+/// or "" for a server without `server_name`; regular expressions are apart. nginx 1.30.6's
+/// referer module takes them as they are at merge, after the core module's merge has added the
+/// "", so `valid_referers server_names` takes them all, wherever `server_name` is.
+fn block_server_names(d: &Directive) -> Vec<String> {
+    let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
+    if given.is_empty() { return vec![String::new()] }
+    given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_ascii_lowercase()).collect()
+}
+
+/// Builds the server names hash of each address that two or more servers listen on, as nginx's
+/// ngx_http_server_names() and ngx_stream_server_names() do: the exact names, and the head and
+/// tail wildcards, each with ngx_hash_init(); a name that a server before took is left out.
+fn server_names_hash(block: &[Directive], names: &[Vec<String>], sockets: &[Vec<(SocketAddr, bool)>]) -> Result<Vec<String>, String> {
+    let last = |name: &str| block.iter().rfind(|d| d.name == name);
+    let bucket = hash_bucket(last("server_names_hash_bucket_size"), cacheline())?;
+    let max = last("server_names_hash_max_size").map(hash_number).transpose()?.unwrap_or(512);
+    let mut all: Vec<(SocketAddr, bool)> = Vec::new();
+    for a in sockets.iter().flatten() { if !all.contains(a) { all.push(*a) } }
+    let mut warnings = Vec::new();
+    for socket in all {
+        let on: Vec<usize> = (0..sockets.len()).filter(|&i| sockets[i].contains(&socket)).collect();
+        if on.len() < 2 { continue }
+        let mut keys = HashKeys::default();
+        for n in on.iter().flat_map(|&i| &names[i]) { keys.add(n, true) }
+        warnings.extend(keys.build("server_names_hash", max, bucket)?);
     }
     Ok(warnings)
 }
 
-fn optimal(name: &str, keys: &[&str], max: u64, bucket: u64) -> Option<String> {
-    if keys.is_empty() { return None }
-    let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
-    let hashes: Vec<(u64, u64)> = keys.iter().map(|n| (n.bytes().fold(0u64, |k, c| k.wrapping_mul(31).wrapping_add(c as u64)), elt(n.len()))).collect();
-    let room = bucket - 8;
-    let mut start = (hashes.len() as u64 / (room / 16)).max(1);
-    if max > 10000 && max / (hashes.len() as u64) < 100 { start = max - 1000 }
-    let fits = |size: u64| {
-        let mut test = vec![0u64; size as usize];
-        hashes.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
-    };
-    (!(start..=max).any(fits)).then(|| format!("could not build optimal {name}, you should increase either {name}_max_size: {max} or {name}_bucket_size: {bucket}; ignoring {name}_bucket_size"))
-}
-
-fn built(name: &str, keys: &[String], max: u64, bucket: u64) -> Result<Option<String>, String> {
-    let line = cacheline();
-    let mut unique: Vec<&str> = Vec::new();
-    for k in keys { if !unique.contains(&k.as_str()) { unique.push(k) } }
-    if unique.is_empty() { return Ok(None) }
-    if max == 0 { return Err(format!("could not build {name}, you should increase {name}_max_size: 0")) }
-    if bucket > 65536 - line { return Err(format!("could not build {name}, too large {name}_bucket_size: {bucket}")) }
-    if unique.iter().any(|k| bucket < 16 + (k.len() as u64 + 2).div_ceil(8) * 8) {
-        return Err(format!("could not build {name}, you should increase {name}_bucket_size: {bucket}"));
+/// The keys of a map's hash: its names without a leading backslash, but for regular expressions,
+/// `default`, `hostnames`, `include` and `volatile`; with `hostnames`, wildcards too.
+fn map_keys(map: &Directive) -> HashKeys {
+    let entries = map.block.as_deref().unwrap_or_default();
+    let hostnames = entries.iter().any(|e| e.name == "hostnames" && e.args.is_empty());
+    let mut keys = HashKeys::default();
+    for e in entries.iter().filter(|e| !e.name.starts_with('~') && !matches!(e.name.as_str(), "default" | "hostnames" | "include" | "volatile")) {
+        keys.add(e.name.strip_prefix('\\').unwrap_or(&e.name), hostnames);
     }
-    Ok(optimal(name, &unique, max, bucket))
+    keys
 }
 
+/// The headers nginx's proxy module hides by default, and those it sets by default.
+const PROXY_HIDE_HEADERS: [&str; 8] = ["Date", "Server", "X-Pad", "X-Accel-Expires", "X-Accel-Redirect", "X-Accel-Limit-Rate", "X-Accel-Buffering", "X-Accel-Charset"];
+const PROXY_SET_HEADERS: [&str; 8] = ["Host", "Connection", "Content-Length", "Transfer-Encoding", "TE", "Keep-Alive", "Expect", "Upgrade"];
+/// The headers nginx's proxy module sets by default on a request it may cache
+/// (ngx_http_proxy_cache_headers).
+const PROXY_CACHE_HEADERS: [&str; 14] = ["Host", "Connection", "Content-Length", "Transfer-Encoding", "TE", "Keep-Alive", "Expect", "Upgrade", "If-Modified-Since", "If-Unmodified-Since", "If-None-Match", "If-Match", "Range", "If-Range"];
+
+/// Builds the hashes nginx builds per level of the http block with ngx_hash_init() when it merges
+/// the levels: the types hash (the types of the level, those of the http block, or the three
+/// default ones), the proxy module's hidden headers and set headers hashes (with `proxy_cache`
+/// on, a second set headers hash of the headers for a request it may cache), the valid_referers
+/// hash, and each map's hash. A level builds a hash of its own keys; the servers that take the
+/// keys of the http block share one hash, built with the sizes of the first of them; a location
+/// without keys of its own takes the hash of the level around it. nginx builds no hash of the
+/// http block's own valid_referers.
 fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
     #[derive(Clone, Copy)]
-    struct Sizes { types: (u64, u64), referer: (u64, u64) }
-    fn walk(block: &[Directive], mut sizes: Sizes, http: bool, out: &mut Vec<String>) -> Result<(), String> {
-        let line = cacheline();
-        let bucket = |d: &Directive| size(&d.args[0]).map(|b| b.div_ceil(line) * line).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at));
-        let max = |d: &Directive| d.args[0].parse::<u64>().map_err(|_| format!("\"{}\" directive invalid number in {}", d.name, d.at));
+    struct Sizes { types: (u64, u64), referer: (u64, u64), proxy: (u64, u64) }
+    type Headers<'a> = (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>);
+    struct Http<'a> { types: Option<Vec<&'a str>>, headers: Headers<'a>, set_given: bool, built: [bool; 3], cache_built: bool }
+    fn own<'a>(block: &'a [Directive], name: &str) -> Option<Vec<&'a str>> {
+        let found: Vec<&Directive> = block.iter().filter(|d| d.name == name).collect();
+        (!found.is_empty()).then(|| found.iter().flat_map(|d| d.args.first()).map(String::as_str).collect())
+    }
+    fn types(block: &[Directive]) -> Option<Vec<&str>> {
+        let found: Vec<&Directive> = block.iter().filter(|d| d.name == "types").collect();
+        if found.is_empty() { return None }
+        let mut exts: Vec<&str> = Vec::new();
+        for e in found.iter().flat_map(|d| d.block.iter().flatten()).flat_map(|t| &t.args) {
+            if !exts.iter().any(|x| x.eq_ignore_ascii_case(e)) { exts.push(e) }
+        }
+        Some(exts)
+    }
+    fn hide<'a>(hidden: &[&'a str], passed: &[&str]) -> Vec<Option<&'a str>> {
+        let mut keys: Vec<&str> = PROXY_HIDE_HEADERS.to_vec();
+        for h in hidden { if !keys.iter().any(|k| k.eq_ignore_ascii_case(h)) { keys.push(h) } }
+        keys.into_iter().map(|k| (!passed.iter().any(|p| p.eq_ignore_ascii_case(k))).then_some(k)).collect()
+    }
+    /// Whether the level turns proxy_cache on or off: `proxy_store` on turns it off.
+    fn cache_on(block: &[Directive]) -> Option<bool> {
+        let on = |d: &&Directive| d.args.first().is_some_and(|a| a != "off");
+        if let Some(d) = block.iter().find(|d| d.name == "proxy_cache") { return Some(on(&d)) }
+        block.iter().find(|d| d.name == "proxy_store").filter(on).map(|_| false)
+    }
+    fn set<'a>(given: &[&'a str], defaults: &[&'static str]) -> Vec<Option<&'a str>> {
+        let defaults = defaults.iter().filter(|h| !given.iter().any(|g| g.eq_ignore_ascii_case(h))).copied();
+        given.iter().copied().chain(defaults).map(Some).collect()
+    }
+    fn sizes_of(block: &[Directive], mut sizes: Sizes) -> Result<Sizes, String> {
+        let bucket = |d: &Directive| hash_bucket(Some(d), 64);
         for d in block {
             match d.name.as_str() {
                 "types_hash_bucket_size" => sizes.types.1 = bucket(d)?,
-                "types_hash_max_size" => sizes.types.0 = max(d)?,
+                "types_hash_max_size" => sizes.types.0 = hash_number(d)?,
                 "referer_hash_bucket_size" => sizes.referer.1 = bucket(d)?,
-                "referer_hash_max_size" => sizes.referer.0 = max(d)?,
+                "referer_hash_max_size" => sizes.referer.0 = hash_number(d)?,
+                "proxy_headers_hash_bucket_size" => sizes.proxy.1 = bucket(d)?,
+                "proxy_headers_hash_max_size" => sizes.proxy.0 = hash_number(d)?,
                 _ => {}
             }
         }
-        let servers = block.iter().any(|d| d.name == "server");
-        let types: Vec<String> = block.iter().filter(|d| d.name == "types").flat_map(|d| d.block.iter().flatten()).flat_map(|t| &t.args).map(|e| e.to_ascii_lowercase()).collect();
-        if !types.is_empty() && (!http || servers) { out.extend(built("types_hash", &types, sizes.types.0, sizes.types.1)?) }
-        let referers: Vec<String> = block.iter().filter(|d| d.name == "valid_referers").flat_map(|d| &d.args)
-            .filter(|a| !a.starts_with('~') && !["none", "blocked", "server_names"].contains(&a.as_str()))
-            .map(|a| a.split('/').next().unwrap_or_default().to_ascii_lowercase())
-            .filter_map(|h| match h.strip_prefix('.') { Some(rest) => Some(rest.to_string()), None => (!h.starts_with("*.") && !h.ends_with(".*")).then_some(h) })
-            .filter(|h| !h.is_empty()).collect();
-        out.extend(built("referer_hash", &referers, sizes.referer.0, sizes.referer.1)?);
-        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
-            walk(d.block.as_deref().unwrap_or_default(), sizes, false, out)?;
+        Ok(sizes)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn walk<'a>(block: &'a [Directive], sizes: Sizes, server: Option<&[String]>, names: &[String], http: &mut Http<'a>, around: &Headers<'a>, around_cache: (bool, bool), out: &mut Vec<String>) -> Result<(), String> {
+        let sizes = sizes_of(block, sizes)?;
+        let some = |v: &[&'a str]| v.iter().map(|k| Some(*k)).collect::<Vec<_>>();
+        let (types_size, proxy_size) = (sizes.types, sizes.proxy);
+        let types_hash = |keys: &[Option<&str>]| hash_init("types_hash", keys, types_size.0, types_size.1);
+        let proxy_hash = |keys: &[Option<&str>]| hash_init("proxy_headers_hash", keys, proxy_size.0, proxy_size.1);
+        let mine = types(block);
+        if server.is_some() {
+            // The http block's types are built by the first server, whatever its own.
+            if let Some(t) = http.types.as_ref().filter(|_| !http.built[0]) {
+                out.extend(types_hash(&some(t))?);
+                http.built[0] = true;
+            }
+            match (&mine, &http.types) {
+                (Some(t), _) => out.extend(types_hash(&some(t))?),
+                (None, None) => out.extend(types_hash(&[Some("html"), Some("gif"), Some("jpg")])?),
+                (None, Some(_)) => {}
+            }
+        } else if let Some(t) = &mine {
+            out.extend(types_hash(&some(t))?);
+        }
+        let (hidden, passed, given) = (own(block, "proxy_hide_header"), own(block, "proxy_pass_header"), own(block, "proxy_set_header"));
+        let mut headers = around.clone();
+        if hidden.is_some() || passed.is_some() {
+            headers.0 = hidden.unwrap_or_else(|| around.0.clone());
+            headers.1 = passed.unwrap_or_else(|| around.1.clone());
+            out.extend(proxy_hash(&hide(&headers.0, &headers.1))?);
+        } else if server.is_some() && !http.built[1] {
+            out.extend(proxy_hash(&hide(&headers.0, &headers.1))?);
+            http.built[1] = true;
+        }
+        // With proxy_cache on, nginx builds a second set headers hash, which goes along with the
+        // first: a level that takes the set headers of the level around takes it too, built or
+        // not, and the first server that takes those of the http block gives it back to it. A
+        // server takes them only when the http block has proxy_set_header of its own: without,
+        // nginx leaves the http block's unset while the server's become none, which differ, so
+        // each server builds its own.
+        let cache = cache_on(block).unwrap_or(around_cache.0);
+        let (mut cache_built, mut give_back) = (around_cache.1, false);
+        if let Some(given) = given {
+            headers.2 = given;
+            out.extend(proxy_hash(&set(&headers.2, &PROXY_SET_HEADERS))?);
+            cache_built = false;
+        } else if server.is_some() && !(http.set_given && http.built[2]) {
+            out.extend(proxy_hash(&set(&headers.2, &PROXY_SET_HEADERS))?);
+            (cache_built, give_back) = (false, http.set_given);
+        } else if server.is_some() {
+            cache_built = http.cache_built;
+        }
+        if cache && !cache_built {
+            out.extend(proxy_hash(&set(&headers.2, &PROXY_CACHE_HEADERS))?);
+            cache_built = true;
+        }
+        if give_back {
+            http.built[2] = true;
+            http.cache_built = cache_built;
+        }
+        let names = server.unwrap_or(names);
+        let referers: Vec<&Directive> = block.iter().filter(|d| d.name == "valid_referers").collect();
+        if !referers.is_empty() {
+            let mut keys = HashKeys::default();
+            for a in referers.iter().flat_map(|d| &d.args).filter(|a| !a.starts_with('~') && !["none", "blocked"].contains(&a.as_str())) {
+                if a == "server_names" { names.iter().for_each(|n| keys.add(n, true)); continue }
+                keys.add(a.split('/').next().unwrap_or_default(), true);
+            }
+            if !keys.is_empty() { out.extend(keys.build("referer_hash", sizes.referer.0, sizes.referer.1)?) }
+        }
+        for d in block.iter().filter(|d| d.name == "location") {
+            walk(d.block.as_deref().unwrap_or_default(), sizes, None, names, http, &headers, (cache, cache_built), out)?;
         }
         Ok(())
     }
-    let line = cacheline();
+    let default = 64u64.div_ceil(cacheline()) * cacheline();
+    let sizes = sizes_of(block, Sizes { types: (1024, default), referer: (2048, default), proxy: (512, default) })?;
+    let set_given = own(block, "proxy_set_header");
+    let headers: Headers = (own(block, "proxy_hide_header").unwrap_or_default(), own(block, "proxy_pass_header").unwrap_or_default(), set_given.clone().unwrap_or_default());
+    let mut http = Http { types: types(block), headers: headers.clone(), set_given: set_given.is_some(), built: [false; 3], cache_built: false };
+    let cache = cache_on(block).unwrap_or(false);
     let mut out = Vec::new();
-    walk(block, Sizes { types: (1024, 64usize.div_ceil(line as usize) as u64 * line), referer: (2048, 64usize.div_ceil(line as usize) as u64 * line) }, true, &mut out)?;
-    let bucket = match block.iter().rfind(|d| d.name == "map_hash_bucket_size") {
-        Some(d) => size(&d.args[0]).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at))?,
-        None => line,
-    }.div_ceil(line) * line;
-    let max = match block.iter().rfind(|d| d.name == "map_hash_max_size") {
-        Some(d) => d.args[0].parse::<u64>().map_err(|_| format!("\"{}\" directive invalid number in {}", d.name, d.at))?,
-        None => 2048,
-    };
+    for d in block.iter().filter(|d| d.name == "server") {
+        let names = block_server_names(d);
+        let around = http.headers.clone();
+        walk(d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
+    }
+    let map_bucket = hash_bucket(block.iter().rfind(|d| d.name == "map_hash_bucket_size"), cacheline())?;
+    let map_max = block.iter().rfind(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
     for map in block.iter().filter(|d| d.name == "map") {
-        let entries = map.block.as_deref().unwrap_or_default();
-        let hostnames = entries.iter().any(|e| e.name == "hostnames" && e.args.is_empty());
-        let keys: Vec<String> = entries.iter()
-            .filter(|e| !e.name.starts_with('~') && !matches!(e.name.as_str(), "default" | "hostnames" | "include" | "volatile"))
-            .map(|e| e.name.strip_prefix('\\').unwrap_or(&e.name).to_lowercase())
-            .filter(|k| !hostnames || !(k.starts_with('.') || k.starts_with("*.") || k.ends_with(".*")))
-            .collect();
-        out.extend(built("map_hash", &keys, max, bucket)?);
+        let keys = map_keys(map);
+        if !keys.is_empty() { out.extend(keys.build("map_hash", map_max, map_bucket)?) }
     }
     Ok(out)
 }
 
-/// Checks the sizes of the types, proxy headers, variables and map hashes set in the http block, as
-/// nginx's ngx_hash_init() does when it builds them: a maximum size of 0, or a bucket too small
-/// for a key (each hash has keys, a map those of its exact names), makes nginx refuse to start.
-/// Only the sizes, for twinx finds these keys in its own way.
-fn hash_sizes(block: &[Directive]) -> Result<(), String> {
-    let line = cacheline();
-    let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
-    let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map").collect();
-    let map_keys: Vec<usize> = maps.iter().flat_map(|d| d.block.iter().flatten())
-        .filter(|e| !e.name.starts_with('~') && !matches!(e.name.as_str(), "default" | "hostnames" | "include" | "volatile"))
-        .map(|e| e.name.strip_prefix('\\').unwrap_or(&e.name).len()).collect();
-    for d in block {
-        let (hash, max) = match d.name.as_str() {
-            "types_hash_max_size" | "proxy_headers_hash_max_size" | "variables_hash_max_size" => (&d.name[..d.name.len() - 9], true),
-            "proxy_headers_hash_bucket_size" | "variables_hash_bucket_size" | "map_hash_bucket_size" => (&d.name[..d.name.len() - 12], false),
-            _ => continue,
-        };
-        if max {
-            let n = d.args[0].parse::<u64>().ok().filter(|&n| n <= i64::MAX as u64)
-                .ok_or_else(|| format!("\"{}\" directive invalid number in {}", d.name, d.at))?;
-            if n == 0 { return Err(format!("could not build {hash}, you should increase {}: 0", d.name)) }
-            continue;
+/// Checks the variables hash, which nginx builds of every variable it knows with ngx_hash_init():
+/// a maximum size of 0, a bucket too large, or one that the name of a variable the configuration
+/// makes does not fit in (nginx's own names all fit in a bucket of one cache line). twinx does not
+/// know the full list of the reference nginx's variables, so it cannot tell when they fit in no
+/// hash of the maximum size.
+fn variables_hash(block: &[Directive]) -> Result<(), String> {
+    fn made<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
+        for d in block {
+            let name = match d.name.as_str() {
+                "set" | "auth_request_set" | "perl_set" | "js_set" => d.args.first(),
+                "map" | "split_clients" => d.args.get(1),
+                "geo" => d.args.last(),
+                _ => None,
+            };
+            if let Some(n) = name.and_then(|n| n.strip_prefix('$')) { if !out.contains(&n) { out.push(n) } }
+            if !matches!(d.name.as_str(), "map" | "geo" | "split_clients" | "types") { if let Some(b) = d.block.as_deref() { made(b, out) } }
         }
-        let bucket = size(&d.args[0]).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at))?.div_ceil(line) * line;
-        // A map's bucket is checked below, against its keys, and only when there is a map.
-        if hash == "map_hash" { continue }
-        if bucket > 65536 - line { return Err(format!("could not build {hash}, too large {}: {bucket}", d.name)) }
-        // Every key of the types, proxy headers and variables hashes fits in a bucket of one cache line.
-        if bucket == 0 { return Err(format!("could not build {hash}, you should increase {}: 0", d.name)) }
     }
-    if maps.is_empty() { return Ok(()) }
-    let bucket = match block.iter().rfind(|d| d.name == "map_hash_bucket_size") {
-        Some(d) => size(&d.args[0]).map_err(|_| format!("\"{}\" directive invalid value in {}", d.name, d.at))?,
-        None => line,
-    }.div_ceil(line) * line;
-    if bucket > 65536 - line { return Err(format!("could not build map_hash, too large map_hash_bucket_size: {bucket}")) }
-    if map_keys.iter().any(|&n| bucket < elt(n) + 8) {
-        return Err(format!("could not build map_hash, you should increase map_hash_bucket_size: {bucket}"));
+    let last = |name: &str| block.iter().rfind(|d| d.name == name);
+    let bucket = hash_bucket(last("variables_hash_bucket_size"), 64)?;
+    let max = last("variables_hash_max_size").map(hash_number).transpose()?.unwrap_or(1024);
+    let mut names = vec!["request_uri"];
+    made(block, &mut names);
+    if max == 0 { return Err("could not build variables_hash, you should increase variables_hash_max_size: 0".into()) }
+    if bucket > 65536 - cacheline() { return Err(format!("could not build variables_hash, too large variables_hash_bucket_size: {bucket}")) }
+    if names.iter().any(|n| bucket < 16 + (n.len() as u64 + 2).div_ceil(8) * 8) {
+        return Err(format!("could not build variables_hash, you should increase variables_hash_bucket_size: {bucket}"));
     }
     Ok(())
 }
@@ -5374,14 +5596,19 @@ fn atoi(s: &str) -> bool {
 }
 
 /// Whether nginx takes the value of `listen ... so_keepalive=`: "on", "off", or
-/// "idle:intvl:cnt", each part optional but not all of them empty or 0.
-fn so_keepalive(value: &str) -> bool {
-    if value == "on" || value == "off" { return true }
+/// "idle:intvl:cnt", each part optional but not all of them empty or 0. It gives SO_KEEPALIVE
+/// on or off, and the idle and interval seconds and the count, 0 for a part not given.
+fn so_keepalive(value: &str) -> Option<(bool, [u32; 3])> {
+    if value == "on" || value == "off" { return Some((value == "on", [0; 3])) }
     let mut parts = value.splitn(3, ':');
     let (idle, intvl, cnt) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs()) };
-    let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok() } else { None };
-    matches!((time(idle), time(intvl), cnt), (Some(i), Some(v), Some(c)) if i > 0 || v > 0 || c > 0)
+    // nginx keeps each in an int, as these casts do.
+    let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs() as u32) };
+    let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok().map(|c| c as u32) } else { None };
+    match (time(idle), time(intvl), cnt) {
+        (Some(i), Some(v), Some(c)) if i > 0 || v > 0 || c > 0 => Some((true, [i, v, c])),
+        _ => None,
+    }
 }
 
 pub fn size(s: &str) -> Result<u64, String> {
@@ -5743,6 +5970,21 @@ mod tests {
             let e = build_text(&format!("events {{}} http {{ server {{ listen 127.0.0.1:8080 backlog={bad}; }} }}")).unwrap_err();
             assert!(e.starts_with(&format!("invalid backlog \"{bad}\" in ")), "{e}");
         }
+    }
+
+    #[test]
+    fn listen_sockopts() {
+        let c = build_text("events {} http { server { listen 127.0.0.1:8080 so_keepalive=30s:10s:3 deferred; listen 127.0.0.1:8081 fastopen=16 so_keepalive=off; listen 127.0.0.1:8082 so_keepalive=on; listen 127.0.0.1:8083; } }").unwrap();
+        let opts = |keepalive, deferred, fastopen| SockOpts { keepalive, deferred, fastopen };
+        assert_eq!(c.servers[0].sockopts, vec![
+            ("127.0.0.1:8080".parse().unwrap(), opts(Some((true, [30, 10, 3])), true, None)),
+            ("127.0.0.1:8081".parse().unwrap(), opts(Some((false, [0; 3])), false, Some(16))),
+            ("127.0.0.1:8082".parse().unwrap(), opts(Some((true, [0; 3])), false, None)),
+        ]);
+        assert_eq!(so_keepalive("::5"), Some((true, [0, 0, 5])));
+        for bad in ["::", "0:0:0", "x", "1s:1s:x"] { assert_eq!(so_keepalive(bad), None, "{bad}"); }
+        let e = build_text("events {} http { server { listen 127.0.0.1:8080 fastopen=x; } }").unwrap_err();
+        assert!(e.starts_with("invalid fastopen \"fastopen=x\" in "), "{e}");
     }
 
     #[test]
@@ -7830,11 +8072,22 @@ mod tests {
         assert!(referers("", &format!("{e46}/path")).is_ok());
         assert_eq!(referers("", &format!("{e47}/path")).unwrap_err(), refused);
         assert_eq!(referers("", &format!(".{e47}")).unwrap_err(), refused);
-        assert!(referers("", &format!("~{e47} *.{e47}")).is_ok());
+        assert!(referers("", &format!("~{e47}")).is_ok());
+        // A wildcard is a hash of its labels, each of which must fit.
+        assert_eq!(referers("", &format!("*.{e47}")).unwrap_err(), refused);
+        assert!(referers("", &format!("*.{e46}.com")).is_ok());
+        let c = referers("referer_hash_max_size 1;", "*.a.com *.b.com *.c.com *.d.com").unwrap();
+        assert_eq!(c.warnings, ["could not build optimal referer_hash, you should increase either referer_hash_max_size: 1 or referer_hash_bucket_size: 64; ignoring referer_hash_bucket_size"]);
+        // Plain numbers, as nginx's ngx_conf_set_num_slot() reads them.
+        assert_eq!(referers("referer_hash_bucket_size 1k;", "a").unwrap_err(), "\"referer_hash_bucket_size\" directive invalid number in t.conf:1");
         assert!(referers("referer_hash_bucket_size 128;", &e47).is_ok());
         let c = referers("referer_hash_max_size 1;", "a b c d e f g").unwrap();
         assert_eq!(c.warnings, ["could not build optimal referer_hash, you should increase either referer_hash_max_size: 1 or referer_hash_bucket_size: 64; ignoring referer_hash_bucket_size"]);
         assert!(referers("", "a b c d e f g").unwrap().warnings.is_empty());
+        // nginx adds the server names when it merges the levels: all of them, wherever
+        // server_name is, or "" for a server without one.
+        assert_eq!(build_text(&format!("http {{ server {{ valid_referers server_names; server_name {e47}; }} }}")).unwrap_err(), refused);
+        assert_eq!(build_text(&format!("http {{ server {{ location / {{ valid_referers server_names; }} server_name a {e47}; }} }}")).unwrap_err(), refused);
         let c = build_text("http { map_hash_max_size 1; map $uri $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; ~h 8; default 0; } server { } }").unwrap();
         assert_eq!(c.warnings, ["could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size"]);
         assert!(build_text("http { map_hash_max_size 1; map $uri $m { a 1; ~b 2; default 0; } server { } }").unwrap().warnings.is_empty());
@@ -7881,6 +8134,62 @@ mod tests {
         let c = two("server_names_hash_max_size 1;", "a c d e f g").unwrap();
         assert_eq!(c.warnings, ["could not build optimal server_names_hash, you should increase either server_names_hash_max_size: 1 or server_names_hash_bucket_size: 64; ignoring server_names_hash_bucket_size"]);
         assert!(two("server_names_hash_max_size 2;", "a c").unwrap().warnings.is_empty());
+        assert_eq!(two("server_names_hash_max_size +2;", "a").unwrap_err(), "\"server_names_hash_max_size\" directive invalid number in t.conf:1");
+        assert_eq!(two("server_names_hash_bucket_size 1k;", "a").unwrap_err(), "\"server_names_hash_bucket_size\" directive invalid number in t.conf:1");
+        // Stream servers on one address have a hash of their names too.
+        let stream = |pre: &str, name: &str| build_text(&format!("stream {{ {pre} server {{ listen 127.0.0.1:8090; server_name {name}; return x; }} server {{ listen 127.0.0.1:8090; server_name b; return x; }} }}"));
+        assert!(stream("", &n46).is_ok());
+        assert_eq!(stream("", &n47).unwrap_err(), refused);
+        assert_eq!(stream("server_names_hash_max_size 0;", "a").unwrap_err(), "could not build server_names_hash, you should increase server_names_hash_max_size: 0");
+        assert_eq!(stream("server_names_hash_bucket_size 1k;", "a").unwrap_err(), "\"server_names_hash_bucket_size\" directive invalid number in t.conf:1");
+    }
+
+    #[test]
+    fn hash_init_as_nginx() {
+        // As nginx 1.30.6 answers on a machine whose cache line is 64 bytes.
+        if cacheline() != 64 { return }
+        assert_eq!(hash_init("h", &[Some("a")], 1, 64), Ok(None));
+        // A key that nginx counts but leaves out takes no room.
+        assert_eq!(hash_init("h", &[Some("a"), None, None, None, None], 1, 64), Ok(None));
+        let warned = "could not build optimal h, you should increase either h_max_size: 1 or h_bucket_size: 64; ignoring h_bucket_size";
+        assert_eq!(hash_init("h", &[Some("a"), Some("b"), Some("c"), Some("d")], 1, 64), Ok(Some(warned.to_string())));
+        // At the maximum size a bucket may not grow past 64k less a cache line.
+        let many: Vec<String> = (0..5000).map(|i| format!("k{i}")).collect();
+        let keys: Vec<Option<&str>> = many.iter().map(|k| Some(k.as_str())).collect();
+        assert_eq!(hash_init("h", &keys, 1, 64).unwrap_err(), "could not build h, you should increase h_max_size: 1");
+        let mut wildcards = HashKeys::default();
+        ["*.a.com", ".b.com", "www.c.*"].iter().for_each(|k| wildcards.add(k, true));
+        assert_eq!(wildcards.exact, ["b.com"]);
+        assert_eq!(wildcards.head, [b"com.a.".to_vec(), b"com.b".to_vec()]);
+        assert_eq!(wildcards.tail, [b"www.c".to_vec()]);
+        let c = build_text("http { proxy_headers_hash_max_size 1; server { } }").unwrap();
+        assert!(c.warnings.iter().all(|w| w.starts_with("could not build optimal proxy_headers_hash")) && c.warnings.len() == 2);
+        // With proxy_cache on, a second set headers hash: built where the cache is turned on, and
+        // shared by the levels that take the set headers of the level around.
+        let warned = |text: &str| build_text(&format!("http {{ proxy_cache_path c keys_zone=Z:1m; {text} }}")).unwrap().warnings.len();
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { }"), 3);
+        // Without proxy_set_header in the http block, each server builds its own set headers
+        // hashes; only the hidden headers hash is shared.
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_cache Z; server { } server { }"), 5);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; server { proxy_cache Z; } server { proxy_cache Z; }"), 5);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; server { } server { proxy_cache Z; } server { proxy_cache Z; }"), 6);
+        // With it, the servers share them: the first builds both, as its cache is on.
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; proxy_cache Z; server { } server { }"), 3);
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; server { proxy_cache Z; } server { proxy_cache Z; }"), 3);
+        // The first gives back the set headers hash without the cache one, which each later server
+        // with the cache on then builds.
+        assert_eq!(warned("proxy_headers_hash_max_size 1; proxy_set_header X 1; server { } server { proxy_cache Z; } server { proxy_cache Z; }"), 4);
+        // So a later server's sizes count unless the http block has proxy_set_header.
+        let second = "server { } server { proxy_headers_hash_max_size 0; }";
+        assert_eq!(build_text(&format!("http {{ {second} }}")).unwrap_err(), "could not build proxy_headers_hash, you should increase proxy_headers_hash_max_size: 0");
+        assert!(build_text(&format!("http {{ proxy_set_header X 1; {second} }}")).is_ok());
+        assert_eq!(warned("server { location / { proxy_headers_hash_max_size 1; proxy_cache Z; } }"), 1);
+        assert_eq!(warned("server { location / { proxy_headers_hash_max_size 1; proxy_cache off; } }"), 0);
+        assert_eq!(warned("proxy_cache Z; server { location / { proxy_headers_hash_max_size 1; } }"), 0);
+        assert_eq!(warned("proxy_cache Z; server { location / { proxy_headers_hash_max_size 1; proxy_store on; } }"), 0);
+        assert_eq!(warned("server { proxy_cache Z; location / { proxy_headers_hash_max_size 1; proxy_set_header X 1; } }"), 2);
+        assert_eq!(build_text(&format!("http {{ server {{ set ${} 1; }} }}", "v".repeat(47))).unwrap_err(), "could not build variables_hash, you should increase variables_hash_bucket_size: 64");
+        assert_eq!(build_text("http { map_hash_bucket_size 1k; }").unwrap_err(), "\"map_hash_bucket_size\" directive invalid number in t.conf:1");
     }
 
     #[test]
@@ -8875,7 +9184,7 @@ mod tests {
         std::fs::write(dir.join("host.key"), "x".repeat(32)).unwrap();
         std::fs::write(dir.join("empty.key"), "").unwrap();
         let built = |name: &str| build(&crate::config::parse(&format!("events {{ }} http {{ server {{ quic_host_key {name}; }} }}"), Path::new("t.conf")).unwrap(), &dir);
-        assert!(built("host.key").is_ok());
+        assert_eq!(built("host.key").unwrap().servers[0].level.quic_host_key.as_deref(), Some("x".repeat(32).as_bytes()));
         let empty = dir.join("empty.key");
         assert_eq!(built("empty.key").unwrap_err(), format!("\"{}\" zero key size in t.conf:1", empty.display()));
         let missing = dir.join("missing.key");
