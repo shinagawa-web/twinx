@@ -558,5 +558,59 @@ class SameAsMain(unittest.TestCase):
 
 
 
+class Shards(unittest.TestCase):
+    """--shard I/N: the split of the files over the runners, and the parts put back together (#1097)."""
+
+    FILES = [f"f{i}.t" for i in range(20)]
+
+    def test_parts_cover_every_file_once(self):
+        seconds = {f: float(i) for i, f in enumerate(self.FILES[:15])}
+        parts = run_tests.shard_files(self.FILES, 4, seconds)
+        self.assertEqual(len(parts), 4)
+        self.assertEqual(sorted(f for part in parts for f in part), sorted(self.FILES))
+        for part in parts:
+            self.assertEqual(part, [f for f in self.FILES if f in part])
+
+    def test_balanced_by_seconds_longest_first(self):
+        seconds = {"long.t": 60.0, "a.t": 20.0, "b.t": 20.0, "c.t": 20.0, "d.t": 10.0, "e.t": 10.0}
+        parts = run_tests.shard_files(list(seconds), 2, seconds)
+        loads = sorted(sum(seconds[f] for f in part) for part in parts)
+        self.assertEqual(loads, [70.0, 70.0])
+        self.assertIn("long.t", parts[0])
+
+    def test_without_seconds_by_name_hash_and_same_everywhere(self):
+        first = run_tests.shard_files(self.FILES, 4, {})
+        self.assertEqual(first, run_tests.shard_files(list(self.FILES), 4, {}))
+        self.assertEqual(sorted(f for part in first for f in part), sorted(self.FILES))
+        self.assertGreater(sum(1 for part in first if part), 1)
+
+    def test_parse_shard(self):
+        self.assertEqual(run_tests.parse_shard("2/4"), (2, 4))
+        for bad in ("0/4", "5/4", "x", "1/", "/4"):
+            with self.assertRaises(ValueError):
+                run_tests.parse_shard(bad)
+
+    def part(self, shard, files):
+        return {"summary": {"target": "twinx", "image": "i", "stage": 8, "shard": shard,
+                            "seconds": 10, "finished_at": "t"},
+                "files": {f: {"file": f, "tests": {"1 - x": "ok"}} for f in files}}
+
+    def test_merge_puts_parts_together(self):
+        merged = run_tests.merge_shards([self.part("2/2", ["b.t"]), self.part("1/2", ["a.t"])])
+        self.assertEqual(sorted(merged["files"]), ["a.t", "b.t"])
+        self.assertEqual(merged["summary"]["files"], 2)
+        self.assertEqual(merged["summary"]["target"], "twinx")
+
+    def test_merge_fails_on_a_missing_double_or_overlapping_part(self):
+        for parts in ([self.part("1/3", ["a.t"]), self.part("2/3", ["b.t"])],
+                      [self.part("1/2", ["a.t"]), self.part("1/2", ["b.t"])],
+                      [self.part("1/2", ["a.t"]), self.part("2/3", ["b.t"])],
+                      [self.part("1/2", ["a.t"]), self.part("2/2", ["a.t"])],
+                      [{"summary": {}, "files": {}}],
+                      []):
+            with self.assertRaises(ValueError):
+                run_tests.merge_shards(parts)
+
+
 if __name__ == "__main__":
     unittest.main()
