@@ -58,6 +58,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use libc::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, c_int, pid_t, sigset_t};
 
@@ -181,6 +182,32 @@ struct Upgrade {
     noaccepting: bool,
 }
 
+/// Waits for a signal of the set until the time given, if any: None when the time comes first.
+fn wait_signal_until(set: &sigset_t, until: Option<Instant>) -> Option<c_int> {
+    let Some(until) = until else { return Some(wait_signal(set)) };
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return None }
+        let ts = libc::timespec { tv_sec: left.as_secs() as libc::time_t, tv_nsec: left.subsec_nanos() as libc::c_long };
+        // SAFETY: set and ts are valid; no siginfo is asked for.
+        let sig = unsafe { libc::sigtimedwait(set, std::ptr::null_mut(), &ts) };
+        if sig > 0 { return Some(sig) }
+    }
+}
+
+/// One run of nginx's cache manager over every cache (ngx_cache_manager_process_handler), which
+/// twinx runs in the master between signals: gives how long until the next run.
+fn manage(config: &conf::Config) -> Duration {
+    let next = config.caches.iter().map(|z| z.manage()).min().unwrap_or(Duration::from_secs(3600));
+    next.clamp(Duration::from_millis(1), Duration::from_secs(3600))
+}
+
+/// When nginx's cache manager process first runs: as it starts, with the master or after a
+/// reload, if there are caches.
+fn manager_start(config: &conf::Config) -> Option<Instant> {
+    (!config.caches.is_empty()).then(Instant::now)
+}
+
 fn run(a: &Args) -> Result<(), String> {
     let mut config = Arc::new(load(a)?);
     shm::share_counters()?;
@@ -219,8 +246,12 @@ fn run(a: &Args) -> Result<(), String> {
     let mut workers = spawn(&config, &listeners, &set)?;
     let mut old = Vec::new();
     let mut up = Upgrade::default();
+    let mut managing = manager_start(&config);
     let sig = loop {
-        let sig = wait_signal(&master);
+        let Some(sig) = wait_signal_until(&master, managing) else {
+            managing = Some(Instant::now() + manage(&config));
+            continue
+        };
         if sig == SIGCHLD { reap(&config, &listeners, &set, &mut workers, &mut old, &mut up); continue }
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
@@ -245,6 +276,8 @@ fn run(a: &Args) -> Result<(), String> {
             // Only a daemon lets its workers go on SIGWINCH, as in nginx; the master stays.
             if daemonized {
                 up.noaccepting = true;
+                // nginx's cache manager goes with the workers.
+                managing = None;
                 // SAFETY: a plain system call on the process ids of the workers.
                 workers.iter().for_each(|&w| unsafe { libc::kill(w, SIGQUIT); });
                 old.append(&mut workers);
@@ -257,12 +290,14 @@ fn run(a: &Args) -> Result<(), String> {
             // old master has, for going back to the old binary.
             workers.extend(spawn(&config, &listeners, &set)?);
             up.noaccepting = false;
+            managing = manager_start(&config);
             continue
         }
         log(&config.notice_logs, "notice", "reconfiguring");
         let Ok((new, open)) = load(a).map(Arc::new).and_then(|c| Ok((c.clone(), http::bind(&c, &listeners)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
         let replaced = std::mem::replace(&mut workers, spawn(&new, &open, &set)?);
         (config, listeners) = (new, open);
+        managing = manager_start(&config);
         // SAFETY: a plain system call on the process ids of the workers being replaced.
         replaced.iter().for_each(|&w| unsafe { libc::kill(w, SIGQUIT); });
         old.extend(replaced);
