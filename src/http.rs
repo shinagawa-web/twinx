@@ -53,7 +53,8 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     // its own (see `own`), and the kernel spreads the connections over them. The n-th of the open
     // sockets on an address, kept over a reload or passed to a new binary, is the n-th worker's.
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
-    let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr)), |o| -> std::io::Result<TcpListener> {
+    let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(Default::default, |o| o.1);
+    let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr)), |o| -> std::io::Result<TcpListener> {
         // A socket opened without reuseport takes it on, as nginx's add_reuseport on a reload.
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         o.0.try_clone()
@@ -77,7 +78,7 @@ pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::R
     Ok(mine)
 }
 
-fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], reuseport: bool) -> std::io::Result<TcpListener> {
+fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], reuseport: bool, opts: crate::conf::SockOpts) -> std::io::Result<TcpListener> {
     if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
     socket.set_reuse_address(true)?;
@@ -87,7 +88,28 @@ fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Opt
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
     socket.bind(&addr.into())?;
     socket.listen(backlog)?;
+    sockopts(&socket, opts);
     Ok(socket.into())
+}
+
+/// Sets the options of `listen` on a listening socket as nginx's ngx_configure_listening_sockets
+/// does, after listen(); a failure there is only an alert in nginx, which goes on, and twinx goes on too.
+fn sockopts(socket: &socket2::Socket, opts: crate::conf::SockOpts) {
+    use std::os::fd::AsRawFd;
+    let set = |level: i32, name: i32, value: libc::c_int| {
+        // SAFETY: the option value is a c_int that lives through the call.
+        unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+    };
+    if let Some((on, [idle, intvl, cnt])) = opts.keepalive {
+        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, on.into());
+        if idle > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle as libc::c_int); }
+        if intvl > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, intvl as libc::c_int); }
+        if cnt > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, cnt as libc::c_int); }
+    }
+    if let Some(n) = opts.fastopen { set(libc::IPPROTO_TCP, libc::TCP_FASTOPEN, n); }
+    // nginx gives TCP_DEFER_ACCEPT 1 second: it cannot know how long a connection waited, and
+    // one may skip the deferred queue with syncookies.
+    if opts.deferred { set(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 1); }
 }
 
 static SHUTTING: AtomicBool = AtomicBool::new(false);
@@ -1358,6 +1380,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
     r.shared.referers.lock().unwrap().clone_from(&level.referers);
     r.shared.browser.lock().unwrap().clone_from(&level.browser);
+    uninitialized_warn(r, level);
     r.shared.secure_link.lock().unwrap().clone_from(&level.secure_link);
     *r.shared.userid.lock().unwrap() = Some(level.userid.clone());
     if crate::vars::files_used() {
@@ -1373,6 +1396,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     let mut s = Script::new(level, false);
     let stop = script(&mut to, &level.script, &mut s);
     let (level, moved) = (s.level, s.moved);
+    uninitialized_warn(r, level);
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
@@ -3401,6 +3425,7 @@ async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found
     if server.level.script.is_empty() { return Ok(found); }
     to.shared.referers.lock().unwrap().clone_from(&server.level.referers);
     to.shared.browser.lock().unwrap().clone_from(&server.level.browser);
+    uninitialized_warn(&**to, &server.level);
     to.shared.secure_link.lock().unwrap().clone_from(&server.level.secure_link);
     *to.shared.userid.lock().unwrap() = Some(server.level.userid.clone());
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
@@ -3840,9 +3865,19 @@ fn error_log(level: &Level, r: &Request, msg: &str) {
     log_at(level, r, "error", msg, "")
 }
 
+/// The level whose uninitialized_variable_warn decides, as the location nginx reads a variable in.
+fn uninitialized_warn(r: &Request, level: &Level) {
+    if crate::vars::set_used() { *r.shared.uninitialized.lock().unwrap() = level.uninitialized_variable_warn.then(|| level.error_log.clone()); }
+}
+
 fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str) {
+    log_to(&level.error_log, r, severity, msg, upstream)
+}
+
+/// Writes the line to the error logs given, with the context nginx gives a line of a request.
+pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severity: &str, msg: &str, upstream: &str) {
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
-    let mut logs = level.error_log.iter().filter(|l| least >= Some(l.1)).peekable();
+    let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
     if logs.peek().is_none() { return }
     let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
     let host = header(r, "host").map(|h| format!(", host: \"{h}\"")).unwrap_or_default();
@@ -5327,12 +5362,12 @@ pub(crate) mod tests {
 
     #[test]
     fn listens_with_the_backlog() {
-        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true, [None; 2], false).unwrap();
+        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true, [None; 2], false, Default::default()).unwrap();
         let addr = l.local_addr().unwrap();
         let _client = TcpStream::connect(addr).unwrap();
         assert_eq!(l.accept().unwrap().1.ip(), addr.ip());
-        assert!(listen(addr, 511, true, [None; 2], false).is_err());
-        let sized = socket2::Socket::from(listen("127.0.0.1:0".parse().unwrap(), 511, true, [Some(16384), Some(32768)], false).unwrap());
+        assert!(listen(addr, 511, true, [None; 2], false, Default::default()).is_err());
+        let sized = socket2::Socket::from(listen("127.0.0.1:0".parse().unwrap(), 511, true, [Some(16384), Some(32768)], false, Default::default()).unwrap());
         assert_eq!((sized.recv_buffer_size().unwrap(), sized.send_buffer_size().unwrap()), (32768, 65536));
     }
 
