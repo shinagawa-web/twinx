@@ -802,5 +802,80 @@ class BuildCopyTest(unittest.TestCase):
             self.assertEqual(len(lines), 4)
 
 
+class TestStates(unittest.TestCase):
+    SKIPPED_WHOLE = {
+        "control_api.t", "control_api_unix.t", "control_api_upgrade.t", "json_set.t", "tunnel.t",
+        "tunnel_auth_basic.t", "tunnel_next_upstream.t", "upstream_least_time.t", "debug_connection.t",
+        "debug_connection_syslog.t", "debug_connection_unix.t", "geoip.t", "geoip2.t", "stream_geoip.t",
+        "stream_geoip2.t", "gunzip_perl.t", "gzip_flush.t", "perl.t", "perl_gzip.t", "perl_sleep.t",
+        "perl_ssi.t", "ssl_certificate_perl.t", "sub_filter_perl.t", "image_filter.t",
+        "image_filter_finalize.t", "image_filter_webp.t", "sub_filter_ssi.t", "xslt.t",
+        "xslt_external_entities.t", "xslt_params.t", "h3_bpf.t", "h3_bpf_upgrade.t", "ssl_provider_keys.t",
+    }
+
+    def setUp(self):
+        self.data = run_tests.tomllib.loads((run_tests.HARNESS / "tests.toml").read_text())
+        self.states = run_tests.states()
+
+    def test_every_upstream_file_has_exactly_one_state(self):
+        listed = self.data["judged"] + self.data["pending"] + list(self.data["out"])
+        self.assertEqual(len(listed), len(set(listed)))
+        staged = {f for files in run_tests.stage_lists().values() for f in files}
+        upstream = {f for f in staged if not f.startswith("twinx_")} | self.SKIPPED_WHOLE
+        self.assertEqual(set(listed), upstream)
+
+    def test_lists_are_sorted_and_hold_no_extra_file(self):
+        for state in ("judged", "pending"):
+            self.assertEqual(self.data[state], sorted(self.data[state]))
+        self.assertEqual(list(self.data["out"]), sorted(self.data["out"]))
+        listed = self.data["judged"] + self.data["pending"] + list(self.data["out"])
+        self.assertFalse([n for n in listed if n.startswith("twinx_")])
+
+    def test_out_reasons_are_not_empty(self):
+        for name, reason in self.data["out"].items():
+            self.assertTrue(reason.strip(), name)
+        self.assertEqual(set(self.data["out"]), self.SKIPPED_WHOLE | {"proxy_h2_keepalive.t"})
+
+    def test_judged_is_the_old_stages_without_proxy_h2_keepalive(self):
+        staged = {f for files in run_tests.stage_lists().values() for f in files}
+        judged = {n for n, s in self.states.items() if s == "judged"}
+        self.assertEqual(judged, staged - {"proxy_h2_keepalive.t"})
+        self.assertEqual(self.data["pending"], [])
+        extra = {p.name for p in (run_tests.TESTS_DIR / "extra").glob("*.t")}
+        self.assertEqual({n for n in judged if n.startswith("twinx_")}, extra)
+
+    def write(self, tmp, toml, files=()):
+        (tmp / "tests.toml").write_text(toml)
+        for name, text in files:
+            path = tmp / "nginx-tests" / "extra" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def test_extra_directory_is_the_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.write(tmp, 'judged = ["a.t"]\npending = ["b.t"]\n[out]\n"c.t" = "why"\n',
+                       [("twinx_a.t", ""), ("pending/twinx_b.t", ""), ("out/twinx_c.t", ""),
+                        ("out/twinx_c.reason", "no reason to run\n")])
+            self.assertEqual(run_tests.states(tmp), {
+                "a.t": "judged", "b.t": "pending", "c.t": "out",
+                "twinx_a.t": "judged", "twinx_b.t": "pending", "twinx_c.t": "out"})
+
+    def test_invalid_placements_are_refused(self):
+        cases = [
+            ('judged = ["a.t"]\npending = ["a.t"]\n', []),
+            ('judged = ["a.t"]\n[out]\n"a.t" = "why"\n', []),
+            ('[out]\n"a.t" = " "\n', []),
+            ('judged = ["twinx_a.t"]\n', []),
+            ('judged = []\n', [("twinx_a.t", ""), ("pending/twinx_a.t", "")]),
+            ('judged = []\n', [("out/twinx_a.t", "")]),
+        ]
+        for toml, files in cases:
+            with self.subTest(toml=toml, files=files), tempfile.TemporaryDirectory() as tmp:
+                self.write(Path(tmp), toml, files)
+                with self.assertRaises(ValueError):
+                    run_tests.states(Path(tmp))
+
+
 if __name__ == "__main__":
     unittest.main()
