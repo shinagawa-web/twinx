@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -114,8 +106,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 is(state('/one/a'), 'MISS 1', 'key, first location');
 is(state('/two/a'), 'HIT 1', 'key, second location');
 is(state('/x/a'), 'HIT 1', 'key, location without an uri');
@@ -158,8 +148,6 @@ like(get("/m4$f", 'If-None-Match: "e"'), qr/^HTTP\/1\.1 304 /, 'if-none-match');
 is(state("/m4$f"), 'HIT 0123456789', 'if-none-match, kept');
 like(get("/m5$f", 'Range: bytes=2-4'), qr/^HTTP\/1\.1 206 .*\x0d\x0a234$/s, 'range');
 is(state("/m5$f"), 'HIT 0123456789', 'range, kept');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -260,5 +248,3 @@ sub answer {
 	print $client "HTTP/$version $status\x0d\x0a" . $fields
 		. "Connection: close\x0d\x0a\x0d\x0a" . ($method eq 'HEAD' ? '' : $body);
 }
-
-###############################################################################

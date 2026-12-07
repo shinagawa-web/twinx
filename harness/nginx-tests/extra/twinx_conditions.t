@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for conditional requests of files.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -54,20 +44,12 @@ END
 
 $t->write_file('t.html', 'SEE-THIS');
 
-# Mon, 28 Sep 1970 06:00:00 GMT
-
 utime(23349600, 23349600, $t->testdir() . '/t.html');
-
-# Wed, 10 Mar 2010 11:04:05 GMT
 
 $t->write_file('2010.html', 'SEE-THIS');
 utime(1268219045, 1268219045, $t->testdir() . '/2010.html');
 
 $t->run();
-
-###############################################################################
-
-# the date formats
 
 is(status('/t.html', 'If-Modified-Since: Mon, 28 Sep 1970 06:00:00 GMT'), 304,
 	'if-modified-since');
@@ -91,8 +73,6 @@ is(status('/before/2010.html', 'If-Modified-Since: Wednesday, 10-Mar-10 11:04:06
 is(status('/2010.html', "If-Range: Wednesday, 10-Mar-10 11:04:05 GMT\n"
 	. 'Range: bytes=0-2'), 206, 'if-range, RFC 850');
 
-# If-Unmodified-Since
-
 is(status('/t.html', 'If-Unmodified-Since: Mon, 28 Sep 1970 06:00:00 GMT'), 200,
 	'if-unmodified-since, the same time');
 is(status('/t.html', 'If-Unmodified-Since: Mon, 28 Sep 1970 06:00:01 GMT'), 200,
@@ -111,8 +91,6 @@ is(status('/t.html', "If-Unmodified-Since: Mon, 28 Sep 1970 05:59:59 GMT\n"
 is(status('/t.html', "If-Unmodified-Since: Mon, 28 Sep 1970 05:59:59 GMT\n"
 	. 'Range: bytes=0-1'), 412, 'if-unmodified-since and a range');
 
-###############################################################################
-
 sub get {
 	my ($uri, $extra) = @_;
 	my $r = http(<<EOF);
@@ -129,5 +107,3 @@ sub status {
 	my $r = get(@_);
 	return $r =~ /^HTTP\/1\.1 (\d+)/ ? $1 : $r;
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_start http_end /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -73,8 +65,6 @@ start($t, <<'END');
     }
 
 END
-
-###############################################################################
 
 my $no = '?h=X-Accel-Buffering:+no';
 my $yes = '?h=X-Accel-Buffering:+yes';
@@ -143,8 +133,6 @@ END
 
 is(state('/abort'), 'MISS 1', 'proxy_ignore_client_abort');
 is(state('/abort'), 'HIT 1', 'proxy_ignore_client_abort, hit');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -266,5 +254,3 @@ sub answer {
 	print $client "HTTP/$version $status\x0d\x0a" . $fields
 		. "Connection: close\x0d\x0a\x0d\x0a" . ($method eq 'HEAD' ? '' : $body);
 }
-
-###############################################################################

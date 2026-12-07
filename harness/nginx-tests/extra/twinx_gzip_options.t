@@ -1,17 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the gzip and gunzip
-# options of #760 (group B of #724, plan #736). Each row of the table below is
-# one directive, set in a location of its own, and the file requested from it.
-# The same file runs on nginx and on twinx, and each response must be what
-# nginx gives: status, Content-Encoding and the body after decoding, since
-# zlib's bytes may differ. gzip_window and gzip_hash change how well the body
-# is compressed, so their rows also compare the size of the gzipped body with
-# that of the same file from a location with the defaults.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -23,8 +11,6 @@ use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
 use Socket qw/ CRLF /;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
@@ -32,10 +18,6 @@ eval { require IO::Uncompress::Gunzip; require IO::Compress::Gzip; };
 plan(skip_all => "IO::Compress::Gzip or IO::Uncompress::Gunzip not found") if $@;
 
 my $t = Test::Nginx->new()->has(qw/http gzip gunzip gzip_static/);
-
-# rep.html is a block of 2000 pseudo-random letters ten times over: within a
-# 512-byte window the block does not repeat, so it hardly compresses, while
-# the default 32k window finds each repeat; large.html is plain text
 
 my ($x, $block) = (1, '');
 for (1 .. 2000) {
@@ -47,11 +29,6 @@ my %files = (
 	'rep.html' => $block x 10,
 	'large.html' => join('', map { sprintf "%06d\n", $_ } 1 .. 20000),
 );
-
-# each row: the directive, what its location sets, the file requested with
-# Accept-Encoding: gzip, and whether nginx answers it gzipped; the location is
-# /<n>/ for the row's index n; a gzipped answer is compared, after decoding,
-# with the file
 
 my @rows = (
 	[ 'gzip_window', 'gzip on; gzip_window 512;', 'rep.html', 1 ],
@@ -67,15 +44,11 @@ my @rows = (
 		'large.html', 0 ],
 );
 
-# sizes: the row whose gzipped body is compared with the defaults of /d/, and
-# whether it is larger than them by more than a fifth (1) or within a tenth
-# of them (0)
-
 my @sizes = (
-	[ 0, 1 ],	# gzip_window 512: no repeat found
-	[ 1, 0 ],	# gzip_window 32k: the default
-	[ 2, 1 ],	# gzip_hash 512: a small hash and small blocks
-	[ 3, 0 ],	# gzip_hash 128k: within a tenth of the default 64k
+	[ 0, 1 ],
+	[ 1, 0 ],
+	[ 2, 1 ],
+	[ 3, 0 ],
 );
 
 my $locations = "        location /d/ { gzip on; }\n";
@@ -120,8 +93,6 @@ for my $n ('d', 0 .. $#rows) {
 
 $t->plan(@rows * 3 + @sizes)->run();
 
-###############################################################################
-
 my %gzipped;
 
 for my $n ('d', 0 .. $#rows) {
@@ -163,5 +134,3 @@ for my $s (@sizes) {
 		ok(abs($size - $default) <= $default * 0.1, "$what, about the same");
 	}
 }
-
-###############################################################################

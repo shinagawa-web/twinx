@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -50,8 +42,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 my %pids;
 
 my $first = answered();
@@ -75,14 +65,11 @@ $t->stop();
 is(join(',', grep { kill 0, $_ } sort keys %pids), '',
 	'stop, every worker exited');
 
-###############################################################################
-
 sub answered {
 	my $r = http_get('/');
 	return defined $r && $r =~ /pid=(\d+)$/ ? $1 : undef;
 }
 
-# A stopped worker is not woken for new connections, so they reach another one.
 sub stop {
 	my ($pid) = @_;
 	kill 'STOP', $pid;
@@ -97,5 +84,3 @@ sub stop {
 
 	return $pid;
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -60,8 +52,6 @@ mkdir($t->testdir() . '/dir');
 
 $t->run();
 
-###############################################################################
-
 my $d = $t->testdir();
 
 like(http_get('/before'), qr/ok$/, 'request before USR1, answered');
@@ -101,12 +91,8 @@ ok($new =~ /directory index of ".*dir\/" is forbidden/
 	&& $old !~ /directory index/,
 	'error after USR1, in the new error.log only');
 
-###############################################################################
-
 sub reopening {
 	my ($file) = @_;
 	open my $fh, '<', $file or return 0;
 	return scalar grep { /\[notice\] \d+#\d+: reopening logs$/ } <$fh>;
 }
-
-###############################################################################

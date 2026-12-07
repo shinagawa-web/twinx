@@ -1,25 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the events and thread pool
-# directives of #765 (group B of #724, plan #736). Each row of the table below
-# is one directive, where it is set (main or events) and what is checked for
-# it. The same file runs on nginx and on twinx, and each response must be what
-# nginx gives (status and body).
-#
-# thread_pool makes a pool that "aio threads=<pool>" reads files with; its row
-# serves files from such a location, and from one that names the pool with a
-# variable, which nginx looks up at run time. epoll_events,
-# worker_aio_requests (with "aio on" in a location of its own) and
-# accept_mutex_delay (with accept_mutex on) change nothing a client sees:
-# their rows check that the answers are the same (no-ops). timer_resolution
-# makes nginx update its clock only every interval, not after each event: with
-# 60s, $msec and the Date header stay the same over a second, where without it
-# they move on. It runs in a second run of its own, since it changes the clock
-# of every answer.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -30,16 +10,10 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http/);
-
-# each row: the directive, where it is set (main or events), what is set
-# there, and the check: "same" rows check the answers below, and a "clock"
-# row runs nginx again with only that set and checks the clock
 
 my @rows = (
 	'thread_pool', 'main', 'thread_pool pool1 threads=2 max_queue=16;', 'same',
@@ -51,10 +25,6 @@ my @rows = (
 );
 
 my $large = join('', map { sprintf "%06d\n", $_ } 1 .. 20000);
-
-# the requests of the "same" rows and nginx's answers: status and body;
-# /pool/ reads with "aio threads=pool1", /var/ with "aio threads=$arg_pool",
-# /aio/ with "aio on"
 
 my @answers = (
 	[ '/index.html', 200, 'index' ],
@@ -83,15 +53,10 @@ for my $dir ('', 'pool/', 'var/', 'aio/') {
 	$t->write_file("${dir}large.html", $large);
 }
 
-# per answer: status and body; the clock moving on without timer_resolution
-# (msec and Date); per "clock" run: the clock kept (msec and Date) and the
-# answers again
 $t->plan(2 * @answers + 2 + @clock * (2 + 2 * @answers));
 
 $t->write_file_expand('nginx.conf', conf($block{main}, $block{events}, ''));
 $t->run();
-
-###############################################################################
 
 my %passed;
 
@@ -124,13 +89,6 @@ for my $row (@clock) {
 my @names = map { $rows[4 * $_] } 0 .. @rows / 4 - 1;
 diag("$_: " . ($passed{$_} ? 'done' : 'not done')) for @names;
 diag("events: " . (grep { $_ } values %passed) . " of " . @names);
-
-###############################################################################
-
-# the configuration with what is set in main and in events; a run without the
-# thread pool reads /pool/, /var/ and /aio/ without aio; a sub that names $t
-# would keep it alive past the end of the tests, and its checks of error.log
-# with it
 
 sub conf {
 	my ($main, $events, $plain) = @_;
@@ -191,5 +149,3 @@ sub answers {
 	}
 	return $ok;
 }
-
-###############################################################################

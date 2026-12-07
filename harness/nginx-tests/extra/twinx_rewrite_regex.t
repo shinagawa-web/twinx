@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for quoted regular expressions, named captures and set $args.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,16 +10,10 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(17);
-
-###############################################################################
-
-# quoted regular expressions in if
 
 start(<<'END');
     server {
@@ -82,8 +68,6 @@ like(http_get('/not?a=b'), qr/x:yes$/, 'quoted regex, negative');
 like(http_get('/eq?a=a;b'), qr/x:yes$/, 'quoted string');
 like(http_get('/paren?a=b'), qr/x:b,$/, 'quoted regex, captures');
 
-# named captures in rewrite
-
 start(<<'END');
     server {
         listen       127.0.0.1:8080;
@@ -105,8 +89,6 @@ like(http_get('/rewrite/a/b'), qr!/show/b/a first:a second:b$!,
 	'rewrite, named captures');
 like(http_get('/redirect/a'), qr!^Location: http://example.com/a\x0d!m,
 	'rewrite, named capture, redirect');
-
-# named captures in if and in a location
 
 start(<<'END');
     server {
@@ -136,8 +118,6 @@ END
 
 like(http_get('/loc/abc'), qr!second:abc$!, 'location, named capture');
 
-# named captures in proxy_redirect
-
 start(<<'END');
     server {
         listen       127.0.0.1:8080;
@@ -160,8 +140,6 @@ END
 
 like(http_get('/'), qr!^Location: http://localhost:\d+/example\.com/path\x0d!m,
 	'proxy_redirect, named captures');
-
-# named captures in proxy_cookie_path and proxy_cookie_domain
 
 start(<<'END');
     server {
@@ -213,8 +191,6 @@ END
 like(http_get('/'), qr!^Set-Cookie: a=b; path=/x; domain=example\.com\x0d!m,
 	'proxy_cookie_domain, named capture');
 
-# set $args
-
 start(<<'END');
     server {
         listen       127.0.0.1:8080;
@@ -248,14 +224,7 @@ like(http_get('/keep?a=1'), qr/shown:c=d$/, 'set $args, rewrite');
 like(http_get('/request?a=1'), qr/request:\/request\?a=1$/,
 	'set $args, $request_uri');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
-
-# Each configuration has an nginx of its own, so that one which is refused does
-# not fail the others.
 
 sub start {
 	my ($http) = @_;
@@ -278,5 +247,3 @@ END
 
 	eval { $t->run(); };
 }
-
-###############################################################################

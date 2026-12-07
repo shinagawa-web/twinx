@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -81,8 +73,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 my ($a, $b) = workers();
 
 ok($a && $b, 'two connections answered by different workers');
@@ -112,8 +102,6 @@ select undef, undef, undef, 1.5;
 is(state(get($b, '/bg/slow')), 'HIT /bg/slow 2', 'background update, updated');
 is(asked('bg_slow'), 2, 'background update, upstream asked twice');
 
-###############################################################################
-
 sub workers {
 	my ($s, $first) = worker() or return;
 
@@ -135,7 +123,6 @@ sub worker {
 	return ($s, $pid);
 }
 
-# A stopped worker is not woken for new connections, so they reach another one.
 sub stop {
 	my ($pid) = @_;
 	kill 'STOP', $pid;
@@ -202,8 +189,6 @@ sub asked {
 	return -s "$d/asked_$name" || 0;
 }
 
-###############################################################################
-
 sub http_daemon {
 	my ($port, $d) = @_;
 
@@ -247,5 +232,3 @@ sub http_daemon {
 			. $body;
 	}
 }
-
-###############################################################################

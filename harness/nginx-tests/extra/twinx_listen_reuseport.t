@@ -2,17 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# "listen ... reuseport" with two workers: one listening socket for each worker
-# (ngx_clone_listening); each worker holds them all but polls only its own
-# (ngx_event_process_init skips the others' sockets without closing them);
-# without reuseport, one socket that both workers hold.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -22,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -60,8 +47,6 @@ END
 
 $t->plan(6)->run();
 
-###############################################################################
-
 my %reuse = map { $_ => 1 } listening(port(8080));
 my %plain = map { $_ => 1 } listening(port(8081));
 
@@ -74,7 +59,6 @@ chomp $master;
 my @workers = workers($master);
 is(scalar @workers, 2, 'two workers');
 
-# The workers are given some time to start polling.
 my (@held, @polled, @shared, $epoll);
 for (1 .. 50) {
 	@held = map { join ',', sort grep { $reuse{$_} } sockets($_) } @workers;
@@ -100,9 +84,6 @@ ok(@polled == 2 && $reuse{$polled[0]} && $reuse{$polled[1]}
 is(join(' ', @shared), join(' ', (keys %plain) x 2),
 	'no reuseport, both workers hold the one socket');
 
-###############################################################################
-
-# The inodes of the sockets listening on the port, as /proc/net/tcp shows them.
 sub listening {
 	my ($port) = @_;
 	my $suffix = sprintf(':%04X', $port);
@@ -127,7 +108,6 @@ sub workers {
 	return sort @pids;
 }
 
-# The inodes of the sockets a process holds, each once.
 sub sockets {
 	my ($pid) = @_;
 	my %inodes;
@@ -138,7 +118,6 @@ sub sockets {
 	return keys %inodes;
 }
 
-# The epoll descriptors of a process.
 sub epolls {
 	my ($pid) = @_;
 	my @fds;
@@ -149,8 +128,6 @@ sub epolls {
 	return @fds;
 }
 
-# The inodes of the sockets a process has in its epoll sets: each "tfd:" line
-# of /proc/<pid>/fdinfo/<epoll fd> names a descriptor the set watches.
 sub polled {
 	my ($pid) = @_;
 	my %inodes;
@@ -164,5 +141,3 @@ sub polled {
 	}
 	return keys %inodes;
 }
-
-###############################################################################

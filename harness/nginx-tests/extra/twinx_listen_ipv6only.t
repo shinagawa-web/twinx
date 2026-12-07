@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -64,8 +56,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 is(get('127.0.0.1', 8080), 'inet 127.0.0.1 127.0.0.1',
 	'127.0.0.1 and [::] on one port, IPv4 client');
 is(get('::1', 8080), 'inet6 ::1 ::1',
@@ -80,8 +70,6 @@ is(get('::1', 8082), 'inet6 ::1 ::1', '[::] ipv6only=off, IPv6 client');
 is(get('127.0.0.1', 8083), 'refused', '[::] alone, IPv4 client');
 is(get('::1', 8083), 'inet6 ::1 ::1', '[::] alone, IPv6 client');
 
-###############################################################################
-
 sub get {
 	my ($host, $port) = @_;
 	my $s = IO::Socket::IP->new(
@@ -93,5 +81,3 @@ sub get {
 	return $r =~ /\x0d\x0a\x0d\x0a(.*)$/s ? $1 : $r if defined $r;
 	return 'no answer';
 }
-
-###############################################################################

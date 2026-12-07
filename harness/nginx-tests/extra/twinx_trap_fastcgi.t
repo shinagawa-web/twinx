@@ -1,18 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: two FastCGI traps.
-# SCRIPT_FILENAME: the stock fastcgi_params file has no SCRIPT_FILENAME (only
-# fastcgi.conf has it), and a level's own fastcgi_param replaces those it would
-# inherit, so PHP-FPM can get no script to run. Any file as PHP: a regex
-# location for .php that passes the request on without checking that the
-# script exists sends /uploads/x.jpg/a.php, and with cgi.fix_pathinfo PHP runs
-# uploads/x.jpg. On nginx each case sends a request to a small FastCGI server
-# that answers with the file PHP-FPM would run. On twinx each case runs
-# "twinx check" and checks that it warns exactly when the trap happens.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -25,20 +12,16 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
-# twinx has no FastCGI module: it only checks the configurations
 my $t = Test::Nginx->new()->has(qw/http rewrite/, $twinx ? () : 'fastcgi')
 	->plan(17);
 
 my $d = $t->testdir();
 
-# nginx's stock files
 my @params = map { "fastcgi_param  $_;\n" } (
 	'QUERY_STRING $query_string', 'REQUEST_METHOD $request_method',
 	'CONTENT_TYPE $content_type', 'CONTENT_LENGTH $content_length',
@@ -63,11 +46,6 @@ unless ($twinx) {
 	$t->run_daemon(\&fastcgi_daemon, port(8081), $d);
 	$t->waitforsocket('127.0.0.1:' . port(8081));
 }
-
-###############################################################################
-
-# each: a name, the trap it falls into or 0, the server's directives, a
-# request, and what nginx answers: the file PHP-FPM runs, "no script", or 404
 
 my $p = 'fastcgi_pass 127.0.0.1:8081;';
 
@@ -157,14 +135,9 @@ if ($twinx) {
 	note("$right of $total as expected");
 }
 
-# twinx does not serve FastCGI: it starts once on a plain configuration, so
-# that Test::Nginx's own checks at exit find its error.log
-
 $t->write_file_expand('nginx.conf', conf("    server { listen 127.0.0.1:8080; }\n"))
 	if $twinx;
 eval { $t->run(); } if $twinx;
-
-###############################################################################
 
 sub conf {
 	my ($conf) = @_;
@@ -191,8 +164,6 @@ sub start {
 	eval { $t->run(); };
 }
 
-# whether "twinx check" warns about the trap, or with no trap, about either
-
 sub check {
 	my ($t, $conf, $trap) = @_;
 	my $d = $t->testdir();
@@ -214,10 +185,6 @@ sub answer {
 	return undef unless $r =~ /\x0d\x0a\x0d\x0a(.*)$/s;
 	return $1;
 }
-
-# a FastCGI responder that answers with the file PHP-FPM would run: the
-# SCRIPT_FILENAME it gets, or with cgi.fix_pathinfo, the first existing file
-# when its last parts are taken off; "no script" without SCRIPT_FILENAME
 
 sub fastcgi_daemon {
 	my ($port, $dir) = @_;
@@ -288,5 +255,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

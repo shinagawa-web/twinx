@@ -1,21 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the scgi cache lock and
-# stale directives of #747 (group B of #724, plan #736). An SCGI responder written here counts the requests for each path and answers
-# with that count, after a delay and with a status the query string asks for,
-# so $upstream_cache_status and the body show whether a request was answered
-# from the cache, waited for a lock, or went to the responder.
-# scgi_cache_use_stale answers with an expired entry when the responder
-# fails or while it is updated, scgi_cache_background_update answers with it
-# at once while a subrequest updates it, scgi_cache_lock makes a second
-# request wait for the first, scgi_cache_lock_timeout and
-# scgi_cache_lock_age end that wait early, and scgi_cache_max_range_offset
-# keeps a range request from far into the file out of the cache. The
-# responder counts each path on its own, so each location has its own count.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -28,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_start http_end /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -117,19 +99,12 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 my $keep = 'h=Cache-Control:+max-age=60';
-
-# entries that expire after 1s
 
 state($_) for qw!/plain /error /error_500 /http_500 /plain_500 /updating
 	/background!;
 
 select undef, undef, undef, 2.5;
-
-# scgi_cache_use_stale: a responder that closes the connection, or answers
-# 500, is answered with the expired entry only where use_stale names it
 
 is(state('/plain?c=none'), '502 EXPIRED', 'no use_stale, error');
 is(state('/error?c=none'), 'STALE 1', 'use_stale error');
@@ -138,14 +113,8 @@ is(state('/error_500?s=500+X'), '500 EXPIRED 2',
 is(state('/plain_500?s=500+X'), '500 EXPIRED 2', 'no use_stale, 500');
 is(state('/http_500?s=500+X'), 'STALE 1', 'use_stale http_500');
 
-# scgi_cache_use_stale updating: a second request while the entry is
-# updated gets the expired entry
-
 is(join(', ', during("/updating?$keep&d=2", '/updating')),
 	'UPDATING 1, EXPIRED 2', 'use_stale updating');
-
-# scgi_cache_background_update: the request that finds the entry expired
-# gets it at once, and a subrequest updates it
 
 is(state("/background?$keep&d=1"), 'STALE 1', 'background update');
 
@@ -153,28 +122,16 @@ select undef, undef, undef, 2;
 
 is(state('/background'), 'HIT 2', 'background update, updated');
 
-# scgi_cache_lock: a second request for an entry being written waits for
-# it, and without the lock goes to the responder too
-
 is(join(', ', during("/plain_lock?$keep&d=2", '/plain_lock')),
 	'MISS 2, MISS 1', 'no lock');
 is(join(', ', during("/lock?$keep&d=2", '/lock')), 'HIT 1, MISS 1', 'lock');
-
-# scgi_cache_lock_timeout: the second request stops waiting after 300ms,
-# goes to the responder, and its answer is not cached
 
 is(join(', ', during("/lock_timeout?$keep&d=2", '/lock_timeout')),
 	'MISS 2, MISS 1', 'lock timeout');
 is(state('/lock_timeout'), 'HIT 1', 'lock timeout, cached once');
 
-# scgi_cache_lock_age: the second request takes the lock after 300ms and
-# goes to the responder
-
 is(join(', ', during("/lock_age?$keep&d=3", "/lock_age?$keep")),
 	'MISS 2, MISS 1', 'lock age');
-
-# scgi_cache_max_range_offset: a range request from past the offset goes
-# to the responder, and its answer is not cached
 
 is(state('/range?b=0123456789', 'Range: bytes=5-'), 'MISS 0123456789',
 	'range, no max offset');
@@ -183,8 +140,6 @@ is(state('/range_offset?b=0123456789', 'Range: bytes=5-'), 'MISS 0123456789',
 	'max range offset');
 is(state('/range_offset?b=0123456789'), 'MISS 0123456789',
 	'max range offset, not cached');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra) = @_;
@@ -217,9 +172,6 @@ sub state {
 	return brief(get(@_));
 }
 
-# the answer to a second request sent while the first waits for the
-# responder, and the answer to the first
-
 sub during {
 	my ($first, $second) = @_;
 	my $s = http_start("GET $first HTTP/1.1\r\nHost: localhost\r\n"
@@ -228,12 +180,6 @@ sub during {
 	my $r = state($second);
 	return ($r, brief(($s && http_end($s)) || ''));
 }
-
-###############################################################################
-
-# Reads a request, counts it for its DOCUMENT_URI, and answers in a child
-# process. The query string: s=<status>, b=<body> (the count by default),
-# d=<seconds> to wait, h=<header field>, c=none to close without answering.
 
 sub scgi_daemon {
 	my ($port) = @_;
@@ -311,5 +257,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

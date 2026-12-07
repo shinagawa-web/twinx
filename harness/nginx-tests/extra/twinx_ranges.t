@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for several ranges.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -61,11 +51,7 @@ my $content = join('', map { sprintf "X%03dXXXXXX", $_ } (0 .. 99));
 $t->write_file('t.html', $content);
 $t->run();
 
-###############################################################################
-
 my ($r, $b);
-
-# several ranges
 
 $r = get('bytes=0-9,20-29');
 
@@ -119,8 +105,6 @@ is(parts('bytes=0-9,20-29', '/proxy/t.html'),
 	'206 0-9/1000:X000XXXXXX 20-29/1000:X002XXXXXX',
 	'two ranges, proxied');
 
-###############################################################################
-
 sub get {
 	my ($range, $uri, $method) = @_;
 	$uri = '/t.html' unless defined $uri;
@@ -156,5 +140,3 @@ sub parts {
 
 	return join(' ', @parts);
 }
-
-###############################################################################

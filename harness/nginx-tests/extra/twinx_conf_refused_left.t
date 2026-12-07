@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -43,8 +35,6 @@ foreach my $name ('localhost') {
 		. ">>$d/openssl.out 2>&1") == 0
 		or die "Can't create certificate for $name: $!\n";
 }
-
-###############################################################################
 
 my $port = 8100;
 
@@ -134,8 +124,6 @@ like(get('/?v='), qr/empty$/, 'empty string, empty argument');
 like(get('/?v=1'), qr/other$/, 'empty string, argument');
 like(get('/not?v=1'), qr/other$/, 'empty string, negative');
 
-###############################################################################
-
 sub get {
 	my ($uri) = @_;
 	return http_get($uri) || '';
@@ -182,5 +170,3 @@ sub start {
 	unlink "$d/nginx.pid";
 	return 'accepted';
 }
-
-###############################################################################

@@ -2,14 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: access_log buffer= and
-# flush= (#1017). A buffered line stays out of the file until flush time has
-# passed since it was logged, or until the process stops; a log without
-# buffer= gets the line at once.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -19,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -61,8 +51,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 my $d = $t->testdir();
 
 http_get('/flush');
@@ -79,5 +67,3 @@ ok(!-s "$d/stop.log", 'buffered line without flush not written yet');
 $t->stop();
 
 like($t->read_file('stop.log'), qr!^/stop 204$!m, 'buffered line after stop');
-
-###############################################################################

@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for the internal directive.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
@@ -28,8 +18,6 @@ use POSIX qw/ WNOHANG /;
 my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(32);
 
 my $d = $t->testdir();
-
-###############################################################################
 
 my $port = 8100;
 
@@ -221,8 +209,6 @@ like(get('/xar?to=/re/xar'), qr/re:\/re\/xar$/,
 	'X-Accel-Redirect to a regex location');
 like(get('/proxied/a'), qr!^HTTP/1\.1 404 !, 'proxied request');
 
-###############################################################################
-
 sub get {
 	my ($uri, $port) = @_;
 	return http_get($uri, PeerAddr => '127.0.0.1:' . port($port || 8080))
@@ -265,5 +251,3 @@ sub start {
 	unlink "$d/nginx.pid";
 	return 'accepted';
 }
-
-###############################################################################

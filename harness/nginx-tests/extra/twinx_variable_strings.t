@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour nginx-tests does
-# not check, found by security checks in twinx v0.1.1.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -53,8 +45,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 http_get('/');
 
 my $r = http("GET /\xff\xfe?q=\xc3 HTTP/1.0\r\nHost: localhost\r\n"
@@ -72,5 +62,3 @@ my @log = split /\n/, $t->read_file('probe.log');
 is($log[0], '/|-|-|localhost|GET / HTTP/1.0', 'empty values logged as "-"');
 is($log[1], '/\xFF\xFE?q=\xC3|q=\xC3|\xC3(|localhost|GET /\xFF\xFE?q=\xC3 HTTP/1.0',
 	'invalid UTF-8 logged as escaped bytes');
-
-###############################################################################

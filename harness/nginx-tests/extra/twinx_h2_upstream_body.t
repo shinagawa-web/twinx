@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_end /;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -73,8 +65,6 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 my @names = sort keys %first;
 my %socket = map { $_ => post("/$_") } @names;
 my %body = map { $_ => http_end($socket{$_}) } @names;
@@ -88,8 +78,6 @@ like(http_end(post('/open-frame')), qr/ 200 .*length:100000:/s,
 	'windows updated - large frames');
 
 like(http_end(post('/plain', 1000)), qr/ 200 .*length:1000:/s, 'small body');
-
-###############################################################################
 
 sub post {
 	my ($uri, $len) = @_;
@@ -191,5 +179,3 @@ sub serve {
 			. frame(0x0, 0x1, $sid, $text));
 	}
 }
-
-###############################################################################

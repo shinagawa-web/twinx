@@ -1,14 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# The TLS 1.2 suite ssl_ciphers leaves to a client: exclusions, "+" and
-# "@STRENGTH" ordering, seen in $ssl_cipher.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -91,8 +80,6 @@ system('openssl req -x509 -new '
 
 $t->run();
 
-###############################################################################
-
 my $both = 'ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384';
 my $reverse = 'ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256';
 
@@ -107,8 +94,6 @@ like(cipher(8446, $reverse), qr/cipher:ECDHE-RSA-AES128-GCM-SHA256$/,
 like(cipher(8446, 'ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305'),
 	qr/cipher:ECDHE-RSA-CHACHA20-POLY1305$/, 'suite moved after chacha20');
 
-###############################################################################
-
 sub cipher {
 	my ($port, $ciphers) = @_;
 	my $s = IO::Socket::SSL->new(
@@ -119,5 +104,3 @@ sub cipher {
 	) or return "connect failed: $IO::Socket::SSL::SSL_ERROR";
 	return http_get('/', socket => $s);
 }
-
-###############################################################################

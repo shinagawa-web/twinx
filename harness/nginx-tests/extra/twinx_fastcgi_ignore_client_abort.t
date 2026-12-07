@@ -1,15 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: fastcgi_ignore_client_abort
-# of #750 (group B of #724, plan #736). A FastCGI responder written here
-# answers a second after it has read the request. The client closes its
-# connection before that: without fastcgi_ignore_client_abort nginx ends the
-# request and the access log has 499; with it nginx keeps the request until
-# the responder answers and the access log has 200.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -21,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -70,13 +58,7 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
-# a client which waits gets the answer
-
 like(http_get('/plain'), qr/ 200 .*slow answer\n$/s, 'slow answer');
-
-# the client closes its connection before the responder answers
 
 abort('/abort');
 abort('/noabort');
@@ -85,8 +67,6 @@ select undef, undef, undef, 3;
 my $log = $t->read_file('abort.log');
 like($log, qr!^/abort 499$!m, 'no ignore client abort');
 like($log, qr!^/noabort 200$!m, 'ignore client abort');
-
-###############################################################################
 
 sub abort {
 	my ($uri) = @_;
@@ -98,11 +78,6 @@ EOF
 	select undef, undef, undef, 0.3;
 	close $s;
 }
-
-###############################################################################
-
-# read the request records up to the empty stdin record, wait a second and
-# answer; a connection nginx has closed meanwhile is left alone
 
 sub fastcgi_daemon {
 	my ($port) = @_;
@@ -152,5 +127,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

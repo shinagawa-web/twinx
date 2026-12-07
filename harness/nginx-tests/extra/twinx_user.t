@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,17 +10,12 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 plan(skip_all => 'the master runs as root') if $> == 0;
 
 my $t = Test::Nginx->new()->has(qw/http/)->plan(5);
-
-# without super-user privileges, user is ignored, whatever it names; and on
-# Linux, accept filters are ignored, said at the level "emerg"
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -57,8 +46,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 like(http_get('/'), qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0aok$/s,
 	'user given twice, with an unknown user and group, accepted');
 
@@ -84,5 +71,3 @@ $warning = 'accept filters "accept_filter=dataready" are not supported'
 like($t->read_file('error.log'),
 	qr/\[emerg\] \d+#\d+: \Q$warning\E in \S*nginx\.conf:$filter$/m,
 	'accept_filter, ignored at its line');
-
-###############################################################################

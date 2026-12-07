@@ -1,27 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: common docker-compose
-# setups, end to end (#654). Each setup is a whole configuration in the shape
-# the official nginx image uses: its nginx.conf, unchanged but for the paths
-# the test needs, its mime.types as shipped, and one conf.d/*.conf server as
-# docker-compose users write it. Each setup has a fixed list of requests, and
-# every answer must be nginx's: the status, the headers in @compared (each
-# present with the value expected, or absent) and the body. The same file
-# runs on nginx and on twinx; passing on nginx shows the expected values are
-# right. For each request, "twinx explain" on twinx, or nginx's answer on
-# nginx, must also give what nginx did, per item where it applies: the server,
-# the location, the URI the upstream got, the headers the location sets that
-# it got, and the FastCGI params the responder got (see "explain_expected").
-#
-# To add a setup, push one more entry onto @setups: its name, its conf.d
-# server (listening on 127.0.0.1:%%PORT_8080%%, and for TLS on
-# 127.0.0.1:%%PORT_8443%% with %%TESTDIR%%/localhost.crt, the setup's files under
-# %%TESTDIR%%/<name>/), its files, and a sub giving its requests. Each setup
-# runs on its own, with a fresh start of the server.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -38,8 +16,6 @@ use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
@@ -48,19 +24,14 @@ my $t = Test::Nginx->new()
 	->has_daemon('openssl');
 my $d = $t->testdir();
 
-# twinx explain runs on twinx only; on nginx the same items are read from
-# nginx's answers, which shows the expected values are right
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
-# the items of explain compared, each where it applies
 my @items = qw/server location upstream_uri proxy_headers fastcgi_params/;
 
-# the headers compared on every answer
 my @compared = qw/Content-Type Content-Length Location Last-Modified ETag
 	Accept-Ranges Connection Upgrade Sec-WebSocket-Accept Expires Cache-Control
 	Content-Encoding Vary WWW-Authenticate/;
 
-# the official image's index.html and 50x.html
 my $welcome = <<'END';
 <!DOCTYPE html>
 <html>
@@ -84,22 +55,6 @@ my $error = <<'END';
 </html>
 END
 
-# each setup: its name, its conf.d server, its files under %%TESTDIR%%/<name>/,
-# and a sub that gives its requests once the files are written. Each request:
-# its method, URI, extra request headers, and what nginx answers: the status
-# line, the value of each compared header (undef or left out for absent, or
-# a sub that gives it from the answer's head, for a value that depends on
-# the time), and the body ("page" gives the body nginx generates for a
-# status, with the server's own name in it); and, if needed, how to send it
-# and read it: { body => the request body }, { websocket => a message sent
-# after the upgrade }, { gunzip => 1 } to compare the body unchunked and
-# uncompressed, { tls => the TLS version } to send it over TLS to port 8443,
-# or { h2 => 1 } to send it as HTTP/2 over TLS to port 8443. A
-# setup with "daemon" set runs that daemon on port 8081: the recording
-# upstream or the FastCGI responder; what it received is in its answers'
-# bodies, so they compare it too.
-
-# the single-page app's index.html and stylesheet, long enough for gzip
 my $spa = <<'END';
 <!DOCTYPE html>
 <html>
@@ -171,8 +126,6 @@ END
 			);
 		},
 	},
-	# a reverse proxy to an app with a WebSocket upgrade, Connection set
-	# as a literal, and again through a map of $http_upgrade
 	proxy_setup('proxy', '', '"upgrade"', 'upgrade'),
 	proxy_setup('proxy-map', <<'END', '$connection_upgrade', 'close'),
 map $http_upgrade $connection_upgrade {
@@ -181,9 +134,6 @@ map $http_upgrade $connection_upgrade {
 }
 
 END
-	# PHP-FPM: a front controller with try_files, the image's fastcgi_params,
-	# SCRIPT_FILENAME and PATH_INFO from fastcgi_split_path_info; the
-	# FastCGI responder on port 8081 stands for PHP-FPM
 	{
 		name => 'php',
 		daemon => \&fpm_daemon,
@@ -217,10 +167,8 @@ END
 			my $form = 'application/x-www-form-urlencoded';
 			my $php = '~ \\.php$';
 			return (
-				# try_files passes these on to location ~ \.php$
 				fpm('GET', '/', {}, { DOCUMENT_URI => '/index.php' }, undef, $php),
 				fpm('GET', '/index.php?a=1', {}, { QUERY_STRING => 'a=1' }),
-				# not a .php URI, so location / and its fallback, not the split
 				fpm('GET', '/info.php/extra/path', {},
 					{ DOCUMENT_URI => '/index.php' }, undef, $php),
 				['GET', '/missing.php', {}, '404 Not Found',
@@ -243,10 +191,6 @@ END
 				);
 		},
 	},
-	# a single-page app: static files with a fallback to index.html for the
-	# app's own routes, long-lived caching of the assets, gzip, and the API
-	# proxied under /api/, the URI's /api/ replaced by the upstream's /; the
-	# recording upstream on port 8081 stands for the API
 	{
 		name => 'spa',
 		daemon => \&app_daemon,
@@ -292,7 +236,6 @@ END
 					$spa],
 				['GET', '/index.html', {}, '200 OK',
 					{ 'Content-Type' => 'text/html', %index }, $spa],
-				# an app route: the fallback
 				['GET', '/users/42', {}, '200 OK',
 					{ 'Content-Type' => 'text/html', %index }, $spa],
 				['GET', '/assets/app.js', {}, '200 OK',
@@ -310,7 +253,6 @@ END
 					. '{"a":1}', '{"a":1}'),
 				['GET', '/assets/app.css', {}, '200 OK',
 					{ 'Content-Type' => 'text/css', %css, %cached }, $css],
-				# compressed: no length, a weak ETag, no ranges
 				['GET', '/assets/app.css', { 'Accept-Encoding' => 'gzip' }, '200 OK',
 					{ 'Content-Type' => 'text/css',
 						'Last-Modified' => $css{'Last-Modified'},
@@ -319,9 +261,6 @@ END
 			);
 		},
 	},
-	# basic auth on an admin path in front of an app, the users' passwords
-	# in each scheme htpasswd writes: SHA-1, Apache MD5 and crypt; the
-	# recording upstream on port 8081 stands for the app
 	{
 		name => 'auth',
 		daemon => \&app_daemon,
@@ -348,7 +287,6 @@ server {
 END
 		files => {
 			'html/index.html' => $welcome,
-			# htpasswd -s, -m and -d; each password is "secret"
 			'.htpasswd' => "sha:{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=\n"
 				. "apr:\$apr1\$Twinx123\$IsWD.Gn8Hot00ztZBMWJp1\n"
 				. "des:twLE2xEVaX.vw\n",
@@ -381,8 +319,6 @@ END
 			);
 		},
 	},
-	# TLS with HTTP/2 in front of an app, and a redirect from plain HTTP; the
-	# recording upstream on port 8081 stands for the app
 	{
 		name => 'tls',
 		daemon => \&app_daemon,
@@ -431,10 +367,6 @@ END
 	},
 );
 
-# a proxy setup: NAME, what comes before its server, the value its location /
-# sets Connection to, and that value for a request without Upgrade. The app
-# is the recording upstream on port 8081 (see "app_daemon"); nothing listens
-# on 8082.
 sub proxy_setup {
 	my ($name, $before, $connection, $plain) = @_;
 	return {
@@ -497,7 +429,6 @@ END
 						. "Content-Type: application/json\x0d\x0a\x0d\x0a"
 						. '{"a":1}'),
 					'{"a":1}'),
-				# nginx's defaults upstream: the version and Connection (#631)
 				app('GET', '/plain/', {}, "GET /plain/ HTTP/1.1\x0d\x0a"
 					. "Host: app\x0d\x0a\x0d\x0a"),
 				app('GET', '/direct/', {}, "GET /direct/ HTTP/1.1\x0d\x0a"
@@ -514,7 +445,6 @@ END
 	};
 }
 
-# a request the app answers: what it answers is what it received
 sub app {
 	my ($method, $uri, $extra, $seen, $body) = @_;
 	return [$method, $uri, $extra, '200 OK',
@@ -522,9 +452,6 @@ sub app {
 		$seen, defined $body ? { body => $body } : {}];
 }
 
-# a request PHP-FPM answers, to index.php unless PARAMS give SCRIPT_NAME: the
-# responder answers with the params it received and the body; LOCATION is the
-# location the request ends in when try_files passes it on to another
 sub fpm {
 	my ($method, $uri, $extra, $params, $body, $location) = @_;
 	my %env = (SCRIPT_NAME => '/index.php', QUERY_STRING => '',
@@ -545,20 +472,6 @@ sub fpm {
 			defined $location ? (location => $location) : () }];
 }
 
-###############################################################################
-
-# The explain items that apply to REQUEST of SETUP, with what nginx did: the
-# server's listen address; the location the request ends in, by its
-# arguments as written ("none" for none): the one the URI search takes,
-# found in the conf as nginx finds it, or the one the request names when
-# try_files passes it on (on nginx, the X-Twinx-Location header of nginx's
-# answer says which location nginx chose, see "located_conf"); and,
-# when the request reached the upstream, the request line URI and the headers
-# the location sets (proxy_set_header, and Host) as the recording
-# upstream got them, or the params the FastCGI responder got but HTTP_*. When the
-# upstream got the request from a location that does not pass to it, as
-# try_files passed it on and the request names no LOCATION, the upstream
-# items are not counted and are named in "-runtime".
 sub explain_expected {
 	my ($setup, $request) = @_;
 	return $setup->{expected}{$request} //= do {
@@ -574,8 +487,6 @@ sub explain_expected {
 	};
 }
 
-# The port REQUEST goes to, and the location of SETUP's server there that
-# the URI search takes, or the one REQUEST names: [its arguments, its block]
 sub location_of {
 	my ($setup, $request) = @_;
 	my ($uri, $how) = @$request[1, 6];
@@ -610,9 +521,6 @@ sub location_of {
 	return ($port, $prefix);
 }
 
-# The upstream items in BODY, an answer of SETUP's daemon to a request HOW
-# sent, for the location BLOCK: "runtime" for one the location does not pass
-# to, as try_files passed it on
 sub seen_items {
 	my ($setup, $how, $body, $block) = @_;
 	my $daemon = $setup->{daemon} // 0;
@@ -637,11 +545,6 @@ sub seen_items {
 	return %seen;
 }
 
-# On nginx, the explain items as nginx's answer to REQUEST shows them, with
-# HEAD and GOT its head and body: the server from the port (the checks of the
-# answer above pin what it did), the location from the X-Twinx-Location
-# header "located_conf" adds, and the upstream items from what the upstream
-# got
 sub nginx_did {
 	my ($setup, $request, $head, $got) = @_;
 	my ($port, $l) = location_of($setup, $request);
@@ -652,12 +555,6 @@ sub nginx_did {
 		seen_items($setup, $request->[6] // {}, $got, $l ? $l->[1] : ''));
 }
 
-# For the nginx run only: SETUP's conf with an "add_header X-Twinx-Location
-# N always" in each location, N its place in the conf, so that nginx's
-# answer names the location it chose (a value cannot hold the location's own
-# arguments, as "$" ends a variable there). Every location gets one, so the
-# inheritance of add_header from the server is lost alike everywhere; none
-# of the setups has one there.
 sub located_conf {
 	my ($setup) = @_;
 	my $n = 0;
@@ -666,12 +563,10 @@ sub located_conf {
 		push @{$setup->{located}}, $2;
 		"$1location $2 {\n$1    add_header X-Twinx-Location \"" . $n++ . "\" always;\n"
 	#mge;
-	# and "none" in each server, for an answer made before the location search
 	$conf =~ s#^(server \{\n)#$1    add_header X-Twinx-Location "none" always;\n#mg;
 	return $conf;
 }
 
-# On twinx, the explain items of "twinx explain" for REQUEST
 sub twinx_explain {
 	my ($setup, $request) = @_;
 	my ($method, $uri, $extra, undef, undef, undef, $how) = @$request;
@@ -698,7 +593,6 @@ sub twinx_explain {
 	}
 	while ($out =~ /^fastcgi_param \S+ (unevaluated )?(\S+): ?(.*)$/mg) {
 		my ($u, $n, $v) = ($1, $2, $3);
-		# the responder leaves these out
 		next if $n =~ /^(REMOTE_PORT|SERVER_SOFTWARE)$/;
 		if ($u) { push @punevaluated, "$n: $v" } else { push @params, lc($n) . "=$v" }
 	}
@@ -714,9 +608,6 @@ sub twinx_explain {
 	);
 }
 
-###############################################################################
-
-# Content-Length, Last-Modified, ETag and Accept-Ranges of a file nginx sends
 sub file {
 	my ($path) = @_;
 	my @st = stat("$d/$path") or die "$path: $!";
@@ -728,7 +619,6 @@ sub file {
 		'Accept-Ranges' => 'bytes');
 }
 
-# the HTTP date SECONDS after the Date header of HEAD
 sub date_after {
 	my ($head, $seconds) = @_;
 	my ($day, $mon, $year, $h, $m, $s) = $head =~
@@ -745,7 +635,6 @@ sub date_after {
 	return $date;
 }
 
-# BODY unchunked if HEAD says it is chunked, and then uncompressed
 sub gunzip {
 	my ($head, $body) = @_;
 	if ($head =~ /\x0d\x0aTransfer-Encoding: chunked\x0d\x0a/i) {
@@ -764,8 +653,6 @@ sub gunzip {
 	return $out;
 }
 
-# METHOD URI as HTTP/2 over TLS to port 8443, its answer written as an
-# HTTP/1.1 head, with STATUS's reason if the code is STATUS's, and the body
 sub h2 {
 	my ($method, $uri, $status) = @_;
 	my $s = Test::Nginx::HTTP2->new(port(8443), SSL => 1, alpn => 'h2')
@@ -785,7 +672,6 @@ sub h2 {
 		. join('', map { $_->{data} } grep { $_->{type} eq 'DATA' } @$frames);
 }
 
-# the page nginx generates for a status; NAME is the server's name
 sub page {
 	my ($status) = @_;
 	return "<html>\x0d\x0a<head><title>$status</title></head>\x0d\x0a<body>\x0d\x0a"
@@ -793,7 +679,6 @@ sub page {
 		. "</body>\x0d\x0a</html>\x0d\x0a";
 }
 
-# reads from S until the head is in, then LENGTH more bytes if given
 sub read_head {
 	my ($s, $more) = @_;
 	my $r = '';
@@ -807,7 +692,6 @@ sub read_head {
 	return $r;
 }
 
-# reads exactly N bytes from S
 sub read_n {
 	my ($s, $n) = @_;
 	my $r = '';
@@ -818,7 +702,6 @@ sub read_n {
 	return $r;
 }
 
-# one WebSocket text frame, masked as a client sends it or not
 sub frame {
 	my ($payload, $masked) = @_;
 	my $n = length $payload;
@@ -829,7 +712,6 @@ sub frame {
 	return $head . $mask . ($payload ^ substr($mask x ($n / 4 + 1), 0, $n));
 }
 
-# the payload of the frame read from S
 sub read_frame {
 	my ($s) = @_;
 	my ($b0, $b1) = unpack('CC', read_n($s, 2) . "\0\0");
@@ -841,8 +723,6 @@ sub read_frame {
 	return $payload;
 }
 
-# a WebSocket upgrade of URI, then MESSAGE sent and one frame read: the
-# answer's head and the frame's payload as its body
 sub websocket {
 	my ($uri, $message) = @_;
 	my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1:' . port(8080))
@@ -857,9 +737,6 @@ sub websocket {
 	return $head . read_frame($s);
 }
 
-# the recording upstream: it answers with what it received, the head and
-# the body; on a WebSocket upgrade it answers 101 and echoes one frame,
-# the message and then what it received
 sub app_daemon {
 	my ($port) = @_;
 	my $server = IO::Socket::INET->new(Proto => 'tcp', LocalHost => '127.0.0.1',
@@ -884,11 +761,6 @@ sub app_daemon {
 	}
 }
 
-# the FastCGI responder, for PHP-FPM: it answers with the params it received,
-# one name=value line each, the name in lower case (a "NAME" in the body
-# would be taken for the server's name), sorted, and after an empty line the
-# body; but REMOTE_PORT, which changes, SERVER_SOFTWARE, which names the
-# server, and FCGI_ROLE, which the FCGI module adds
 sub fpm_daemon {
 	my ($port) = @_;
 	require FCGI;
@@ -909,7 +781,6 @@ sub fpm_daemon {
 	FCGI::CloseSocket($socket);
 }
 
-# the image's fastcgi_params, as shipped
 my $fastcgi_params = <<'END';
 
 fastcgi_param  QUERY_STRING       $query_string;
@@ -1040,8 +911,6 @@ types {
 }
 END
 
-# the official image's nginx.conf: no user (the test runs unprivileged),
-# and the test's own paths for the logs and the includes
 sub main_conf {
 	my ($name) = @_;
 	return <<"END";
@@ -1115,8 +984,6 @@ for my $setup (@setups) {
 
 $t->plan($planned);
 
-###############################################################################
-
 my ($passed, $total) = (0, 0);
 my @counts;
 my %explained = map { $_ => { right => 0, all => 0, unevaluated => 0 } } @items;
@@ -1159,7 +1026,6 @@ for my $setup (@setups) {
 			my @values = $head =~ /\x0d\x0a\Q$field\E: ([^\x0d]*)(?=\x0d\x0a|\z)/gi;
 			my $want = $expected{$field};
 			$want = $want->($head) if ref $want eq 'CODE';
-			# a generated page's length depends on the server's name in it
 			$want = length($body =~ s/NAME/$server/r)
 				if $field eq 'Content-Length' && $body =~ /NAME/;
 			$all &= is(join(', ', @values), $want // '', "$what, $field");
@@ -1167,8 +1033,6 @@ for my $setup (@setups) {
 		$all &= is($got, $body =~ s/NAME/$server/r, "$what, body");
 		$ok++ if $all;
 
-		# what explain says of the request, on twinx, or what nginx's answer
-		# shows of the same items, on nginx
 		my $expected = explain_expected($setup, $request);
 		next unless %$expected;
 		my %said = $twinx ? twinx_explain($setup, $request)
@@ -1202,5 +1066,3 @@ diag("setups: $passed of $total requests, over $setups_passed of "
 diag("explain $_: $explained{$_}{right} of $explained{$_}{all}"
 	. ($explained{$_}{unevaluated} ? " ($explained{$_}{unevaluated} unevaluated)" : ''))
 	for @items;
-
-###############################################################################

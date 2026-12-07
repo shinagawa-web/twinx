@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -70,8 +62,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 for (
 	['200+All+Fine', '200 All Fine'],
 	['200+', '200 '],
@@ -123,8 +113,6 @@ $r = get('/vars?s=500+X&b=');
 is(field($r, 'X-C'), 'STALE', 'stale');
 is(field($r, 'X-U'), 'a', 'upstream_http variable, stale');
 is(field($r, 'X-V'), "$addr 500 0", 'upstream variables, stale');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -229,5 +217,3 @@ sub answer {
 	print $client "HTTP/$version $status\x0d\x0a" . $fields
 		. "Connection: close\x0d\x0a\x0d\x0a" . ($method eq 'HEAD' ? '' : $body);
 }
-
-###############################################################################

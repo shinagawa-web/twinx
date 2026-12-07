@@ -1,16 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the trap of array
-# directives such as add_header and proxy_set_header. An inner level (server,
-# location, "if" in location) with any of its own drops every one set at the
-# outer levels.
-# On nginx each case sends a request and checks which headers come back, or
-# reach the upstream, showing whether the trap happens. On twinx each case
-# runs "twinx check" and checks that it warns exactly when the trap happens.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -20,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -34,12 +21,6 @@ unless ($twinx) {
 	$t->run_daemon(\&http_daemon, port(8081));
 	$t->waitforsocket('127.0.0.1:' . port(8081));
 }
-
-###############################################################################
-
-# each: a name, whether it falls into the trap, the http block's contents, a
-# request, where to look ("response" headers, or those the "upstream" got) and
-# what nginx gives there
 
 my $up = 'proxy_pass http://127.0.0.1:8081;';
 
@@ -117,12 +98,7 @@ if ($twinx) {
 	note("$right of $total as expected");
 }
 
-# Test::Nginx's own checks at exit (no alerts) read the log of a server it
-# started: on twinx, start it once on the last case's configuration
-
 eval { $t->run(); } if $twinx;
-
-###############################################################################
 
 sub conf {
 	my ($conf) = @_;
@@ -149,8 +125,6 @@ sub start {
 	eval { $t->run(); };
 }
 
-# whether "twinx check" warns that an array directive's entries are dropped
-
 sub check {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
@@ -168,8 +142,6 @@ sub fields {
 	return $body if $where eq 'upstream';
 	return join ', ', sort { $a cmp $b } grep { /^X-/ } split /\x0d\x0a/, $head;
 }
-
-# answers with the X- request headers it got, sorted, as its body
 
 sub http_daemon {
 	my ($port) = @_;
@@ -202,5 +174,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

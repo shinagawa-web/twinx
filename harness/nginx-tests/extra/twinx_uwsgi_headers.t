@@ -1,21 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the uwsgi header and
-# request directives of #739 (group B of #724, plan #736). A uwsgi responder
-# written here answers with the bytes it read after the uwsgi vars and with
-# whether the last request it was given for an "abort" URI saw nginx close
-# the connection; it sends the headers X-Secret, X-Accel-Buffering and, for a
-# URI with "accel" in it, X-Accel-Redirect, and answers 404 for a URI with
-# "missing" in it. uwsgi_hide_header and uwsgi_pass_header change the headers
-# a client gets, uwsgi_ignore_headers stops the redirect,
-# uwsgi_intercept_errors lets error_page answer the 404, uwsgi_force_ranges
-# answers a range request with 206, uwsgi_ignore_client_abort keeps the
-# connection to the responder open after the client goes away, and
-# uwsgi_string is sent after the vars.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -28,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -121,51 +103,32 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
-# uwsgi_hide_header and uwsgi_pass_header
-
 like(http_get('/plain'), qr/^X-Secret: s\x0d$/m, 'not hidden');
 unlike(http_get('/hide'), qr/X-Secret/, 'hide header');
 unlike(http_get('/plain'), qr/X-Accel-Buffering/, 'not passed');
 like(http_get('/pass'), qr/^X-Accel-Buffering: yes\x0d$/m, 'pass header');
-
-# uwsgi_ignore_headers
 
 like(http_get('/accel'), qr/ 200 .*\x0d\x0a\x0d\x0aredirected\n$/s,
 	'X-Accel-Redirect');
 like(http_get('/accel_ignored'), qr/ 200 .*\x0d\x0a\x0d\x0astr: /s,
 	'ignore headers');
 
-# uwsgi_intercept_errors
-
 like(http_get('/intercept/missing'),
 	qr/ 404 .*\x0d\x0a\x0d\x0aredirected\n$/s, 'intercept errors');
 like(http_get('/nointercept/missing'),
 	qr/ 404 .*\x0d\x0a\x0d\x0aupstream 404\n$/s, 'no intercept errors');
 
-# uwsgi_force_ranges: the responder ignores the Range header and sends a
-# Content-Length, which the range filter needs
-
 like(get_range('/plain'), qr/ 200 .*\x0d\x0a\x0d\x0astr: /s, 'no ranges');
 like(get_range('/ranges'), qr/ 206 .*\x0d\x0a\x0d\x0astr:$/s,
 	'force ranges');
-
-# uwsgi_ignore_client_abort: the client closes its connection while the
-# responder waits; the next answer says whether nginx closed the one to the
-# responder
 
 abort('/abort/x');
 like(http_get('/plain'), qr/ abort:closed\n$/, 'client abort');
 abort('/abort_ignored/x');
 like(http_get('/plain'), qr/ abort:open\n$/, 'ignore client abort');
 
-# uwsgi_string
-
 like(http_get('/plain'), qr/ 200 .*\x0d\x0a\x0d\x0astr: /s, 'no string');
 like(http_get('/string'), qr/ 200 .*\x0d\x0a\x0d\x0astr:hello /s, 'string');
-
-###############################################################################
 
 sub get_range {
 	my ($uri) = @_;
@@ -185,14 +148,6 @@ sub abort {
 	select undef, undef, undef, 0.3;
 	close $s;
 }
-
-###############################################################################
-
-# Read the uwsgi request (a 4-byte header, then the vars) and answer, with a
-# Content-Length, with
-# "str:<bytes after the vars> abort:<closed|open|none>". For a URI with
-# "abort" in it, first wait up to a second to see whether nginx closes the
-# connection, and keep that for the next answer.
 
 sub uwsgi_daemon {
 	my ($port) = @_;
@@ -230,8 +185,6 @@ sub uwsgi_daemon {
 
 		my $uri = $vars{REQUEST_URI} // '';
 		my $sel = IO::Select->new($client);
-
-		# bytes left over in the vars, or sent after them
 
 		my $tail = $vars;
 		if ($uri !~ /abort/) {
@@ -273,5 +226,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -209,10 +201,6 @@ $t->write_file('static.html', 'STATIC');
 
 $t->run();
 
-###############################################################################
-
-# purpose of a certificate
-
 like(get($d, 8443, 'client'), qr/ 200 .*SUCCESS.*SEE-THIS/s, 'client purpose');
 like(get($d, 8443, 'server'), qr/ 400 .*FAILED:unsuitable cert/s,
 	'server purpose');
@@ -223,16 +211,12 @@ like(get($d, 8444, 'server'), qr/ 400 .*FAILED:unsuitable cert/s,
 like(get($d, 8445, 'server'), qr/ 400 .*FAILED:unsuitable cert/s,
 	'server purpose, optional_no_ca');
 
-# verify depth limits the number of intermediate certificates
-
 like(get($d, 8443, 'end1'), qr/ 200 .*SUCCESS/s, 'one intermediate, depth 1');
 like(get($d, 8443, 'end2'), qr/ 400 .*FAILED/s, 'two intermediates, depth 1');
 like(get($d, 8444, 'leaf'), qr/ 200 .*SUCCESS/s, 'no intermediate, depth 0');
 like(get($d, 8444, 'end1'), qr/ 400 .*FAILED/s, 'one intermediate, depth 0');
 like(get($d, 8445, 'end2'), qr/ 200 .*FAILED/s,
 	'two intermediates, optional_no_ca');
-
-# error_page 495 and 496
 
 like(get($d, 8446, 'alien'), qr/ 400 .*page \/e495 400 \/t\?a=b/s, '495 uri');
 like(get($d, 8446), qr/ 400 .*page \/e496 400 \/t\?a=b/s, '496 uri');
@@ -249,16 +233,12 @@ like(get($d, 8450, 'alien'), qr/ 400 .*The SSL certificate error/s,
 like(get($d, 8450), qr/ 400 .*No required SSL certificate was sent/s,
 	'496 not matched by 400');
 
-# subject of a certificate
-
 is(subject($d, 'special'), 'CN=d\"e\;f\<g\>h,O=a\, b\+c', 'special');
 is(subject($d, 'email'), 'CN=a,emailAddress=a@example.com', 'email');
 is(subject($d, 'spaces'), 'CN=\#c,O=\ a b\ ', 'spaces');
 is(subject($d, 'backslash'), 'CN=a\\\\b', 'backslash');
 is(subject($d, 'names'), 'SN=s,GN=g,UID=u,CN=a', 'names');
 is(subject($d, 'order'), 'O=c+CN=b,CN=a', 'multivalue');
-
-###############################################################################
 
 sub subject {
 	my ($d, $cert) = @_;
@@ -298,5 +278,3 @@ sub sign {
 		. "-out $d/$name.crt >>$d/openssl.out 2>&1") == 0
 		or die "Can't sign certificate for $name: $!\n";
 }
-
-###############################################################################

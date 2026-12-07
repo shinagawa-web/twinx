@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -196,8 +188,6 @@ $t->write_file("bar/$_", 'F') for qw/1 x1 efgh 1abcd fgh1 abcdefgh ab cd1 b1
 
 $t->run();
 
-###############################################################################
-
 is(body('/ret/1'), 'f=', 'return, longer target');
 is(body('/rets/1'), 'f=', 'return, shorter target');
 is(body('/rets/'), 'f=', 'return, shorter target, location itself');
@@ -239,8 +229,6 @@ is(logged($log, '/logs/1?b=4'), '/ab|b=4|-', 'log, shorter target');
 is(logged($log, '/logq/1?b=5'), '/ab||-', 'log, arguments dropped');
 is(logged($log, '/logr/1?b=6'), '/abcdefgh|b=6|-', 'log, redirect');
 
-###############################################################################
-
 sub body {
 	my ($uri) = @_;
 	my $r = http_get($uri);
@@ -253,5 +241,3 @@ sub logged {
 	my ($line) = map { /^\Q$uri\E (.*)$/ ? $1 : () } split /\n/, $log;
 	return $line;
 }
-
-###############################################################################

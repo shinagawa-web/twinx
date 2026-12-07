@@ -2,21 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: reset_timedout_connection
-# (#1017). With it on, nginx closes a connection it gives up on for a timeout
-# with SO_LINGER 0, so the client gets an RST and its read fails with
-# ECONNRESET; with it off the client reads the end of the stream (a FIN).
-# `return 444` counts as a timeout here (ngx_http_finalize_request sets
-# c->timedout for NGX_HTTP_CLOSE). Three cases, each with the directive on and
-# off: `return 444`, a client that sends half of its body (client_body_timeout)
-# and a client that does not read a large answer (send_timeout). The client
-# reads until EOF or an error, and the test checks which one it got. Two more
-# with it on: `return 408` is not a timeout (FIN), and the setting is the one
-# of the location the request ends in, after `rewrite ... last` (RST).
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -31,8 +16,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Socket qw/ CRLF /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -110,12 +93,9 @@ http {
 
 EOF
 
-# far more than the socket buffers of both ends hold, so that the send stalls
 $t->write_file('big.bin', 'x' x (64 * 1024 * 1024));
 
 $t->plan(8)->run();
-
-###############################################################################
 
 for my $how ('on', 'off') {
 	my $want = $how eq 'on' ? 'reset' : 'eof';
@@ -137,13 +117,6 @@ is(ended("GET /on/408 HTTP/1.1" . CRLF . "Host: localhost" . CRLF . CRLF),
 is(ended("GET /rewritten HTTP/1.1" . CRLF . "Host: localhost" . CRLF . CRLF),
 	'reset', 'setting of the location after rewrite');
 
-###############################################################################
-
-# sends the request, waits the given seconds without reading, then reads until
-# the end; returns "reset" for ECONNRESET, "eof" for the end of the stream,
-# "error" for another error, and "none" if the connection is still open after
-# ten seconds
-
 sub ended {
 	my ($request, $wait) = @_;
 
@@ -162,5 +135,3 @@ sub ended {
 	}
 	return 'none';
 }
-
-###############################################################################

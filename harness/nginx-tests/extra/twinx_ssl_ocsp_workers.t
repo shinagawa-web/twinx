@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_end /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -138,8 +130,6 @@ $t->run()->plan(6);
 $t->waitforsocket("127.0.0.1:" . port(8081));
 $t->waitforsocket("127.0.0.1:" . port(8082));
 
-###############################################################################
-
 my ($n, $pids) = connections(8443);
 
 ok($n >= 10, 'new connections with a client certificate, all verified');
@@ -163,8 +153,6 @@ for (1 .. 50) {
 
 ok($n >= 10 && $pids == 2, 'after reload, new connections verified');
 is(asked(8081), 1, 'after reload, the responder not asked again');
-
-###############################################################################
 
 sub connections {
 	my ($port) = @_;
@@ -192,7 +180,6 @@ sub connections {
 	return ($n, scalar keys %pids);
 }
 
-# A stopped worker is not woken for new connections, so they reach another one.
 sub stop {
 	my ($pid) = @_;
 	kill 'STOP', $pid;
@@ -224,8 +211,6 @@ sub get {
 	) || return;
 	return http_end($s);
 }
-
-###############################################################################
 
 sub http_daemon {
 	my ($t, $port) = @_;
@@ -270,5 +255,3 @@ Content-Type: application/ocsp-response
 EOF
 	}
 }
-
-###############################################################################

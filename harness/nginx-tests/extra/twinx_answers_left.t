@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -162,8 +154,6 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 like(http_get('/proxy/abc'), qr/^HTTP\/1\.1 abc X\x0d?$/m,
 	'status with letters');
 unlike(http_get('/proxy/abc'), qr/ 502 /, 'status with letters, no error');
@@ -235,8 +225,6 @@ like(get('bad', 8444),
 	'other issuer, optional_no_ca');
 like(get('localhost', 8444), qr/verify:FAILED:self-signed certificate:/,
 	'self-signed');
-
-###############################################################################
 
 sub text {
 	my ($uri) = @_;
@@ -332,5 +320,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

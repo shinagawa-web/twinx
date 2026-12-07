@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -90,8 +82,6 @@ $t->write_file($_, 'F') for qw{empty/a.css own/a.css own/a.js own/in/a.css
 	dt/a.css dt/a.xyz};
 
 $t->run();
-
-###############################################################################
 
 is(ctype('/a.html'), 'text/html', 'no types, html');
 is(ctype('/a.gif'), 'image/gif', 'no types, gif');
@@ -172,13 +162,9 @@ is(ctype('/a.css', 8081), 'text/x-server', 'server types over http types');
 is(ctype('/a.html', 8081), 'text/x-http-default',
 	'server types, default_type of http');
 
-###############################################################################
-
 sub ctype {
 	my ($uri, $port) = @_;
 	my $r = http_get($uri, PeerAddr => '127.0.0.1:' . port($port || 8080));
 	return 'no answer' unless defined $r;
 	return $r =~ /^Content-Type: (.*?)\x0d?$/mi ? $1 : 'none';
 }
-
-###############################################################################

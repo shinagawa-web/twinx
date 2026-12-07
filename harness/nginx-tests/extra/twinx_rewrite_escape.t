@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for escaping in the rewrite module.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -112,10 +102,6 @@ END
 $t->run_daemon(\&http_daemon, port(8081));
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
-# the URI changed by rewrite is escaped when it is passed to a proxied server
-
 is(up('/break/a%20b'), '/up/a%20b', 'break, space');
 is(up('/break/a%3Fb'), '/up/a%3Fb', 'break, question mark');
 is(up('/break/a%25b'), '/up/a%25b', 'break, percent');
@@ -129,8 +115,6 @@ is(up('/last/a%0Ab%3Fc'), '/up/a%0Ab%3Fc', 'last, line break');
 is(up('/break/%C3%A9%FF'), "/up/%C3%A9%FF", 'break, not ASCII');
 is(up('/args/a%20b%26c'), '/up/?a=a%20b%26c', 'break, captured for arguments');
 
-# redirects
-
 is(loc('/rd/a%22b'), 'http://example.com/a%22b', 'redirect, double quote');
 is(loc('/rdargs/a%22b'), 'http://example.com/?a=a%22b',
 	'redirect, double quote in arguments');
@@ -141,14 +125,10 @@ like(loc('/path/a%22%5C%7Cb'), qr!/to/a%22\\\|b$!, 'redirect to a path');
 is(loc('/rdnl/a%0D%0AX-Added:%20b'),
 	'http://example.com/a%0D%0AX-Added:%20b', 'redirect, line break');
 
-# internal
-
 like(http_get('/in/a%3Fb'), qr!uri=/show/a\?b args=$!,
 	'question mark captured for the URI');
 like(http_get('/inargs/a%3Fb'), qr!uri=/show/ args=a=a%3Fb$!,
 	'question mark captured for the arguments');
-
-# an empty URI
 
 like(http_get('/empty'), qr!^HTTP/1\.1 500 !, 'empty URI, last');
 like(http_get('/emptybreak'), qr!^HTTP/1\.1 500 !, 'empty URI, break');
@@ -158,8 +138,6 @@ like(http_get('/emptyflag/'), qr!^HTTP/1\.1 500 .*500 Internal Server Error!s,
 like(http_get('/onlyargs'), qr!^HTTP/1\.1 500 !, 'arguments alone');
 like(http_get('/emptyflag/a?b=c'), qr!^HTTP/1\.1 200 .*\x0d\x0a\x0d\x0aa$!s,
 	'URI without a slash');
-
-###############################################################################
 
 sub up {
 	my ($uri) = @_;
@@ -207,5 +185,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

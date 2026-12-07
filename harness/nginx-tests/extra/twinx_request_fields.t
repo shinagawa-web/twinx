@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -65,10 +57,6 @@ END
 
 $t->run();
 
-###############################################################################
-
-# only spaces go around a value, so a tab is a part of it
-
 like(post("Content-Length:\t5", 'hello'), qr/^HTTP\/1\.1 400 /, 'length, tab');
 like(post("Content-Length: \t5", 'hello'), qr/^HTTP\/1\.1 400 /, 'length, space and tab');
 like(post("Content-Length: 5\t", 'hello'), qr/^HTTP\/1\.1 400 /, 'length, tab after');
@@ -87,8 +75,6 @@ like(post("Transfer-Encoding:   chunked  ", $chunked), qr/^HTTP\/1\.1 200 /,
 like(http("GET / HTTP/1.1\r\nHost:\tlocalhost\r\nConnection: close\r\n\r\n"),
 	qr/^HTTP\/1\.1 400 /, 'host, tab');
 
-# a CR that no LF follows, and a NUL, are refused
-
 like(get("X-A: a\rb"), qr/^HTTP\/1\.1 400 /, 'cr in a value');
 like(get("X-A: \rb"), qr/^HTTP\/1\.1 400 /, 'cr at the start of a value');
 like(get("X-A: a \rb"), qr/^HTTP\/1\.1 400 /, 'cr after a space');
@@ -98,8 +84,6 @@ like(get("X-A: a\x00b"), qr/^HTTP\/1\.1 400 /, 'nul in a value');
 like(get("X-A: \x00"), qr/^HTTP\/1\.1 400 /, 'nul as a value');
 like(get("X-A: a\x00b", '/return'), qr/^HTTP\/1\.1 400 /, 'nul in a value, return');
 like(get("X-A: a\x01\x7f\"b", '/return'), qr/^HTTP\/1\.1 200 /, 'other control characters');
-
-# the last Connection tells whether the connection stays open
 
 is(answers('keep-alive', 'close'), 1, 'connection keep-alive, then close');
 is(answers('foo', 'close'), 1, 'connection foo, then close');
@@ -112,8 +96,6 @@ $t->stop();
 my $log = $t->read_file('test.log');
 unlike($log, qr/\\x0D|\\x00/, 'no cr or nul in the log');
 like($log, qr/^400 \[-\]\n200 \[a\\x01\\x7F\\x22b\]$/m, 'other control characters in the log');
-
-###############################################################################
 
 sub post {
 	my ($header, $body) = @_;
@@ -128,13 +110,9 @@ sub get {
 		. "$header\r\n\r\n");
 }
 
-# how many of two requests on a connection are answered
-
 sub answers {
 	my $r = http("GET /return HTTP/1.1\r\nHost: localhost\r\n"
 		. join('', map { "Connection: $_\r\n" } @_) . "\r\n"
 		. "GET /return HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
 	return scalar(() = $r =~ m!HTTP/1\.1 200 !g);
 }
-
-###############################################################################

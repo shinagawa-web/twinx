@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -81,8 +73,6 @@ my $d = $t->testdir();
 
 $t->run();
 
-###############################################################################
-
 my $m = md5_hex('/a');
 
 state("/a?z=$_") for qw/flat l1 l2 l12 l212 temp/;
@@ -95,9 +85,6 @@ ok(-f "$d/l212/" . substr($m, -2) . '/' . substr($m, -3, 1) . '/' . substr($m, -
 	. "/$m", 'levels=2:1:2');
 ok(-f "$d/temp/" . substr($m, -1) . '/' . substr($m, -3, 2) . "/$m",
 	'levels=1:2, use_temp_path=off');
-
-# use_temp_path=off writes in the cache's own directory, on in proxy_temp_path:
-# with that directory gone, only the first caches
 
 rmdir "$d/gone" or die "rmdir: $!";
 is(state('/gone/a?z=temp'), 'MISS 1', 'use_temp_path=off, temp path gone');
@@ -154,11 +141,7 @@ is(start($t, $port++, 'proxy_cache_path %%TESTDIR%%/c levels=1:2 keys_zone=A:1m 
 is(start($t, $port++, 'proxy_cache_path %%TESTDIR%%/c keys_zone=A:1m; '
 	. 'proxy_cache_use_stale error non_idempotent;'), 'accepted', 'use_stale non_idempotent');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -295,5 +278,3 @@ sub answer {
 	print $client "HTTP/$version $status\x0d\x0a" . $fields
 		. "Connection: close\x0d\x0a\x0d\x0a" . ($method eq 'HEAD' ? '' : $body);
 }
-
-###############################################################################

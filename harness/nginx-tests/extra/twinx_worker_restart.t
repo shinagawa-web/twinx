@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -49,8 +41,6 @@ http {
 END
 
 $t->run();
-
-###############################################################################
 
 my $master = $t->read_file('nginx.pid');
 chomp $master;
@@ -95,8 +85,6 @@ like($log, qr/\[notice\] \d+#\d+: reconfiguring/,
 like($log, qr/\[notice\] \d+#\d+: worker process $kept exited with code 0/,
 	'reload, old worker exited with code 0 in the error log');
 
-###############################################################################
-
 sub answers {
 	my ($done) = @_;
 	my (%pids, @stopped);
@@ -125,7 +113,6 @@ sub gone {
 	return 0;
 }
 
-# A stopped worker is not woken for new connections, so they reach another one.
 sub stop {
 	my ($pid) = @_;
 	kill 'STOP', $pid;
@@ -140,5 +127,3 @@ sub stop {
 
 	return $pid;
 }
-
-###############################################################################

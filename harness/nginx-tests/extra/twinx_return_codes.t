@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for the answers of return.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,14 +10,10 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http rewrite/)->plan(22);
-
-# what "return" alone answers: the reason, and the title of the page if any
 
 my @expected = (
 	[ 402, 'Payment Required', '402 Payment Required' ],
@@ -69,8 +57,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 for my $expected (@expected) {
 	my ($code, $reason, $title) = @$expected;
 	my $re = defined $title
@@ -91,8 +77,6 @@ ok(closed(408), 'return 408 closes the connection');
 ok(closed(499), 'return 499 closes the connection');
 like(http_get('/498'), qr!^HTTP/1\.1 498 \x0d.*<title>404 Not Found</title>!s, 'return 498');
 
-###############################################################################
-
 sub text {
 	my ($code) = @_;
 	my $r = http_get("/text/$code");
@@ -111,5 +95,3 @@ sub closed {
 	alarm(0);
 	return defined $n && $n == 0;
 }
-
-###############################################################################

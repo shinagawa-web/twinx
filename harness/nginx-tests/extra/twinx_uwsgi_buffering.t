@@ -1,21 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the uwsgi buffering
-# directives of #738 (group B of #724, plan #736). Each row of the first table
-# below is one directive, set in a location of its own, and the request sent
-# to it; a uwsgi responder written here answers with a header or a body of the
-# size the query asks for. The same file runs on nginx and on twinx, and each
-# response must be what nginx gives: status and body length, whether the body
-# was held in a temporary file (the "buffered to a temporary file" warning in
-# the error log), and for uwsgi_limit_rate how long the answer takes. The
-# second table is uwsgi_request_buffering: whether nginx connects to the
-# responder before the client has sent the whole request body. The third table
-# is what nginx refuses to start with: the sizes the buffering directives must
-# keep to each other.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -25,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_end /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -38,13 +20,6 @@ use Time::HiRes qw/ time /;
 my $t = Test::Nginx->new()->has(qw/http uwsgi/);
 
 my $big = 10000000;
-
-# each row: the directive, what its location sets, the query (h: a header of
-# that many bytes; b: a body of that many bytes and "END"), the status, whether
-# the client reads only after a wait so that nginx has to hold the body (and
-# then whether nginx wrote it to a temporary file), and for uwsgi_limit_rate
-# whether the answer takes a second or more; the location is /<n>/ for the
-# row's index n
 
 my @rows = (
 	[ 'uwsgi_buffer_size', '', 'h=10000', 502 ],
@@ -68,17 +43,10 @@ my @rows = (
 	[ 'uwsgi_limit_rate', '', 'b=100000', 200, undef, 0 ],
 );
 
-# uwsgi_request_buffering: what the location sets, and whether nginx has
-# connected to the responder while the client still holds back half of the
-# request body; the location is /e<n>/ for the row's index n
-
 my @early = (
 	[ '', 0 ],
 	[ 'uwsgi_request_buffering off;', 1 ],
 );
-
-# what nginx refuses to start with, or starts with, in a location that passes
-# to the responder
 
 my @conf = (
 	[ 'uwsgi_buffers of one buffer', 'uwsgi_buffers 1 4k;', 'refused' ],
@@ -179,8 +147,6 @@ $t->write_file('connections', '');
 $t->run_daemon(\&uwsgi_daemon, $t);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 for my $n (0 .. $#rows) {
 	my ($name, $set, $query, $status, $held, $slow) = @{$rows[$n]};
 	my $what = "$name: " . ($set || 'defaults') . ", $query";
@@ -244,13 +210,7 @@ for my $n (0 .. $#early) {
 		"$what: answer");
 }
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
-
-# how many "buffered to a temporary file" warnings the error log has
 
 sub log_warnings {
 	my $log = $t->read_file('uwsgi.log');
@@ -258,13 +218,9 @@ sub log_warnings {
 	return $count;
 }
 
-# how many connections the responder has accepted
-
 sub connections {
 	return length($t->read_file('connections'));
 }
-
-# whether a server starts with a configuration: "refused" or "accepted"
 
 sub start {
 	my ($t, $port, $conf) = @_;
@@ -297,12 +253,6 @@ sub start {
 	unlink "$d/nginx.pid";
 	return 'accepted';
 }
-
-###############################################################################
-
-# a uwsgi responder: it reads the 4-byte header and the variables, then the
-# body of CONTENT_LENGTH bytes, and answers with a status line, the header and
-# body the query asks for, or "body=" and the request body
 
 sub uwsgi_daemon {
 	my ($t) = @_;
@@ -359,5 +309,3 @@ sub read_full {
 	}
 	return $buf;
 }
-
-###############################################################################

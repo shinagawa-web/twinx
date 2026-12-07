@@ -1,17 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the trap of the order in
-# which nginx picks a location. An exact "=" match comes first, then the
-# longest prefix; unless that prefix has "^~", the first regex in file order
-# that matches wins over it. So a regex can answer a URI under a prefix, and a
-# regex can never be used when an earlier one always matches first.
-# On nginx each case sends a request and checks which location answered,
-# showing whether the trap happens. On twinx each case runs "twinx check" and
-# checks that it warns exactly when the trap happens.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -22,19 +10,12 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http rewrite/)->plan(12);
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
-
-###############################################################################
-
-# each: a name, whether it falls into the trap, the server block's locations,
-# a request and the name of the location that answers it on nginx
 
 my @cases = (
 	'regex after a prefix', 1, <<'END', '/static/a.js', 'regex',
@@ -113,12 +94,7 @@ if ($twinx) {
 	note("$right of $total as expected");
 }
 
-# Test::Nginx's own checks at exit (no alerts) read the log of a server it
-# started: on twinx, start it once on the last case's configuration
-
 eval { $t->run(); } if $twinx;
-
-###############################################################################
 
 sub conf {
 	my ($conf) = @_;
@@ -148,8 +124,6 @@ sub start {
 	eval { $t->run(); };
 }
 
-# whether "twinx check" warns about the order of the locations
-
 sub check {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
@@ -165,5 +139,3 @@ sub body {
 	return undef unless defined $r && $r =~ /\x0d\x0a\x0d\x0a(.*)$/s;
 	return $1;
 }
-
-###############################################################################

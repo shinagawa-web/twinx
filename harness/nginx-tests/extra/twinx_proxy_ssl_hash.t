@@ -1,23 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the proxy, ssl, hash size
-# and rewrite_log directives of #763 (group B of #724, plan #736).
-#
-# Each row of the first table is one directive in a configuration of its own,
-# checked with -t: whether nginx accepts it, and the message it writes. A hash
-# bucket too small for a long key makes nginx refuse to start, and a larger
-# *_hash_bucket_size lets it start; a *_hash_max_size too small for the keys
-# makes nginx warn and build the hash anyway. proxy_send_lowat is not
-# supported on Linux: nginx warns and ignores it.
-#
-# The second part runs one configuration with every directive set and checks
-# the answers: the extension, referer and map hashes still answer right,
-# proxy_ssl_ciphers picks the cipher the upstream's $ssl_cipher shows, and
-# rewrite_log writes each rewrite to the error log at notice.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -27,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -53,18 +33,11 @@ system('openssl req -x509 -new '
 	. ">>$d/openssl.out 2>&1") == 0
 	or die "Can't create certificate for localhost: $!\n";
 
-# a key of 200 bytes: its hash element takes 216 bytes, more than the default
-# bucket (64, aligned to the cache line) and less than 256
-
 my $ext = 'e' x 200;
 my $host = ('h' x 192) . '.example';
 
 my $map = join ' ', map { "/map/$_ v$_;" } 1 .. 10;
 my $names = join ' ', map { "r$_.example" } 1 .. 10;
-
-# each row: the directive, what the http block sets, whether nginx starts
-# (1) or refuses (0), and a message it writes (or undef: no "could not build"
-# message and no "not supported" message)
 
 my @rows = (
 	[ 'types_hash_bucket_size', "types { text/x-long $ext; } server { }", 0,
@@ -198,8 +171,6 @@ $t->write_file("types/f.$ext", 'long');
 
 $t->plan(@rows * 2 + 11);
 
-###############################################################################
-
 for my $n (0 .. $#rows) {
 	my ($name, $conf, $starts, $message) = @{$rows[$n]};
 	my $what = "$name, " . ($starts ? 'starts' : 'refused') . " $n";
@@ -219,8 +190,6 @@ for my $n (0 .. $#rows) {
 		unlike($out, qr/could not build|is not supported/, "$what, no message");
 	}
 }
-
-# -t leaves an empty nginx.pid, which run() would read as nginx's
 
 unlink "$d/nginx.pid";
 
@@ -257,8 +226,6 @@ like($t->read_file('rw.log'), qr/\[notice\] .*"\^\/rw\/old\(\.\*\)\$" matches "\
 unlike($t->read_file('norw.log'), qr/matches|rewritten data/,
 	'rewrite_log off, no notices');
 
-###############################################################################
-
 sub http_get_referer {
 	my ($uri, $referer) = @_;
 	return http(<<EOF);
@@ -268,5 +235,3 @@ Referer: $referer
 
 EOF
 }
-
-###############################################################################

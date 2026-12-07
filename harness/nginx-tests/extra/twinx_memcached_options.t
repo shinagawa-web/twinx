@@ -1,20 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the memcached options of
-# #755 (group B of #724, plan #736). Each row of the table below is one
-# directive, set in a location of its own, and the request sent to it. The
-# backends are fake memcached servers in Perl: one answers each "get" with the
-# key it was sent and a value naming the address nginx connected from and
-# whether nginx's socket has a keepalive timer; one waits two seconds before
-# it answers; one never accepts, with its listen queue full, so a connect to
-# it does not finish. The same file runs on nginx and on twinx, and each
-# response must be what nginx gives: status and, for a 200, the value.
-# memcached_send_timeout cannot be seen with a request this small, so its row
-# only shows the answer is the same.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -28,25 +13,15 @@ use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
 use Socket qw/ CRLF inet_aton /;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http memcached rewrite/);
 
-# ports: 8081 the fake memcached, 8082 the slow one, 8083 and 8084 nothing
-# listens (refused), 8085 a full listen queue
-
 my ($ok, $slow, $none1, $none2, $full) =
 	map { '127.0.0.1:' . port($_) } 8081 .. 8085;
 
 my $long = 'a' x 1500;
-
-# each row: the directive, what its location sets, the memcached_pass target
-# (a list of servers is an upstream of its own), the request's path below
-# /<n>/, the status nginx answers, and for a 200 a pattern of the value; the
-# location is /<n>/ for the row's index n
 
 my @rows = (
 	[ 'defaults', '', $ok, 'k', 200, qr/peer=127\.0\.0\.1 ka=0/ ],
@@ -125,8 +100,6 @@ for (1 .. 50) {
 	select undef, undef, undef, 0.1;
 }
 
-###############################################################################
-
 for my $n (0 .. $#rows) {
 	my ($name, $conf, $pass, $path, $status, $value) = @{$rows[$n]};
 	my $what = "$name, $conf "
@@ -144,12 +117,6 @@ for my $n (0 .. $#rows) {
 	$body = '' unless defined $body;
 	ok($code == 200 && $body =~ $value, "$what, $code $body");
 }
-
-###############################################################################
-
-# whether the connection from $peer to $local has a keepalive timer (2) in
-# /proc/net/tcp; the addresses are written there as hex numbers in the host's
-# byte order and the ports in hex
 
 sub keepalive_timer {
 	my ($peer, $local) = @_;
@@ -209,9 +176,6 @@ sub memcached_fake_daemon {
 	}
 }
 
-# a listener that never accepts, with its queue filled by its own connects:
-# the kernel then drops new SYNs, so a connect to it does not finish
-
 sub full_queue_daemon {
 	my ($port, $dir) = @_;
 
@@ -238,5 +202,3 @@ sub full_queue_daemon {
 
 	sleep 1000 while 1;
 }
-
-###############################################################################

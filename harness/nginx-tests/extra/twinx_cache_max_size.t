@@ -1,14 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# proxy_cache_path max_size=: past it, the least recently used entries are
-# removed, and the next request for one goes to the upstream again.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -62,24 +51,16 @@ $t->run();
 
 my $started = time();
 
-###############################################################################
-
-# Each entry takes a little over 10k, 3 blocks of 4k; max_size=30k holds 2.
 is(state('/a'), 'MISS 1', 'a stored');
 is(state('/b'), 'MISS 1', 'b stored');
 is(state('/a'), 'HIT 1', 'a used again');
 is(state('/c'), 'MISS 1', 'c stored');
 
-# nginx's cache manager removes entries past max_size on its next run: it
-# runs when it starts, and then, with an empty cache, 10 seconds later.
 select undef, undef, undef, 0.5 while time() - $started < 12;
 
-# b was used least recently, and so was removed.
 is(state('/c'), 'HIT 1', 'c kept');
 is(state('/a'), 'HIT 1', 'a kept');
 is(state('/b'), 'MISS 2', 'b removed');
-
-###############################################################################
 
 sub state {
 	my ($uri) = @_;
@@ -127,5 +108,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

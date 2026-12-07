@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -188,12 +180,6 @@ $t->write_file('ticket.key', '1' x 80);
 
 $t->run();
 
-###############################################################################
-
-# a session made at a, with a certificate of a's CA, is offered with SNI b,
-# whose ssl_client_certificate is another CA; with the same CA at the server
-# "same" the session is resumed, at b it is not
-
 my @keep;
 
 for my $proto ('TLSv1_3', 'TLSv1_2') {
@@ -245,8 +231,6 @@ for my $proto ('TLSv1_3', 'TLSv1_2') {
 	}
 }
 
-###############################################################################
-
 sub how {
 	my ($port) = @_;
 	return ($port == 8443 || $port == 8445 ? 'cache' : 'tickets')
@@ -285,5 +269,3 @@ sub get {
 	return $r =~ /<title>(.*)<\/title>/ ? $1 : $status unless $status == 200;
 	return $r =~ /\x0d\x0a\x0d\x0a(.*)$/s ? "200 $1" : $status;
 }
-
-###############################################################################

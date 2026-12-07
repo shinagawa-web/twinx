@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -81,10 +73,6 @@ $t->run();
 $t->waitforsocket('127.0.0.1:' . port(8081));
 $t->waitforfile($t->testdir . '/' . port(8981));
 
-###############################################################################
-
-# the status line of a proxied server is passed on
-
 is(status('/?s=200+Fine'), 'HTTP/1.1 200 Fine', 'reason');
 is(status('/?s=200+'), 'HTTP/1.1 200 ', 'no reason');
 is(status('/?s=200'), 'HTTP/1.1 200', 'no space after the code');
@@ -99,13 +87,9 @@ is(status('/?s=200+%FF'), "HTTP/1.1 200 \xff", 'reason not in utf-8');
 is(status('/intercept/?s=404+Nope'), 'HTTP/1.1 404 Not Found', 'reason of an intercepted error');
 is(status('/intercept/?s=403+Nope'), 'HTTP/1.1 403 Nope', 'reason of an error not intercepted');
 
-# proxy_pass in limit_except goes before a return outside
-
 like(http_get('/except'), qr/OUTER$/, 'limit_except, method given');
 like(request('POST', '/except'), qr/proxied$/, 'limit_except, other method');
 like(request('DELETE', '/except'), qr/proxied$/, 'limit_except, another method');
-
-# names to resolve
 
 like(http_get('/name/a.example.com'), qr/SEE-THIS$/, 'name');
 like(http_get('/name/a.example.com.'), qr/SEE-THIS$/, 'name with a dot at the end');
@@ -117,8 +101,6 @@ like(http_get('/name/' . 'd' x 258 . '.example.com'), qr/^HTTP\/1\.1 502 /,
 	'name with a label of 258 bytes');
 
 is($t->read_file('names'), "a.example.com\nb.example.com\n", 'names asked for');
-
-###############################################################################
 
 sub request {
 	my ($method, $uri) = @_;
@@ -164,8 +146,6 @@ sub http_daemon {
 	}
 }
 
-# answers 127.0.0.1 for names of three labels, and notes each it is asked for
-
 sub dns_daemon {
 	my ($port, $t) = @_;
 
@@ -175,8 +155,6 @@ sub dns_daemon {
 		Proto => 'udp'
 	)
 		or die "Can't create listening socket: $!\n";
-
-	# signal we are ready
 
 	$t->write_file('names', '');
 	open my $fh, '>', $t->testdir() . '/' . $port;
@@ -207,5 +185,3 @@ sub dns_daemon {
 			. substr($data, 12) . $answer);
 	}
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -97,8 +89,6 @@ $t->write_file('answer.conf', "return 200 \"one\";\n");
 
 my $d = $t->testdir();
 my ($code, $out, $err);
-
-###############################################################################
 
 ($code, $out, $err) = nginx('-c', 'nginx.conf', '-s', 'reload');
 is($code, 1, '-s reload, no pid file, exit code');
@@ -220,8 +210,6 @@ for my $sig (qw/quit stop/) {
 	ok(!-e "$d/other.pid", "-s $sig, pid file removed");
 }
 
-###############################################################################
-
 sub nginx {
 	my (@args) = @_;
 
@@ -258,5 +246,3 @@ sub get {
 	return $r =~ /\x0d\x0a\x0d\x0a(.*)$/s ? $1 : $r if defined $r;
 	return 'no answer';
 }
-
-###############################################################################

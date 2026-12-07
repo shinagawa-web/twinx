@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for sizes of request bodies.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -84,12 +74,6 @@ END
 
 $t->run();
 
-###############################################################################
-
-# A body is written to a file, which fails here, only if it does not fit in the
-# buffer.  What came with the head is in the buffer of the head, and a buffer a
-# quarter larger is allocated if the rest of the body fits in it.
-
 is(post('/ro', 1024), 200, 'buffer size');
 is(post('/ro', 1025), 200, 'one byte more');
 is(post('/off', 1025), 200, 'one byte more, in file only off');
@@ -108,8 +92,6 @@ is(chunked('/ro', 1281), 200, 'chunked, more than a quarter more');
 is(chunked('/ro', 5000), 500, 'chunked, much more');
 is(chunked('/ro', 1024, 'expect'), 500, 'chunked, after the head, buffer size');
 
-# sizes of chunks
-
 is(size('/unlimited', '7fffffffffffffff'), 400, 'chunk size 2^63 - 1');
 is(size('/unlimited', '7ffffffffffffff0'), 400, 'chunk size 2^63 - 16');
 is(size('/unlimited', '7fffffffffffffff', "1\x0d\x0ax\x0d\x0a"), 400,
@@ -119,8 +101,6 @@ is(size('/unbuffered', '7fffffffffffffff'), 400,
 is(size('/ok', '7fffffffffffffff'), 400, 'chunk size 2^63 - 1, return');
 is(size('/limited', '7fffffffffffffff'), 400, 'chunk size 2^63 - 1, limited');
 is(size('/limited', '8000000000000000'), 400, 'chunk size 2^63');
-
-###############################################################################
 
 sub post {
 	my ($uri, $length, $expect) = @_;
@@ -140,8 +120,6 @@ sub size {
 	return request($uri, 'Transfer-Encoding: chunked',
 		"$before$size\x0d\x0ahello");
 }
-
-# with an expectation the body is sent once the server asked for it
 
 sub request {
 	my ($uri, $header, $body, $expect) = @_;
@@ -175,5 +153,3 @@ sub answer {
 
 	return $r =~ /^HTTP\/1\.1 (\d+) / ? $1 : $r;
 }
-
-###############################################################################

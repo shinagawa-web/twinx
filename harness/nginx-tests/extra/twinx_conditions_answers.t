@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for conditional requests of answers of return and of proxied servers.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -62,16 +52,10 @@ END
 
 $t->write_file('t.html', 'SEE-THIS');
 
-# Mon, 28 Sep 1970 06:00:00 GMT
-
 utime(23349600, 23349600, $t->testdir() . '/t.html');
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-
-###############################################################################
-
-# return 200
 
 is(status('/ret', 'If-None-Match: *'), 304, 'return, if-none-match *');
 is(status('/ret', 'If-Match: *'), 200, 'return, if-match *');
@@ -83,8 +67,6 @@ is(status('/ret', 'If-Unmodified-Since: Mon, 28 Sep 1970 06:00:00 GMT'), 412,
 	'return, if-unmodified-since');
 is(status('/not_found', 'If-Match: "abc"'), 404, 'return 404, if-match');
 unlike(get('/ret', 'If-None-Match: *'), qr/ok$/, 'return, 304 without a body');
-
-# the proxied server decides
 
 my $modified = 'Mon, 28 Sep 1970 06:00:00 GMT';
 
@@ -102,8 +84,6 @@ is(status('/proxy', "X-Status: 304\nIf-None-Match: \"abc\""), 304,
 	'proxied, 304 from the server');
 is(status('/through/t.html', 'If-Unmodified-Since: Mon, 28 Sep 1970 05:59:59 GMT'), 412,
 	'proxied, 412 from the server');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra) = @_;
@@ -126,9 +106,6 @@ sub proxied {
 	my $r = get('/proxy', @_);
 	return $r =~ /^HTTP\/1\.1 (\d+).*\x0d\x0a\x0d\x0a(.*)$/s ? "$1 $2" : $r;
 }
-
-# answers 200, with a Last-Modified and an ETag, whatever the conditions are,
-# with the conditions as its body
 
 sub http_daemon {
 	my ($port) = @_;
@@ -165,5 +142,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

@@ -2,18 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: postpone_gzipping takes
-# effect (#1017, piece 14). The backend sends 60000 pseudo-random letters,
-# waits two seconds, then sends the last line and closes; nginx proxies it
-# buffered and gzips it. With the default postpone_gzipping 0, zlib starts at
-# once and the client has compressed blocks of the first part during the wait;
-# with postpone_gzipping 64k, the 60000 bytes are kept uncompressed until the
-# upstream ends, so the client has nothing during the wait, not even the
-# header. The body after decoding is the same both times.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -28,8 +16,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
 use Socket qw/ CRLF /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -70,9 +56,6 @@ http {
 
 EOF
 
-# the first part: 60000 pseudo-random letters, enough for zlib at the default
-# level to write a few compressed blocks before the input ends
-
 my ($x, $first) = (1, '');
 for (1 .. 60000) {
 	$x = ($x * 1103515245 + 12345) % 2**31;
@@ -83,11 +66,6 @@ my $last = "\nend\n";
 $t->run_daemon(\&http_daemon, port(8081), $first, $last);
 $t->plan(8)->run()->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
-# each location: what the client has in the first second, while the upstream
-# waits, and the whole answer
-
 my ($early, $r) = get('/zero/t.html');
 cmp_ok(length $early, '>', 5000, 'postpone_gzipping 0, compressed blocks sent during the wait');
 check($r, 'postpone_gzipping 0');
@@ -95,8 +73,6 @@ check($r, 'postpone_gzipping 0');
 ($early, $r) = get('/held/t.html');
 is(length $early, 0, 'postpone_gzipping 64k, nothing sent during the wait');
 check($r, 'postpone_gzipping 64k');
-
-###############################################################################
 
 sub check {
 	my ($r, $what) = @_;
@@ -111,9 +87,6 @@ sub check {
 	IO::Uncompress::Gunzip::gunzip(\$body => \$plain) if length $body;
 	ok($plain eq $first . $last, "$what, body");
 }
-
-# sends the request, then returns the bytes read in the first second and the
-# whole answer
 
 sub get {
 	my ($uri) = @_;
@@ -161,7 +134,6 @@ sub http_daemon {
 			last if /^\x0d?\x0a?$/;
 		}
 
-		# waitforsocket() connects and closes without a request
 		next unless $request;
 
 		print $client "HTTP/1.1 200 OK" . CRLF
@@ -173,5 +145,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

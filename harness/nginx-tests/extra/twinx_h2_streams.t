@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -84,8 +76,6 @@ $t->run_daemon(\&http_daemon, port(8083));
 $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8083));
-
-###############################################################################
 
 my $s = Test::Nginx::HTTP2->new();
 $s->start_chain();
@@ -163,8 +153,6 @@ like(proxied('GET / HTTP/1.0' . CRLF . 'Host: localhost' . CRLF
 like(proxied('GET / HTTP/1.0' . CRLF . 'Host: localhost' . CRLF
 	. 'X-A: abc' . CRLF . CRLF),
 	qr/x-a=616263;/, 'header');
-
-###############################################################################
 
 sub proxied {
 	return http(shift, socket => IO::Socket::INET->new(
@@ -329,5 +317,3 @@ sub http_daemon {
 		exit 0;
 	}
 }
-
-###############################################################################

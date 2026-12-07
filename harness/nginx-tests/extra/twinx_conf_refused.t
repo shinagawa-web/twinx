@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
@@ -25,11 +17,6 @@ use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
 	->has_daemon('openssl');
-
-###############################################################################
-
-# what nginx refuses: a name, and what is in the http block or, if it is in
-# braces, all of the file; or in a server block
 
 my @http = (
 	'no events section' => '{ http { server { listen 127.0.0.1:8080; } } }',
@@ -157,11 +144,6 @@ my @server = (
 	'http2_max_field_size in a location'
 		=> 'location / { http2_max_field_size 8k; }',
 );
-
-# what nginx refuses or warns of in -t, with what it says: a name, what is in
-# the http block or, if it is in braces, all of the file, and the first line of
-# the level emerg or warn without where it is; values of directives nginx only
-# checks, which twinx must check the same way (#1017)
 
 my @texts = (
 	'accept_mutex not on or off' => '{ events { accept_mutex 1; } }',
@@ -361,14 +343,7 @@ my @texts = (
 	'warn could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size',
 );
 
-# one test for each case above, and four for what nginx does not refuse
-# below; the count follows the lists, so adding a case leaves this line alone
-
 $t->plan(@http / 2 + @server / 2 + @texts / 3 + 4);
-
-# files for ssl_dhparam: DH parameters of 1024 bits, which nginx refuses at
-# OpenSSL's default security level 2, a certificate and an empty file, which
-# hold no DH parameters; nginx reads them only in a server that does TLS
 
 my $d = $t->testdir();
 
@@ -389,8 +364,6 @@ system("openssl dhparam -dsaparam -out $d/dh1024.pem 1024 >>$d/openssl.out 2>&1"
 	or die "Can't create DH parameters: $!\n";
 $t->write_file('empty.pem', '');
 
-# each on a port of its own, for what starts may not have closed the last yet
-
 my $port = 8100;
 
 while (my ($name, $conf) = splice @http, 0, 2) {
@@ -407,8 +380,6 @@ while (my ($name, $conf, $text) = splice @texts, 0, 3) {
 	is(said($t, $conf =~ /^\{(.*)\}$/ ? $1 : "events { } http { %%TEST_GLOBALS_HTTP%% $conf }"),
 		$text, $name);
 }
-
-# and what it does not
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -468,10 +439,6 @@ $t->run();
 
 like(http_get('/a'), qr/SEE-THIS$/, 'accepted');
 
-# a client that offers only TLS 1.1 or TLS 1.2, at security level 0 so that its
-# own OpenSSL offers TLS 1.1; TLS 1.1 is answered with a protocol_version
-# alert and makes no session
-
 my $old = handshake('-tls1_1');
 like($old, qr/New, \(NONE\), Cipher is \(NONE\)/,
 	'ssl_protocols TLSv1.1, refused');
@@ -479,18 +446,11 @@ like($old, qr/alert protocol version/, 'ssl_protocols TLSv1.1, alert');
 like(handshake('-tls1_2'), qr/New, TLSv1\.2, Cipher is (?!\(NONE\))/,
 	'ssl_protocols TLSv1.2, accepted');
 
-###############################################################################
-
-# what openssl s_client says of a handshake with the TLS server
-
 sub handshake {
 	my ($version) = @_;
 
 	return `openssl s_client -connect 127.0.0.1:8081 $version -cipher DEFAULT:\@SECLEVEL=0 -servername localhost </dev/null 2>&1`;
 }
-
-# what -t says of a configuration: the level and text of its first emerg or
-# warn line, without where it is if it says
 
 sub said {
 	my ($t, $conf) = @_;
@@ -513,14 +473,11 @@ sub said {
 		select undef, undef, undef, 0.01;
 	}
 
-	# nginx -t makes the pid file to see that it can, and leaves it
 	unlink "$d/nginx.pid";
 
 	my $err = $t->read_file('test.err');
 	return $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/m ? "$1 $2" : $err;
 }
-
-# whether a server starts with a configuration: "refused" or "accepted"
 
 sub start {
 	my ($t, $port, $conf) = @_;
@@ -553,5 +510,3 @@ sub start {
 	unlink "$d/nginx.pid";
 	return 'accepted';
 }
-
-###############################################################################

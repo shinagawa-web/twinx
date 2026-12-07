@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour nginx-tests does
-# not check, found by security checks in twinx v0.1.1.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -62,14 +54,10 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 like(http_get('/cap/xyz'), qr/\x0d\x0a\x0d\x0axyz$/, 'capture in return');
 like(http_get('/capproxy/xyz'), qr/^X-URI: \/xyz\x0d?$/m, 'capture in proxy_pass');
 like(http_get('/capalias/f.txt'), qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0aF$/s,
 	'alias with a capture in a regex location');
-
-###############################################################################
 
 sub http_daemon {
 	my ($port) = @_;
@@ -102,5 +90,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -72,8 +64,6 @@ my $push = pack('N', 2) . field(':method', 'GET');
 my %answers = (
 	'ok' => $answer,
 
-	# frames which belong to the connection, sent in a stream, or the other way
-
 	'settings' => frame(0x4, 0x0, 1) . $answer,
 	'settings_ack' => frame(0x4, 0x1, 1) . $answer,
 	'ping' => frame(0x6, 0x0, 1, 'SEE-THIS') . $answer,
@@ -81,25 +71,17 @@ my %answers = (
 	'rst' => frame(0x3, 0x0, 0, pack('N', 0)) . $answer,
 	'headers' => headers_on(0, [ ':status', '200' ]) . $answer,
 
-	# the same after the headers
-
 	'settings_late' => $head . frame(0x4, 0x0, 1) . $data,
 	'ping_late' => $head . frame(0x6, 0x0, 1, 'SEE-THIS') . $data,
 	'goaway_late' => $head . frame(0x7, 0x0, 1, pack('NN', 1, 0)) . $data,
 	'rst_late' => $head . frame(0x3, 0x0, 0, pack('N', 0)) . $data,
 
-	# PUSH_PROMISE
-
 	'push' => frame(0x5, 0x4, 1, $push) . $answer,
 	'push0' => frame(0x5, 0x4, 0, $push) . $answer,
 	'push_late' => $head . frame(0x5, 0x4, 1, $push) . $data,
 
-	# length
-
 	'zero' => headers([ ':status', '200' ], [ 'content-length', 0 ])
 		. $data,
-
-	# connection closed before the end of the stream
 
 	'close' => headers([ ':status', '200' ], [ 'content-length', 8 ])
 		. frame(0x0, 0x0, 1, 'SEE-THIS'),
@@ -109,8 +91,6 @@ $t->run_daemon(\&http_daemon, port(8081), \%answers);
 $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
-
-###############################################################################
 
 like(http_get('/ok'), qr/ 200 .*SEE-THIS/s, 'answer');
 
@@ -127,8 +107,6 @@ unlike(http_get('/push_late'), qr/SEE-THIS/, 'push after headers');
 
 unlike(http_get('/zero'), qr/ 200 /, 'data with zero length');
 
-# to a client over HTTP/2
-
 is(get('/ok'), 'HEADERS 200 end', 'http2 - answer');
 is(get('/settings_late'), 'HEADERS 200 RST_STREAM 2',
 	'http2 - settings in stream after headers');
@@ -142,8 +120,6 @@ is(get('/push_late'), 'HEADERS 200 RST_STREAM 2',
 	'http2 - push after headers');
 is(get('/close'), 'HEADERS 200 RST_STREAM 2',
 	'http2 - close without end of stream');
-
-###############################################################################
 
 sub get {
 	my ($path) = @_;
@@ -215,7 +191,7 @@ sub http_daemon {
 		next if $pid;
 
 		$client->autoflush(1);
-		$client->sysread(my $buf, 24) == 24 or exit 0;	# preface
+		$client->sysread(my $buf, 24) == 24 or exit 0;
 
 		my $c = Test::Nginx::HTTP2->new(1, socket => $client,
 			pure => 1, preface => '');
@@ -237,5 +213,3 @@ sub http_daemon {
 		exit 0;
 	}
 }
-
-###############################################################################

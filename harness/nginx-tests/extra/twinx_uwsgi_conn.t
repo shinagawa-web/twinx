@@ -1,20 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the uwsgi connection and
-# timeout directives of #737 (group B of #724, plan #736). A uwsgi responder
-# written here answers with the address it sees the connection come from,
-# the length of the request body it read and whether nginx's socket has a
-# keepalive timer; other ones accept connections and never read nor answer,
-# answer after 1.5 seconds, answer 500, or never accept with their listen
-# queue full. uwsgi_bind changes the address the responder sees,
-# uwsgi_socket_keepalive sets the keepalive timer, uwsgi_connect_timeout,
-# uwsgi_read_timeout and uwsgi_send_timeout end a request with 504, and
-# uwsgi_next_upstream, uwsgi_next_upstream_tries and
-# uwsgi_next_upstream_timeout decide whether the next server is tried.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -27,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Socket qw/ inet_aton /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -221,15 +204,11 @@ for (1 .. 50) {
 	select undef, undef, undef, 0.1;
 }
 
-###############################################################################
-
 my $p8081 = '127.0.0.1:' . port(8081);
 my $p8082 = '127.0.0.1:' . port(8082);
 my $p8083 = '127.0.0.1:' . port(8083);
 my $p8084 = '127.0.0.1:' . port(8084);
 my $p8087 = '127.0.0.1:' . port(8087);
-
-# uwsgi_bind
 
 like(http_get('/plain'), qr/ 200 .*peer:127\.0\.0\.1 /s, 'no bind');
 like(http_get('/bind'), qr/ 200 .*peer:127\.0\.0\.2 /s, 'bind');
@@ -240,8 +219,6 @@ like(http_get('/server_bind/inherited'), qr/ 200 .*peer:127\.0\.0\.2 /s,
 like(http_get('/server_bind/off'), qr/ 200 .*peer:127\.0\.0\.1 /s,
 	'bind off');
 
-# uwsgi_next_upstream_tries
-
 like(http_get('/tries2'), qr/ 502 .*X-Addr: \Q$p8083, $p8084\E\x0d/s,
 	'two tries');
 like(http_get('/tries3'),
@@ -249,14 +226,10 @@ like(http_get('/tries3'),
 like(http_get('/tries0'),
 	qr/ 200 .*X-Addr: \Q$p8083, $p8084, $p8081\E\x0d/s, 'no limit');
 
-# uwsgi_next_upstream_timeout
-
 like(http_get('/timeout'), qr/ 504 .*X-Addr: \Q$p8082\E\x0d/s,
 	'next upstream timeout');
 like(http_get('/notimeout'), qr/ 200 .*X-Addr: \Q$p8082, $p8081\E\x0d/s,
 	'no next upstream timeout');
-
-# uwsgi_next_upstream
 
 like(http_get('/next500'), qr/ 200 .*X-Addr: \Q$p8087, $p8081\E\x0d/s,
 	'next upstream http_500');
@@ -265,28 +238,17 @@ like(http_get('/nextdefault'), qr/ 500 .*X-Addr: \Q$p8087\E\x0d/s,
 like(http_get('/nextoff'), qr/ 502 .*X-Addr: \Q$p8083\E\x0d/s,
 	'next upstream off');
 
-# uwsgi_read_timeout: the backend answers after 1.5 seconds
-
 like(http_get('/read'), qr/ 504 /, 'read timeout');
 like(http_get('/read_default'), qr/ 200 .*peer:127\.0\.0\.1 /s,
 	'read timeout default');
 
-# uwsgi_connect_timeout: a connect to a full listen queue does not finish
-
 like(http_get('/connect', timeout => 5), qr/ 504 /, 'connect timeout');
-
-# uwsgi_send_timeout: an 8m body fills the buffers of a backend which does
-# not read it, and one which reads it gets it whole
 
 like(post('/send'), qr/ 504 /, 'send timeout');
 like(post('/send_read'), qr/ 200 .*body:8000000 /s, 'send timeout, read');
 
-# uwsgi_socket_keepalive: the socket to the backend has a keepalive timer
-
 like(http_get('/plain'), qr/ 200 .*ka:0\n/s, 'no socket keepalive');
 like(http_get('/keepalive'), qr/ 200 .*ka:1\n/s, 'socket keepalive');
-
-###############################################################################
 
 sub post {
 	my ($uri) = @_;
@@ -298,12 +260,6 @@ Content-Length: $len
 
 EOF
 }
-
-###############################################################################
-
-# whether the connection from $peer to $local has a keepalive timer (2) in
-# /proc/net/tcp; the addresses are written there as hex numbers in the host's
-# byte order and the ports in hex
 
 sub keepalive_timer {
 	my ($peer, $local) = @_;
@@ -321,12 +277,6 @@ sub keepalive_timer {
 	}
 	return 0;
 }
-
-# 'answer': read the uwsgi request (a 4-byte header, the vars, then
-# CONTENT_LENGTH bytes of body) and answer with the address of the
-# connection, the length of the body and the keepalive timer; 'slow': the
-# same after 1.5 seconds; 'error': answer 500; 'hold': accept connections and
-# keep them open, reading and answering nothing
 
 sub uwsgi_daemon {
 	my ($port, $mode) = @_;
@@ -389,9 +339,6 @@ sub uwsgi_daemon {
 	}
 }
 
-# a listener that never accepts, with its queue filled by its own connects:
-# the kernel then drops new SYNs, so a connect to it does not finish
-
 sub full_queue_daemon {
 	my ($port, $dir) = @_;
 
@@ -428,5 +375,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

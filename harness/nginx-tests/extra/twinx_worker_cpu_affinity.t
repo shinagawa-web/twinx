@@ -2,18 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# worker_cpu_affinity binds each worker process to the CPUs of its mask, or
-# with "auto" to the n-th CPU of the mask, and logs each CPU at notice level.
-# The CPUs a worker may run on are read from /proc/<pid>/status; the workers
-# are the master's children. The masks use the first two CPUs this test may
-# run on, so that a container limited to some CPUs can still be bound.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -23,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -67,8 +53,6 @@ is(join(' ', map { join(',', allowed($_)) } @w), "$c0 $c1",
 
 $t->stop();
 
-###############################################################################
-
 sub conf {
 	my ($masks) = @_;
 
@@ -99,14 +83,12 @@ http {
 END
 }
 
-# A mask with the given CPUs set, CPU 0 last.
 sub mask {
 	my %set = map { $_ => 1 } @_;
 	my $max = (sort { $b <=> $a } @_)[0];
 	return join('', map { $set{$_} ? '1' : '0' } reverse 0 .. $max);
 }
 
-# The CPUs a process may run on, from Cpus_allowed_list ("0-2,5").
 sub allowed {
 	my ($pid) = @_;
 	open my $fh, '<', "/proc/$pid/status" or return ();
@@ -115,8 +97,6 @@ sub allowed {
 	return map { /^(\d+)-(\d+)$/ ? ($1 .. $2) : ($_) } split /,/, $list;
 }
 
-# The master's children, in the order they started (by start time, then pid),
-# once each of them is bound to one CPU or after 5 seconds.
 sub workers {
 	my ($n) = @_;
 	my $master = $t->read_file('nginx.pid');
@@ -141,5 +121,3 @@ sub workers {
 
 	return map { $_->[0] } sort { $a->[1] <=> $b->[1] || $a->[0] <=> $b->[0] } @w;
 }
-
-###############################################################################

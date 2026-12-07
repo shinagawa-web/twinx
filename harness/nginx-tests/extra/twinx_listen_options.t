@@ -2,20 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: the socket options of the
-# http listen directive, so_keepalive=, deferred and fastopen= (#1017), as an
-# unprivileged client sees them. The server side of each connection is read
-# from /proc/net/tcp: so_keepalive=30s:10s:3 puts the keepalive timer (2) with
-# about 30 seconds left on an accepted connection; deferred keeps a connection
-# that has sent nothing in SYN_RECV, as TCP_DEFER_ACCEPT holds it back; and
-# fastopen= lets data come with the SYN, which TcpExt TCPFastOpenPassive in
-# /proc/net/netstat counts, when the kernel allows TCP Fast Open both ways.
-# A listen without the options is the control. The same file runs on nginx and
-# on twinx; passing on nginx shows the expected values are right.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -27,8 +13,6 @@ use lib 'lib';
 use Test::Nginx;
 use IO::Socket::INET;
 use Socket qw/ PF_INET SOCK_STREAM pack_sockaddr_in inet_aton CRLF /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -66,11 +50,6 @@ END
 
 $t->run();
 
-###############################################################################
-
-# the server side of a connection to the port from the client's port: the
-# state, the timer and the time left on it in seconds, from /proc/net/tcp
-
 sub server_side {
 	my ($port, $client) = @_;
 	open my $fh, '<', '/proc/net/tcp' or return;
@@ -105,9 +84,6 @@ sub request {
 	return $r;
 }
 
-# so_keepalive=30s:10s:3: the keepalive timer, with no more than 30 seconds
-# left, where the system's default is 7200 seconds; none on the control
-
 my $s = connect_to(8080);
 select undef, undef, undef, 0.2;
 my ($st, $tr, $left) = server_side(port(8080), $s->sockport());
@@ -121,9 +97,6 @@ select undef, undef, undef, 0.2;
 ($st, $tr) = server_side(port(8081), $s->sockport());
 is($tr, 0, 'no keepalive timer by default');
 
-# deferred: a connection that has sent nothing stays in SYN_RECV (3) on the
-# server side, where the control is ESTABLISHED (1); the request is answered
-
 ($st) = server_side(port(8081), $s->sockport());
 is($st, 1, 'established by default');
 
@@ -132,9 +105,6 @@ select undef, undef, undef, 0.2;
 ($st) = server_side(port(8082), $s->sockport());
 is($st, 3, 'deferred');
 like(request($s), qr/^HTTP\/1\.1 200 .*ok$/s, 'deferred request');
-
-# fastopen=16: a request in the SYN with a cookie from an earlier connection is
-# taken as TCP Fast Open, which the control does not
 
 SKIP: {
 my $tfo = 0;
@@ -146,8 +116,6 @@ is(fastopen(8081), 0, 'no fastopen by default');
 ok(fastopen(8083) > 0, 'fastopen');
 
 }
-
-###############################################################################
 
 sub passive {
 	open my $fh, '<', '/proc/net/netstat' or return 0;
@@ -161,9 +129,6 @@ sub passive {
 	}
 	return 0;
 }
-
-# MSG_FASTOPEN sends the data with the SYN, after a first connection that
-# fetches the cookie; returns how many connections the server took as TFO
 
 sub fastopen {
 	my ($port) = @_;
@@ -184,5 +149,3 @@ sub fastopen {
 	}
 	return passive() - $before;
 }
-
-###############################################################################

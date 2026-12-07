@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -65,8 +57,6 @@ if ($command == 0) {
 		or die "Unable to exec(): $!\n";
 }
 
-###############################################################################
-
 my $exited;
 
 for (1 .. 50) {
@@ -100,10 +90,6 @@ ok(!-e "$d/nginx.pid", 'SIGQUIT, the pid file removed');
 
 waitpid($command, 0) unless $exited;
 
-###############################################################################
-
-# An exited master that nobody waits for stays as a zombie.
-
 sub running {
 	my ($pid) = @_;
 	open my $fh, '<', "/proc/$pid/stat" or return 0;
@@ -117,5 +103,3 @@ sub session {
 	my ($session) = <$fh> =~ /\) \S \d+ \d+ (\d+)/;
 	return $session;
 }
-
-###############################################################################

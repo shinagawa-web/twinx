@@ -1,20 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the uwsgi store and TLS
-# directives of #742 (group B of #724, plan #736). Two uwsgi responders are
-# written here. One speaks plain uwsgi and answers with a count of the
-# requests it answered: uwsgi_store keeps the answer in a file that later
-# requests are served from, and uwsgi_store_access sets that file's mode. The
-# other speaks uwsgi over TLS 1.2 (suwsgi://), takes two suites, and answers
-# with the suite the handshake chose: uwsgi_ssl_ciphers changes that suite, or
-# leaves no common one (502).
-# The other names of #742 (uwsgi_ssl_certificate_cache, uwsgi_ssl_crl,
-# uwsgi_ssl_protocols, uwsgi_ssl_server_name, uwsgi_ssl_verify_depth) twinx
-# already accepts, so this file does not test them.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -28,17 +13,11 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl uwsgi/)
 	->has_daemon('openssl');
-
-# each row: the directive, what its location sets besides uwsgi_pass, the
-# status and the body (undef: not compared); the location is /<n>/ for the
-# row's index n, and passes to the TLS responder
 
 my @rows = (
 	[ 'uwsgi_ssl_ciphers (defaults)', '', 200, undef ],
@@ -146,10 +125,6 @@ $t->run()->plan(@rows + (grep { defined $_->[3] } @rows) + 7);
 
 $t->waitforsocket('127.0.0.1:' . port($_)) for 8081, 8082;
 
-###############################################################################
-
-# uwsgi_ssl_ciphers
-
 for my $n (0 .. $#rows) {
 	my ($name, undef, $status, $body) = @{$rows[$n]};
 
@@ -162,21 +137,15 @@ for my $n (0 .. $#rows) {
 	is(body($r), $body, "$name body");
 }
 
-# uwsgi_store: the second request is served from the stored file
-
 my $first = body(http_get('/store/file'));
 like($first, qr/^count:\d+$/, 'store first');
 is(body(http_get('/store/file')), $first, 'store');
 isnt(body(http_get('/nostore/file')), body(http_get('/nostore/file')),
 	'no store');
 
-# uwsgi_store with a path: the file is kept where the path says
-
 my $kept = body(http_get('/path/file'));
 is(body(http_get('/path/file')), $kept, 'store path');
 ok(-f "$d/kept/path/file", 'store path file');
-
-# uwsgi_store_access
 
 http_get('/access/file');
 is(sprintf('%04o', (stat("$d/store/file"))[2] & 07777), '0600',
@@ -184,19 +153,11 @@ is(sprintf('%04o', (stat("$d/store/file"))[2] & 07777), '0600',
 is(sprintf('%04o', (stat("$d/access/file"))[2] & 07777), '0664',
 	'store access');
 
-###############################################################################
-
 sub body {
 	my ($r) = @_;
 	my ($b) = ($r // '') =~ /\x0d\x0a\x0d\x0a(.*)\z/s;
 	return $b // 'none';
 }
-
-###############################################################################
-
-# read the uwsgi request (a 4-byte header and the vars; nginx sends no body
-# here) and answer: over TLS, when $dir holds the certificate, with the suite
-# the handshake chose; in plain uwsgi with a count of the requests answered
 
 sub uwsgi_daemon {
 	my ($port, $dir) = @_;
@@ -223,7 +184,6 @@ sub uwsgi_daemon {
 				SSL_version => 'TLSv1_2',
 				SSL_cipher_list => 'ECDHE-RSA-AES256-GCM-SHA384:'
 					. 'ECDHE-RSA-AES128-GCM-SHA256',
-				# the client's order decides, as nginx's default does
 				SSL_honor_cipher_order => 0,
 			) or next;
 		}
@@ -252,5 +212,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

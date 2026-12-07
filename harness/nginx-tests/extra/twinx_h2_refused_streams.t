@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -55,8 +47,6 @@ http {
 EOF
 
 $t->run();
-
-###############################################################################
 
 is(refused(1), 'RST_STREAM 7 x1 open', 'refused stream');
 is(refused(129), 'RST_STREAM 7 x129 open', '129 refused streams');
@@ -104,8 +94,6 @@ $s = held();
 send_refused($s, 1);
 end_held($s);
 is(all($s), 'RST_STREAM 7 x1 HEADERS 502 end open', 'open stream answered');
-
-###############################################################################
 
 sub held {
 	my $s = Test::Nginx::HTTP2->new();
@@ -208,5 +196,3 @@ sub status {
 
 	return 'nothing';
 }
-
-###############################################################################

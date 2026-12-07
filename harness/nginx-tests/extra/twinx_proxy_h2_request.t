@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -97,8 +89,6 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 my $h = get('/');
 is($h->{':authority'}, '127.0.0.1:' . port(8081), 'authority');
 is($h->{'host'}, undef, 'no host');
@@ -134,8 +124,6 @@ is(get('/transfer')->{'end'}, 1, 'set transfer-encoding, end of stream');
 
 is(get('/length', 'Content-Length: 2', '', 'ab')->{'content-length'}, 2,
 	'set content-length');
-
-###############################################################################
 
 sub get {
 	my ($uri, @headers) = @_;
@@ -173,7 +161,7 @@ sub http_daemon {
 		next if $pid;
 
 		$client->autoflush(1);
-		$client->sysread(my $buf, 24) == 24 or exit 0;	# preface
+		$client->sysread(my $buf, 24) == 24 or exit 0;
 
 		my $c = Test::Nginx::HTTP2->new(1, socket => $client,
 			pure => 1, preface => '');
@@ -202,5 +190,3 @@ sub http_daemon {
 		exit 0;
 	}
 }
-
-###############################################################################
