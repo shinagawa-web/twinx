@@ -73,7 +73,8 @@ $t->write_file('org.dat', pack('H*', '010000002000000002000000200000000300000020
 ###############################################################################
 
 # each: a name, a configuration, the verdict of -t, and for a refused case
-# the text nginx refuses it with; an "unknown" case is run in serving mode only
+# the text nginx refuses it with, for a "twinx refuses" case the text twinx
+# refuses it with; an "unknown" case is run in serving mode only
 
 my @cases = (
 	'absolute_redirect in Http',
@@ -1653,61 +1654,61 @@ my @cases = (
 		'accepted', '',
 	'image_filter in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { image_filter off; } } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter" directive is not supported by twinx: it needs libgd',
 	'image_filter_buffer in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% image_filter_buffer 1; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_buffer" directive is not supported by twinx: it needs libgd',
 	'image_filter_buffer in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; image_filter_buffer 1; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_buffer" directive is not supported by twinx: it needs libgd',
 	'image_filter_buffer in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { image_filter_buffer 1; } } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_buffer" directive is not supported by twinx: it needs libgd',
 	'image_filter_interlace in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% image_filter_interlace on; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_interlace" directive is not supported by twinx: it needs libgd',
 	'image_filter_interlace in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; image_filter_interlace on; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_interlace" directive is not supported by twinx: it needs libgd',
 	'image_filter_interlace in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { image_filter_interlace on; } } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_interlace" directive is not supported by twinx: it needs libgd',
 	'image_filter_jpeg_quality in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% image_filter_jpeg_quality 1; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_jpeg_quality" directive is not supported by twinx: it needs libgd',
 	'image_filter_jpeg_quality in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; image_filter_jpeg_quality 1; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_jpeg_quality" directive is not supported by twinx: it needs libgd',
 	'image_filter_jpeg_quality in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { image_filter_jpeg_quality 1; } } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_jpeg_quality" directive is not supported by twinx: it needs libgd',
 	'image_filter_sharpen in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% image_filter_sharpen 1; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_sharpen" directive is not supported by twinx: it needs libgd',
 	'image_filter_sharpen in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; image_filter_sharpen 1; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_sharpen" directive is not supported by twinx: it needs libgd',
 	'image_filter_sharpen in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { image_filter_sharpen 1; } } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_sharpen" directive is not supported by twinx: it needs libgd',
 	'image_filter_transparency in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% image_filter_transparency on; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_transparency" directive is not supported by twinx: it needs libgd',
 	'image_filter_transparency in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; image_filter_transparency on; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_transparency" directive is not supported by twinx: it needs libgd',
 	'image_filter_transparency in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { image_filter_transparency on; } } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_transparency" directive is not supported by twinx: it needs libgd',
 	'image_filter_webp_quality in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% image_filter_webp_quality 1; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_webp_quality" directive is not supported by twinx: it needs libgd',
 	'image_filter_webp_quality in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; image_filter_webp_quality 1; } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_webp_quality" directive is not supported by twinx: it needs libgd',
 	'image_filter_webp_quality in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_image_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { image_filter_webp_quality 1; } } }',
-		'accepted', '',
+		'twinx refuses', '"image_filter_webp_quality" directive is not supported by twinx: it needs libgd',
 	'imap_auth in Mail',
 		'events { } mail { imap_auth plain; server { listen 127.0.0.1:8025; protocol imap; auth_http 127.0.0.1:8081; } }',
 		'accepted', '',
@@ -4338,19 +4339,19 @@ my @cases = (
 		'accepted', '',
 	'ssl_ech_file in Http',
 		'events { } http { %%TEST_GLOBALS_HTTP%% ssl_ech_file 1; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"ssl_ech_file" directive is not supported by twinx: it needs ECH keys',
 	'ssl_ech_file in HttpServer',
 		'events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; ssl_ech_file 1; } }',
-		'accepted', '',
+		'twinx refuses', '"ssl_ech_file" directive is not supported by twinx: it needs ECH keys',
 	'ssl_ech_file in Stream',
 		'events { } stream { ssl_ech_file 1; server { listen 127.0.0.1:8090; return x; } }',
-		'accepted', '',
+		'twinx refuses', '"ssl_ech_file" directive is not supported by twinx: it needs ECH keys',
 	'ssl_ech_file in StreamServer',
 		'events { } stream { server { listen 127.0.0.1:8090; return x; ssl_ech_file 1; } }',
-		'accepted', '',
+		'twinx refuses', '"ssl_ech_file" directive is not supported by twinx: it needs ECH keys',
 	'ssl_engine in Main',
 		'ssl_engine dynamic; events { }',
-		'accepted', '',
+		'twinx refuses', '"ssl_engine" directive is not supported by twinx: it needs an OpenSSL ENGINE',
 	'ssl_handshake_timeout in Stream',
 		'events { } stream { ssl_handshake_timeout 1; server { listen 127.0.0.1:8090; return x; } }',
 		'accepted', '',
@@ -5481,52 +5482,52 @@ my @cases = (
 		'accepted', '',
 	'xml_entities in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% xml_entities entities.dtd; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"xml_entities" directive is not supported by twinx: it needs libxslt',
 	'xml_entities in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; xml_entities entities.dtd; } }',
-		'accepted', '',
+		'twinx refuses', '"xml_entities" directive is not supported by twinx: it needs libxslt',
 	'xml_entities in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { xml_entities entities.dtd; } } }',
-		'accepted', '',
+		'twinx refuses', '"xml_entities" directive is not supported by twinx: it needs libxslt',
 	'xslt_last_modified in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% xslt_last_modified on; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_last_modified" directive is not supported by twinx: it needs libxslt',
 	'xslt_last_modified in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; xslt_last_modified on; } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_last_modified" directive is not supported by twinx: it needs libxslt',
 	'xslt_last_modified in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { xslt_last_modified on; } } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_last_modified" directive is not supported by twinx: it needs libxslt',
 	'xslt_param in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% xslt_param 1 1; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_param" directive is not supported by twinx: it needs libxslt',
 	'xslt_param in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; xslt_param 1 1; } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_param" directive is not supported by twinx: it needs libxslt',
 	'xslt_param in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { xslt_param 1 1; } } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_param" directive is not supported by twinx: it needs libxslt',
 	'xslt_string_param in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% xslt_string_param 1 1; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_string_param" directive is not supported by twinx: it needs libxslt',
 	'xslt_string_param in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; xslt_string_param 1 1; } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_string_param" directive is not supported by twinx: it needs libxslt',
 	'xslt_string_param in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { xslt_string_param 1 1; } } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_string_param" directive is not supported by twinx: it needs libxslt',
 	'xslt_stylesheet in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { xslt_stylesheet test.xslt; } } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_stylesheet" directive is not supported by twinx: it needs libxslt',
 	'xslt_types in Http',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% xslt_types 1; server { listen 127.0.0.1:8080; } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_types" directive is not supported by twinx: it needs libxslt',
 	'xslt_types in HttpServer',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; xslt_types 1; } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_types" directive is not supported by twinx: it needs libxslt',
 	'xslt_types in HttpLocation',
 		'load_module /usr/lib/nginx/modules/ngx_http_xslt_filter_module.so; events { } http { %%TEST_GLOBALS_HTTP%% server { listen 127.0.0.1:8080; location / { xslt_types 1; } } }',
-		'accepted', '',
+		'twinx refuses', '"xslt_types" directive is not supported by twinx: it needs libxslt',
 	'zone in HttpUpstream',
 		'events { } http { %%TEST_GLOBALS_HTTP%% upstream u { server 127.0.0.1:8081; zone z 64k; } server { listen 127.0.0.1:8080; } }',
 		'accepted', '',
@@ -10815,12 +10816,26 @@ my @cases = (
 # twinx is measured with "twinx check", not -t, but in serving mode; when it
 # fails a case, the first line of what it wrote is noted under the case. On
 # nginx a refused case must also be refused for its reason: the text it names
-# is in what -t wrote.
+# is in what -t wrote. A "twinx refuses" case is one nginx accepts, with its
+# module loaded, and twinx refuses on purpose, as it carries no such module:
+# nginx must accept it, and twinx must say why it refuses it, the text the case
+# names, as a note of twinx check or as the error of twinx -t.
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 my ($said, $wrote);
 my (%passed, %total, %went);
 
 while (my ($name, $conf, $verdict, $text) = splice @cases, 0, 4) {
+	if ($verdict eq 'twinx refuses') {
+		$total{$verdict}++;
+		my $got = check($t, $conf, '');
+		$got = 'refused by twinx' if $twinx && index($wrote, $text) >= 0;
+		if (is($got, $twinx ? 'refused by twinx' : 'accepted', $name)) {
+			$passed{$verdict}++;
+		} else {
+			note(($twinx ? "twinx: " : "nginx: ") . ($said // "read to the end"));
+		}
+		next;
+	}
 	if ($serving) {
 		next if $verdict eq 'refused';
 		$total{$verdict}++;
@@ -10859,6 +10874,8 @@ if ($serving) {
 			. ($total{$verdict} // 0));
 	}
 }
+diag("twinx refuses: " . ($passed{'twinx refuses'} // 0) . " of "
+	. ($total{'twinx refuses'} // 0));
 
 # Test::Nginx's own checks at exit (no alerts) read the log of a server it
 # started: on twinx, start it once, on a plain configuration since the last
@@ -10890,7 +10907,8 @@ END
 ###############################################################################
 
 # whether -t, or for twinx "twinx check" but in serving mode, accepts a
-# configuration, with what it wrote in $wrote:
+# configuration, with what it wrote in $wrote, to stderr and then stdout,
+# where twinx check writes its notes:
 # "accepted" or "refused"; on nginx, "refused for another reason" when what
 # -t wrote lacks the text expected
 
@@ -10914,7 +10932,7 @@ sub check {
 	die "Unable to fork(): $!\n" unless defined $pid;
 
 	if ($pid == 0) {
-		open STDOUT, '>', '/dev/null';
+		open STDOUT, '>', "$d/check.out";
 		open STDERR, '>', "$d/check.err";
 		chdir $d;
 		exec($Test::Nginx::NGINX, 'check', "$d/nginx.conf") if $twinx && !$serving;
@@ -10927,7 +10945,7 @@ sub check {
 		if (waitpid($pid, WNOHANG) == $pid) {
 			my $status = $?;
 			my $err = $t->read_file('check.err');
-			$wrote = $err;
+			$wrote = $err . $t->read_file('check.out');
 			if ($status != 0) {
 				($said) = split /\n/, $err;
 				$said //= 'exit status ' . ($status >> 8);

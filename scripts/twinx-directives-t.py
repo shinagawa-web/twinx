@@ -11,6 +11,12 @@ reason: NOT_ALLOWED or ARG_COUNT. The verdicts come from the table, which
 scripts/nginx-directives.py generates from nginx's source. The test ends with
 "accepted: N of M" and "refused: N of M".
 
+An accepted case of a directive in LACKS of src/conf.rs, one twinx refuses on
+purpose as it lacks what the directive needs (libgd for image_filter, libxslt
+for xslt), is a "twinx refuses" case instead: nginx must accept it, and twinx
+must name its reason, "directive is not supported by twinx: it needs ...". The
+test also ends with "twinx refuses: N of M".
+
 With TWINX_DIRECTIVES_SERVING=1 in its environment, the test runs in serving
 mode instead: twinx is measured with "twinx -t", as serving reads a
 configuration, on the accepted cases and on UNKNOWN, directives nginx does not
@@ -34,6 +40,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 TABLE = REPO / "src" / "nginx_directives.rs"
+CONF = REPO / "src" / "conf.rs"
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_directives.t"
 
 # Sample arguments valid where the directive is allowed: (arguments, block body).
@@ -500,6 +507,21 @@ def geoip_files():
     return {"country.dat": country, "city.dat": city, "org.dat": org}
 
 
+def lacks():
+    """(name or prefix ending in *, what twinx lacks) of LACKS in src/conf.rs."""
+    text = re.search(r"^const LACKS: [^=]+= &\[\n(.*?)^\];", CONF.read_text(), re.M | re.S).group(1)
+    return [(n, needs) for names, needs in re.findall(r'\(&\[([^\]]*)\], "([^"]+)"\)', text)
+            for n in re.findall(r'"([^"]+)"', names)]
+
+
+def twinx_refusal(name, lacked):
+    """twinx's text for a directive it refuses on purpose, or None."""
+    for n, needs in lacked:
+        if name == n or (n.endswith("*") and name.startswith(n[:-1])):
+            return f'"{name}" directive is not supported by twinx: it needs {needs}'
+    return None
+
+
 def directive(name, args, body):
     text = " ".join([name] + args)
     return f"{text} {body}" if body is not None else f"{text};"
@@ -595,7 +617,8 @@ my $t = Test::Nginx->new()->has(qw/http proxy rewrite gzip upstream_keepalive/)
 ###############################################################################
 
 # each: a name, a configuration, the verdict of -t, and for a refused case
-# the text nginx refuses it with; an "unknown" case is run in serving mode only
+# the text nginx refuses it with, for a "twinx refuses" case the text twinx
+# refuses it with; an "unknown" case is run in serving mode only
 
 my @cases = (
 """
@@ -605,12 +628,26 @@ TAIL = """);
 # twinx is measured with "twinx check", not -t, but in serving mode; when it
 # fails a case, the first line of what it wrote is noted under the case. On
 # nginx a refused case must also be refused for its reason: the text it names
-# is in what -t wrote.
+# is in what -t wrote. A "twinx refuses" case is one nginx accepts, with its
+# module loaded, and twinx refuses on purpose, as it carries no such module:
+# nginx must accept it, and twinx must say why it refuses it, the text the case
+# names, as a note of twinx check or as the error of twinx -t.
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 my ($said, $wrote);
 my (%%passed, %%total, %%went);
 
 while (my ($name, $conf, $verdict, $text) = splice @cases, 0, 4) {
+	if ($verdict eq 'twinx refuses') {
+		$total{$verdict}++;
+		my $got = check($t, $conf, '');
+		$got = 'refused by twinx' if $twinx && index($wrote, $text) >= 0;
+		if (is($got, $twinx ? 'refused by twinx' : 'accepted', $name)) {
+			$passed{$verdict}++;
+		} else {
+			note(($twinx ? "twinx: " : "nginx: ") . ($said // "read to the end"));
+		}
+		next;
+	}
 	if ($serving) {
 		next if $verdict eq 'refused';
 		$total{$verdict}++;
@@ -649,6 +686,8 @@ if ($serving) {
 			. ($total{$verdict} // 0));
 	}
 }
+diag("twinx refuses: " . ($passed{'twinx refuses'} // 0) . " of "
+	. ($total{'twinx refuses'} // 0));
 
 # Test::Nginx's own checks at exit (no alerts) read the log of a server it
 # started: on twinx, start it once, on a plain configuration since the last
@@ -680,7 +719,8 @@ END
 ###############################################################################
 
 # whether -t, or for twinx "twinx check" but in serving mode, accepts a
-# configuration, with what it wrote in $wrote:
+# configuration, with what it wrote in $wrote, to stderr and then stdout,
+# where twinx check writes its notes:
 # "accepted" or "refused"; on nginx, "refused for another reason" when what
 # -t wrote lacks the text expected
 
@@ -704,7 +744,7 @@ sub check {
 	die "Unable to fork(): $!\\n" unless defined $pid;
 
 	if ($pid == 0) {
-		open STDOUT, '>', '/dev/null';
+		open STDOUT, '>', "$d/check.out";
 		open STDERR, '>', "$d/check.err";
 		chdir $d;
 		exec($Test::Nginx::NGINX, 'check', "$d/nginx.conf") if $twinx && !$serving;
@@ -717,7 +757,7 @@ sub check {
 		if (waitpid($pid, WNOHANG) == $pid) {
 			my $status = $?;
 			my $err = $t->read_file('check.err');
-			$wrote = $err;
+			$wrote = $err . $t->read_file('check.out');
 			if ($status != 0) {
 				($said) = split /\\n/, $err;
 				$said //= 'exit status ' . ($status >> 8);
@@ -769,7 +809,7 @@ def wrap(context, text, name, module):
     return conf
 
 
-def accepted(name, entries):
+def accepted(name, entries, lacked):
     """(description, configuration, "accepted") in each context the table allows,
     and (context, reason) of those left out."""
     out, left, samples = [], [], {}
@@ -800,16 +840,19 @@ def accepted(name, entries):
                 args = default_args(kind, counts)
                 body = "{ }" if block else None
             text = directive(name, args, body)
-            out.append((f"{name} in {context}", wrap(context, text, name, module), "accepted", ""))
+            refusal = twinx_refusal(name, lacked)
+            out.append((f"{name} in {context}", wrap(context, text, name, module),
+                        "twinx refuses" if refusal else "accepted", refusal or ""))
             samples[context] = (module, kind, counts, args, body)
     return out, left, samples
 
 
 def main():
     entries = table()
+    lacked = lacks()
     accepted_cases, left, refused_cases = [], [], []
     for name in sorted(entries):
-        c, l, samples = accepted(name, entries[name])
+        c, l, samples = accepted(name, entries[name], lacked)
         accepted_cases += c
         left += [(name, ctx, why) for ctx, why in l]
         refused_cases += cases(name, entries[name], samples)
@@ -826,7 +869,8 @@ def main():
     reasons = {}
     for _, _, why in left:
         reasons[why] = reasons.get(why, 0) + 1
-    print(f"{OUT.relative_to(REPO)}: {len(accepted_cases)} accepted cases,"
+    known = sum(1 for c in accepted_cases if c[2] == "twinx refuses")
+    print(f"{OUT.relative_to(REPO)}: {len(accepted_cases) - known} accepted cases, {known} twinx refuses cases,"
           f" {len(refused_cases)} refused cases, {len(unknown_cases)} unknown cases; {len(left)} (directive, context) left out:",
           file=sys.stderr)
     for why, n in sorted(reasons.items(), key=lambda x: -x[1]):
