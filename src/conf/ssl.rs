@@ -181,3 +181,66 @@ pub(super) fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
     }
     Ok(())
 }
+
+impl Builder<'_> {
+    /// Reads the ssl directives, of servers and of proxied connections (proxy_ssl_*, grpc_ssl_*, uwsgi_ssl_*) of an http level; false when `d` is not one of them.
+    pub(super) fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+        let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
+        let at = |e: String| format!("{e} in {}", d.at);
+        let invalid = || at(format!("\"{}\" directive invalid value", d.name));
+        match d.name.as_str() {
+            "ssl_certificate" | "ssl_certificate_key" => {
+                let key = d.name == "ssl_certificate_key";
+                certs[usize::from(key)].get_or_insert_default().push(if key && d.args[0].starts_with("store:") { PathBuf::from(&d.args[0]) } else { self.path(&d.args[0]) });
+            }
+            "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
+            "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),
+            // Of the protocols, twinx's TLS (rustls) has only TLS 1.2 and 1.3. The others are
+            // only checked: the reference nginx (OpenSSL 3.5 at its default security level)
+            // refuses TLS 1.0 and 1.1 even when they are listed, with a protocol_version
+            // alert where twinx closes the connection, and has no SSLv2 or SSLv3; neither
+            // makes a session with them (twinx_conf_refused.t).
+            "ssl_protocols" => level.ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
+            "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
+            "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
+            "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
+            "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
+            "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.builtin, level.ssl_sessions.zone) = self.session_cache(d)?,
+            "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
+            "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
+            "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
+            "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
+            "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
+            "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
+            "ssl_ocsp_responder" | "ssl_stapling_responder" => {
+                // nginx reads the URL of "ssl_ocsp_responder" only for a server that does TLS with "ssl_ocsp" on.
+                let url = Some(d.args[0].clone());
+                if d.name == "ssl_ocsp_responder" { level.ssl_ocsp_responder = url } else { level.ssl_stapling_responder = url }
+            }
+            "ssl_stapling" => level.ssl_stapling = flag(d).map_err(at)?,
+            "ssl_stapling_verify" => level.ssl_stapling_verify = flag(d).map_err(at)?,
+            "ssl_stapling_file" => level.ssl_stapling_file = Some(self.path(&d.args[0])),
+            "ssl_ocsp_cache" => level.ssl_ocsp_cache = ocsp_cache(&d.args[0]).map_err(at)?,
+            "ssl_trusted_certificate" => level.ssl_trusted_certificate = Some(self.path(&d.args[0])),
+            // Only checked: rustls has no DHE suites, so nginx's DH parameters are never used
+            // with the ECDHE clients both answer; the file must still be there, as nginx reads it.
+            "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
+            "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
+            "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
+            "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
+            "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
+            "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
+            "ssl_certificate_cache" => level.ssl_certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
+            n if ssl_to(n).is_some() => {
+                let (module, rest) = ssl_to(n).unwrap_or_default();
+                if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }
+                let to = match module { 0 => &mut level.proxy_ssl, 1 => &mut level.grpc_ssl, _ => &mut level.uwsgi_ssl };
+                // As ssl_protocols: each one at a level adds to the earlier ones.
+                if rest == "protocols" { to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; } else { self.ssl_to(d, rest, to).map_err(at)?; }
+                own_tls[module] = true;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
