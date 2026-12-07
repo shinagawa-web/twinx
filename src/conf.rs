@@ -1179,6 +1179,7 @@ pub struct Level {
     pub http2_max_concurrent_streams: usize,
     pub http3_stream_buffer_size: u64,
     pub quic_retry: bool,
+    pub quic_gso: bool,
     pub http3: bool,
     pub http3_hq: bool,
     pub http3_max_concurrent_streams: u64,
@@ -2191,7 +2192,7 @@ impl Builder<'_> {
                 // nginx reads the CRL only for a server that verifies clients.
                 let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone(), tls13: None };
                 if let Some((list, at)) = &l.ciphers {
-                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    crate::tls::server_ciphers(list, l.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
                 let extra = server_conf_commands("ssl_conf_command", &l.conf_commands, &mut options)?;
@@ -2417,7 +2418,7 @@ impl Builder<'_> {
                 let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
                 let trust: Vec<&Path> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
                 if let Some((list, at)) = &server.ciphers {
-                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    crate::tls::server_ciphers(list, server.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
                 let extra = server_conf_commands("ssl_conf_command", &server.conf_commands, &mut options)?;
@@ -3186,7 +3187,7 @@ impl Builder<'_> {
         // nginx reads the list only for a server that does TLS; what twinx does not carry out is
         // refused there, or only noted when checking.
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
-            match crate::tls::ciphers(list) {
+            match crate::tls::server_ciphers(list, l.ssl_protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") && crate::config::analyzing() => crate::config::note(at, e),
                 Err(e) if e.ends_with("is not implemented by twinx") => return Err(format!("{e} in {at}")),
                 _ => {}
@@ -3440,8 +3441,7 @@ impl Builder<'_> {
                 "http3_hq" => level.http3_hq = flag(d).map_err(at)?,
                 "http3_max_concurrent_streams" => level.http3_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "quic_active_connection_id_limit" => level.quic_active_connection_id_limit = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                // Only checked: segmentation offload changes how datagrams are sent, not what a client gets.
-                "quic_gso" => { flag(d).map_err(at)?; }
+                "quic_gso" => level.quic_gso = flag(d).map_err(at)?,
                 "quic_host_key" => {
                     let path = self.path(&d.args[0]);
                     let key = std::fs::read(&path).map_err(|e| at(crate::spool::failed("open()", &path, &e)))?;
@@ -7453,6 +7453,19 @@ mod tests {
     }
 
     #[test]
+    fn ssl_ciphers_of_only_dhe_suites_are_refused_without_tls13() {
+        // rustls has no DHE suite: with TLS 1.3 off nothing is left, so the list is refused; with
+        // it on, as nginx always offers the TLS 1.3 suites, twinx offers those alone.
+        let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
+        let refused = |at: &str| format!("\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx in t.conf:{at}");
+        assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nserver {{ {tls}\nssl_ciphers DHE-RSA-AES128-GCM-SHA256; }} }}")).unwrap_err(), refused("3"));
+        assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nssl_ciphers kDHE;\nserver {{ {tls} }} }}")).unwrap_err(), refused("2"));
+        for text in [format!("http {{ ssl_ciphers DHE; server {{ {tls} }} }}"), format!("http {{ ssl_protocols TLSv1.2 TLSv1.3; ssl_ciphers DHE-RSA-AES128-GCM-SHA256; server {{ {tls} }} }}"), "http { ssl_protocols TLSv1.2; ssl_ciphers DHE; server { listen 127.0.0.1:8080; } }".to_string()] {
+            assert!(build_text(&text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
     fn ssl_session_ticket_keys_with_early_data_are_refused() {
         let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
         let refused = |at: &str| format!("\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx in t.conf:{at}");
@@ -8810,11 +8823,15 @@ mod tests {
         assert_eq!(options(&c.servers[0].level), (false, true, 10, 5));
         assert_eq!(options(&c.servers[1].level), (true, false, 1, 3));
         assert_eq!(options(&build_text("http { server { } }").unwrap().servers[0].level), (true, false, 128, 2));
+        let gso = build_text("http { quic_gso on; server { } server { quic_gso off; } }").unwrap();
+        assert_eq!((gso.servers[0].level.quic_gso, gso.servers[1].level.quic_gso), (true, false));
+        assert!(!build_text("http { server { } }").unwrap().servers[0].level.quic_gso);
         for (conf, err) in [
             ("http3 yes;", "invalid value \"yes\" in \"http3\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("http3_max_concurrent_streams x;", "invalid number in t.conf:1"),
             ("quic_active_connection_id_limit x;", "invalid number in t.conf:1"),
             ("quic_gso on; quic_gso on;", "\"quic_gso\" directive is duplicate in t.conf:1"),
+            ("quic_gso yes;", "invalid value \"yes\" in \"quic_gso\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("server { location / { http3_hq on; } }", "\"http3_hq\" directive is not allowed here in t.conf:1"),
         ] {
             assert_eq!(build_text(&format!("http {{ {conf} }}")).unwrap_err(), err, "{conf}");
