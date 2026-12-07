@@ -56,7 +56,15 @@ use rewrite::{condition, rewrite};
 mod access;
 use access::{access_net, real_ip_from};
 mod http;
-use http::{add_header, expires};
+mod gzip;
+mod http2;
+mod quic;
+mod ssi;
+mod filter;
+mod charset;
+mod dav;
+mod mirror;
+mod media;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
@@ -2038,6 +2046,12 @@ struct Pending<'d> {
     real_from: Option<Vec<crate::geo::Net>>,
     access: Option<Vec<(Option<crate::geo::Net>, bool)>>,
     secure_link: [Option<&'d Directive>; 3],
+    headers: Option<Vec<(String, Template, bool, Written)>>,
+    trailers: Option<Vec<(String, Template, bool, Written)>>,
+    mirrors: Option<Vec<String>>,
+    browser: Option<crate::browser::Browser>,
+    subs: Option<Vec<(Template, Template)>>,
+    disables: Option<Vec<regex::Regex>>,
 }
 
 impl Builder<'_> {
@@ -3197,11 +3211,6 @@ impl Builder<'_> {
 
     fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
         if crate::config::analyzing() { level.take_skipped(block) }
-        let (mut headers, mut trailers): (Option<Vec<(String, Template, bool, Written)>>, Option<Vec<_>>) = (None, None);
-        let mut mirrors: Option<Vec<String>> = None;
-        let mut browser: Option<crate::browser::Browser> = None;
-        let mut subs: Option<Vec<(Template, Template)>> = None;
-        let mut disables: Option<Vec<regex::Regex>> = None;
         let mut limit = None;
         let mut p = Pending::default();
         for (i, d) in block.iter().enumerate() {
@@ -3213,281 +3222,18 @@ impl Builder<'_> {
                 if let Some(file) = file.filter(|f| !f.contains('$')) { crate::config::note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| format!("{e} in {}", d.at);
-            let invalid = || at(format!("\"{}\" directive invalid value", d.name));
-            if self.ssl_directive(block, i, d, ctx, level, &mut p)? || self.proxy_directive(block, i, d, ctx, level, &mut p)? || self.backends_directive(block, i, d, ctx, level, &mut p)? || self.cache_directive(block, i, d, ctx, level, &mut p)? || self.rewrite_directive(block, i, d, ctx, level, &mut p)? || self.location_directive(block, i, d, ctx, level, &mut p)? || self.access_directive(block, i, d, ctx, level, &mut p)? || self.log_directive(block, i, d, ctx, level, &mut p)? { continue; }
+            if self.ssl_directive(block, i, d, ctx, level, &mut p)? || self.proxy_directive(block, i, d, ctx, level, &mut p)? || self.backends_directive(block, i, d, ctx, level, &mut p)? || self.cache_directive(block, i, d, ctx, level, &mut p)? || self.rewrite_directive(block, i, d, ctx, level, &mut p)? || self.location_directive(block, i, d, ctx, level, &mut p)? || self.access_directive(block, i, d, ctx, level, &mut p)? || self.log_directive(block, i, d, ctx, level, &mut p)? || self.gzip_directive(block, i, d, ctx, level, &mut p)? || self.http2_directive(block, i, d, ctx, level, &mut p)? || self.quic_directive(block, i, d, ctx, level, &mut p)? || self.ssi_directive(block, i, d, ctx, level, &mut p)? || self.filter_directive(block, i, d, ctx, level, &mut p)? || self.charset_directive(block, i, d, ctx, level, &mut p)? || self.dav_directive(block, i, d, ctx, level, &mut p)? || self.mirror_directive(block, i, d, ctx, level, &mut p)? || self.media_directive(block, i, d, ctx, level, &mut p)? || self.http_directive(block, i, d, ctx, level, &mut p)? { continue; }
             match d.name.as_str() {
-                "absolute_redirect" => level.absolute_redirect = flag(d).map_err(at)?,
-                "server_tokens" => level.server_tokens = d.args[0] == "build" || flag(d).map_err(|_| at(format!("invalid value \"{}\" in \"server_tokens\" directive, it must be \"on\", \"off\" or \"build\"", d.args[0])))?,
-                "lingering_close" => level.lingering_close = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"lingering_close\" directive, it must be \"off\", \"on\" or \"always\"", d.args[0])))?.1,
-                "lingering_time" => level.lingering_time = millis(&d.args[0]).map_err(at)?,
-                "lingering_timeout" => level.lingering_timeout = millis(&d.args[0]).map_err(at)?,
-                "keepalive_min_timeout" => level.keepalive_min_timeout = millis(&d.args[0]).map_err(at)?,
-                "msie_padding" => level.msie_padding = flag(d).map_err(at)?,
-                "server_name_in_redirect" => level.server_name_in_redirect = flag(d).map_err(at)?,
-                "port_in_redirect" => level.port_in_redirect = flag(d).map_err(at)?,
-                "add_header" => headers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
-                "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
-                "add_header_inherit" | "add_trailer_inherit" => {
-                    const VALUES: [(&str, Inherit); 3] = [("on", Inherit::On), ("off", Inherit::Off), ("merge", Inherit::Merge)];
-                    let value = VALUES.iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"{}\" directive, it must be \"on\", \"off\" or \"merge\"", d.args[0], d.name)))?.1;
-                    level.add_inherit[usize::from(d.name == "add_trailer_inherit")] = value;
-                }
                 "limit_except" => {
                     const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "OPTIONS", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "PATCH"];
                     if let Some(m) = d.args.iter().find(|m| !METHODS.contains(&m.as_str())) { return Err(at(format!("invalid method \"{m}\""))); }
                     let get = d.args.iter().any(|m| m == "GET").then(|| "HEAD".to_string());
                     limit = Some((d.args.iter().cloned().chain(get).collect::<Vec<_>>(), d));
                 }
-                "quic_retry" => level.quic_retry = flag(d).map_err(at)?,
-                "http3" => level.http3 = flag(d).map_err(at)?,
-                "http3_hq" => level.http3_hq = flag(d).map_err(at)?,
-                "http3_max_concurrent_streams" => level.http3_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "quic_active_connection_id_limit" => level.quic_active_connection_id_limit = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "quic_gso" => level.quic_gso = flag(d).map_err(at)?,
-                "quic_host_key" => {
-                    let path = self.path(&d.args[0]);
-                    let key = std::fs::read(&path).map_err(|e| at(crate::spool::failed("open()", &path, &e)))?;
-                    if key.is_empty() { return Err(at(format!("\"{}\" zero key size", path.display()))) }
-                    level.quic_host_key = Some(key.into());
-                }
-                "http2" => level.http2 = flag(d).map_err(at)?,
-                "client_max_body_size" => level.max_body = Some(offset(&d.args[0]).map_err(at)?).filter(|&n| n > 0).unwrap_or(u64::MAX),
-                // connection_pool_size is only checked: it sizes nginx's memory pool of a
-                // connection, which twinx has none of. The number of large_client_header_buffers
-                // as ngx_atoi reads it: digits only, no sign.
-                "large_client_header_buffers" | "connection_pool_size" | "client_header_buffer_size" => {
-                    let number = d.args.len() == 1 || atoi(&d.args[0]) && d.args[0].parse::<u64>().is_ok_and(|n| n > 0);
-                    let bytes = size(d.args.last().unwrap()).ok().filter(|_| number);
-                    let bytes = bytes.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
-                    let bytes = pool_size(&d.name, bytes).map_err(at)? as usize;
-                    match d.name.as_str() {
-                        "large_client_header_buffers" => level.large_header_buffers = (d.args[0].parse().unwrap_or(0), bytes),
-                        "client_header_buffer_size" => level.header_buffer = bytes,
-                        _ => {}
-                    }
-                }
-                "max_headers" => level.max_headers = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "ignore_invalid_headers" => level.ignore_invalid_headers = flag(d).map_err(at)?,
-                "underscores_in_headers" => level.underscores_in_headers = flag(d).map_err(at)?,
-                "merge_slashes" => level.merge_slashes = flag(d).map_err(at)?,
-                "chunked_transfer_encoding" => level.chunked = flag(d).map_err(at)?,
-                "client_body_buffer_size" => level.body_buffer = size(&d.args[0]).map_err(at)?,
-                "max_ranges" => level.max_ranges = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
-                "proxy_ignore_headers" | "fastcgi_ignore_headers" | "grpc_ignore_headers" | "scgi_ignore_headers" | "uwsgi_ignore_headers" => {
-                    const VALUES: &[&str] = &["x-accel-redirect", "x-accel-expires", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset", "expires", "cache-control", "set-cookie", "vary"];
-                    let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| (a, &v.at)));
-                    *match d.name.as_str() { "proxy_ignore_headers" => &mut level.proxy_ignore_headers, "fastcgi_ignore_headers" => &mut level.fastcgi_ignore_headers, "scgi_ignore_headers" => &mut level.scgi_ignore_headers, "uwsgi_ignore_headers" => &mut level.uwsgi_ignore_headers, _ => &mut level.grpc_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
-                }
-                "fastcgi_send_lowat" | "proxy_send_lowat" => {
-                    size(&d.args[0]).map_err(|_| invalid())?;
-                    self.obsolete.push(format!("\"{}\" is not supported, ignored in {}", d.name, d.at));
-                }
-                "client_body_in_file_only" => {
-                    let value = ["off", "on", "clean"].iter().position(|v| v.eq_ignore_ascii_case(&d.args[0])).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))?;
-                    (level.body_in_file_only, level.body_clean) = (value > 0, value == 2);
-                }
-                "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
-                "resolver_timeout" => level.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
-                "send_timeout" => level.send_timeout = seconds(&d.args[0]).map_err(at)?,
-                "disable_symlinks" => {
-                    const VALUES: [(&str, u8); 3] = [("off", crate::symlinks::OFF), ("on", crate::symlinks::ON), ("if_not_owner", crate::symlinks::IF_NOT_OWNER)];
-                    let mut set = (None, None);
-                    for a in &d.args {
-                        match (a.strip_prefix("from="), VALUES.iter().find(|v| v.0 == a)) {
-                            (Some(f), _) if set.1.is_none() => set.1 = Some(Template::parse(f).map_err(at)?),
-                            (None, Some(v)) if set.0.is_none() => set.0 = Some(v.1),
-                            _ => return Err(at(format!("invalid parameter \"{a}\""))),
-                        }
-                    }
-                    let Some(mode) = set.0 else { return Err(at("\"off\", \"on\" or \"if_not_owner\" parameter expected".into())) };
-                    if mode == crate::symlinks::OFF && set.1.is_some() { return Err(at("\"from=\" cannot be used with \"off\" parameter".into())) }
-                    level.disable_symlinks = (mode, set.1);
-                }
-                "gzip_static" => level.gzip_static = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"gzip_static\" directive, it must be \"on\", \"off\" or \"always\"", d.args[0])))?.1,
-                "gunzip" => level.gunzip = flag(d).map_err(at)?,
-                "gzip" => level.gzip = flag(d).map_err(at)?,
-                "keepalive_requests" => level.keepalive_requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "keepalive_timeout" | "keepalive_time" => {
-                    let secs = d.args.iter().map(|a| crate::expires::parse_time(a).filter(|s| *s >= 0)).collect::<Option<Vec<_>>>();
-                    let secs = secs.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
-                    let time = Duration::from_secs(secs[0] as u64);
-                    if d.name == "keepalive_time" { level.keepalive_time = time } else { level.keepalive_timeout = time }
-                    if let Some(&header) = secs.get(1) { level.keepalive_header = Some(header as u64); }
-                }
-                "keepalive_disable" => {
-                    let unknown = d.args.iter().find(|a| !["none", "msie6", "safari"].contains(&a.as_str()));
-                    if let Some(a) = unknown { return Err(at(format!("invalid value \"{a}\""))); }
-                    (level.keepalive_disable_msie6, level.keepalive_disable_safari) = (d.args.iter().any(|a| a == "msie6"), d.args.iter().any(|a| a == "safari"));
-                }
-                "gzip_types" => level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
-                "gzip_vary" => level.gzip_vary = flag(d).map_err(at)?,
-                "etag" => level.etag = flag(d).map_err(at)?,
-                "gzip_proxied" => level.gzip_proxied = d.args.iter().try_fold(0, |mask, a| {
-                    GZIP_PROXIED.iter().find(|m| m.0 == a).map(|m| mask | m.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
-                })?,
-                // nginx keeps the regexes of the block's own gzip_disable, or else the parent's,
-                // and "msie6" once set in the block or a parent.
-                "gzip_disable" => {
-                    let regexes = disables.get_or_insert_default();
-                    for a in &d.args {
-                        if a == "msie6" { level.gzip_disable_msie6 = true; continue; }
-                        regexes.push(regex::Regex::new(&format!("(?i){}", pcre(a))).map_err(|e| at(format!("pcre2_compile() failed: {e} in \"{a}\"")))?);
-                    }
-                }
-                "gzip_min_length" => level.gzip_min_length = size(&d.args[0]).map_err(at)?,
-                "gzip_comp_level" => {
-                    let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
-                    level.gzip_comp_level = n.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| at("value must be between 1 and 9".into()))?;
-                }
-                // Only checked: twinx compresses in buffers of its own, and the body is the same.
-                "gzip_window" | "gzip_hash" => {
-                    let n = size(&d.args[0]).map_err(|_| invalid())?;
-                    let (top, sizes) = if d.name == "gzip_window" { (15, "512, 1k, 2k, 4k, 8k, 16k, or 32k") } else { (17, "512, 1k, 2k, 4k, 8k, 16k, 32k, 64k, or 128k") };
-                    let bits = (9..=top).find(|b| n == 1 << b).ok_or_else(|| at(format!("\"{}\" directive must be {sizes}", d.name)))? as u8;
-                    if d.name == "gzip_window" { level.gzip_window = bits } else { level.gzip_hash = bits - 8 }
-                }
-                "postpone_gzipping" => level.postpone_gzipping = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                // gunzip_buffers is only checked: the number and size of the buffers nginx
-                // decompresses into; twinx's stream makes the same bytes whatever they are, and
-                // only how the body is cut into chunks may differ.
-                "gzip_buffers" | "gunzip_buffers" => {
-                    let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0);
-                    let (Some(n), Ok(s)) = (n, size(&d.args[1])) else { return Err(invalid()) };
-                    if s == 0 { return Err(invalid()) }
-                    if d.name == "gzip_buffers" { level.gzip_buffers = (n.min(usize::MAX as u64) as usize, s as usize); }
-                }
-                "gzip_no_buffer" => level.gzip_no_buffer = flag(d).map_err(at)?,
-                // A connection closed for a timeout or `return 444` is reset, not closed with a FIN.
-                "reset_timedout_connection" => level.reset_timedout_connection = flag(d).map_err(at)?,
-                // Only checked: they tune how nginx reads or writes files, not what a client gets.
-                // open_file_cache_events needs kqueue's vnode events, which Linux has not, so
-                // nginx itself never uses it there.
-                "aio_write" | "open_file_cache_events" => { flag(d).map_err(at)?; }
-                // Only checked: nginx reads a body into one buffer to spare a copy; $request_body
-                // and what is passed upstream are the same without it.
-                "client_body_in_single_buffer" => { flag(d).map_err(at)?; }
-                "directio" if d.args[0] == "off" => level.directio = None,
-                "directio" => level.directio = Some(offset(&d.args[0]).map_err(|_| invalid())?),
-                "directio_alignment" => level.directio_alignment = offset(&d.args[0]).map_err(|_| invalid())?,
-                // request_pool_size is only checked: it sizes nginx's memory pool of a request,
-                // which twinx has none of.
-                "read_ahead" | "request_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
-                "send_lowat" => {
-                    size(&d.args[0]).map_err(|_| invalid())?;
-                    self.obsolete.push(format!("\"send_lowat\" is not supported, ignored in {}", d.at));
-                }
-                // Obsolete: nginx only warns, whatever the value.
-                "http2_max_field_size" | "http2_max_header_size" | "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" => {
-                    let instead = match d.name.as_str() { "http2_max_requests" => "keepalive_requests", "http2_idle_timeout" => "keepalive_timeout", "http2_recv_timeout" => "client_header_timeout", _ => "large_client_header_buffers" };
-                    self.obsolete.push(format!("the \"{}\" directive is obsolete, use the \"{instead}\" directive instead in {}", d.name, d.at));
-                }
-                "http2_push" | "http2_push_preload" | "http2_max_concurrent_pushes" => self.obsolete.push(format!("the \"{}\" directive is obsolete, ignored in {}", d.name, d.at)),
-                // Only checked: they size nginx's own memory (the pool of an HTTP/2 connection,
-                // each worker's read buffer, the table that finds a stream by its id), not what a
-                // client gets; twinx's HTTP/2 library keeps its own.
-                "http2_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
-                "http2_recv_buffer_size" => if size(&d.args[0]).map_err(|_| invalid())? <= 16 { return Err(at(format!("\"{}\" directive value is too small", d.name))) },
-                "http2_streams_index_size" => {
-                    let n: u64 = d.args[0].parse().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
-                    if !n.is_power_of_two() { return Err(at(format!("\"{}\" directive must be a power of two", d.name))) }
-                }
-                // nginx compiles a pool name with variables as a complex value and looks the pool
-                // up at run time, so only the variables are checked at load.
-                "aio" => match d.args[0].as_str() {
-                    "on" | "off" | "threads" | "threads=default" => {}
-                    a if a.starts_with("threads=") && a[8..].contains('$') => { Template::parse(&a[8..]).map_err(at)?; }
-                    a if a.starts_with("threads=") && self.thread_pools.iter().any(|p| *p == a[8..]) => {}
-                    a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
-                    _ => return Err(invalid()),
-                },
-                "sendfile" => level.sendfile = flag(d).map_err(at)?,
-                "sendfile_max_chunk" => level.sendfile_max_chunk = size(&d.args[0]).map_err(|_| invalid())?,
-                "tcp_nopush" => level.tcp_nopush = flag(d).map_err(at)?,
-                "postpone_output" => level.postpone_output = size(&d.args[0]).map_err(|_| invalid())?,
-                "tcp_nodelay" => level.tcp_nodelay = flag(d).map_err(at)?,
-                "gzip_http_version" => level.gzip_http_11 = ["1.0", "1.1"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? == 1,
-                "post_action" => level.post_action = Some(d.args[0].clone()).filter(|a| a != "off"),
-                "expires" => level.expires = Some(expires(&d.args).map_err(at)?),
-                "limit_rate" => level.limit_rate = size_value(&d.args[0]).map_err(at)?,
-                "limit_rate_after" => level.limit_rate_after = size_value(&d.args[0]).map_err(at)?,
-                "early_hints" => level.early_hints = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
-                "autoindex" => level.autoindex = flag(d).map_err(at)?,
-                "stub_status" => level.stub_status = true,
-                "empty_gif" => level.empty_gif = true,
-                "random_index" => level.random_index = flag(d).map_err(at)?,
-                "slice" => level.slice = size(&d.args[0]).map_err(at)?,
-                "userid" | "userid_service" | "userid_name" | "userid_domain" | "userid_path" | "userid_expires" | "userid_flags" | "userid_p3p" | "userid_mark" => Arc::make_mut(&mut level.userid).directive(&d.name, &d.args).map_err(at)?,
-                "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&d.args).map_err(at)?)),
-                // Plain numbers, checked with the http block and used for the referer hash.
-                "referer_hash_max_size" | "referer_hash_bucket_size" => {}
-                "mp4" => level.mp4 = true,
-                "flv" => level.flv = true,
-                "msie_refresh" => level.msie_refresh = flag(d).map_err(at)?,
-                "mp4_buffer_size" => level.mp4_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
-                "mp4_max_buffer_size" => level.mp4_max_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
-                "mp4_start_key_frame" => level.mp4_start_key_frame = flag(d).map_err(at)?,
-                "ssi" => level.ssi = flag(d).map_err(at)?,
-                "ssi_types" => level.ssi_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
-                "ssi_last_modified" => level.ssi_last_modified = flag(d).map_err(at)?,
-                "ssi_silent_errors" => level.ssi_silent_errors = flag(d).map_err(at)?,
-                "ssi_value_length" => level.ssi_value_length = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                // Only checked: the size from which nginx sends an SSI part of a file with
-                // sendfile; the bytes are the same.
-                "ssi_min_file_chunk" => { size(&d.args[0]).map_err(|_| invalid())?; }
-                "ssi_ignore_recycled_buffers" => level.ssi_ignore_recycled_buffers = flag(d).map_err(at)?,
-                "subrequest_output_buffer_size" => level.subrequest_output_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-                "autoindex_format" => level.autoindex_format = crate::autoindex::Format::parse(&d.args[0]).map_err(at)?,
-                "autoindex_exact_size" => level.autoindex_exact_size = flag(d).map_err(at)?,
-                "autoindex_localtime" => level.autoindex_localtime = flag(d).map_err(at)?,
-                "modern_browser" | "ancient_browser" | "modern_browser_value" | "ancient_browser_value" => browser.get_or_insert_default().directive(&d.name, &d.args).map_err(at)?,
-                "charset" => level.charset = (d.args[0] != "off").then(|| Template::parse(&d.args[0])).transpose().map_err(at)?,
-                "source_charset" => level.source_charset = Some(Template::parse(&d.args[0]).map_err(at)?),
-                "override_charset" => level.override_charset = flag(d).map_err(at)?,
-                "charset_types" => level.charset_types = Some(d.args.iter().map(|t| t.to_ascii_lowercase()).collect()),
-                "charset_map" => match crate::charset::map(&d.args, d.block.as_deref().unwrap_or_default(), &level.charset_maps) {
-                    // What twinx does not implement is only noted when checking, and the rest is still read.
-                    Err(e) if crate::config::analyzing() && e.ends_with("is not implemented by twinx") => crate::config::note(&d.at, e),
-                    map => { let map = map.map_err(at)?; Arc::make_mut(&mut level.charset_maps).push(map); }
-                },
-                "mirror" => match (&mut mirrors, d.args[0] == "off") {
-                    (None, true) => mirrors = Some(Vec::new()),
-                    (None, false) => mirrors = Some(vec![d.args[0].clone()]),
-                    (Some(m), false) if !m.is_empty() => m.push(d.args[0].clone()),
-                    _ => return Err(at("\"mirror\" directive is duplicate".into())),
-                },
-                "mirror_request_body" => level.mirror_request_body = flag(d).map_err(at)?,
-                "add_before_body" | "add_after_body" => level.addition[usize::from(d.name == "add_after_body")] = d.args[0].clone(),
-                "addition_types" => level.addition_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
-                "sub_filter" => {
-                    if d.args[0].is_empty() { return Err(at("empty search pattern".to_string())); }
-                    let subs = subs.get_or_insert_default();
-                    if subs.len() == 255 { return Err(at("number of search patterns exceeds 255".to_string())); }
-                    subs.push((Template::parse(&d.args[0].to_ascii_lowercase()).map_err(at)?, Template::parse(&d.args[1]).map_err(at)?));
-                }
-                "dav_methods" => level.dav_methods = d.args.iter().try_fold(0, |m, a| {
-                    if a.eq_ignore_ascii_case("off") { return Ok(m); }
-                    crate::dav::METHODS.iter().find(|x| x.0.eq_ignore_ascii_case(a)).map(|x| m | x.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
-                })?,
-                "dav_access" => level.dav_access = crate::dav::access(&d.args).map_err(at)?,
-                "create_full_put_path" => level.create_full_put_path = flag(d).map_err(at)?,
-                "min_delete_depth" => level.min_delete_depth = d.args[0].parse().map_err(|_| at(format!("invalid number \"{}\"", d.args[0])))?,
-                "sub_filter_once" => level.sub_filter_once = flag(d).map_err(at)?,
-                "sub_filter_last_modified" => level.sub_filter_last_modified = flag(d).map_err(at)?,
-                "sub_filter_types" => level.sub_filter_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
-                "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
-                "http2_body_preread_size" => level.http2_body_preread_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n < 1 << 31).ok_or_else(|| at("value is too large".into()))?,
-                // Only checked: the buffers nginx reads a file into when it does not use
-                // sendfile; the bytes are the same. As ngx_conf_set_bufs_slot reads it.
-                "output_buffers" => { d.args[0].parse::<u64>().ok().filter(|&n| n > 0 && atoi(&d.args[0])).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(invalid)?; }
-                "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "http3_stream_buffer_size" => level.http3_stream_buffer_size = size(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
-                "client_header_timeout" => level.client_header_timeout = seconds(&d.args[0]).map_err(at)?,
-                "client_body_timeout" => level.client_body_timeout = seconds(&d.args[0]).map_err(at)?,
-                "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
                 _ => {}
             }
         }
-        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, logs, errors, pages, types, ifs, auth_sets, limits, conns, real_from, access, secure_link, .. } = p;
+        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, logs, errors, pages, types, ifs, auth_sets, limits, conns, real_from, access, secure_link, headers, trailers, mirrors, browser, subs, disables, .. } = p;
         if let Some(logs) = logs { level.access_log = logs; }
         if let Some(errors) = errors { level.error_log = errors; }
         level.add_header = inherited(level.add_inherit[0], std::mem::take(&mut level.add_header), headers);
