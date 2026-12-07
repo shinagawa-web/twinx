@@ -103,9 +103,6 @@ NOOPS = [
      " `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`."),
     ("worker_cpu_affinity",
      "only binds worker processes to CPUs; the answers are the same. twinx checks the masks as nginx does."),
-    ("gzip_buffers",
-     "only sizes the buffers nginx compresses a response into; twinx compresses in its own, and the body"
-     " after decoding is the same. twinx checks the values as nginx does."),
     ("reset_timedout_connection",
      "only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx"
      " checks the value as nginx does."),
