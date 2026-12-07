@@ -26,6 +26,10 @@ the published image as a thin layer, replacing twinx's own tests of the same nam
 (the judge sets it to a pull request's harness/nginx-tests/extra/*.t, #1051). The
 image's tag then names both: the image below it and a hash of the files.
 
+With $NGINX_TESTS_EXTRA_STAGED set to a file written by pr_staged_files (the judge:
+the extra files a pull request adds to the open stage of its stages.toml, #1069),
+those files are also run as files of that stage. Completed stages keep main's list.
+
 With --durations, the files start in the order of the seconds each took in
 those earlier results, longest first, and files the results do not have start
 before all of them, since a new file may be slow. A long file that starts late
@@ -143,11 +147,63 @@ def build_base_image(target):
     return tag
 
 
-def stage_files(stage):
+EXTRA_NAME = re.compile(r"[A-Za-z0-9_.-]+\.t")
+
+
+def pr_staged_files(stages_text, stage, extra_dir):
+    """The files a pull request's stages.toml (stages_text, untrusted) lists under the open stage
+    that are extra files it brings (in extra_dir) and main's stages.toml does not list.
+
+    Only names are taken from it: each must look like an extra file and be one of extra_dir's.
+    Malformed text gives none. The result, as JSON, is what $NGINX_TESTS_EXTRA_STAGED names.
+    """
+    try:
+        listed = tomllib.loads(stages_text).get(f"stage{stage}", {}).get("files", [])
+    except (tomllib.TOMLDecodeError, AttributeError, TypeError):
+        return {"stage": stage, "files": []}
+    if not isinstance(listed, list):
+        listed = []
+    mains = set(main_stage_files(stage))
+    files = []
+    for name in listed:
+        if (isinstance(name, str) and EXTRA_NAME.fullmatch(name) and name not in mains
+                and name not in files and (Path(extra_dir) / name).is_file()):
+            files.append(name)
+    return {"stage": stage, "files": files}
+
+
+def staged_extra():
+    """The open stage and its files from $NGINX_TESTS_EXTRA_STAGED, checked again against
+    $NGINX_TESTS_EXTRA; (None, []) when either is unset."""
+    path, directory = os.environ.get("NGINX_TESTS_EXTRA_STAGED"), os.environ.get("NGINX_TESTS_EXTRA")
+    if not path or not directory:
+        return None, []
+    try:
+        found = json.loads(Path(path).read_text())
+        stage, names = found["stage"], found["files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, []
+    if not isinstance(stage, int) or not isinstance(names, list):
+        return None, []
+    return stage, [n for n in names if isinstance(n, str) and EXTRA_NAME.fullmatch(n)
+                   and (Path(directory) / n).is_file()]
+
+
+def main_stage_files(stage):
+    """The files of stages 1 to stage in harness/stages.toml."""
     stages = tomllib.loads((HARNESS / "stages.toml").read_text())
     files = []
     for n in range(1, stage + 1):
         files += stages.get(f"stage{n}", {}).get("files", [])
+    return files
+
+
+def stage_files(stage):
+    """main_stage_files, with the files staged_extra adds to its stage when that is one of them."""
+    files = main_stage_files(stage)
+    open_stage, added = staged_extra()
+    if open_stage is not None and open_stage <= stage:
+        files += [f for f in added if f not in files]
     return files
 
 
