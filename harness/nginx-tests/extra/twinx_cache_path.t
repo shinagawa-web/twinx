@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use Digest::MD5 qw/ md5_hex /;
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(29);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(32);
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
@@ -48,6 +48,7 @@ http {
     proxy_cache_path   %%TESTDIR%%/l212  keys_zone=l212:1m levels=2:1:2;
     proxy_cache_path   %%TESTDIR%%/temp  keys_zone=temp:1m levels=1:2
                        use_temp_path=off;
+    proxy_cache_path   %%TESTDIR%%/on  keys_zone=on:1m levels=1:2;
 
     proxy_cache_key    $uri;
     proxy_cache_valid  200 1m;
@@ -61,6 +62,11 @@ http {
         location / {
             proxy_pass http://127.0.0.1:8081;
             proxy_cache $arg_z;
+        }
+        location /gone/ {
+            proxy_pass http://127.0.0.1:8081;
+            proxy_cache $arg_z;
+            proxy_temp_path %%TESTDIR%%/gone 1 2;
         }
         location /flat {
             proxy_pass http://127.0.0.1:8081;
@@ -89,6 +95,15 @@ ok(-f "$d/l212/" . substr($m, -2) . '/' . substr($m, -3, 1) . '/' . substr($m, -
 	. "/$m", 'levels=2:1:2');
 ok(-f "$d/temp/" . substr($m, -1) . '/' . substr($m, -3, 2) . "/$m",
 	'levels=1:2, use_temp_path=off');
+
+# use_temp_path=off writes in the cache's own directory, on in proxy_temp_path:
+# with that directory gone, only the first caches
+
+rmdir "$d/gone" or die "rmdir: $!";
+is(state('/gone/a?z=temp'), 'MISS 1', 'use_temp_path=off, temp path gone');
+is(state('/gone/a?z=temp'), 'HIT 1', 'use_temp_path=off, temp path gone, cached');
+get('/gone/b?z=on');
+unlike(get('/gone/b?z=on'), qr/X-C: HIT/, 'use_temp_path=on, temp path gone, not cached');
 
 is(state('/flat/a'), 'MISS 1', 'file');
 is(state('/flat/a'), 'HIT 1', 'file cached');

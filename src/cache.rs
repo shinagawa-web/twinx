@@ -128,6 +128,9 @@ pub struct Zone {
     /// max_size= and min_free=, in bytes: past them the manager removes the least recently used entries.
     limits: (u64, u64),
     manager: Manager,
+    /// use_temp_path=: on, a response is written in the location's *_temp_path before it moves
+    /// into the cache; off, in the cache's own directory.
+    pub use_temp: bool,
     entries: Mutex<HashMap<String, Entry>>,
     keys: Keys,
 }
@@ -316,8 +319,8 @@ impl Refresh<'_> {
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Zone {
-    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64), manager: Manager) -> Result<Zone, String> {
-        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, entries: Mutex::default() })
+    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64), (manager, use_temp): (Manager, bool)) -> Result<Zone, String> {
+        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, use_temp, entries: Mutex::default() })
     }
 
     /// Runs f on the key's slot, made if the key has none. A zone that is full first loses its
@@ -454,6 +457,26 @@ impl Zone {
         let _ = std::fs::create_dir_all(file.parent().unwrap_or(dir)).and_then(|()| std::fs::write(&temp, encode(key, e))).and_then(|()| std::fs::rename(&temp, &file));
     }
 
+    /// Writes a new entry as nginx does with use_temp_path=on: into a temporary file in the
+    /// *_temp_path, then moved (or copied, across file systems) into the cache. When the
+    /// temporary file cannot be made, nothing is cached and the error is given back.
+    fn save_through(&self, key: &str, e: &Entry, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<(), String> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        // As ngx_create_temp_file: only the levels are made, never the temp directory itself.
+        if !temp_dir.is_dir() {
+            let at = crate::spool::temp_path(temp_dir, levels);
+            let first = at.strip_prefix(temp_dir).ok().and_then(|p| p.components().next()).map_or_else(|| at.clone(), |c| temp_dir.join(c));
+            let call = if levels.is_empty() { "open()" } else { "mkdir()" };
+            return Err(crate::spool::failed(call, &first, &std::io::Error::from_raw_os_error(2)));
+        }
+        let (mut f, temp) = crate::spool::open_new(temp_dir, levels)?;
+        let file = self.file(dir, key);
+        let moved = std::io::Write::write_all(&mut f, &encode(key, e)).and_then(|()| { drop(f); std::fs::create_dir_all(file.parent().unwrap_or(dir)) })
+            .and_then(|()| std::fs::rename(&temp, &file).or_else(|_| std::fs::copy(&temp, &file).map(drop)));
+        let _ = std::fs::remove_file(&temp);
+        moved.map_err(|err| crate::spool::failed("rename()", &temp, &err))
+    }
+
     pub fn get(&self, key: &str) -> Option<Entry> {
         self.kept(&mut self.entries.lock().unwrap(), key).filter(|e| e.until >= crate::clock::seconds()).cloned()
     }
@@ -482,14 +505,18 @@ impl Zone {
         self.save(key, e);
     }
 
-    pub fn put(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, Vec<(String, String)>), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)])) {
+    pub fn put(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, Vec<(String, String)>), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<(&std::path::Path, &[usize])>) -> Option<String> {
         let variant = variant(&vary, request);
         let key = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { at } else { key };
         let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream, until, updating, error, vary, variant, stamp: None };
-        self.save(key, &e);
+        match temp {
+            Some(temp) => if let Err(msg) = self.save_through(key, &e, temp) { return Some(msg) },
+            None => self.save(key, &e),
+        }
         self.touched(key);
         self.entries.lock().unwrap().insert(key.to_string(), e);
         self.record(key);
+        None
     }
 
     /// Notes what the key's file takes on disk, in blocks of the file system, which the cache
@@ -582,7 +609,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), use_temp: false, entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
         }
     }
 
@@ -683,7 +710,7 @@ mod tests {
         assert!(entry(200, &[("Last-Modified", "never")]).conditions().is_empty());
         assert!(entry(200, &[("ETag", "")]).conditions().is_empty());
         let z = Zone::default();
-        z.put(("k", "k"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), (0, 0, 0), (Vec::new(), &[]));
+        z.put(("k", "k"), (200, None, Vec::new(), Vec::new()), (None, None, Vec::new()), (0, 0, 0), (Vec::new(), &[]), None);
         assert!(z.get("k").is_none());
         z.renew("k", (crate::clock::seconds() + 60, 0), None);
         z.renew("other", (0, 0), None);
@@ -715,13 +742,13 @@ mod tests {
         let answer = |body: &str| (200, None, Vec::new(), body.as_bytes().to_vec());
         let valid = (crate::clock::seconds() + 60, 0, 0);
         assert_eq!(z.resolve("k", &gzip), "k");
-        z.put(("k", "k"), answer("g"), (None, None, Vec::new()), valid, (names.clone(), &gzip));
+        z.put(("k", "k"), answer("g"), (None, None, Vec::new()), valid, (names.clone(), &gzip), None);
         assert_eq!(z.resolve("k", &gzip), "k");
         let other = z.resolve("k", &deflate);
         assert_ne!(other, "k");
-        z.put(("k", &other), answer("d"), (None, None, Vec::new()), valid, (names.clone(), &deflate));
+        z.put(("k", &other), answer("d"), (None, None, Vec::new()), valid, (names.clone(), &deflate), None);
         assert_eq!((&**z.get("k").unwrap().body, &**z.get(&other).unwrap().body), (b"g".as_slice(), b"d".as_slice()));
-        z.put(("k", &other), answer("n"), (None, None, Vec::new()), valid, (Vec::new(), &deflate));
+        z.put(("k", &other), answer("n"), (None, None, Vec::new()), valid, (Vec::new(), &deflate), None);
         assert_eq!((z.resolve("k", &deflate), &**z.get("k").unwrap().body), ("k".to_string(), b"n".as_slice()));
     }
 
@@ -729,14 +756,14 @@ mod tests {
     fn kept_in_files() {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), Manager::default()).unwrap();
+        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), false)).unwrap();
         let valid = (crate::clock::seconds() + 60, 5, 7);
         let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
-        z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), b"body".to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])));
-        z.put(("n", "n"), (404, None, Vec::new(), Vec::new()), (Some(3), Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")])), valid, (Vec::new(), &[]));
+        z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), b"body".to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])), None);
+        z.put(("n", "n"), (404, None, Vec::new(), Vec::new()), (Some(3), Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")])), valid, (Vec::new(), &[]), None);
         z.renew("n", (valid.0 + 1, 0), None);
         std::fs::write(dir.join("junk"), b"x").unwrap();
-        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), Manager::default()).unwrap();
+        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), false)).unwrap();
         let e = again.get("k").unwrap();
         assert_eq!((e.status, e.ctype.as_deref(), e.headers.clone(), (*e.body).clone(), e.updating, e.error), (200, Some("text/plain"), headers, b"body".to_vec(), 5, 7));
         assert_eq!(again.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
@@ -748,7 +775,7 @@ mod tests {
         assert!(file.is_file() && again.file(&dir, "n") == file);
         std::fs::write(&file, b"garbage").unwrap();
         assert!(again.get("n").is_none() && again.stale("n").is_none());
-        again.put(("c", "c"), (200, None, Vec::new(), b"cut".to_vec()), (None, None, Vec::new()), valid, (Vec::new(), &[]));
+        again.put(("c", "c"), (200, None, Vec::new(), b"cut".to_vec()), (None, None, Vec::new()), valid, (Vec::new(), &[]), None);
         let whole = std::fs::read(again.file(&dir, "c")).unwrap();
         assert!(again.get("c").is_some());
         std::fs::write(again.file(&dir, "c"), &whole[..whole.len() - 1]).unwrap();
@@ -780,15 +807,15 @@ mod tests {
     fn kept_while_valid() {
         let z = Zone::default();
         let now = crate::clock::seconds();
-        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now + 60, 0, 0), (Vec::new(), &[]));
+        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now + 60, 0, 0), (Vec::new(), &[]), None);
         assert_eq!(*z.get("k").unwrap().body, b"x");
-        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now - 10, 0, 0), (Vec::new(), &[]));
+        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now - 10, 0, 0), (Vec::new(), &[]), None);
         assert!(z.get("k").is_none());
         assert_eq!(*z.stale("k").unwrap().body, b"x");
         assert!(!z.stale("k").unwrap().updating());
-        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now - 10, 60, 0), (Vec::new(), &[]));
+        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now - 10, 60, 0), (Vec::new(), &[]), None);
         assert!(z.stale("k").unwrap().updating() && !z.stale("k").unwrap().erring());
-        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now - 10, 0, 60), (Vec::new(), &[]));
+        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now - 10, 0, 60), (Vec::new(), &[]), None);
         assert!(z.stale("k").unwrap().erring() && !z.stale("k").unwrap().updating());
         assert!(z.stale("other").is_none());
         assert!(z.get("other").is_none());
@@ -798,7 +825,7 @@ mod tests {
     fn removed_when_inactive() {
         let z = Zone::default();
         let now = crate::clock::seconds();
-        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now + 3600, 0, 0), (Vec::new(), &[]));
+        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now + 3600, 0, 0), (Vec::new(), &[]), None);
         z.with("k", |t, i| t.slots[i].accessed -= 600);
         assert!(z.get("k").is_some());
         z.with("k", |t, i| t.slots[i].accessed -= 601);
@@ -815,12 +842,12 @@ mod tests {
     fn zone(name: &str, size: u64, limits: (u64, u64), manager: Manager) -> (Zone, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        (Zone::at(dir.clone(), &[], (name, size), 600, limits, manager).unwrap(), dir)
+        (Zone::at(dir.clone(), &[], (name, size), 600, limits, (manager, false)).unwrap(), dir)
     }
 
     fn store(z: &Zone, key: &str) {
         let until = crate::clock::seconds() + 60;
-        z.put((key, key), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (until, 0, 0), (Vec::new(), &[]));
+        z.put((key, key), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (until, 0, 0), (Vec::new(), &[]), None);
     }
 
     fn files(dir: &std::path::Path) -> usize {
