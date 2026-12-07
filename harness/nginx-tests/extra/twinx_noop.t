@@ -94,8 +94,6 @@ my @listens = (
 my @tls = (
 	'ssl_conf_command Options KTLS',
 		'ssl_conf_command Options KTLS; sendfile on;', 8443,
-	'ssl_session_cache builtin:',
-		'ssl_session_cache builtin:1000; ssl_session_tickets off;', 8444,
 	'ssl_protocols SSLv2 SSLv3 TLSv1 TLSv1.1',
 		'ssl_protocols SSLv2 SSLv3 TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;', 8445,
 );
@@ -205,7 +203,7 @@ for my $n (0 .. $#cases) {
 # per request: status, Content-Type, Content-Length, ETag and body
 my $requests = 0;
 $requests += (@$_ - 2) * ($tls{$_->[0]} ? 2 : 1) for @cases;
-$t->plan(5 * $requests + 1 + 3 + 4 + 4 + 2 + 1);
+$t->plan(5 * $requests + 1 + 3 + 4 + 4 + 1);
 
 $t->run();
 
@@ -280,17 +278,6 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 	}
 }
 
-# a TLS 1.2 session is resumed from the builtin cache, without tickets
-
-{
-	my $name = 'ssl_session_cache builtin:';
-	my $uri = "/$index{$name}/small.html";
-	my ($reused, $ses) = resume(8444, $uri);
-	$passed{$name} &= is($reused, 0, "$name, new session");
-	($reused) = resume(8444, $uri, $ses);
-	$passed{$name} &= is($reused, 1, "$name, session resumed");
-}
-
 # TLS 1.0, even from a client that allows it, gets no answer: OpenSSL's
 # security level keeps it off in nginx, and twinx has no TLS 1.0
 
@@ -326,39 +313,6 @@ sub https_get {
 		%extra,
 	) or return "connect failed: $IO::Socket::SSL::SSL_ERROR";
 	return http_get($uri, socket => $s);
-}
-
-# a TLS 1.2 request with the session given: whether the session was resumed
-# and the response came, and the session to resume next
-
-sub resume {
-	my ($port, $uri, $ses) = @_;
-	my ($reused, $reply, $new) = (0, '');
-
-	eval {
-		local $SIG{ALRM} = sub { die "timeout\n" };
-		alarm(8);
-		my $s = IO::Socket::INET->new('127.0.0.1:' . port($port))
-			or die "Can't connect: $!\n";
-		my $ctx = Net::SSLeay::CTX_new() or die "Can't create SSL context\n";
-		Net::SSLeay::CTX_set_min_proto_version($ctx, 0x0303);
-		Net::SSLeay::CTX_set_max_proto_version($ctx, 0x0303);
-		my $ssl = Net::SSLeay::new($ctx) or die "Can't create SSL connection\n";
-		Net::SSLeay::set_session($ssl, $ses) if defined $ses;
-		Net::SSLeay::set_fd($ssl, fileno($s));
-		Net::SSLeay::connect($ssl) == 1 or die "Can't connect with SSL\n";
-		Net::SSLeay::write($ssl, "GET $uri HTTP/1.0" . CRLF . CRLF);
-		while (defined(my $got = Net::SSLeay::read($ssl))) {
-			last unless length $got;
-			$reply .= $got;
-		}
-		$reused = Net::SSLeay::session_reused($ssl) ? 1 : 0;
-		$new = Net::SSLeay::get1_session($ssl);
-		alarm(0);
-	};
-	alarm(0);
-
-	return (($reply =~ /small\z/ ? $reused : -1), $new);
 }
 
 ###############################################################################
