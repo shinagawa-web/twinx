@@ -7,11 +7,13 @@ access_log_variables.t is a file of stage 1, map.t of a later stage.
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 JUDGE = Path(__file__).resolve().parent / "judge.py"
 sys.path.insert(0, str(JUDGE.parent))
@@ -91,6 +93,32 @@ class Judge(unittest.TestCase):
         self.assertTrue(verdict["docs_only"])
         self.assertIn(f"Docs only, not measured: the pull request changes only {same_as_main.DESCRIPTION}", comment)
         self.assertNotIn("nginx-tests files passing", comment)
+
+    def test_extra_tests_from_the_pull_request_are_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listed = Path(tmp) / "pr-extra-tests"
+            listed.write_text("changed\ttwinx_b.t\nadded\ttwinx_new.t\nchanged\ttwinx_a.t\n"
+                              "deleted\ttwinx_gone.t\nignored\ttwinx_link.t\n"
+                              "changed\t../x.t\nchanged\t`x`.t\nrenamed\ttwinx_c.t\n")
+            verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}),
+                                          extra=["--pr-extra-tests", str(listed)])
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["pr_extra_tests"], {
+            "changed": ["twinx_a.t", "twinx_b.t"], "added": ["twinx_new.t"],
+            "deleted": ["twinx_gone.t"], "ignored": ["twinx_link.t"]})
+        self.assertIn("- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on "
+                      "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where main's stages.toml lists them) "
+                      "`twinx_new.t`; deleted (main's copy runs) `twinx_gone.t`; "
+                      "not a regular file (main's copy runs) `twinx_link.t`\n", comment)
+
+    def test_no_extra_tests_from_the_pull_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listed = Path(tmp) / "pr-extra-tests"
+            listed.write_text("")
+            verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}),
+                                          extra=["--pr-extra-tests", str(listed)])
+        self.assertNotIn("pr_extra_tests", verdict)
+        self.assertNotIn("Extra tests", comment)
 
     def test_clean_passes(self):
         verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}))
@@ -174,6 +202,57 @@ class ParseTap(unittest.TestCase):
                 self.assertEqual(tests, expected)
                 self.assertEqual(planned, 6)
                 self.assertIsNone(skip_all)
+
+
+class ExtraImage(unittest.TestCase):
+    """A pull request's extra/*.t ($NGINX_TESTS_EXTRA) as a layer over main's image (#1051)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.extra = Path(self.tmp.name)
+
+    def with_extra(self, directory):
+        return mock.patch.dict(os.environ, {"NGINX_TESTS_EXTRA": str(directory)})
+
+    def test_without_files_the_tag_is_mains(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NGINX_TESTS_EXTRA", None)
+            base = run_tests.image("nginx")
+        self.assertEqual(base, run_tests.base_image("nginx"))
+        with self.with_extra(self.extra):  # empty
+            self.assertEqual(run_tests.image("nginx"), base)
+
+    def test_files_name_a_tag_of_their_own(self):
+        base = run_tests.base_image("nginx")
+        (self.extra / "twinx_a.t").write_text("one")
+        (self.extra / "notes.txt").write_text("not a test")
+        with self.with_extra(self.extra):
+            first = run_tests.image("nginx")
+            twinx = run_tests.image("twinx")
+            (self.extra / "twinx_a.t").write_text("two")
+            second = run_tests.image("nginx")
+            (self.extra / "notes.txt").write_text("still not a test")
+            self.assertEqual(run_tests.image("nginx"), second)
+        tests = base.split(":")[1].rsplit("-", 1)[0]
+        self.assertRegex(first, rf"^twinx-nginx-tests:{tests}-extra-[0-9a-f]{{12}}-nginx$")
+        self.assertTrue(twinx.endswith("-twinx"))
+        self.assertEqual(first.rsplit("-", 1)[0], twinx.rsplit("-", 1)[0])
+        self.assertNotEqual(first, second)
+
+    def test_build_lays_the_files_over_the_base_image(self):
+        (self.extra / "twinx_b.t").write_text("b")
+        (self.extra / "twinx_a.t").write_text("a")
+        runs = []
+        with self.with_extra(self.extra), \
+                mock.patch.object(run_tests, "build_base_image", return_value="base:tag") as base, \
+                mock.patch.object(run_tests.subprocess, "run", side_effect=lambda *a, **k: runs.append((a, k))):
+            tag = run_tests.build_image("twinx")
+            self.assertEqual(tag, run_tests.image("twinx"))
+        base.assert_called_once_with("twinx")
+        (command,), options = runs[0]
+        self.assertEqual(command, ["docker", "build", "-q", "--network", "none", "-t", tag, "-f", "-", str(self.extra)])
+        self.assertEqual(options["input"], b"FROM base:tag\nCOPY twinx_a.t twinx_b.t /nginx-tests/\n")
 
 
 class SameAsMain(unittest.TestCase):

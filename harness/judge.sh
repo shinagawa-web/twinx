@@ -228,6 +228,8 @@ verdict() {
   build=$(sed -n 's/^build=//p' "$OUT/pr-status")
   test=$(sed -n 's/^test=//p' "$OUT/pr-status")
   [ -z "$(sed -n 's/^docs_only=//p' "$OUT/pr-status")" ] || extra=(--docs-only)
+  # The pull request's extra/*.t that judge.yml put in this harness, to name in the comment.
+  [ ! -f "$OUT/pr-extra-tests" ] || extra+=(--pr-extra-tests "$OUT/pr-extra-tests")
   # main's stage, not the pull request's: a pull request cannot shrink the completed stages.
   stage=$(git -C "$TWINX_REPO" show "$BASE:status/stage.txt")
   python3 "$HARNESS/judge.py" \
