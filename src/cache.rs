@@ -472,7 +472,14 @@ impl Zone {
         let (mut f, temp) = crate::spool::open_new(temp_dir, levels)?;
         let file = self.file(dir, key);
         let moved = std::io::Write::write_all(&mut f, &encode(key, e)).and_then(|()| { drop(f); std::fs::create_dir_all(file.parent().unwrap_or(dir)) })
-            .and_then(|()| std::fs::rename(&temp, &file).or_else(|_| std::fs::copy(&temp, &file).map(drop)));
+            .and_then(|()| std::fs::rename(&temp, &file).or_else(|_| {
+                // As ngx_ext_rename_file across file systems: copied beside the entry, then
+                // renamed, so that a reader never sees a partly copied file.
+                let part = file.with_extension("tmp");
+                let copied = std::fs::copy(&temp, &part).and_then(|_| std::fs::rename(&part, &file));
+                if copied.is_err() { let _ = std::fs::remove_file(&part); }
+                copied
+            }));
         let _ = std::fs::remove_file(&temp);
         moved.map_err(|err| crate::spool::failed("rename()", &temp, &err))
     }
