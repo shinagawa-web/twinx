@@ -364,7 +364,7 @@ files = [
 # Stage 10: proxy_h2_keepalive.t, held out of the completed stages (#983).
 # It misses rarely on the judge: the test daemon writes DATA+END_STREAM and
 # GOAWAY apart and a request can slip between them, a window nginx has too
-# (#865). The Fixer routines are off until the next stage is decided.
+# (#865).
 # Then three files no stage had listed that nginx passes and twinx does not yet
 # (#1018): access.t (twinx refuses `allow unix:` / `deny unix:`), geo_unix.t
 # ($geo of a unix-socket client, and the socket file left at exit) and

@@ -25,22 +25,23 @@ Each stage is a list of nginx-tests files (`harness/stages.toml`). A stage is do
 | 9 | What stage 8 had not passed at v0.8.0, and HTTP/3 | done at v0.9.0 (2026-12-07): the stage 8 files that did not pass at v0.8.0 (38 HTTP, the 33 group B extra tests of #736, 48 stream), all 24 HTTP/3 files (QUIC key update, #880) and group B extra tests written since (2); 145 files, all those that count pass (#1006); proxy_h2_keepalive.t moved to stage 10; 16 files twinx passed added after (3 http upstream, 2 that need http_v3, 11 extra tests; #1018) |
 | 10 | proxy_h2_keepalive.t, and files nginx passes that twinx does not yet | proxy_h2_keepalive.t, held out of the completed stages (#983): it misses rarely, in a window nginx has too (#865); access.t, geo_unix.t and twinx_directives.t (#1018); recorded, not judged |
 
-## The automated loop
+## The loop
 
-The work queue is the set of nginx-tests files in the current stages that fail on main.
+The work still to do is the set of nginx-tests files in the current stages that fail on main.
 
-The Fixer, a scheduled Claude Code session, picks one failing file, changes the Rust code until it passes, and opens a pull request from `claude/fix-<stage>-<file>` with auto-merge on. It does not decide whether its change is good; the judge does. main's ruleset (`main requires judge`) accepts a merge only through a pull request whose `judge` check passed, with no exceptions, the owner included. It does not ask for a branch that is up to date with main: the judge tries the pull request merged into main as main is when the judge starts, and a branch is updated only when it conflicts with main. So two pull requests that pass apart can still break main together.
+A human, or the Claude Code session a human instructs, changes the code and opens a pull request with auto-merge on (`docs/loop.md`). Until 2026-12-07 a scheduled session, the Fixer, did this unattended, one failing file per run, from `claude/fix-<stage>-<file>`; it no longer runs. Whoever makes a change does not decide whether it is good; the judge does. main's ruleset (`main requires judge`) accepts a merge only through a pull request whose `judge` check passed, with no exceptions, the owner included. It does not ask for a branch that is up to date with main: the judge tries the pull request merged into main as main is when the judge starts, and a branch is updated only when it conflicts with main. So two pull requests that pass apart can still break main together.
 
-The judge is a GitHub Actions workflow (`.github/workflows/judge.yml`, `harness/judge.sh`, `harness/judge.py`). It runs on `pull_request_target`, so the workflow and the harness always come from main, never from the pull request. The one exception is the pull request's own `harness/nginx-tests/extra/*.t`: those it adds or changes, as merged into main, are laid over main's published test images in a thin layer of their own (a file it deletes keeps main's copy), so new cases run on nginx and on twinx, in the same containers, before they merge, and the comment names them. The job that runs the pull request's code can only read the repository, and it runs that code (cargo build with its build scripts, cargo test, twinx) only in containers: the build sees a copy of the merged tree, and twinx runs inside the nginx-tests container, from which the reference nginx is removed, with no network but loopback. For every pull request it merges the pull request into main without committing, builds twinx with Cargo.toml's `fast` profile (release without LTO), runs `cargo test`, runs nginx-tests against the merged tree, and comments the verdict on the pull request. It does not measure main. nginx 1.30.6's results (the reference) are kept in the Actions cache under the tag of the image the tests run in, the files that run and `harness/run_tests.py`; main's compiled dependencies are cached the same way. A run on `pull_request_target` may only read the cache, so `.github/workflows/judge-caches.yml` measures nginx and builds main's dependencies on every push to main and saves both under the keys the judge restores (`harness/judge-keys.sh`). Where a key finds nothing, the judge runs nginx-tests against nginx beside the build, or builds the dependencies with the pull request, and saves nothing. A pull request that changes only paths that nothing the judge builds, runs or reads comes from (documents and the like, as `harness/same_as_main.py` lists them) is neither built nor measured: it passes as docs only, once it merges cleanly and its role may touch those paths. A pull request fails when a subtest that nginx passes fails in a file of the completed stages: the stages of `harness/stages.toml` below the current one in main's `status/stage.txt`. Files of the open stage may fail; they are the Fixer's work queue. Its comment gives, per stage and in total, the files and subtests compared and how many twinx passes, and beside them what is not compared: subtests nginx skips, files nginx skips whole, subtests nginx fails (not ok, TODO included), and of those the ones twinx skips.
+The judge is a GitHub Actions workflow (`.github/workflows/judge.yml`, `harness/judge.sh`, `harness/judge.py`). It runs on `pull_request_target`, so the workflow and the harness always come from main, never from the pull request. The one exception is the pull request's own `harness/nginx-tests/extra/*.t`: those it adds or changes, as merged into main, are laid over main's published test images in a thin layer of their own (a file it deletes keeps main's copy), so new cases run on nginx and on twinx, in the same containers, before they merge, and the comment names them. The job that runs the pull request's code can only read the repository, and it runs that code (cargo build with its build scripts, cargo test, twinx) only in containers: the build sees a copy of the merged tree, and twinx runs inside the nginx-tests container, from which the reference nginx is removed, with no network but loopback. For every pull request it merges the pull request into main without committing, builds twinx with Cargo.toml's `fast` profile (release without LTO), runs `cargo test`, runs nginx-tests against the merged tree, and comments the verdict on the pull request. It does not measure main. nginx 1.30.6's results (the reference) are kept in the Actions cache under the tag of the image the tests run in, the files that run and `harness/run_tests.py`; main's compiled dependencies are cached the same way. A run on `pull_request_target` may only read the cache, so `.github/workflows/judge-caches.yml` measures nginx and builds main's dependencies on every push to main and saves both under the keys the judge restores (`harness/judge-keys.sh`). Where a key finds nothing, the judge runs nginx-tests against nginx beside the build, or builds the dependencies with the pull request, and saves nothing. A pull request that changes only paths that nothing the judge builds, runs or reads comes from (documents and the like, as `harness/same_as_main.py` lists them) is neither built nor measured: it passes as docs only, once it merges cleanly and its role may touch those paths. A pull request fails when a subtest that nginx passes fails in a file of the completed stages: the stages of `harness/stages.toml` below the current one in main's `status/stage.txt`. Files of the open stage may fail; they are the work still to do. Its comment gives, per stage and in total, the files and subtests compared and how many twinx passes, and beside them what is not compared: subtests nginx skips, files nginx skips whole, subtests nginx fails (not ok, TODO included), and of those the ones twinx skips.
 
 ```
 pull request into main
   ├─ it touched only what its role may touch?
-  │     Fixer: src/, tests/, benches/, Cargo.toml, Cargo.lock
+  │     claude/fix-<stage>-<file> (the Fixer's): src/, tests/, benches/, Cargo.toml, Cargo.lock
+  │     any other claude/ branch: refused
   │     anything not under claude/: a human, no limit
   ├─ build and cargo test pass?
   ├─ every subtest nginx passes in the files of the completed stages passes?
-  ├─ (Fixer) the file it names now passes?
+  ├─ (claude/fix-) the file it names now passes?
   │
   ├─ yes → judge passes, auto-merge merges it
   └─ no  → judge fails with the reasons in a comment; the pull request stays open
@@ -48,20 +49,16 @@ pull request into main
 
 `python3 harness/test_judge.py` tests these rules on hand-written results.
 
-Files that fail on main are allowed: they are the Fixer's work queue. A green `judge` on main means main did not get worse, not that every file passes.
+Files that fail on main are allowed: they are the work still to do. A green `judge` on main means main did not get worse, not that every file passes.
 
-A pull request the judge fails stays open, and the Fixer pushes fixes to it.
-
-When the Fixer judges that it cannot fix something within its role, it is blocked. It opens an issue labelled `blocked` saying what it was working on, why it cannot go on and what a human has to decide, links the issue from its pull request, leaves the pull request open and sends a push notification. A file with an open `blocked` issue is not picked again. A human decides how to fix it, fixes it and closes the issue. The next Fixer run first takes up the pull requests whose `blocked` issue was closed, updating them with main so the judge runs again.
+A pull request the judge fails stays open, and fixes are pushed to it.
 
 `scripts/run.sh` is the one way to run a command: in place on Linux, inside the Lima VM on macOS. To run several worktrees at once in the same VM, give each its own `VM_DIR` (a directory name in the VM's home, default `twinx`), so none empties another's copy. `cargo build --profile fast` (at `target/fast/twinx`) is the quick build for tests, the one the judge uses; `--release` with its LTO is for shipped binaries and performance numbers.
 
-## Where a human steps in
+## What a human decides
 
-Only through what the judge enforces: the harness, the judging rules, the stage lists and these documents, changed by pull requests that pass the same `judge` check.
+The harness, the judging rules, the stage lists and these documents change like the code: by pull requests that pass the same `judge` check. Beyond the code, a human decides:
 
-- Blocked issues: deciding how to fix what the loop could not, and fixing it
-- Stalled pull requests: files the Fixer could not make pass within a run (label `stalled`)
 - Whether to move on to the next stage (`status/stage.txt`)
 - Changes to the judging rules, such as adding a header that is excluded from comparison
 
@@ -71,6 +68,5 @@ Only through what the judge enforces: the harness, the judging rules, the stage 
 |---|---|---|
 | Plan (label `plan`): what the human follows, such as finishing a stage | the human | the human |
 | Harness work: a change to the harness, the judging rules, the stage lists or the documents | the human | the pull request that makes the change, when it merges |
-| Blocked (label `blocked`): something the loop cannot fix within its role | the Fixer | the human, after fixing it |
 
-The human includes the Claude Code session the human instructs; the loop is the scheduled Fixer.
+The human includes the Claude Code session the human instructs.
