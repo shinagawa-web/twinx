@@ -51,9 +51,6 @@ NOOPS = [
     ("ssl_conf_command Options KTLS",
      "only lets OpenSSL hand TLS to the kernel; twinx keeps TLS in its own process, and the answers are the"
      " same."),
-    ("ssl_session_cache builtin:",
-     "the size is not kept: twinx's builtin cache always holds 20480 sessions, so it differs only past"
-     " the size given. Sessions are resumed as with nginx. twinx checks the size as nginx does."),
     ("ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1",
      "twinx has only TLS 1.2 and TLS 1.3. nginx's OpenSSL keeps the older protocols off at its default"
      " security level, so a TLS 1.0 client gets no answer from either."),
@@ -109,13 +106,6 @@ NOOPS = [
     ("reset_timedout_connection",
      "only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx"
      " checks the value as nginx does."),
-    ("aio",
-     "only makes nginx read files asynchronously or in a thread pool; the answers are the same. twinx"
-     " checks the value as nginx does: `on`, `off`, `threads`, or `threads=default`, since twinx has no"
-     " `thread_pool`."),
-    ("aio_write",
-     "only makes nginx write temporary files asynchronously; the answers are the same. twinx checks the"
-     " value as nginx does."),
     ("ssl_buffer_size",
      "only sizes the TLS records nginx sends; the answers over TLS 1.2 and 1.3 are the same. twinx checks"
      " the value as nginx does."),
@@ -123,7 +113,9 @@ NOOPS = [
      "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are"
      " the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable"
      " file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security"
-     " level asks for."),
+     " level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be"
+     " left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3"
+     " suites alone."),
     ("uninitialized_variable_warn",
      "only decides whether nginx warns in its error log of a variable used before it is set; twinx never"
      " writes that warning, as nginx with `off`, and the response is the same. twinx checks the value as"
@@ -132,6 +124,29 @@ NOOPS = [
      "obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for"
      " `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the"
      " answers are the same."),
+]
+
+# Directives twinx reads and checks as nginx 1.30.6 checks them (refusing what nginx
+# refuses) but that have no effect in twinx, with the recorded reason (#1017). They are
+# not no-ops: nothing a client or operator sees could change with them, so there is no
+# answer to compare, only the value check. #1017 asks a staged test for each check
+# (twinx_conf_refused.t, twinx_events.t, twinx_directives.t); add an entry and its test together.
+VALIDATED = [
+    ("aio",
+     "only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the"
+     " value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines"
+     " or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and"
+     " whose pool nginx looks up at run time."),
+    ("aio_write",
+     "only makes nginx write temporary files in a thread pool; no answer changes. twinx checks the value"
+     " as nginx does."),
+    ("thread_pool",
+     "only sets the threads and queue of the pool nginx reads files in with `aio threads`; twinx's I/O"
+     " threads are tokio's, so a thread count can never match, and no answer changes. twinx checks the"
+     " name, `threads=` and `max_queue=` as nginx does."),
+    ("read_ahead",
+     "on Linux nginx only passes it to posix_fadvise(), which nothing outside the kernel sees; no answer"
+     " changes. twinx checks the size as nginx does."),
 ]
 
 # The nginx context of each single context flag of src/conf.rs (a const of one number). The
@@ -234,7 +249,7 @@ def main():
         " twinx has not (xslt, image_filter, `ssl_engine`, `ssl_ech_file`); and with nginx's own"
         " \"unknown directive\" for one whose module the reference nginx is not built with (perl,"
         " degradation, and the event modules of other systems than Linux). `load_module` is accepted and"
-        " loads nothing, as twinx has its modules built in: a file that is there must be one dlopen() could"
+        " loads nothing, as twinx has its modules built in: the file must be there and be one dlopen() could"
         " open, as nginx checks it, and a directive of a module twinx lacks is still refused where it is used.",
         "",
         "A directive is counted once for each module that has it, in that module's contexts:"
@@ -254,6 +269,12 @@ def main():
             " seen by a client. Each has a case in `harness/nginx-tests/extra/twinx_noop.t` showing that"
             " nginx 1.30.6 and twinx give the same response with it set.", ""]
     out += [f"- `{option}`: {reason}" for option, reason in NOOPS]
+    out += ["", "## Validated: checked, no effect in twinx", "",
+            "twinx reads these directives and checks their values exactly as nginx 1.30.6 does, refusing"
+            " what nginx refuses, but they have no effect in twinx, for the reason given: nothing a client"
+            " or an operator sees could change with them. They are not no-ops, which change nothing a"
+            " client sees although twinx could carry them out.", ""]
+    out += [f"- `{option}`: {reason}" for option, reason in VALIDATED]
     for m in some:
         acc, rest = modules[m]
         out += ["", f"## {m}", "",

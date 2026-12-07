@@ -47,6 +47,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("pcre_jit", MAIN, 1, 1, false),
     ("worker_processes", MAIN, 1, 1, false),
     ("working_directory", MAIN, 1, 1, false),
+    ("env", MAIN, 1, 1, false),
     ("worker_shutdown_timeout", MAIN, 1, 1, false),
     ("error_log", MAIN | HSL, 1, usize::MAX, false),
     ("log_not_found", HSL, 1, 1, false),
@@ -58,6 +59,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("accept_mutex_delay", EVENTS, 1, 1, false),
     ("epoll_events", EVENTS, 1, 1, false),
     ("worker_aio_requests", EVENTS, 1, 1, false),
+    ("debug_connection", EVENTS, 1, 1, false),
     ("thread_pool", MAIN, 2, 3, false),
     ("timer_resolution", MAIN, 1, 1, false),
     ("use", EVENTS, 1, 1, false),
@@ -743,7 +745,7 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
 ];
 
 const REPEATED: &[&str] = &[
-    "error_log", "load_module", "thread_pool", "index", "auth_http", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
+    "error_log", "env", "debug_connection", "load_module", "thread_pool", "index", "auth_http", "auth_http_header", "http2_max_field_size", "http2_max_header_size", "http2_max_requests", "http2_idle_timeout", "http2_recv_timeout", "http2_max_concurrent_pushes", "http2_push", "http2_push_preload", "server", "upstream", "listen", "server_name", "location", "return", "break", "set", "if", "rewrite", "log_format", "access_log", "add_header", "add_trailer", "keepalive_disable", "error_page", "ip_hash", "hash", "least_conn",
     "ssl_certificate", "ssl_certificate_key", "ssl_protocols", "proxy_ssl_protocols", "grpc_ssl_protocols", "uwsgi_ssl_protocols", "ssl_conf_command", "proxy_ssl_conf_command", "grpc_ssl_conf_command", "uwsgi_ssl_conf_command", "uwsgi_param", "scgi_param", "ssl_session_cache", "ssl_session_ticket_key", "early_hints", "proxy_set_header", "mirror", "fastcgi_param", "fastcgi_catch_stderr", "proxy_hide_header", "proxy_pass_header", "proxy_next_upstream", "grpc_next_upstream", "memcached_next_upstream", "fastcgi_next_upstream", "scgi_next_upstream",
     "proxy_cookie_domain", "proxy_cookie_path", "proxy_redirect", "proxy_cookie_flags", "gzip_types", "proxy_cache_path", "proxy_cache_valid", "fastcgi_cache_path", "fastcgi_cache_valid", "scgi_cache_path", "scgi_cache_valid", "uwsgi_cache_path", "uwsgi_cache_valid",
     "proxy_no_cache", "proxy_cache_bypass", "proxy_ignore_headers", "fastcgi_no_cache", "fastcgi_cache_bypass", "scgi_no_cache", "scgi_cache_bypass", "uwsgi_no_cache", "uwsgi_cache_bypass", "fastcgi_ignore_headers", "fastcgi_hide_header", "fastcgi_pass_header", "grpc_ignore_headers", "grpc_hide_header", "grpc_pass_header", "scgi_ignore_headers", "scgi_hide_header", "scgi_pass_header", "uwsgi_ignore_headers", "uwsgi_hide_header", "uwsgi_pass_header", "geoip_proxy",
@@ -1177,6 +1179,7 @@ pub struct Level {
     pub http2_max_concurrent_streams: usize,
     pub http3_stream_buffer_size: u64,
     pub quic_retry: bool,
+    pub quic_gso: bool,
     pub http3: bool,
     pub http3_hq: bool,
     pub http3_max_concurrent_streams: u64,
@@ -1407,6 +1410,8 @@ pub struct Config {
     pub shutdown_timeout: Option<Duration>,
     pub timer_resolution: Duration,
     pub working_directory: Option<PathBuf>,
+    /// The arguments of "env", in order: a name to keep, or a NAME=value to set (environment()).
+    pub env: Vec<String>,
     pub user: Option<User>,
     pub warnings: Vec<String>,
     /// What nginx says it ignores at the level "emerg", yet goes on: accept filters, which Linux has not.
@@ -1428,6 +1433,26 @@ pub struct Config {
     pub upstreams: Vec<Arc<Upstream>>,
     /// The zones of proxy_cache_path and its kin, which the cache manager looks after.
     pub caches: Vec<Arc<crate::cache::Zone>>,
+}
+
+impl Config {
+    /// The environment nginx gives its workers and a new binary (ngx_set_environment): the
+    /// variables "env" names, in its order, each NAME=value as set and each NAME with its value in
+    /// `current` if it has one, and TZ from `current` unless "env" names TZ. Everything else is
+    /// left out. A name given twice is kept once, first as getenv() finds it.
+    pub fn environment(&self, current: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        let current: Vec<_> = current.into_iter().collect();
+        let tz = !self.env.iter().any(|e| e == "TZ" || e.starts_with("TZ="));
+        let mut out: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+        for e in self.env.iter().map(String::as_str).chain(tz.then_some("TZ")) {
+            let entry = match e.split_once('=') {
+                Some((name, value)) => Some((name.into(), value.into())),
+                None => current.iter().find(|(k, _)| k == e).cloned(),
+            };
+            if let Some(entry) = entry.filter(|(k, _)| !out.iter().any(|(o, _)| o == k)) { out.push(entry) }
+        }
+        out
+    }
 }
 
 #[derive(Debug)]
@@ -1551,7 +1576,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -1602,6 +1627,8 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
+            // Kept as written; nginx reads no more of it here either (ngx_set_env).
+            "env" => config.env.push(d.args[0].clone()),
             "user" if crate::config::analyzing() => {}
             "user" => config.user = Some(user(d)?),
             "error_log" => {
@@ -1635,6 +1662,10 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                         return Err(format!("\"{}\" directive invalid number in {}", e.name, e.at))
                     },
                     // The only method the reference nginx is built with on Linux (not poll or select); twinx uses its own.
+                    // The reference nginx is not built --with-debug, so ngx_event_debug_connection
+                    // only warns, with any argument (the address is read only under NGX_DEBUG),
+                    // and no connection gets debug logging: twinx has no debug level to give it.
+                    "debug_connection" => config.warnings.push(format!("\"debug_connection\" is ignored, you need to rebuild nginx using --with-debug option to enable it in {}", e.at)),
                     "use" if e.args[0] != "epoll" => return Err(format!("invalid event type \"{}\" in {}", e.args[0], e.at)),
                     _ => {}
                 }
@@ -1857,11 +1888,11 @@ const NOT_BUILT: &[&str] = &[
 /// ngx_load_module does: it must come before the blocks that use modules, the file, under the
 /// prefix, must be one dlopen() can open, and a module is loaded once. twinx has the modules it
 /// carries built in and loads nothing, so an accepted `load_module` has no effect: a directive
-/// of a module twinx lacks is still refused where it is used. Of dlopen()'s checks, those of
-/// a file that is there are made, with glibc's text: whether it can be read and starts as an
-/// ELF file; whether it is an nginx module would take loading it. A file that is not there is
-/// let be, where nginx fails: a host that runs twinx in nginx's place need not have nginx's
-/// modules installed, as the judge's twinx image has not (#1018).
+/// of a module twinx lacks is still refused where it is used. Of dlopen()'s checks, those that
+/// take no loading are made, with glibc's text: whether the file is there, can be read and
+/// starts as an ELF file; whether it is an nginx module would take loading it. A file that is
+/// not there fails as in nginx, so a host that runs twinx in nginx's place needs the modules
+/// its configuration names installed, as the judge's twinx image keeps them (#1018).
 fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(), String> {
     let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let name = file(&d.args[0]);
@@ -1870,11 +1901,7 @@ fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(),
     }
     let full = prefix.join(&d.args[0]);
     let text = |e: std::io::Error| e.to_string().split(" (os error").next().unwrap_or_default().to_string();
-    let opened = match std::fs::File::open(&full) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        opened => Some(opened),
-    };
-    let header = opened.map_or(Ok(()), |o| o.map_err(|e| format!("cannot open shared object file: {}", text(e))).and_then(|f| {
+    let header = std::fs::File::open(&full).map_err(|e| format!("cannot open shared object file: {}", text(e))).and_then(|f| {
         let mut head = Vec::with_capacity(64);
         std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut head).map_err(|e| format!("cannot read file data: {}", text(e)))?;
         match head.len() {
@@ -1882,7 +1909,7 @@ fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(),
             _ if !head.starts_with(b"\x7fELF") => Err("invalid ELF header".to_string()),
             _ => Ok(()),
         }
-    }));
+    });
     if let Err(e) = header {
         let full = full.display();
         return Err(format!("dlopen() \"{full}\" failed ({full}: {e}) in {}", d.at));
@@ -2175,7 +2202,7 @@ impl Builder<'_> {
                 // nginx reads the CRL only for a server that verifies clients.
                 let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone(), tls13: None };
                 if let Some((list, at)) = &l.ciphers {
-                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    crate::tls::server_ciphers(list, l.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
                 let extra = server_conf_commands("ssl_conf_command", &l.conf_commands, &mut options)?;
@@ -2401,7 +2428,7 @@ impl Builder<'_> {
                 let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
                 let trust: Vec<&Path> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
                 if let Some((list, at)) = &server.ciphers {
-                    crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
+                    crate::tls::server_ciphers(list, server.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
                 let extra = server_conf_commands("ssl_conf_command", &server.conf_commands, &mut options)?;
@@ -2549,7 +2576,7 @@ impl Builder<'_> {
                     commands.get_or_insert_default().push((d.args[0].clone(), value));
                     proxy_ssl.get_or_insert(s.proxy_ssl.is_some());
                 }
-                "ssl_session_cache" => (s.sessions.cache, s.sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (s.sessions.cache, s.sessions.builtin, s.sessions.zone) = self.session_cache(d)?,
                 "proxy_next_upstream_tries" => s.next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "proxy_next_upstream_timeout" => s.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_bind" => {
@@ -2674,7 +2701,10 @@ impl Builder<'_> {
         Ok(s)
     }
 
-    fn session_cache(&mut self, d: &Directive) -> Result<(bool, Option<&'static crate::shm::Zone>), String> {
+    /// The session cache of ssl_session_cache: whether sessions are kept, how many sessions the
+    /// builtin cache holds (nginx leaves OpenSSL's default of 20480 for "builtin" and calls
+    /// SSL_CTX_sess_set_cache_size(N) for "builtin:N"; the last one given wins), and the shared zone.
+    fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<&'static crate::shm::Zone>), String> {
         let at = |m: String| format!("{m} in {}", d.at);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;
@@ -2686,7 +2716,8 @@ impl Builder<'_> {
             zone = Some(crate::shm::zone(name, n).map_err(at)?);
         }
         let cache = d.args.iter().all(|a| a != "off" && a != "none");
-        Ok((cache, zone.filter(|_| cache)))
+        let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(crate::tls::BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });
+        Ok((cache, builtin.unwrap_or(crate::tls::BUILTIN), zone.filter(|_| cache)))
     }
 
     fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
@@ -2743,7 +2774,7 @@ impl Builder<'_> {
                 "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
                 "ssl_session_tickets" => l.sessions.tickets = flag(d).map_err(at)?,
-                "ssl_session_cache" => (l.sessions.cache, l.sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (l.sessions.cache, l.sessions.builtin, l.sessions.zone) = self.session_cache(d)?,
                 "ssl_session_timeout" => l.sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_conf_command" => {
                     if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
@@ -3171,7 +3202,7 @@ impl Builder<'_> {
         // nginx reads the list only for a server that does TLS; what twinx does not carry out is
         // refused there, or only noted when checking.
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
-            match crate::tls::ciphers(list) {
+            match crate::tls::server_ciphers(list, l.ssl_protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") && crate::config::analyzing() => crate::config::note(at, e),
                 Err(e) if e.ends_with("is not implemented by twinx") => return Err(format!("{e} in {at}")),
                 _ => {}
@@ -3425,8 +3456,7 @@ impl Builder<'_> {
                 "http3_hq" => level.http3_hq = flag(d).map_err(at)?,
                 "http3_max_concurrent_streams" => level.http3_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "quic_active_connection_id_limit" => level.quic_active_connection_id_limit = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                // Only checked: segmentation offload changes how datagrams are sent, not what a client gets.
-                "quic_gso" => { flag(d).map_err(at)?; }
+                "quic_gso" => level.quic_gso = flag(d).map_err(at)?,
                 "quic_host_key" => {
                     let path = self.path(&d.args[0]);
                     let key = std::fs::read(&path).map_err(|e| at(crate::spool::failed("open()", &path, &e)))?;
@@ -3434,7 +3464,7 @@ impl Builder<'_> {
                 }
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
-                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.builtin, level.ssl_sessions.zone) = self.session_cache(d)?,
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
@@ -3884,8 +3914,11 @@ impl Builder<'_> {
                     let n: u64 = d.args[0].parse().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
                     if !n.is_power_of_two() { return Err(at(format!("\"{}\" directive must be a power of two", d.name))) }
                 }
+                // nginx compiles a pool name with variables as a complex value and looks the pool
+                // up at run time, so only the variables are checked at load.
                 "aio" => match d.args[0].as_str() {
                     "on" | "off" | "threads" | "threads=default" => {}
+                    a if a.starts_with("threads=") && a[8..].contains('$') => { Template::parse(&a[8..]).map_err(at)?; }
                     a if a.starts_with("threads=") && self.thread_pools.iter().any(|p| *p == a[8..]) => {}
                     a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                     _ => return Err(invalid()),
@@ -7045,6 +7078,9 @@ mod tests {
         let c = build_text("thread_pool p threads=2 max_queue=16; timer_resolution 100ms; events { epoll_events 1; worker_aio_requests 16; accept_mutex on; accept_mutex_delay 100ms; } http { aio threads=p; server { location / { aio threads=default; } } } thread_pool q threads=1;").unwrap();
         assert_eq!(c.timer_resolution, Duration::from_millis(100));
         assert_eq!(build_text("events { }").unwrap().timer_resolution, Duration::ZERO);
+        // A pool name with variables is looked up at run time, as nginx does.
+        assert!(build_text("events { } http { aio threads=$host; server { location / { aio threads=pool_${uri}; } } }").is_ok());
+        assert!(build_text("events { } http { aio threads=$nope; }").unwrap_err().starts_with("unknown \"nope\" variable"));
         for (conf, err) in [
             ("thread_pool p threads=2; thread_pool p threads=3; events { }", "duplicate thread pool \"p\""),
             ("thread_pool p threads=0; events { }", "invalid threads value \"threads=0\""),
@@ -7221,6 +7257,12 @@ mod tests {
         assert_eq!(refused("ssl_session_cache builtin:1k;"), "invalid session cache \"builtin:1k\" in t.conf:1");
         assert_eq!(refused("ssl_session_cache builtin:;"), "invalid session cache \"builtin:\" in t.conf:1");
         assert!(build_text("http { ssl_session_cache builtin:1000; }").is_ok());
+        let builtin = |conf: &str| build_text(&format!("http {{ server {{ {conf} }} }}")).unwrap().servers[0].level.ssl_sessions.builtin;
+        assert_eq!(builtin("ssl_session_cache builtin:1000;"), 1000);
+        assert_eq!(builtin("ssl_session_cache builtin;"), 20480);
+        assert_eq!(builtin("ssl_session_cache builtin:1 builtin;"), 20480);
+        assert_eq!(builtin("ssl_session_cache builtin builtin:7;"), 7);
+        assert_eq!(builtin("ssl_session_cache shared:B:1m builtin:7;"), 7);
         assert_eq!(refused("ssl_session_cache shared:S:1m; server { ssl_session_cache builtin shared:S:2m; }"), "the size 2097152 of shared memory zone \"S\" conflicts with already declared size 1048576 in t.conf:1");
         assert!(build_text("http { ssl_session_cache shared:S:1m; server { ssl_session_cache shared:S:1m; } }").is_ok());
     }
@@ -7629,6 +7671,19 @@ mod tests {
     }
 
     #[test]
+    fn ssl_ciphers_of_only_dhe_suites_are_refused_without_tls13() {
+        // rustls has no DHE suite: with TLS 1.3 off nothing is left, so the list is refused; with
+        // it on, as nginx always offers the TLS 1.3 suites, twinx offers those alone.
+        let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
+        let refused = |at: &str| format!("\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx in t.conf:{at}");
+        assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nserver {{ {tls}\nssl_ciphers DHE-RSA-AES128-GCM-SHA256; }} }}")).unwrap_err(), refused("3"));
+        assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nssl_ciphers kDHE;\nserver {{ {tls} }} }}")).unwrap_err(), refused("2"));
+        for text in [format!("http {{ ssl_ciphers DHE; server {{ {tls} }} }}"), format!("http {{ ssl_protocols TLSv1.2 TLSv1.3; ssl_ciphers DHE-RSA-AES128-GCM-SHA256; server {{ {tls} }} }}"), "http { ssl_protocols TLSv1.2; ssl_ciphers DHE; server { listen 127.0.0.1:8080; } }".to_string()] {
+            assert!(build_text(&text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
     fn ssl_session_ticket_keys_with_early_data_are_refused() {
         let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
         let refused = |at: &str| format!("\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx in t.conf:{at}");
@@ -7779,15 +7834,12 @@ mod tests {
             "t.conf:6: \"image_filter_buffer\" directive is not supported by twinx: it needs libgd",
             "t.conf:8: host \"late.invalid\" not resolved",
         ]);
-        // Each is looked for wherever directives are read: in events, upstream, if and limit_except too.
-        let (built, notes) = analyzed("events { debug_connection 127.0.0.1; } http { upstream u { server 127.0.0.1:8081; perl d; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
+        // Each is looked for wherever directives are read: in upstream, if and limit_except too.
+        let (built, notes) = analyzed("events { } http { upstream u { server 127.0.0.1:8081; perl d; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
         assert!(built.is_ok(), "{built:?}");
-        let mut expected = vec!["t.conf:1: \"debug_connection\" directive is not implemented by twinx".to_string()];
-        expected.extend(["t.conf:1: unknown directive \"perl\""; 4].map(String::from));
-        assert_eq!(notes, expected);
+        assert_eq!(notes, ["t.conf:1: unknown directive \"perl\""; 4]);
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
-        assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), not_implemented("debug_connection"));
         assert_eq!(build_text("stream { server { listen 1; return 1; open_log_file_cache off; } }").unwrap_err(), not_implemented("open_log_file_cache"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
@@ -7864,8 +7916,7 @@ mod tests {
         let server = "events { }\nhttp { server { listen 127.0.0.1:8080; } }";
         let absolute = dir.join("modules/ngx_stream_geoip_module.so").display().to_string();
         // A module twinx lacks is accepted too: loading it has no effect, its directives are still refused.
-        // A file that is not there too, as a host running twinx in nginx's place may lack nginx's modules.
-        for path in ["load_module/modules/ngx_http_geoip_module.so", &absolute, "load_module/modules/ngx_http_image_filter_module.so", "load_module/missing.so"] {
+        for path in ["load_module/modules/ngx_http_geoip_module.so", &absolute, "load_module/modules/ngx_http_image_filter_module.so"] {
             assert!(build_text(&format!("load_module {path};\n{server}")).is_ok(), "{path}");
             let (built, notes) = analyzed(&format!("load_module {path};\n{server}"));
             assert!(built.is_ok(), "{path}: {built:?}");
@@ -7879,6 +7930,8 @@ mod tests {
             format!("dlopen() \"{full}\" failed ({full}: {why}) in t.conf:1")
         };
         let refused = [
+            // A file that is not there fails as in nginx, with glibc's dlerror() text.
+            ("load_module load_module/missing.so;\nevents { }".to_string(), failed("load_module/missing.so", "cannot open shared object file: No such file or directory")),
             ("load_module load_module/modules;\nevents { }".to_string(), failed("load_module/modules", "cannot read file data: Is a directory")),
             ("load_module load_module/short.so;\nevents { }".to_string(), failed("load_module/short.so", "file too short")),
             ("load_module load_module/text.so;\nevents { }".to_string(), failed("load_module/text.so", "invalid ELF header")),
@@ -8125,16 +8178,12 @@ mod tests {
         assert_eq!(refused("events { } http { server { location / { if ($uri) { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { } http { server { location / { limit_except GET { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
         assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; userid_p3p x; } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
-        // Where nginx allows it, it is only noted and left out.
-        let (built, notes) = analyzed("events {\ndebug_connection 127.0.0.1;\n}\nhttp {\nlimit_req_zone $binary_remote_addr zone=z:1m rate=1r/s;\n}");
-        assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:2: \"debug_connection\" directive is not implemented by twinx"]);
-        // What is inside a skipped block is looked at too.
+        // Where nginx allows it, it is only noted and left out, inside a skipped block too.
         let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; open_log_file_cache off; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:1: \"open_log_file_cache\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
-        assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), "\"debug_connection\" directive is not implemented by twinx in t.conf:1");
+        assert_eq!(build_text("stream { server { listen 1; return 1; open_log_file_cache off; } }").unwrap_err(), "\"open_log_file_cache\" directive is not implemented by twinx in t.conf:1");
     }
 
     #[test]
@@ -8713,6 +8762,38 @@ mod tests {
     }
 
     #[test]
+    fn env_keeps_and_sets_variables_as_nginx_does() {
+        let c = build_text("env A;\nenv B=1;\nenv C=x=y;\nenv A=2;\nenv MISSING;\nevents { }").unwrap();
+        assert_eq!(c.env, ["A", "B=1", "C=x=y", "A=2", "MISSING"]);
+        let pairs = |v: Vec<(std::ffi::OsString, std::ffi::OsString)>| v.into_iter().map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect::<Vec<_>>();
+        let parent = [("PATH", "/bin"), ("A", "a"), ("TZ", "UTC"), ("HOME", "/h")];
+        let env = |c: &Config, parent: &[(&str, &str)]| pairs(c.environment(parent.iter().map(|(k, v)| ((*k).into(), (*v).into()))));
+        // Everything else is left out; TZ is kept though not named; the first A wins, as getenv() finds it.
+        assert_eq!(env(&c, &parent), ["A=a", "B=1", "C=x=y", "TZ=UTC"]);
+        // A name the parent does not have is not set; neither is TZ.
+        assert_eq!(env(&c, &[("PATH", "/bin")]), ["B=1", "C=x=y", "A=2"]);
+        // TZ named by "env" is not added again.
+        let tz = build_text("env TZ=JST-9;\nevents { }").unwrap();
+        assert_eq!(env(&tz, &parent), ["TZ=JST-9"]);
+        assert_eq!(env(&build_text("events { }").unwrap(), &parent), ["TZ=UTC"]);
+        // Any argument is taken, as ngx_set_env takes it.
+        assert!(build_text("env =x;\nevents { }").is_ok());
+        assert_eq!(build_text("events { }\nhttp { env A; }").unwrap_err(), "\"env\" directive is not allowed here in t.conf:2");
+    }
+
+    #[test]
+    fn debug_connection_is_ignored_with_nginx_warning_as_in_a_build_without_debug() {
+        // Any one argument, as ngx_event_debug_connection reads the address only --with-debug.
+        let c = build_text("events {\ndebug_connection 127.0.0.1;\ndebug_connection unix:;\ndebug_connection not-an-address.invalid;\n}").unwrap();
+        let warning = |line: usize| format!("\"debug_connection\" is ignored, you need to rebuild nginx using --with-debug option to enable it in t.conf:{line}");
+        assert_eq!(c.warnings, [warning(2), warning(3), warning(4)]);
+        let (built, notes) = analyzed("events {\ndebug_connection 10.0.0.1/8;\n}");
+        assert_eq!(built.unwrap().warnings, [warning(2)]);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(build_text("debug_connection 127.0.0.1;\nevents { }").unwrap_err(), "\"debug_connection\" directive is not allowed here in t.conf:1");
+    }
+
+    #[test]
     fn a_wrong_argument_count_is_refused_as_nginx_refuses_it() {
         // As nginx 1.30.6 refuses each, whether twinx implements the directive or skips it.
         let refused = |text: &str| analyzed(text).0.unwrap_err();
@@ -8722,6 +8803,8 @@ mod tests {
         assert_eq!(refused("events { accept_mutex; }"), invalid("accept_mutex", 1));
         assert_eq!(refused("events { accept_mutex on off; }"), invalid("accept_mutex", 1));
         assert_eq!(refused("env;\nevents { }"), invalid("env", 1));
+        assert_eq!(refused("events { debug_connection; }"), invalid("debug_connection", 1));
+        assert_eq!(refused("events { debug_connection 127.0.0.1 ::1; }"), invalid("debug_connection", 1));
         assert_eq!(refused("env A B;\nevents { }"), invalid("env", 1));
         assert_eq!(refused("events { } http { gzip_buffers 4; }"), invalid("gzip_buffers", 1));
         assert_eq!(refused("events { } http { gzip_no_buffer on off; }"), invalid("gzip_no_buffer", 1));
@@ -9025,11 +9108,15 @@ mod tests {
         assert_eq!(options(&c.servers[0].level), (false, true, 10, 5));
         assert_eq!(options(&c.servers[1].level), (true, false, 1, 3));
         assert_eq!(options(&build_text("http { server { } }").unwrap().servers[0].level), (true, false, 128, 2));
+        let gso = build_text("http { quic_gso on; server { } server { quic_gso off; } }").unwrap();
+        assert_eq!((gso.servers[0].level.quic_gso, gso.servers[1].level.quic_gso), (true, false));
+        assert!(!build_text("http { server { } }").unwrap().servers[0].level.quic_gso);
         for (conf, err) in [
             ("http3 yes;", "invalid value \"yes\" in \"http3\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("http3_max_concurrent_streams x;", "invalid number in t.conf:1"),
             ("quic_active_connection_id_limit x;", "invalid number in t.conf:1"),
             ("quic_gso on; quic_gso on;", "\"quic_gso\" directive is duplicate in t.conf:1"),
+            ("quic_gso yes;", "invalid value \"yes\" in \"quic_gso\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("server { location / { http3_hq on; } }", "\"http3_hq\" directive is not allowed here in t.conf:1"),
         ] {
             assert_eq!(build_text(&format!("http {{ {conf} }}")).unwrap_err(), err, "{conf}");
