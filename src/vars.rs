@@ -245,15 +245,16 @@ pub fn set_used() -> bool {
 
 /// ngx_http_rewrite_var: a variable "set" declares, read before it has a value, makes nginx log
 /// at warn `using uninitialized "NAME" variable` when uninitialized_variable_warn is on. nginx keeps
-/// the empty value it gives the variable for the request, so it warns once a request.
+/// the empty value it gives the variable for the request, so it warns once a request, and also with
+/// the directive off: a later read, in a location where it is on, finds the kept value and is not warned of.
 fn uninitialized(r: &Request, name: &str) {
     if !SET.lock().unwrap().iter().any(|n| n == name) { return }
-    let Some(logs) = r.shared.uninitialized.lock().unwrap().clone() else { return };
     {
         let mut warned = r.shared.warned.lock().unwrap();
         if warned.iter().any(|n| n == name) { return }
         warned.push(name.to_string());
     }
+    let Some(logs) = r.shared.uninitialized.lock().unwrap().clone() else { return };
     crate::http::log_to(&logs, r, "warn", &format!("using uninitialized \"{name}\" variable"), "");
 }
 

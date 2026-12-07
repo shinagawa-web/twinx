@@ -8,7 +8,8 @@
 # has a value, makes nginx log at warn 'using uninitialized "NAME" variable'
 # (ngx_http_rewrite_module.c, ngx_http_rewrite_var) once a request, as the
 # empty value it gives the variable is kept for the request. With the
-# directive off, nothing is logged.
+# directive off, nothing is logged, and the empty value is kept all the same,
+# so a later read in the same request is not warned of even where it is on.
 
 ###############################################################################
 
@@ -27,7 +28,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http rewrite/)->plan(5);
+my $t = Test::Nginx->new()->has(qw/http rewrite/)->plan(6);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -66,6 +67,17 @@ http {
             uninitialized_variable_warn off;
             return 200 "a=$a";
         }
+
+        location /rewrite_off {
+            error_log %%TESTDIR%%/rewrite.log warn;
+            uninitialized_variable_warn off;
+            rewrite ^ /rewrite_on?a=$a last;
+        }
+
+        location /rewrite_on {
+            error_log %%TESTDIR%%/rewrite.log warn;
+            return 200 "a=$a";
+        }
     }
 }
 
@@ -79,6 +91,7 @@ like(http_get('/set'), qr/a=1/, 'set variable');
 http_get('/on');
 http_get('/twice');
 http_get('/off');
+http_get('/rewrite_off');
 
 $t->stop();
 
@@ -89,5 +102,7 @@ like($t->read_file('on.log'),
 my @twice = $t->read_file('twice.log') =~ /using uninitialized "a" variable/g;
 is(scalar @twice, 1, 'warned once a request');
 unlike($t->read_file('off.log'), qr/uninitialized/, 'no warn when off');
+unlike($t->read_file('rewrite.log'), qr/uninitialized/,
+	'no warn of a value kept while off');
 
 ###############################################################################
