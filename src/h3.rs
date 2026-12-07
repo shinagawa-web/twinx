@@ -1017,9 +1017,9 @@ mod tests {
     #[test]
     fn the_same_host_key_gives_the_same_reset_and_token_keys() {
         use quinn_proto::crypto::{HandshakeTokenKey, HmacKey};
-        let (reset, token) = keys(b"host key one");
-        let (same_reset, same_token) = keys(b"host key one");
-        let (other_reset, other_token) = keys(b"host key two");
+        let (reset, token) = host_keys(b"host key one");
+        let (same_reset, same_token) = host_keys(b"host key one");
+        let (other_reset, other_token) = host_keys(b"host key two");
         let mut tag = vec![0; reset.signature_len()];
         reset.sign(b"connection id", &mut tag);
         assert!(same_reset.verify(b"connection id", &tag).is_ok());
