@@ -134,12 +134,19 @@ twinx accepts these options and does nothing with them, because what they change
 - `use`: only chooses nginx's connection processing method; twinx has its own, and the answers are the same. twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`, `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`.
 - `gzip_buffers`: only sizes the buffers nginx compresses a response into; twinx compresses in its own, and the body after decoding is the same. twinx checks the values as nginx does.
 - `reset_timedout_connection`: only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx checks the value as nginx does.
-- `aio`: only makes nginx read files asynchronously or in a thread pool; the answers are the same. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=default`, since twinx has no `thread_pool`.
-- `aio_write`: only makes nginx write temporary files asynchronously; the answers are the same. twinx checks the value as nginx does.
 - `ssl_buffer_size`: only sizes the TLS records nginx sends; the answers over TLS 1.2 and 1.3 are the same. twinx checks the value as nginx does.
-- `ssl_dhparam`: nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security level asks for.
+- `ssl_dhparam`: nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3 suites alone.
 - `uninitialized_variable_warn`: only decides whether nginx warns in its error log of a variable used before it is set; twinx never writes that warning, as nginx with `off`, and the response is the same. twinx checks the value as nginx does.
 - `http2_max_field_size` / `http2_max_header_size` / `http2_max_requests`: obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the answers are the same.
+
+## Validated: checked, no effect in twinx
+
+twinx reads these directives and checks their values exactly as nginx 1.30.6 does, refusing what nginx refuses, but they have no effect in twinx, for the reason given: nothing a client or an operator sees could change with them. They are not no-ops, which change nothing a client sees although twinx could carry them out.
+
+- `aio`: only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines or `default`. nginx also takes a pool name with variables (`threads=$pool`), which twinx still refuses (#1017).
+- `aio_write`: only makes nginx write temporary files in a thread pool; no answer changes. twinx checks the value as nginx does.
+- `thread_pool`: only sets the threads and queue of the pool nginx reads files in with `aio threads`; twinx's I/O threads are tokio's, so a thread count can never match, and no answer changes. twinx checks the name, `threads=` and `max_queue=` as nginx does.
+- `read_ahead`: on Linux nginx only passes it to posix_fadvise(), which nothing outside the kernel sees; no answer changes. twinx checks the size as nginx does.
 
 ## ngx_conf_module
 

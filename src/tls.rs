@@ -628,6 +628,10 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
     let refuse = || format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
     // OpenSSL's list of (suite, active), in order; a suite removed for good is taken out.
     let mut order: Vec<(usize, bool)> = (0..CIPHER_NAMES.len()).map(|i| (i, false)).collect();
+    // OpenSSL's DHE aliases and suites, which rustls has not; whether the words that add only
+    // suites rustls has not add DHE ones alone.
+    let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || CIPHERS.iter().any(|c| c.1 == part && part.starts_with("DHE-"));
+    let mut only_dhe: Option<bool> = None;
     let (rest, mut known) = match list.strip_prefix("DEFAULT") {
         Some(rest) => { order.iter_mut().for_each(|e| e.1 = true); (rest.strip_prefix(':').unwrap_or(rest), true) }
         None => (list, false),
@@ -641,11 +645,17 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
         } else {
             body.split('+').map(|part| match CIPHER_NAMES.iter().position(|n| n.1 == part) {
                 Some(i) => Some(1u8 << i),
+                // A DHE suite OpenSSL has and rustls has not takes none here.
+                None if dhe(part) && part.contains('-') => Some(0),
                 None => CIPHER_ALIASES.iter().find(|a| a.0 == part).map(|a| a.1),
             }).try_fold(0x3fu8, |set, part| Some(set & part?))
         };
         // OpenSSL skips a word with a part it does not know.
         let Some(set) = set else { continue };
+        // A word that adds only suites rustls has not: DHE ones, or others.
+        if op == b'=' && set == 0 && word != "@STRENGTH" {
+            if body.split('+').any(dhe) { only_dhe = Some(only_dhe.unwrap_or(true)) } else { only_dhe = Some(false) }
+        }
         let has = |e: &(usize, bool)| set & (1 << e.0) != 0;
         let (picked, others): (Vec<(usize, bool)>, Vec<_>) = match (word, op) {
             // Active suites move to the end by strength, highest first; the sort is stable.
@@ -667,8 +677,23 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
     let suite = |i: usize| all.iter().find(|s| s.suite() == CIPHER_NAMES[i].0).copied();
     let tls12: Vec<_> = order.iter().filter(|e| e.1).filter_map(|e| suite(e.0)).collect();
     // nginx takes a list of only suites rustls does not have.
+    if tls12.is_empty() && known && only_dhe == Some(true) { return Err(DHE_ONLY.to_string()) }
     if tls12.is_empty() { return Err(if known { refuse() } else { format!("SSL_CTX_set_cipher_list(\"{list}\") failed") }) }
     Ok(all.iter().filter(|s| s.tls13().is_some()).copied().chain(tls12).collect())
+}
+
+/// The refusal of a cipher list that allows only DHE suites, which rustls has not.
+pub const DHE_ONLY: &str = "\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx";
+
+/// The suites of a server's "ssl_ciphers" with its "ssl_protocols" (TLS 1.2, TLS 1.3). OpenSSL
+/// takes a list of only DHE suites, and with TLS 1.3 on nginx always offers the TLS 1.3 suites as
+/// well: twinx offers those alone, since rustls has no DHE suite (and so does not use
+/// "ssl_dhparam"). With TLS 1.3 off nothing would be left, so that list is refused.
+pub fn server_ciphers(list: &str, protocols: [bool; 2]) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
+    match ciphers(list) {
+        Err(e) if e == DHE_ONLY && protocols[1] => Ok(rustls::crypto::ring::DEFAULT_CIPHER_SUITES.iter().filter(|s| s.tls13().is_some()).copied().collect()),
+        suites => suites,
+    }
 }
 
 /// The TLS 1.3 suites of an OpenSSL "Ciphersuites" list, in its order. A name OpenSSL does not know
@@ -774,7 +799,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let templates = || files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
     let named = named.map(|cache| Named { files: templates().unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache });
     let trusted = trust.iter().map(|p| trusted(p)).collect::<Result<Vec<_>, _>>()?.concat();
-    let suites = options.ciphers.as_deref().map(ciphers).transpose()?;
+    let suites = options.ciphers.as_deref().map(|list| server_ciphers(list, options.protocols)).transpose()?;
     let groups = options.curves.as_deref().map(curves).transpose()?;
     let suites = with_tls13(suites.unwrap_or_else(|| provider().cipher_suites.clone()), options.tls13.as_deref());
     let suites = CryptoProvider { cipher_suites: suites, kx_groups: groups.unwrap_or_else(|| provider().kx_groups.clone()), ..(*provider()).clone() };
@@ -1968,6 +1993,15 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(tls12("aRSA:-AES128:AES128").unwrap(), "RSA-AES256-GCM-SHA384:RSA-CHACHA20-POLY1305:RSA-AES128-GCM-SHA256:ECDSA-AES128-GCM-SHA256");
         assert_eq!(tls12("aRSA:!AES128:AES128").unwrap(), "RSA-AES256-GCM-SHA384:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("ECDHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES128-GCM-SHA256:AES128-SHA").unwrap(), "RSA-AES128-GCM-SHA256");
+        // A list of only DHE suites: refused with TLS 1.3 off, the TLS 1.3 suites alone with it on.
+        for list in ["DHE", "kDHE:EDH", "DHE-RSA-AES128-GCM-SHA256", "DHE-RSA-AES128-GCM-SHA256:DHE-RSA-CHACHA20-POLY1305", "DHE+AESGCM", "EDH:unknown"] {
+            assert_eq!(ciphers(list).unwrap_err(), DHE_ONLY, "{list}");
+            assert_eq!(server_ciphers(list, [true, false]).unwrap_err(), DHE_ONLY, "{list}");
+            assert!(server_ciphers(list, [true, true]).unwrap().iter().all(|s| s.tls13().is_some()), "{list}");
+        }
+        assert_eq!(tls12("DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256").unwrap(), "RSA-AES128-GCM-SHA256");
+        // A list that adds other suites rustls has not is not of only DHE ones.
+        assert_eq!(server_ciphers("DHE:RSA", [true, true]).unwrap_err(), "\"ssl_ciphers\" value \"DHE:RSA\" is not implemented by twinx");
         let refused = |list: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
         for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL"] {
             assert_eq!(tls12(list).unwrap_err(), refused(list));
