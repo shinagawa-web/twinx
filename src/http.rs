@@ -571,6 +571,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         };
         let busy = Busy::new();
         drop(fresh.take());
+        r.shared.reset_timedout.store(level.reset_timedout_connection, Ordering::Relaxed);
         idle = exchange(&mut stream, server, &r, parsed, found, local, &buf).await;
         min_idle = level.keepalive_min_timeout;
         nodelay = r.shared.nodelay.load(Ordering::Relaxed);
@@ -584,7 +585,8 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
         // reset_timedout_connection: nginx sets SO_LINGER 0 on a timed-out connection (not on
         // QUIC) and closes it at once, so the client gets an RST, not a FIN or close_notify.
-        let reset = level.reset_timedout_connection && idle.is_none() && r.shared.timedout.load(Ordering::Relaxed) && stream.tcp().is_some();
+        // The setting is the final location's, which exchange leaves in Shared.
+        let reset = r.shared.reset_timedout.load(Ordering::Relaxed) && idle.is_none() && r.shared.timedout.load(Ordering::Relaxed) && stream.tcp().is_some();
         if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing) && !reset) {
             let drained = if late { discard(&mut u, &mut stream, level.max_body, lingering(level)).await } else { pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_ok() };
             if !drained { return; }
@@ -2755,10 +2757,14 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let sent = Sent { status, bytes, body, complete: written && !cut && !silent, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
-    // As nginx's c->timedout: `return 444` closes the connection as a timeout does, and so does a
-    // send that did not finish (send_timeout; a client that left gets nothing either way). An
-    // upstream that failed mid-answer is not a timeout of the client.
-    if [408, 444].contains(&status) || !written && !cut { r.shared.timedout.store(true, Ordering::Relaxed); }
+    // As nginx's c->timedout: `return 444` (NGX_HTTP_CLOSE) closes the connection as a timeout
+    // does, and so does a send that did not finish (send_timeout; a client that left gets nothing
+    // either way). `return 408` closes with a FIN, as nginx's NGX_HTTP_REQUEST_TIME_OUT branch
+    // does not set c->timedout, and an upstream that failed mid-answer is not a timeout of the
+    // client. The read timeouts set it where they fire.
+    if status == 444 || !written && !cut { r.shared.timedout.store(true, Ordering::Relaxed); }
+    // nginx reads reset_timedout_connection from the location the request ends in.
+    r.shared.reset_timedout.store(level.reset_timedout_connection, Ordering::Relaxed);
     recycle(out);
     (written && keepalive && !silent && !cut).then_some(level.keepalive_timeout)
 }

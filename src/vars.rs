@@ -31,6 +31,9 @@ pub struct Shared {
     pub internal: std::sync::atomic::AtomicBool,
     pub body_read: std::sync::atomic::AtomicBool,
     pub timedout: std::sync::atomic::AtomicBool,
+    /// reset_timedout_connection of the location that ends the request (after rewrite...last,
+    /// error_page and internal redirects), as nginx reads it from the request it frees.
+    pub reset_timedout: std::sync::atomic::AtomicBool,
     pub limit_req: std::sync::OnceLock<&'static str>,
     pub limited: std::sync::Mutex<Option<Box<crate::http::Response>>>,
     pub limit_conn: std::sync::OnceLock<&'static str>,

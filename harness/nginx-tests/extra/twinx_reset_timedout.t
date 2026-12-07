@@ -8,7 +8,9 @@
 # c->timedout for NGX_HTTP_CLOSE). Three cases, each with the directive on and
 # off: `return 444`, a client that sends half of its body (client_body_timeout)
 # and a client that does not read a large answer (send_timeout). The client
-# reads until EOF or an error, and the test checks which one it got.
+# reads until EOF or an error, and the test checks which one it got. Two more
+# with it on: `return 408` is not a timeout (FIN), and the setting is the one
+# of the location the request ends in, after `rewrite ... last` (RST).
 # Checked against nginx 1.30.6.
 
 ###############################################################################
@@ -65,6 +67,19 @@ http {
             location = /on/body {
                 proxy_pass http://127.0.0.1:8081/;
             }
+
+            location = /on/408 {
+                return 408;
+            }
+        }
+
+        location = /rewritten {
+            rewrite ^ /final last;
+        }
+
+        location = /final {
+            reset_timedout_connection on;
+            return 444;
         }
 
         location /off/ {
@@ -96,7 +111,7 @@ EOF
 # far more than the socket buffers of both ends hold, so that the send stalls
 $t->write_file('big.bin', 'x' x (64 * 1024 * 1024));
 
-$t->plan(6)->run();
+$t->plan(8)->run();
 
 ###############################################################################
 
@@ -114,6 +129,11 @@ for my $how ('on', 'off') {
 		. "Connection: close" . CRLF . CRLF, 3), $want,
 		"send_timeout, $how");
 }
+
+is(ended("GET /on/408 HTTP/1.1" . CRLF . "Host: localhost" . CRLF . CRLF),
+	'eof', 'return 408 is no timeout');
+is(ended("GET /rewritten HTTP/1.1" . CRLF . "Host: localhost" . CRLF . CRLF),
+	'reset', 'setting of the location after rewrite');
 
 ###############################################################################
 
