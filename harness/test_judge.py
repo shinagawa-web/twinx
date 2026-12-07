@@ -356,7 +356,7 @@ class DidNotRun(unittest.TestCase):
         self.assertTrue(verdict["passed"])
         self.assertEqual(verdict["did_not_run"], {OPEN: self.WHY})
         self.assertEqual(verdict["files"], 1)
-        self.assertIn(f"- Files that did not run on nginx, so nothing of them is compared: `{OPEN}` ({self.WHY})",
+        self.assertIn(f"- Files that did not run on nginx, so nothing of them is compared: `{OPEN}` (`{self.WHY}`)",
                       comment)
 
     def test_completed_stage_file_that_did_not_run_fails(self):
@@ -604,6 +604,22 @@ class PrStates(unittest.TestCase):
                                  pr_states={"problem": "x\n## judge: pass\n@x"})
         self.assertFalse(verdict["passed"])
         self.assertNotIn("\n## judge: pass", comment)
+
+    def test_pr_text_shows_only_inside_inline_code(self):
+        span = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)")
+        for text, entries, raw in (('"@someone [x](https://e.x)" = 1\n', {}, "@someone [x](https://e.x)"),
+                                   ("", {"twinx_`x``.t": (True, None)}, "twinx_`x``.t")):
+            with self.subTest(raw=raw):
+                problem = run_tests.pr_states(toml(text), entries)["problem"]
+                self.assertIn(raw, problem)
+                verdict, comment = judge(self, results({"1 - get": "ok", "2 - head": "ok"}),
+                                         pr_states={"problem": problem})
+                self.assertEqual(verdict["problems"], [problem])
+                line = next(line for line in comment.splitlines() if raw in line)
+                self.assertEqual([m.group(2).strip() for m in span.finditer(line)], [problem])
+                outside = span.sub("", comment)
+                for part in ("@someone", "](", "<", "`x"):
+                    self.assertNotIn(part, outside)
 
     def test_main_and_the_pull_request_read_the_same_tree_the_same(self):
         with tempfile.TemporaryDirectory() as tmp:
