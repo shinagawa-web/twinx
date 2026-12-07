@@ -148,6 +148,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("map", STREAM, 2, 2, true),
     ("split_clients", STREAM, 2, 2, true),
     ("geo", STREAM, 1, 2, true),
+    ("geoip_country", STREAM, 1, 2, false),
+    ("geoip_city", STREAM, 1, 2, false),
+    ("geoip_org", STREAM, 1, 2, false),
     ("limit_conn_zone", STREAM, 2, 2, false),
     ("limit_conn", SSM, 2, 2, false),
     ("limit_conn_dry_run", SSM, 1, 1, false),
@@ -2190,7 +2193,7 @@ impl Builder<'_> {
         }
         for d in block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|e| e.name == "set" && e.args.len() == 2) {
             let name = d.args[0].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[0], d.at))?;
-            if crate::stream_proxy::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
+            if crate::stream_proxy::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) || crate::geoip::VARIABLES.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
             self.stream_maps.push(name.to_string());
         }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
@@ -2338,6 +2341,7 @@ impl Builder<'_> {
         }
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
+        crate::geoip::configure_stream(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>())?;
         let mut servers: Vec<Arc<crate::stream_proxy::Server>> = Vec::new();
         let mut ats = Vec::new();
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
@@ -8003,6 +8007,33 @@ mod tests {
         assert_eq!(build_text("stream { server { listen 9000; return 1; set v 1; } }").unwrap_err(), "invalid variable name \"v\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 9000; return 1; set $Remote_Addr 1; } }").unwrap_err(), "the duplicate \"Remote_Addr\" variable in t.conf:1");
         assert!(build_text("stream { set $v 1; server { listen 9000; return 1; } }").is_err());
+    }
+
+    #[test]
+    fn stream_geoip_databases_are_checked_as_nginx_checks_them() {
+        let dir = std::env::temp_dir().join(format!("twinx-stream-geoip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let country = dir.join("country.dat");
+        std::fs::write(&country, [0; 12]).unwrap();
+        let path = country.display();
+        let server = "server { listen 9000; return \"$geoip_country_code $geoip_city $geoip_org\"; }";
+        let c = build_text(&format!("stream {{ geoip_country {path}; {server} }}")).unwrap();
+        assert!(c.stream[0].ret.as_ref().unwrap().iter().any(|p| *p == crate::stream_proxy::Piece::Var("geoip_country_code".into())));
+        assert!(build_text(&format!("stream {{ geoip_country {path} utf8; {server} }}")).is_ok());
+        let missing = dir.join("missing.dat");
+        let cases = [
+            (format!("stream {{ geoip_country {}; {server} }}", missing.display()), format!("GeoIP_open(\"{}\") failed in t.conf:1", missing.display())),
+            (format!("stream {{ geoip_country {path} latin1; {server} }}"), "invalid parameter \"latin1\" in t.conf:1".to_string()),
+            (format!("stream {{ geoip_city {path}; {server} }}"), format!("invalid GeoIP City database \"{path}\" type:1 in t.conf:1")),
+            (format!("stream {{ geoip_org {path}; {server} }}"), format!("invalid GeoIP database \"{path}\" type:1 in t.conf:1")),
+            (format!("stream {{ geoip_country {path};\ngeoip_country {path}; {server} }}"), "\"geoip_country\" directive is duplicate in t.conf:2".to_string()),
+            (format!("stream {{ server {{ listen 9000; return 1; geoip_country {path}; }} }}"), "\"geoip_country\" directive is not allowed here in t.conf:1".to_string()),
+            ("stream { server { listen 9000; return 1; set $geoip_org 1; } }".to_string(), "the duplicate \"geoip_org\" variable in t.conf:1".to_string()),
+        ];
+        for (text, error) in cases {
+            assert_eq!(build_text(&text).unwrap_err(), error, "{text}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
