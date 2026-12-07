@@ -2637,7 +2637,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         Some(length) => if length.is_none_or(|n| n as u64 >= level.gzip_min_length) && gzips(level, &resp) {
             resp.vary = true;
             if gzip_ok(r, level, Some(&resp)) {
-                coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), length.map(|n| n as u64)));
+                coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), length.map(|n| n as u64)).shaped((level.postpone_gzipping, level.gzip_no_buffer)));
                 resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
             }
         },
@@ -2647,7 +2647,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
                 if gzip_ok(r, level, Some(&resp)) {
                     if resp.len() as u64 > PIECE || r.method == "HEAD" {
                         let length = resp.len() as u64;
-                        coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(length)));
+                        coded(&mut resp, Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(length)).shaped((level.postpone_gzipping, level.gzip_no_buffer)));
                         resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
                     } else { load(r, level, &mut resp); }
                 }
@@ -3925,7 +3925,7 @@ fn gzip(r: &Request, level: &Level, resp: &mut Response) {
     if !gzip_ok(r, level, Some(resp)) { return; }
     recoded(resp);
     resp.headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
-    let (mut coder, mut body) = (Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(resp.bytes().len() as u64)), Vec::new());
+    let (mut coder, mut body) = (Coder::gzip_at(Some(r.shared.clone()), level.gzip_deflate(), Some(resp.bytes().len() as u64)).shaped((level.postpone_gzipping, level.gzip_no_buffer)), Vec::new());
     loop {
         let all = coder.code(resp.bytes(), false, false).unwrap_or(true);
         if all { let _ = coder.end(); }
