@@ -138,8 +138,8 @@ VALIDATED = [
     ("aio",
      "only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the"
      " value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines"
-     " or `default`. nginx also takes a pool name with variables (`threads=$pool`), which twinx still"
-     " refuses (#1017)."),
+     " or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and"
+     " whose pool nginx looks up at run time."),
     ("aio_write",
      "only makes nginx write temporary files in a thread pool; no answer changes. twinx checks the value"
      " as nginx does."),
