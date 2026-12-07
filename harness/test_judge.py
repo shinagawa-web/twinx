@@ -92,6 +92,32 @@ class Judge(unittest.TestCase):
         self.assertIn(f"Docs only, not measured: the pull request changes only {same_as_main.DESCRIPTION}", comment)
         self.assertNotIn("nginx-tests files passing", comment)
 
+    def test_extra_tests_from_the_pull_request_are_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listed = Path(tmp) / "pr-extra-tests"
+            listed.write_text("changed\ttwinx_b.t\nadded\ttwinx_new.t\nchanged\ttwinx_a.t\n"
+                              "deleted\ttwinx_gone.t\nignored\ttwinx_link.t\n"
+                              "changed\t../x.t\nchanged\t`x`.t\nrenamed\ttwinx_c.t\n")
+            verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}),
+                                          extra=["--pr-extra-tests", str(listed)])
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["pr_extra_tests"], {
+            "changed": ["twinx_a.t", "twinx_b.t"], "added": ["twinx_new.t"],
+            "deleted": ["twinx_gone.t"], "ignored": ["twinx_link.t"]})
+        self.assertIn("- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on "
+                      "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where main's stages.toml lists them) "
+                      "`twinx_new.t`; deleted (main's copy runs) `twinx_gone.t`; "
+                      "not a regular file (main's copy runs) `twinx_link.t`\n", comment)
+
+    def test_no_extra_tests_from_the_pull_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listed = Path(tmp) / "pr-extra-tests"
+            listed.write_text("")
+            verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}),
+                                          extra=["--pr-extra-tests", str(listed)])
+        self.assertNotIn("pr_extra_tests", verdict)
+        self.assertNotIn("Extra tests", comment)
+
     def test_clean_passes(self):
         verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}))
         self.assertTrue(verdict["passed"])

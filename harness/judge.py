@@ -40,6 +40,16 @@ REPO = Path(os.environ.get("TWINX_REPO") or Path(__file__).resolve().parent.pare
 
 FIXER_MAY_TOUCH = ("src/", "tests/", "benches/", "Cargo.toml", "Cargo.lock")
 
+# What judge.yml did with each harness/nginx-tests/extra/*.t the pull request changes, as
+# the lines "<state>\t<name>" it writes: the label the comment gives each state.
+PR_EXTRA_STATES = {
+    "changed": "changed",
+    "added": "added (run where main's stages.toml lists them)",
+    "deleted": "deleted (main's copy runs)",
+    "ignored": "not a regular file (main's copy runs)",
+}
+PR_EXTRA_NAME = re.compile(r"[A-Za-z0-9_.-]+\.t")
+
 
 def changed_files(base, head):
     out = subprocess.run(
@@ -117,6 +127,25 @@ def counts(names, reference, results, expected):
     return c
 
 
+def pr_extra_tests(path):
+    """State -> the names of the extra tests judge.yml took from the pull request, or not."""
+    found = {}
+    for line in (Path(path).read_text().splitlines() if path else []):
+        state, _, name = line.partition("\t")
+        if state in PR_EXTRA_STATES and PR_EXTRA_NAME.fullmatch(name):
+            found.setdefault(state, []).append(name)
+    return {state: sorted(found[state]) for state in PR_EXTRA_STATES if state in found}
+
+
+def pr_extra_lines(verdict):
+    found = verdict.get("pr_extra_tests")
+    if not found:
+        return []
+    return ["- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on twinx: "
+            + "; ".join(f"{PR_EXTRA_STATES[state]} " + ", ".join(f"`{n}`" for n in names)
+                        for state, names in found.items())]
+
+
 def stage_range(stages):
     return f"{stages[0]}-{stages[-1]}" if len(stages) > 1 else (str(stages[0]) if stages else "none")
 
@@ -127,11 +156,13 @@ def markdown(verdict):
         lines += ["Problems:", ""] + [f"- {p}" for p in verdict["problems"]] + [""]
     role = f"- Role: {verdict['role'] or 'unknown'}" + (f", target `{verdict['target']}`" if verdict["target"] else "")
     if verdict.get("docs_only"):
-        lines += [role, f"- Docs only, not measured: the pull request changes only {same_as_main.DESCRIPTION}",
+        lines += [role, *pr_extra_lines(verdict),
+                  f"- Docs only, not measured: the pull request changes only {same_as_main.DESCRIPTION}",
                   "", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
         return "\n".join(lines) + "\n"
     lines += [
         role,
+        *pr_extra_lines(verdict),
         f"- nginx-tests files passing with this pull request: "
         f"{verdict['files_passing_after']} of {verdict['files']} "
         f"({verdict['subtests_passing_after']} of {verdict['subtests']} subtests)",
@@ -183,6 +214,8 @@ def main():
     parser.add_argument("--docs-only", action="store_true",
                         help="the pull request changes only paths same_as_main.py lets through: not built or measured")
     parser.add_argument("--results", help="run_tests.py results for twinx built from the merged tree")
+    parser.add_argument("--pr-extra-tests",
+                        help="the pull request's extra/*.t judge.yml took or kept main's copy of, as <state>\\t<name> lines")
     parser.add_argument("--verdict", required=True, help="where to write the verdict JSON")
     parser.add_argument("--comment", required=True, help="where to write the Markdown comment")
     args = parser.parse_args()
@@ -198,9 +231,12 @@ def main():
         problems.append("cargo build failed")
     if args.test == "failure":
         problems.append("cargo test failed")
+    extra_tests = pr_extra_tests(args.pr_extra_tests)
     if args.docs_only:
         verdict = {"branch": args.branch, "role": role, "target": target, "base": args.base, "head": args.head,
                    "docs_only": True, "passed": not problems, "problems": problems}
+        if extra_tests:
+            verdict["pr_extra_tests"] = extra_tests
         Path(args.verdict).write_text(json.dumps(verdict, indent=2))
         Path(args.comment).write_text(markdown(verdict))
         print(json.dumps(verdict, indent=2))
@@ -254,6 +290,8 @@ def main():
         "subtests_passing_after": sum(len(t & passing(results, n)) for n, t in expected.items()),
         "failing": sorted(set(expected) - set(passing_after)),
     }
+    if extra_tests:
+        verdict["pr_extra_tests"] = extra_tests
     staged = stage_files()
     verdict["stages"] = [{"stage": n, **counts(staged.get(n, []), reference, results, expected)}
                          for n in range(1, args.stage + 1)]
