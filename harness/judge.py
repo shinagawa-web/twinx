@@ -170,6 +170,9 @@ def markdown(verdict):
                   f"- Docs only, not measured: the pull request changes only {same_as_main.DESCRIPTION}",
                   "", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
         return "\n".join(lines) + "\n"
+    if verdict.get("main_states_invalid"):
+        lines.append(f"- main's test states are invalid: {code(verdict['main_states_invalid'])}; "
+                     "judged with this pull request's states")
     lines += [
         *pr_extra_lines(verdict),
         f"- {verdict['judged_passing']} of {len(verdict['judged'])} judged files pass",
@@ -240,12 +243,17 @@ def main():
 
     expected = {name: passing(reference, name) for name in reference}
     expected = {name: tests for name, tests in expected.items() if tests}
-    main_states = run_tests.states(args.harness)
+    main_states, main_problem = run_tests.main_states(args.harness)
     pr, problem = pr_states(args.pr_states)
+    if main_problem:
+        main_problem = "".join(map(visible, main_problem))[:MAX_BUILD_ERROR_WIDTH]
+        main_states = {}
     if problem:
+        if main_problem:
+            problems.append(f"main's test states are invalid: {main_problem}")
         problems.append(problem)
         pr = {}
-    else:
+    elif not main_problem:
         problems += capped(moved_off_judged(main_states, pr), MAX_FILES)
     judged = {n for n, s in main_states.items() if s == "judged"} | {n for n, s in pr.items() if s == "judged"}
     pending = ({n for n, s in main_states.items() if s == "pending"}
@@ -297,6 +305,8 @@ def main():
         verdict["lost_subtests"] = lost_completed
     if extra_tests:
         verdict["pr_extra_tests"] = extra_tests
+    if main_problem and not problem:
+        verdict["main_states_invalid"] = main_problem
     if not_run:
         verdict["did_not_run"] = not_run
     verdict["states"] = [{"state": "judged", **counts(sorted(judged), reference, results, expected)},

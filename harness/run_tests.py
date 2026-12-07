@@ -281,12 +281,40 @@ def pr_states_files():
     return [n for n in names if isinstance(n, str) and EXTRA_NAME.fullmatch(n) and n in present]
 
 
+def main_states(harness=HARNESS):
+    try:
+        return states(harness), None
+    except (ValueError, AttributeError, TypeError) as error:
+        return None, str(error)
+
+
+def running(found):
+    return sorted(name for name, state in found.items() if state in ("judged", "pending"))
+
+
 def main_run_files(harness=HARNESS):
-    return sorted(name for name, state in states(harness).items() if state in ("judged", "pending"))
+    found, _ = main_states(harness)
+    return running(found or {})
+
+
+def pr_run_files():
+    path = os.environ.get("NGINX_TESTS_PR_STATES")
+    if not path:
+        return []
+    try:
+        found = json.loads(Path(path).read_text())["states"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    if not isinstance(found, dict):
+        return []
+    return running({n: s for n, s in found.items() if isinstance(n, str) and EXTRA_NAME.fullmatch(n)})
 
 
 def run_files(harness=HARNESS):
-    files = main_run_files(harness)
+    found, problem = main_states(harness)
+    if problem:
+        return pr_run_files()
+    files = running(found)
     return files + [f for f in pr_states_files() if f not in files]
 
 
