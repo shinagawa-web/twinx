@@ -1083,6 +1083,9 @@ pub struct Level {
     pub gunzip: bool,
     pub gzip_vary: bool,
     pub gzip_min_length: u64,
+    /// postpone_gzipping in bytes, 0 by default.
+    pub postpone_gzipping: usize,
+    pub gzip_no_buffer: bool,
     /// 0 is nginx's default, 1.
     pub gzip_comp_level: u32,
     /// log2 of gzip_window and gzip_hash's memory level; 0 is nginx's default, 15 and 8.
@@ -3898,7 +3901,7 @@ impl Builder<'_> {
                     let bits = (9..=top).find(|b| n == 1 << b).ok_or_else(|| at(format!("\"{}\" directive must be {sizes}", d.name)))? as u8;
                     if d.name == "gzip_window" { level.gzip_window = bits } else { level.gzip_hash = bits - 8 }
                 }
-                "postpone_gzipping" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                "postpone_gzipping" => level.postpone_gzipping = size(&d.args[0]).map_err(|_| invalid())? as usize,
                 // Only checked: the number and size of the buffers nginx compresses or
                 // decompresses into; twinx's streams make the same bytes whatever they are, and
                 // only how the body is cut into chunks may differ.
@@ -3906,7 +3909,7 @@ impl Builder<'_> {
                     let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
                     if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
                 }
-                "gzip_no_buffer" => { flag(d).map_err(at)?; }
+                "gzip_no_buffer" => level.gzip_no_buffer = flag(d).map_err(at)?,
                 // Only checked: they tune how nginx closes timed-out connections and reads or writes
                 // files, not what a client gets. open_file_cache_events needs kqueue's vnode
                 // events, which Linux has not, so nginx itself never uses it there.
