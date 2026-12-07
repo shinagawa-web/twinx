@@ -537,6 +537,8 @@ fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], se
             quit(config, &signals, http::shut_down(accepting, config.shutdown_timeout)).await
         }
     });
+    // As nginx's worker does when it exits, on stop, quit and the end of a reload.
+    crate::log::flush_all();
 }
 
 /// Runs a graceful shutdown, unless a TERM or INT comes first, whether it is pending already or
@@ -559,6 +561,8 @@ fn reopen(config: &conf::Config, owner: Option<libc::uid_t>) {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     log(&config.notice_logs, "notice", "reopening logs");
+    // Buffered lines go to the file they were logged for, as nginx's ngx_reopen_files flushes first.
+    crate::log::flush_all();
     for (path, file) in &config.logs {
         let new = match OpenOptions::new().create(true).append(true).open(path) {
             Ok(new) => new,

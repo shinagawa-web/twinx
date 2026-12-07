@@ -30,6 +30,12 @@ With $NGINX_TESTS_EXTRA_STAGED set to a file written by pr_staged_files (the jud
 the extra files a pull request adds to the open stage of its stages.toml, #1069),
 those files are also run as files of that stage. Completed stages keep main's list.
 
+An extra file can name its stage itself with a line "# twinx-stage: <n>" (stage_markers),
+so a pull request that adds one need not edit stages.toml. stage_lists merges those into
+stages.toml's lists; a file named twice counts only in the lowest stage. For the judge, a
+pull request's marker counts only for the open stage (pr_staged_files); completed stages
+come from main's files.
+
 With --durations, the files start in the order of the seconds each took in
 those earlier results, longest first, and files the results do not have start
 before all of them, since a new file may be slow. A long file that starts late
@@ -148,21 +154,65 @@ def build_base_image(target):
 
 
 EXTRA_NAME = re.compile(r"[A-Za-z0-9_.-]+\.t")
+# The line by which an extra file names its stage, e.g. "# twinx-stage: 10".
+STAGE_MARKER = re.compile(rb"^#[ \t]*twinx-stage:[ \t]*([1-9][0-9]{0,3})[ \t]*\r?$", re.MULTILINE)
+
+
+def stage_markers(extra_dir):
+    """Stage -> the .t files of extra_dir that name it with a "# twinx-stage: <n>" line (n from 1
+    to 9999 without leading zeros; the first such line counts; files without one are left out)."""
+    found = {}
+    directory = Path(extra_dir)
+    if not directory.is_dir():
+        return found
+    for path in sorted(directory.glob("*.t")):
+        if not EXTRA_NAME.fullmatch(path.name) or not path.is_file():
+            continue
+        try:
+            match = STAGE_MARKER.search(path.read_bytes())
+        except OSError:
+            continue
+        if match:
+            found.setdefault(int(match.group(1)), []).append(path.name)
+    return found
+
+
+def stage_lists(harness=HARNESS):
+    """Stage number -> its files: the lists of harness/stages.toml, then the extra files whose
+    marker (stage_markers) names that stage. A file named in two stages, by stages.toml or by
+    a marker, counts only in the lower one. Stages left without files are left out."""
+    stages = tomllib.loads((Path(harness) / "stages.toml").read_text())
+    lists = {int(k[len("stage"):]): list(v.get("files", [])) for k, v in stages.items()
+             if k.startswith("stage") and k[len("stage"):].isdigit()}
+    for n, names in stage_markers(Path(harness) / "nginx-tests" / "extra").items():
+        lists.setdefault(n, []).extend(names)
+    seen = set()
+    for n in sorted(lists):
+        kept = []
+        for name in lists[n]:
+            if name not in seen:
+                seen.add(name)
+                kept.append(name)
+        lists[n] = kept
+    return {n: lists[n] for n in sorted(lists) if lists[n]}
 
 
 def pr_staged_files(stages_text, stage, extra_dir):
-    """The files a pull request's stages.toml (stages_text, untrusted) lists under the open stage
-    that are extra files it brings (in extra_dir) and main's stages.toml does not list.
+    """The files a pull request's stages.toml (stages_text, untrusted) lists under the open stage,
+    or whose "# twinx-stage:" marker names the open stage, that are extra files it brings (in
+    extra_dir) and main's lists (main_stage_files) do not have.
 
     Only names are taken from it: each must look like an extra file and be one of extra_dir's.
-    Malformed text gives none. The result, as JSON, is what $NGINX_TESTS_EXTRA_STAGED names.
+    A marker naming another stage is ignored. Malformed text gives none from stages.toml.
+    The result, as JSON, is what $NGINX_TESTS_EXTRA_STAGED names.
     """
     try:
         listed = tomllib.loads(stages_text).get(f"stage{stage}", {}).get("files", [])
     except (tomllib.TOMLDecodeError, AttributeError, TypeError):
-        return {"stage": stage, "files": []}
+        listed = []
     if not isinstance(listed, list):
         listed = []
+    listed = listed + stage_markers(extra_dir).get(stage, [])
     mains = set(main_stage_files(stage))
     files = []
     for name in listed:
@@ -190,11 +240,11 @@ def staged_extra():
 
 
 def main_stage_files(stage):
-    """The files of stages 1 to stage in harness/stages.toml."""
-    stages = tomllib.loads((HARNESS / "stages.toml").read_text())
+    """The files of stages 1 to stage in main's harness: stages.toml and the markers (stage_lists)."""
+    lists = stage_lists()
     files = []
     for n in range(1, stage + 1):
-        files += stages.get(f"stage{n}", {}).get("files", [])
+        files += lists.get(n, [])
     return files
 
 

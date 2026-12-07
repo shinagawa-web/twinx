@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: behaviour of nginx that
 # nginx-tests does not check.
 # Written in nginx-tests' style and checked against nginx 1.30.6.
