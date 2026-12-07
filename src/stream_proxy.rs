@@ -1359,7 +1359,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
 
 fn denied(access: &[(Option<crate::geo::Net>, bool)], remote: SocketAddr) -> bool {
     let ip = crate::geo::mapped(remote.ip());
-    access.iter().find(|(net, _)| net.is_none_or(|n| n.holds(ip))).is_some_and(|(_, allow)| !*allow)
+    access.iter().find(|(net, _)| crate::geo::takes(net.as_ref(), ip)).is_some_and(|(_, allow)| !*allow)
 }
 
 struct Pace {

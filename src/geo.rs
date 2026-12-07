@@ -38,6 +38,18 @@ pub fn find(name: &str) -> Option<Arc<Geo>> {
     GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone())
 }
 
+/// The rule "unix:" of allow and deny: the clients of unix sockets, which twinx holds as addresses of
+/// the prefix of crate::unix.
+pub fn unix() -> Net {
+    Net { addr: mapped(crate::unix::PEER.ip()), len: 64 }
+}
+
+/// Whether an allow or deny rule takes a client at `addr`, as in nginx: "all" (None) takes every
+/// client, "unix:" only the clients of unix sockets, and an address or a network only inet clients.
+pub fn takes(rule: Option<&Net>, addr: u128) -> bool {
+    rule.is_none_or(|n| n.holds(addr) && (*n == unix()) == unix().holds(addr))
+}
+
 pub fn mapped(ip: IpAddr) -> u128 {
     match ip { IpAddr::V4(a) => u128::from(a.to_ipv6_mapped()), IpAddr::V6(a) => u128::from(a) }
 }
@@ -120,9 +132,15 @@ impl Geo {
     }
 
     pub fn value(&self, r: &Request, s: &Sent) -> String {
-        let addr = match &self.source {
-            Some(t) => addr(&t.render(r, s)),
-            None => forwarded(mapped(r.peer.ip()), &crate::vars::header(r, "x-forwarded-for").unwrap_or_default(), &self.proxies, self.recursive),
+        // As in nginx, a client of a unix socket, or a source that is no address, is looked up as
+        // 255.255.255.255 and is never replaced by X-Forwarded-For.
+        let found = match &self.source {
+            Some(t) => ip(&t.render(r, s)),
+            None => Some(mapped(r.peer.ip())).filter(|a| !unix().holds(*a)),
+        };
+        let addr = match found {
+            Some(a) => forwarded(a, &crate::vars::header(r, "x-forwarded-for").unwrap_or_default(), &self.proxies, self.recursive),
+            None => addr(""),
         };
         self.lookup(addr)
     }
@@ -130,7 +148,11 @@ impl Geo {
     pub fn lookup(&self, addr: u128) -> String {
         let found = match &self.kind {
             Kind::Nets(nets) => nets.iter().rev().filter(|e| e.0.holds(addr)).max_by_key(|e| e.0.len).map(|e| Some(e.1.clone())),
-            Kind::Ranges(ranges) => ranges.iter().rev().find(|e| e.0 <= addr && addr <= e.1).map(|e| e.2.clone()),
+            Kind::Ranges(ranges) => {
+                // nginx looks up an address that is not IPv4 as 255.255.255.255 in ranges.
+                let addr = if addr >> 32 == 0xffff { addr } else { self::addr("") };
+                ranges.iter().rev().find(|e| e.0 <= addr && addr <= e.1).map(|e| e.2.clone())
+            }
         };
         found.flatten().or_else(|| self.default.clone()).unwrap_or_default()
     }
@@ -177,6 +199,32 @@ mod tests {
         let g = geo(&["$g"], "ranges; default d; 127.0.0.0-127.0.0.255 a; 127.0.0.1-127.0.0.2 b; delete 127.0.0.2-127.0.0.2;").unwrap();
         assert_eq!([at(&g, "127.0.0.0"), at(&g, "127.0.0.1"), at(&g, "127.0.0.2"), at(&g, "127.0.1.0")], ["a", "b", "d", "d"]);
         assert_eq!(geo(&["$g"], "ranges; 2.0.0.0-1.0.0.0 x;").unwrap_err(), "invalid range \"2.0.0.0-1.0.0.0\" in t:1");
+    }
+
+    #[test]
+    fn a_unix_client_or_a_source_that_is_no_address_is_255_255_255_255() {
+        let unix = crate::unix::PEER.ip().to_string();
+        let g = geo(&["$g"], "default d; 255.255.255.255 none; proxy 0.0.0.0/0;").unwrap();
+        let mut r = crate::vars::tests::request();
+        r.peer = crate::unix::PEER;
+        r.headers.push(("X-Forwarded-For".into(), "192.0.2.1".into()));
+        assert_eq!(g.value(&r, &Sent::default()), "none");
+        let g = geo(&["$remote_addr", "$g"], "default d; 255.255.255.255 none;").unwrap();
+        assert_eq!((g.value(&r, &Sent::default()), at(&g, "10.0.0.1")), ("none".into(), "d".into()));
+        let g = geo(&["$g"], "ranges; 0.0.0.0-255.255.255.254 test; default none;").unwrap();
+        assert_eq!([at(&g, &unix), at(&g, "::1"), at(&g, "10.0.0.1")], ["none", "none", "test"]);
+        let g = geo(&["$g"], "ranges; 255.255.255.0-255.255.255.255 top; default d;").unwrap();
+        assert_eq!([at(&g, &unix), at(&g, "::1")], ["top", "top"]);
+    }
+
+    #[test]
+    fn rules_take_unix_clients_only_as_all_or_unix() {
+        let (unix, six, lo) = (mapped(crate::unix::PEER.ip()), ip("::1").unwrap(), ip("127.0.0.1").unwrap());
+        assert!(takes(None, unix) && takes(None, six) && takes(None, lo));
+        assert!(takes(Some(&super::unix()), unix) && !takes(Some(&super::unix()), six) && !takes(Some(&super::unix()), lo));
+        let any6 = net("::/0").unwrap();
+        assert!(!takes(Some(&any6), unix) && takes(Some(&any6), six));
+        assert!(takes(Some(&net("127.0.0.1").unwrap()), lo) && !takes(Some(&net("127.0.0.1").unwrap()), unix));
     }
 
     #[test]

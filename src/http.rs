@@ -1439,7 +1439,7 @@ async fn delayed(delay: Duration, client: Option<&Stream>) -> bool {
 /// decides.
 pub fn denied(level: &Level, ip: std::net::IpAddr) -> bool {
     let ip = crate::geo::mapped(ip);
-    level.access.iter().find(|(net, _)| net.is_none_or(|n| n.holds(ip))).is_some_and(|(_, allow)| !*allow)
+    level.access.iter().find(|(net, _)| crate::geo::takes(net.as_ref(), ip)).is_some_and(|(_, allow)| !*allow)
 }
 
 async fn access(server: &Server, level: &Level, to: &mut Cow<'_, Request>) -> Option<Box<Response>> {

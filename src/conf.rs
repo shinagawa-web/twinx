@@ -2536,7 +2536,7 @@ impl Builder<'_> {
                 "proxy_requests" => s.requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "proxy_responses" => s.responses = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
                 "proxy_connect_timeout" => s.connect_timeout = millis(&d.args[0]).map_err(at)?,
-                "allow" | "deny" => access.get_or_insert_default().push((stream_access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
+                "allow" | "deny" => access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
                 "proxy_download_rate" | "proxy_upload_rate" => {
                     let rate = match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                         Ok(p) if p.iter().any(|p| matches!(p, crate::stream_proxy::Piece::Var(_))) => p,
@@ -3884,8 +3884,7 @@ impl Builder<'_> {
                 "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
                 "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
                 "allow" | "deny" => {
-                    let net = if d.args[0] == "all" { None } else { Some(crate::geo::net(&d.args[0]).ok_or_else(|| at(format!("invalid parameter \"{}\"", d.args[0])))?) };
-                    access.get_or_insert_default().push((net, d.name == "allow"));
+                    access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
                 }
                 "satisfy" => level.satisfy_any = ["all", "any"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"satisfy\" directive, it must be \"all\" or \"any\"", d.args[0])))? == 1,
                 "set_real_ip_from" => real_from.get_or_insert_default().extend(real_ip_from(&d.args[0]).map_err(at)?),
@@ -5221,10 +5220,11 @@ fn stream_reads(d: &Directive, ctx: u16) -> bool {
     DIRECTIVES.iter().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
 
-fn stream_access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
+/// The client an allow or deny rule takes, in http and in stream: None for "all".
+fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
     match arg {
         "all" => Ok(None),
-        "unix:" => Ok(crate::geo::net(&format!("{}/64", crate::unix::PEER.ip()))),
+        "unix:" => Ok(Some(crate::geo::unix())),
         _ => crate::geo::net(arg).map(Some).ok_or_else(|| format!("invalid parameter \"{arg}\"")),
     }
 }
@@ -7695,6 +7695,19 @@ mod tests {
         assert_eq!(c.stream[0].access, [(crate::geo::net("10.0.0.0/8"), false)]);
         assert_eq!(c.stream[1].access, [(crate::geo::net("100::/64"), true), (None, false)]);
         assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; return x; allow 1.2.3; } }").unwrap_err(), "invalid parameter \"1.2.3\" in t.conf:1");
+    }
+
+    #[test]
+    fn http_access_rules_take_unix_clients_as_nginx_does() {
+        let c = build_text("http { server { listen 127.0.0.1:8080; location /au { allow unix:; } location /du { deny unix:; } location /da { deny all; } location /d6 { deny ::/0; } } }").unwrap();
+        let level = |i: usize| &c.servers[0].locations[i].level;
+        let (unix, lo, six) = (crate::unix::PEER.ip(), std::net::IpAddr::from([127, 0, 0, 1]), "::1".parse().unwrap());
+        assert_eq!(level(0).access, [(Some(crate::geo::unix()), true)]);
+        assert!(!crate::http::denied(level(0), unix) && !crate::http::denied(level(0), lo));
+        assert!(crate::http::denied(level(1), unix) && !crate::http::denied(level(1), lo) && !crate::http::denied(level(1), six));
+        assert!(crate::http::denied(level(2), unix) && crate::http::denied(level(2), lo));
+        assert!(!crate::http::denied(level(3), unix) && crate::http::denied(level(3), six));
+        assert_eq!(build_text("http { server { allow unix:/a; } }").unwrap_err(), "invalid parameter \"unix:/a\" in t.conf:1");
     }
 
     #[test]
