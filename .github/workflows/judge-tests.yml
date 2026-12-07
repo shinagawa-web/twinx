@@ -1,0 +1,30 @@
+name: judge tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: judge-tests-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: harness/test_judge.py
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run the judge's tests with the runner's Python, bash and awk
+        run: |
+          python3 --version
+          awk -W version 2>&1 | head -n 1 || true
+          python3 harness/test_judge.py
