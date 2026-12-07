@@ -589,6 +589,8 @@ pub struct Options {
     pub ticket_keys: Vec<PathBuf>,
     pub stapling: Option<Stapling>,
     pub client_ca: Option<PathBuf>,
+    /// The TLS 1.3 suites "ssl_conf_command Ciphersuites" names, in its order; all of them if none.
+    pub tls13: Option<Vec<rustls::SupportedCipherSuite>>,
 }
 
 /// The TLS 1.2 suites rustls has, in the order OpenSSL keeps them before the rules of a cipher
@@ -667,6 +669,28 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
     // nginx takes a list of only suites rustls does not have.
     if tls12.is_empty() { return Err(if known { refuse() } else { format!("SSL_CTX_set_cipher_list(\"{list}\") failed") }) }
     Ok(all.iter().filter(|s| s.tls13().is_some()).copied().chain(tls12).collect())
+}
+
+/// The TLS 1.3 suites of an OpenSSL "Ciphersuites" list, in its order. A name OpenSSL does not know
+/// is skipped as OpenSSL skips it, but a list of only such names fails as in OpenSSL; a suite
+/// OpenSSL has and rustls does not is refused as not implemented.
+pub fn ciphersuites(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
+    let all = rustls::crypto::ring::ALL_CIPHER_SUITES;
+    let mut suites = Vec::new();
+    for name in list.split(':').filter(|n| !n.is_empty()) {
+        if ["TLS_AES_128_CCM_SHA256", "TLS_AES_128_CCM_8_SHA256"].contains(&name) { return Err(format!("the TLS 1.3 suite \"{name}\" is not implemented by twinx")) }
+        let Some(id) = CIPHERS.iter().find(|c| c.1 == name && c.0 >> 8 == 0x13).map(|c| c.0) else { continue };
+        let Some(suite) = all.iter().find(|s| u16::from(s.suite()) == id) else { continue };
+        if !suites.contains(suite) { suites.push(*suite) }
+    }
+    if suites.is_empty() && !list.is_empty() { return Err(format!("no TLS 1.3 suite in \"{list}\"")) }
+    Ok(suites)
+}
+
+/// The suites with the TLS 1.3 ones replaced by these, which OpenSSL puts first.
+pub fn with_tls13(suites: Vec<rustls::SupportedCipherSuite>, tls13: Option<&[rustls::SupportedCipherSuite]>) -> Vec<rustls::SupportedCipherSuite> {
+    let Some(tls13) = tls13 else { return suites };
+    tls13.iter().copied().chain(suites.into_iter().filter(|s| s.tls13().is_none())).collect()
 }
 
 #[derive(Debug)]
@@ -752,7 +776,8 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let trusted = trust.iter().map(|p| trusted(p)).collect::<Result<Vec<_>, _>>()?.concat();
     let suites = options.ciphers.as_deref().map(ciphers).transpose()?;
     let groups = options.curves.as_deref().map(curves).transpose()?;
-    let suites = CryptoProvider { cipher_suites: suites.unwrap_or_else(|| provider().cipher_suites.clone()), kx_groups: groups.unwrap_or_else(|| provider().kx_groups.clone()), ..(*provider()).clone() };
+    let suites = with_tls13(suites.unwrap_or_else(|| provider().cipher_suites.clone()), options.tls13.as_deref());
+    let suites = CryptoProvider { cipher_suites: suites, kx_groups: groups.unwrap_or_else(|| provider().kx_groups.clone()), ..(*provider()).clone() };
     let versions: Vec<_> = [&rustls::version::TLS12, &rustls::version::TLS13].into_iter().zip(options.protocols).filter_map(|(v, on)| on.then_some(v)).collect();
     let (versions, fixed) = if versions.is_empty() { (vec![&rustls::version::TLS13], Vec::new()) } else { (versions, fixed) };
     let builder = ServerConfig::builder_with_provider(Arc::new(suites)).with_protocol_versions(&versions).map_err(|e| e.to_string())?;
@@ -882,7 +907,7 @@ fn curve(id: u16) -> String {
     CURVES.iter().find(|c| c.0 == id).map_or_else(|| format!("0x{id:04x}"), |c| c.1.to_string())
 }
 
-fn curves(list: &str) -> Result<Vec<&'static dyn rustls::crypto::SupportedKxGroup>, String> {
+pub(crate) fn curves(list: &str) -> Result<Vec<&'static dyn rustls::crypto::SupportedKxGroup>, String> {
     if list == "auto" { return Ok(provider().kx_groups.clone()) }
     let named = |n: &str| rustls::crypto::ring::ALL_KX_GROUPS.iter().copied().find(|g| [curve(u16::from(g.name())), format!("{:?}", g.name())].iter().any(|c| c.eq_ignore_ascii_case(n)) || [("P-256", 0x0017), ("P-384", 0x0018)].contains(&(n, u16::from(g.name()))));
     list.split(':').map(|n| named(n).ok_or_else(|| format!("SSL_CTX_set1_curves_list(\"{list}\") failed"))).collect()
@@ -1425,29 +1450,47 @@ fn host_matches(pattern: &str, name: &str) -> bool {
 }
 
 pub fn client(options: (bool, bool, [bool; 2]), cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
-    client_suites(options, None, cert, verify)
+    client_suites(options, Commanded::default(), cert, verify)
 }
 
-pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), suites: Option<Vec<rustls::SupportedCipherSuite>>, cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
-    let builder = proxied(verify, protocols, suites)?;
+/// What "*_ssl_conf_command" sets on an upstream connection besides the protocols and files: the
+/// suites, the groups ("Groups" or "Curves") and whether TLS 1.2 session tickets are asked for.
+#[derive(Debug, Clone, Default)]
+pub struct Commanded {
+    pub suites: Option<Vec<rustls::SupportedCipherSuite>>,
+    pub groups: Option<String>,
+    pub no_tickets: bool,
+}
+
+pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded: Commanded, cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
+    let groups = commanded.groups.as_deref().map(curves).transpose()?;
+    let builder = proxied(verify, protocols, commanded.suites, groups)?;
     let mut c = match cert.map(|(c, k, p)| load(c, k, p, true)).transpose()? {
         Some((chain, key)) => builder.with_client_auth_cert(chain, key).map_err(|e| e.to_string())?,
         None => builder.with_no_client_auth(),
     };
     c.enable_sni = sni;
+    // OpenSSL's "Options -SessionTicket" on a client asks for no TLS 1.2 ticket.
+    if commanded.no_tickets { c.resumption = c.resumption.tls12_resumption(rustls::client::Tls12Resumption::SessionIdOnly); }
     if !reuse { c.resumption = rustls::client::Resumption::disabled(); }
     Ok(Arc::new(c))
 }
 
-fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rustls::SupportedCipherSuite>>) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, String> {
+fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rustls::SupportedCipherSuite>>, groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, String> {
     let verifier = Arc::new(Proxied(provider().signature_verification_algorithms, verify));
     let versions: Vec<_> = [&rustls::version::TLS12, &rustls::version::TLS13].into_iter().zip(protocols).filter_map(|(v, on)| on.then_some(v)).collect();
-    let provider = match suites { Some(cipher_suites) => Arc::new(CryptoProvider { cipher_suites, ..rustls::crypto::ring::default_provider() }), None => provider() };
+    let provider = match (suites, groups) {
+        (None, None) => provider(),
+        (suites, groups) => {
+            let base = rustls::crypto::ring::default_provider();
+            Arc::new(CryptoProvider { cipher_suites: suites.unwrap_or(base.cipher_suites.clone()), kx_groups: groups.unwrap_or(base.kx_groups.clone()), ..base })
+        }
+    };
     Ok(ClientConfig::builder_with_provider(provider).with_protocol_versions(&versions).map_err(|e| e.to_string())?.dangerous().with_custom_certificate_verifier(verifier))
 }
 
 pub fn client_cert(base: &Arc<ClientConfig>, files: (&Path, &Path, Option<&Path>), cache: Option<&CertCache>) -> Result<Arc<ClientConfig>, String> {
-    let config = cached(files, cache, &|chain, pkey| proxied(None, [true, true], None).expect("TLS 1.2 and 1.3 are both had").with_client_auth_cert(chain, pkey))?;
+    let config = cached(files, cache, &|chain, pkey| proxied(None, [true, true], None, None).expect("TLS 1.2 and 1.3 are both had").with_client_auth_cert(chain, pkey))?;
     let mut c = (**base).clone();
     c.client_auth_cert_resolver = config.map_err(|e| format!("SSL_use_PrivateKey(\"{}\") failed ({e})", files.1.display()))?.client_auth_cert_resolver;
     Ok(Arc::new(c))
@@ -1906,7 +1949,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = dir();
         let names = [(&*dir.join("$ssl_server_name"), &*dir.join("k.pem"))];
         let files = (&names[..], None);
-        let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+        let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
         let tls = server(files, Some(Some(Arc::new(CertCache::new(4, 60, 10)))), &[], options.clone()).unwrap();
         let addrs = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap());
         assert!(tls.for_connection(addrs, "c.pem").is_some());
@@ -2164,7 +2207,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = dir();
         crate::stream::block_on(async {
             let (c, k) = (dir.join("c.pem"), dir.join("k.pem"));
-            let options = Options { verify: true, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+            let options = Options { verify: true, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
             let tls = Arc::new(server((&[(&c, &k)], None), None, &[&c], options).unwrap());
             for signed in [true, false] {
                 let (l, addr) = listener().await;

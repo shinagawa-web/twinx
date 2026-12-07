@@ -2123,12 +2123,12 @@ impl Builder<'_> {
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
                 let trust: Vec<&Path> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
                 // nginx reads the CRL only for a server that verifies clients.
-                let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone() };
+                let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone(), tls13: None };
                 if let Some((list, at)) = &l.ciphers {
                     crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
-                let extra = conf_commands(&l.conf_commands, &mut options)?;
+                let extra = server_conf_commands("ssl_conf_command", &l.conf_commands, &mut options)?;
                 let files: Vec<(&Path, &Path)> = files.into_iter().chain(extra[0].iter().zip(&extra[1]).map(|(c, k)| (c.as_path(), k.as_path()))).collect();
                 server.tls = Some(Arc::new(crate::tls::server((&files, l.password_file.as_deref()), None, &trust, options)?.with_alpn(protocol.alpn())));
             }
@@ -2346,14 +2346,14 @@ impl Builder<'_> {
             if !server.certificates.is_empty() && !crate::config::analyzing() {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let ocsp = server.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: server.ocsp_responder.clone(), cache: server.ocsp_cache.clone() });
-                let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: server.compress, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: server.curves.clone(), crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: server.ticket_keys.clone(), stapling: server.stapling.0.then(|| server.stapling.1.clone()), client_ca: server.client_certificate.clone() };
+                let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: server.compress, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: server.curves.clone(), crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: server.ticket_keys.clone(), stapling: server.stapling.0.then(|| server.stapling.1.clone()), client_ca: server.client_certificate.clone(), tls13: None };
                 let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
                 let trust: Vec<&Path> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
                 if let Some((list, at)) = &server.ciphers {
                     crate::tls::ciphers(list).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
-                let extra = conf_commands(&server.conf_commands, &mut options)?;
+                let extra = server_conf_commands("ssl_conf_command", &server.conf_commands, &mut options)?;
                 let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).chain(extra[0].iter().zip(&extra[1])).map(|(c, k)| (c.as_path(), k.as_path())).collect();
                 let variable = files.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$')));
                 if variable {
@@ -2490,7 +2490,7 @@ impl Builder<'_> {
                     Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "proxy_ssl_conf_command" => {
-                    let value = if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
+                    let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     commands.get_or_insert_default().push((d.args[0].clone(), value));
                     proxy_ssl.get_or_insert(s.proxy_ssl.is_some());
                 }
@@ -2531,7 +2531,7 @@ impl Builder<'_> {
                 "ssl_ocsp_responder" => s.ocsp_responder = Some(d.args[0].clone()),
                 "ssl_ocsp_cache" => s.ocsp_cache = ocsp_cache(&d.args[0]).map_err(at)?,
                 "ssl_conf_command" => {
-                    let value = if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
+                    let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     ssl_commands.get_or_insert_default().push((d.args[0].clone(), value));
                 }
                 "ssl_alpn" => {
@@ -2597,15 +2597,20 @@ impl Builder<'_> {
             let names = s.proxy_ssl_files.0.clone().zip(s.proxy_ssl_files.1.clone()).filter(|(c, _)| !c.is_empty());
             let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
             s.proxy_ssl_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-            let command = |name: &str| s.proxy_ssl_commands.iter().rev().find(|c| c.0 == name).map(|c| PathBuf::from(&c.1));
-            let fixed = match (command("Certificate"), command("PrivateKey")) {
+            // nginx carries the commands out only on the context it makes when proxy_ssl is on.
+            let mut protocols = [true, true];
+            let done = if on { conf_commands("proxy_ssl_conf_command", &s.proxy_ssl_commands, &mut protocols)? } else { Commanded::default() };
+            let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
                 (None, None) => fixed,
                 (c, k) => fixed.map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
             };
             let cert = fixed.as_ref().filter(|_| !crate::config::analyzing()).map(|(c, k)| (c.as_path(), k.as_path(), s.proxy_ssl_files.2.as_deref()));
             let v = &s.proxy_ssl_verify;
             let verify = (on && v.0 && !crate::config::analyzing()).then(|| crate::tls::verify(v.1.as_deref(), v.2.as_deref(), v.3)).transpose()?;
-            s.proxy_ssl = if on { Some(crate::tls::client((s.proxy_ssl_reuse, s.proxy_ssl_server_name, [true, true]), cert, verify)?) } else { None };
+            let suites = done.ciphers.as_deref().map(crate::tls::ciphers).transpose()?;
+            let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
+            let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false) };
+            s.proxy_ssl = if on { Some(crate::tls::client_suites((s.proxy_ssl_reuse, s.proxy_ssl_server_name, protocols), commanded, cert, verify)?) } else { None };
         }
         if ctx == SSRV && s.proxy_ssl.is_some() && s.proxy_ssl_verify.0 && s.proxy_ssl_verify.1.is_none() { return Err("no proxy_ssl_trusted_certificate for proxy_ssl_verify".into()) }
         Ok(s)
@@ -2683,7 +2688,7 @@ impl Builder<'_> {
                 "ssl_session_timeout" => l.sessions.timeout = seconds(&d.args[0]).map_err(at)?.as_secs(),
                 "ssl_conf_command" => {
                     if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
-                    let value = if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
+                    let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     l.conf_commands.push((d.args[0].clone(), value));
                 }
                 "ssl_trusted_certificate" => l.trusted_certificate = Some(self.path(&d.args[0])),
@@ -2761,7 +2766,7 @@ impl Builder<'_> {
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
             "ciphers" => s.ciphers = Some(a.clone()),
-            "conf_command" => s.conf_commands.push((a.clone(), if ["Certificate", "PrivateKey"].contains(&a.as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
+            "conf_command" => s.conf_commands.push((a.clone(), if conf_command_file(a) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
             _ => s.name = Some(Template::parse(a)?),
         }
         Ok(())
@@ -2773,19 +2778,26 @@ impl Builder<'_> {
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
         // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
         let analyzing = crate::config::analyzing();
-        let command = |name: &str| s.conf_commands.iter().rev().find(|c| c.0 == name).map(|c| PathBuf::from(&c.1));
-        let fixed = match (command("Certificate"), command("PrivateKey")) {
+        // nginx carries the commands out only on a context it makes, for a module that is used.
+        let mut protocols = s.protocols;
+        let done = match conf_commands(&format!("{module}_ssl_conf_command"), &s.conf_commands, &mut protocols) {
+            Err(e) if used => return Err(e),
+            done => done.unwrap_or_else(|_| { protocols = s.protocols; Commanded::default() }),
+        };
+        let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
             (None, None) => fixed,
             (c, k) => fixed.map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
         };
         let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), s.password_file.as_deref()));
         if s.verify && s.trusted_certificate.is_none() && used { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
         let verify = (s.verify && !analyzing).then(|| crate::tls::verify(s.trusted_certificate.as_deref(), s.crl.as_deref(), s.verify_depth)).transpose()?;
-        let suites = match s.ciphers.as_deref().map(crate::tls::ciphers) {
+        let suites = match done.ciphers.as_deref().or(s.ciphers.as_deref()).map(crate::tls::ciphers) {
             Some(Err(e)) if used => return Err(e.replace("\"ssl_ciphers\"", &format!("\"{module}_ssl_ciphers\""))),
             suites => suites.and_then(Result::ok),
         };
-        s.tls = Some(crate::tls::client_suites((s.session_reuse, s.server_name, s.protocols), suites, cert, verify)?);
+        let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
+        let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false) };
+        s.tls = Some(crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify)?);
         Ok(())
     }
 
@@ -3099,9 +3111,9 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone() };
+        let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone(), tls13: None };
         // nginx applies "ssl_conf_command" only to a server that does TLS, so a bad one elsewhere is never seen.
-        let extra = match conf_commands(&l.ssl_conf_command, &mut options) {
+        let extra = match server_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut options) {
             Err(_) if l.ssl_certificate.is_empty() && !l.ssl_reject_handshake => [Vec::new(), Vec::new()],
             r => r?,
         };
@@ -3182,7 +3194,7 @@ impl Builder<'_> {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
             if crate::config::analyzing() {
-                let named = |name: &str| ["Certificate", "PrivateKey"].contains(&name);
+                let named = |name: &str| conf_command_file(name);
                 let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str())) };
                 if let Some(file) = file.filter(|f| !f.contains('$')) { crate::config::note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
@@ -3341,7 +3353,7 @@ impl Builder<'_> {
                     if key.is_empty() { return Err(at(format!("\"{}\" zero key size", path.display()))) }
                 }
                 "http2" => level.http2 = flag(d).map_err(at)?,
-                "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if ["Certificate", "PrivateKey"].contains(&d.args[0].as_str()) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
+                "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
                 "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
@@ -4947,19 +4959,122 @@ fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
     if nets.is_empty() { Err(not_found()) } else { Ok(nets) }
 }
 
-fn conf_commands(commands: &[(String, String)], options: &mut crate::tls::Options) -> Result<[Vec<PathBuf>; 2], String> {
-    let mut files = [Vec::new(), Vec::new()];
+/// The commands of OpenSSL's SSL_CONF_cmd that nginx can give in a configuration file (nginx sets
+/// the file, server, client and certificate flags), by the name OpenSSL takes in any case there.
+const SSL_CONF_COMMANDS: &[&str] = &[
+    "SignatureAlgorithms", "ClientSignatureAlgorithms", "Curves", "Groups", "ECDHParameters", "CipherString", "Ciphersuites",
+    "Protocol", "MinProtocol", "MaxProtocol", "Options", "VerifyMode", "Certificate", "PrivateKey", "ServerInfoFile",
+    "ChainCAPath", "ChainCAFile", "ChainCAStore", "VerifyCAPath", "VerifyCAFile", "VerifyCAStore", "RequestCAFile", "ClientCAFile",
+    "RequestCAPath", "ClientCAPath", "RequestCAStore", "ClientCAStore", "DHParameters", "RecordPadding", "NumTickets",
+];
+
+/// The names "Options" takes in OpenSSL 3.
+const SSL_OPTIONS: &[&str] = &[
+    "SessionTicket", "EmptyFragments", "Bugs", "Compression", "ServerPreference", "NoResumptionOnRenegotiation", "DHSingle", "ECDHSingle",
+    "UnsafeLegacyRenegotiation", "UnsafeLegacyServerConnect", "NoRenegotiation", "AllowNoDHEKEX", "PreferNoDHEKEX", "PrioritizeChaCha",
+    "MiddleboxCompat", "AntiReplay", "ExtendedMasterSecret", "CANames", "KTLS", "KTLSTxZerocopySendfile", "IgnoreUnexpectedEOF",
+    "EncryptThenMac", "NoTxCertificateCompression", "NoRxCertificateCompression",
+];
+
+/// The protocols OpenSSL's "Protocol", "MinProtocol" and "MaxProtocol" name, oldest first.
+const SSL_VERSIONS: &[&str] = &["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
+
+/// Whether the value of this command is a file name, which nginx takes from the prefix.
+fn conf_command_file(name: &str) -> bool {
+    ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// What a list of "ssl_conf_command" or of an upstream "*_ssl_conf_command" sets.
+#[derive(Debug, Default)]
+struct Commanded {
+    files: [Vec<PathBuf>; 2],
+    tickets: Option<bool>,
+    prefer: Option<bool>,
+    ciphers: Option<String>,
+    tls13: Option<Vec<rustls::SupportedCipherSuite>>,
+    groups: Option<String>,
+}
+
+/// The commands carried out in order, as OpenSSL's SSL_CONF_cmd carries them out on nginx's context,
+/// over the protocols the directive's "*_protocols" gives. A command OpenSSL does not know, or a
+/// value it does not take, fails as in nginx. A command or value OpenSSL takes that twinx does not
+/// carry out is refused as not implemented: twinx never drops one.
+/// Carried out: Certificate, PrivateKey, CipherString, Ciphersuites, Groups, Curves, Protocol,
+/// MinProtocol, MaxProtocol, and Options SessionTicket, ServerPreference, KTLS and -Compression.
+fn conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
+    let mut done = Commanded::default();
+    let (mut mask, mut bounds) = (*protocols, [0, SSL_VERSIONS.len() - 1]);
     for (name, value) in commands {
-        match name.as_str() {
-            "Options" => for o in value.split(',').map(str::trim) {
-                let (on, option) = o.strip_prefix('-').map_or((true, o), |o| (false, o));
-                // OpenSSL takes the names in any case.
-                match option.to_ascii_lowercase().as_str() { "sessionticket" => options.sessions.tickets = on, "serverpreference" => options.prefer = on, "ktls" => {}, _ => return Err(format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed")) }
+        let failed = || format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed");
+        let refused = |what: String| format!("{what} in \"{directive}\" is not implemented by twinx");
+        let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name)) else { return Err(failed()) };
+        // OpenSSL takes the names of a list in any case, each with "-" to clear it or "+" or nothing to set it.
+        let list = |names: &[&'static str]| value.split(',').map(str::trim).map(|o| {
+            let (on, word) = o.strip_prefix('-').map_or((true, o.strip_prefix('+').unwrap_or(o)), |o| (false, o));
+            names.iter().copied().find(|n| n.eq_ignore_ascii_case(word)).map(|n| (on, n)).ok_or_else(failed)
+        }).collect::<Result<Vec<_>, _>>();
+        match command {
+            "Certificate" | "PrivateKey" => done.files[usize::from(command == "PrivateKey")].push(PathBuf::from(value)),
+            "Options" => for (on, option) in list(SSL_OPTIONS)? {
+                match (option, on) {
+                    ("SessionTicket", _) => done.tickets = Some(on),
+                    ("ServerPreference", _) => done.prefer = Some(on),
+                    // Kernel TLS only moves the work; rustls never compresses, as OpenSSL by default.
+                    ("KTLS", _) | ("Compression", false) => {}
+                    _ => return Err(refused(format!("\"{command} {}{option}\"", if on { "" } else { "-" }))),
+                }
             },
-            "Certificate" | "PrivateKey" => files[usize::from(name == "PrivateKey")].push(PathBuf::from(value)), _ => return Err(format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed")),
+            "Protocol" => for (on, protocol) in list(&["ALL", "SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3", "DTLSv1", "DTLSv1.2"])? {
+                match protocol {
+                    "ALL" if !on => mask = [false, false],
+                    "TLSv1.2" => mask[0] = on,
+                    "TLSv1.3" => mask[1] = on,
+                    // Clearing a protocol twinx never does changes nothing; SSLv2 is not in OpenSSL 3.
+                    _ if !on || protocol == "SSLv2" => {}
+                    _ => return Err(refused(format!("\"{command} {protocol}\""))),
+                }
+            },
+            "MinProtocol" | "MaxProtocol" => {
+                let max = command == "MaxProtocol";
+                bounds[usize::from(max)] = match SSL_VERSIONS.iter().position(|v| v == value) {
+                    Some(i) => i,
+                    None if value == "None" => if max { SSL_VERSIONS.len() - 1 } else { 0 },
+                    None => return Err(failed()),
+                };
+            }
+            "CipherString" => match crate::tls::ciphers(value) {
+                Ok(_) => done.ciphers = Some(value.clone()),
+                Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
+                Err(_) => return Err(failed()),
+            },
+            "Ciphersuites" => match crate::tls::ciphersuites(value) {
+                Ok(suites) => done.tls13 = Some(suites),
+                Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
+                Err(_) => return Err(failed()),
+            },
+            "Groups" | "Curves" => match crate::tls::curves(value) {
+                Ok(_) => done.groups = Some(value.clone()),
+                Err(_) => return Err(failed()),
+            },
+            _ => return Err(refused(format!("\"{command}\""))),
         }
     }
-    Ok(files)
+    // An empty "Ciphersuites" leaves TLS 1.3 no suite, so it is not used, as in OpenSSL.
+    if done.tls13.as_ref().is_some_and(Vec::is_empty) { (mask[1], done.tls13) = (false, None); }
+    let within = |v: &str| SSL_VERSIONS.iter().position(|s| *s == v).is_some_and(|i| bounds[0] <= i && i <= bounds[1]);
+    *protocols = [mask[0] && within("TLSv1.2"), mask[1] && within("TLSv1.3")];
+    Ok(done)
+}
+
+/// "ssl_conf_command" carried out on a server's options; the certificate and key files it names.
+fn server_conf_commands(directive: &str, commands: &[(String, String)], options: &mut crate::tls::Options) -> Result<[Vec<PathBuf>; 2], String> {
+    let done = conf_commands(directive, commands, &mut options.protocols)?;
+    if let Some(on) = done.tickets { options.sessions.tickets = on }
+    if let Some(on) = done.prefer { options.prefer = on }
+    if done.ciphers.is_some() { options.ciphers = done.ciphers }
+    if done.groups.is_some() { options.curves = done.groups }
+    if done.tls13.is_some() { options.tls13 = done.tls13 }
+    Ok(done.files)
 }
 
 fn ocsp_cache(value: &str) -> Result<Option<String>, String> {
@@ -6897,6 +7012,24 @@ mod tests {
     }
 
     #[test]
+    fn upstream_ssl_conf_commands_are_carried_out_or_refused() {
+        let proxied = |commands: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ proxy_pass https://127.0.0.1:8443; {commands} }} }} }}"));
+        for ok in ["proxy_ssl_conf_command Groups X25519;", "proxy_ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384; proxy_ssl_conf_command CipherString ECDHE-RSA-AES128-GCM-SHA256;",
+            "proxy_ssl_conf_command MinProtocol TLSv1.3; proxy_ssl_conf_command Options -SessionTicket;", "proxy_ssl_conf_command Protocol -TLSv1.3;"] {
+            assert!(proxied(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(proxied("proxy_ssl_conf_command Curves nothing;").unwrap_err(), "SSL_CONF_cmd(\"Curves\", \"nothing\") failed");
+        assert_eq!(proxied("proxy_ssl_conf_command VerifyMode Peer;").unwrap_err(), "\"VerifyMode\" in \"proxy_ssl_conf_command\" is not implemented by twinx");
+        // A module that is not used makes no context, so its commands are not carried out, as in nginx.
+        assert!(proxied("grpc_ssl_conf_command VerifyMode Peer;").is_ok());
+        let grpc = "http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8443; grpc_ssl_conf_command SignatureAlgorithms RSA+SHA256; } } }";
+        assert_eq!(build_text(grpc).unwrap_err(), "\"SignatureAlgorithms\" in \"grpc_ssl_conf_command\" is not implemented by twinx");
+        let stream = |commands: &str| build_text(&format!("stream {{ server {{ listen 127.0.0.1:8080; proxy_pass 127.0.0.1:8443; proxy_ssl on; {commands} }} }}"));
+        assert!(stream("proxy_ssl_conf_command Groups X25519; proxy_ssl_conf_command MaxProtocol TLSv1.2;").is_ok());
+        assert!(stream("proxy_ssl_conf_command NumTickets 1;").unwrap_err().starts_with("\"NumTickets\" in \"proxy_ssl_conf_command\" is not implemented by twinx"));
+    }
+
+    #[test]
     fn grpc_header_and_connection_directives_are_kept_apart_from_proxy() {
         let c = build_text("http { grpc_hide_header X-A; grpc_ignore_headers X-Accel-Redirect; proxy_bind 127.0.0.3; server { listen 127.0.0.1:8080; \
             location /a { grpc_hide_header X-B; grpc_pass_header X-Accel-Buffering; grpc_bind 127.0.0.2 transparent; grpc_socket_keepalive on; } location /b { } } }").unwrap();
@@ -7124,18 +7257,46 @@ mod tests {
         for text in ["http { ssl_conf_command 1 1; }", "http { server { listen 127.0.0.1:8080; ssl_conf_command 1 1; } }"] { assert!(build_text(text).is_ok(), "{text}") }
         let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command 1 1; } }";
         assert!(build_text(text).unwrap_err().starts_with("SSL_CONF_cmd(\"1\", \"1\") failed"));
-        let mut options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: true, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+        let mut options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: true, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
         let commands = |c: &[(&str, &str)]| c.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
-        let files = conf_commands(&commands(&[("Options", "-SessionTicket, -ServerPreference"), ("Certificate", "/c.crt"), ("PrivateKey", "/c.key")]), &mut options).unwrap();
+        let run = |c: &[(&str, &str)], options: &mut crate::tls::Options| server_conf_commands("ssl_conf_command", &commands(c), options);
+        let files = run(&[("Options", "-SessionTicket, -ServerPreference"), ("Certificate", "/c.crt"), ("PrivateKey", "/c.key")], &mut options).unwrap();
         assert!(!options.sessions.tickets && !options.prefer);
         assert_eq!(files, [vec![PathBuf::from("/c.crt")], vec![PathBuf::from("/c.key")]]);
-        conf_commands(&commands(&[("Options", "SessionTicket,ServerPreference,KTLS")]), &mut options).unwrap();
+        run(&[("Options", "SessionTicket,ServerPreference,KTLS")], &mut options).unwrap();
         assert!(options.sessions.tickets && options.prefer);
-        conf_commands(&commands(&[("Options", "-sessionticket, ktls,-Ktls")]), &mut options).unwrap();
+        run(&[("options", "-sessionticket, ktls,-Ktls,-Compression")], &mut options).unwrap();
         assert!(!options.sessions.tickets);
-        assert_eq!(conf_commands(&commands(&[("Options", "KTLS,")]), &mut options).unwrap_err(), "SSL_CONF_cmd(\"Options\", \"KTLS,\") failed");
-        assert_eq!(conf_commands(&commands(&[("Options", "Bugs")]), &mut options).unwrap_err(), "SSL_CONF_cmd(\"Options\", \"Bugs\") failed");
-        assert_eq!(conf_commands(&commands(&[("Protocol", "TLSv1.2")]), &mut options).unwrap_err(), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.2\") failed");
+        let refused = |what: &str| format!("{what} in \"ssl_conf_command\" is not implemented by twinx");
+        // OpenSSL does not know these: they fail as in nginx.
+        for (name, value) in [("Options", "KTLS,"), ("Options", "Nothing"), ("Protocol", "TLSv1.4"), ("MinProtocol", "tlsv1.2"), ("Groups", "nothing"), ("Ciphersuites", "TLS_NOTHING"), ("CipherString", "NOTHING"), ("Nothing", "1")] {
+            assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed"));
+        }
+        // OpenSSL takes these, twinx does not carry them out: refused, never dropped.
+        for ((name, value), what) in [(("Options", "Bugs"), "\"Options Bugs\""), (("Options", "-NoRenegotiation"), "\"Options -NoRenegotiation\""), (("Options", "Compression"), "\"Options Compression\""),
+            (("Protocol", "TLSv1.1"), "\"Protocol TLSv1.1\""), (("Protocol", "ALL"), "\"Protocol ALL\""), (("Ciphersuites", "TLS_AES_128_CCM_SHA256"), "\"Ciphersuites TLS_AES_128_CCM_SHA256\""),
+            (("SignatureAlgorithms", "RSA+SHA256"), "\"SignatureAlgorithms\""), (("numtickets", "4"), "\"NumTickets\""), (("VerifyCAFile", "/ca.crt"), "\"VerifyCAFile\"")] {
+            assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), refused(what), "{name} {value}");
+        }
+        let fresh = || crate::tls::Options { protocols: [true, true], ..options.clone() };
+        let protocols = |c: &[(&str, &str)]| { let mut o = fresh(); run(c, &mut o).map(|_| o.protocols) };
+        assert_eq!(protocols(&[("MinProtocol", "TLSv1.3")]), Ok([false, true]));
+        assert_eq!(protocols(&[("MaxProtocol", "TLSv1.2")]), Ok([true, false]));
+        assert_eq!(protocols(&[("MaxProtocol", "TLSv1.1")]), Ok([false, false]));
+        assert_eq!(protocols(&[("MinProtocol", "TLSv1.3"), ("MinProtocol", "None")]), Ok([true, true]));
+        // The bounds and the protocols on are kept apart, as in OpenSSL.
+        assert_eq!(protocols(&[("MinProtocol", "TLSv1.3"), ("Protocol", "TLSv1.2")]), Ok([false, true]));
+        assert_eq!(protocols(&[("Protocol", "-ALL,TLSv1.3,-SSLv3")]), Ok([false, true]));
+        assert_eq!(protocols(&[("Protocol", "-TLSv1.3"), ("Protocol", "+TLSv1.3")]), Ok([true, true]));
+        assert_eq!(protocols(&[("Ciphersuites", "")]), Ok([true, false]));
+        let mut o = fresh();
+        run(&[("CipherString", "ECDHE-RSA-AES128-GCM-SHA256"), ("Groups", "X25519:P-256"), ("Ciphersuites", "TLS_CHACHA20_POLY1305_SHA256:TLS_NOTHING:TLS_AES_256_GCM_SHA384")], &mut o).unwrap();
+        assert_eq!((o.ciphers.as_deref(), o.curves.as_deref()), (Some("ECDHE-RSA-AES128-GCM-SHA256"), Some("X25519:P-256")));
+        let names: Vec<_> = o.tls13.unwrap().iter().map(|s| format!("{:?}", s.suite())).collect();
+        assert_eq!(names, ["TLS13_CHACHA20_POLY1305_SHA256", "TLS13_AES_256_GCM_SHA384"]);
+        // A refused command stops serving at the server that does TLS, with the directive named.
+        let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command RecordPadding 16; } }";
+        assert_eq!(build_text(text).unwrap_err(), refused("\"RecordPadding\""));
         let c = build_text("http { ssl_conf_command Options SessionTicket; server { listen 127.0.0.1:8080; ssl_conf_command Certificate c.crt; } }").unwrap();
         let level = &c.servers[0].level;
         assert_eq!(level.ssl_conf_command.len(), 1);
