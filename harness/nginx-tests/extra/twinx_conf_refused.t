@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(91);
+	->has_daemon('openssl')->plan(125);
 
 ###############################################################################
 
@@ -155,6 +155,86 @@ my @server = (
 		=> 'location / { http2_max_field_size 8k; }',
 );
 
+# what nginx refuses or warns of in -t, with what it says: a name, what is in
+# the http block or, if it is in braces, all of the file, and the first line of
+# the level emerg or warn without where it is; values of directives nginx only
+# checks, which twinx must check the same way (#1017)
+
+my @texts = (
+	'accept_mutex not on or off' => '{ events { accept_mutex 1; } }',
+	'emerg invalid value "1" in "accept_mutex" directive, it must be "on" or "off"',
+	'accept_mutex_delay with a sign' => '{ events { accept_mutex_delay +5; } }',
+	'emerg "accept_mutex_delay" directive invalid value',
+	'multi_accept given twice' => '{ events { multi_accept ON; multi_accept off; } }',
+	'emerg "multi_accept" directive is duplicate',
+	'epoll_events with a sign' => '{ events { epoll_events +1; } }',
+	'emerg "epoll_events" directive invalid number',
+	'worker_aio_requests too large'
+		=> '{ events { worker_aio_requests 99999999999999999999; } }',
+	'emerg "worker_aio_requests" directive invalid number',
+	'use in capitals' => '{ events { use EPOLL; } }',
+	'emerg invalid event type "EPOLL"',
+	'lock_file given twice' => '{ lock_file a; lock_file b; events { } }',
+	'emerg "lock_file" directive is duplicate',
+	'debug_points not stop or abort' => '{ debug_points x; events { } }',
+	'emerg invalid value "x"',
+	'debug_points in capitals, then again'
+		=> '{ debug_points STOP; debug_points abort; events { } }',
+	'emerg "debug_points" directive is duplicate',
+	'pcre_jit not on or off' => '{ pcre_jit yes; events { } }',
+	'emerg invalid value "yes" in "pcre_jit" directive, it must be "on" or "off"',
+	'open_file_cache_events not on or off' => 'open_file_cache_events Yes;',
+	'emerg invalid value "Yes" in "open_file_cache_events" directive, it must be "on" or "off"',
+	'connection_pool_size not a multiple of 16' => 'connection_pool_size 120;',
+	'emerg the pool size must be a multiple of 16',
+	'connection_pool_size below 112' => 'connection_pool_size 96;',
+	'emerg the pool size must be no less than 112',
+	'request_pool_size with a sign' => 'request_pool_size +4k;',
+	'emerg "request_pool_size" directive invalid value',
+	'request_pool_size given twice' => 'request_pool_size 4k; request_pool_size 4k;',
+	'emerg "request_pool_size" directive is duplicate',
+	'http2_pool_size not a multiple of 16' => 'http2_pool_size 1000;',
+	'emerg the pool size must be a multiple of 16',
+	'http2_recv_buffer_size of 16 bytes' => 'http2_recv_buffer_size 16;',
+	'emerg "http2_recv_buffer_size" directive value is too small',
+	'http2_streams_index_size with a sign' => 'http2_streams_index_size +4;',
+	'emerg "http2_streams_index_size" directive invalid number',
+	'http2_streams_index_size not a power of two' => 'http2_streams_index_size 3;',
+	'emerg "http2_streams_index_size" directive must be a power of two',
+	'gzip_buffers number with a sign' => 'gzip_buffers +4 8k;',
+	'emerg "gzip_buffers" directive invalid value',
+	'gunzip_buffers of 0 bytes' => 'gunzip_buffers 4 0;',
+	'emerg "gunzip_buffers" directive invalid value',
+	'output_buffers number with a sign' => 'output_buffers +2 32k;',
+	'emerg "output_buffers" directive invalid value',
+	'output_buffers of no buffers' => 'output_buffers 0 32k;',
+	'emerg "output_buffers" directive invalid value',
+	'ssi_min_file_chunk in gigabytes' => 'ssi_min_file_chunk 1g;',
+	'emerg "ssi_min_file_chunk" directive invalid value',
+	'client_body_in_single_buffer not on or off'
+		=> 'client_body_in_single_buffer yes;',
+	'emerg invalid value "yes" in "client_body_in_single_buffer" directive, it must be "on" or "off"',
+	'unknown ssl_protocols value' => 'ssl_protocols TLSv1.2 TLSv1.4;',
+	'emerg invalid value "TLSv1.4"',
+	'ssl_protocols value given twice' => 'ssl_protocols TLSv1.2 tlsv1.2;',
+	'warn duplicate value "tlsv1.2"',
+	'ssl_protocols value given again in another ssl_protocols'
+		=> 'server { ssl_protocols TLSv1; ssl_protocols TLSv1.3 TLSv1; }',
+	'warn duplicate value "TLSv1"',
+	'unknown ssl_protocols value in stream'
+		=> '{ events { } stream { ssl_protocols SSLv4; } }',
+	'emerg invalid value "SSLv4"',
+	'ssl_protocols value given again in stream'
+		=> '{ events { } stream { ssl_protocols TLSv1.2; ssl_protocols TLSv1.2; } }',
+	'warn duplicate value "TLSv1.2"',
+	'unknown ssl_protocols value in mail'
+		=> '{ events { } mail { ssl_protocols TLS; } }',
+	'emerg invalid value "TLS"',
+	'ssl_protocols value given twice in mail'
+		=> '{ events { } mail { ssl_protocols TLSv1.3 TLSv1.3; } }',
+	'warn duplicate value "TLSv1.3"',
+);
+
 # files for ssl_dhparam: DH parameters of 1024 bits, which nginx refuses at
 # OpenSSL's default security level 2, a certificate and an empty file, which
 # hold no DH parameters; nginx reads them only in a server that does TLS
@@ -190,6 +270,11 @@ while (my ($name, $conf) = splice @http, 0, 2) {
 while (my ($name, $conf) = splice @server, 0, 2) {
 	is(start($t, $port++, 'events { } http { %%TEST_GLOBALS_HTTP%%'
 		. " server { listen 127.0.0.1:8080; $conf } }"), 'refused', $name);
+}
+
+while (my ($name, $conf, $text) = splice @texts, 0, 3) {
+	is(said($t, $conf =~ /^\{(.*)\}$/ ? $1 : "events { } http { %%TEST_GLOBALS_HTTP%% $conf }"),
+		$text, $name);
 }
 
 # and what it does not
@@ -230,6 +315,20 @@ http {
         # not read, for this server does not do TLS
         ssl_dhparam dh1024.pem;
     }
+
+    # TLS 1.0 and 1.1 listed: the OpenSSL of the reference nginx still refuses
+    # them at its default security level, so twinx, which has neither, makes
+    # the same handshakes (#1017)
+    server {
+        listen       127.0.0.1:8081 ssl;
+        server_name  localhost;
+
+        ssl_certificate      cert.pem;
+        ssl_certificate_key  cert.key;
+        ssl_protocols        TLSv1 TLSv1.1 TLSv1.2;
+
+        return 200 "SEE-THIS";
+    }
 }
 
 END
@@ -238,7 +337,55 @@ $t->run();
 
 like(http_get('/a'), qr/SEE-THIS$/, 'accepted');
 
+# a client that offers only TLS 1.1 or TLS 1.2, at security level 0 so that its
+# own OpenSSL offers TLS 1.1; nginx answers TLS 1.1 with a protocol_version
+# alert, twinx closes the connection, and neither makes a session
+
+like(handshake('-tls1_1'), qr/New, \(NONE\), Cipher is \(NONE\)/,
+	'ssl_protocols TLSv1.1, refused');
+like(handshake('-tls1_2'), qr/New, TLSv1\.2, Cipher is (?!\(NONE\))/,
+	'ssl_protocols TLSv1.2, accepted');
+
 ###############################################################################
+
+# what openssl s_client says of a handshake with the TLS server
+
+sub handshake {
+	my ($version) = @_;
+
+	return `openssl s_client -connect 127.0.0.1:8081 $version -cipher DEFAULT:\@SECLEVEL=0 -servername localhost </dev/null 2>&1`;
+}
+
+# what -t says of a configuration: the level and text of its first emerg or
+# warn line, without where it is
+
+sub said {
+	my ($t, $conf) = @_;
+	my $d = $t->testdir();
+
+	$t->write_file_expand('test.conf', "%%TEST_GLOBALS%%\n$conf\n");
+
+	my $pid = fork();
+	die "Unable to fork(): $!\n" unless defined $pid;
+
+	if ($pid == 0) {
+		open STDOUT, '>', '/dev/null';
+		open STDERR, '>', "$d/test.err";
+		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'test.conf', '-e', 'test.log', '-t')
+			or POSIX::_exit(1);
+	}
+
+	for (1 .. 500) {
+		last if waitpid($pid, WNOHANG) != 0;
+		select undef, undef, undef, 0.01;
+	}
+
+	# nginx -t makes the pid file to see that it can, and leaves it
+	unlink "$d/nginx.pid";
+
+	my $err = $t->read_file('test.err');
+	return $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*) in \S+:\d+$/m ? "$1 $2" : $err;
+}
 
 # whether a server starts with a configuration: "refused" or "accepted"
 

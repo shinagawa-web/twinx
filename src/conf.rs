@@ -1557,9 +1557,11 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "master_process" => config.master_process = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             // Only checked: with atomic operations nginx makes no lock file, and twinx needs none.
             "lock_file" => {}
-            // Only checked: they change what happens on an internal error, which twinx has none of.
-            "debug_points" if ["stop", "abort"].contains(&d.args[0].as_str()) => {}
-            "debug_points" => return Err(format!("invalid value \"{}\" in \"debug_points\" directive, it must be \"stop\" or \"abort\" in {}", d.args[0], d.at)),
+            // Only checked: they act on nginx's own ngx_debug_point() calls (stop or abort the
+            // process on an internal error), which twinx has none of. An enum, as
+            // ngx_conf_set_enum_slot reads it: in any case.
+            "debug_points" if ["stop", "abort"].iter().any(|v| v.eq_ignore_ascii_case(&d.args[0])) => {}
+            "debug_points" => return Err(format!("invalid value \"{}\" in {}", d.args[0], d.at)),
             // Only checked: regular expressions match the same with or without JIT.
             "pcre_jit" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "worker_rlimit_nofile" => config.rlimit_nofile = Some(d.args[0].parse().map_err(|_| format!("invalid number in {}", d.at))?),
@@ -1593,10 +1595,17 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                         let n = Some(&e.args[0]).filter(|v| v.bytes().all(|c| c.is_ascii_digit())).and_then(|v| v.parse().ok());
                         config.connections = n.filter(|&n| n <= isize::MAX as usize).ok_or_else(|| format!("invalid number \"{}\" in {}", e.args[0], e.at))?;
                     }
-                    // Only checked: they tune how workers accept connections, not what a client gets.
+                    // Only checked: they tune how workers accept connections (one accept() or
+                    // all pending, and whether workers take turns), not what a client gets;
+                    // twinx's workers share the listening sockets through the kernel.
                     "multi_accept" | "accept_mutex" => { flag(e).map_err(|m| format!("{m} in {}", e.at))?; }
+                    // Only checked: the wait of a worker that did not get the accept mutex, which
+                    // twinx has no mutex for.
                     "accept_mutex_delay" => { millis(&e.args[0]).map_err(|m| format!("\"{}\" directive {m} in {}", e.name, e.at))?; }
-                    "epoll_events" | "worker_aio_requests" => if !e.args[0].bytes().all(|c| c.is_ascii_digit()) || e.args[0].is_empty() || e.args[0].parse::<i64>().is_err() {
+                    // Only checked: epoll_events sizes the array of nginx's epoll_wait() and
+                    // worker_aio_requests the Linux AIO ring of "aio on"; twinx has neither, and
+                    // neither changes an answer. Numbers as ngx_atoi reads them: digits only.
+                    "epoll_events" | "worker_aio_requests" => if !atoi(&e.args[0]) {
                         return Err(format!("\"{}\" directive invalid number in {}", e.name, e.at))
                     },
                     // The only method the reference nginx is built with on Linux (not poll or select); twinx uses its own.
@@ -1621,7 +1630,10 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.conflicts.extend(skipped_try_files(block));
                 if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block)) }
             }
-            "mail" => config.mail = b.mail(d.block.as_deref().unwrap_or_default())?,
+            "mail" => {
+                config.mail = b.mail(d.block.as_deref().unwrap_or_default())?;
+                config.warnings.append(&mut b.obsolete);
+            }
             "stream" => {
                 config.stream = b.stream(d.block.as_deref().unwrap_or_default())?;
                 config.warnings.append(&mut b.obsolete);
@@ -2485,7 +2497,8 @@ impl Builder<'_> {
                 "ssl_session_tickets" => s.sessions.tickets = flag(d).map_err(at)?,
                 "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
                 "ssl_certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
-                "ssl_protocols" => s.protocols = protocols(&d.args).map_err(at)?,
+                // Only TLS 1.2 and 1.3 have an effect, as in http's ssl_protocols.
+                "ssl_protocols" => s.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                 "ssl_ciphers" => s.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => s.prefer = flag(d).map_err(at)?,
                 "ssl_verify_client" => s.verify = verify_client(&d.args[0]).map_err(at)?,
@@ -2639,7 +2652,8 @@ impl Builder<'_> {
                 "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
                 "ssl_password_file" => l.password_file = Some(self.path(&d.args[0])),
-                "ssl_protocols" => l.protocols = protocols(&d.args).map_err(at)?,
+                // Only TLS 1.2 and 1.3 have an effect, as in http's ssl_protocols.
+                "ssl_protocols" => l.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                 "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
                 "ssl_session_tickets" => l.sessions.tickets = flag(d).map_err(at)?,
@@ -3273,7 +3287,12 @@ impl Builder<'_> {
                 }
                 "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
                 "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),
-                "ssl_protocols" => level.ssl_protocols = protocols(&d.args).map_err(at)?,
+                // Of the protocols, twinx's TLS (rustls) has only TLS 1.2 and 1.3. The others are
+                // only checked: the reference nginx (OpenSSL 3.5 at its default security level)
+                // refuses TLS 1.0 and 1.1 even when they are listed, with a protocol_version
+                // alert where twinx closes the connection, and has no SSLv2 or SSLv3; neither
+                // makes a session with them (twinx_conf_refused.t).
+                "ssl_protocols" => level.ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                 "ssl_ecdh_curve" => level.ssl_ecdh_curve = Some(d.args[0].clone()),
                 "ssl_prefer_server_ciphers" => level.ssl_prefer_server_ciphers = flag(d).map_err(at)?,
                 "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
@@ -3338,8 +3357,11 @@ impl Builder<'_> {
                     }
                 }
                 "client_max_body_size" => level.max_body = Some(offset(&d.args[0]).map_err(at)?).filter(|&n| n > 0).unwrap_or(u64::MAX),
+                // connection_pool_size is only checked: it sizes nginx's memory pool of a
+                // connection, which twinx has none of. The number of large_client_header_buffers
+                // as ngx_atoi reads it: digits only, no sign.
                 "large_client_header_buffers" | "connection_pool_size" | "client_header_buffer_size" => {
-                    let number = d.args.len() == 1 || d.args[0].parse::<u64>().is_ok_and(|n| n > 0);
+                    let number = d.args.len() == 1 || atoi(&d.args[0]) && d.args[0].parse::<u64>().is_ok_and(|n| n > 0);
                     let bytes = size(d.args.last().unwrap()).ok().filter(|_| number);
                     let bytes = bytes.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
                     let bytes = pool_size(&d.name, bytes).map_err(at)? as usize;
@@ -3470,7 +3492,7 @@ impl Builder<'_> {
                     _ => return Err(invalid()),
                 },
                 "client_body_in_file_only" => {
-                    let value = ["off", "on", "clean"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))?;
+                    let value = ["off", "on", "clean"].iter().position(|v| v.eq_ignore_ascii_case(&d.args[0])).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))?;
                     (level.body_in_file_only, level.body_clean) = (value > 0, value == 2);
                 }
                 "client_body_temp_path" => {
@@ -3694,16 +3716,25 @@ impl Builder<'_> {
                     if d.name == "gzip_window" { level.gzip_window = bits } else { level.gzip_hash = bits - 8 }
                 }
                 "postpone_gzipping" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                // Only checked: the number and size of the buffers nginx compresses or
+                // decompresses into; twinx's streams make the same bytes whatever they are, and
+                // only how the body is cut into chunks may differ.
                 "gzip_buffers" | "gunzip_buffers" => {
                     let n = Some(&d.args[0]).filter(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u64>().is_ok_and(|n| n > 0));
                     if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
                 }
                 "gzip_no_buffer" => { flag(d).map_err(at)?; }
                 // Only checked: they tune how nginx closes timed-out connections and reads or writes
-                // files, not what a client gets.
+                // files, not what a client gets. open_file_cache_events needs kqueue's vnode
+                // events, which Linux has not, so nginx itself never uses it there.
                 "reset_timedout_connection" | "aio_write" | "open_file_cache_events" => { flag(d).map_err(at)?; }
+                // Only checked: nginx reads a body into one buffer to spare a copy; $request_body
+                // and what is passed upstream are the same without it.
+                "client_body_in_single_buffer" => { flag(d).map_err(at)?; }
                 "directio" if d.args[0] == "off" => {}
                 "directio" | "directio_alignment" => { offset(&d.args[0]).map_err(|_| invalid())?; }
+                // request_pool_size is only checked: it sizes nginx's memory pool of a request,
+                // which twinx has none of.
                 "read_ahead" | "request_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
                 "send_lowat" => {
                     size(&d.args[0]).map_err(|_| invalid())?;
@@ -3718,11 +3749,13 @@ impl Builder<'_> {
                     self.obsolete.push(format!("the \"{}\" directive is obsolete, use the \"{instead}\" directive instead in {}", d.name, d.at));
                 }
                 "http2_push" | "http2_push_preload" | "http2_max_concurrent_pushes" => self.obsolete.push(format!("the \"{}\" directive is obsolete, ignored in {}", d.name, d.at)),
-                // Only checked: they size nginx's own memory, not what a client gets.
+                // Only checked: they size nginx's own memory (the pool of an HTTP/2 connection,
+                // each worker's read buffer, the table that finds a stream by its id), not what a
+                // client gets; twinx's HTTP/2 library keeps its own.
                 "http2_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
                 "http2_recv_buffer_size" => if size(&d.args[0]).map_err(|_| invalid())? <= 16 { return Err(at(format!("\"{}\" directive value is too small", d.name))) },
                 "http2_streams_index_size" => {
-                    let n: u64 = d.args[0].parse().map_err(|_| at(format!("\"{}\" directive invalid number", d.name)))?;
+                    let n: u64 = d.args[0].parse().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
                     if !n.is_power_of_two() { return Err(at(format!("\"{}\" directive must be a power of two", d.name))) }
                 }
                 "aio" => match d.args[0].as_str() {
@@ -3793,6 +3826,8 @@ impl Builder<'_> {
                 "ssi_last_modified" => level.ssi_last_modified = flag(d).map_err(at)?,
                 "ssi_silent_errors" => level.ssi_silent_errors = flag(d).map_err(at)?,
                 "ssi_value_length" => level.ssi_value_length = size(&d.args[0]).map_err(|_| invalid())? as usize,
+                // Only checked: the size from which nginx sends an SSI part of a file with
+                // sendfile; the bytes are the same.
                 "ssi_min_file_chunk" => { size(&d.args[0]).map_err(|_| invalid())?; }
                 "ssi_ignore_recycled_buffers" => level.ssi_ignore_recycled_buffers = flag(d).map_err(at)?,
                 "subrequest_output_buffer_size" => level.subrequest_output_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
@@ -3860,7 +3895,9 @@ impl Builder<'_> {
                 "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
                 "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
                 "http2_body_preread_size" => level.http2_body_preread_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n < 1 << 31).ok_or_else(|| at("value is too large".into()))?,
-                "output_buffers" => { d.args[0].parse::<usize>().ok().filter(|&n| n > 0).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(|| at("invalid value \"output_buffers\" directive".into()))?; }
+                // Only checked: the buffers nginx reads a file into when it does not use
+                // sendfile; the bytes are the same. As ngx_conf_set_bufs_slot reads it.
+                "output_buffers" => { d.args[0].parse::<u64>().ok().filter(|&n| n > 0 && atoi(&d.args[0])).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(invalid)?; }
                 "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "http3_stream_buffer_size" => level.http3_stream_buffer_size = size(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
                 "client_header_timeout" => level.client_header_timeout = seconds(&d.args[0]).map_err(at)?,
@@ -4883,6 +4920,25 @@ fn protocols(args: &[String]) -> Result<[bool; 2], String> {
     Ok(["TLSv1.2", "TLSv1.3"].map(|p| args.iter().any(|a| a.eq_ignore_ascii_case(p))))
 }
 
+/// ssl_protocols `d` after the directives `before` it at the same level, as
+/// ngx_conf_set_bitmask_slot reads it: each one at a level adds its protocols to those of the
+/// earlier ones, and a protocol named again only warns (nginx's `duplicate value "V"`, pushed to
+/// `warnings`). Whether TLS 1.2 and TLS 1.3 are on.
+fn protocols_at(before: &[Directive], d: &Directive, warnings: &mut Vec<String>) -> Result<[bool; 2], String> {
+    const NAMES: [&str; 6] = ["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
+    protocols(&d.args)?;
+    let mut set = [false; 6];
+    for a in before.iter().filter(|b| b.name == d.name).flat_map(|b| &b.args) {
+        if let Some(k) = NAMES.iter().position(|p| p.eq_ignore_ascii_case(a)) { set[k] = true }
+    }
+    for a in &d.args {
+        let k = NAMES.iter().position(|p| p.eq_ignore_ascii_case(a)).unwrap_or_default();
+        if set[k] { warnings.push(format!("duplicate value \"{a}\" in {}", d.at)) }
+        set[k] = true;
+    }
+    Ok([set[4], set[5]])
+}
+
 /// KTLS changes nothing: twinx keeps TLS in user space.
 /// Like nginx, what is not an address or a network is a host name, resolved once when reading:
 /// so "1" is 0.0.0.1, as inet_aton() reads it.
@@ -5620,6 +5676,7 @@ mod tests {
     #[test]
     fn main_context_directives_are_taken() {
         let c = build_text("worker_priority -5; worker_rlimit_core 1m; master_process off; lock_file logs/nginx.lock; debug_points abort; pcre_jit on; http { }").unwrap();
+        assert!(build_text("debug_points STOP; http { }").is_ok());
         assert_eq!((c.priority, c.rlimit_core, c.master_process), (-5, Some(1 << 20), false));
         let c = build_text("worker_priority +10; http { }").unwrap();
         assert_eq!((c.priority, c.rlimit_core, c.master_process), (10, None, true));
@@ -5628,7 +5685,8 @@ mod tests {
             ("worker_priority 1; worker_priority 2;", "\"worker_priority\" directive is duplicate in t.conf:1"),
             ("worker_rlimit_core x;", "\"worker_rlimit_core\" directive invalid value in t.conf:1"),
             ("master_process no;", "invalid value \"no\" in \"master_process\" directive, it must be \"on\" or \"off\" in t.conf:1"),
-            ("debug_points x;", "invalid value \"x\" in \"debug_points\" directive, it must be \"stop\" or \"abort\" in t.conf:1"),
+            ("debug_points x;", "invalid value \"x\" in t.conf:1"),
+            ("debug_points stop; debug_points abort;", "\"debug_points\" directive is duplicate in t.conf:1"),
             ("pcre_jit x;", "invalid value \"x\" in \"pcre_jit\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("http { pcre_jit on; }", "\"pcre_jit\" directive is not allowed here in t.conf:1"),
         ] {
@@ -5863,6 +5921,13 @@ mod tests {
             ("http2_streams_index_size 3;", "\"http2_streams_index_size\" directive must be a power of two in t.conf:1"),
             ("http2_streams_index_size 0;", "\"http2_streams_index_size\" directive must be a power of two in t.conf:1"),
             ("http2_streams_index_size x;", "\"http2_streams_index_size\" directive invalid number in t.conf:1"),
+            ("http2_streams_index_size +4;", "\"http2_streams_index_size\" directive invalid number in t.conf:1"),
+            ("http2_streams_index_size 9223372036854775808;", "\"http2_streams_index_size\" directive invalid number in t.conf:1"),
+            ("output_buffers +2 32k;", "\"output_buffers\" directive invalid value in t.conf:1"),
+            ("output_buffers 2 0;", "\"output_buffers\" directive invalid value in t.conf:1"),
+            ("large_client_header_buffers +4 8k;", "\"large_client_header_buffers\" directive invalid value in t.conf:1"),
+            ("client_body_in_single_buffer yes;", "invalid value \"yes\" in \"client_body_in_single_buffer\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("client_body_in_single_buffer on; client_body_in_single_buffer on;", "\"client_body_in_single_buffer\" directive is duplicate in t.conf:1"),
             ("server { location / { http2_idle_timeout 1s; } }", "\"http2_idle_timeout\" directive is not allowed here in t.conf:1"),
         ] {
             assert_eq!(build_text(&format!("events {{ }} http {{ {conf} }}")).unwrap_err(), err, "{conf}");
@@ -6558,6 +6623,7 @@ mod tests {
             ("thread_pool p threads=1; events { } http { aio threads=q; }", "unknown thread pool \"q\""),
             ("events { epoll_events x; }", "\"epoll_events\" directive invalid number"),
             ("events { worker_aio_requests -1; }", "\"worker_aio_requests\" directive invalid number"),
+            ("events { epoll_events +1; }", "\"epoll_events\" directive invalid number"),
             ("events { accept_mutex_delay x; }", "\"accept_mutex_delay\" directive invalid value"),
             ("events { epoll_events 1; epoll_events 1; }", "\"epoll_events\" directive is duplicate"),
             ("timer_resolution x; events { }", "\"timer_resolution\" directive invalid value"),
@@ -6990,6 +7056,16 @@ mod tests {
         assert_eq!(protocols(&args(&["TLSv1", "TLSv1.2"])).unwrap(), [true, false]);
         assert_eq!(protocols(&args(&["tlsv1.3"])).unwrap(), [false, true]);
         assert_eq!(protocols(&args(&["TLSv1.4"])).unwrap_err(), "invalid value \"TLSv1.4\"");
+        // As nginx: each ssl_protocols at a level adds to the earlier ones, and a protocol named
+        // again only warns.
+        let c = build_text("events { } http { ssl_protocols TLSv1.2 tlsv1.2; server { ssl_protocols TLSv1; ssl_protocols TLSv1.3 TLSv1; } }").unwrap();
+        assert_eq!(c.warnings, ["duplicate value \"tlsv1.2\" in t.conf:1", "duplicate value \"TLSv1\" in t.conf:1"]);
+        assert_eq!(c.servers[0].level.ssl_protocols, [false, true]);
+        let c = build_text("events { } stream { ssl_protocols TLSv1.2; server { listen 127.0.0.1:8443; ssl_protocols TLSv1.3; ssl_protocols TLSv1.2 TLSv1.3; return x; } }").unwrap();
+        assert_eq!(c.warnings, ["duplicate value \"TLSv1.3\" in t.conf:1"]);
+        let c = build_text("events { } mail { ssl_protocols TLSv1.2 TLSv1.2; }").unwrap();
+        assert_eq!(c.warnings, ["duplicate value \"TLSv1.2\" in t.conf:1"]);
+        assert_eq!(build_text("events { } stream { ssl_protocols TLSv1.2; ssl_protocols x; }").unwrap_err(), "invalid value \"x\" in t.conf:1");
         let c = build_text("http { ssl_protocols TLSv1.2; server { listen 127.0.0.1:8080; } }").unwrap();
         assert_eq!(c.servers[0].level.ssl_protocols, [true, false]);
     }
@@ -8128,6 +8204,7 @@ mod tests {
         assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.http2_body_preread_size, 1 << 16);
         assert!(build_text("http { http2_body_preread_size 2147483648; }").is_err());
         assert!(build_text("http { output_buffers 0 1m; }").is_err());
+        assert!(build_text("http { client_body_in_file_only CLEAN; client_body_in_single_buffer ON; }").is_ok());
         assert!(build_text("http { http2_max_concurrent_streams x; }").is_err());
     }
 
