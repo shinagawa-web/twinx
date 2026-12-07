@@ -1,32 +1,5 @@
 name: perf
 
-# Started by hand: measures a twinx tag, a twinx pull request, or a twinx commit
-# or branch against nginx (perf/run.sh, perf/lib/bench.py). It is not part of the
-# judge and decides nothing.
-#
-# A pull request or a commit measures the scenarios named (perf/lib/scenarios.py) in one
-# job; a tag, those or all of them ("all"), then a job for each group. Only a tag's
-# run of all of them measures nginx, and keeps its measurements in
-# perf/results/aarch64/nginx.json; the others measure twinx alone and are compared with
-# those, but in the scenarios not there yet. Each job is on
-# an aarch64 runner of its own: servers are only ever compared within one. The
-# questions do not depend on the architecture, and aarch64 runners have given
-# steadier numbers than x86_64 ones, whose CPU model changes from run to run. A pull
-# request or a commit adds a build to each job.
-#
-# Started by hand, a tag's results of all the scenarios are committed to
-# perf/results/aarch64/<tag>.json on the branch it runs on, which cannot be main (main
-# takes changes only through pull requests), and, when that branch has an open pull
-# request, put in one comment there that each later run replaces. A pull request's
-# are put in one comment on it, replaced by each later run, and a commit's or
-# branch's are only shown in the run's summary; all are kept as an artifact, and
-# nothing of them is committed.
-#
-# A pull request that changes how the measurements are made (perf/ or these
-# workflows) runs it too, on one scenario of twinx's latest release in one short
-# round, and puts the results in one comment on it, replaced by each later push;
-# nothing is committed. Other pull requests do not run it.
-
 on:
   workflow_dispatch:
     inputs:
@@ -56,8 +29,6 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request replaces the run of the one before; runs started by
-# hand do not wait for each other.
 concurrency:
   group: perf-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
@@ -96,8 +67,6 @@ jobs:
           elif [ -n "$REF" ] && [ -z "$TAG$PR" ]; then :
           else echo "give a tag, a pull request number or a ref"; exit 2; fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          # A change here is checked by whether one scenario measures, in minutes, not by
-          # every group.
           if [ "${{ github.event_name }}" = pull_request ]; then
             echo 'groups=["http"]' >> "$GITHUB_OUTPUT"
             echo 'only=^return, 64 connections$' >> "$GITHUB_OUTPUT"
@@ -112,9 +81,6 @@ jobs:
           import json, os, sys
           sys.path.insert(0, "perf/lib")
           from scenarios import SCENARIOS
-          # The names have commas in them too, so the list is read as the longest names
-          # it starts with, one after another, which holds while no name is two others
-          # joined by a comma.
           known = {q["name"] for q in SCENARIOS}
           parts = [p.strip() for p in os.environ["SCENARIOS"].split(",") if p.strip()]
           names, unknown, i = [], [], 0
@@ -166,9 +132,6 @@ jobs:
         if: env.PROFILE != ''
         run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
 
-      # The registry and target/ of the last build of a pull request or a commit (perf/run.sh,
-      # perf/work/build): only twinx itself is compiled. A tag's binary is fetched, not built.
-      # Saved under the Cargo.lock built, and taken back from the latest of the same Rust.
       - name: Take the Rust image of the build
         id: rust
         if: env.PR != '' || env.REF != ''
@@ -261,8 +224,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Into a directory of its own, then copied: written over the checkout's
-      # files, a shorter new file keeps the end of the old one.
       - uses: actions/download-artifact@v4
         with:
           name: perf
@@ -303,8 +264,6 @@ jobs:
           name: perf
           path: perf/results
 
-      # On a pull request that changes the measurements, its own; started by hand with
-      # a pull request, the one measured.
       - name: Comment the measurements on the pull request
         env:
           GH_TOKEN: ${{ github.token }}

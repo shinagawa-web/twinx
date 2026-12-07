@@ -1,16 +1,5 @@
 name: judge
 
-# The required check for every pull request into main. main's ruleset only
-# accepts a merge when this check passes, so whoever merges, the judge decides.
-# It does not ask for a branch that is up to date with main: the check is of
-# the pull request merged into main as main is when this run starts.
-#
-# pull_request_target runs this file as it is on main, never the copy in the
-# pull request, so a pull request cannot change how it is judged. The job
-# that runs the pull request's code gets read-only access and no secrets,
-# and runs that code only in containers (harness/judge.sh); only the job that
-# comments on the pull request may write, and it never runs that code.
-
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -21,12 +10,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # main's commit, read once, so that every job judges against the same one: with
-  # auto-merge, main often moves between the starts of the jobs below. A re-run of the
-  # failed jobs keeps this job's output, so the parts it re-makes match the others.
   main:
     name: main's commit
-    # Pull requests from forks are not judged, so they can never be merged.
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -44,7 +29,6 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "judge: no commit for main ($sha)" >&2; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-  # nginx-tests on the pull request's twinx, a quarter of the files on each runner.
   shard:
     name: nginx-tests ${{ matrix.shard }}/4
     needs: main
@@ -69,10 +53,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # harness/judge.sh runs the pull request's code (cargo build, cargo test, twinx)
-      # only in containers that see a copy of the merged tree, never this checkout,
-      # the harness or the results. Nothing from the pull request runs on the runner.
-      # main's commit goes to the artifact: the judge job checks that every job had the same.
       - name: Keep main's harness, so the pull request is judged by main's rules
         id: base
         run: |
@@ -82,39 +62,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/judge/out"
           git rev-parse HEAD > "$RUNNER_TEMP/judge/out/base"
 
-      # The rust image the build runs in, pulled while the next steps restore the caches
-      # (#1097). The pull goes on in the background; judge.sh's own docker pull of the same
-      # image then only waits for it. Its name is from main's harness.
       - name: Start pulling the rust image
         run: |
           image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$RUNNER_TEMP/harness")
           nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
 
-      # One exception to main's harness (#1051): the pull request's own
-      # harness/nginx-tests/extra/*.t, added or changed, are laid over main's nginx-tests
-      # images, so new cases run on nginx and on twinx before they merge. Taken from the pull
-      # request merged into main (as judge.sh pr merges it), so a change on main the pull
-      # request lacks is kept. A file the pull request deletes keeps main's copy: main's
-      # stages.toml still runs it, and without it nginx would pass none of its subtests and
-      # nothing in it would be judged. Only regular files named extra/<name>.t; nothing else
-      # of the pull request's harness. They go to $NGINX_TESTS_EXTRA, and run_tests.py copies
-      # them over main's published images in a layer of their own, built without network
-      # (seconds, no apt). On this runner the files are only data (git, a hash, COPY); Perl
-      # runs them only in the disposable containers without network (harness/run_tests.py)
-      # that already run the pull request's twinx. The image tag then adds a hash of the
-      # files; the key of nginx's cached results (judge-keys.sh) does not: main's results are
-      # restored, and judge.sh measures nginx again only on the files taken, those whose
-      # content differs from main's, and lays their results over main's (#1097). The
-      # list goes to the comment (judge.py --pr-extra-tests). If the pull request does not
-      # merge, nothing is taken and judge.sh pr fails it.
-      # main's stages.toml decides what runs, but an extra file the pull request adds would
-      # then never run (#1069): of the merged stages.toml, read as data only (tomllib), the
-      # names under the open stage (main's status/stage.txt) that match the name above and
-      # are among the files taken are run too, as files of that stage
-      # ($NGINX_TESTS_EXTRA_STAGED, run_tests.pr_staged_files). So are the files taken whose
-      # "# twinx-stage: <n>" line names the open stage; a marker naming another stage is
-      # ignored. The completed stages stay main's lists and markers, so a pull request
-      # cannot change what is judged.
       - name: Take the pull request's extra tests
         run: |
           extra=harness/nginx-tests/extra
@@ -145,8 +97,6 @@ jobs:
           if compgen -G "$taken_dir/*.t" > /dev/null; then
             echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
             staged="$JUDGE_DIR/out/pr-staged-tests"
-            # No pipefail here: the if takes python's status, so a tree without a stages.toml
-            # still has its markers read (the text is then empty).
             if git cat-file blob "$tree:harness/stages.toml" 2>/dev/null |
               python3 -I -c '
           import json, sys
@@ -161,23 +111,14 @@ jobs:
             fi
           fi
 
-      # ssl_ktls.t runs only where the kernel's TLS module is loaded, and runners
-      # differ in that; loading it here makes nginx run the file on every runner.
       - name: Load the kernel's TLS module
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
-      # From main's files only, not the pull request's extra tests (#1097): the pull
-      # request is merged only in the measuring step. Runs on
-      # pull_request_target may only read the cache ("Cache mode: read"), so
-      # judge-caches.yml builds and measures main on every push and saves both under
-      # these keys (harness/judge-keys.sh); a miss here is only slower.
       - name: Name main's build and nginx's results
         id: keys
         shell: bash
         run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
 
-      # The newest of main's target directories under the key (restore-keys): every push to
-      # main saves one under its commit, so twinx builds incrementally on the nearest main.
       - name: Restore main's build
         id: deps-cache
         uses: actions/cache/restore@v4
@@ -193,30 +134,18 @@ jobs:
           path: ${{ runner.temp }}/judge/out/reference.json
           key: ${{ steps.keys.outputs.reference }}
 
-      # main's seconds per file split the files into the shards. Every shard restores the
-      # same file, before shard 1 lays the pull request's extra files over it; on a miss
-      # every shard splits by the names' hash.
       - name: Keep main's seconds for the split
         run: '[ ! -f "$JUDGE_DIR/out/reference.json" ] || cp "$JUDGE_DIR/out/reference.json" "$JUDGE_DIR/out/durations.json"'
 
-      # nginx-tests against the merged tree, this shard's files, and on shard 1 against
-      # nginx where they were not restored; main is not measured. A pull request that
-      # changes only docs and the like (harness/same_as_main.py) is neither built nor measured.
       - name: Measure the pull request
         id: measure
         env:
           BASE: ${{ steps.base.outputs.sha }}
-          # cache-hit is true only on the exact key; a restore-keys match restores too.
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
           SHARD: ${{ matrix.shard }}/4
-          # The verdict is the judge job's.
           VERDICT_STEP: 'true'
         run: '"$RUNNER_TEMP/harness/judge.sh" pr'
 
-      # Also when the step above failed: a pull request that does not merge leaves its
-      # comment.md and verdict.json here, and the judge job comments them.
-      # No run_attempt in the name: a re-run of the failed jobs replaces only their parts
-      # (overwrite) and the judge job reads the parts the other jobs left.
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -234,7 +163,6 @@ jobs:
             ${{ runner.temp }}/judge/out/build-errors
           if-no-files-found: ignore
 
-  # cargo test of the merged tree, on a runner of its own, beside the shards.
   unit:
     name: unit tests
     needs: main
@@ -255,10 +183,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # harness/judge.sh runs the pull request's code (cargo build, cargo test, twinx)
-      # only in containers that see a copy of the merged tree, never this checkout,
-      # the harness or the results. Nothing from the pull request runs on the runner.
-      # main's commit goes to the artifact: the judge job checks that every job had the same.
       - name: Keep main's harness, so the pull request is judged by main's rules
         id: base
         run: |
@@ -268,26 +192,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/judge/out"
           git rev-parse HEAD > "$RUNNER_TEMP/judge/out/base"
 
-      # The rust image the build runs in, pulled while the next steps restore the caches
-      # (#1097). The pull goes on in the background; judge.sh's own docker pull of the same
-      # image then only waits for it. Its name is from main's harness.
       - name: Start pulling the rust image
         run: |
           image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$RUNNER_TEMP/harness")
           nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
 
-      # From main's files only, not the pull request's extra tests (#1097): the pull
-      # request is merged only in the measuring step. Runs on
-      # pull_request_target may only read the cache ("Cache mode: read"), so
-      # judge-caches.yml builds and measures main on every push and saves both under
-      # these keys (harness/judge-keys.sh); a miss here is only slower.
       - name: Name main's build
         id: keys
         shell: bash
         run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
 
-      # The newest of main's target directories under the key (restore-keys): every push to
-      # main saves one under its commit, so twinx builds incrementally on the nearest main.
       - name: Restore main's build with its unit tests
         id: deps-cache
         uses: actions/cache/restore@v4
@@ -299,11 +213,9 @@ jobs:
       - name: Run the unit tests
         env:
           BASE: ${{ steps.base.outputs.sha }}
-          # cache-hit is true only on the exact key; a restore-keys match restores too.
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
         run: '"$RUNNER_TEMP/harness/judge.sh" unit'
 
-      # Also when the step above failed (see the shard job's upload).
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -316,9 +228,6 @@ jobs:
             ${{ runner.temp }}/judge/out/unit-status
           if-no-files-found: ignore
 
-  # The required check. It runs whatever became of the shards and the unit job (always():
-  # a job that is skipped would count as passing), and fails unless every one of them
-  # succeeded and the verdict passes. Only main's harness runs here, on the results files.
   judge:
     name: judge
     needs: [main, shard, unit]
@@ -339,8 +248,6 @@ jobs:
           path: ${{ runner.temp }}/parts-download
         continue-on-error: true
 
-      # Every job must have succeeded and judged against main's commit the main job read.
-      # A pull request that does not merge fails a job, which left the comment saying so.
       - name: Require every shard and the unit tests
         id: base
         env:
@@ -348,7 +255,6 @@ jobs:
           SHARD_RESULT: ${{ needs.shard.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
         run: |
-          # The runner context is not there in a job's env.
           JUDGE_DIR=$RUNNER_TEMP/judge PARTS=$RUNNER_TEMP/parts
           printf 'JUDGE_DIR=%s\nPARTS=%s\n' "$JUDGE_DIR" "$PARTS" >> "$GITHUB_ENV"
           mkdir -p "$PARTS" "$JUDGE_DIR/out"
@@ -366,7 +272,6 @@ jobs:
           if [ -z "$problem" ] && [ "$bases" != "$MAIN_SHA" ]; then
             problem="the jobs judged against commits of main other than $MAIN_SHA; re-run the judge"
           fi
-          # judge.sh's fail_merge: the part's own comment, as a single job would have left it.
           for v in "$PARTS"/*/verdict.json; do
             [ -f "$v" ] && grep -q 'does not merge cleanly' "$v" && [ -f "${v%/*}/comment.md" ] || continue
             cp "${v%/*}/comment.md" "$JUDGE_DIR/out/comment.md"
@@ -382,15 +287,12 @@ jobs:
           echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
         shell: bash
 
-      # main's harness at the commit every job judged against.
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.base.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      # The commit must be main's, now or before, and the pull request's head must be here
-      # for judge.py's diff of the files it changes (changed_files).
       - name: Keep main's harness
         env:
           BASE: ${{ steps.base.outputs.sha }}
@@ -402,15 +304,11 @@ jobs:
             { echo "judge: no commit $PR_HEAD of the pull request" >&2; exit 1; }
           cp -r harness "$RUNNER_TEMP/harness"
 
-      # Every subtest nginx passes in the files of the completed stages must pass.
       - name: Judge the pull request
         env:
           BASE: ${{ steps.base.outputs.sha }}
         run: '"$RUNNER_TEMP/harness/judge.sh" aggregate'
 
-      # This job is the required check, so it is green only with a verdict that says
-      # pass. A failed verdict has already failed the step above; this catches a run
-      # that ends without one, as a re-run with another workflow did (#634).
       - name: Require a verdict that passes
         run: |
           python3 -I -c '
@@ -438,10 +336,6 @@ jobs:
 
   comment:
     needs: judge
-    # Not when the run itself is cancelled, as a newer push to the pull request does
-    # (concurrency above): that run's verdict comes later, and a "did not finish" here
-    # would read as a fail (#637). A judge job that fails or times out still comments,
-    # since the run is not cancelled then.
     if: ${{ !cancelled() && needs.judge.result != 'skipped' }}
     runs-on: ubuntu-24.04
     permissions:

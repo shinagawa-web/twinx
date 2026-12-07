@@ -1,9 +1,5 @@
 name: nginx-tests image
 
-# Builds the images nginx-tests run in (harness/nginx-tests) from main and
-# publishes them, so harness/run_tests.py can pull them where containers cannot
-# reach apt or GitHub to build them. Only main's code runs here.
-
 on:
   push:
     branches: [main]

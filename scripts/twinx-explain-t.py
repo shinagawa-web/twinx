@@ -1,61 +1,4 @@
 #!/usr/bin/env python3
-"""Write harness/nginx-tests/extra/twinx_explain.t, which holds "twinx explain" to nginx.
-
-Each case is a configuration and a request. Every server and location in the
-configuration answers with its own tag: a server adds the header "X-S: sN"
-(always), a location returns "lN" as its body. The generator writes the tag as a
-comment at the end of the line that opens the server or location, so the line
-number "twinx explain" names leads to the tag.
-
-On nginx the test sends the request and reads the tags off the answer. On twinx
-it runs "twinx explain" with the same configuration and request and maps each
-FILE:LINE to the tag on that line. Both are compared with the tags the case
-expects, column by column, and the test ends with "COLUMN: N of M" for each.
-
-A case gives values only for the columns it is about, and the test counts it
-only in those. The server and location cases are tagged as above. The headers
-cases are not: their configurations are written as they are, every location
-returns 200, and the column is the set of "X-*" headers in the answer (nginx's
-own headers are left out) against the "header" lines of "twinx explain". The
-upstream URI cases proxy to a recording server on port 8082 that answers with
-the URI of the request line it got, against the "uri" line. The proxy headers
-cases proxy to one that answers with the X-A, X-B and Host headers it got, as
-"X-A=...|X-B=...|Host=...", against the "proxy_header" lines. The FastCGI
-cases pass to a FastCGI responder on port 8083, written in the test's Perl,
-that answers with the params it got but the HTTP_* ones, sorted, as
-"NAME=VALUE|...", against the "fastcgi_param" lines. In the if cases each if
-block, tagged "iN" by a comment on its line, proxies to the recording server
-through the upstream named iN, and the location itself through the one named
-"none"; the recording server answers with the Host header it got, which is
-the upstream's name, against the tag on the line of the last "if" line of
-"twinx explain", or "none" when there is none. The limit_except cases send
-the method the case gives; each limit_except block, tagged "eN", proxies
-through the upstream named eN, and its location through "none", and the
-recording server adds the header "X-U" with the Host it got, which a HEAD
-answer has too. The column is that name, or "403" when the answer is 403,
-against the tag on the "limit_except" line when it says "applies", "none"
-when it says "not applied", or "403" when an "access status=403" line follows.
-The rewrite cases proxy through upstreams named rN, or "none", to a recording
-server that answers "R:" and the Host and the URI it got; the column is
-"up=NAME uri=URI" from that answer, or "STATUS LOCATION" for a redirect, or
-"STATUS BODY" for any other answer, against explain's last "rewrite" or
-"return" line when it answers the request, or else its "upstream" and "uri"
-lines.
-The file cases serve files the test writes under its directory, each holding
-"P:" and its own path there; the column is that path from the answer, against
-explain's "file" line, or for a URI ending in "/" the first of its "file" lines
-that exists, as nginx's index takes the first that exists. explain's "root" or
-"alias" line must name a line that holds that directive, its path must begin
-the file's, and a URI ending in "/" must have an "index" line.
-A value twinx marks
-"unevaluated" is a miss.
-
-COLUMNS lists the columns. Adding one means naming it there, giving cases its
-expected value, and writing its nginx_ and twinx_ readers in the test's Perl
-(see READERS).
-
-  scripts/twinx-explain-t.py
-"""
 
 import re
 from pathlib import Path
@@ -65,12 +8,8 @@ OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_explain.t"
 
 COLUMNS = ["server", "location", "headers", "uri", "proxy_headers", "fastcgi", "if", "limit_except", "rewrite", "file"]
 
-# Lines that open a server or a location; each gets the next tag.
 OPENS = re.compile(r"^\s*(server|location)\b.*\{\s*$")
 
-# Configurations: the http block's contents. Each server and location opens on a
-# line of its own; the generator adds its tag. %%PORT_8080%% and %%PORT_8081%% are
-# the test's ports.
 SERVERS = r"""
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -315,7 +254,6 @@ PROXY_HEADERS = r"""
     }
 """
 
-# Port 8083 is the test's FastCGI responder, which answers with the params it got.
 FASTCGI = r"""
     server {
         listen 127.0.0.1:%%PORT_8080%%;
@@ -370,8 +308,6 @@ FASTCGI = r"""
     }
 """
 
-# Port 8082 answers with the Host header it got: the name of the upstream the
-# request was proxied through. Each if block is tagged by hand.
 IFS = r"""
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -445,8 +381,6 @@ IFS = r"""
     }
 """
 
-# Port 8082 answers with the Host header it got, as the header X-U too, so that
-# a HEAD answer shows it. Each limit_except block is tagged by hand.
 LIMITS = r"""
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -488,8 +422,6 @@ LIMITS = r"""
     }
 """
 
-# Port 8082 answers "R:" and the Host and the URI it got: the name of the
-# upstream the request was proxied through, and the URI it was sent.
 REWRITES = r"""
     upstream none {
         server 127.0.0.1:%%PORT_8082%%;
@@ -555,9 +487,6 @@ REWRITES = r"""
     }
 """
 
-# Files the file cases serve, under the test's directory; each holds "P:" and
-# its own path. %%TESTDIR%% is the test's directory; %%TEST_GLOBALS_HTTP%% gives
-# the http level "root %%TESTDIR%%;".
 FILE_PATHS = ["h.txt", "s/inh/a.txt", "s/inh/a b.txt", "o/own/a.txt", "o/own/n/a.txt",
               "a/b.txt", "a/f.txt", "c/x/y.txt", "s/ix/i2.html", "s/dx/index.html",
               "d/n/b.txt"]
@@ -642,10 +571,6 @@ def fl(name, uri, host, path):
     return (name, FILES, 8080, host, uri, {"file": path})
 
 
-# Each: a name, a configuration, the port (8080 or 8081), the Host header, the
-# URI, the expected value of the columns it is about, and the method when it is
-# not GET. "none" is no location;
-# headers are "NAME: VALUE" sorted and joined with "; ".
 CASES = [sl(*c) for c in [
     ("server: exact name", SERVERS, 8080, "a.example", "/", "s1", "l1"),
     ("server: exact name, other case", SERVERS, 8080, "A.Example", "/", "s1", "l1"),
@@ -709,7 +634,6 @@ CASES = [sl(*c) for c in [
     fc("fastcgi: $uri after rewrite ... break", "/rw/a.php?q=1", ["SCRIPT_NAME=/new/a.php", "REQUEST_URI=/rw/a.php?q=1"]),
     fc("fastcgi: a variable set by set", "/setx/?a=1", ["X=v-1", "SCRIPT_NAME=/setx/"]),
 ] + [
-    # %%PORT_N%% in an expected value is the port the test gives N.
     ph("proxy_headers: default Host, from http", "/default/", "a.example", "X-A=http|X-B=|Host=127.0.0.1:%%PORT_8082%%"),
     ph("proxy_headers: Host $host, location's own drop http's", "/host/", "a.example", "X-A=|X-B=|Host=a.example"),
     ph("proxy_headers: variables", "/own/x?a=1", "a.example", "X-A=|X-B=/own/x 1|Host=127.0.0.1:%%PORT_8082%%"),
@@ -767,8 +691,6 @@ CASES = [sl(*c) for c in [
 
 
 def tagged(conf):
-    """The configuration with each server and location tagged, in order (for
-    the server and location cases only)."""
     out, n = [], {"server": 0, "location": 0}
     for line in conf.strip("\n").split("\n"):
         m = OPENS.match(line)

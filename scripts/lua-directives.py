@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Generate src/lua_directives.rs: the directives lua-nginx-module has, from its source.
-
-It clones lua-nginx-module at TAG shallowly into a temporary directory outside
-the repository, reads the ngx_command_t array of src/ngx_http_lua_module.c and
-writes each directive's name and whether it takes a block (NGX_CONF_BLOCK).
-
-Usage: scripts/lua-directives.py [lua-nginx-module source directory]
-"""
 
 import os
 import re
@@ -23,8 +15,6 @@ ENTRY = re.compile(r'\{\s*ngx_string\("([^"]+)"\),\s*([^,]+),', re.S)
 
 
 def array_body(text, start):
-    """Return the text between the array's opening brace at start and its
-    matching closing brace."""
     depth = 0
     for i in range(start, len(text)):
         if text[i] == "{":
