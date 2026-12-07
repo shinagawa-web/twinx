@@ -195,7 +195,7 @@ pr() {
   merge_pr
   local shard_args=() first_shard=yes
   if [ -n "${SHARD:-}" ]; then
-    shard_args=(--shard "$SHARD" --durations "$OUT/durations.json")
+    shard_args=(--shard "$SHARD" --split "$OUT/split.json" --durations "$OUT/durations.json")
     [ "${SHARD%%/*}" = 1 ] || first_shard=no
   fi
 
