@@ -97,16 +97,14 @@ jobs:
             done
           [ ! -f "$list" ] || cat "$list"
           states="$JUDGE_DIR/out/pr-states"
-          paths="$RUNNER_TEMP/pr-extra-paths"
-          git ls-tree -r -z --name-only "$tree" -- "$extra/" > "$paths"
           git cat-file blob "$tree:harness/tests.toml" 2>/dev/null |
             python3 -I -c '
           import json, sys
           sys.path.insert(0, sys.argv[1])
           import run_tests
-          paths = [p for p in open(sys.argv[2], "rb").read().decode("utf-8", "replace").split("\0") if p]
-          found = run_tests.pr_states(sys.stdin.buffer.read().decode("utf-8", "replace"), paths, sys.argv[1])
-          print(json.dumps(found))' "$RUNNER_TEMP/harness" "$paths" > "$states" || rm -f "$states"
+          entries = run_tests.tree_entries(sys.argv[2], ".")
+          found = run_tests.pr_states(sys.stdin.buffer.read().decode("utf-8", "replace"), entries, sys.argv[1])
+          print(json.dumps(found))' "$RUNNER_TEMP/harness" "$tree" > "$states" || rm -f "$states"
           [ ! -f "$states" ] || cat "$states"
           if compgen -G "$taken_dir/*.t" > /dev/null || compgen -G "$taken_dir/pending/*.t" > /dev/null; then
             echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"

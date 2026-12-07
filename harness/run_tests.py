@@ -143,9 +143,11 @@ def stage_lists(harness=HARNESS):
 
 
 def place_states(data, extra):
-    unknown = sorted(set(data) - {"judged", "pending", "out"})
+    if not isinstance(data, dict):
+        raise ValueError("tests.toml is not a table")
+    unknown = sorted(repr(k) for k in set(data) - {"judged", "pending", "out"})
     if unknown:
-        raise ValueError(f"tests.toml: unknown keys {unknown}")
+        raise ValueError(f"tests.toml: unknown keys {', '.join(unknown)}")
     found = {}
 
     def place(name, state):
@@ -155,57 +157,107 @@ def place_states(data, extra):
             raise ValueError(f"{name} is both {found[name]} and {state}")
         found[name] = state
 
+    def upstream(name):
+        if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name):
+            raise ValueError(f"tests.toml: not a test file name: {name!r}")
+        if name.startswith("twinx_"):
+            raise ValueError(f"tests.toml lists the extra file {name}; extra files live in extra/")
+        return name
+
     for state in ("judged", "pending"):
         names = data.get(state, [])
         if not isinstance(names, list):
             raise ValueError(f"tests.toml: {state} is not a list")
         for name in names:
-            if isinstance(name, str) and name.startswith("twinx_"):
-                raise ValueError(f"tests.toml lists the extra file {name}")
-            place(name, state)
+            place(upstream(name), state)
     out = data.get("out", {})
     if not isinstance(out, dict):
         raise ValueError("tests.toml: out is not a table")
     for name, reason in out.items():
-        if name.startswith("twinx_"):
-            raise ValueError(f"tests.toml lists the extra file {name}")
+        upstream(name)
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError(f"{name}: out without a reason")
         place(name, "out")
-    for name, state, has_reason in extra:
-        if state == "out" and not has_reason:
-            raise ValueError(f"{name}: out without a reason")
+    for name, state in extra:
         place(name, state)
     return found
 
 
+EXTRA_SUBDIRS = {"pending": "pending", "out": "out"}
+
+
+def extra_states(entries):
+    found = []
+    for path in sorted(entries):
+        regular, text = entries[path]
+        parts = path.split("/")
+        if not regular:
+            raise ValueError(f"extra/{path!r} is not a regular file")
+        if not parts[-1].endswith((".t", ".reason")):
+            continue
+        if len(parts) > 2 or (len(parts) == 2 and parts[0] not in EXTRA_SUBDIRS):
+            raise ValueError(f"extra/{path!r}: tests go in extra/, extra/pending/ or extra/out/")
+        if parts[-1].endswith(".reason"):
+            continue
+        name = parts[-1]
+        if not EXTRA_NAME.fullmatch(name) or not name.startswith("twinx_"):
+            raise ValueError(f"extra/{path!r}: extra test names are twinx_<name>.t of A-Z a-z 0-9 _ . -")
+        state = EXTRA_SUBDIRS[parts[0]] if len(parts) == 2 else "judged"
+        if state == "out":
+            reason = entries.get(path[:-2] + ".reason")
+            if not reason or not reason[0] or not (reason[1] or "").strip():
+                raise ValueError(f"{name}: out without a reason in extra/out/{name[:-2]}.reason")
+        found.append((name, state))
+    return found
+
+
+def extra_entries(extra_dir):
+    entries = {}
+    root = Path(extra_dir)
+    if not root.exists() and not root.is_symlink():
+        return entries
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root).as_posix()
+        if path.is_dir() and not path.is_symlink():
+            continue
+        regular = path.is_file() and not path.is_symlink()
+        text = path.read_bytes().decode("utf-8", "replace") if regular and path.name.endswith(".reason") else None
+        entries[relative] = (regular, text)
+    return entries
+
+
 def states(harness=HARNESS):
     data = tomllib.loads((Path(harness) / "tests.toml").read_text())
-    extra_dir = Path(harness) / "nginx-tests" / "extra"
-    extra = []
-    for directory, state in ((extra_dir, "judged"), (extra_dir / "pending", "pending"), (extra_dir / "out", "out")):
-        if not directory.is_dir():
+    return place_states(data, extra_states(extra_entries(Path(harness) / "nginx-tests" / "extra")))
+
+
+EXTRA_PREFIX = "harness/nginx-tests/extra/"
+REGULAR_MODES = {"100644", "100755"}
+
+
+def tree_entries(tree, repo=REPO):
+    listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "--format=%(objectmode) %(path)",
+                             tree, "--", EXTRA_PREFIX], capture_output=True, check=True).stdout
+    entries = {}
+    for line in listed.decode("utf-8", "surrogateescape").split("\0"):
+        if not line:
             continue
-        for path in sorted(directory.glob("*.t")):
-            if not path.is_file():
-                continue
-            reason = path.with_suffix(".reason")
-            extra.append((path.name, state, reason.is_file() and bool(reason.read_text().strip())))
-    return place_states(data, extra)
+        mode, _, path = line.partition(" ")
+        if not path.startswith(EXTRA_PREFIX):
+            continue
+        relative = path[len(EXTRA_PREFIX):]
+        regular = mode in REGULAR_MODES
+        text = None
+        if regular and relative.endswith(".reason"):
+            text = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{tree}:{path}"],
+                                  capture_output=True, check=True).stdout.decode("utf-8", "replace")
+        entries[relative] = (regular, text)
+    return entries
 
 
-EXTRA_PATH = re.compile(r"harness/nginx-tests/extra/(?:(pending|out)/)?([A-Za-z0-9_.-]+\.t)")
-
-
-def pr_states(tests_toml_text, extra_paths, harness=HARNESS):
-    paths = set(extra_paths)
-    extra = []
-    for path in sorted(paths):
-        match = EXTRA_PATH.fullmatch(path)
-        if match:
-            extra.append((match.group(2), match.group(1) or "judged", path[:-2] + ".reason" in paths))
+def pr_states(tests_toml_text, entries, harness=HARNESS):
     try:
-        found = place_states(tomllib.loads(tests_toml_text), extra)
+        found = place_states(tomllib.loads(tests_toml_text), extra_states(entries))
     except (tomllib.TOMLDecodeError, ValueError, AttributeError, TypeError) as error:
         return {"problem": f"tests.toml or extra/ of this pull request: {error}"}
     mains = set(main_run_files(harness))

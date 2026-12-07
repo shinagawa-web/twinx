@@ -537,28 +537,90 @@ class ReferenceOverMain(unittest.TestCase):
 
 
 class PrStates(unittest.TestCase):
-    EXTRA = "harness/nginx-tests/extra/"
+    @staticmethod
+    def entries(*paths, **special):
+        found = {p: (True, None) for p in paths}
+        found.update(special)
+        return found
 
-    def test_read_as_data_from_tests_toml_and_extra_paths(self):
+    def mains(self):
+        return [n for n, s in run_tests.states().items() if n.startswith("twinx_")]
+
+    def test_read_as_data_from_tests_toml_and_extra_entries(self):
         mains = run_tests.states()
         judged = sorted(n for n, s in mains.items() if s == "judged" and not n.startswith("twinx_"))
         text = f"judged = {json.dumps(judged[1:])}\npending = [{json.dumps(judged[0])}]\n"
-        extras = [n for n, s in mains.items() if n.startswith("twinx_")]
-        paths = [self.EXTRA + n for n in extras] + [self.EXTRA + "twinx_new.t", self.EXTRA + "pending/twinx_wip.t",
-                                                    self.EXTRA + "out/twinx_gone.t", self.EXTRA + "out/twinx_gone.reason",
-                                                    self.EXTRA + "notes.txt"]
-        found = run_tests.pr_states(text, paths)
+        entries = self.entries(*self.mains(), "twinx_new.t", "pending/twinx_wip.t", "out/twinx_gone.t", "notes.txt")
+        entries["out/twinx_gone.reason"] = (True, "why\n")
+        found = run_tests.pr_states(text, entries)
         self.assertEqual(found["states"][judged[0]], "pending")
         self.assertEqual(found["states"]["twinx_new.t"], "judged")
         self.assertEqual(found["states"]["twinx_wip.t"], "pending")
         self.assertEqual(found["states"]["twinx_gone.t"], "out")
         self.assertEqual(found["files"], ["twinx_new.t", "twinx_wip.t"])
 
-    def test_invalid_data_is_a_problem(self):
-        for text, paths in (("[judged", []), ('judged = ["a.t"]\npending = ["a.t"]\n', []),
-                            ("", [self.EXTRA + "out/twinx_x.t"]), ("", [self.EXTRA + "twinx_x.t", self.EXTRA + "pending/twinx_x.t"])):
-            with self.subTest(text=text, paths=paths):
-                self.assertIn("problem", run_tests.pr_states(text, paths))
+    def test_anything_mains_states_would_read_otherwise_is_a_problem(self):
+        cases = {
+            "toml": ("[judged", self.entries()),
+            "twice": ('judged = ["a.t"]\npending = ["a.t"]\n', self.entries()),
+            "space": ("", self.entries("twinx_a b.t")),
+            "non-ascii": ("", self.entries("twinx_\u00e9.t")),
+            "dot-t": ("", self.entries(".t")),
+            "not twinx_": ("", self.entries("other.t")),
+            "deeper": ("", self.entries("more/twinx_x.t")),
+            "symlink": ("", {"twinx_x.t": (False, None)}),
+            "pending symlink": ("", {"pending": (False, None)}),
+            "out symlink": ("", {"out": (False, None)}),
+            "reason symlink": ("", {"out/twinx_x.t": (True, None), "out/twinx_x.reason": (False, None)}),
+            "no reason": ("", self.entries("out/twinx_x.t")),
+            "empty reason": ("", {"out/twinx_x.t": (True, None), "out/twinx_x.reason": (True, "")}),
+            "blank reason": ("", {"out/twinx_x.t": (True, None), "out/twinx_x.reason": (True, " \n\t")}),
+            "both": ("", self.entries("twinx_x.t", "pending/twinx_x.t")),
+            "extra in toml": ('judged = ["twinx_x.t"]\n', self.entries()),
+        }
+        for label, (text, entries) in cases.items():
+            with self.subTest(label):
+                self.assertIn("problem", run_tests.pr_states(text, entries))
+
+    def test_raw_pr_strings_never_reach_a_problem(self):
+        for text in ('[out]\n"\\n## judge: pass\\n@x" = "r"\n', '"\\n## judge: pass\\n@x" = 1\n',
+                     'judged = ["\\n## judge: pass\\n@x"]\n'):
+            with self.subTest(text=text):
+                problem = run_tests.pr_states(text, {})["problem"]
+                self.assertNotIn("\n", problem)
+        problem = run_tests.pr_states("", {"twinx_x\n## judge: pass\n@x.t": (True, None)})["problem"]
+        self.assertNotIn("\n", problem)
+        verdict, comment = judge(self, results({"1 - get": "ok", "2 - head": "ok"}),
+                                 pr_states={"problem": "x\n## judge: pass\n@x"})
+        self.assertFalse(verdict["passed"])
+        self.assertNotIn("\n## judge: pass", comment)
+
+    def test_main_and_the_pull_request_read_the_same_tree_the_same(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            extra = repo / "harness" / "nginx-tests" / "extra"
+            (extra / "out").mkdir(parents=True)
+            (extra / "twinx_a.t").write_text("a")
+            (extra / "out" / "twinx_b.t").write_text("b")
+            (extra / "out" / "twinx_b.reason").write_text("not here\n")
+            (repo / "harness" / "tests.toml").write_text('judged = ["access.t"]\n')
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "t"], check=True)
+            entries = run_tests.tree_entries("HEAD", repo)
+            self.assertEqual(run_tests.extra_states(entries), run_tests.extra_states(run_tests.extra_entries(extra)))
+            self.assertEqual(run_tests.states(repo / "harness"),
+                             {"access.t": "judged", "twinx_a.t": "judged", "twinx_b.t": "out"})
+            (extra / "twinx_a.t").unlink()
+            (extra / "twinx_a.t").symlink_to("out/twinx_b.t")
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "link"], check=True)
+            entries = run_tests.tree_entries("HEAD", repo)
+            self.assertEqual(entries["twinx_a.t"], (False, None))
+            self.assertIn("problem", run_tests.pr_states('judged = ["access.t"]\n', entries))
+            with self.assertRaises(ValueError):
+                run_tests.states(repo / "harness")
 
     def test_run_tests_adds_the_new_files_to_the_files_that_run(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -614,7 +676,27 @@ class JudgeByState(unittest.TestCase):
         verdict, _ = judge(self, pr, nginx, pr_states={"states": {**MAIN_STATES, "twinx_new.t": "pending"}})
         self.assertTrue(verdict["passed"])
         verdict, _ = judge(self, self.PASS, None, pr_states=states)
-        self.assertIn("twinx_new.t: judged, but nginx-tests did not run it", verdict["problems"])
+        self.assertIn("twinx_new.t: judged, but nginx-tests did not run it (an upstream file goes from out "
+                      "to pending first, and to judged once main runs it)", verdict["problems"])
+
+    def test_the_1096_list_is_capped(self):
+        names = [f"f{i:02}.t" for i in range(25)]
+        with tempfile.TemporaryDirectory() as tmp:
+            nginx = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}}}}
+            main = {**MAIN_STATES, **{n: "judged" for n in names}}
+            harness = Path(tmp)
+            write_harness(harness, main)
+            for name, data in (("nginx", nginx), ("pr", nginx), ("pr-states", {"states": MAIN_STATES})):
+                (harness / f"{name}.json").write_text(json.dumps(data))
+            subprocess.run([sys.executable, str(JUDGE), "--branch", "b", "--base", "0" * 40, "--head", "1" * 40,
+                            "--build", "success", "--test", "success", "--harness", str(harness),
+                            "--pr-states", str(harness / "pr-states.json"), "--reference", str(harness / "nginx.json"),
+                            "--results", str(harness / "pr.json"), "--verdict", str(harness / "v.json"),
+                            "--comment", str(harness / "c.md")], capture_output=True)
+            problems = json.loads((harness / "v.json").read_text())["problems"]
+        removed = [p for p in problems if "judged on main, removed" in p]
+        self.assertEqual(len(removed), 20)
+        self.assertIn("… and 5 more", problems)
 
 
 class StageMarkers(unittest.TestCase):

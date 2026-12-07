@@ -123,7 +123,7 @@ def pr_states(path):
     if not isinstance(found, dict):
         return None, "the pull request's tests.toml and extra/ were not read"
     if isinstance(found.get("problem"), str):
-        return None, found["problem"]
+        return None, "".join(map(visible, found["problem"]))[:MAX_BUILD_ERROR_WIDTH]
     states = found.get("states")
     if not isinstance(states, dict) or not all(
             isinstance(n, str) and PR_EXTRA_NAME.fullmatch(n) and s in STATES for n, s in states.items()):
@@ -263,12 +263,13 @@ def main():
         problems.append(problem)
         pr = {}
     else:
-        problems += moved_off_judged(main_states, pr)
+        problems += capped(moved_off_judged(main_states, pr), MAX_FILES)
     judged = {n for n, s in main_states.items() if s == "judged"} | {n for n, s in pr.items() if s == "judged"}
     pending = ({n for n, s in main_states.items() if s == "pending"}
                | {n for n, s in pr.items() if s == "pending"}) - judged
     if reference:
-        problems += capped((f"{name}: judged, but nginx-tests did not run it" for name in sorted(judged)
+        problems += capped((f"{name}: judged, but nginx-tests did not run it "
+                            "(an upstream file goes from out to pending first, and to judged once main runs it)" for name in sorted(judged)
                             if name not in reference), MAX_FILES)
     lost_completed = {}
     for name, tests in sorted(expected.items()):
