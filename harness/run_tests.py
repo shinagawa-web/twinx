@@ -133,6 +133,49 @@ def stage_lists(harness=HARNESS):
     return {n: lists[n] for n in sorted(lists) if lists[n]}
 
 
+def states(harness=HARNESS):
+    data = tomllib.loads((Path(harness) / "tests.toml").read_text())
+    found = {}
+
+    def place(name, state):
+        if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name):
+            raise ValueError(f"not a test file name: {name!r}")
+        if name in found:
+            raise ValueError(f"{name} is both {found[name]} and {state}")
+        found[name] = state
+
+    for state in ("judged", "pending"):
+        names = data.get(state, [])
+        if not isinstance(names, list):
+            raise ValueError(f"tests.toml: {state} is not a list")
+        for name in names:
+            if isinstance(name, str) and name.startswith("twinx_"):
+                raise ValueError(f"tests.toml lists the extra file {name}")
+            place(name, state)
+    out = data.get("out", {})
+    if not isinstance(out, dict):
+        raise ValueError("tests.toml: out is not a table")
+    for name, reason in out.items():
+        if name.startswith("twinx_"):
+            raise ValueError(f"tests.toml lists the extra file {name}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"{name}: out without a reason")
+        place(name, "out")
+    extra = Path(harness) / "nginx-tests" / "extra"
+    for directory, state in ((extra, "judged"), (extra / "pending", "pending"), (extra / "out", "out")):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.t")):
+            if not path.is_file():
+                continue
+            if state == "out":
+                reason = path.with_suffix(".reason")
+                if not reason.is_file() or not reason.read_text().strip():
+                    raise ValueError(f"{path.name}: out without a reason")
+            place(path.name, state)
+    return found
+
+
 def pr_staged_files(stages_text, stage, extra_dir):
     try:
         listed = tomllib.loads(stages_text).get(f"stage{stage}", {}).get("files", [])
