@@ -1,0 +1,105 @@
+use super::*;
+
+#[test]
+fn mail_buffers_and_the_auth_http_timeout_are_inherited_by_servers() {
+    let built = build_text("mail { auth_http 127.0.0.1:80; imap_client_buffer 64; auth_http_timeout 1s; server { listen 127.0.0.1:143; } server { listen 127.0.0.1:144; protocol imap; proxy_buffer 1k; imap_client_buffer 8k; auth_http_timeout 500ms; } }").unwrap();
+    let options = |s: &Arc<crate::mail::Server>| (s.imap_client_buffer, s.proxy_buffer, s.auth_http_timeout.as_millis());
+    assert_eq!(built.mail.iter().map(options).collect::<Vec<_>>(), [(64, 4096, 1000), (8192, 1024, 500)]);
+    for (conf, err) in [
+        ("imap_client_buffer x;", "invalid value in t.conf:1"),
+        ("proxy_buffer x;", "invalid value in t.conf:1"),
+        ("proxy_buffer 1k; proxy_buffer 1k;", "\"proxy_buffer\" directive is duplicate in t.conf:1"),
+    ] {
+        assert_eq!(build_text(&format!("mail {{ auth_http 127.0.0.1:80; server {{ listen 127.0.0.1:143; {conf} }} }}")).unwrap_err(), err, "{conf}");
+    }
+}
+
+#[test]
+fn mail_servers_are_refused_as_nginx_refuses_them() {
+    let err = |t: &str| build_text(t).unwrap_err();
+    // auth_http may be given again, as nginx's handler sets it each time: the last is taken.
+    let c = build_text("mail { server { listen 127.0.0.1:8025; protocol imap; auth_http 127.0.0.1:81; auth_http 127.0.0.1:82; } }").unwrap();
+    assert_eq!(c.mail[0].auth_http.as_ref().map(|a| a.addr.port()), Some(82));
+    assert_eq!(err("mail { server { listen 127.0.0.1:8025; protocol smtp; } }"), "no \"auth_http\" is defined for server in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; } }"), "unknown mail protocol for server in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; server { protocol smtp; } }"), "no \"listen\" is defined for server in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; starttls on; } }"), "no \"ssl_certificate\" is defined for the \"starttls\" directive in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; listen 127.0.0.1:8025; } }"), "duplicate \"127.0.0.1:8025\" address and port pair in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtpx; } }"), "unknown protocol \"smtpx\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; pop3_auth plain foo; server { listen 127.0.0.1:8025; protocol pop3; } }"), "invalid value \"foo\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol pop3; starttls maybe; } }"), "invalid value \"maybe\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025 foo; protocol pop3; } }"), "invalid parameter \"foo\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; imap_capabilities; }"), "invalid number of arguments in \"imap_capabilities\" directive in t.conf:1");
+    assert_eq!(err("mail { } mail { }"), "\"mail\" directive is duplicate in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_password_file p; ssl_password_file q; }"), "\"ssl_password_file\" directive is duplicate in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command Protocol TLSv1.4; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "SSL_CONF_cmd(\"Protocol\", \"TLSv1.4\") failed");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_conf_command NumTickets 1; server { listen 127.0.0.1:8993 ssl; protocol imap; } }"), "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_protocols TLSv9; }"), "invalid value \"TLSv9\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:x; }"), "invalid session cache \"shared:x\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_cache shared:MAILSSL:1m; server { listen 127.0.0.1:8993; ssl_session_cache shared:MAILSSL:2m; } }"), "the size 2097152 of shared memory zone \"MAILSSL\" conflicts with already declared size 1048576 in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_session_tickets maybe; }"), "invalid value \"maybe\" in \"ssl_session_tickets\" directive, it must be \"on\" or \"off\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; ssl_verify_client maybe; }"), "invalid value \"maybe\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\" in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; max_errors x; }"), "invalid number in t.conf:1");
+    assert_eq!(build_text("mail { auth_http 127.0.0.1:80; max_errors 2; server { listen 127.0.0.1:8025; protocol smtp; } }").unwrap().mail[0].max_errors, 2);
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; auth_http_pass_client_cert maybe; }"), "invalid value \"maybe\" in \"auth_http_pass_client_cert\" directive, it must be \"on\" or \"off\" in t.conf:1");
+    let built = build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:8143; protocol imap; } }").unwrap();
+    assert_eq!(built.mail.iter().map(|s| s.protocol).collect::<Vec<_>>(), [crate::mail::Protocol::Smtp, crate::mail::Protocol::Imap]);
+    let built = build_text("mail { auth_http 127.0.0.1:80; proxy_timeout 15s; server { listen 127.0.0.1:25; error_log stderr info; error_log stderr debug; } server { listen 127.0.0.1:110; proxy_timeout 1s; } }").unwrap();
+    assert_eq!(built.mail.iter().map(|s| (s.error_log.iter().map(|l| l.1).collect::<Vec<_>>(), s.proxy_timeout.as_secs())).collect::<Vec<_>>(), [(vec![1, 0], 15), (vec![], 1)]);
+    let built = build_text("mail { auth_http 127.0.0.1:80; proxy_protocol on; proxy_smtp_auth on; auth_http_header X-A 1; set_real_ip_from 127.0.0.1; server { listen 127.0.0.1:25 proxy_protocol; } server { listen 127.0.0.1:26; protocol smtp; xclient off; auth_http_header X-B 2; auth_http_header X-C 3; set_real_ip_from 10.0.0.0/8; } }").unwrap();
+    let (a, b) = (&built.mail[0], &built.mail[1]);
+    assert_eq!((a.proxy_protocol.len(), b.proxy_protocol.len(), a.send_proxy_protocol, a.smtp_auth, a.xclient, b.xclient), (1, 0, true, true, true, false));
+    assert_eq!((a.auth_http_headers.as_str(), b.auth_http_headers.as_str()), ("X-A: 1\r\n", "X-B: 2\r\nX-C: 3\r\n"));
+    assert_eq!((a.real_ip_from.len(), b.real_ip_from.len()), (1, 1));
+    let built = build_text("mail { auth_http 127.0.0.1:80; resolver 127.0.0.1:5353; resolver_timeout 2s; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; resolver off; } server { listen 127.0.0.1:27; protocol smtp; resolver_timeout 1s; } }").unwrap();
+    assert_eq!(built.mail.iter().map(|s| s.resolver.as_ref().map(|r| r.1.as_secs())).collect::<Vec<_>>(), [Some(2), None, Some(1)]);
+    let built = build_text("mail { auth_http 127.0.0.1:80; smtp_client_buffer 1k; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; smtp_client_buffer 128; } }").unwrap();
+    assert_eq!(built.mail.iter().map(|s| s.client_buffer).collect::<Vec<_>>(), [1024, 128]);
+    let built = build_text("mail { auth_http 127.0.0.1:80; smtp_greeting_delay 500ms; server { listen 127.0.0.1:25; } server { listen 127.0.0.1:26; protocol smtp; smtp_greeting_delay 0; } }").unwrap();
+    assert_eq!(built.mail.iter().map(|s| s.greeting_delay.as_millis()).collect::<Vec<_>>(), [500, 0]);
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; smtp_client_buffer x; }"), "invalid value in t.conf:1");
+    assert_eq!(err("mail { auth_http 127.0.0.1:80; proxy_smtp_auth maybe; }"), "invalid value \"maybe\" in \"proxy_smtp_auth\" directive, it must be \"on\" or \"off\" in t.conf:1");
+}
+
+#[test]
+fn mail_ssl_options_are_read_and_checked_as_nginx_does() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mail-ssl.crt"), crate::http::tests::CERT).unwrap();
+    std::fs::write(dir.join("mail-ssl.key"), crate::http::tests::KEY).unwrap();
+    std::fs::write(dir.join("mail-ssl.ticket"), [7u8; 80]).unwrap();
+    let tls = "auth_http 127.0.0.1:80; ssl_certificate mail-ssl.crt; ssl_certificate_key mail-ssl.key;";
+    let build = |mail: &str, server: &str| build_text(&format!("mail {{ {tls} {mail} server {{ listen 127.0.0.1:8993 ssl; protocol imap; {server} }} }}"));
+    let err = |mail: &str, server: &str| build(mail, server).err().unwrap_or_default();
+    // Each is accepted in mail and in a mail server, as nginx accepts it.
+    let all = "ssl_certificate_compression on; ssl_ecdh_curve X25519:prime256v1; ssl_session_ticket_key mail-ssl.ticket; ssl_verify_depth 2; ssl_verify_client on; ssl_client_certificate mail-ssl.crt; proxy on;";
+    assert!(build(all, "").is_ok());
+    assert!(build("", all).is_ok());
+    // The values reach the server's TLS, which refuses what OpenSSL refuses.
+    assert_eq!(err("ssl_ecdh_curve nosuch;", ""), "SSL_CTX_set1_curves_list(\"nosuch\") failed");
+    assert!(err("", "ssl_session_ticket_key nosuch.key;").starts_with("open() \""), "{}", err("", "ssl_session_ticket_key nosuch.key;"));
+    // A server's ticket keys replace those of mail.
+    assert!(build("ssl_session_ticket_key nosuch.key;", "ssl_session_ticket_key mail-ssl.ticket;").is_ok());
+    // nginx reads the CRL only when it verifies clients, and the DH parameters only for a server that does TLS.
+    assert!(build("ssl_crl nosuch.pem;", "").is_ok());
+    assert!(err("ssl_crl nosuch.pem; ssl_verify_client on; ssl_client_certificate mail-ssl.crt;", "").starts_with("cannot load CRL \""));
+    assert!(err("ssl_dhparam nosuch.pem;", "").starts_with("BIO_new_file(\""));
+    assert!(build_text(&format!("mail {{ {tls} ssl_dhparam nosuch.pem; server {{ listen 127.0.0.1:8025; protocol smtp; }} }}")).is_ok());
+    for (conf, e) in [
+        ("ssl_certificate_compression maybe;", "invalid value \"maybe\" in \"ssl_certificate_compression\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("ssl_verify_depth x;", "\"ssl_verify_depth\" directive invalid number in t.conf:1"),
+        ("ssl_verify_depth -1;", "\"ssl_verify_depth\" directive invalid number in t.conf:1"),
+        ("ssl_crl a; ssl_crl b;", "\"ssl_crl\" directive is duplicate in t.conf:1"),
+        ("ssl_dhparam a; ssl_dhparam b;", "\"ssl_dhparam\" directive is duplicate in t.conf:1"),
+        ("ssl_ecdh_curve auto; ssl_ecdh_curve auto;", "\"ssl_ecdh_curve\" directive is duplicate in t.conf:1"),
+        ("ssl_verify_depth 1 2;", "invalid number of arguments in \"ssl_verify_depth\" directive in t.conf:1"),
+        ("proxy maybe;", "invalid value \"maybe\" in \"proxy\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("proxy on; proxy off;", "\"proxy\" directive is duplicate in t.conf:1"),
+    ] {
+        assert_eq!(err(conf, ""), e, "{conf}");
+        assert_eq!(err("", conf), e, "{conf}");
+    }
+    // mail's "proxy" is a mail directive only.
+    assert_eq!(build_text("http { proxy on; }").unwrap_err(), "\"proxy\" directive is not allowed here in t.conf:1");
+}

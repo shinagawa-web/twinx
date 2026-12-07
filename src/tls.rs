@@ -880,7 +880,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     // cache, even with "ssl_session_cache off" or "none", and with no ticketer even when
     // ssl_session_tickets is on. In TLS 1.3 the client then gets a ticket that only names the
     // stored session, which it resumes the same way. ssl_session_ticket_key with early data on is
-    // refused at load (src/conf.rs), so no keys are dropped here unless tickets are off.
+    // refused at load (src/conf/mod.rs), so no keys are dropped here unless tickets are off.
     let stored = sessions.cache || sessions.early_data;
     config.session_storage = match sessions.zone {
         Some(zone) => Arc::new(Shared(zone, sessions.timeout, context)),

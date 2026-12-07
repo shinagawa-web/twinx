@@ -1,0 +1,197 @@
+use super::*;
+
+#[test]
+fn directives_nginx_allows_in_more_places() {
+    let c = build_text("http { server { listen 127.0.0.1:8080; location / { limit_except GET { access_log /dev/null; } if ($uri) { post_action /x; } } } }").unwrap();
+    let level = &c.servers[0].locations[0].level;
+    assert!(level.limit_except.as_ref().is_some_and(|(_, l, _)| l.access_log.len() == 1));
+    let Some(Op::If(_, _, inner, _)) = level.script.first() else { panic!("no if") };
+    assert_eq!(inner.post_action.as_deref(), Some("/x"));
+    assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver 127.0.0.1; resolver_timeout 5s; } }").is_ok());
+    assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver_timeout x; } }").is_err());
+    assert!(build_text("http { upstream u { server 127.0.0.1:1; resolver no-such-host.invalid; } }").is_err());
+}
+
+#[test]
+fn directives_given_twice() {
+    let again = |d: &str| format!("\"{d}\" directive is duplicate in t.conf:2");
+    for (conf, want) in [
+        ("daemon on;\ndaemon on;", again("daemon")),
+        ("events { }\nevents { }", again("events")),
+        ("http { }\nhttp { }", again("http")),
+        ("http { gzip on;\ngzip off; }", again("gzip")),
+        ("http { server { http2 on;\nhttp2 x; } }", again("http2")),
+        ("ssl_object_cache_inheritable on;\nssl_object_cache_inheritable x;", again("ssl_object_cache_inheritable")),
+        ("http { proxy_cookie_path off;\nproxy_cookie_path x; }", again("proxy_cookie_path")),
+        ("http { proxy_redirect off;\nproxy_redirect default; }", again("proxy_redirect")),
+        ("http { server { location / { proxy_pass http://127.0.0.1:1;\nproxy_pass http://$host; } } }", again("proxy_pass")),
+        ("http { server { location / { limit_except GET { }\nlimit_except PUT { } } } }", again("limit_except")),
+        ("http { server { location / { if ($uri) { root /a;\nroot /b; } } } }", again("root")),
+        ("http { server { location / { root /a;\nalias /b; } } }", "\"alias\" directive is duplicate, \"root\" directive was specified earlier in t.conf:2".into()),
+        ("http { server { location / { alias /a;\nroot /b; } } }", "\"root\" directive is duplicate, \"alias\" directive was specified earlier in t.conf:2".into()),
+        ("http { upstream u { server 127.0.0.1:1; keepalive 1;\nkeepalive 1; } }", again("keepalive")),
+        ("http { upstream u { server 127.0.0.1:1; }\nupstream U { server 127.0.0.1:1; } }", "duplicate upstream \"U\" in t.conf:2".into()),
+        ("http { log_format a x;\nlog_format a y; }", "duplicate \"log_format\" name \"a\" in t.conf:2".into()),
+        ("http { log_format combined x; }", "duplicate \"log_format\" name \"combined\" in t.conf:1".into()),
+        ("http { server { listen 8080;\nlisten 0.0.0.0:8080 ssl; } }", "a duplicate listen 0.0.0.0:8080 in t.conf:2".into()),
+        ("http { server { location /a { }\nlocation ^~ /a { } } }", "duplicate location \"/a\" in t.conf:2".into()),
+        ("http { server { location / { location = /a { }\nlocation = /a { } } } }", "duplicate location \"/a\" in t.conf:2".into()),
+    ] {
+        assert_eq!(build_text(conf).err(), Some(want), "{conf}");
+    }
+    for conf in [
+        "http { gzip on; root /a; server { gzip on; root /a; location / { gzip on; root /a; if ($uri) { gzip on; root /a; } if ($uri) { gzip on; } } } server { gzip on; } }",
+        "http { index a; index a; server { listen 8080; listen 8081; location / { } location = / { } location ~ a { } location ~ a { } location @a { } location @a { } } }",
+        "http { server { listen 8080; location /a { location /a { } } } server { listen 8080; location /a { } } }",
+    ] {
+        assert!(build_text(conf).is_ok(), "{conf}");
+    }
+    // A quic listen is a socket of its own, so it is no duplicate of a TCP one on the same port.
+    let conf = "http { server { listen 8080; listen 8080 quic; } }";
+    assert!(crate::config::analysis(|| build_text(conf)).0.is_ok(), "{conf}");
+    assert!(REPEATED.iter().all(|r| DIRECTIVES.iter().any(|d| d.0 == *r)));
+}
+
+#[test]
+fn refuses_what_nginx_refuses() {
+    let http = |conf: &str| build_text(&format!("http {{ {conf} server {{ listen 127.0.0.1:8080; }} }}")).err();
+    let server = |conf: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; {conf} }} }}")).err();
+    let refused = |e: Option<String>, want: &str| assert_eq!(e.as_deref(), Some(format!("{want} in t.conf:1").as_str()));
+    let dir = std::env::temp_dir();
+    assert_eq!(build(&parse("http { }", Path::new("t.conf")).unwrap(), &dir).unwrap_err(), "no \"events\" section in configuration");
+    refused(http("upstream u { }"), "no servers are inside upstream");
+    refused(http("upstream u { server 127.0.0.1:8081 backup; }"), "no servers in upstream \"u\"");
+    refused(http("upstream u { server 127.0.0.1:8081 weight=0; }"), "invalid parameter \"weight=0\"");
+    refused(http("upstream u { server 127.0.0.1:0; }"), "invalid port in upstream \"127.0.0.1:0\"");
+    refused(http("error_page 404 =x /a;"), "invalid value \"=x\"");
+    refused(http("error_page 499 /a;"), "value \"499\" must be between 300 and 599");
+    refused(http("server { listen 127.0.0.1:8080 default_server; } server { listen 127.0.0.1:8080 default; }"), "a duplicate default server for 127.0.0.1:8080");
+    refused(http("server { listen 127.0.0.1:8080 backlog=10; } server { listen 127.0.0.1:8080 reuseport; }"), "duplicate listen options for 127.0.0.1:8080");
+    refused(http("server { listen 127.0.0.1:0; }"), "invalid port in \"127.0.0.1:0\" of the \"listen\" directive");
+    refused(http("server { listen 127.0.0.1:8080 nosuch; }"), "invalid parameter \"nosuch\"");
+    refused(http("server { listen 127.0.0.1:8080 backlog; }"), "invalid parameter \"backlog\"");
+    refused(http("keepalive_timeout 30s1m;"), "\"keepalive_timeout\" directive invalid value");
+    refused(http("add_header X-A b c;"), "invalid parameter \"c\"");
+    refused(server("server_name ~;"), "empty regex in server name \"~\"");
+    refused(server("server_name *a;"), "server name \"*a\" is invalid");
+    refused(server("location /a { location /b { } }"), "location \"/b\" is outside location \"/a\"");
+    refused(server("location = /a { location /a/b { } }"), "location \"/a/b\" cannot be inside the exact location \"/a\"");
+    refused(server("location @a { location /b { } }"), "location \"/b\" cannot be inside the named location \"@a\"");
+    refused(server("location /a { location @b { } }"), "named location \"@b\" can be on the server level only");
+    refused(server("rewrite ^ \"\";"), "empty replacement");
+    refused(server("location / { internal; internal; }"), "\"internal\" directive is duplicate");
+    refused(server("location / { internal on; }"), "invalid number of arguments in \"internal\" directive");
+    refused(server("internal;"), "\"internal\" directive is not allowed here");
+    refused(server("location / { if ($uri) { internal; } }"), "\"internal\" directive is not allowed here");
+    refused(server("location / { proxy_pass http://127.0.0.1:0; }"), "invalid port in upstream \"127.0.0.1:0\"");
+    let uri = "\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block";
+    refused(server("location / { limit_except GET { proxy_pass http://127.0.0.1:8081/a; } }"), uri);
+    refused(server("location / { if ($uri) { proxy_pass http://127.0.0.1:8081/a; } }"), uri);
+    refused(server("location ~ /a { proxy_pass http://127.0.0.1:8081/; }"), uri);
+    assert!(http("upstream u { server 127.0.0.1:8081 down; } error_page 404 /a; error_page 404 /b;").is_none());
+    assert!(server("server_name a a *.b c.*; location ~ ^/a { location ~ y { } location ^/a/x { } } location ~ ^/a { } location @a { } location @a { proxy_pass http://127.0.0.1:8081; } location /b { location /bc { } } location /p { proxy_pass http://127.0.0.1:8081/p; }").is_none());
+    assert!(http("ssl_reject_handshake on; server { listen 127.0.0.1:8080 default_server backlog=10 ssl http2 deferred; } server { listen 127.0.0.1:8080; }").is_none());
+}
+
+#[test]
+fn errors() {
+    assert_eq!(build_text("nope;").unwrap_err(), "unknown directive \"nope\" in t.conf:1");
+    // Lua is read to its end, and serving still refuses it.
+    let e = build_text("http { server { location / {\ncontent_by_lua_block { ngx.say('}') } } } }").unwrap_err();
+    assert_eq!(e, "unknown directive \"content_by_lua_block\" in t.conf:2");
+    assert_eq!(build_text("listen 80;").unwrap_err(), "\"listen\" directive is not allowed here in t.conf:1");
+    assert_eq!(build_text("http;").unwrap_err(), "directive \"http\" has no opening \"{\" in t.conf:1");
+    assert_eq!(build_text("pid;").unwrap_err(), "invalid number of arguments in \"pid\" directive in t.conf:1");
+    let e = build_text("http { server { return x; } }").unwrap_err();
+    assert_eq!(e, "invalid return code \"x\" in t.conf:1");
+    let e = build_text("http { server { location / { proxy_pass ftp://x; } } }").unwrap_err();
+    assert_eq!(e, "invalid URL prefix in \"ftp://x\" in t.conf:1");
+    let e = build_text("http { server { listen 80; } upstream u { listen 80; } }").unwrap_err();
+    assert_eq!(e, "\"listen\" directive is not allowed here in t.conf:1");
+    let e = build_text("http { server { set limit_rate 1; } }").unwrap_err();
+    assert_eq!(e, "invalid variable name \"limit_rate\" in t.conf:1");
+    let e = build_text("http { server { set $remote_addr 1; } }").unwrap_err();
+    assert_eq!(e, "the duplicate \"remote_addr\" variable in t.conf:1");
+    let e = build_text("http { access_log a.log nope; }").unwrap_err();
+    assert_eq!(e, "unknown log format \"nope\" in t.conf:1");
+    let e = build_text("http { server { location / { limit_except GET NOPE { } } } }").unwrap_err();
+    assert_eq!(e, "invalid method \"NOPE\" in t.conf:1");
+}
+
+#[test]
+fn directives_the_reference_nginx_is_not_built_with_are_unknown() {
+    // As the reference nginx answers them, whatever their arguments or context in nginx's source.
+    for name in NOT_BUILT {
+        let (built, notes) = analyzed(&format!("{name} a b c d;\nevents {{ }}\nhttp {{ server {{ listen 127.0.0.1:8080; }} }}"));
+        assert!(built.is_ok(), "{name}: {built:?}");
+        assert_eq!(notes, [format!("t.conf:1: unknown directive \"{name}\"")]);
+        assert_eq!(build_text(&format!("{name} a;\nevents {{ }}")).unwrap_err(), format!("unknown directive \"{name}\" in t.conf:1"));
+    }
+    assert_eq!(build_text("http { server { location / { perl Mod::handler; } } }").unwrap_err(), "unknown directive \"perl\" in t.conf:1");
+    assert_eq!(build_text("events { kqueue_events 512; }").unwrap_err(), "unknown directive \"kqueue_events\" in t.conf:1");
+}
+
+#[test]
+fn directives_that_need_what_twinx_lacks_say_what_it_lacks() {
+    let cases = [
+        ("http { server { location / { xslt_stylesheet a.xslt; } } }", "xslt_stylesheet", "libxslt"),
+        ("http { xslt_types text/xml; }", "xslt_types", "libxslt"),
+        ("http { xml_entities a.dtd; }", "xml_entities", "libxslt"),
+        ("http { server { location / { image_filter resize 10 10; } } }", "image_filter", "libgd"),
+        ("http { image_filter_jpeg_quality 75; }", "image_filter_jpeg_quality", "libgd"),
+        ("ssl_engine pkcs11;", "ssl_engine", "an OpenSSL ENGINE"),
+        ("http { server { ssl_ech_file ech.pem; } }", "ssl_ech_file", "ECH keys"),
+    ];
+    for (text, name, needs) in cases {
+        let message = format!("\"{name}\" directive is not supported by twinx: it needs {needs}");
+        assert_eq!(build_text(text).unwrap_err(), format!("{message} in t.conf:1"));
+        let (built, notes) = analyzed(text);
+        assert!(built.is_ok(), "{name}: {built:?}");
+        assert_eq!(notes, [format!("t.conf:1: {message}")]);
+    }
+    // nginx's own checks still come first.
+    assert_eq!(analyzed("http { ssl_engine x; }").0.unwrap_err(), "\"ssl_engine\" directive is not allowed here in t.conf:1");
+}
+
+#[test]
+fn a_wrong_argument_count_is_refused_as_nginx_refuses_it() {
+    // As nginx 1.30.6 refuses each, whether twinx implements the directive or skips it.
+    let refused = |text: &str| analyzed(text).0.unwrap_err();
+    let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
+    assert_eq!(refused("events { }\nhttp {\naio;\n}"), invalid("aio", 3));
+    assert_eq!(refused("events { }\nhttp {\naio on off;\n}"), invalid("aio", 3));
+    assert_eq!(refused("events { accept_mutex; }"), invalid("accept_mutex", 1));
+    assert_eq!(refused("events { accept_mutex on off; }"), invalid("accept_mutex", 1));
+    assert_eq!(refused("env;\nevents { }"), invalid("env", 1));
+    assert_eq!(refused("events { debug_connection; }"), invalid("debug_connection", 1));
+    assert_eq!(refused("events { debug_connection 127.0.0.1 ::1; }"), invalid("debug_connection", 1));
+    assert_eq!(refused("env A B;\nevents { }"), invalid("env", 1));
+    assert_eq!(refused("events { } http { gzip_buffers 4; }"), invalid("gzip_buffers", 1));
+    assert_eq!(refused("events { } http { gzip_no_buffer on off; }"), invalid("gzip_no_buffer", 1));
+    assert!(refused("events { } http { gzip_no_buffer yes; }").contains("it must be \"on\" or \"off\""));
+    assert!(analyzed("events { } http { server { location / { gzip_no_buffer on; } } }").0.is_ok());
+    assert_eq!(refused("events { } http { gunzip_buffers 4; }"), invalid("gunzip_buffers", 1));
+    assert_eq!(refused("events { } http { gzip_window 1000; }"), "\"gzip_window\" directive must be 512, 1k, 2k, 4k, 8k, 16k, or 32k in t.conf:1");
+    assert_eq!(refused("events { } http { gzip_hash 256; }"), "\"gzip_hash\" directive must be 512, 1k, 2k, 4k, 8k, 16k, 32k, 64k, or 128k in t.conf:1");
+    assert_eq!(refused("events { } http { postpone_gzipping x; }"), "\"postpone_gzipping\" directive invalid value in t.conf:1");
+    let c = build_text("http { gzip_window 512; server { listen 127.0.0.1:8080; gzip_hash 128k; location / { } location /d/ { gzip_window 32k; gzip_hash 1k; gunzip_buffers 2 1k; postpone_gzipping 0; } } }").unwrap();
+    assert_eq!(c.servers[0].locations[0].level.gzip_deflate(), (1, 9, 9));
+    assert_eq!(c.servers[0].locations[1].level.gzip_deflate(), (1, 15, 2));
+    assert_eq!(Level::default().gzip_deflate(), (1, 15, 8));
+    assert_eq!(refused("events { } http { gzip_buffers 4 8k 1; }"), invalid("gzip_buffers", 1));
+    assert_eq!(refused("events { } http { open_file_cache max=1 inactive=1s 1; }"), invalid("open_file_cache", 1));
+    assert_eq!(refused("events { } http { server { location / { satisfy; } } }"), invalid("satisfy", 1));
+    assert_eq!(refused("events { } http { server { location / { satisfy any all; } } }"), invalid("satisfy", 1));
+    assert_eq!(refused("events { } http { types_hash_max_size; }"), invalid("types_hash_max_size", 1));
+    assert_eq!(refused("events { } http { gzip_proxied; }"), invalid("gzip_proxied", 1));
+    assert_eq!(refused("events { } http { keepalive_disable msie6 safari none; }"), invalid("keepalive_disable", 1));
+    // Serving refuses them too, by their count.
+    assert_eq!(build_text("http { server { location / { satisfy; } } }").unwrap_err(), invalid("satisfy", 1));
+    assert_eq!(build_text("http { gzip_proxied; }").unwrap_err(), invalid("gzip_proxied", 1));
+    assert_eq!(build_text("http { server { break 1; } }").unwrap_err(), invalid("break", 1));
+    // A valid count is accepted: a block, NGX_CONF_1MORE and NGX_CONF_2MORE, and skipped ones.
+    let (built, _) = analyzed("events { accept_mutex on; }\nenv A;\nhttp {\naio on;\nread_ahead 0;\nkeepalive_disable msie6 safari;\nmap $uri $argc_count_map { default 1; }\nserver {\nlisten 127.0.0.1:8080;\nlocation / {\nindex a b c;\nsatisfy any;\nopen_file_cache max=1 inactive=1s;\n}\n}\n}");
+    assert!(built.is_ok(), "{built:?}");
+    let (built, _) = analyzed("events { } http { log_format f '$uri' '$host' '$status'; server { listen 127.0.0.1:8080; location / { proxy_set_header A b; } } }");
+    assert!(built.is_ok(), "{built:?}");
+}

@@ -1,0 +1,150 @@
+use super::*;
+
+#[test]
+fn implicit_upstreams() {
+    let conf = build_text("http { server { listen 127.0.0.1:8080; location /a { proxy_pass http://$arg_h/; } location /b { proxy_pass http://LocalHost:8081/b; } location /c { proxy_pass http://localhost:8081/c; } } }").unwrap();
+    let proxy = |i: usize| conf.servers[0].locations[i].level.proxy.clone().unwrap();
+    assert!(Arc::ptr_eq(&proxy(1).upstream, &proxy(2).upstream));
+    assert!(Arc::ptr_eq(&proxy(0).implicit.lock().unwrap()["localhost:8081"], &proxy(1).upstream));
+    assert!(build_text("http { server { location / { proxy_pass http://no-such-host.invalid; } } }").unwrap_err().starts_with("host not found in upstream \"no-such-host.invalid\""));
+}
+
+#[test]
+fn locations_and_peers() {
+    assert!(matches!(location(&["=".into(), "/".into()]).unwrap().0, Match::Exact));
+    assert!(matches!(location(&["^~".into(), "/i/".into()]).unwrap().0, Match::NoRegex));
+    assert!(matches!(location(&["/".into()]).unwrap().0, Match::Prefix));
+    let Match::Regex(re) = location(&["~*".into(), "\\.GIF$".into()]).unwrap().0 else { panic!() };
+    assert!(re.is_match(b"/a.gif") && re.is_match(b"/a.gif\n") && !re.is_match(b"/a.gif\n\n"));
+    let re = bytes_regex("^/[$]a.b$", false).unwrap();
+    assert!(re.is_match(b"/$a\xffb") && !re.is_match("/$a\u{e9}b".as_bytes()));
+    assert!(bytes_regex("^/[]$]$", false).unwrap().is_match(b"/$\n") && bytes_regex("^/[^]]\\$", false).unwrap().is_match(b"/a$"));
+    assert_eq!(location(&["!".into(), "/".into()]).unwrap_err(), "invalid location modifier \"!\"");
+    assert!(location(&["~".into(), "(".into()]).is_err());
+    let p = peer(&["127.0.0.1:1".into(), "max_fails=3".into(), "fail_timeout=5s".into()]).unwrap();
+    assert_eq!((p.max_fails, p.fail_timeout, p.weight, p.backup), (3, 5, 1, false));
+    assert!(peer(&["127.0.0.1:1".into(), "down".into()]).unwrap().down);
+    let drained = |args: &[&str]| peer(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).map(|p| (p.down, p.drain));
+    assert_eq!((drained(&["127.0.0.1:1", "drain"]), drained(&["127.0.0.1:1", "drain", "down"]), drained(&["127.0.0.1:1", "down", "drain"])), (Ok((true, true)), Ok((true, false)), Ok((true, true))));
+    assert_eq!(drained(&["127.0.0.1:1", "drain=1"]), Err("invalid parameter \"drain=1\"".into()));
+    assert_eq!(peer(&["127.0.0.1:1".into(), "up".into()]).unwrap_err(), "invalid parameter \"up\"");
+    assert_eq!(peer(&["127.0.0.1:1".into(), "max_conns=2".into()]).unwrap().max_conns, 2);
+    assert_eq!(peer(&["unix:/a.sock".into()]).unwrap().addr.to_string(), "unix:/a.sock");
+    let c = build_text("http { server { location /a { proxy_pass http://unix:/a.sock; } location /b { proxy_pass http://unix:/b.sock:/u/; } } }").unwrap();
+    let p = |i: usize| c.servers[0].locations[i].level.proxy.clone().unwrap();
+    assert_eq!((p(0).host.as_str(), p(0).uri.clone(), p(0).upstream.peers[0].addr.to_string()), ("localhost", None, "unix:/a.sock".into()));
+    assert_eq!((p(1).uri.as_deref(), p(1).upstream.peers[0].addr.to_string()), (Some("/u/"), "unix:/b.sock".into()));
+    assert!(build_text("http { server { location / { proxy_pass $arg_u; } } }").unwrap().servers[0].locations[0].level.proxy.as_ref().unwrap().url.is_some());
+}
+
+#[test]
+fn upstream_keepalive_settings() {
+    let keepalive = |block: &str| {
+        let c = build_text(&format!("http {{ upstream u {{ server 127.0.0.1:8081; {block} }} server {{ location / {{ proxy_pass http://u; }} }} }}"))?;
+        let up = c.servers[0].locations[0].level.proxy.as_ref().unwrap().upstream.clone();
+        assert_eq!(up.peers.len(), 1);
+        Ok::<_, String>(up.keepalive.clone())
+    };
+    let (requests, time, timeout) = (1000, Duration::from_secs(3600), Duration::from_secs(60));
+    assert_eq!(keepalive(""), Ok(Some(Keepalive { max: 32, local: true, requests, time, timeout })));
+    assert_eq!(keepalive("keepalive 0;"), Ok(None));
+    assert_eq!(keepalive("keepalive 5;"), Ok(Some(Keepalive { max: 5, local: false, requests, time, timeout })));
+    assert_eq!(keepalive("keepalive 5 local;"), Ok(Some(Keepalive { max: 5, local: true, requests, time, timeout })));
+    let set = Keepalive { requests: 2, time: Duration::from_secs(60), timeout: Duration::from_millis(500), ..Keepalive::default() };
+    assert_eq!(keepalive("keepalive_requests 2; keepalive_time 1m; keepalive_timeout 500ms;"), Ok(Some(set)));
+    for (block, error) in [
+        ("keepalive x;", "invalid value \"x\" in \"keepalive\" directive"),
+        ("keepalive -1;", "invalid value \"-1\" in \"keepalive\" directive"),
+        ("keepalive 5 x;", "invalid parameter \"x\""),
+        ("keepalive 5; keepalive 5;", "\"keepalive\" directive is duplicate"),
+        ("keepalive_requests 2; keepalive_requests 2;", "\"keepalive_requests\" directive is duplicate"),
+        ("keepalive_time 1s; keepalive_time 1s;", "\"keepalive_time\" directive is duplicate"),
+        ("keepalive_timeout 1s; keepalive_timeout 1s;", "\"keepalive_timeout\" directive is duplicate"),
+        ("keepalive_requests x;", "\"keepalive_requests\" directive invalid number"),
+        ("keepalive_time x;", "\"keepalive_time\" directive invalid value"),
+        ("keepalive_timeout x;", "\"keepalive_timeout\" directive invalid value"),
+    ] {
+        assert_eq!(keepalive(block), Err(format!("{error} in t.conf:1")));
+    }
+    let c = build_text("http { server { location / { proxy_pass http://127.0.0.1:8081; } } }").unwrap();
+    assert_eq!(c.servers[0].locations[0].level.proxy.as_ref().unwrap().upstream.keepalive, None);
+}
+
+#[test]
+fn balancing_methods() {
+    let up = |block: &str| {
+        let c = build_text(&format!("http {{ upstream u {{ server 127.0.0.1:8081; {block} }} server {{ location / {{ proxy_pass http://u; }} }} }}")).unwrap();
+        let up = c.servers[0].locations[0].level.proxy.as_ref().unwrap().upstream.clone();
+        (up.balance.clone(), up.keepalive.is_some())
+    };
+    assert_eq!(up("keepalive 0;"), (Balance::RoundRobin, false));
+    assert_eq!(up("ip_hash; keepalive 2;"), (Balance::IpHash, true));
+    assert_eq!(up("least_conn; keepalive 2;"), (Balance::LeastConn, true));
+    assert_eq!(up("keepalive 2; ip_hash;"), (Balance::IpHash, true));
+    assert_eq!(up("ip_hash; least_conn; keepalive 0;"), (Balance::LeastConn, false));
+    assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; ip_hash x; } }").unwrap_err(), "invalid number of arguments in \"ip_hash\" directive in t.conf:1");
+    assert!(build_text("http { ip_hash; }").is_err());
+    assert_eq!(up("hash $arg_a; ip_hash; hash $uri; keepalive 0;"), (Balance::Hash(Template::parse("$uri").unwrap()), false));
+    let Balance::Consistent(key, points) = up("hash $arg_v consistent; server 127.0.0.1:8082 weight=2; keepalive 1;").0 else { panic!() };
+    assert_eq!((key, points.len(), points.iter().filter(|p| p.1 == 1).count()), (Template::parse("$arg_v").unwrap(), 480, 320));
+    assert!(build_text("http { upstream u { server 127.0.0.1:1 backup; server 127.0.0.1:2; hash $uri; } }").is_ok());
+    assert_eq!(build_text("http { upstream u { hash $uri; server 127.0.0.1:1; server 127.0.0.1:2 backup; } }").unwrap_err(), "balancing method does not support parameter \"backup\" in t.conf:1");
+    assert_eq!(build_text("http { upstream u { hash $uri x; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
+    assert_eq!(up("random; keepalive 1;"), (Balance::Random(false), true));
+    assert_eq!(up("random two least_conn;").0, Balance::Random(true));
+    assert_eq!(up("random two; ip_hash;").0, Balance::IpHash);
+    assert_eq!(build_text("http { upstream u { random three; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"three\" in t.conf:1");
+    assert_eq!(build_text("http { upstream u { random two x; server 127.0.0.1:1; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
+    assert_eq!(build_text("http { upstream u { random; server 127.0.0.1:1; server 127.0.0.1:2 backup; } }").unwrap_err(), "balancing method does not support parameter \"backup\" in t.conf:1");
+    assert_eq!(up("zone z 1m;").0, Balance::RoundRobin);
+    assert_eq!(build_text("http { upstream u { zone z 1k; server 127.0.0.1:1; } }").unwrap_err(), "zone \"z\" is too small in t.conf:1");
+    assert_eq!(build_text("http { upstream u { zone z x; server 127.0.0.1:1; } }").unwrap_err(), "invalid zone size \"x\" in t.conf:1");
+    assert_eq!(build_text("http { upstream u { zone z 1m; server 127.0.0.1:1; } upstream v { zone z 2m; server 127.0.0.1:1; } }").unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:1");
+}
+
+#[test]
+fn servers_resolved_at_run_time() {
+    let up = |text: &str| build_text(text).map(|c| c.upstreams.into_iter().next().unwrap());
+    let u = up("http { resolver 127.0.0.1:5353; upstream u { zone z 1m; server 127.0.0.1:1; server example.net:8080 resolve max_fails=0 weight=2; server example.org service=http resolve; } }").unwrap();
+    assert_eq!(u.peers.iter().map(|p| &*p.name).collect::<Vec<_>>(), ["127.0.0.1:1"]);
+    let found: Vec<_> = u.resolving.iter().map(|r| (r.host.as_str(), r.port, r.service.as_deref(), &*r.peer.name, r.peer.weight, r.peer.max_fails)).collect();
+    assert_eq!(found, [("example.net", 8080, None, "example.net:8080", 2, 0), ("example.org", 0, Some("_http._tcp.example.org"), "example.org", 1, 1)]);
+    assert_eq!(u.resolver.as_ref().unwrap().1, Duration::from_secs(30));
+    let own = up("http { resolver 127.0.0.1:5353; resolver_timeout 5s; upstream u { zone z 1m; server example.net:80 resolve; resolver 127.0.0.1:5354; resolver_timeout 2s; } }").unwrap();
+    assert_eq!(own.resolver.as_ref().unwrap().1, Duration::from_secs(2));
+    // As in nginx, upstreams inheriting one resolver directive share it and its cache; their own directive is apart.
+    let c = build_text("http { resolver 127.0.0.1:5353; upstream u { zone z 1m; server a.net resolve service=http; } upstream u2 { zone z2 1m; server a.net:80 resolve; } upstream u3 { zone z3 1m; server a.net:80 resolve; resolver 127.0.0.1:5353; } }").unwrap();
+    let resolver = |name: &str| c.upstreams.iter().find(|u| u.name == name).unwrap().resolver.as_ref().unwrap().0.clone();
+    assert!(Arc::ptr_eq(&resolver("u"), &resolver("u2")) && !Arc::ptr_eq(&resolver("u"), &resolver("u3")));
+    assert!(up("http { upstream u { server 127.0.0.1:1 resolve; } }").unwrap().resolving.is_empty());
+    let err = |text: &str| up(text).unwrap_err();
+    assert_eq!(err("http { resolver 127.0.0.1; upstream u { server example.net:80 resolve; } }"), "resolving names at run time requires upstream \"u\" in t.conf:1 to be in shared memory");
+    assert_eq!(err("http { upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
+    assert_eq!(err("http { resolver off; upstream u { zone z 1m; server example.net:80 resolve; } }"), "no resolver defined to resolve names at run time in upstream \"u\" in t.conf:1");
+    assert_eq!(err("http { upstream u { zone z 1m; server example.net resolve; } }"), "no port in upstream \"example.net\" in t.conf:1");
+    assert_eq!(err("http { upstream u { zone z 1m; server example.net service=http; } }"), "service upstream \"example.net\" requires \"resolve\" parameter in t.conf:1");
+    assert_eq!(err("http { upstream u { zone z 1m; server example.net:80 service=http resolve; } }"), "service upstream \"example.net:80\" may not have port in t.conf:1");
+    assert_eq!(err("http { upstream u { zone z; server 127.0.0.1:1; } }"), "zero size shared memory zone \"z\"");
+    assert!(build_text("http { upstream u { hash $nope; hash $uri; server 127.0.0.1:1; } }").unwrap_err().starts_with("unknown \"nope\" variable"));
+    assert!(build_text("http { upstream u { hash $later; server 127.0.0.1:1; } server { set $later 1; } }").is_ok());
+    let c = build_text("http { upstream u { server 127.0.0.1:1 route=a; server 127.0.0.1:2; sticky route $later $arg_r; } server { set $later 1; location / { proxy_pass http://u; } } }").unwrap();
+    let up = &c.servers[0].locations[0].level.proxy.as_ref().unwrap().upstream;
+    assert_eq!((up.peers[0].route.as_deref(), up.peers[1].route.as_deref(), up.sticky_route.len()), (Some("a"), None, 2));
+    assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky cookie s; sticky cookie t; } }").unwrap_err(), "\"sticky\" directive is duplicate in t.conf:1");
+    assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky cookie s foo; } }").unwrap_err(), "unknown parameter \"foo\" in t.conf:1");
+    let c = build_text("http { upstream u { server 127.0.0.1:1; sticky cookie srv expires=max; } }").unwrap();
+    assert_eq!(c.upstreams.iter().find(|u| u.name == "u").unwrap().sticky_cookie.as_ref().map(|s| s.name.as_str()), Some("srv"));
+    let c = build_text("http { upstream u { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=z:1m timeout=2 header; } }").unwrap();
+    let learn = c.upstreams.iter().find(|u| u.name == "u").unwrap().sticky_learn.clone().unwrap();
+    assert_eq!((learn.zone.clone(), learn.timeout, learn.header, learn.memory.is_some()), (("z".to_string(), 1 << 20), 2000, true, true));
+    assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky other x; } }").unwrap_err(), "unknown parameter \"other\" in t.conf:1");
+    let twice = "http { upstream u { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=y:1m; } upstream v { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=y:1m; } }";
+    assert_eq!(build_text(twice).unwrap_err(), "sticky zone \"y\" is already used in upstream \"u\" in t.conf:1");
+}
+
+#[test]
+fn every_mode_of_sticky_is_implemented() {
+    let (built, notes) = analyzed("http { upstream u { server 127.0.0.1:1 route=a; sticky learn create=$a lookup=$b zone=z:1m; } upstream v { server 127.0.0.1:1 route=a; sticky route $arg_r; } }");
+    assert!(built.is_ok(), "{built:?}");
+    assert!(notes.is_empty(), "{notes:?}");
+}

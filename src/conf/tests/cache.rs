@@ -1,0 +1,211 @@
+use super::*;
+
+#[test]
+fn proxy_cache_zones() {
+    let c = build_text("http { proxy_cache_path c keys_zone=Z:1m; proxy_cache_valid 1m; proxy_cache_valid 404 any 2m; server { listen 127.0.0.1:8080; location / { proxy_cache Z; } location /off { proxy_cache off; proxy_cache_valid 200 0; } } }").unwrap();
+    let (outer, locations) = (&c.servers[0].level, &c.servers[0].locations);
+    assert!(outer.proxy_cache.is_none());
+    assert_eq!(outer.proxy_cache_valid.len(), 5);
+    let at = |path: &str| &locations.iter().find(|l| l.path == path).unwrap().level;
+    assert!(at("/").proxy_cache.is_some());
+    assert!(at("/off").proxy_cache.is_none() && at("/off").proxy_cache_valid.len() == 1);
+    let c = build_text("http { proxy_cache_path c keys_zone=Z:1m; server { proxy_cache $arg_c; } }").unwrap();
+    assert!(matches!(&c.servers[0].level.proxy_cache, Some(CacheZone::Named(_, zones)) if zones.contains_key("Z")));
+    assert!(build_text("http { server { proxy_cache $nothing_known; } }").is_err());
+    let c = build_text("http { proxy_cache_path c keys_zone=Z:1m; proxy_cache_lock on; server { listen 127.0.0.1:8080; location / { } location /off { proxy_cache_lock off; } } }").unwrap();
+    assert_eq!(c.servers[0].locations.iter().map(|l| l.level.proxy_cache_lock).collect::<Vec<_>>(), [true, false]);
+    assert!(build_text("http { proxy_cache_lock yes; }").is_err());
+    let c = build_text("http { proxy_cache_methods get; server { listen 127.0.0.1:8080; location / { } location /post { proxy_cache_methods POST; } } }").unwrap();
+    assert_eq!(c.servers[0].locations.iter().map(|l| l.level.proxy_cache_post).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(build_text("http { proxy_cache_methods PUT; }").unwrap_err(), "invalid value \"PUT\" in t.conf:1");
+    let refused = |paths: &str| build_text(&format!("http {{ {paths} }}")).unwrap_err();
+    assert_eq!(refused("proxy_cache_path c levels=3 keys_zone=A:1m;"), "invalid \"levels\" \"levels=3\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c levels=1:1:1:1 keys_zone=A:1m;"), "invalid \"levels\" \"levels=1:1:1:1\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A;"), "invalid keys zone size \"keys_zone=A\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:x;"), "invalid keys zone size \"keys_zone=A:x\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1k;"), "keys zone \"keys_zone=A:1k\" is too small in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1m inactive=x;"), "invalid inactive value \"inactive=x\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1m manager_files=x;"), "invalid manager_files value \"manager_files=x\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1m loader_files=+5;"), "invalid loader_files value \"loader_files=+5\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1m loader_sleep=1y;"), "invalid loader_sleep value \"loader_sleep=1y\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1m manager_threshold=5ms10s;"), "invalid manager_threshold value \"manager_threshold=5ms10s\" in t.conf:1");
+    assert!(build_text("http { proxy_cache_path c keys_zone=A:1m loader_files=5000000000 loader_threshold=10s5ms manager_sleep=1h; }").is_ok());
+    assert_eq!(millis("10s5ms"), Ok(Duration::from_millis(10_005)));
+    assert_eq!(millis("50"), Ok(Duration::from_secs(50)));
+    assert_eq!(millis("1w1d1h1m1s1ms"), Ok(Duration::from_millis(694_861_001)));
+    assert!(millis("1M").is_err() && millis("ms").is_err() && millis("1s1s").is_err() && millis("").is_err());
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1m nosuch;"), "invalid parameter \"nosuch\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1m nosuch=1;"), "invalid parameter \"nosuch=1\" in t.conf:1");
+    assert_eq!(refused("proxy_cache_path c keys_zone=A:1m; proxy_cache_path d keys_zone=A:1m;"), "duplicate zone \"A\" in t.conf:1");
+    assert!(refused("proxy_cache_path c keys_zone=A:1m; proxy_cache_path c/ keys_zone=B:1m;").starts_with("the same path name"));
+    assert!(build_text("http { proxy_cache_path c levels= keys_zone=A:1m use_temp_path=off inactive=1h max_size=1g min_free=1m loader_files=10 manager_sleep=50ms; proxy_cache_use_stale error non_idempotent; }").is_ok());
+    let c = build_text("http { proxy_cache_lock_timeout 200ms; server { listen 127.0.0.1:8080; location / { } location /s { proxy_cache_lock_timeout 2s; } } server { listen 127.0.0.1:8081; } }").unwrap();
+    assert_eq!(c.servers[0].locations.iter().map(|l| l.level.proxy_cache_lock_timeout).collect::<Vec<_>>(), [Duration::from_millis(200), Duration::from_secs(2)]);
+    assert_eq!(build_text("http { server { listen 127.0.0.1:8080; } }").unwrap().servers[0].level.proxy_cache_lock_timeout, crate::cache::LOCK_TIMEOUT);
+    assert!(build_text("http { proxy_cache_lock_timeout x; }").is_err());
+    let c = build_text("http { server { listen 127.0.0.1:8080; proxy_cache_lock_age 100ms; } server { listen 127.0.0.1:8081; } }").unwrap();
+    assert_eq!((c.servers[0].level.proxy_cache_lock_age, c.servers[1].level.proxy_cache_lock_age), (Duration::from_millis(100), crate::cache::LOCK_TIMEOUT));
+    assert!(build_text("http { proxy_cache_lock_age x; }").is_err());
+    let c = build_text("http { proxy_cache_bypass $arg_a; proxy_cache_bypass $arg_b $arg_c; proxy_no_cache $arg_d; proxy_cache_key $uri; proxy_cache_min_uses 2; proxy_cache_use_stale error http_404; server { location / { proxy_cache_use_stale off; } } }").unwrap();
+    let l = &c.servers[0].level;
+    assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_key.is_some(), l.proxy_cache_min_uses), (3, 1, true, 2));
+    assert_eq!(l.proxy_cache_use_stale, ["error", "http_404"]);
+    assert!(c.servers[0].locations[0].level.proxy_cache_use_stale.is_empty());
+    assert_eq!(build_text("http { proxy_cache_use_stale http_418; }").unwrap_err(), "invalid value \"http_418\" in t.conf:1");
+    let c = build_text("http { proxy_cache_convert_head off; server { location / { proxy_cache_convert_head on; } } }").unwrap();
+    assert_eq!((c.servers[0].level.proxy_cache_convert_head, c.servers[0].locations[0].level.proxy_cache_convert_head), (false, true));
+    assert!(build_text("http { server { } }").unwrap().servers[0].level.proxy_cache_convert_head);
+    let c = build_text("http { proxy_force_ranges on; max_ranges 2; server { location / { max_ranges 0; } } }").unwrap();
+    let (server, location) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+    assert_eq!((server.proxy_force_ranges, server.max_ranges, location.proxy_force_ranges, location.max_ranges), (true, Some(2), true, Some(0)));
+    assert!(build_text("http { max_ranges x; }").is_err());
+    let c = build_text("http { proxy_cache_revalidate on; server { location / { proxy_cache_revalidate off; } } }").unwrap();
+    assert_eq!((c.servers[0].level.proxy_cache_revalidate, c.servers[0].locations[0].level.proxy_cache_revalidate), (true, false));
+    assert!(!build_text("http { server { } }").unwrap().servers[0].level.proxy_cache_revalidate);
+    let c = build_text("http { fastcgi_cache_bypass $arg_a; fastcgi_cache_bypass $arg_b $arg_c; fastcgi_no_cache $arg_d; fastcgi_cache_min_uses 2; fastcgi_cache_methods GET POST; fastcgi_cache_revalidate on; server { location / { fastcgi_cache_revalidate off; fastcgi_cache_methods get; } } }").unwrap();
+    let (l, inner) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+    assert_eq!((l.fastcgi_cache_bypass.len(), l.fastcgi_no_cache.len(), l.fastcgi_cache_min_uses, l.fastcgi_cache_post, l.fastcgi_cache_revalidate), (3, 1, 2, true, true));
+    assert_eq!((inner.fastcgi_cache_min_uses, inner.fastcgi_cache_post, inner.fastcgi_cache_revalidate), (2, false, false));
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.fastcgi_cache_min_uses, 1);
+    assert_eq!(build_text("http { fastcgi_cache_methods PUT; }").unwrap_err(), "invalid value \"PUT\" in t.conf:1");
+    assert!(build_text("http { fastcgi_cache_min_uses x; }").is_err());
+    let c = build_text("http { scgi_cache_bypass $arg_a; scgi_cache_bypass $arg_b $arg_c; scgi_no_cache $arg_d; scgi_cache_min_uses 2; scgi_cache_methods GET POST; scgi_cache_revalidate on; server { location / { scgi_cache_revalidate off; scgi_cache_methods get; } } }").unwrap();
+    let (l, inner) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+    assert_eq!((l.scgi_cache_bypass.len(), l.scgi_no_cache.len(), l.scgi_cache_min_uses, l.scgi_cache_post, l.scgi_cache_revalidate), (3, 1, 2, true, true));
+    assert_eq!((inner.scgi_cache_min_uses, inner.scgi_cache_post, inner.scgi_cache_revalidate, inner.fastcgi_cache_min_uses, inner.fastcgi_cache_post), (2, false, false, 1, false));
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.scgi_cache_min_uses, 1);
+    assert_eq!(build_text("http { scgi_cache_methods PUT; }").unwrap_err(), "invalid value \"PUT\" in t.conf:1");
+    assert_eq!(build_text("http { scgi_cache_use_stale http_502; }").unwrap_err(), "invalid value \"http_502\" in t.conf:1");
+    assert!(build_text("http { scgi_cache_use_stale off; }").is_ok());
+    assert!(build_text("http { scgi_cache_lock_timeout x; }").is_err());
+    assert_eq!(build_text("http { scgi_next_upstream http_502; }").unwrap_err(), "invalid value \"http_502\" in t.conf:1");
+    assert!(build_text("http { scgi_next_upstream_tries x; }").is_err());
+    assert_eq!(build_text("http { uwsgi_next_upstream http_502; }").unwrap_err(), "invalid value \"http_502\" in t.conf:1");
+    assert!(build_text("http { uwsgi_next_upstream_tries x; }").is_err());
+    assert!(build_text("http { uwsgi_read_timeout x; }").is_err());
+    assert_eq!(build_text("http { scgi_ignore_headers X-Foo; }").unwrap_err(), "invalid value \"X-Foo\" in t.conf:1");
+    assert_eq!(build_text("http { uwsgi_ignore_headers X-Foo; }").unwrap_err(), "invalid value \"X-Foo\" in t.conf:1");
+    let c = build_text("http { fastcgi_cache_use_stale error http_500 updating; fastcgi_cache_background_update on; fastcgi_cache_lock on; fastcgi_cache_lock_timeout 300ms; fastcgi_cache_lock_age 2s; fastcgi_cache_max_range_offset 2; server { location / { fastcgi_cache_use_stale off; } } }").unwrap();
+    let (l, inner) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+    assert_eq!(l.fastcgi_cache_use_stale, ["error", "http_500", "updating"]);
+    assert!(inner.fastcgi_cache_use_stale.is_empty());
+    assert_eq!((l.fastcgi_cache_background_update, l.fastcgi_cache_lock, l.fastcgi_cache_lock_timeout, l.fastcgi_cache_lock_age, l.fastcgi_cache_max_range_offset), (true, true, Duration::from_millis(300), Duration::from_secs(2), Some(2)));
+    let d = build_text("http { server { } }").unwrap();
+    assert_eq!((d.servers[0].level.fastcgi_cache_lock_timeout, d.servers[0].level.fastcgi_cache_max_range_offset), (crate::cache::LOCK_TIMEOUT, None));
+    assert_eq!(build_text("http { fastcgi_cache_use_stale http_502; }").unwrap_err(), "invalid value \"http_502\" in t.conf:1");
+    let c = build_text("http { fastcgi_bind 127.0.0.2; fastcgi_next_upstream_tries 2; fastcgi_next_upstream_timeout 200ms; fastcgi_send_timeout 500ms; fastcgi_socket_keepalive on; server { location / { fastcgi_bind off; } location /v { fastcgi_bind $arg_a transparent; } } }").unwrap();
+    let (l, off, var) = (&c.servers[0].level, &c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+    assert_eq!((l.fastcgi_bind.is_some(), off.fastcgi_bind.is_some(), var.fastcgi_bind.as_ref().map(|b| b.1)), (true, false, Some(true)));
+    assert_eq!((l.fastcgi_next_upstream_tries, l.fastcgi_next_upstream_timeout, l.fastcgi_send_timeout, l.fastcgi_socket_keepalive), (2, Duration::from_millis(200), Duration::from_millis(500), true));
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.fastcgi_send_timeout, Duration::from_secs(60));
+    let c = build_text("http { fastcgi_connect_timeout 500ms; server { location / { } location /l { fastcgi_connect_timeout 2500ms; } } }").unwrap();
+    assert_eq!((c.servers[0].locations[0].level.fastcgi_connect_timeout, c.servers[0].locations[1].level.fastcgi_connect_timeout), (Duration::from_millis(500), Duration::from_millis(2500)));
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.fastcgi_connect_timeout, Duration::from_secs(60));
+    assert!(build_text("http { fastcgi_connect_timeout x; }").is_err());
+    assert_eq!(build_text("http { fastcgi_bind localhost; }").unwrap_err(), "invalid address \"localhost\" in t.conf:1");
+    assert_eq!(build_text("events { } http { server { location / {\nfastcgi_send_lowat 1k; } } }").unwrap().warnings, ["\"fastcgi_send_lowat\" is not supported, ignored in t.conf:2"]);
+    let c = build_text("http { proxy_cache_background_update on; proxy_ignore_headers Expires Set-Cookie; proxy_ignore_headers X-Accel-Expires; server { location / { proxy_ignore_headers vary; } } }").unwrap();
+    let (http, l) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+    assert_eq!((http.proxy_cache_background_update, http.proxy_ignore_headers.clone()), (true, vec!["expires".to_string(), "set-cookie".into(), "x-accel-expires".into()]));
+    assert_eq!(l.proxy_ignore_headers, ["vary"]);
+    assert!(build_text("http { proxy_ignore_headers Server; }").unwrap_err().starts_with("invalid value \"Server\" in "));
+    assert!(build_text("http { proxy_cache_min_uses x; }").is_err());
+    let c = build_text("http { proxy_cache_max_range_offset 1k; server { location / { } } server { location / { proxy_cache_max_range_offset 0; } } }").unwrap();
+    let max = |i: usize| c.servers[i].locations[0].level.proxy_cache_max_range_offset;
+    assert_eq!((max(0), max(1), Level::default().proxy_cache_max_range_offset), (Some(1024), Some(0), None));
+    assert!(build_text("http { proxy_cache_max_range_offset x; }").is_err());
+    assert_eq!(build_text("http { server { proxy_cache Z; } }").unwrap_err(), "\"proxy_cache\" zone \"Z\" is unknown in t.conf:1");
+    assert_eq!(build_text("http { proxy_cache_path c levels=1; }").unwrap_err(), "\"proxy_cache_path\" must have \"keys_zone\" parameter in t.conf:1");
+}
+
+#[test]
+fn proxy_temp_files() {
+    let c = build_text("http { server { location / { } } server { proxy_temp_path /t; proxy_max_temp_file_size 0; proxy_temp_file_write_size 8k; location / { } location /b { proxy_temp_path u 2 1; } } }").unwrap();
+    let settings = |l: &Level| (l.proxy_temp_path.clone(), l.proxy_temp_levels.clone(), l.proxy_max_temp_file_size, l.proxy_temp_file_write_size);
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    assert_eq!(settings(&c.servers[0].locations[0].level), (dir.join("proxy_temp"), vec![1, 2], 1 << 30, None));
+    assert_eq!(settings(&c.servers[1].locations[0].level), ("/t".into(), vec![], 0, Some(8192)));
+    assert_eq!(settings(&c.servers[1].locations[1].level), (dir.join("u"), vec![2, 1], 0, Some(8192)));
+    for v in ["0", "x", "5 6"] {
+        assert_eq!(build_text(&format!("http {{ proxy_temp_path /t {v}; }}")).unwrap_err(), "\"proxy_temp_path\" directive invalid value in t.conf:1");
+    }
+}
+
+#[test]
+fn directories_of_temporary_files() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    for (http, want) in [
+        ("", &[][..]),
+        ("server { }", &["client_body_temp", "proxy_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"]),
+        ("server { location / { client_body_temp_path a; } }", &["a", "client_body_temp", "proxy_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"]),
+        ("server { client_body_temp_path a/; proxy_temp_path a; fastcgi_temp_path a; uwsgi_temp_path a; scgi_temp_path a; }", &["a"]),
+        ("server { client_body_temp_path a; proxy_temp_path b 1; } server { proxy_temp_path /c/; }", &["a", "b", "/c/", "client_body_temp", "fastcgi_temp", "uwsgi_temp", "scgi_temp"]),
+        ("client_body_temp_path a; proxy_temp_path b; fastcgi_temp_path e 1 2; server { client_body_temp_path c; location / { client_body_temp_path d; } } server { }", &["a", "b", "e", "c", "d", "uwsgi_temp", "scgi_temp"]),
+    ] {
+        let paths = build_text(&format!("http {{ {http} }}")).unwrap().temp_paths;
+        let want: Vec<_> = want.iter().map(|p| dir.join(p).into_os_string()).collect();
+        assert_eq!(paths.into_iter().map(PathBuf::into_os_string).collect::<Vec<_>>(), want, "{http}");
+    }
+}
+
+#[test]
+fn levels_of_temporary_files() {
+    let prefix = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    let default = |name: &str, line: usize| format!("the path name \"{}\" in t.conf:{line} has the same name as default path, but the different levels, you need to define default path in http section", prefix.join(name).display());
+    let same = |name: &str, first: usize, second: usize| format!("the same path name \"{}\" in t.conf:{first} has the different levels than in t.conf:{second}", prefix.join(name).display());
+    for (http, want) in [
+        ("client_body_temp_path /a;\nproxy_temp_path /a 1;", same("/a", 1, 2)),
+        ("client_body_temp_path /a/ 1;\nproxy_temp_path /a/;", same("/a", 1, 2)),
+        ("client_body_temp_path a/ 1;\nproxy_temp_path a 2;", same("a", 1, 2)),
+        ("server { client_body_temp_path /a 1;\n}\nserver { location / { client_body_temp_path /a 1 1; } }", same("/a", 1, 3)),
+        ("client_body_temp_path proxy_temp;\nserver { }", default("proxy_temp", 1)),
+        ("\nproxy_temp_path client_body_temp 1; server { }", default("client_body_temp", 2)),
+        ("server { proxy_buffers 1 4k; }\nserver { proxy_temp_path client_body_temp 1; }", default("client_body_temp", 2)),
+        ("server { proxy_buffers 1 4k; }\nserver { client_body_temp_path proxy_temp; }", "there must be at least 2 \"proxy_buffers\"".into()),
+    ] {
+        assert_eq!(build_text(&format!("http {{ {http} }}")).err(), Some(want), "{http}");
+    }
+    for http in ["client_body_temp_path /a 1 2; proxy_temp_path /a 1 2; server { }", "client_body_temp_path /a/ 1; proxy_temp_path /a 2;", "client_body_temp_path proxy_temp 1 2; server { }", "proxy_temp_path client_body_temp 1;"] {
+        assert!(build_text(&format!("http {{ {http} }}")).is_ok(), "{http}");
+    }
+}
+
+#[test]
+fn proxy_store_takes_on_off_or_a_path() {
+    let c = build_text("http { proxy_store on; proxy_store_access user:rw group:r; server { listen 127.0.0.1:8080; location /a { } location /b { proxy_store off; } location /c { proxy_store /s$uri; proxy_store_access all:r; } } }").unwrap();
+    let [a, b, p] = [0, 1, 2].map(|i| &c.servers[0].locations[i].level);
+    assert!(matches!(a.proxy_store, Some(None)) && a.proxy_store_access == 0o640);
+    assert!(b.proxy_store.is_none());
+    assert!(matches!(p.proxy_store, Some(Some(_))) && p.proxy_store_access == 0o604);
+    assert!(build_text("http { proxy_store_access user:x; }").is_err());
+}
+
+#[test]
+fn uwsgi_cache_takes_its_own_zone_key_validity_and_conditions() {
+    let dir = std::env::temp_dir().join(format!("twinx-uwsgi-cache-{}", std::process::id()));
+    let c = build_text(&format!("http {{ uwsgi_cache_path {}/u levels=1:2 keys_zone=one:1m; uwsgi_cache_key $uri; uwsgi_cache_bypass $arg_a; uwsgi_cache_bypass $arg_b; server {{ listen 127.0.0.1:8080; \
+        location /a {{ uwsgi_pass 127.0.0.1:8081; uwsgi_cache one; uwsgi_cache_valid 200 1m; uwsgi_cache_valid 404 1s; uwsgi_no_cache $arg_n; uwsgi_cache_methods POST; uwsgi_cache_min_uses 2; }} location /b {{ uwsgi_pass 127.0.0.1:8081; }} }} }}", dir.display())).unwrap();
+    let [a, b] = [0, 1].map(|i| &c.servers[0].locations[i].level);
+    assert!(a.uwsgi_cache.is_some() && a.uwsgi_cache_key.is_some() && a.uwsgi_cache_valid.len() == 2 && a.proxy_cache.is_none() && a.scgi_cache.is_none());
+    assert_eq!((a.uwsgi_cache_bypass.len(), a.uwsgi_no_cache.len(), a.uwsgi_cache_post, a.uwsgi_cache_min_uses), (2, 1, true, 2));
+    assert_eq!((b.uwsgi_cache.is_none(), b.uwsgi_cache_key.is_some(), b.uwsgi_no_cache.len(), b.uwsgi_cache_post, b.uwsgi_cache_min_uses), (true, true, 0, false, 1));
+    assert!(build_text("http { server { listen 127.0.0.1:8080; uwsgi_cache two; } }").unwrap_err().contains("\"uwsgi_cache\" zone \"two\" is unknown"));
+    assert_eq!(build_text("http { uwsgi_cache_methods PUT; }").unwrap_err(), "invalid value \"PUT\" in t.conf:1");
+    assert_eq!(build_text("http { uwsgi_cache_use_stale http_502; }").unwrap_err(), "invalid value \"http_502\" in t.conf:1");
+    assert!(build_text("http { uwsgi_cache_use_stale off; uwsgi_cache_revalidate on; uwsgi_cache_lock on; uwsgi_cache_max_range_offset 2; }").is_ok());
+    assert!(build_text("http { uwsgi_cache_lock_age x; }").is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn scgi_cache_takes_its_own_zone_key_and_validity() {
+    let dir = std::env::temp_dir().join(format!("twinx-scgi-cache-{}", std::process::id()));
+    let c = build_text(&format!("http {{ scgi_cache_path {} keys_zone=one:1m; scgi_cache_key $uri; server {{ listen 127.0.0.1:8080; \
+        location /a {{ scgi_pass 127.0.0.1:8081; scgi_cache one; scgi_cache_valid 200 1m; scgi_buffering off; scgi_request_buffering off; }} location /b {{ scgi_pass 127.0.0.1:8081; }} }} }}", dir.display())).unwrap();
+    let [a, b] = [0, 1].map(|i| &c.servers[0].locations[i].level);
+    assert!(!a.scgi_request_buffering && b.scgi_request_buffering);
+    assert!(a.scgi_cache.is_some() && a.scgi_cache_key.is_some() && a.scgi_cache_valid.len() == 1 && a.proxy_cache.is_none());
+    assert!(b.scgi_cache.is_none() && b.scgi_cache_key.is_some() && b.scgi_buffering && !a.scgi_buffering);
+    assert!(build_text("http { server { listen 127.0.0.1:8080; scgi_cache two; } }").unwrap_err().contains("\"scgi_cache\" zone \"two\" is unknown"));
+    let _ = std::fs::remove_dir_all(dir);
+}

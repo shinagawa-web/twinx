@@ -1,0 +1,179 @@
+use super::*;
+
+#[test]
+fn proxy_request_buffering() {
+    let c = build_text("http { proxy_request_buffering off; server { location /a { } location /b { proxy_request_buffering on; } } }").unwrap();
+    let on: Vec<_> = c.servers[0].locations.iter().map(|l| l.level.proxy_request_buffering).collect();
+    assert_eq!(on, [false, true]);
+    assert!(build_text("http { proxy_request_buffering 1; }").is_err());
+    let c = build_text("http { proxy_http_version 1.1; server { location /a { proxy_http_version 1.0; } location /b { } } }").unwrap();
+    let v: Vec<_> = c.servers[0].locations.iter().map(|l| l.level.proxy_http_11).collect();
+    assert_eq!(v, [false, true]);
+    let c = build_text("http { proxy_http_version 2; server { location /a { proxy_http_version 1.1; } location /b { } } }").unwrap();
+    let v: Vec<_> = c.servers[0].locations.iter().map(|l| (l.level.proxy_http_11, l.level.proxy_h2)).collect();
+    assert_eq!(v, [(true, false), (true, true)]);
+    let c = build_text("http { proxy_pass_trailers on; server { location /a { proxy_pass_trailers off; } location /b { } } }").unwrap();
+    let v: Vec<_> = c.servers[0].locations.iter().map(|l| l.level.proxy_pass_trailers).collect();
+    assert_eq!(v, [false, true]);
+    assert!(build_text("http { proxy_http_version 3; }").unwrap_err().starts_with("invalid value \"3\" in \"proxy_http_version\" directive, it must be \"1.0\", \"1.1\" or \"2\""));
+}
+
+#[test]
+fn proxy_upstream_and_body_settings() {
+    let c = build_text(
+        "http { upstream u { server 127.0.0.1:8082 backup; server 127.0.0.1:8081 weight=2; } \
+         client_max_body_size 1k; server { listen 127.0.0.1:8080; add_header X a; add_trailer T b; \
+         location /a { add_trailer U c always; proxy_pass http://u/x; client_body_buffer_size 2k; client_body_in_file_only on; } \
+         location /b { proxy_pass http://127.0.0.1:8083; error_page 404 =301 http://e/; } } }",
+    )
+    .unwrap();
+    let (a, b) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+    let p = a.proxy.as_ref().unwrap();
+    assert_eq!((p.host.as_str(), p.uri.as_deref()), ("u", Some("/x")));
+    let addrs: Vec<String> = p.upstream.peers.iter().map(|p| format!("{} {} {}", p.addr, p.weight, p.backup)).collect();
+    assert_eq!(addrs, vec!["127.0.0.1:8082 1 true", "127.0.0.1:8081 2 false"]);
+    assert_eq!((a.max_body, a.body_buffer, a.body_in_file_only, a.body_clean), (1024, 2048, true, false));
+    assert_eq!(a.add_header[0].0, "X");
+    assert_eq!((a.add_trailer[0].0.as_str(), a.add_trailer[0].2, b.add_trailer[0].0.as_str()), ("U", true, "T"));
+    assert_eq!(b.proxy.as_ref().unwrap().host, "127.0.0.1:8083");
+    assert_eq!((b.error_page[0].codes.clone(), b.error_page[0].status), (vec![404], Some(301)));
+    assert_eq!(b.body_buffer, 16384);
+    let e = build_text("http { server { expires modified 1h; location / { expires $arg_e; } } }").unwrap();
+    assert!(e.servers[0].level.expires.is_some() && e.servers[0].locations[0].level.expires.is_some());
+    let e = build_text("http { expires bad; }").unwrap_err();
+    assert_eq!(e, "invalid value \"bad\" in t.conf:1");
+}
+
+#[test]
+fn proxy_busy_buffers_size() {
+    assert_eq!(build_text("http { proxy_busy_buffers_size 20k; server { } }").unwrap().servers[0].level.proxy_busy_buffers_size, Some(20480));
+    assert!(build_text("http { proxy_busy_buffers_size x; server { } }").is_err());
+}
+
+#[test]
+fn proxy_hide_header_inherits_as_a_whole() {
+    let c = build_text("http { proxy_hide_header X-A; server { location /a { proxy_hide_header X-B; proxy_hide_header x-c; } location /b { } } }").unwrap();
+    let (a, b) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+    assert_eq!((a.proxy_hide_header.clone(), b.proxy_hide_header.clone()), (vec!["x-b".to_string(), "x-c".into()], vec!["x-a".to_string()]));
+}
+
+#[test]
+fn proxy_pass_header_inherits_as_a_whole() {
+    let c = build_text("http { proxy_pass_header Date; server { location /a { proxy_pass_header X-Pad; proxy_pass_header server; } location /b { proxy_hide_header X-B; } } }").unwrap();
+    let (a, b) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+    assert_eq!((a.proxy_pass_header.clone(), b.proxy_pass_header.clone()), (vec!["x-pad".to_string(), "server".into()], vec!["date".to_string()]));
+}
+
+#[test]
+fn proxy_socket_options() {
+    let c = build_text("http { proxy_socket_keepalive on; proxy_ignore_client_abort on; proxy_ssl_protocols TLSv1.2; server { location /a { proxy_socket_keepalive off; proxy_ssl_protocols TLSv1 TLSv1.3; } location /b { } } }").unwrap();
+    let l = &c.servers[0].locations;
+    let of = |l: &Location| (l.level.proxy_socket_keepalive, l.level.proxy_ignore_client_abort, l.level.proxy_ssl.protocols);
+    assert_eq!((of(&l[0]), of(&l[1])), ((false, true, [false, true]), (true, true, [true, false])));
+    assert_eq!(build_text("http { proxy_ssl_protocols TLSv2; }").unwrap_err(), "invalid value \"TLSv2\" in t.conf:1");
+    assert!(build_text("http { proxy_socket_keepalive yes; }").is_err());
+}
+
+#[test]
+fn checks_proxy_buffers() {
+    assert!(build_text("http { server { proxy_buffer_size 128; proxy_buffers 4 128; location / { proxy_buffers 8 4k; } } }").is_ok());
+    for v in ["0 4k", "x 4k", "+4 4k", "4 0", "4 x"] {
+        assert_eq!(build_text(&format!("http {{ proxy_buffers {v}; }}")).unwrap_err(), "\"proxy_buffers\" directive invalid value in t.conf:1");
+    }
+}
+
+#[test]
+fn checks_proxy_buffering() {
+    assert!(build_text("http { server { location / { proxy_buffer_size 512; proxy_buffering off; } } }").is_ok());
+    let c = build_text("http { server { location /a { proxy_buffer_size 8k; } location /b { } } }").unwrap();
+    assert_eq!(c.servers[0].locations.iter().map(|l| (l.level.proxy_buffer_size, l.level.proxy_http_11)).collect::<Vec<_>>(), [(8192, true), (4096, true)]);
+    for name in ["proxy_buffer_size", "proxy_busy_buffers_size", "proxy_temp_file_write_size", "proxy_max_temp_file_size"] {
+        for v in ["5x", "1g", "-1", "''"] { assert_eq!(build_text(&format!("http {{ {name} {v}; }}")).unwrap_err(), format!("\"{name}\" directive invalid value in t.conf:1")); }
+    }
+    assert!(build_text("http { proxy_max_temp_file_size 0; server { proxy_max_temp_file_size 4k; } }").is_ok());
+    assert!(build_text("http { proxy_buffering of; }").is_err());
+    assert!(build_text("http { proxy_ignore_client_abort on; server { location / { proxy_ignore_client_abort off; } } }").is_ok());
+    assert!(build_text("http { proxy_ignore_client_abort yes; }").is_err());
+    let c = build_text("http { fastcgi_ignore_client_abort on; server { location /a { fastcgi_ignore_client_abort off; } location /b { } } }").unwrap();
+    assert_eq!(c.servers[0].locations.iter().map(|l| (l.level.fastcgi_ignore_client_abort, l.level.proxy_ignore_client_abort)).collect::<Vec<_>>(), [(false, false), (true, false)]);
+    assert!(build_text("http { fastcgi_ignore_client_abort yes; }").is_err());
+    let c = build_text("http { proxy_buffers 4 8k; server { location /a { proxy_buffering off; proxy_busy_buffers_size 16k; } location /b { proxy_buffers 16 2k; } location /c { proxy_buffering on; } } }").unwrap();
+    let settings: Vec<_> = c.servers[0].locations.iter().map(|l| (l.level.proxy_buffering, l.level.proxy_buffers, l.level.proxy_busy_buffers_size)).collect();
+    assert_eq!(settings, [(false, (4, 8192), Some(16384)), (true, (16, 2048), None), (true, (4, 8192), None)]);
+    let c = build_text("http { server { location / { } } }").unwrap();
+    assert_eq!((c.servers[0].locations[0].level.proxy_buffering, c.servers[0].locations[0].level.proxy_buffers), (true, (8, 4096)));
+}
+
+#[test]
+fn checks_merged_proxy_buffers() {
+    const TWO: &str = "there must be at least 2 \"proxy_buffers\"";
+    const BUSY: &str = "\"proxy_busy_buffers_size\" must be equal to or greater than the maximum of the value of \"proxy_buffer_size\" and one of the \"proxy_buffers\"";
+    const ALL: &str = "\"proxy_busy_buffers_size\" must be less than the size of all \"proxy_buffers\" minus one buffer";
+    const WRITE: &str = "\"proxy_temp_file_write_size\" must be equal to or greater than the maximum of the value of \"proxy_buffer_size\" and one of the \"proxy_buffers\"";
+    const MAX: &str = "\"proxy_max_temp_file_size\" must be equal to zero to disable temporary files usage or must be equal to or greater than the maximum of the value of \"proxy_buffer_size\" and one of the \"proxy_buffers\"";
+    for (http, want) in [
+        ("server { proxy_buffers 1 4k; }", TWO),
+        ("proxy_buffers 1 4k; server { }", TWO),
+        ("server { proxy_buffers 2 4k; }", ALL),
+        ("server { proxy_buffer_size 8k; proxy_busy_buffers_size 4k; }", BUSY),
+        ("server { proxy_busy_buffers_size 0; }", BUSY),
+        ("server { proxy_busy_buffers_size 28673; }", ALL),
+        ("server { proxy_temp_file_write_size 4095; }", WRITE),
+        ("server { proxy_max_temp_file_size 4095; }", MAX),
+        ("proxy_busy_buffers_size 8k; server { location / { location /a { proxy_buffers 2 8k; } } location /b { proxy_buffer_size 16k; } }", BUSY),
+        ("proxy_buffers 8 16k; server { proxy_max_temp_file_size 8k; location / { proxy_temp_file_write_size 8k; } }", MAX),
+        ("server { proxy_max_temp_file_size 1; proxy_temp_file_write_size 1; proxy_busy_buffers_size 1; proxy_buffers 1 4k; }", TWO),
+        ("server { proxy_max_temp_file_size 1; proxy_temp_file_write_size 1; proxy_busy_buffers_size 1; }", BUSY),
+        ("server { proxy_max_temp_file_size 1; proxy_temp_file_write_size 1; proxy_busy_buffers_size 1m; }", ALL),
+        ("server { proxy_max_temp_file_size 1; proxy_temp_file_write_size 1; }", WRITE),
+        ("server { proxy_buffers 1 4k; } server { proxy_buffers 0 4k; }", "\"proxy_buffers\" directive invalid value in t.conf:1"),
+    ] {
+        assert_eq!(build_text(&format!("http {{ {http} }}")).err().as_deref(), Some(want), "{http}");
+        let (http, want) = (http.replace("proxy_", "fastcgi_"), want.replace("proxy_", "fastcgi_"));
+        assert_eq!(build_text(&format!("http {{ {http} }}")).err(), Some(want), "{http}");
+    }
+    for http in ["proxy_buffers 1 4k;", "proxy_buffers 1 4k; server { proxy_buffers 3 4k; }", "proxy_buffer_size 0; server { }", "server { proxy_buffers 2 8k; proxy_busy_buffers_size 8k; proxy_temp_file_write_size 8k; proxy_max_temp_file_size 8k; }"] {
+        assert!(build_text(&format!("http {{ {http} }}")).is_ok(), "{http}");
+    }
+    for d in ["proxy_buffer_size 4k;", "proxy_buffers 8 4k;", "proxy_busy_buffers_size 8k;", "proxy_temp_file_write_size 8k;", "proxy_max_temp_file_size 8k;", "proxy_temp_path /t;"] {
+        let name = d.split(' ').next().unwrap();
+        assert_eq!(build_text(&format!("http {{ {d}\n{d} }}")).unwrap_err(), format!("\"{name}\" directive is duplicate in t.conf:2"));
+        assert!(build_text(&format!("http {{ {d} server {{ {d} location / {{ {d} }} }} }}")).is_ok());
+    }
+}
+
+#[test]
+fn gzip_and_proxy_headers() {
+    let c = build_text(
+        "http { proxy_set_header X $uri; gzip_http_version 1.0; server { default_type a/b; gunzip on; gzip_vary on; gzip_types text/plain; \
+         location /a { gzip on; gzip_static always; proxy_set_header Y 1; proxy_set_header Z ''; } location /b { gzip_static on; } } }",
+    )
+    .unwrap();
+    let s = &c.servers[0];
+    let (a, b) = (&s.locations[0].level, &s.locations[1].level);
+    assert_eq!((s.level.default_type.as_str(), s.level.gunzip, s.level.gzip_vary, s.level.gzip_http_11), ("a/b", true, true, false));
+    assert_eq!((a.gzip_static, b.gzip_static, s.level.gzip_static), (Some(true), Some(false), None));
+    assert_eq!((a.gzip, s.level.gzip, b.gzip_types.clone()), (true, false, vec!["text/plain".to_string()]));
+    let names = |l: &Level| l.proxy_set_header.iter().map(|h| h.0.clone()).collect::<Vec<_>>();
+    assert_eq!((names(a), names(b)), (vec!["Y".to_string(), "Z".to_string()], vec!["X".to_string()]));
+    let e = build_text("http { gzip_static yes; }").unwrap_err();
+    assert_eq!(e, "invalid value \"yes\" in \"gzip_static\" directive, it must be \"on\", \"off\" or \"always\" in t.conf:1");
+    assert_eq!(build_text("http { gzip_http_version 2; }").unwrap_err(), "invalid value \"2\" in t.conf:1");
+}
+
+#[test]
+fn proxy_bind_values() {
+    assert!(build_text("http { proxy_bind 127.0.0.2; server { location / { proxy_bind off; } location /v { proxy_bind $arg_b transparent; } } }").is_ok());
+    assert_eq!(build_text("http { proxy_bind localhost; }").unwrap_err(), "invalid address \"localhost\" in t.conf:1");
+    assert_eq!(build_text("http { proxy_bind 127.0.0.1 x; }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
+    let c = build_text("stream { proxy_bind 127.0.0.2; server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; } server { listen 127.0.0.1:9001; proxy_pass 127.0.0.1:1; proxy_bind off; } server { listen 127.0.0.1:9002; proxy_pass 127.0.0.1:1; proxy_bind $remote_addr transparent; } }").unwrap();
+    assert_eq!(c.stream.iter().map(|s| s.bind.clone()).collect::<Vec<_>>(), [Some((vec![crate::stream_proxy::Piece::Text("127.0.0.2".into())], false)), None, Some((vec![crate::stream_proxy::Piece::Var("remote_addr".into())], true))]);
+    assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_bind localhost; } }").unwrap_err(), "invalid address \"localhost\" in t.conf:1");
+    assert_eq!(build_text("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_bind 127.0.0.1 x; } }").unwrap_err(), "invalid parameter \"x\" in t.conf:1");
+    assert_eq!(local_addr("127.0.0.2"), Some("127.0.0.2:0".parse().unwrap()));
+    assert_eq!(local_addr("127.0.0.2:8000"), Some("127.0.0.2:8000".parse().unwrap()));
+    assert_eq!(local_addr("::1"), Some("[::1]:0".parse().unwrap()));
+    assert_eq!(local_addr("[::1]"), Some("[::1]:0".parse().unwrap()));
+    assert_eq!(local_addr("[::1]:81"), Some("[::1]:81".parse().unwrap()));
+    assert_eq!(local_addr("127.0.0.1:x"), None);
+}

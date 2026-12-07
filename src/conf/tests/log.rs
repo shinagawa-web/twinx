@@ -1,0 +1,85 @@
+use super::*;
+
+#[test]
+fn inherits_and_overrides_access_log() {
+    let c = build_text(
+        "http { log_format f '$uri' ' $status'; access_log a.log; server { listen 127.0.0.1:8080; \
+         location /x { access_log b.log f; return 200 'ok $uri'; } location /y { } } }",
+    )
+    .unwrap();
+    let s = &c.servers[0];
+    assert_eq!(s.listen, vec!["127.0.0.1:8080".parse().unwrap()]);
+    assert_eq!(s.locations[0].level.access_log[0].format.line.0.len(), 3);
+    assert_eq!(return_code(&s.locations[0].level), 200);
+    assert_eq!(s.locations[1].level.access_log[0].format.line.0.len(), 16);
+}
+
+#[test]
+fn inherits_and_overrides_error_log() {
+    let c = build_text("http { server { location /a { error_log a2.log; error_log b2.log info; } location /b { } } } error_log m.log; error_log n.log warn;").unwrap();
+    let logs = |l: usize| c.servers[0].locations[l].level.error_log.iter().map(|e| e.1).collect::<Vec<_>>();
+    assert_eq!((logs(0), logs(1)), (vec![4, 1], vec![4, 3]));
+    assert!(build_text("http { } error_log;").is_err());
+}
+
+// The error texts are those of nginx 1.30.6.
+#[test]
+fn error_log_levels() {
+    for text in ["error_log a.log bogus;", "http { error_log a.log bogus; }", "http { server { location / { error_log stderr bogus; } } }", "error_log a.log warn debug_http;"] {
+        let word = if text.contains("bogus") { "bogus" } else { "debug_http" };
+        assert_eq!(build_text(text).unwrap_err(), format!("invalid log level \"{word}\" in t.conf:1"), "{text}");
+    }
+    assert_eq!(build_text("error_log a.log warn error;").unwrap_err(), "duplicate log level \"error\" in t.conf:1");
+    assert_eq!(build_text("http { error_log a.log debug_http warn; }").unwrap_err(), "duplicate log level \"warn\" in t.conf:1");
+    let c = build_text("error_log a.log debug_http debug_core; http { server { error_log b.log debug_http; } }").unwrap();
+    assert_eq!((c.notice_logs.len(), c.warn_logs.len(), c.servers[0].level.error_log[0].1), (1, 1, 0));
+}
+
+#[test]
+fn error_log_targets() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    let c = build_text("error_log stderr warn; http { error_log stderr; }").unwrap();
+    assert!(!dir.join("stderr").exists() && c.logs.is_empty());
+    assert_eq!((c.warn_logs.len(), c.servers.len()), (1, 0));
+    assert_eq!(build_text("error_log memory:1m;").unwrap_err(), "nginx was built without debug support in t.conf:1");
+    assert_eq!(build_text("http { server { error_log memory:1m; } }").unwrap_err(), "nginx was built without debug support in t.conf:1");
+    let c = build_text("error_log syslog:server=127.0.0.1:5140,facility=user,severity=alert,tag=t_1 warn; http { server { access_log syslog:severity=alert,server=localhost,nohostname; } }").unwrap();
+    let syslog = c.warn_logs[0].syslog.as_ref().unwrap();
+    assert_eq!((syslog.facility, syslog.severity, syslog.tag.as_str(), syslog.hostname.is_some()), (1, None, "t_1", true));
+    let Target::File(log) = &c.servers[0].level.access_log[0].target else { panic!() };
+    assert_eq!(log.syslog, Some(crate::log::Syslog { facility: 23, severity: Some(1), tag: "nginx".into(), hostname: None }));
+    for (params, e) in [("", "no syslog server specified"), ("server=a,b", "unknown syslog parameter \"b\""), ("server=a,facility=x", "unknown syslog facility \"x\""), ("server=a,severity=x", "unknown syslog severity \"x\""), ("server=a,tag=a-b", "syslog \"tag\" only allows alphanumeric characters and underscore"), (&format!("server=a,tag={}", "a".repeat(33)), "syslog \"tag\" length exceeds 32"), ("server=host.invalid", "host not found in \"host.invalid\"")] {
+        assert_eq!(build_text(&format!("error_log syslog:{params};")).unwrap_err(), format!("{e} in t.conf:1"));
+    }
+    let (built, notes) = analyzed("error_log syslog:server=host.invalid;");
+    assert!(built.is_ok() && notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn access_log_parameters_and_cache() {
+    let c = build_text(
+        "http { log_format j escape=json $uri; open_log_file_cache max=3 inactive=20s min_uses=2 valid=1m; server { \
+         access_log l_$arg_n j gzip=9 buffer=1k flush=100ms if=$arg_x; location / { open_log_file_cache off; access_log a.log j gzip; } } }",
+    )
+    .unwrap();
+    let (s, l) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+    let log = &s.access_log[0];
+    assert_eq!((log.format.escape, log.gzip, log.condition.is_some()), (Escape::Json, Some(9), true));
+    assert!(matches!(log.target, Target::Path(_)) && matches!(l.access_log[0].target, Target::File(_)));
+    let cache = s.log_cache.as_ref().unwrap();
+    assert_eq!((cache.max, cache.inactive, cache.min_uses, cache.valid), (3, Duration::from_secs(20), 2, Duration::from_secs(60)));
+    assert!(l.log_cache.is_none() && l.access_log[0].gzip == Some(1));
+    for (text, e) in [
+        ("log_format x escape=html $uri;", "unknown log format escaping \"html\""),
+        ("access_log a.log combined flush=1s;", "no buffer is defined for access_log \"a.log\""),
+        ("access_log a.log combined gzip=10;", "invalid compression level \"10\""),
+        ("access_log a.log combined buffer=x;", "invalid buffer size \"x\""),
+        ("access_log a.log combined flush=x;", "invalid flush time \"x\""),
+        ("access_log a.log combined bad;", "invalid parameter \"bad\""),
+        ("open_log_file_cache inactive=1s;", "\"open_log_file_cache\" must have \"max\" parameter"),
+        ("open_log_file_cache max=x;", "invalid \"open_log_file_cache\" parameter \"max=x\""),
+        ("open_log_file_cache max;", "invalid \"open_log_file_cache\" parameter \"max\""),
+    ] {
+        assert_eq!(build_text(&format!("http {{ {text} }}")).unwrap_err(), format!("{e} in t.conf:1"));
+    }
+}
