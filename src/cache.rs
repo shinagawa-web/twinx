@@ -106,7 +106,9 @@ pub fn variant(names: &[String], request: &[(String, String)]) -> String {
 
 /// What nginx's cache manager reads from the manager_files=, manager_sleep= and
 /// manager_threshold= parameters of proxy_cache_path: at most how many entries one run removes,
-/// how long it sleeps after a run so cut short, and at most how long one run lasts.
+/// how long it sleeps after a run so cut short, and at most how long one run lasts. The cache
+/// loader reads the same from loader_files=, loader_sleep= and loader_threshold=, with the same
+/// defaults: at most how many files it adds before it sleeps, and for how long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Manager {
     pub files: u64,
@@ -128,6 +130,9 @@ pub struct Zone {
     /// max_size= and min_free=, in bytes: past them the manager removes the least recently used entries.
     limits: (u64, u64),
     manager: Manager,
+    loader: Manager,
+    /// The files the cache loader has yet to add, once it has walked the cache directory.
+    pending: Mutex<Option<Vec<std::path::PathBuf>>>,
     /// use_temp_path=: on, a response is written in the location's *_temp_path before it moves
     /// into the cache; off, in the cache's own directory.
     pub use_temp: bool,
@@ -146,6 +151,9 @@ struct Slot {
     accessed: i64,
     /// What the entry's file takes on disk, in blocks of the file system.
     blocks: u64,
+    /// Whether the entry's file was written, read or found by the cache loader, as nginx's
+    /// fcn->exists: once the loader has run, nginx reads the file only of such an entry.
+    exists: bool,
     /// The slots used just after and just before this one, as indexes plus one; 0 is none.
     newer: usize,
     older: usize,
@@ -170,6 +178,9 @@ struct Head {
     /// The most and the least recently used slots, as indexes plus one; 0 is none.
     newest: usize,
     oldest: usize,
+    /// Set when the cache loader has added the files of the cache directory; until then the
+    /// cache is cold, as nginx's sh->cold says, and a request reads the file of any key.
+    warm: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,8 +330,51 @@ impl Refresh<'_> {
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Zone {
-    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64), (manager, use_temp): (Manager, bool)) -> Result<Zone, String> {
-        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, use_temp, entries: Mutex::default() })
+    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64), (manager, loader, use_temp): (Manager, Manager, bool)) -> Result<Zone, String> {
+        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, entries: Mutex::default() })
+    }
+
+    /// One run of nginx's cache loader on the zone (ngx_http_file_cache_loader), which walks the
+    /// cache directory once and adds each entry's file to the zone, so that the cache manager
+    /// holds them against max_size and removes them when inactive. After loader_files files, or
+    /// about loader_threshold, it sleeps for loader_sleep: gives how long, or None when it is
+    /// done. A zone kept warm across a reload is not loaded again.
+    pub fn load(&self) -> Option<Duration> {
+        let dir = self.dir.as_ref()?;
+        if self.keys.locked(|t| t.head.warm) { return None }
+        let mut pending = self.pending.lock().unwrap();
+        let files = pending.get_or_insert_with(|| { let mut files = Vec::new(); walk(dir, &mut files); files.reverse(); files });
+        let (start, mut n) = (Instant::now(), 0);
+        while let Some(file) = files.pop() {
+            self.add_file(&file);
+            n += 1;
+            if !files.is_empty() && (n >= self.loader.files || start.elapsed() >= self.loader.threshold) { return Some(self.loader.sleep) }
+        }
+        *pending = None;
+        self.keys.locked(|t| t.head.warm = true);
+        None
+    }
+
+    /// Adds a file of the cache directory to the zone, as ngx_http_file_cache_add_file does:
+    /// a temporary file is left; a file whose name is not an entry's, or too small to be one, or
+    /// one the zone has no room for, is removed.
+    fn add_file(&self, file: &std::path::Path) {
+        if file.extension().is_some_and(|e| e == "tmp") { return }
+        let Some(md5) = loaded_key(file) else { return };
+        let Ok(meta) = std::fs::symlink_metadata(file) else { return };
+        let bsize = self.dir.as_deref().and_then(fs).map_or(512, |f| f.0);
+        let added = md5.filter(|_| meta.len() >= 8).is_some_and(|md5| self.keys.locked(|t| {
+            let now = crate::clock::seconds();
+            if let Some(i) = t.find(&md5) { t.slots[i].accessed = now; t.push(i); return true }
+            if t.head.count >= t.capacity { t.head.watermark = t.head.count - t.head.count / 8; return false }
+            let Some(i) = t.window(&md5).find(|&i| !t.slots[i].taken) else { return false };
+            t.slots[i] = Slot { taken: true, md5, accessed: now, exists: true, ..Slot::default() };
+            t.head.count += 1;
+            t.link(i);
+            t.set_blocks(i, blocks(&meta, bsize));
+            true
+        }));
+        if !added { let _ = std::fs::remove_file(file); }
     }
 
     /// Runs f on the key's slot, made if the key has none. A zone that is full first loses its
@@ -428,17 +482,21 @@ impl Zone {
     fn kept<'a>(&self, entries: &'a mut HashMap<String, Entry>, key: &str) -> Option<&'a Entry> {
         if !self.touched(key) {
             entries.remove(key);
-            self.with(key, |t, i| t.set_blocks(i, 0));
+            self.with(key, |t, i| { t.slots[i].exists = false; t.set_blocks(i, 0) });
             if let Some(dir) = &self.dir { let _ = std::fs::remove_file(self.file(dir, key)); }
             return None;
         }
         let Some(dir) = &self.dir else { return entries.get(key) };
+        // Once the cache is warm, a key the zone holds no file for is not looked for on disk, as
+        // in nginx's ngx_http_file_cache_open; while it is cold, any key's file is read.
+        let md5 = digest(key);
+        if !self.keys.locked(|t| !t.head.warm || t.find(&md5).is_some_and(|i| t.slots[i].exists)) { entries.remove(key); return None }
         let file = std::fs::File::open(self.file(dir, key)).ok();
         let stamp = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.len()));
         if stamp.is_none() || entries.get(key).and_then(|e| e.stamp) != stamp {
             entries.remove(key);
             let read = file.and_then(|mut f| { let mut b = Vec::new(); f.read_to_end(&mut b).ok().map(|_| b) });
-            if let Some((k, e)) = read.and_then(|b| decode(&b)).filter(|(k, _)| k == key) { entries.insert(k, Entry { stamp, ..e }); }
+            if let Some((k, e)) = read.and_then(|b| decode(&b)).filter(|(k, _)| k == key) { entries.insert(k, Entry { stamp, ..e }); self.record(key); }
         }
         entries.get(key)
     }
@@ -531,12 +589,8 @@ impl Zone {
     fn record(&self, key: &str) {
         let Some(dir) = &self.dir else { return };
         let Some((bsize, _)) = fs(dir) else { return };
-        let blocks = std::fs::metadata(self.file(dir, key)).map_or(0, |m| {
-            let on_disk = m.blocks() * 512;
-            let size = if on_disk > m.len() && on_disk < m.len() + 8 * m.blksize() { on_disk } else { m.len() };
-            size.div_ceil(bsize)
-        });
-        self.with(key, |t, i| t.set_blocks(i, blocks));
+        let blocks = std::fs::metadata(self.file(dir, key)).map_or(0, |m| blocks(&m, bsize));
+        self.with(key, |t, i| { t.slots[i].exists = true; t.set_blocks(i, blocks) });
     }
 
     pub async fn lock(&self, key: &str, wait: Duration, age: Duration) -> Option<Option<Held>> {
@@ -558,6 +612,48 @@ impl Zone {
             let aged = Duration::from_millis(u64::try_from(since.saturating_add(age) - now).unwrap_or(0));
             tokio::time::sleep(aged.min(deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(500))).await;
         }
+    }
+}
+
+/// What a file takes on disk, in blocks of bsize bytes, as nginx counts it (ngx_file_fs_size).
+fn blocks(m: &std::fs::Metadata, bsize: u64) -> u64 {
+    let on_disk = m.blocks() * 512;
+    let size = if on_disk > m.len() && on_disk < m.len() + 8 * m.blksize() { on_disk } else { m.len() };
+    size.div_ceil(bsize)
+}
+
+/// The key the cache loader reads from a file's path, as ngx_http_file_cache_add_file does:
+/// None for a temporary file of nginx's, whose path ends in a dot and 10 more characters, which
+/// is left; Some(None) for a path shorter than 32 bytes or whose last 32 are not hex digits,
+/// which is removed; else the key, from the last 32 bytes of the path.
+fn loaded_key(file: &std::path::Path) -> Option<Option<[u8; 16]>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = file.as_os_str().as_bytes();
+    if path.len() < 32 { return Some(None) }
+    if path.len() >= 32 + 1 + 10 && path[path.len() - 11] == b'.' { return None }
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let tail = &path[path.len() - 32..];
+    let mut md5 = [0; 16];
+    for (i, b) in md5.iter_mut().enumerate() {
+        let (Some(hi), Some(lo)) = (hex(tail[2 * i]), hex(tail[2 * i + 1])) else { return Some(None) };
+        *b = (hi << 4) | lo;
+    }
+    Some(Some(md5))
+}
+
+/// The files under dir, as nginx's cache loader walks them (ngx_walk_tree): what is neither a
+/// file nor a directory is removed, and a directory whose path ends in "/temp" is not walked
+/// (ngx_http_file_cache_manage_directory), as it may hold the temporary files of a
+/// *_temp_path.
+fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let Ok(kind) = e.file_type() else { continue };
+        let path = e.path();
+        if kind.is_dir() {
+            if !path.as_os_str().as_bytes().ends_with(b"/temp") { walk(&path, files) }
+        } else if kind.is_file() { files.push(path) } else { let _ = std::fs::remove_file(path); }
     }
 }
 
@@ -616,7 +712,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), use_temp: false, entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
         }
     }
 
@@ -763,14 +859,14 @@ mod tests {
     fn kept_in_files() {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), false)).unwrap();
+        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let valid = (crate::clock::seconds() + 60, 5, 7);
         let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
         z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), b"body".to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])), None);
         z.put(("n", "n"), (404, None, Vec::new(), Vec::new()), (Some(3), Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")])), valid, (Vec::new(), &[]), None);
         z.renew("n", (valid.0 + 1, 0), None);
         std::fs::write(dir.join("junk"), b"x").unwrap();
-        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), false)).unwrap();
+        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
         let e = again.get("k").unwrap();
         assert_eq!((e.status, e.ctype.as_deref(), e.headers.clone(), (*e.body).clone(), e.updating, e.error), (200, Some("text/plain"), headers, b"body".to_vec(), 5, 7));
         assert_eq!(again.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
@@ -849,7 +945,7 @@ mod tests {
     fn zone(name: &str, size: u64, limits: (u64, u64), manager: Manager) -> (Zone, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        (Zone::at(dir.clone(), &[], (name, size), 600, limits, (manager, false)).unwrap(), dir)
+        (Zone::at(dir.clone(), &[], (name, size), 600, limits, (manager, Manager::default(), false)).unwrap(), dir)
     }
 
     fn store(z: &Zone, key: &str) {
@@ -904,6 +1000,63 @@ mod tests {
         z.with("new", |t, i| t.slots[i].accessed -= 595);
         assert_eq!(z.manage(), Duration::from_secs(5));
         assert_eq!(files(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_adds_files() {
+        let (z, dir) = zone("load", 1 << 20, (u64::MAX, 0), Manager::default());
+        ["a", "b", "c"].iter().for_each(|k| store(&z, k));
+        std::fs::write(dir.join("junk"), b"x").unwrap();
+        std::fs::write(z.file(&dir, "d").with_extension("tmp"), b"x").unwrap();
+        // A zone of another name has fresh keys, as after a restart.
+        let loader = Manager { files: 2, sleep: Duration::from_secs(5), threshold: Duration::from_secs(10) };
+        let again = Zone::at(dir.clone(), &[], ("load2", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), loader, false)).unwrap();
+        // While cold, the file of a key the zone does not hold yet is read.
+        assert!(again.get("a").is_some());
+        assert_eq!(again.load(), Some(Duration::from_secs(5)));
+        assert_eq!(again.load(), Some(Duration::from_secs(5)));
+        assert_eq!(again.load(), None);
+        assert!(!dir.join("junk").exists() && z.file(&dir, "d").with_extension("tmp").exists());
+        assert_eq!(again.keys.locked(|t| (t.head.count, t.head.warm, t.head.size > 0)), (3, true, true));
+        assert!(again.get("b").is_some() && again.get("c").is_some());
+        // Once warm, a file the zone holds no entry for is not read.
+        store(&z, "e");
+        assert!(z.get("e").is_some() && again.get("e").is_none());
+        assert_eq!(again.load(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_reads_keys_as_nginx() {
+        let md5 = "0123456789abcdefABCDEF0123456789";
+        let key = |p: &str| loaded_key(std::path::Path::new(p));
+        let want = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89];
+        assert_eq!(key(&format!("/c/{md5}")), Some(Some(want)));
+        // The key is the last 32 characters of the path, whatever comes before them.
+        assert_eq!(key(&format!("/c/x-{md5}")), Some(Some(want)));
+        // nginx's temporary files, a dot and 10 digits after the name, are left.
+        assert_eq!(key(&format!("/c/{md5}.0000000001")), None);
+        // Too short, or not hex digits in the last 32: removed.
+        assert_eq!(key("/c/0123"), Some(None));
+        assert_eq!(key(&format!("/c/{}", "g".repeat(32))), Some(None));
+        assert_eq!(key(&format!("/c/+1{}", &md5[2..])), Some(None));
+    }
+
+    #[test]
+    fn loader_skips_temp_directories() {
+        let (z, dir) = zone("loadtemp", 1 << 20, (u64::MAX, 0), Manager::default());
+        let temp = dir.join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(temp.join("0000000001"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("ab")).unwrap();
+        std::fs::write(dir.join("ab").join("junk"), b"x").unwrap();
+        let nginx_temp = dir.join(format!("{}.0000000002", "0".repeat(32)));
+        std::fs::write(&nginx_temp, b"x").unwrap();
+        assert_eq!(z.load(), None);
+        assert!(temp.join("0000000001").exists() && nginx_temp.exists());
+        assert!(!dir.join("ab").join("junk").exists());
+        assert_eq!(z.keys.locked(|t| t.head.count), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

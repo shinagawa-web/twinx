@@ -38,9 +38,6 @@ NOOPS = [
     ("output_buffers",
      "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the"
      " response is the same."),
-    ("proxy_cache_path ... loader_files=` / `loader_sleep=` / `loader_threshold=",
-     "only pace nginx's cache loader process, which twinx does not have; the answers, from the upstream"
-     " and from the cache, are the same. twinx checks the values as nginx does."),
     ("ssl_conf_command Options KTLS",
      "only lets OpenSSL hand TLS to the kernel; twinx keeps TLS in its own process, and the answers are the"
      " same."),

@@ -208,6 +208,19 @@ fn manager_start(config: &conf::Config) -> Option<Instant> {
     (!config.caches.is_empty()).then(Instant::now)
 }
 
+/// One run of nginx's cache loader over every cache that is still cold
+/// (ngx_cache_loader_process_handler), which twinx runs in the master between signals: gives how
+/// long until the next run, or None when every cache is loaded.
+fn load_caches(config: &conf::Config) -> Option<Duration> {
+    config.caches.iter().filter_map(|z| z.load()).min().map(|d| d.clamp(Duration::from_millis(1), Duration::from_secs(3600)))
+}
+
+/// When nginx's cache loader process runs: a minute after it starts, with the master or after a
+/// reload, if there are caches.
+fn loader_start(config: &conf::Config) -> Option<Instant> {
+    (!config.caches.is_empty()).then(|| Instant::now() + Duration::from_secs(60))
+}
+
 fn run(a: &Args) -> Result<(), String> {
     let mut config = Arc::new(load(a)?);
     shm::share_counters()?;
@@ -248,9 +261,12 @@ fn run(a: &Args) -> Result<(), String> {
     let mut old = Vec::new();
     let mut up = Upgrade::default();
     let mut managing = manager_start(&config);
+    let mut loading = loader_start(&config);
     let sig = loop {
-        let Some(sig) = wait_signal_until(&master, managing) else {
-            managing = Some(Instant::now() + manage(&config));
+        let Some(sig) = wait_signal_until(&master, [managing, loading].into_iter().flatten().min()) else {
+            let now = Instant::now();
+            if loading.is_some_and(|t| t <= now) { loading = load_caches(&config).map(|d| Instant::now() + d) }
+            if managing.is_some_and(|t| t <= now) { managing = Some(Instant::now() + manage(&config)) }
             continue
         };
         if sig == SIGCHLD { reap(&config, &listeners, &set, &mut workers, &mut old, &mut up); continue }
@@ -277,8 +293,8 @@ fn run(a: &Args) -> Result<(), String> {
             // Only a daemon lets its workers go on SIGWINCH, as in nginx; the master stays.
             if daemonized {
                 up.noaccepting = true;
-                // nginx's cache manager goes with the workers.
-                managing = None;
+                // nginx's cache manager and loader go with the workers.
+                (managing, loading) = (None, None);
                 // SAFETY: a plain system call on the process ids of the workers.
                 workers.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
                 old.extend(workers.drain(..).map(|(w, _)| w));
@@ -291,14 +307,14 @@ fn run(a: &Args) -> Result<(), String> {
             // old master has, for going back to the old binary.
             workers.extend(spawn(&config, &listeners, &set)?);
             up.noaccepting = false;
-            managing = manager_start(&config);
+            (managing, loading) = (manager_start(&config), loader_start(&config));
             continue
         }
         log(&config.notice_logs, "notice", "reconfiguring");
         let Ok((new, open)) = load(a).map(Arc::new).and_then(|c| Ok((c.clone(), http::bind(&c, &listeners)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
         let replaced = std::mem::replace(&mut workers, spawn(&new, &open, &set)?);
         (config, listeners) = (new, open);
-        managing = manager_start(&config);
+        (managing, loading) = (manager_start(&config), loader_start(&config));
         // SAFETY: a plain system call on the process ids of the workers being replaced.
         replaced.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
         old.extend(replaced.into_iter().map(|(w, _)| w));

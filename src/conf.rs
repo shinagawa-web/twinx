@@ -5613,10 +5613,10 @@ fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy
     Ok(())
 }
 
-type CachePath = ((String, u64), Vec<usize>, i64, (u64, u64), (crate::cache::Manager, bool));
+type CachePath = ((String, u64), Vec<usize>, i64, (u64, u64), (crate::cache::Manager, crate::cache::Manager, bool));
 
 fn cache_path(args: &[String]) -> Result<CachePath, String> {
-    let (mut zone, mut levels, mut inactive, mut limits, mut manager, mut use_temp) = (None, Vec::new(), 600, (u64::MAX, 0), crate::cache::Manager::default(), true);
+    let (mut zone, mut levels, mut inactive, mut limits, mut manager, mut loader, mut use_temp) = (None, Vec::new(), 600, (u64::MAX, 0), crate::cache::Manager::default(), crate::cache::Manager::default(), true);
     for a in args {
         let Some((name, value)) = a.split_once('=') else { return Err(format!("invalid parameter \"{a}\"")) };
         let ok = match name {
@@ -5639,12 +5639,14 @@ fn cache_path(args: &[String]) -> Result<CachePath, String> {
             "manager_files" => atoi(value) && value.parse().map(|n| manager.files = n).is_ok(),
             "manager_sleep" => millis(value).map(|t| manager.sleep = t).is_ok(),
             "manager_threshold" => millis(value).map(|t| manager.threshold = t).is_ok(),
-            _ if ["loader_files", "loader_sleep", "loader_threshold"].contains(&name) => if name.ends_with("files") { atoi(value) } else { millis(value).is_ok() },
+            "loader_files" => atoi(value) && value.parse().map(|n| loader.files = n).is_ok(),
+            "loader_sleep" => millis(value).map(|t| loader.sleep = t).is_ok(),
+            "loader_threshold" => millis(value).map(|t| loader.threshold = t).is_ok(),
             _ => return Err(format!("invalid parameter \"{a}\"")),
         };
         if !ok { return Err(format!("invalid {name} value \"{a}\"")); }
     }
-    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits, (manager, use_temp)))
+    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits, (manager, loader, use_temp)))
 }
 
 fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
