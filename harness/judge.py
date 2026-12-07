@@ -101,7 +101,8 @@ def stage_files():
 
 
 def completed_files(stage):
-    """The files of the completed stages: those of harness/stages.toml below stage."""
+    """The files of the completed stages: those that main's stages.toml and extra-file markers
+    (stage_files) put in a stage below stage."""
     files = stage_files()
     return {f for n in range(1, stage) for f in files.get(n, [])}
 

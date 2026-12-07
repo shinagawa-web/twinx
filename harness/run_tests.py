@@ -155,12 +155,12 @@ def build_base_image(target):
 
 EXTRA_NAME = re.compile(r"[A-Za-z0-9_.-]+\.t")
 # The line by which an extra file names its stage, e.g. "# twinx-stage: 10".
-STAGE_MARKER = re.compile(rb"^#[ \t]*twinx-stage:[ \t]*([0-9]{1,4})[ \t]*\r?$", re.MULTILINE)
+STAGE_MARKER = re.compile(rb"^#[ \t]*twinx-stage:[ \t]*([1-9][0-9]{0,3})[ \t]*\r?$", re.MULTILINE)
 
 
 def stage_markers(extra_dir):
-    """Stage -> the .t files of extra_dir that name it with a "# twinx-stage: <n>" line (the
-    first such line counts; stage 0 and files without one are left out)."""
+    """Stage -> the .t files of extra_dir that name it with a "# twinx-stage: <n>" line (n from 1
+    to 9999 without leading zeros; the first such line counts; files without one are left out)."""
     found = {}
     directory = Path(extra_dir)
     if not directory.is_dir():
@@ -172,7 +172,7 @@ def stage_markers(extra_dir):
             match = STAGE_MARKER.search(path.read_bytes())
         except OSError:
             continue
-        if match and int(match.group(1)) >= 1:
+        if match:
             found.setdefault(int(match.group(1)), []).append(path.name)
     return found
 

@@ -385,9 +385,13 @@ files = [
   # Extra files of this stage are not listed here: each has "# twinx-stage: 10"
   # (see the top of this file). twinx_directives.t; twinx_upstream_cut_off.t,
   # answers whose upstream connection fails after the head (#1036);
-  # twinx_listen_options.t, listen so_keepalive=, deferred and fastopen= set on
-  # the socket (#1017); twinx_uninitialized_variable_warn.t, a "set" variable
-  # read unset (#1017).
+  # twinx_gzip_postpone.t, postpone_gzipping holds the input before deflate
+  # starts (#1017); twinx_listen_options.t, listen so_keepalive=, deferred and
+  # fastopen= set on the socket (#1017); twinx_postpone_output.t,
+  # postpone_output holds back a buffered proxied answer (#1017);
+  # twinx_uninitialized_variable_warn.t, a "set" variable read unset (#1017);
+  # twinx_worker_cpu_affinity.t, workers bound to the CPUs of
+  # worker_cpu_affinity (#1017).
 ]
 
 # The nginx-tests files no stage lists (#1018): nginx skips each of them whole

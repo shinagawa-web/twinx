@@ -386,7 +386,7 @@ class StageMarkers(unittest.TestCase):
         self.write("twinx_b.t", "#!/usr/bin/perl\n# twinx-stage:10\r\nuse warnings;\n")
         self.write("twinx_none.t", "#!/usr/bin/perl\n# not a twinx-stage: 3 line\n")
         self.write("twinx_bad.t", "# twinx-stage: x\n  # twinx-stage: 2\n# twinx-stage: 2 and more\n")
-        self.write("twinx_zero.t", "# twinx-stage: 0\n")
+        self.write("twinx_zero.t", "# twinx-stage: 0\n# twinx-stage: 03\n# twinx-stage: 12345\n")
         self.write("notes.txt", "# twinx-stage: 3\n")
         self.assertEqual(run_tests.stage_markers(self.extra), {3: ["twinx_a.t"], 10: ["twinx_b.t"]})
         self.assertEqual(run_tests.stage_markers(self.harness / "missing"), {})
@@ -402,8 +402,9 @@ class StageMarkers(unittest.TestCase):
 
     def test_main_marks_the_extra_files_of_stage10(self):
         stages = run_tests.tomllib.loads((run_tests.HARNESS / "stages.toml").read_text())
-        for name in ("twinx_directives.t", "twinx_upstream_cut_off.t", "twinx_listen_options.t",
-                     "twinx_uninitialized_variable_warn.t"):
+        for name in ("twinx_directives.t", "twinx_upstream_cut_off.t", "twinx_gzip_postpone.t",
+                     "twinx_listen_options.t", "twinx_postpone_output.t",
+                     "twinx_uninitialized_variable_warn.t", "twinx_worker_cpu_affinity.t"):
             with self.subTest(name=name):
                 self.assertNotIn(name, stages["stage10"]["files"])
                 self.assertIn(name, run_tests.stage_lists()[10])

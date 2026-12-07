@@ -105,7 +105,8 @@ jobs:
           if compgen -G "$taken_dir/*.t" > /dev/null; then
             echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
             staged="$JUDGE_DIR/out/pr-staged-tests"
-            # No pipefail here: the if takes python's status, which fails without a stages.toml.
+            # No pipefail here: the if takes python's status, so a tree without a stages.toml
+            # still has its markers read (the text is then empty).
             if git cat-file blob "$tree:harness/stages.toml" 2>/dev/null |
               python3 -I -c '
           import json, sys
