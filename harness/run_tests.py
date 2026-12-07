@@ -21,6 +21,11 @@ exit status.
 With --reference, each file is also reported as passing or failing: it fails
 when a subtest that passes on nginx does not pass on twinx.
 
+With $NGINX_TESTS_EXTRA set to a directory of .t files, those files are laid over
+the published image as a thin layer, replacing twinx's own tests of the same name
+(the judge sets it to a pull request's harness/nginx-tests/extra/*.t, #1051). The
+image's tag then names both: the image below it and a hash of the files.
+
 With --durations, the files start in the order of the seconds each took in
 those earlier results, longest first, and files the results do not have start
 before all of them, since a new file may be slow. A long file that starts late
@@ -52,7 +57,7 @@ TESTS_DIR = HARNESS / "nginx-tests"
 # The image twinx is built in by the judge (rust:1.100-slim-bookworm).
 RUST_IMAGE = "rust@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37"
 
-# Where the nginx-tests images are published, under the tag image() gives them.
+# Where the nginx-tests images are published, under the tag base_image() gives them.
 REGISTRY = "ghcr.io/shinagawa-web"
 
 NGINX_BINARY = "/usr/sbin/nginx"
@@ -69,12 +74,33 @@ SKIP = re.compile(r"#\s*(?:todo\s*&\s*)?skip", re.IGNORECASE)
 DIRECTIVE = re.compile(r"\s#\s*(todo|skip)\b.*$", re.IGNORECASE)
 
 
-def image(target):
-    """The tag of an nginx-tests image ("nginx" or "twinx"), named after what it is built from."""
+def extra_files():
+    """The .t files of $NGINX_TESTS_EXTRA to lay over the image, by name; none when it is unset."""
+    directory = os.environ.get("NGINX_TESTS_EXTRA")
+    if not directory:
+        return []
+    return sorted((p for p in Path(directory).glob("*.t") if p.is_file()), key=lambda p: p.name)
+
+
+def base_image(target):
+    """The tag of an nginx-tests image ("nginx" or "twinx") as built from harness/nginx-tests."""
     digest = hashlib.sha256()
     for path in sorted(p for p in TESTS_DIR.rglob("*") if p.is_file()):
         digest.update(str(path.relative_to(TESTS_DIR)).encode() + b"\0" + path.read_bytes())
     return f"twinx-nginx-tests:{digest.hexdigest()[:12]}-{target}"
+
+
+def image(target):
+    """The tag of the image the tests run in: base_image's, with the files of $NGINX_TESTS_EXTRA if any."""
+    base = base_image(target)
+    files = extra_files()
+    if not files:
+        return base
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(path.name.encode() + b"\0" + path.read_bytes())
+    tests, built_for = base.split(":")[1].rsplit("-", 1)
+    return f"twinx-nginx-tests:{tests}-extra-{digest.hexdigest()[:12]}-{built_for}"
 
 
 def image_arch(tag):
@@ -83,8 +109,22 @@ def image_arch(tag):
 
 
 def build_image(target):
-    """Make the image available for this machine: already here, pulled from REGISTRY, or built."""
-    tag = image(target)
+    """Make the image available for this machine: base_image's, with the files of $NGINX_TESTS_EXTRA
+    copied over it in a layer of their own (seconds, without the network) when there are any."""
+    tag, files = image(target), extra_files()
+    if not files:
+        return build_base_image(target)
+    base = build_base_image(target)
+    # The same place as the Dockerfile's COPY extra/*.t; the files are only copied here.
+    dockerfile = f"FROM {base}\nCOPY {' '.join(p.name for p in files)} /nginx-tests/\n"
+    subprocess.run(["docker", "build", "-q", "--network", "none", "-t", tag, "-f", "-", str(files[0].parent)],
+                   input=dockerfile.encode(), check=True, stdout=subprocess.DEVNULL)
+    return tag
+
+
+def build_base_image(target):
+    """Make base_image's image available for this machine: already here, pulled from REGISTRY, or built."""
+    tag = base_image(target)
     arch = subprocess.run(["docker", "version", "-f", "{{.Server.Arch}}"], capture_output=True, text=True).stdout.strip()
     if image_arch(tag) == arch:
         return tag

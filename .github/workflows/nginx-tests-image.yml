@@ -32,7 +32,7 @@ jobs:
       - name: Build and push both targets
         run: |
           for target in nginx twinx; do
-            tag=$(python3 -c "import sys; sys.path.insert(0, 'harness'); import run_tests; print(run_tests.image('$target'))")
+            tag=$(python3 -c "import sys; sys.path.insert(0, 'harness'); import run_tests; print(run_tests.base_image('$target'))")
             published=$(python3 -c "import sys; sys.path.insert(0, 'harness'); import run_tests; print(run_tests.REGISTRY)")/$tag
             docker build -q --target "$target" \
               --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
