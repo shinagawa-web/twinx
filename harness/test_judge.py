@@ -184,6 +184,59 @@ class Counts(unittest.TestCase):
         self.assertEqual(verdict["problems"], [])
 
 
+class DidNotRun(unittest.TestCase):
+    """A file that dies before its subtests on nginx is broken, not passing (#1085)."""
+
+    DEAD = {"planned": None, "skip_all": None, "tests": {}, "exit": 255,
+            "stderr": '\nBareword "CRLF" not allowed while "strict subs" in use at x.t line 9.\n'
+                      "Execution of x.t aborted due to compilation errors.\n"}
+    WHY = 'Bareword "CRLF" not allowed while "strict subs" in use at x.t line 9.'
+
+    def with_done(self, name, file):
+        return {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}}, name: file}}
+
+    def test_open_stage_file_that_did_not_run_is_named(self):
+        verdict, comment = judge(self, self.with_done(OPEN, self.DEAD), self.with_done(OPEN, self.DEAD))
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["did_not_run"], {OPEN: self.WHY})
+        self.assertEqual(verdict["files"], 1)  # not counted as a file, passing or not
+        self.assertIn(f"- Files that did not run on nginx, so nothing of them is compared: `{OPEN}` ({self.WHY})",
+                      comment)
+
+    def test_completed_stage_file_that_did_not_run_fails(self):
+        nginx = {"files": {DONE: self.DEAD}}
+        verdict, comment = judge(self, {"files": {DONE: self.DEAD}}, nginx)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], [f"{DONE} did not run on nginx: {self.WHY}"])
+        self.assertIn("## judge: fail", comment)
+
+    def test_timeout_and_silent_death(self):
+        nginx = {"files": {DONE: {"tests": {}, "exit": None, "stderr": ""},
+                           OPEN: {"planned": None, "tests": {}, "exit": 2, "stderr": ""}}}
+        verdict, _ = judge(self, nginx, nginx)
+        self.assertEqual(verdict["problems"], [f"{DONE} did not run on nginx: timed out or never finished"])
+        self.assertEqual(verdict["did_not_run"][OPEN], "exit 2, no output on stderr")
+
+    def test_skip_all_and_clean_runs_are_not_named(self):
+        nginx = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}, "exit": 0},
+                           "body.t": {"planned": 0, "skip_all": "no body", "tests": {}, "exit": 0},
+                           OPEN: {"planned": 0, "skip_all": "no map", "tests": {}, "exit": 0}}}
+        verdict, comment = judge(self, nginx, nginx)
+        self.assertTrue(verdict["passed"])
+        self.assertNotIn("did_not_run", verdict)
+        self.assertNotIn("did not run", comment)
+
+    def test_file_that_runs_on_nginx_and_dies_on_twinx_fails(self):
+        verdict, comment = judge(self, {"files": {DONE: self.DEAD}}, None)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], [f"subtests of completed stages fail: {DONE} (1, 2)"])
+        self.assertNotIn("did_not_run", verdict)
+        verdict, _ = judge(self, self.with_done(OPEN, self.DEAD), None)
+        self.assertTrue(verdict["passed"])  # the open stage may fail
+        self.assertIn(OPEN, verdict["failing"])
+        self.assertEqual(verdict["files_passing_after"], 1)
+
+
 class ParseTap(unittest.TestCase):
     """How parse_tap reads each TAP result line (#1014)."""
 
