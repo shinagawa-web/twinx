@@ -123,13 +123,25 @@ finish_unit_tests() {
 # Build twinx in the tree at $1 with $TWINX_PROFILE, without its unit tests (unit_tests
 # builds them beside nginx-tests), and copy it to $2, apart from the tests' container;
 # succeeds only when cargo build does. The binary main's restored target holds is removed
-# first, so that a build that makes no twinx never leaves main's to be tested.
+# first, so that a build that makes no twinx never leaves main's to be tested. The build's
+# output also goes to $JUDGE_DIR/build.log, for build_errors.
 build() {
   local tree=$1 binary=$2
-  rm -f "$binary" "$tree/target/$TWINX_PROFILE/twinx"
+  rm -f "$binary" "$tree/target/$TWINX_PROFILE/twinx" "$JUDGE_DIR/build.log"
   fetch "$tree" || return 1
-  cargo_in "$tree" none build --profile "$TWINX_PROFILE" --offline || return 1
+  cargo_in "$tree" none build --profile "$TWINX_PROFILE" --offline --color never 2>&1 |
+    tee "$JUDGE_DIR/build.log" || return 1
   [ ! -f "$tree/target/$TWINX_PROFILE/twinx" ] || cp "$tree/target/$TWINX_PROFILE/twinx" "$binary"
+}
+
+# The first error lines of the build log at $1, for the comment (#1120): each "error...:"
+# line and the "-->" location after it, at most 20 lines of at most 300 characters. Colour
+# codes are dropped, should any be there despite --color never; judge.py escapes the rest.
+build_errors() {
+  awk '{ gsub(/\033\[[0-9;]*m/, "") }
+       /^error(\[E[0-9]+\])?:/ { print; err = 1; next }
+       /^[a-z]+(\[[A-Za-z0-9_-]+\])?:/ { err = 0 }
+       err && /^ *--> / { print; err = 0 }' "$1" 2>/dev/null | cut -c1-300 | head -n 20 || true
 }
 
 # cargo fetch with the network, unless main's registry was restored for the same Cargo.lock
@@ -301,6 +313,7 @@ pr() {
       build=success
     else
       build=failure
+      build_errors "$JUDGE_DIR/build.log" > "$OUT/build-errors"
     fi
   fi
 
@@ -358,7 +371,7 @@ unit() {
 aggregate() {
   local docs build test
   docs=$(sed -n 's/^docs_only=//p' "$PARTS/shard-1/pr-status")
-  for f in reference.json pr-extra-tests pr-staged-tests; do
+  for f in reference.json pr-extra-tests pr-staged-tests build-errors; do
     [ ! -f "$PARTS/shard-1/$f" ] || cp "$PARTS/shard-1/$f" "$OUT/$f"
   done
   if [ -n "$docs" ]; then
@@ -382,6 +395,8 @@ verdict() {
   build=$(sed -n 's/^build=//p' "$OUT/pr-status")
   test=$(sed -n 's/^test=//p' "$OUT/pr-status")
   [ -z "$(sed -n 's/^docs_only=//p' "$OUT/pr-status")" ] || extra=(--docs-only)
+  # The compiler's first errors when twinx did not build (build_errors).
+  [ "$build" != failure ] || [ ! -f "$OUT/build-errors" ] || extra+=(--build-errors "$OUT/build-errors")
   # The pull request's extra/*.t that judge.yml put in this harness, to name in the comment.
   [ ! -f "$OUT/pr-extra-tests" ] || extra+=(--pr-extra-tests "$OUT/pr-extra-tests")
   # And those its stages.toml adds to the open stage, counted in that stage's row (#1069).

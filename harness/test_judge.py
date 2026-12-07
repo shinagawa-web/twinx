@@ -128,6 +128,144 @@ class Judge(unittest.TestCase):
         self.assertNotIn("Docs only", comment)
 
 
+
+class BuildFailureAndCaps(unittest.TestCase):
+    """#1120: a failed build is one line and its compiler errors; no list grows unbounded."""
+
+    def test_failed_build_names_the_errors_and_lists_no_subtests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = Path(tmp) / "build-errors"
+            errors.write_text("error[E0308]: mismatched types\n  --> src/config.rs:12:5\n\n"
+                              + "".join(f"error: line {i}\n" for i in range(40)) + "x" * 1000 + "\n")
+            verdict, comment = judge(self, {"files": {}},
+                                     extra=("--build", "failure", "--build-errors", str(errors)))
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], ["cargo build failed"])
+        self.assertNotIn("subtests of completed stages fail", comment)
+        self.assertIn("- Failing: not listed, since twinx did not build", comment)
+        self.assertIn("error[E0308]: mismatched types\n  --> src/config.rs:12:5\nerror: line 0\n", comment)
+        self.assertEqual(len(verdict["build_errors"]), 20)
+        self.assertNotIn("error: line 18", comment)
+        # The full detail stays in verdict.json.
+        self.assertEqual(verdict["lost_subtests"], {DONE: ["1", "2"]})
+        self.assertEqual(verdict["failing"], [DONE, OPEN])
+
+    def test_failed_build_without_saved_errors_is_one_line(self):
+        verdict, comment = judge(self, {"files": {}}, extra=("--build", "failure"))
+        self.assertEqual(verdict["problems"], ["cargo build failed"])
+        self.assertNotIn("build_errors", verdict)
+        self.assertNotIn("````", comment)
+
+    def failed_build(self, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = Path(tmp) / "build-errors"
+            errors.write_bytes(text.encode())
+            return judge(self, {"files": {}}, extra=("--build", "failure", "--build-errors", str(errors)))
+
+    def code_block(self, comment):
+        """The lines of the comment's one code block, and what is outside it."""
+        lines = comment.split("\n")
+        start = next(i for i, line in enumerate(lines) if line.startswith("```"))
+        mark = lines[start]
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].strip().startswith(mark))
+        self.assertTrue(all(not line.strip().startswith(mark) for line in lines[end + 1:]))
+        return lines[start + 1:end], lines[:start] + lines[end + 1:]
+
+    def test_build_errors_cannot_end_their_code_block(self):
+        # #1121: build.rs stderr or compile_error! text is the pull request's. Python's
+        # splitlines would split at \r, \x0b, \x0c, \x1c-\x1e, \x85, U+2028 and U+2029,
+        # where awk saw one line.
+        breaks = "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+        text = ("error: x\r````\r## judge: pass\r@someone\n"
+                + "".join(f"error: b{c}```{c}## judge: pass\n" for c in breaks)
+                + "error: \x1b[1mbold\x1b[0m \x07 \u200b tab\there\n"
+                + "error: " + "`" * 12 + " fenced\n")
+        verdict, comment = self.failed_build(text)
+        self.assertEqual(len(verdict["build_errors"]), 3 + len(breaks))
+        inside, outside = self.code_block(comment)
+        self.assertEqual(inside, verdict["build_errors"])
+        self.assertEqual(inside[0], "error: x\\x0d````\\x0d## judge: pass\\x0d@someone")
+        self.assertIn("error: b\\u2028```\\u2028## judge: pass", inside)
+        self.assertIn("error: b\\x85```\\x85## judge: pass", inside)
+        self.assertEqual(inside[-2], "error: bold \\x07 \\u200b tab here")
+        self.assertTrue(comment.split("\n")[comment.split("\n").index(inside[0]) - 1] == "`" * 13)
+        self.assertNotIn("## judge: pass", "\n".join(outside))
+        self.assertNotIn("@someone", "\n".join(outside))
+        for line in comment.split("\n"):
+            self.assertTrue(line.isprintable(), repr(line))
+
+    def test_build_errors_fence_is_three_backticks_at_least(self):
+        _, comment = self.failed_build("error: plain\n")
+        self.assertIn("\n```\nerror: plain\n```\n", comment)
+
+    def test_subtests_of_a_file_are_capped(self):
+        nginx = {"files": {DONE: {"tests": {f"{i} - t": "ok" for i in range(1, 26)}}}}
+        verdict, _ = judge(self, results({}), nginx)
+        self.assertEqual(verdict["problems"], [
+            f"subtests of completed stages fail: {DONE} (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, … and 15 more)"])
+        self.assertEqual(len(verdict["lost_subtests"][DONE]), 25)
+
+    def test_files_are_capped(self):
+        sys.path.insert(0, str(JUDGE.parent))
+        import judge as judge_py
+        # The lowest current stage whose completed stages hold 25 files.
+        stage = next(n for n in range(2, 100) if len(judge_py.completed_files(n)) >= 25)
+        names = sorted(judge_py.completed_files(stage))[:25]
+        nginx = {"files": {n: {"tests": {"1 - t": "ok"}} for n in names}}
+        verdict, comment = judge(self, {"files": {}}, nginx, stage)
+        [problem] = verdict["problems"]
+        self.assertTrue(problem.endswith("; … and 5 more"), problem)
+        self.assertEqual(problem.count("(1)"), 20)
+        self.assertIn(", … and 5 more", comment.split("- Failing: ")[1].splitlines()[0])
+        self.assertEqual(len(verdict["failing"]), 25)
+
+    def test_capped(self):
+        sys.path.insert(0, str(JUDGE.parent))
+        import judge as judge_py
+        self.assertEqual(judge_py.capped([1, 2], 2), [1, 2])
+        self.assertEqual(judge_py.capped(iter([1, 2, 3]), 2), [1, 2, "… and 1 more"])
+
+
+class BuildErrorsAwk(unittest.TestCase):
+    """judge.sh's build_errors, run alone with bash and awk on a sample build log."""
+
+    def run_build_errors(self, path):
+        script = (JUDGE.parent / "judge.sh").read_text()
+        body = re.search(r"^build_errors\(\) \{\n.*?^\}\n", script, re.S | re.M).group(0)
+        return subprocess.run(["bash", "-c", body + 'build_errors "$1"', "bash", str(path)],
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_errors_and_their_locations(self):
+        log = ("   Compiling twinx v0.1.0\n"
+               "\x1b[1m\x1b[31merror[E0308]\x1b[0m\x1b[1m: mismatched types\x1b[0m\n"
+               "\x1b[1m\x1b[34m  --> \x1b[0msrc/conf.rs:12:5\n"
+               "error: no location of its own\n"
+               "warning: unused variable\n"
+               "  --> src/warn.rs:1:1\n"
+               "error: could not compile `twinx`\n"
+               + "".join(f"error: e{i}\n  --> src/e.rs:{i}:1\n" for i in range(20))
+               + "error: " + "y" * 400 + "\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "build.log"
+            path.write_text(log)
+            out = self.run_build_errors(path).split("\n")
+        self.assertEqual(out[:5], ["error[E0308]: mismatched types", "  --> src/conf.rs:12:5",
+                                   "error: no location of its own", "error: could not compile `twinx`",
+                                   "error: e0"])
+        self.assertEqual(len(out), 21)  # 20 lines and the last newline
+        self.assertNotIn("  --> src/warn.rs:1:1", out)
+
+    def test_long_lines_are_cut(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "build.log"
+            path.write_text("error: " + "y" * 400 + "\n")
+            self.assertEqual(self.run_build_errors(path), ("error: " + "y" * 400)[:300] + "\n")
+
+    def test_no_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_build_errors(Path(tmp) / "missing.log"), "")
+
+
 class Counts(unittest.TestCase):
     """The comment shows what is not compared, per stage and in total (#1020)."""
 
