@@ -31,6 +31,28 @@ mod upstream;
 use upstream::{http_peer, upstream_keepalive};
 #[cfg(test)]
 use upstream::peer;
+mod main;
+use main::{cpu_affinity, default_user, load_module, thread_pools, user};
+#[cfg(test)]
+use main::account;
+mod location;
+use location::{error_page, location, nested, same_locations};
+pub(crate) use location::server_name;
+use location::try_files;
+mod hash;
+use hash::{block_server_names, hash_init, hash_numbers, level_hashes, map_hashes, server_names_hash, variables_hash, wildcard_init};
+#[cfg(test)]
+use hash::cacheline;
+mod analysis;
+use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_files};
+#[cfg(test)]
+use analysis::regex_sample;
+mod rewrite;
+use rewrite::{condition, ret, rewrite, set};
+mod access;
+use access::{access_net, real_ip_from};
+mod http;
+use http::{add_header, expires};
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
@@ -1885,42 +1907,6 @@ const NOT_BUILT: &[&str] = &[
     "acceptex_read", "degradation", "degrade", "devpoll_changes", "devpoll_events", "eventport_events", "iocp_threads",
     "kqueue_changes", "kqueue_events", "perl", "perl_modules", "perl_require", "perl_set", "post_acceptex",
 ];
-
-/// Checks `load_module`, given the directives of the main context before it, as nginx 1.30.6's
-/// ngx_load_module does: it must come before the blocks that use modules, the file, under the
-/// prefix, must be one dlopen() can open, and a module is loaded once. twinx has the modules it
-/// carries built in and loads nothing, so an accepted `load_module` has no effect: a directive
-/// of a module twinx lacks is still refused where it is used. Of dlopen()'s checks, those that
-/// take no loading are made, with glibc's text: whether the file is there, can be read and
-/// starts as an ELF file; whether it is an nginx module would take loading it. A file that is
-/// not there fails as in nginx, so a host that runs twinx in nginx's place needs the modules
-/// its configuration names installed, as the judge's twinx image keeps them (#1018).
-fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(), String> {
-    let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-    let name = file(&d.args[0]);
-    if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
-        return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
-    }
-    let full = prefix.join(&d.args[0]);
-    let text = |e: std::io::Error| e.to_string().split(" (os error").next().unwrap_or_default().to_string();
-    let header = std::fs::File::open(&full).map_err(|e| format!("cannot open shared object file: {}", text(e))).and_then(|f| {
-        let mut head = Vec::with_capacity(64);
-        std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut head).map_err(|e| format!("cannot read file data: {}", text(e)))?;
-        match head.len() {
-            0..64 => Err("file too short".to_string()),
-            _ if !head.starts_with(b"\x7fELF") => Err("invalid ELF header".to_string()),
-            _ => Ok(()),
-        }
-    });
-    if let Err(e) = header {
-        let full = full.display();
-        return Err(format!("dlopen() \"{full}\" failed ({full}: {e}) in {}", d.at));
-    }
-    if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
-        return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));
-    }
-    Ok(())
-}
 
 /// Reads, for checking and explaining, a block that twinx leaves out as a whole, as stream and
 /// mail: each directive in it is refused where nginx does not allow it or by its argument count,
@@ -4130,58 +4116,6 @@ impl Builder<'_> {
     }
 }
 
-fn user(d: &Directive) -> Result<User, String> {
-    account(&d.args[0], d.args.get(1).unwrap_or(&d.args[0]), &format!(" in {}", d.at))
-}
-
-fn default_user() -> Result<User, String> {
-    // SAFETY: getgrnam() reads a string ended by a zero byte and returns static data or null.
-    let group = if unsafe { libc::getgrnam(c"nobody".as_ptr()).is_null() && !libc::getgrnam(c"nogroup".as_ptr()).is_null() } { "nogroup" } else { "nobody" };
-    account("nobody", group, "")
-}
-
-fn account(user: &str, group: &str, at: &str) -> Result<User, String> {
-    let failed = |call: &str, name: &str| {
-        let e = std::io::Error::last_os_error();
-        let text = e.to_string();
-        let reason = match e.raw_os_error() { Some(0) | None => String::new(), Some(n) => format!(" ({n}: {})", text.split(" (os error").next().unwrap_or_default()) };
-        format!("{call}(\"{name}\") failed{reason}{at}")
-    };
-    let (Ok(name), Ok(group_name)) = (std::ffi::CString::new(user), std::ffi::CString::new(group)) else { return Err(failed("getpwnam", user)) };
-    // SAFETY: errno is this thread's own; getpwnam() reads a string ended by a zero byte and returns static data or null.
-    let pwd = unsafe { *libc::__errno_location() = 0; libc::getpwnam(name.as_ptr()) };
-    if pwd.is_null() { return Err(failed("getpwnam", user)) }
-    // SAFETY: pwd is not null, read before the next call that may change what it points to.
-    let uid = unsafe { (*pwd).pw_uid };
-    // SAFETY: as for getpwnam() above.
-    let grp = unsafe { *libc::__errno_location() = 0; libc::getgrnam(group_name.as_ptr()) };
-    if grp.is_null() { return Err(failed("getgrnam", group)) }
-    // SAFETY: grp is not null.
-    Ok(User { name, uid, gid: unsafe { (*grp).gr_gid } })
-}
-
-/// nginx's checks of the masks: "auto" with at most one mask after it, each of 0, 1 and spaces.
-/// The masks of "worker_cpu_affinity", as ngx_set_cpu_affinity reads them: each one from its last
-/// character (CPU 0) on, spaces skipped. With "auto" the first mask is every online CPU, and the
-/// one given after it, if any, comes last.
-fn cpu_affinity(d: &Directive) -> Result<(bool, Vec<Vec<usize>>), String> {
-    let auto = d.args[0] == "auto";
-    let given = if auto { &d.args[1..] } else { &d.args[..] };
-    if auto && given.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
-    let mut masks = Vec::new();
-    if auto {
-        // SAFETY: sysconf() only reads a system value.
-        let ncpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.clamp(1, 1024) as usize;
-        masks.push((0..ncpu).collect());
-    }
-    for m in given {
-        if m.len() > 1024 { return Err(format!("\"worker_cpu_affinity\" supports up to 1024 CPUs only in {}", d.at)) }
-        if let Some(c) = m.chars().rev().find(|c| !matches!(c, '0' | '1' | ' ')) { return Err(format!("invalid character \"{c}\" in \"worker_cpu_affinity\" in {}", d.at)) }
-        masks.push(m.bytes().rev().filter(|&c| c != b' ').enumerate().filter(|&(_, c)| c == b'1').map(|(i, _)| i).collect());
-    }
-    Ok((auto, masks))
-}
-
 impl Config {
     /// The CPUs worker `n` (counted from 0) binds to, as ngx_get_cpu_affinity: with "auto" the
     /// n-th CPU of the last mask, going round it again past its end, and nothing for an empty
@@ -4192,26 +4126,6 @@ impl Config {
         if !auto { return Some(masks.get(n).unwrap_or(last).clone()) }
         (!last.is_empty()).then(|| vec![last[n % last.len()]])
     }
-}
-
-fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
-    let mut names: Vec<String> = Vec::new();
-    for d in main.iter().filter(|d| d.name == "thread_pool" && (2..=3).contains(&d.args.len())) {
-        if names.contains(&d.args[0]) { return Err(format!("duplicate thread pool \"{}\" in {}", d.args[0], d.at)) }
-        let number = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<i64>().is_ok();
-        let mut threads = false;
-        for a in &d.args[1..] {
-            if let Some(v) = a.strip_prefix("threads=") {
-                if !number(v) || v.parse::<i64>() == Ok(0) { return Err(format!("invalid threads value \"{a}\" in {}", d.at)) }
-                threads = true;
-            } else if a.strip_prefix("max_queue=").is_some_and(|v| !number(v)) {
-                return Err(format!("invalid max_queue value \"{a}\" in {}", d.at));
-            }
-        }
-        if !threads { return Err(format!("\"thread_pool\" must have \"threads\" parameter in {}", d.at)) }
-        names.push(d.args[0].clone());
-    }
-    Ok(names)
 }
 
 fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
@@ -4226,27 +4140,6 @@ fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { Prefix, Exact, Named, Regex }
-
-fn nested(kind: &Match, path: &str, around: Option<(Kind, &str)>) -> Result<(), String> {
-    let Some((outer, name)) = around else { return Ok(()) };
-    if outer == Kind::Exact { return Err(format!("location \"{path}\" cannot be inside the exact location \"{name}\"")); }
-    if outer == Kind::Named { return Err(format!("location \"{path}\" cannot be inside the named location \"{name}\"")); }
-    if matches!(kind, Match::Named) { return Err(format!("named location \"{path}\" can be on the server level only")); }
-    if !matches!(kind, Match::Regex(_)) && !path.starts_with(name) { return Err(format!("location \"{path}\" is outside location \"{name}\"")); }
-    Ok(())
-}
-
-fn same_locations(block: &[Directive]) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
-    for d in block.iter().filter(|d| d.name == "location") {
-        let key = match &d.args[..] {
-            [p] if !p.starts_with(['@', '~']) => (false, p),
-            [m, p] if m == "=" || m == "^~" => (m == "=", p), _ => continue,
-        };
-        if !seen.insert(key) { return Err(format!("duplicate location \"{}\" in {}", key.1, d.at)); }
-    }
-    block.iter().filter(|d| d.name == "location").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))
-}
 
 pub fn unix_url(rest: &str) -> Option<(&str, Option<String>)> {
     let path = rest.get(..5).filter(|p| p.eq_ignore_ascii_case("unix:")).map(|_| &rest[5..])?;
@@ -4304,39 +4197,6 @@ fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
 }
 
-fn try_files(args: &[String]) -> Result<TryFiles, String> {
-    let (last, files) = args.split_last().unwrap_or((&args[0], &[]));
-    let files = files.iter().map(|f| {
-        let dir = f.ends_with('/');
-        Template::parse(&f[..f.len() - dir as usize]).map(|t| (t, dir))
-    });
-    let fallback = match last.strip_prefix('=') {
-        Some(code) => Fallback::Status(code.parse().ok().filter(|c| *c <= 999).ok_or_else(|| format!("invalid code \"{last}\""))?),
-        None => Fallback::Uri(Template::parse(last)?),
-    };
-    Ok(TryFiles { files: files.collect::<Result<_, _>>()?, fallback, at: String::new(), written: String::new() })
-}
-
-fn location(args: &[String]) -> Result<(Match, String), String> {
-    let (modifier, path) = if args.len() == 2 { (args[0].as_str(), &args[1]) } else { ("", &args[0]) };
-    let kind = match modifier {
-        "~" | "~*" => Match::Regex(bytes_regex(path, modifier == "~*").map_err(|e| format!("invalid regular expression \"{path}\": {e}"))?),
-        _ => {
-            let plain = [("", Match::Prefix), ("=", Match::Exact), ("^~", Match::NoRegex)].into_iter().find(|k| k.0 == modifier);
-            let kind = plain.ok_or_else(|| format!("invalid location modifier \"{modifier}\""))?.1;
-            if modifier.is_empty() && path.starts_with('@') { Match::Named } else { kind }
-        }
-    };
-    Ok((kind, path.clone()))
-}
-
-fn expires(args: &[String]) -> Result<Template, String> {
-    let (value, t) = (args.join(" "), Template::parse(&args.join(" "))?);
-    let literal = t.0.iter().all(|p| matches!(p, crate::vars::Part::Text(_)));
-    if literal && crate::expires::parse(&value).is_none() { return Err(format!("invalid value \"{value}\"")); }
-    Ok(t)
-}
-
 /// A time in milliseconds, as nginx's ngx_parse_time(s, 0) reads it: units from weeks down to
 /// "ms", each once and in that order ("10s5ms"), no years or months, and a number without a unit
 /// is seconds.
@@ -4365,142 +4225,6 @@ pub(crate) fn millis(s: &str) -> Result<Duration, String> {
 
 fn seconds(s: &str) -> Result<Duration, String> {
     crate::expires::parse_time(s).filter(|t| *t >= 0).map(|t| Duration::from_secs(t as u64)).ok_or_else(|| "invalid value".to_string())
-}
-
-/// Finds each server name that an earlier server has on the same address, as nginx does when it
-/// builds the server names of an address: a server without `server_name` has the name "", a name
-/// such as ".example.com" also takes "example.com", and regular expressions never conflict. A QUIC
-/// address is apart from the TCP one on the same port.
-fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, String)> {
-    let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
-    let names: Vec<Vec<String>> = blocks.iter().map(|d| {
-        let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
-        if given.is_empty() { return vec![String::new()] }
-        given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_lowercase()).collect()
-    }).collect();
-    let keys = |n: &str| -> Vec<(u8, String)> {
-        if let Some(rest) = n.strip_prefix('.') { vec![(0, rest.to_string()), (1, n.to_string())] }
-        else if let Some(rest) = n.strip_prefix('*') { vec![(1, rest.to_string())] }
-        else if n.ends_with(".*") { vec![(2, n.to_string())] }
-        else { vec![(0, n.to_string())] }
-    };
-    let mut sockets: Vec<(SocketAddr, bool)> = Vec::new();
-    for a in servers.iter().flat_map(|s| &s.sockets) { if !sockets.contains(a) { sockets.push(*a) } }
-    let mut conflicts = Vec::new();
-    for socket in sockets {
-        let (addr, mut taken) = (socket.0, HashMap::<(u8, String), usize>::new());
-        for (i, _) in servers.iter().enumerate().filter(|(_, s)| s.sockets.contains(&socket)) {
-            for n in &names[i] {
-                let keys = keys(n);
-                if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {
-                    conflicts.push((blocks[i].at.clone(), format!("conflicting server name \"{n}\" on {addr}, ignored")));
-                    continue;
-                }
-                keys.into_iter().for_each(|k| { taken.entry(k).or_insert(i); });
-            }
-        }
-    }
-    conflicts
-}
-
-/// The size of a CPU cache line, which nginx rounds `server_names_hash_bucket_size` up to: on
-/// Linux it asks the system as nginx does, and takes 64 when the system does not say.
-fn cacheline() -> u64 {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: sysconf only reads a value of the system.
-    let size = unsafe { libc::sysconf(libc::_SC_LEVEL1_DCACHE_LINESIZE) };
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    let size = 0;
-    if size > 0 { size as u64 } else { 64 }
-}
-
-/// The value of a `*_hash_max_size` or `*_hash_bucket_size` directive, a plain number as nginx's
-/// ngx_conf_set_num_slot() reads it: digits only, no sign and no unit.
-fn hash_number(d: &Directive) -> Result<u64, String> {
-    if atoi(&d.args[0]) { Ok(d.args[0].parse().unwrap_or_default()) } else { Err(format!("\"{}\" directive invalid number in {}", d.name, d.at)) }
-}
-
-/// Checks every `*_hash_max_size` and `*_hash_bucket_size` value at every level before any hash
-/// is built, as nginx reads them all while it parses the file.
-fn hash_numbers(block: &[Directive]) -> Result<(), String> {
-    for d in block {
-        if d.name.ends_with("_hash_max_size") || d.name.ends_with("_hash_bucket_size") { hash_number(d)?; }
-        if let Some(inner) = d.block.as_deref() { if !matches!(d.name.as_str(), "types" | "map" | "geo" | "split_clients") { hash_numbers(inner)? } }
-    }
-    Ok(())
-}
-
-/// The size of a bucket as nginx keeps it: the given number, or the default, rounded up to the
-/// cache line.
-fn hash_bucket(d: Option<&Directive>, default: u64) -> Result<u64, String> {
-    let line = cacheline();
-    Ok(d.map(hash_number).transpose()?.unwrap_or(default).div_ceil(line) * line)
-}
-
-/// nginx's ngx_hash_init(): refuses a maximum size of 0, a bucket larger than 64k less a cache
-/// line, or one that a key does not fit in; finds the smallest number of buckets, from its start
-/// up to the maximum size, that holds every key, and warns when none does and takes the maximum
-/// size, then refuses when a bucket of that grows past 64k less a cache line. A key of None is
-/// one that nginx counts but leaves out (a hidden header that proxy_pass_header lets through).
-fn hash_init(name: &str, keys: &[Option<&str>], max: u64, bucket: u64) -> Result<Option<String>, String> {
-    let line = cacheline();
-    if max == 0 { return Err(format!("could not build {name}, you should increase {name}_max_size: 0")) }
-    if bucket > 65536 - line { return Err(format!("could not build {name}, too large {name}_bucket_size: {bucket}")) }
-    // NGX_HASH_ELT_SIZE: a pointer, then the name with its length, aligned to a pointer.
-    let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
-    let hashed: Vec<(u64, u64)> = keys.iter().flatten()
-        .map(|k| (k.bytes().fold(0u64, |h, c| h.wrapping_mul(31).wrapping_add(c.to_ascii_lowercase() as u64)), elt(k.len()))).collect();
-    if hashed.iter().any(|&(_, e)| bucket < e + 8) {
-        return Err(format!("could not build {name}, you should increase {name}_bucket_size: {bucket}"));
-    }
-    // Unsigned in nginx: a bucket of 0, which no key fits in, leaves a huge room.
-    let room = bucket.wrapping_sub(8);
-    let nelts = keys.len() as u64;
-    let mut start = (nelts / (room / 16).max(1)).max(1);
-    if max > 10000 && nelts > 0 && max / nelts < 100 { start = max - 1000 }
-    let fits = |size: u64| {
-        let mut test = vec![0u64; size as usize];
-        hashed.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
-    };
-    let (size, warning) = match (start..=max).find(|&s| fits(s)) {
-        Some(size) => (size, None),
-        None => (max, Some(format!("could not build optimal {name}, you should increase either {name}_max_size: {max} or {name}_bucket_size: {bucket}; ignoring {name}_bucket_size"))),
-    };
-    let mut test = vec![8u64; size as usize];
-    for &(k, e) in &hashed {
-        let b = &mut test[(k % size) as usize];
-        *b += e;
-        if *b > 65536 - line { return Err(format!("could not build {name}, you should increase {name}_max_size: {max}")) }
-    }
-    Ok(warning)
-}
-
-/// nginx's ngx_hash_wildcard_init(): a hash of the first labels of the names, and below each
-/// label one of the rest of the names that start with it, deepest first.
-fn wildcard_init(name: &str, names: &[Vec<u8>], max: u64, bucket: u64, out: &mut Vec<String>) -> Result<(), String> {
-    let mut curr: Vec<String> = Vec::new();
-    let mut n = 0;
-    while n < names.len() {
-        let key = &names[n];
-        let (label, dot) = match key.iter().position(|&c| c == b'.') { Some(p) => (p, true), None => (key.len(), false) };
-        curr.push(String::from_utf8_lossy(&key[..label]).into_owned());
-        let len = label + usize::from(dot);
-        let mut next: Vec<Vec<u8>> = Vec::new();
-        if key.len() != len { next.push(key[len..].to_vec()) }
-        let mut i = n + 1;
-        while i < names.len() {
-            let other = &names[i];
-            if other.len() < len || other[..len] != key[..len] { break }
-            if !dot && other.len() > len && other[len] != b'.' { break }
-            next.push(other.get(label + 1..).unwrap_or_default().to_vec());
-            i += 1;
-        }
-        if !next.is_empty() { wildcard_init(name, &next, max, bucket, out)? }
-        n = i;
-    }
-    let curr: Vec<Option<&str>> = curr.iter().map(|k| Some(k.as_str())).collect();
-    out.extend(hash_init(name, &curr, max, bucket)?);
-    Ok(())
 }
 
 /// The keys of a hash that can hold wildcard names, as nginx's ngx_hash_add_key() keeps them:
@@ -4550,427 +4274,6 @@ impl HashKeys {
     }
 }
 
-/// The names of a server block as nginx puts them into its hashes: its exact and wildcard names,
-/// or "" for a server without `server_name`; regular expressions are apart. nginx 1.30.6's
-/// referer module takes them as they are at merge, after the core module's merge has added the
-/// "", so `valid_referers server_names` takes them all, wherever `server_name` is.
-fn block_server_names(d: &Directive) -> Vec<String> {
-    let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
-    if given.is_empty() { return vec![String::new()] }
-    given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_ascii_lowercase()).collect()
-}
-
-/// Builds the server names hash of each address that two or more servers listen on, as nginx's
-/// ngx_http_server_names() and ngx_stream_server_names() do: the exact names, and the head and
-/// tail wildcards, each with ngx_hash_init(); a name that a server before took is left out.
-fn server_names_hash(block: &[Directive], names: &[Vec<String>], sockets: &[Vec<(SocketAddr, bool)>]) -> Result<Vec<String>, String> {
-    let last = |name: &str| block.iter().rfind(|d| d.name == name);
-    let bucket = hash_bucket(last("server_names_hash_bucket_size"), cacheline())?;
-    let max = last("server_names_hash_max_size").map(hash_number).transpose()?.unwrap_or(512);
-    let mut all: Vec<(SocketAddr, bool)> = Vec::new();
-    for a in sockets.iter().flatten() { if !all.contains(a) { all.push(*a) } }
-    let mut warnings = Vec::new();
-    for socket in all {
-        let on: Vec<usize> = (0..sockets.len()).filter(|&i| sockets[i].contains(&socket)).collect();
-        if on.len() < 2 { continue }
-        let mut keys = HashKeys::default();
-        for n in on.iter().flat_map(|&i| &names[i]) { keys.add(n, true) }
-        warnings.extend(keys.build("server_names_hash", max, bucket)?);
-    }
-    Ok(warnings)
-}
-
-/// The keys of a map's hash: its names without a leading backslash, but for regular expressions,
-/// `default`, `hostnames`, `include` and `volatile`; with `hostnames`, wildcards too.
-fn map_keys(map: &Directive) -> HashKeys {
-    let entries = map.block.as_deref().unwrap_or_default();
-    let hostnames = entries.iter().any(|e| e.name == "hostnames" && e.args.is_empty());
-    let mut keys = HashKeys::default();
-    for e in entries.iter().filter(|e| !e.name.starts_with('~') && !matches!(e.name.as_str(), "default" | "hostnames" | "include" | "volatile")) {
-        keys.add(e.name.strip_prefix('\\').unwrap_or(&e.name), hostnames);
-    }
-    keys
-}
-
-/// The headers nginx's proxy module hides by default, and those it sets by default.
-const PROXY_HIDE_HEADERS: [&str; 8] = ["Date", "Server", "X-Pad", "X-Accel-Expires", "X-Accel-Redirect", "X-Accel-Limit-Rate", "X-Accel-Buffering", "X-Accel-Charset"];
-const PROXY_SET_HEADERS: [&str; 8] = ["Host", "Connection", "Content-Length", "Transfer-Encoding", "TE", "Keep-Alive", "Expect", "Upgrade"];
-/// The headers nginx's proxy module sets by default on a request it may cache
-/// (ngx_http_proxy_cache_headers).
-const PROXY_CACHE_HEADERS: [&str; 14] = ["Host", "Connection", "Content-Length", "Transfer-Encoding", "TE", "Keep-Alive", "Expect", "Upgrade", "If-Modified-Since", "If-Unmodified-Since", "If-None-Match", "If-Match", "Range", "If-Range"];
-
-/// Builds the hashes nginx builds per level of the http block with ngx_hash_init() when it merges
-/// the levels: the types hash (the types of the level, those of the http block, or the three
-/// default ones), the proxy module's hidden headers and set headers hashes (with `proxy_cache`
-/// on, a second set headers hash of the headers for a request it may cache), the valid_referers
-/// hash, and each map's hash. A level builds a hash of its own keys; the servers that take the
-/// keys of the http block share one hash, built with the sizes of the first of them; a location
-/// without keys of its own takes the hash of the level around it. nginx builds no hash of the
-/// http block's own valid_referers.
-fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
-    #[derive(Clone, Copy)]
-    struct Sizes { types: (u64, u64), referer: (u64, u64), proxy: (u64, u64) }
-    type Headers<'a> = (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>);
-    struct Http<'a> { types: Option<Vec<&'a str>>, headers: Headers<'a>, set_given: bool, built: [bool; 3], cache_built: bool }
-    fn own<'a>(block: &'a [Directive], name: &str) -> Option<Vec<&'a str>> {
-        let found: Vec<&Directive> = block.iter().filter(|d| d.name == name).collect();
-        (!found.is_empty()).then(|| found.iter().flat_map(|d| d.args.first()).map(String::as_str).collect())
-    }
-    fn types(block: &[Directive]) -> Option<Vec<&str>> {
-        let found: Vec<&Directive> = block.iter().filter(|d| d.name == "types").collect();
-        if found.is_empty() { return None }
-        let mut exts: Vec<&str> = Vec::new();
-        for e in found.iter().flat_map(|d| d.block.iter().flatten()).flat_map(|t| &t.args) {
-            if !exts.iter().any(|x| x.eq_ignore_ascii_case(e)) { exts.push(e) }
-        }
-        Some(exts)
-    }
-    fn hide<'a>(hidden: &[&'a str], passed: &[&str]) -> Vec<Option<&'a str>> {
-        let mut keys: Vec<&str> = PROXY_HIDE_HEADERS.to_vec();
-        for h in hidden { if !keys.iter().any(|k| k.eq_ignore_ascii_case(h)) { keys.push(h) } }
-        keys.into_iter().map(|k| (!passed.iter().any(|p| p.eq_ignore_ascii_case(k))).then_some(k)).collect()
-    }
-    /// Whether the level turns proxy_cache on or off: `proxy_store` on turns it off.
-    fn cache_on(block: &[Directive]) -> Option<bool> {
-        let on = |d: &&Directive| d.args.first().is_some_and(|a| a != "off");
-        if let Some(d) = block.iter().find(|d| d.name == "proxy_cache") { return Some(on(&d)) }
-        block.iter().find(|d| d.name == "proxy_store").filter(on).map(|_| false)
-    }
-    fn set<'a>(given: &[&'a str], defaults: &[&'static str]) -> Vec<Option<&'a str>> {
-        let defaults = defaults.iter().filter(|h| !given.iter().any(|g| g.eq_ignore_ascii_case(h))).copied();
-        given.iter().copied().chain(defaults).map(Some).collect()
-    }
-    fn sizes_of(block: &[Directive], mut sizes: Sizes) -> Result<Sizes, String> {
-        let bucket = |d: &Directive| hash_bucket(Some(d), 64);
-        for d in block {
-            match d.name.as_str() {
-                "types_hash_bucket_size" => sizes.types.1 = bucket(d)?,
-                "types_hash_max_size" => sizes.types.0 = hash_number(d)?,
-                "referer_hash_bucket_size" => sizes.referer.1 = bucket(d)?,
-                "referer_hash_max_size" => sizes.referer.0 = hash_number(d)?,
-                "proxy_headers_hash_bucket_size" => sizes.proxy.1 = bucket(d)?,
-                "proxy_headers_hash_max_size" => sizes.proxy.0 = hash_number(d)?,
-                _ => {}
-            }
-        }
-        Ok(sizes)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn walk<'a>(block: &'a [Directive], sizes: Sizes, server: Option<&[String]>, names: &[String], http: &mut Http<'a>, around: &Headers<'a>, around_cache: (bool, bool), out: &mut Vec<String>) -> Result<(), String> {
-        let sizes = sizes_of(block, sizes)?;
-        let some = |v: &[&'a str]| v.iter().map(|k| Some(*k)).collect::<Vec<_>>();
-        let (types_size, proxy_size) = (sizes.types, sizes.proxy);
-        let types_hash = |keys: &[Option<&str>]| hash_init("types_hash", keys, types_size.0, types_size.1);
-        let proxy_hash = |keys: &[Option<&str>]| hash_init("proxy_headers_hash", keys, proxy_size.0, proxy_size.1);
-        let mine = types(block);
-        if server.is_some() {
-            // The http block's types are built by the first server, whatever its own.
-            if let Some(t) = http.types.as_ref().filter(|_| !http.built[0]) {
-                out.extend(types_hash(&some(t))?);
-                http.built[0] = true;
-            }
-            match (&mine, &http.types) {
-                (Some(t), _) => out.extend(types_hash(&some(t))?),
-                (None, None) => out.extend(types_hash(&[Some("html"), Some("gif"), Some("jpg")])?),
-                (None, Some(_)) => {}
-            }
-        } else if let Some(t) = &mine {
-            out.extend(types_hash(&some(t))?);
-        }
-        let (hidden, passed, given) = (own(block, "proxy_hide_header"), own(block, "proxy_pass_header"), own(block, "proxy_set_header"));
-        let mut headers = around.clone();
-        if hidden.is_some() || passed.is_some() {
-            headers.0 = hidden.unwrap_or_else(|| around.0.clone());
-            headers.1 = passed.unwrap_or_else(|| around.1.clone());
-            out.extend(proxy_hash(&hide(&headers.0, &headers.1))?);
-        } else if server.is_some() && !http.built[1] {
-            out.extend(proxy_hash(&hide(&headers.0, &headers.1))?);
-            http.built[1] = true;
-        }
-        // With proxy_cache on, nginx builds a second set headers hash, which goes along with the
-        // first: a level that takes the set headers of the level around takes it too, built or
-        // not, and the first server that takes those of the http block gives it back to it. A
-        // server takes them only when the http block has proxy_set_header of its own: without,
-        // nginx leaves the http block's unset while the server's become none, which differ, so
-        // each server builds its own.
-        let cache = cache_on(block).unwrap_or(around_cache.0);
-        let (mut cache_built, mut give_back) = (around_cache.1, false);
-        if let Some(given) = given {
-            headers.2 = given;
-            out.extend(proxy_hash(&set(&headers.2, &PROXY_SET_HEADERS))?);
-            cache_built = false;
-        } else if server.is_some() && !(http.set_given && http.built[2]) {
-            out.extend(proxy_hash(&set(&headers.2, &PROXY_SET_HEADERS))?);
-            (cache_built, give_back) = (false, http.set_given);
-        } else if server.is_some() {
-            cache_built = http.cache_built;
-        }
-        if cache && !cache_built {
-            out.extend(proxy_hash(&set(&headers.2, &PROXY_CACHE_HEADERS))?);
-            cache_built = true;
-        }
-        if give_back {
-            http.built[2] = true;
-            http.cache_built = cache_built;
-        }
-        let names = server.unwrap_or(names);
-        let referers: Vec<&Directive> = block.iter().filter(|d| d.name == "valid_referers").collect();
-        if !referers.is_empty() {
-            let mut keys = HashKeys::default();
-            for a in referers.iter().flat_map(|d| &d.args).filter(|a| !a.starts_with('~') && !["none", "blocked"].contains(&a.as_str())) {
-                if a == "server_names" { names.iter().for_each(|n| keys.add(n, true)); continue }
-                keys.add(a.split('/').next().unwrap_or_default(), true);
-            }
-            if !keys.is_empty() { out.extend(keys.build("referer_hash", sizes.referer.0, sizes.referer.1)?) }
-        }
-        for d in block.iter().filter(|d| d.name == "location") {
-            walk(d.block.as_deref().unwrap_or_default(), sizes, None, names, http, &headers, (cache, cache_built), out)?;
-        }
-        Ok(())
-    }
-    let default = 64u64.div_ceil(cacheline()) * cacheline();
-    let sizes = sizes_of(block, Sizes { types: (1024, default), referer: (2048, default), proxy: (512, default) })?;
-    let set_given = own(block, "proxy_set_header");
-    let headers: Headers = (own(block, "proxy_hide_header").unwrap_or_default(), own(block, "proxy_pass_header").unwrap_or_default(), set_given.clone().unwrap_or_default());
-    let mut http = Http { types: types(block), headers: headers.clone(), set_given: set_given.is_some(), built: [false; 3], cache_built: false };
-    let cache = cache_on(block).unwrap_or(false);
-    let mut out = Vec::new();
-    for d in block.iter().filter(|d| d.name == "server") {
-        let names = block_server_names(d);
-        let around = http.headers.clone();
-        walk(d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
-    }
-    out.extend(map_hashes(block)?);
-    Ok(out)
-}
-
-/// Builds the hash of each map of an http or stream block, as nginx's ngx_http_map_block() and
-/// ngx_stream_map() do with ngx_hash_init() and the block's `map_hash_*` sizes.
-fn map_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
-    let bucket = hash_bucket(block.iter().rfind(|d| d.name == "map_hash_bucket_size"), cacheline())?;
-    let max = block.iter().rfind(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
-    let mut out = Vec::new();
-    for map in block.iter().filter(|d| d.name == "map") {
-        let keys = map_keys(map);
-        if !keys.is_empty() { out.extend(keys.build("map_hash", max, bucket)?) }
-    }
-    Ok(out)
-}
-
-/// Checks the variables hash of an http or stream block, which nginx builds of every variable it
-/// knows with ngx_hash_init() (ngx_http_variables_init_vars(), ngx_stream_variables_init_vars()):
-/// a maximum size of 0, a bucket too large, or one that the name of a variable the configuration
-/// makes does not fit in (nginx's own names all fit in a bucket of one cache line). twinx does not
-/// know the full list of the reference nginx's variables, so it cannot tell when they fit in no
-/// hash of the maximum size.
-fn variables_hash(block: &[Directive]) -> Result<(), String> {
-    fn made<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
-        for d in block {
-            let name = match d.name.as_str() {
-                "set" | "auth_request_set" | "perl_set" | "js_set" => d.args.first(),
-                "map" | "split_clients" => d.args.get(1),
-                "geo" => d.args.last(),
-                _ => None,
-            };
-            if let Some(n) = name.and_then(|n| n.strip_prefix('$')) { if !out.contains(&n) { out.push(n) } }
-            if !matches!(d.name.as_str(), "map" | "geo" | "split_clients" | "types") { if let Some(b) = d.block.as_deref() { made(b, out) } }
-        }
-    }
-    let last = |name: &str| block.iter().rfind(|d| d.name == name);
-    let bucket = hash_bucket(last("variables_hash_bucket_size"), 64)?;
-    let max = last("variables_hash_max_size").map(hash_number).transpose()?.unwrap_or(1024);
-    let mut names = vec!["request_uri"];
-    made(block, &mut names);
-    if max == 0 { return Err("could not build variables_hash, you should increase variables_hash_max_size: 0".into()) }
-    if bucket > 65536 - cacheline() { return Err(format!("could not build variables_hash, too large variables_hash_bucket_size: {bucket}")) }
-    if names.iter().any(|n| bucket < 16 + (n.len() as u64 + 2).div_ceil(8) * 8) {
-        return Err(format!("could not build variables_hash, you should increase variables_hash_bucket_size: {bucket}"));
-    }
-    Ok(())
-}
-
-/// The array directives that a level takes from the one around it only when it has none of its
-/// own, as nginx merges them: one at an inner level drops all those of the outer levels.
-const ARRAYS: [&str; 7] = ["add_header", "add_trailer", "proxy_set_header", "grpc_set_header", "fastcgi_param", "scgi_param", "uwsgi_param"];
-
-/// Finds each entry of an array directive that an inner level (server, location, `if` in
-/// location) drops by having entries of its own, unless the inner level repeats its name.
-/// `add_header_inherit merge` (and `add_trailer_inherit`) keeps them; `off` drops them on purpose.
-fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Mode { On, Off, Merge }
-    fn walk(kind: &str, block: &[Directive], around: &[(String, &Directive)], mode: Mode, out: &mut Vec<(String, String)>) {
-        let key = |d: &Directive| if kind.ends_with("_param") { d.args[0].clone() } else { d.args[0].to_lowercase() };
-        let inherit = format!("{kind}_inherit");
-        let mode = match block.iter().rev().find(|d| d.name == inherit).map(|d| d.args[0].as_str()) {
-            Some("off") => Mode::Off,
-            Some("merge") => Mode::Merge,
-            Some("on") => Mode::On,
-            _ => mode,
-        };
-        let own: Vec<(String, &Directive)> = block.iter().filter(|d| d.name == kind && !d.args.is_empty()).map(|d| (key(d), d)).collect();
-        let here: Vec<(String, &Directive)> = match (mode, own.is_empty()) {
-            (Mode::Merge, _) => around.iter().cloned().chain(own).collect(),
-            (Mode::On, true) => around.to_vec(),
-            (Mode::On, false) => {
-                for (_, d) in around.iter().filter(|(k, _)| !own.iter().any(|(o, _)| o == k)) {
-                    out.push((own[0].1.at.clone(), format!("\"{kind} {}\" of {} is dropped by the \"{kind}\"", d.args[0], d.at)));
-                }
-                own
-            }
-            (Mode::Off, _) => own,
-        };
-        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location" | "if")) {
-            walk(kind, d.block.as_deref().unwrap_or_default(), &here, mode, out);
-        }
-    }
-    let mut out = Vec::new();
-    for kind in ARRAYS { walk(kind, block, &[], Mode::On, &mut out) }
-    out
-}
-
-/// The regexes that always match a URI, as each one starts with "/".
-const CATCH_ALL: [&str; 13] = ["", ".", "/", "^", "^/", ".*", "^.*", ".*$", "^.*$", "(.*)", "^(.*)$", "^/.*", "^/(.*)"];
-
-/// Finds where nginx's order of picking a location surprises: a regex location that answers a
-/// URI under a prefix location without `^~` (the first regex that matches wins over the longest
-/// prefix), and a regex location that an earlier one always answers before it. Only the locations
-/// at a server's own level are compared, and a prefix with nested locations or `location /` is
-/// left out. Each warning on a prefix names a URI checked against the real regexes.
-fn location_order(block: &[Directive]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for server in block.iter().filter(|d| d.name == "server") {
-        let locations: Vec<(&Directive, Match, String)> = server.block.iter().flatten().filter(|d| d.name == "location")
-            .filter_map(|d| location(&d.args).ok().map(|(kind, path)| (d, kind, path))).collect();
-        let regexes: Vec<(&Directive, &regex::bytes::Regex, &String)> = locations.iter()
-            .filter_map(|(d, kind, path)| if let Match::Regex(re) = kind { Some((*d, re, path)) } else { None }).collect();
-        let name = |d: &Directive| d.args.join(" ");
-        for (i, (b, _, path)) in regexes.iter().enumerate() {
-            let caseless = b.args[0] == "~*";
-            let earlier = regexes[..i].iter().find(|(a, _, p)| CATCH_ALL.contains(&p.as_str()) || *p == *path && (a.args[0] == "~*" || !caseless));
-            if let Some((a, _, p)) = earlier {
-                let what = if CATCH_ALL.contains(&p.as_str()) { "every URI" } else { "every URI it matches" };
-                out.push((b.at.clone(), format!("location \"{}\" is never used: location \"{}\" of {} before it matches {what}", name(b), name(a), a.at)));
-            }
-        }
-        for (d, kind, path) in &locations {
-            if !matches!(kind, Match::Prefix) || path == "/" || d.block.iter().flatten().any(|d| d.name == "location") { continue }
-            let longest = |uri: &str| locations.iter().filter(|(_, k, p)| matches!(k, Match::Prefix | Match::NoRegex) && uri.starts_with(p.as_str())).map(|(_, _, p)| p.len()).max();
-            let exact = |uri: &str| locations.iter().any(|(_, k, p)| matches!(k, Match::Exact) && p == uri);
-            let found = regexes.iter().find_map(|(_, _, p)| {
-                let s = regex_sample(p);
-                [format!("{path}a{s}"), format!("{path}{s}"), s.clone(), path.clone()].into_iter().find(|u| {
-                    u.starts_with(path.as_str()) && !u.contains("//") && u.bytes().all(|c| c.is_ascii_graphic() && !b"?#%".contains(&c))
-                        && longest(u) == Some(path.len()) && !exact(u) && regexes.iter().any(|(_, re, _)| re.is_match(u.as_bytes()))
-                })
-            });
-            if let Some(uri) = found {
-                let (r, _, _) = regexes.iter().find(|(_, re, _)| re.is_match(uri.as_bytes())).unwrap();
-                out.push((d.at.clone(), format!("location \"{}\" of {} answers \"{uri}\" instead of location \"{path}\": nginx tries the regexes before a prefix without \"^~\"", name(r), r.at)));
-            }
-        }
-    }
-    out
-}
-
-/// A string that a regex is likely to match, taking the first branch of each alternation and
-/// each repeated item once. It is a guess: the caller checks it against the regex.
-fn regex_sample(p: &str) -> String {
-    let (mut out, mut chars, mut skip, mut depth) = (String::new(), p.chars().peekable(), 0usize, 0usize);
-    while let Some(c) = chars.next() {
-        if skip > 0 {
-            match c {
-                '\\' => { chars.next(); }
-                '(' => skip += 1,
-                ')' => { skip -= 1; if skip == 0 { depth -= 1 } }
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '^' | '$' | '*' | '+' | '?' => {}
-            '{' => { for c in chars.by_ref() { if c == '}' { break } } }
-            '(' => {
-                depth += 1;
-                if chars.peek() == Some(&'?') {
-                    chars.next();
-                    if let Some('<' | 'P' | '\'') = chars.next() { for c in chars.by_ref() { if c == '>' || c == '\'' { break } } }
-                }
-            }
-            ')' => depth = depth.saturating_sub(1),
-            '|' if depth > 0 => skip = 1,
-            '|' => break,
-            '.' => out.push('a'),
-            '[' => {
-                let mut first = None;
-                if chars.peek() == Some(&'^') { chars.next(); first = Some('a') }
-                let mut start = true;
-                while let Some(c) = chars.next() {
-                    if c == ']' && !start { break }
-                    start = false;
-                    let c = if c == '\\' { chars.next().unwrap_or('a') } else { c };
-                    first.get_or_insert(c);
-                }
-                out.push(first.unwrap_or('a'));
-            }
-            '\\' => match chars.next() {
-                Some('d') => out.push('0'),
-                Some('w') => out.push('a'),
-                Some('s' | 'b' | 'B' | 'A' | 'z' | 'Z') | None => {}
-                Some(c) => out.push(c),
-            },
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Finds each `if` in a location with `try_files` that can let the request go on in the `if`'s
-/// own configuration: nginx's try_files module has no merge, so when the `if` matches, the
-/// request is served without the location's `try_files`. An `if` with a `return`, or a `rewrite`
-/// that ends with `last`, `redirect` or `permanent` or redirects to a URL, is left alone.
-fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
-    fn leaves(d: &Directive) -> bool {
-        d.name == "return" || d.name == "rewrite" && d.args.len() >= 2
-            && (matches!(d.args.last().map(String::as_str), Some("last" | "redirect" | "permanent"))
-                || ["http://", "https://", "$scheme"].iter().any(|p| d.args[1].starts_with(p)))
-    }
-    fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
-        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
-            let inner = d.block.as_deref().unwrap_or_default();
-            let try_files = inner.iter().find(|d| d.name == "try_files").filter(|_| d.name == "location");
-            if let Some(t) = try_files {
-                for i in inner.iter().filter(|d| d.name == "if" && !d.block.iter().flatten().any(leaves)) {
-                    out.push((i.at.clone(), format!("\"try_files\" of {} is not run when the \"if\" matches", t.at)));
-                }
-            }
-            walk(inner, out);
-        }
-    }
-    let mut out = Vec::new();
-    walk(block, &mut out);
-    out
-}
-
-pub(crate) fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
-    if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
-    if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
-    let star = n.matches('*').count();
-    if !n.starts_with('~') && (star > 1 || star == 1 && !(n.len() > 1 && n.starts_with('.') || n.len() > 2 && (n.starts_with("*.") || n.ends_with(".*")))) { return Err(format!("invalid server name or wildcard \"{n}\"")); }
-    let lower = n.to_lowercase();
-    if let Some(re) = n.strip_prefix('~') {
-        let re = regex::Regex::new(&format!("(?i){}", pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
-        crate::vars::add_captures(re.capture_names().flatten());
-        return Ok(vec![ServerName::Regex(re)]);
-    }
-    Ok(match (lower.strip_prefix('*'), lower.strip_suffix('*'), lower.strip_prefix('.')) {
-        (Some(suffix), _, _) => vec![ServerName::Leading(suffix.to_string())],
-        (_, Some(prefix), _) => vec![ServerName::Trailing(prefix.to_string())],
-        (_, _, Some(name)) => vec![ServerName::Exact(name.to_string()), ServerName::Leading(lower.clone())],
-        _ => vec![ServerName::Exact(lower)],
-    })
-}
-
 fn capture_names(p: &str) -> Vec<&str> {
     let starts = p.match_indices("(?<").map(|(i, _)| i + 3).chain(p.match_indices("(?P<").map(|(i, _)| i + 4));
     let name = |i: usize| p[i..].split_once('>').map(|(n, _)| n).filter(|n| n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
@@ -5007,19 +4310,6 @@ pub(crate) fn pcre(p: &str) -> String {
     out + rest
 }
 
-/// KTLS changes nothing: twinx keeps TLS in user space.
-/// Like nginx, what is not an address or a network is a host name, resolved once when reading:
-/// so "1" is 0.0.0.1, as inet_aton() reads it.
-fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
-    if arg == "unix:" { return Ok(crate::geo::net(&crate::unix::PEER.ip().to_string()).into_iter().collect()) }
-    if let Some(net) = crate::geo::net(arg) { return Ok(vec![net]) }
-    let not_found = || format!("host not found in set_real_ip_from \"{arg}\"");
-    if arg.contains('/') { return Err(not_found()) }
-    let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(arg, 0)).map_err(|_| not_found())?;
-    let nets: Vec<_> = addrs.filter_map(|a| crate::geo::net(&a.ip().to_string())).collect();
-    if nets.is_empty() { Err(not_found()) } else { Ok(nets) }
-}
-
 /// What a list of "ssl_conf_command" or of an upstream "*_ssl_conf_command" sets.
 #[derive(Debug, Default)]
 struct Commanded {
@@ -5035,38 +4325,6 @@ pub(crate) fn flag(d: &Directive) -> Result<bool, String> {
     let (value, name) = (&d.args[0], &d.name);
     let found = [("on", true), ("off", false)].into_iter().find(|f| f.0 == value.to_ascii_lowercase()).map(|f| f.1);
     found.ok_or_else(|| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\""))
-}
-
-/// `at` is where it is, for the note when checking.
-fn set(args: &[String], at: &str) -> Result<Op, String> {
-    let name = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
-    if crate::vars::builtin(name) && !crate::vars::changeable(name) { return Err(format!("the duplicate \"{name}\" variable")); }
-    // nginx accepts these, but rereads them when it proxies instead of keeping what "set" gave them.
-    // Serving stops at it; checking notes it and reads on.
-    if matches!(name, "proxy_host" | "proxy_port") {
-        let what = format!("\"set\" of the \"${name}\" variable is not implemented by twinx");
-        if !crate::config::analyzing() { return Err(what); }
-        crate::config::note(at, what);
-    }
-    Ok(Op::Set(name.to_string(), Template::parse(&args[1])?))
-}
-
-fn condition(args: &[String]) -> Result<Condition, String> {
-    let invalid = format!("invalid condition \"{}\"", args[0]);
-    let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let last = words.len() - 1;
-    words[0] = words[0].strip_prefix('(').ok_or(invalid.clone())?;
-    words[last] = words[last].strip_suffix(')').ok_or(invalid.clone())?;
-    let (open, close) = (words[0].is_empty(), last > 0 && words[last].is_empty());
-    match words[usize::from(open)..words.len() - usize::from(close)] {
-        [var] if var.starts_with('$') => Ok(Condition::Var(Template::parse(var)?)),
-        [var, op @ ("=" | "!="), value] if var.starts_with('$') => Ok(Condition::Equal(Template::parse(var)?, Template::parse(value)?, op == "!=")),
-        [var, op @ ("~" | "~*" | "!~" | "!~*"), re] if var.starts_with('$') => {
-            let regex = regex::Regex::new(&format!("{}{}", if op.ends_with('*') { "(?i)" } else { "" }, pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
-            Ok(Condition::Match(Template::parse(var)?, regex, op.starts_with('!')))
-        }
-        [op @ ("-f" | "-d" | "-e" | "-x" | "!-f" | "!-d" | "!-e" | "!-x"), path] => Ok(Condition::File(Template::parse(path)?, op.chars().last().unwrap_or_default(), op.starts_with('!'))), _ => Err(invalid),
-    }
 }
 
 fn size_value(s: &str) -> Result<Template, String> {
@@ -5131,57 +4389,9 @@ fn inherited<T>(how: Inherit, around: Vec<T>, own: Option<Vec<T>>) -> Vec<T> {
     }
 }
 
-fn add_header(args: &[String], at: &str) -> Result<(String, Template, bool, Written), String> {
-    if let Some(a) = args.get(2).filter(|a| *a != "always") { return Err(format!("invalid parameter \"{a}\"")); }
-    let always = args.len() > 2;
-    Ok((args[0].clone(), Template::parse(&args[1])?, always, Written { value: args[1].clone(), at: at.to_string() }))
-}
-
-fn error_page(args: &[String]) -> Result<ErrorPage, String> {
-    let (url, rest) = args.split_last().unwrap();
-    let (status, codes) = match rest.split_last() {
-        Some((last, codes)) if last.starts_with('=') => {
-            let status = if last.len() == 1 { 0 } else { last[1..].parse::<u16>().map_err(|_| format!("invalid value \"{last}\""))? };
-            (Some(status), codes)
-        }
-        _ => (None, rest),
-    };
-    let codes = codes.iter().map(|c| c.parse::<u16>().ok().filter(|c| (300..=599).contains(c) && *c != 499).ok_or_else(|| format!("value \"{c}\" must be between 300 and 599")));
-    let codes = codes.collect::<Result<Vec<u16>, String>>()?;
-    Ok(ErrorPage { codes, status, url: Template::parse(url)? })
-}
-
-fn rewrite(args: &[String]) -> Result<Rewrite, String> {
-    if args[1].is_empty() { return Err("empty replacement".into()); }
-    let regex = regex::Regex::new(&args[0]).map_err(|e| format!("invalid regular expression \"{}\": {e}", args[0]))?;
-    let flag = args.get(2).map_or("", |f| f.as_str());
-    if !["", "last", "break", "redirect", "permanent"].contains(&flag) { return Err(format!("invalid parameter \"{flag}\"")); }
-    let (url, add_args) = args[1].strip_suffix('?').map_or((args[1].as_str(), true), |u| (u, false));
-    let redirect = ["http://", "https://", "$scheme"].iter().any(|p| url.starts_with(p)) || ["redirect", "permanent"].contains(&flag);
-    let flag = match flag { "last" => Flag::Last, "break" => Flag::Break, _ => Flag::Next };
-    Ok(Rewrite { regex, url: Template::parse(url)?, status: if args.get(2).is_some_and(|f| f == "permanent") { 301 } else { 302 }, add_args, redirect, flag, written: Written::default() })
-}
-
-fn ret(args: &[String]) -> Result<(u16, Template), String> {
-    let url = |p: &str| args[0].len() > p.len() && args[0].starts_with(p) || p == "$scheme" && args[0].starts_with(p);
-    if args.len() == 1 && ["http://", "https://", "$scheme"].into_iter().any(url) { return Ok((302, Template::parse(&args[0])?)); }
-    let code = args[0].parse::<u16>().ok().filter(|c| *c <= 999);
-    let code = code.ok_or_else(|| format!("invalid return code \"{}\"", args[0]))?;
-    Ok((code, Template::parse(args.get(1).map_or("", |t| t.as_str()))?))
-}
-
 /// A host name that reading for checking and explaining keeps as it is, instead of resolving it.
 fn unresolved(name: &str) -> Option<&str> {
     (crate::config::analyzing() && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
-}
-
-/// The client an allow or deny rule takes, in http and in stream: None for "all".
-fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
-    match arg {
-        "all" => Ok(None),
-        "unix:" => Ok(Some(crate::geo::unix())),
-        _ => crate::geo::net(arg).map(Some).ok_or_else(|| format!("invalid parameter \"{arg}\"")),
-    }
 }
 
 type Resolving = Option<(String, u16, Option<String>)>;
