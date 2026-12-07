@@ -227,6 +227,15 @@ impl Builder<'_> {
             "grpc_pass_header" => grpc_passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
             "fastcgi_buffering" => level.fastcgi_buffering = flag(d).map_err(at)?,
             "fastcgi_force_ranges" => level.fastcgi_force_ranges = flag(d).map_err(at)?,
+            "proxy_ignore_headers" | "fastcgi_ignore_headers" | "grpc_ignore_headers" | "scgi_ignore_headers" | "uwsgi_ignore_headers" => {
+                const VALUES: &[&str] = &["x-accel-redirect", "x-accel-expires", "x-accel-limit-rate", "x-accel-buffering", "x-accel-charset", "expires", "cache-control", "set-cookie", "vary"];
+                let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| (a, &v.at)));
+                *match d.name.as_str() { "proxy_ignore_headers" => &mut level.proxy_ignore_headers, "fastcgi_ignore_headers" => &mut level.fastcgi_ignore_headers, "scgi_ignore_headers" => &mut level.scgi_ignore_headers, "uwsgi_ignore_headers" => &mut level.uwsgi_ignore_headers, _ => &mut level.grpc_ignore_headers } = all.map(|(a, at)| Some(a.to_ascii_lowercase()).filter(|l| VALUES.contains(&l.as_str())).ok_or_else(|| format!("invalid value \"{a}\" in {at}"))).collect::<Result<_, _>>()?;
+            }
+            "fastcgi_send_lowat" | "proxy_send_lowat" => {
+                size(&d.args[0]).map_err(|_| invalid())?;
+                self.obsolete.push(format!("\"{}\" is not supported, ignored in {}", d.name, d.at));
+            }
             _ => return Ok(false),
         }
         Ok(true)
