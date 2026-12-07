@@ -1179,6 +1179,7 @@ pub struct Level {
     pub http2_max_concurrent_streams: usize,
     pub http3_stream_buffer_size: u64,
     pub quic_retry: bool,
+    pub quic_gso: bool,
     pub http3: bool,
     pub http3_hq: bool,
     pub http3_max_concurrent_streams: u64,
@@ -3440,8 +3441,7 @@ impl Builder<'_> {
                 "http3_hq" => level.http3_hq = flag(d).map_err(at)?,
                 "http3_max_concurrent_streams" => level.http3_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "quic_active_connection_id_limit" => level.quic_active_connection_id_limit = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                // Only checked: segmentation offload changes how datagrams are sent, not what a client gets.
-                "quic_gso" => { flag(d).map_err(at)?; }
+                "quic_gso" => level.quic_gso = flag(d).map_err(at)?,
                 "quic_host_key" => {
                     let path = self.path(&d.args[0]);
                     let key = std::fs::read(&path).map_err(|e| at(crate::spool::failed("open()", &path, &e)))?;
@@ -8810,11 +8810,15 @@ mod tests {
         assert_eq!(options(&c.servers[0].level), (false, true, 10, 5));
         assert_eq!(options(&c.servers[1].level), (true, false, 1, 3));
         assert_eq!(options(&build_text("http { server { } }").unwrap().servers[0].level), (true, false, 128, 2));
+        let gso = build_text("http { quic_gso on; server { } server { quic_gso off; } }").unwrap();
+        assert_eq!((gso.servers[0].level.quic_gso, gso.servers[1].level.quic_gso), (true, false));
+        assert!(!build_text("http { server { } }").unwrap().servers[0].level.quic_gso);
         for (conf, err) in [
             ("http3 yes;", "invalid value \"yes\" in \"http3\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("http3_max_concurrent_streams x;", "invalid number in t.conf:1"),
             ("quic_active_connection_id_limit x;", "invalid number in t.conf:1"),
             ("quic_gso on; quic_gso on;", "\"quic_gso\" directive is duplicate in t.conf:1"),
+            ("quic_gso yes;", "invalid value \"yes\" in \"quic_gso\" directive, it must be \"on\" or \"off\" in t.conf:1"),
             ("server { location / { http3_hq on; } }", "\"http3_hq\" directive is not allowed here in t.conf:1"),
         ] {
             assert_eq!(build_text(&format!("http {{ {conf} }}")).unwrap_err(), err, "{conf}");
