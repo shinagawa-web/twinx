@@ -1420,6 +1420,8 @@ pub struct Config {
     pub mail: Vec<Arc<crate::mail::Server>>,
     pub stream: Vec<Arc<crate::stream_proxy::Server>>,
     pub upstreams: Vec<Arc<Upstream>>,
+    /// The zones of proxy_cache_path and its kin, which the cache manager looks after.
+    pub caches: Vec<Arc<crate::cache::Zone>>,
 }
 
 #[derive(Debug)]
@@ -1543,7 +1545,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), stream_resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
@@ -1635,6 +1637,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block)?;
                 config.upstreams = b.upstreams.values().cloned().collect();
+                config.caches = b.zones.values().cloned().collect();
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
@@ -2951,12 +2954,12 @@ impl Builder<'_> {
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
         for d in block.iter().filter(|d| ["proxy_cache_path", "fastcgi_cache_path", "scgi_cache_path", "uwsgi_cache_path"].contains(&d.name.as_str())) {
             self.check(d, HTTP)?;
-            let ((name, size), levels, inactive, limits) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
+            let ((name, size), levels, inactive, limits, manager) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
             if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {at} in {at}", path.display(), at = d.at)); }
             cache_paths.push((path.clone(), d.at.clone()));
-            let zone = crate::cache::Zone::at(path, &levels, (&name, size), inactive, limits)?;
+            let zone = crate::cache::Zone::at(path, &levels, (&name, size), inactive, limits, manager)?;
             self.zones.insert(name, Arc::new(zone));
         }
         // Named captures of server names are variables everywhere, so they are known first.
@@ -5216,8 +5219,10 @@ fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy
     Ok(())
 }
 
-fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>, i64, (u64, u64)), String> {
-    let (mut zone, mut levels, mut inactive, mut limits) = (None, Vec::new(), 600, (u64::MAX, 0));
+type CachePath = ((String, u64), Vec<usize>, i64, (u64, u64), crate::cache::Manager);
+
+fn cache_path(args: &[String]) -> Result<CachePath, String> {
+    let (mut zone, mut levels, mut inactive, mut limits, mut manager) = (None, Vec::new(), 600, (u64::MAX, 0), crate::cache::Manager::default());
     for a in args {
         let Some((name, value)) = a.split_once('=') else { return Err(format!("invalid parameter \"{a}\"")) };
         let ok = match name {
@@ -5237,12 +5242,15 @@ fn cache_path(args: &[String]) -> Result<((String, u64), Vec<usize>, i64, (u64, 
             "inactive" => crate::expires::parse_time(value).map(|t| inactive = t).is_some(),
             "max_size" => offset(value).map(|n| limits.0 = n).is_ok(),
             "min_free" => offset(value).map(|n| limits.1 = n).is_ok(),
-            _ if ["loader_files", "loader_sleep", "loader_threshold", "manager_files", "manager_sleep", "manager_threshold"].contains(&name) => if name.ends_with("files") { atoi(value) } else { millis(value).is_ok() },
+            "manager_files" => atoi(value) && value.parse().map(|n| manager.files = n).is_ok(),
+            "manager_sleep" => millis(value).map(|t| manager.sleep = t).is_ok(),
+            "manager_threshold" => millis(value).map(|t| manager.threshold = t).is_ok(),
+            _ if ["loader_files", "loader_sleep", "loader_threshold"].contains(&name) => if name.ends_with("files") { atoi(value) } else { millis(value).is_ok() },
             _ => return Err(format!("invalid parameter \"{a}\"")),
         };
         if !ok { return Err(format!("invalid {name} value \"{a}\"")); }
     }
-    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits))
+    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits, manager))
 }
 
 fn temp_levels(args: &[String]) -> Option<Vec<usize>> {

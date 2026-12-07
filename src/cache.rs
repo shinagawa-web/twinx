@@ -104,13 +104,30 @@ pub fn variant(names: &[String], request: &[(String, String)]) -> String {
     }).collect()
 }
 
+/// What nginx's cache manager reads from the manager_files=, manager_sleep= and
+/// manager_threshold= parameters of proxy_cache_path: at most how many entries one run removes,
+/// how long it sleeps after a run so cut short, and at most how long one run lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Manager {
+    pub files: u64,
+    pub sleep: Duration,
+    pub threshold: Duration,
+}
+
+impl Default for Manager {
+    fn default() -> Manager {
+        Manager { files: 100, sleep: Duration::from_millis(50), threshold: Duration::from_millis(200) }
+    }
+}
+
 #[derive(Debug)]
 pub struct Zone {
     dir: Option<std::path::PathBuf>,
     levels: Vec<usize>,
     inactive: i64,
-    /// max_size= and min_free=, in bytes: past them the least recently used entries are removed.
+    /// max_size= and min_free=, in bytes: past them the manager removes the least recently used entries.
     limits: (u64, u64),
+    manager: Manager,
     entries: Mutex<HashMap<String, Entry>>,
     keys: Keys,
 }
@@ -126,20 +143,64 @@ struct Slot {
     accessed: i64,
     /// What the entry's file takes on disk, in blocks of the file system.
     blocks: u64,
+    /// The slots used just after and just before this one, as indexes plus one; 0 is none.
+    newer: usize,
+    older: usize,
+}
+
+impl Slot {
+    /// Whether a request is using the entry, which nginx's cache manager then leaves.
+    fn busy(&self) -> bool {
+        self.held || self.refreshing
+    }
+}
+
+/// What the zone keeps besides its entries, as nginx's ngx_http_file_cache_sh_t does.
+#[derive(Clone, Copy, Default)]
+struct Head {
+    count: usize,
+    /// Set when the zone was last full, to seven eighths of the entries it held: the manager
+    /// removes entries until fewer are left. 0 until then.
+    watermark: usize,
+    /// The blocks of all entries' files.
+    size: u64,
+    /// The most and the least recently used slots, as indexes plus one; 0 is none.
+    newest: usize,
+    oldest: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Keys {
     lock: &'static AtomicBool,
+    head: *mut Head,
     slots: *mut Slot,
     n: usize,
+    /// How many entries fit in the zone.
+    capacity: usize,
 }
 
-// SAFETY: the slots are only touched while the lock is held.
+// SAFETY: the head and the slots are only touched while the lock is held.
 unsafe impl Send for Keys {}
 unsafe impl Sync for Keys {}
 
 static TABLES: Mutex<Vec<(String, Keys)>> = Mutex::new(Vec::new());
+
+/// How many entries nginx keeps in a keys zone of size bytes: the pages its slab allocator makes
+/// of the zone (ngx_slab_init: a 200-byte pool, then for each size class below a page a slot and
+/// its statistics, then a descriptor for each page), less one page for the zone's name in log
+/// lines, at 128 bytes an entry, less one for the zone's header (ngx_http_file_cache_init).
+fn capacity(size: u64, page: u64) -> usize {
+    let pool = 200 + u64::from(page.trailing_zeros()).saturating_sub(3) * (24 + 32);
+    let pages = size.saturating_sub(pool) / (page + 24);
+    let start = (pool + pages * 24).next_multiple_of(page);
+    let pages = pages.min(size.saturating_sub(start) / page);
+    usize::try_from((pages.saturating_sub(1) * (page / 128)).saturating_sub(1)).unwrap_or(usize::MAX).max(1)
+}
+
+fn digest(key: &str) -> [u8; 16] {
+    use md5::Digest;
+    md5::Md5::digest(key.as_bytes()).into()
+}
 
 impl Keys {
     /// Made while the master reads the configuration, so that the workers it forks next share it.
@@ -152,37 +213,80 @@ impl Keys {
     }
 
     fn new(size: u64) -> Result<Keys, String> {
-        let n = usize::try_from(size.saturating_mul(8000) >> 20).unwrap_or(usize::MAX).max(1);
-        Ok(Keys { lock: crate::shm::shared(AtomicBool::new(false))?, slots: crate::shm::zeroed(n.saturating_mul(size_of::<Slot>()))?.cast(), n })
+        let capacity = capacity(size, crate::conf::page_size());
+        // Twice the slots that may be taken, so that a key finds a free one near its own place.
+        let n = capacity.saturating_mul(2);
+        let memory = crate::shm::zeroed(size_of::<Head>().saturating_add(n.saturating_mul(size_of::<Slot>())))?;
+        // SAFETY: the mapping holds the head and then the slots; both are 8-byte aligned.
+        let slots = unsafe { memory.cast::<u8>().add(size_of::<Head>()) }.cast();
+        Ok(Keys { lock: crate::shm::shared(AtomicBool::new(false))?, head: memory.cast(), slots, n, capacity })
     }
 
-    fn lock(self) -> &'static mut [Slot] {
+    fn locked<R>(self, f: impl FnOnce(&mut Table) -> R) -> R {
         while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
-        // SAFETY: zeroed memory is a table of free slots, and the lock gives this thread the only access to it.
-        unsafe { std::slice::from_raw_parts_mut(self.slots, self.n) }
-    }
-
-    /// If past says the cache's total blocks are too many, forgets the least recently used
-    /// entry other than keep's and gives its name and blocks.
-    fn oldest(self, keep: &[u8; 16], past: impl FnOnce(u64) -> bool) -> Option<([u8; 16], u64)> {
-        let slots = self.lock();
-        let total = slots.iter().map(|s| s.blocks).sum();
-        let victim = if past(total) { slots.iter_mut().filter(|s| s.blocks > 0 && s.md5 != *keep).min_by_key(|s| s.accessed) } else { None };
-        let r = victim.map(|s| (s.md5, std::mem::take(&mut s.blocks)));
+        // SAFETY: zeroed memory is an empty table, and the lock gives this thread the only access to it.
+        let mut table = unsafe { Table { head: &mut *self.head, slots: std::slice::from_raw_parts_mut(self.slots, self.n), capacity: self.capacity } };
+        let r = f(&mut table);
         self.lock.store(false, Ordering::Release);
         r
     }
 
-    fn with<R>(self, key: &str, f: impl FnOnce(&mut Slot) -> R) -> R {
-        use md5::Digest;
-        let md5: [u8; 16] = md5::Md5::digest(key.as_bytes()).into();
-        let home = (u64::from_le_bytes(md5[..8].try_into().unwrap()) % self.n as u64) as usize;
-        let slots = self.lock();
-        let at = (0..self.n.min(64)).map(|i| (home + i) % self.n).find(|&i| !slots[i].taken || slots[i].md5 == md5).unwrap_or(home);
-        if !slots[at].taken || slots[at].md5 != md5 { slots[at] = Slot { taken: true, md5, ..Slot::default() } }
-        let r = f(&mut slots[at]);
-        self.lock.store(false, Ordering::Release);
-        r
+    /// Runs f on the key's slot, if the key has one.
+    fn existing(self, key: &str, f: impl FnOnce(&mut Slot)) {
+        let md5 = digest(key);
+        self.locked(|t| if let Some(i) = t.find(&md5) { f(&mut t.slots[i]) });
+    }
+}
+
+struct Table<'a> {
+    head: &'a mut Head,
+    slots: &'a mut [Slot],
+    capacity: usize,
+}
+
+impl Table<'_> {
+    /// The slots a key may take: from its own place on, at most 64.
+    fn window(&self, md5: &[u8; 16]) -> impl Iterator<Item = usize> + use<> {
+        let (n, home) = (self.slots.len(), u64::from_le_bytes(md5[..8].try_into().unwrap()) as usize);
+        (0..n.min(64)).map(move |i| (home % n + i) % n)
+    }
+
+    fn find(&self, md5: &[u8; 16]) -> Option<usize> {
+        self.window(md5).find(|&i| self.slots[i].taken && self.slots[i].md5 == *md5)
+    }
+
+    fn unlink(&mut self, i: usize) {
+        let Slot { newer, older, .. } = self.slots[i];
+        if newer == 0 { self.head.newest = older } else { self.slots[newer - 1].older = older }
+        if older == 0 { self.head.oldest = newer } else { self.slots[older - 1].newer = newer }
+        (self.slots[i].newer, self.slots[i].older) = (0, 0);
+    }
+
+    /// Makes the taken slot the most recently used.
+    fn push(&mut self, i: usize) {
+        self.unlink(i);
+        self.link(i);
+    }
+
+    /// Puts a slot that is not in the order of use first in it.
+    fn link(&mut self, i: usize) {
+        let newest = self.head.newest;
+        self.slots[i].older = newest;
+        if newest == 0 { self.head.oldest = i + 1 } else { self.slots[newest - 1].newer = i + 1 }
+        self.head.newest = i + 1;
+    }
+
+    /// Frees the slot, and gives the name of the entry it held.
+    fn forget(&mut self, i: usize) -> [u8; 16] {
+        self.unlink(i);
+        self.head.count = self.head.count.saturating_sub(1);
+        self.head.size = self.head.size.saturating_sub(self.slots[i].blocks);
+        std::mem::take(&mut self.slots[i]).md5
+    }
+
+    fn set_blocks(&mut self, i: usize, blocks: u64) {
+        self.head.size = self.head.size.saturating_sub(self.slots[i].blocks).saturating_add(blocks);
+        self.slots[i].blocks = blocks;
     }
 }
 
@@ -191,7 +295,7 @@ pub struct Held(Keys, String);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.with(&self.1, |s| s.held = false);
+        self.0.existing(&self.1, |s| s.held = false);
     }
 }
 
@@ -212,8 +316,91 @@ impl Refresh<'_> {
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Zone {
-    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64)) -> Result<Zone, String> {
-        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, entries: Mutex::default() })
+    pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64), manager: Manager) -> Result<Zone, String> {
+        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, entries: Mutex::default() })
+    }
+
+    /// Runs f on the key's slot, made if the key has none. A zone that is full first loses its
+    /// least recently used entry, and sets the watermark the cache manager removes entries
+    /// down to, as nginx does when it cannot allocate a node (ngx_http_file_cache_exists).
+    fn with<R>(&self, key: &str, f: impl FnOnce(&mut Table, usize) -> R) -> R {
+        let md5 = digest(key);
+        self.keys.locked(|t| {
+            let i = match t.find(&md5) {
+                Some(i) => i,
+                None => {
+                    if t.head.count >= t.capacity {
+                        t.head.watermark = t.head.count - t.head.count / 8;
+                        self.forced(t);
+                    }
+                    let free = t.window(&md5).find(|&i| !t.slots[i].taken);
+                    // With no free slot near the key's place, the key takes over its first one.
+                    let i = free.unwrap_or_else(|| { let home = t.window(&md5).next().unwrap_or(0); self.remove(t, home); home });
+                    t.slots[i] = Slot { taken: true, md5, accessed: crate::clock::seconds(), ..Slot::default() };
+                    t.head.count += 1;
+                    t.link(i);
+                    i
+                }
+            };
+            f(t, i)
+        })
+    }
+
+    /// Frees the slot and removes its entry's file.
+    fn remove(&self, t: &mut Table, i: usize) {
+        let md5 = t.forget(i);
+        if let Some(dir) = &self.dir { let _ = std::fs::remove_file(self.named(dir, &md5)); }
+    }
+
+    /// Removes the least recently used entry that no request is using, as nginx's
+    /// ngx_http_file_cache_forced_expire does. Gives the seconds the manager waits after:
+    /// 0 when an entry was removed, 1 when the 20 least recently used are all in use, 10 when
+    /// the zone is empty.
+    fn forced(&self, t: &mut Table) -> u64 {
+        let (mut at, mut tries) = (t.head.oldest, 0);
+        while let Some(i) = at.checked_sub(1) {
+            if !t.slots[i].busy() { self.remove(t, i); return 0 }
+            tries += 1;
+            if tries == 20 { return 1 }
+            at = t.slots[i].newer;
+        }
+        10
+    }
+
+    /// One run of nginx's cache manager on the zone (ngx_http_file_cache_manager): it removes
+    /// the entries not used for inactive, then the least recently used ones while the cache is
+    /// past max_size or min_free, or the zone holds as many entries as its watermark. A run
+    /// removes at most manager_files entries and lasts at most about manager_threshold; then
+    /// the manager sleeps for manager_sleep. Gives how long until the next run.
+    pub fn manage(&self) -> Duration {
+        let (start, mut files) = (Instant::now(), 0);
+        let mut paced = || { files += 1; files >= self.manager.files || start.elapsed() >= self.manager.threshold };
+        let now = crate::clock::seconds();
+        let wait = loop {
+            let wait = self.keys.locked(|t| {
+                let Some(i) = t.head.oldest.checked_sub(1) else { return Some(10) };
+                let left = t.slots[i].accessed.saturating_add(self.inactive).saturating_sub(now);
+                if left > 0 { return Some(left.min(10) as u64) }
+                // An entry still in use counts as used now.
+                if t.slots[i].busy() { t.slots[i].accessed = now; t.push(i) } else { self.remove(t, i) }
+                None
+            });
+            if let Some(wait) = wait { break wait }
+            if paced() { break 0 }
+        };
+        if wait == 0 { return self.manager.sleep }
+        let bsize = self.dir.as_deref().and_then(fs).map_or(512, |f| f.0);
+        loop {
+            let (size, count, watermark) = self.keys.locked(|t| (t.head.size, t.head.count, t.head.watermark));
+            if size < self.limits.0 / bsize && (watermark == 0 || count < watermark) {
+                let free = self.dir.as_deref().and_then(fs).map(|f| f.1);
+                if self.limits.1 == 0 || free.is_none_or(|free| free > self.limits.1) { break }
+            }
+            let wait = self.keys.locked(|t| self.forced(t));
+            if wait > 0 { return Duration::from_secs(wait) }
+            if paced() { return self.manager.sleep }
+        }
+        Duration::from_secs(wait)
     }
 
     /// Notes a use of the key, and whether it was used within inactive before: as nginx's
@@ -221,12 +408,11 @@ impl Zone {
     fn touched(&self, key: &str) -> bool {
         let now = crate::clock::seconds();
         // A key not seen yet, such as one read from the cache directory at start, counts as used now.
-        self.keys.with(key, |s| { let before = std::mem::replace(&mut s.accessed, now); before == 0 || now - before <= self.inactive })
+        self.with(key, |t, i| { t.push(i); let before = std::mem::replace(&mut t.slots[i].accessed, now); before == 0 || now - before <= self.inactive })
     }
 
     fn file(&self, dir: &std::path::Path, key: &str) -> std::path::PathBuf {
-        use md5::Digest;
-        self.named(dir, &md5::Md5::digest(key.as_bytes()).into())
+        self.named(dir, &digest(key))
     }
 
     fn named(&self, dir: &std::path::Path, md5: &[u8; 16]) -> std::path::PathBuf {
@@ -239,7 +425,7 @@ impl Zone {
     fn kept<'a>(&self, entries: &'a mut HashMap<String, Entry>, key: &str) -> Option<&'a Entry> {
         if !self.touched(key) {
             entries.remove(key);
-            self.keys.with(key, |s| s.blocks = 0);
+            self.with(key, |t, i| t.set_blocks(i, 0));
             if let Some(dir) = &self.dir { let _ = std::fs::remove_file(self.file(dir, key)); }
             return None;
         }
@@ -277,15 +463,15 @@ impl Zone {
     }
 
     pub fn refresh(&self, key: &str) -> Option<Refresh<'_>> {
-        self.keys.with(key, |s| !std::mem::replace(&mut s.refreshing, true)).then(|| Refresh(self, key.to_string()))
+        self.with(key, |t, i| !std::mem::replace(&mut t.slots[i].refreshing, true)).then(|| Refresh(self, key.to_string()))
     }
 
     pub fn release(&self, key: &str) {
-        self.keys.with(key, |s| s.refreshing = false);
+        self.keys.existing(key, |s| s.refreshing = false);
     }
 
     pub fn used(&self, key: &str) -> u64 {
-        self.keys.with(key, |s| { s.uses += 1; s.uses })
+        self.with(key, |t, i| { t.slots[i].uses += 1; t.slots[i].uses })
     }
 
     pub fn renew(&self, key: &str, (until, updating): (i64, i64), vary: Option<(Vec<String>, &[(String, String)])>) {
@@ -303,33 +489,28 @@ impl Zone {
         self.save(key, &e);
         self.touched(key);
         self.entries.lock().unwrap().insert(key.to_string(), e);
-        self.trim(key);
+        self.record(key);
     }
 
-    /// Notes what the key's file takes, and, as nginx's cache manager does, removes the
-    /// least recently used entries while the cache is past max_size or the file system
-    /// has less than min_free left. The entry just stored stays.
-    fn trim(&self, key: &str) {
-        let Some(dir) = self.dir.as_ref().filter(|_| self.limits != (u64::MAX, 0)) else { return };
-        let Some((bsize, free)) = fs(dir) else { return };
+    /// Notes what the key's file takes on disk, in blocks of the file system, which the cache
+    /// manager holds against max_size.
+    fn record(&self, key: &str) {
+        let Some(dir) = &self.dir else { return };
+        let Some((bsize, _)) = fs(dir) else { return };
         let blocks = std::fs::metadata(self.file(dir, key)).map_or(0, |m| {
             let on_disk = m.blocks() * 512;
             let size = if on_disk > m.len() && on_disk < m.len() + 8 * m.blksize() { on_disk } else { m.len() };
             size.div_ceil(bsize)
         });
-        let md5 = self.keys.with(key, |s| { s.blocks = blocks; s.md5 });
-        let (max, mut free) = (self.limits.0 / bsize, free);
-        while let Some(victim) = self.keys.oldest(&md5, |total| total >= max || free < self.limits.1) {
-            let _ = std::fs::remove_file(self.named(dir, &victim.0));
-            free = free.saturating_add(victim.1 * bsize);
-        }
+        self.with(key, |t, i| t.set_blocks(i, blocks));
     }
 
     pub async fn lock(&self, key: &str, wait: Duration, age: Duration) -> Option<Option<Held>> {
         let (deadline, age) = (Instant::now() + wait, i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
         loop {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-            let (took, since) = self.keys.with(key, |s| {
+            let (took, since) = self.with(key, |t, i| {
+                let s = &mut t.slots[i];
                 let took = if !s.held { s.held = true; Some(true) } else { (s.since.saturating_add(age) <= now).then_some(false) };
                 if took.is_some() { s.since = now }
                 (took, s.since)
@@ -401,7 +582,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
         }
     }
 
@@ -548,14 +729,14 @@ mod tests {
     fn kept_in_files() {
         let dir = std::env::temp_dir().join(format!("twinx-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0)).unwrap();
+        let z = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), Manager::default()).unwrap();
         let valid = (crate::clock::seconds() + 60, 5, 7);
         let headers = h(&[("ETag", "\"x\""), ("Vary", "Foo")]);
         z.put(("k", "k"), (200, Some("text/plain".into()), headers.clone(), b"body".to_vec()), (None, None, Vec::new()), valid, (vec!["foo".into()], &h(&[("Foo", "1")])));
         z.put(("n", "n"), (404, None, Vec::new(), Vec::new()), (Some(3), Some("404 Gone".into()), h(&[("X-A", "a"), ("X-A", "b")])), valid, (Vec::new(), &[]));
         z.renew("n", (valid.0 + 1, 0), None);
         std::fs::write(dir.join("junk"), b"x").unwrap();
-        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0)).unwrap();
+        let again = Zone::at(dir.clone(), &[1, 2], ("t", 1 << 20), 600, (u64::MAX, 0), Manager::default()).unwrap();
         let e = again.get("k").unwrap();
         assert_eq!((e.status, e.ctype.as_deref(), e.headers.clone(), (*e.body).clone(), e.updating, e.error), (200, Some("text/plain"), headers, b"body".to_vec(), 5, 7));
         assert_eq!(again.resolve("k", &h(&[("Foo", "2")])), "k\nfoo:2\n");
@@ -618,10 +799,77 @@ mod tests {
         let z = Zone::default();
         let now = crate::clock::seconds();
         z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now + 3600, 0, 0), (Vec::new(), &[]));
-        z.keys.with("k", |s| s.accessed -= 600);
+        z.with("k", |t, i| t.slots[i].accessed -= 600);
         assert!(z.get("k").is_some());
-        z.keys.with("k", |s| s.accessed -= 601);
+        z.with("k", |t, i| t.slots[i].accessed -= 601);
         assert!(z.get("k").is_none());
         assert!(z.stale("k").is_none());
+    }
+    #[test]
+    fn capacity_as_nginx_slabs() {
+        assert_eq!(capacity(16 << 10, 4096), 63);
+        assert_eq!(capacity(1 << 20, 4096), 8095);
+        assert_eq!(capacity(8 << 10, 4096), 1);
+    }
+
+    fn zone(name: &str, size: u64, limits: (u64, u64), manager: Manager) -> (Zone, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("twinx-cache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Zone::at(dir.clone(), &[], (name, size), 600, limits, manager).unwrap(), dir)
+    }
+
+    fn store(z: &Zone, key: &str) {
+        let until = crate::clock::seconds() + 60;
+        z.put((key, key), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (until, 0, 0), (Vec::new(), &[]));
+    }
+
+    fn files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |d| d.count())
+    }
+
+    #[test]
+    fn full_zone_loses_least_recently_used() {
+        let (z, dir) = zone("full", 16 << 10, (u64::MAX, 0), Manager::default());
+        (0..63).for_each(|n| store(&z, &n.to_string()));
+        assert!(z.get("0").is_some());
+        store(&z, "63");
+        assert_eq!(files(&dir), 63);
+        assert!(z.file(&dir, "0").exists() && !z.file(&dir, "1").exists());
+        (64..100).for_each(|n| store(&z, &n.to_string()));
+        assert_eq!(files(&dir), 63);
+        // The manager then removes entries until fewer than seven eighths are left.
+        assert_eq!(z.manage(), Duration::from_secs(10));
+        assert_eq!(files(&dir), 55);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manager_paced() {
+        let manager = Manager { files: 2, sleep: Duration::from_secs(5), threshold: Duration::from_secs(10) };
+        let (z, dir) = zone("paced", 1 << 20, (0, 0), manager);
+        assert_eq!(z.manage(), Duration::from_secs(10));
+        ["a", "b", "c", "d", "e"].iter().for_each(|k| store(&z, k));
+        assert!(z.get("a").is_some());
+        assert_eq!(z.manage(), Duration::from_secs(5));
+        assert_eq!(files(&dir), 3);
+        assert!(!z.file(&dir, "b").exists() && !z.file(&dir, "c").exists() && z.file(&dir, "a").exists());
+        let held = z.refresh("d").unwrap();
+        assert_eq!(z.manage(), Duration::from_secs(5));
+        assert_eq!(files(&dir), 1);
+        assert!(z.file(&dir, "d").exists());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manager_removes_inactive() {
+        let (z, dir) = zone("inactive", 1 << 20, (u64::MAX, 0), Manager::default());
+        store(&z, "old");
+        store(&z, "new");
+        z.with("old", |t, i| t.slots[i].accessed -= 600);
+        z.with("new", |t, i| t.slots[i].accessed -= 595);
+        assert_eq!(z.manage(), Duration::from_secs(5));
+        assert_eq!(files(&dir), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
