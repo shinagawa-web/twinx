@@ -52,3 +52,24 @@ pub(super) fn condition(args: &[String]) -> Result<Condition, String> {
         [op @ ("-f" | "-d" | "-e" | "-x" | "!-f" | "!-d" | "!-e" | "!-x"), path] => Ok(Condition::File(Template::parse(path)?, op.chars().last().unwrap_or_default(), op.starts_with('!'))), _ => Err(invalid),
     }
 }
+
+impl Builder<'_> {
+    pub(super) fn rewrite_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut Level, p: &mut Pending<'d>) -> Result<bool, String> {
+        let Pending { ifs, .. } = p;
+        let at = |e: String| format!("{e} in {}", d.at);
+        match d.name.as_str() {
+            "return" => level.script.push(ret(&d.args).map(|(code, text)| Op::Return(code, text, d.at.clone())).map_err(at)?),
+            "rewrite" => level.script.push(rewrite(&d.args).map(|rw| Op::Rewrite(Rewrite { written: Written { value: d.args.join(" "), at: d.at.clone() }, ..rw })).map_err(at)?),
+            "break" => level.script.push(Op::Break),
+            "set" => level.script.push(set(&d.args, &d.at).map_err(at)?),
+            "if" => {
+                ifs.push((level.script.len(), d));
+                level.script.push(condition(&d.args).map(|c| Op::If(c, Vec::new(), Arc::default(), Written { value: d.args.join(" "), at: d.at.clone() })).map_err(at)?);
+            }
+            "rewrite_log" => level.rewrite_log = flag(d).map_err(at)?,
+            "uninitialized_variable_warn" => level.uninitialized_variable_warn = flag(d).map_err(at)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}

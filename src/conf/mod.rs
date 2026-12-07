@@ -38,9 +38,10 @@ use main::{cpu_affinity, default_user, load_module, thread_pools, user};
 #[cfg(test)]
 use main::account;
 mod location;
-use location::{error_page, location, nested, same_locations};
+use location::{location, nested, same_locations};
 pub(crate) use location::server_name;
-use location::try_files;
+#[cfg(test)]
+use location::{error_page, try_files};
 mod hash;
 use hash::{block_server_names, hash_init, hash_numbers, level_hashes, map_hashes, server_names_hash, variables_hash, wildcard_init};
 #[cfg(test)]
@@ -50,7 +51,8 @@ use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_fi
 #[cfg(test)]
 use analysis::regex_sample;
 mod rewrite;
-use rewrite::{condition, ret, rewrite, set};
+#[cfg(test)]
+use rewrite::{condition, rewrite};
 mod access;
 use access::{access_net, real_ip_from};
 mod http;
@@ -1999,7 +2001,7 @@ fn nginx_named(name: &str) -> impl Iterator<Item = &'static crate::nginx_directi
 /// What an http level collects across its directives before it sets the fields of `Level`:
 /// the area methods of `Builder` (`ssl_directive`, `proxy_directive`, ...) add to it.
 #[derive(Default)]
-struct Pending {
+struct Pending<'d> {
     certs: [Option<Vec<PathBuf>>; 2],
     commands: Option<Vec<(String, String)>>,
     ticket_keys: Option<Vec<PathBuf>>,
@@ -2025,6 +2027,17 @@ struct Pending {
     own_proxy: bool,
     own_tls: [bool; 3],
     own_commands: [bool; 3],
+    logs: Option<Vec<Arc<AccessLog>>>,
+    errors: Option<Vec<(Arc<crate::log::Log>, usize)>>,
+    pages: Option<Vec<ErrorPage>>,
+    types: Option<HashMap<String, String>>,
+    ifs: Vec<(usize, &'d Directive)>,
+    auth_sets: Option<Vec<Op>>,
+    limits: Option<Vec<crate::limit::Limit>>,
+    conns: Option<Vec<crate::limit::ConnLimit>>,
+    real_from: Option<Vec<crate::geo::Net>>,
+    access: Option<Vec<(Option<crate::geo::Net>, bool)>>,
+    secure_link: [Option<&'d Directive>; 3],
 }
 
 impl Builder<'_> {
@@ -3184,22 +3197,12 @@ impl Builder<'_> {
 
     fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
         if crate::config::analyzing() { level.take_skipped(block) }
-        let mut logs: Option<Vec<Arc<AccessLog>>> = None;
-        let mut errors: Option<Vec<(Arc<crate::log::Log>, usize)>> = None;
         let (mut headers, mut trailers): (Option<Vec<(String, Template, bool, Written)>>, Option<Vec<_>>) = (None, None);
-        let mut pages: Option<Vec<ErrorPage>> = None;
         let mut mirrors: Option<Vec<String>> = None;
         let mut browser: Option<crate::browser::Browser> = None;
-        let mut auth_sets: Option<Vec<Op>> = None;
         let mut subs: Option<Vec<(Template, Template)>> = None;
         let mut disables: Option<Vec<regex::Regex>> = None;
-        let mut limits: Option<Vec<crate::limit::Limit>> = None;
-        let mut conns: Option<Vec<crate::limit::ConnLimit>> = None;
-        let mut real_from: Option<Vec<crate::geo::Net>> = None;
-        let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
-        let mut types: Option<HashMap<String, String>> = None;
-        let (mut ifs, mut limit) = (Vec::new(), None);
-        let mut secure_link: [Option<&Directive>; 3] = [None; 3];
+        let mut limit = None;
         let mut p = Pending::default();
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
@@ -3211,47 +3214,17 @@ impl Builder<'_> {
             }
             let at = |e: String| format!("{e} in {}", d.at);
             let invalid = || at(format!("\"{}\" directive invalid value", d.name));
-            if self.ssl_directive(block, i, d, ctx, level, &mut p)? || self.proxy_directive(block, i, d, ctx, level, &mut p)? || self.backends_directive(block, i, d, ctx, level, &mut p)? || self.cache_directive(block, i, d, ctx, level, &mut p)? { continue; }
+            if self.ssl_directive(block, i, d, ctx, level, &mut p)? || self.proxy_directive(block, i, d, ctx, level, &mut p)? || self.backends_directive(block, i, d, ctx, level, &mut p)? || self.cache_directive(block, i, d, ctx, level, &mut p)? || self.rewrite_directive(block, i, d, ctx, level, &mut p)? || self.location_directive(block, i, d, ctx, level, &mut p)? || self.access_directive(block, i, d, ctx, level, &mut p)? || self.log_directive(block, i, d, ctx, level, &mut p)? { continue; }
             match d.name.as_str() {
-                "return" => level.script.push(ret(&d.args).map(|(code, text)| Op::Return(code, text, d.at.clone())).map_err(at)?),
-                "rewrite" => level.script.push(rewrite(&d.args).map(|rw| Op::Rewrite(Rewrite { written: Written { value: d.args.join(" "), at: d.at.clone() }, ..rw })).map_err(at)?),
-                "break" => level.script.push(Op::Break),
-                "set" => level.script.push(set(&d.args, &d.at).map_err(at)?),
-                "if" => {
-                    ifs.push((level.script.len(), d));
-                    level.script.push(condition(&d.args).map(|c| Op::If(c, Vec::new(), Arc::default(), Written { value: d.args.join(" "), at: d.at.clone() })).map_err(at)?);
-                }
-                "root" => {
-                    let path = self.path(&d.args[0]);
-                    let vars = Template::parse(&path.to_string_lossy()).map_err(at)?;
-                    (level.root, level.root_vars, level.alias, level.alias_vars) = (path, vars.0.iter().any(|p| matches!(p, Part::Var(_))).then_some(vars), None, None);
-                    level.root_written = Some(("root", Written { value: d.args[0].clone(), at: d.at.clone() }));
-                }
-                "alias" => {
-                    let path = self.path(&d.args[0]);
-                    level.alias_vars = d.args[0].contains('$').then(|| Template::parse(&path.to_string_lossy())).transpose().map_err(at)?;
-                    level.alias = Some(path);
-                    level.root_written = Some(("alias", Written { value: d.args[0].clone(), at: d.at.clone() }));
-                }
-                "try_files" => level.try_files = Some(Arc::new(TryFiles { at: d.at.clone(), written: d.args.join(" "), ..try_files(&d.args).map_err(at)? })),
                 "absolute_redirect" => level.absolute_redirect = flag(d).map_err(at)?,
-                "internal" => level.internal = true,
                 "server_tokens" => level.server_tokens = d.args[0] == "build" || flag(d).map_err(|_| at(format!("invalid value \"{}\" in \"server_tokens\" directive, it must be \"on\", \"off\" or \"build\"", d.args[0])))?,
                 "lingering_close" => level.lingering_close = [("off", None), ("on", Some(false)), ("always", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"lingering_close\" directive, it must be \"off\", \"on\" or \"always\"", d.args[0])))?.1,
                 "lingering_time" => level.lingering_time = millis(&d.args[0]).map_err(at)?,
                 "lingering_timeout" => level.lingering_timeout = millis(&d.args[0]).map_err(at)?,
                 "keepalive_min_timeout" => level.keepalive_min_timeout = millis(&d.args[0]).map_err(at)?,
                 "msie_padding" => level.msie_padding = flag(d).map_err(at)?,
-                "recursive_error_pages" => level.recursive_error_pages = flag(d).map_err(at)?,
                 "server_name_in_redirect" => level.server_name_in_redirect = flag(d).map_err(at)?,
                 "port_in_redirect" => level.port_in_redirect = flag(d).map_err(at)?,
-                "log_format" => {
-                    if self.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
-                    let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
-                    let line = Template::parse(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
-                    self.formats.insert(d.args[0].clone(), Arc::new(Format { line, escape: escape.unwrap_or(Escape::Default) }));
-                }
-                "access_log" => logs.get_or_insert_default().extend(self.access_log(&d.args, &d.at).map_err(at)?),
                 "add_header" => headers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
                 "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
                 "add_header_inherit" | "add_trailer_inherit" => {
@@ -3259,7 +3232,6 @@ impl Builder<'_> {
                     let value = VALUES.iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"{}\" directive, it must be \"on\", \"off\" or \"merge\"", d.args[0], d.name)))?.1;
                     level.add_inherit[usize::from(d.name == "add_trailer_inherit")] = value;
                 }
-                "error_page" => pages.get_or_insert_default().push(error_page(&d.args).map_err(at)?),
                 "limit_except" => {
                     const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "OPTIONS", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK", "PATCH"];
                     if let Some(m) = d.args.iter().find(|m| !METHODS.contains(&m.as_str())) { return Err(at(format!("invalid method \"{m}\""))); }
@@ -3295,14 +3267,6 @@ impl Builder<'_> {
                     }
                 }
                 "max_headers" => level.max_headers = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-                "index" => {
-                    level.index = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?;
-                    level.index_written = Some(Written { value: d.args.join(" "), at: d.at.clone() });
-                }
-                "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
-                "rewrite_log" => level.rewrite_log = flag(d).map_err(at)?,
-                "uninitialized_variable_warn" => level.uninitialized_variable_warn = flag(d).map_err(at)?,
-                "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
                 "ignore_invalid_headers" => level.ignore_invalid_headers = flag(d).map_err(at)?,
                 "underscores_in_headers" => level.underscores_in_headers = flag(d).map_err(at)?,
                 "merge_slashes" => level.merge_slashes = flag(d).map_err(at)?,
@@ -3321,14 +3285,6 @@ impl Builder<'_> {
                 "client_body_in_file_only" => {
                     let value = ["off", "on", "clean"].iter().position(|v| v.eq_ignore_ascii_case(&d.args[0])).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))?;
                     (level.body_in_file_only, level.body_clean) = (value > 0, value == 2);
-                }
-                "default_type" => level.default_type = d.args[0].clone(),
-                "types" => {
-                    let types = types.get_or_insert_default();
-                    for t in d.block.as_deref().unwrap_or_default() {
-                        if t.block.is_some() { return Err(format!("unexpected \"{{\" in {}", t.at)); }
-                        types.extend(t.args.iter().map(|ext| (ext.to_ascii_lowercase(), t.name.clone())));
-                    }
                 }
                 "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => level.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
@@ -3366,7 +3322,6 @@ impl Builder<'_> {
                 "gzip_types" => level.gzip_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "gzip_vary" => level.gzip_vary = flag(d).map_err(at)?,
                 "etag" => level.etag = flag(d).map_err(at)?,
-                "log_subrequest" => level.log_subrequest = flag(d).map_err(at)?,
                 "gzip_proxied" => level.gzip_proxied = d.args.iter().try_fold(0, |mask, a| {
                     GZIP_PROXIED.iter().find(|m| m.0 == a).map(|m| mask | m.1).ok_or_else(|| at(format!("invalid value \"{a}\"")))
                 })?,
@@ -3461,9 +3416,6 @@ impl Builder<'_> {
                 "empty_gif" => level.empty_gif = true,
                 "random_index" => level.random_index = flag(d).map_err(at)?,
                 "slice" => level.slice = size(&d.args[0]).map_err(at)?,
-                "secure_link" => { Template::parse(&d.args[0]).map_err(at)?; secure_link[0] = Some(d) }
-                "secure_link_md5" => { Template::parse(&d.args[0]).map_err(at)?; secure_link[1] = Some(d) }
-                "secure_link_secret" => secure_link[2] = Some(d),
                 "userid" | "userid_service" | "userid_name" | "userid_domain" | "userid_path" | "userid_expires" | "userid_flags" | "userid_p3p" | "userid_mark" => Arc::make_mut(&mut level.userid).directive(&d.name, &d.args).map_err(at)?,
                 "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&d.args).map_err(at)?)),
                 // Plain numbers, checked with the http block and used for the referer hash.
@@ -3497,8 +3449,6 @@ impl Builder<'_> {
                     Err(e) if crate::config::analyzing() && e.ends_with("is not implemented by twinx") => crate::config::note(&d.at, e),
                     map => { let map = map.map_err(at)?; Arc::make_mut(&mut level.charset_maps).push(map); }
                 },
-                "auth_basic" => level.auth_basic = Some(Template::parse(&d.args[0]).map_err(at)?),
-                "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
                 "mirror" => match (&mut mirrors, d.args[0] == "off") {
                     (None, true) => mirrors = Some(Vec::new()),
                     (None, false) => mirrors = Some(vec![d.args[0].clone()]),
@@ -3506,7 +3456,6 @@ impl Builder<'_> {
                     _ => return Err(at("\"mirror\" directive is duplicate".into())),
                 },
                 "mirror_request_body" => level.mirror_request_body = flag(d).map_err(at)?,
-                "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
                 "add_before_body" | "add_after_body" => level.addition[usize::from(d.name == "add_after_body")] = d.args[0].clone(),
                 "addition_types" => level.addition_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                 "sub_filter" => {
@@ -3525,22 +3474,6 @@ impl Builder<'_> {
                 "sub_filter_once" => level.sub_filter_once = flag(d).map_err(at)?,
                 "sub_filter_last_modified" => level.sub_filter_last_modified = flag(d).map_err(at)?,
                 "sub_filter_types" => level.sub_filter_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
-                "auth_request_set" => auth_sets.get_or_insert_default().push(set(&d.args, &d.at).map_err(at)?),
-                "limit_req" => { let l = limits.get_or_insert_default(); l.push(crate::limit::limit(&d.args, l, &self.limit_zones).map_err(at)?) }
-                "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
-                "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
-                "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
-                "limit_conn" => { let l = conns.get_or_insert_default(); l.push(crate::limit::conn_limit(&d.args, l, &self.conn_zones).map_err(at)?) }
-                "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
-                "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
-                "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
-                "allow" | "deny" => {
-                    access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
-                }
-                "satisfy" => level.satisfy_any = ["all", "any"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"satisfy\" directive, it must be \"all\" or \"any\"", d.args[0])))? == 1,
-                "set_real_ip_from" => real_from.get_or_insert_default().extend(real_ip_from(&d.args[0]).map_err(at)?),
-                "real_ip_header" => level.real_ip_header = d.args[0].clone(),
-                "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
                 "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
                 "http2_body_preread_size" => level.http2_body_preread_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n < 1 << 31).ok_or_else(|| at("value is too large".into()))?,
                 // Only checked: the buffers nginx reads a file into when it does not use
@@ -3550,12 +3483,11 @@ impl Builder<'_> {
                 "http3_stream_buffer_size" => level.http3_stream_buffer_size = size(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
                 "client_header_timeout" => level.client_header_timeout = seconds(&d.args[0]).map_err(at)?,
                 "client_body_timeout" => level.client_body_timeout = seconds(&d.args[0]).map_err(at)?,
-                "auth_basic_user_file" => level.auth_basic_user_file = Some((Template::parse(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
                 "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
                 _ => {}
             }
         }
-        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, .. } = p;
+        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, logs, errors, pages, types, ifs, auth_sets, limits, conns, real_from, access, secure_link, .. } = p;
         if let Some(logs) = logs { level.access_log = logs; }
         if let Some(errors) = errors { level.error_log = errors; }
         level.add_header = inherited(level.add_inherit[0], std::mem::take(&mut level.add_header), headers);
