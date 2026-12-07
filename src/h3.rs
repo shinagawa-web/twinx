@@ -62,6 +62,17 @@ static STATIC: [(&str, &str); 99] = [
     ("x-forwarded-for", ""), ("x-frame-options", "deny"), ("x-frame-options", "sameorigin"),
 ];
 
+/// Takes the sockets a new master inherits, for bind() to keep those the configuration names.
+pub fn inherit(list: &[(UdpSocket, SocketAddr)]) {
+    let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    sockets.extend(list.iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))));
+}
+
+/// The descriptors of the bound sockets, for a new binary to inherit.
+pub fn fds() -> Vec<std::os::fd::RawFd> {
+    SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| std::os::fd::AsRawFd::as_raw_fd(&s.0)).collect()
+}
+
 pub fn bind(config: &Config) -> Result<(), String> {
     let mut addrs = Vec::new();
     for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
