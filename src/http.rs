@@ -582,12 +582,19 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let unread = r.shared.unread.lock().unwrap().take();
         let (unbuffered, cut) = (unread.is_some(), unread.as_ref().is_some_and(|u| u.cut));
         let closing = idle.is_none() || SHUTTING.load(Ordering::SeqCst);
-        if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing)) {
+        // reset_timedout_connection: nginx sets SO_LINGER 0 on a timed-out connection (not on
+        // QUIC) and closes it at once, so the client gets an RST, not a FIN or close_notify.
+        let reset = level.reset_timedout_connection && idle.is_none() && r.shared.timedout.load(Ordering::Relaxed) && stream.tcp().is_some();
+        if let Some(mut u) = unread.filter(|u| !u.cut && !(late && closing) && !reset) {
             let drained = if late { discard(&mut u, &mut stream, level.max_body, lingering(level)).await } else { pass_body(&mut u, &mut stream, level.max_body, (&mut tokio::io::sink(), None), None).await.is_ok() };
             if !drained { return; }
             buf = u.rest;
         }
         if !level.body_in_file_only || level.body_clean { r.body_file.map(std::fs::remove_file); }
+        if reset {
+            if let Some(tcp) = stream.tcp() { let _ = socket2::SockRef::from(tcp).set_linger(Some(Duration::ZERO)); }
+            return;
+        }
         if idle.is_none() || cut || SHUTTING.load(Ordering::SeqCst) || matches!(stream, Stream::Pipe(_)) {
             let lingers = match level.lingering_close {
                 // Closing with something unread resets the connection, which can destroy the answer before the client reads it.
@@ -2748,6 +2755,10 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         let sent = Sent { status, bytes, body, complete: written && !cut && !silent, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
+    // As nginx's c->timedout: `return 444` closes the connection as a timeout does, and so does a
+    // send that did not finish (send_timeout; a client that left gets nothing either way). An
+    // upstream that failed mid-answer is not a timeout of the client.
+    if [408, 444].contains(&status) || !written && !cut { r.shared.timedout.store(true, Ordering::Relaxed); }
     recycle(out);
     (written && keepalive && !silent && !cut).then_some(level.keepalive_timeout)
 }

@@ -953,6 +953,7 @@ pub struct Level {
     pub keepalive_disable_msie6: bool,
     pub keepalive_disable_safari: bool,
     pub lingering_close: Option<bool>,
+    pub reset_timedout_connection: bool,
     pub lingering_time: Duration,
     pub lingering_timeout: Duration,
     pub keepalive_min_timeout: Duration,
@@ -3865,10 +3866,12 @@ impl Builder<'_> {
                     if n.is_none() || size(&d.args[1]).is_ok_and(|s| s == 0) || size(&d.args[1]).is_err() { return Err(invalid()) }
                 }
                 "gzip_no_buffer" => { flag(d).map_err(at)?; }
-                // Only checked: they tune how nginx closes timed-out connections and reads or writes
-                // files, not what a client gets. open_file_cache_events needs kqueue's vnode
-                // events, which Linux has not, so nginx itself never uses it there.
-                "reset_timedout_connection" | "aio_write" | "open_file_cache_events" => { flag(d).map_err(at)?; }
+                // A connection closed for a timeout or `return 444` is reset, not closed with a FIN.
+                "reset_timedout_connection" => level.reset_timedout_connection = flag(d).map_err(at)?,
+                // Only checked: they tune how nginx reads or writes files, not what a client gets.
+                // open_file_cache_events needs kqueue's vnode events, which Linux has not, so
+                // nginx itself never uses it there.
+                "aio_write" | "open_file_cache_events" => { flag(d).map_err(at)?; }
                 // Only checked: nginx reads a body into one buffer to spare a copy; $request_body
                 // and what is passed upstream are the same without it.
                 "client_body_in_single_buffer" => { flag(d).map_err(at)?; }
@@ -7377,6 +7380,14 @@ mod tests {
         for conf in ["http { ssl_session_timeout x; }", "http { server { ssl_session_timeout -1; } }", "mail { auth_http 127.0.0.1:80; ssl_session_timeout x; }", "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; ssl_session_timeout 1y1x; } }"] {
             assert_eq!(build_text(conf).unwrap_err(), "\"ssl_session_timeout\" directive invalid value in t.conf:1", "{conf}");
         }
+    }
+
+    #[test]
+    fn reset_timedout_connection() {
+        let c = build_text("http { reset_timedout_connection on; server { location /a { reset_timedout_connection off; } location /b { } } server { } }").unwrap();
+        let (s, l) = (&c.servers[0], &c.servers[0].locations);
+        assert_eq!((s.level.reset_timedout_connection, l[0].level.reset_timedout_connection, l[1].level.reset_timedout_connection, c.servers[1].level.reset_timedout_connection), (true, false, true, true));
+        assert!(!build_text("http { server { } }").unwrap().servers[0].level.reset_timedout_connection);
     }
 
     #[test]

@@ -106,9 +106,6 @@ NOOPS = [
     ("gzip_buffers",
      "only sizes the buffers nginx compresses a response into; twinx compresses in its own, and the body"
      " after decoding is the same. twinx checks the values as nginx does."),
-    ("reset_timedout_connection",
-     "only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx"
-     " checks the value as nginx does."),
     ("ssl_buffer_size",
      "only sizes the TLS records nginx sends; the answers over TLS 1.2 and 1.3 are the same. twinx checks"
      " the value as nginx does."),

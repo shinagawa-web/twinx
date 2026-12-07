@@ -30,6 +30,7 @@ pub struct Shared {
     pub rewritten: std::sync::atomic::AtomicBool,
     pub internal: std::sync::atomic::AtomicBool,
     pub body_read: std::sync::atomic::AtomicBool,
+    pub timedout: std::sync::atomic::AtomicBool,
     pub limit_req: std::sync::OnceLock<&'static str>,
     pub limited: std::sync::Mutex<Option<Box<crate::http::Response>>>,
     pub limit_conn: std::sync::OnceLock<&'static str>,
