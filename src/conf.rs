@@ -7053,7 +7053,8 @@ mod tests {
         assert_eq!(builtin("ssl_session_cache builtin:1000;"), 1000);
         assert_eq!(builtin("ssl_session_cache builtin;"), 20480);
         assert_eq!(builtin("ssl_session_cache builtin:1 builtin;"), 20480);
-        assert_eq!(builtin("ssl_session_cache builtin builtin:7 shared:B:1m;"), 7);
+        assert_eq!(builtin("ssl_session_cache builtin builtin:7;"), 7);
+        assert_eq!(builtin("ssl_session_cache shared:B:1m builtin:7;"), 7);
         assert_eq!(refused("ssl_session_cache shared:S:1m; server { ssl_session_cache builtin shared:S:2m; }"), "the size 2097152 of shared memory zone \"S\" conflicts with already declared size 1048576 in t.conf:1");
         assert!(build_text("http { ssl_session_cache shared:S:1m; server { ssl_session_cache shared:S:1m; } }").is_ok());
     }
