@@ -226,9 +226,29 @@ def extra_entries(extra_dir):
     return entries
 
 
+def read_tests_toml(regular, raw):
+    if not regular or raw is None:
+        raise ValueError("tests.toml is missing or not a regular file")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"tests.toml is not UTF-8: {error}") from None
+    return tomllib.loads(text)
+
+
+def file_entry(path):
+    path = Path(path)
+    regular = path.is_file() and not path.is_symlink()
+    return regular, path.read_bytes() if regular else None
+
+
+def states_of(tests_toml, entries):
+    return place_states(read_tests_toml(*tests_toml), extra_states(entries))
+
+
 def states(harness=HARNESS):
-    data = tomllib.loads((Path(harness) / "tests.toml").read_text())
-    return place_states(data, extra_states(extra_entries(Path(harness) / "nginx-tests" / "extra")))
+    return states_of(file_entry(Path(harness) / "tests.toml"),
+                     extra_entries(Path(harness) / "nginx-tests" / "extra"))
 
 
 EXTRA_PREFIX = "harness/nginx-tests/extra/"
@@ -255,12 +275,31 @@ def tree_entries(tree, repo=REPO):
     return entries
 
 
-def pr_states(tests_toml_text, entries, harness=HARNESS):
+TESTS_TOML = "harness/tests.toml"
+
+
+def tree_tests_toml(tree, repo=REPO):
+    listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "-z", "--format=%(objectmode) %(path)",
+                             tree, "--", TESTS_TOML], capture_output=True, check=True).stdout
+    for line in listed.decode("utf-8", "surrogateescape").split("\0"):
+        mode, _, path = line.partition(" ")
+        if path == TESTS_TOML:
+            if mode not in REGULAR_MODES:
+                return False, None
+            return True, subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{tree}:{TESTS_TOML}"],
+                                        capture_output=True, check=True).stdout
+    return False, None
+
+
+def pr_states(tests_toml, entries, harness=HARNESS):
     try:
-        found = place_states(tomllib.loads(tests_toml_text), extra_states(entries))
-    except (tomllib.TOMLDecodeError, ValueError, AttributeError, TypeError) as error:
+        found = states_of(tests_toml, entries)
+    except (ValueError, AttributeError, TypeError) as error:
         return {"problem": f"tests.toml or extra/ of this pull request: {error}"}
-    mains = set(main_run_files(harness))
+    try:
+        mains = set(main_run_files(harness, fallback=False))
+    except (ValueError, OSError):
+        mains = set()
     files = sorted(n for n, s in found.items()
                    if s in ("judged", "pending") and n.startswith("twinx_") and n not in mains)
     return {"states": found, "files": files}
@@ -280,8 +319,33 @@ def pr_states_files():
     return [n for n in names if isinstance(n, str) and EXTRA_NAME.fullmatch(n) and n in present]
 
 
-def main_run_files(harness=HARNESS):
-    return sorted(name for name, state in states(harness).items() if state in ("judged", "pending"))
+def recorded_pr_states():
+    path = os.environ.get("NGINX_TESTS_PR_STATES")
+    if not path:
+        return None
+    try:
+        found = json.loads(Path(path).read_text()).get("states")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(found, dict) or not all(
+            isinstance(n, str) and EXTRA_NAME.fullmatch(n) and s in ("judged", "pending", "out")
+            for n, s in found.items()):
+        return None
+    return found
+
+
+def effective_states(harness=HARNESS, pr=None):
+    try:
+        return states(harness), None
+    except (ValueError, OSError) as error:
+        if pr is None:
+            raise
+        return pr, str(error)
+
+
+def main_run_files(harness=HARNESS, fallback=True):
+    found, _ = effective_states(harness, recorded_pr_states() if fallback else None)
+    return sorted(name for name, state in found.items() if state in ("judged", "pending"))
 
 
 def run_files(harness=HARNESS):

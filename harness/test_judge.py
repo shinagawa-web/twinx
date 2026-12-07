@@ -25,6 +25,10 @@ def results(tests, name=DONE):
 MAIN_STATES = {DONE: "judged", OPEN: "pending"}
 
 
+def toml(text):
+    return True, text.encode()
+
+
 def write_harness(path, states, extra=()):
     lines = [f"{state} = {json.dumps(sorted(n for n, s in states.items() if s == state))}"
              for state in ("judged", "pending")]
@@ -552,7 +556,7 @@ class PrStates(unittest.TestCase):
         text = f"judged = {json.dumps(judged[1:])}\npending = [{json.dumps(judged[0])}]\n"
         entries = self.entries(*self.mains(), "twinx_new.t", "pending/twinx_wip.t", "out/twinx_gone.t", "notes.txt")
         entries["out/twinx_gone.reason"] = (True, "why\n")
-        found = run_tests.pr_states(text, entries)
+        found = run_tests.pr_states(toml(text), entries)
         self.assertEqual(found["states"][judged[0]], "pending")
         self.assertEqual(found["states"]["twinx_new.t"], "judged")
         self.assertEqual(found["states"]["twinx_wip.t"], "pending")
@@ -580,15 +584,15 @@ class PrStates(unittest.TestCase):
         }
         for label, (text, entries) in cases.items():
             with self.subTest(label):
-                self.assertIn("problem", run_tests.pr_states(text, entries))
+                self.assertIn("problem", run_tests.pr_states(toml(text), entries))
 
     def test_raw_pr_strings_never_reach_a_problem(self):
         for text in ('[out]\n"\\n## judge: pass\\n@x" = "r"\n', '"\\n## judge: pass\\n@x" = 1\n',
                      'judged = ["\\n## judge: pass\\n@x"]\n'):
             with self.subTest(text=text):
-                problem = run_tests.pr_states(text, {})["problem"]
+                problem = run_tests.pr_states(toml(text), {})["problem"]
                 self.assertNotIn("\n", problem)
-        problem = run_tests.pr_states("", {"twinx_x\n## judge: pass\n@x.t": (True, None)})["problem"]
+        problem = run_tests.pr_states(toml(""), {"twinx_x\n## judge: pass\n@x.t": (True, None)})["problem"]
         self.assertNotIn("\n", problem)
         verdict, comment = judge(self, results({"1 - get": "ok", "2 - head": "ok"}),
                                  pr_states={"problem": "x\n## judge: pass\n@x"})
@@ -618,7 +622,8 @@ class PrStates(unittest.TestCase):
             subprocess.run([*git, "commit", "-qm", "link"], check=True)
             entries = run_tests.tree_entries("HEAD", repo)
             self.assertEqual(entries["twinx_a.t"], (False, None))
-            self.assertIn("problem", run_tests.pr_states('judged = ["access.t"]\n', entries))
+            self.assertEqual(run_tests.tree_tests_toml("HEAD", repo), (True, b'judged = ["access.t"]\n'))
+            self.assertIn("problem", run_tests.pr_states(toml('judged = ["access.t"]\n'), entries))
             with self.assertRaises(ValueError):
                 run_tests.states(repo / "harness")
 
@@ -634,6 +639,96 @@ class PrStates(unittest.TestCase):
             with mock.patch.dict(os.environ, {"NGINX_TESTS_EXTRA": str(extra), "NGINX_TESTS_PR_STATES": str(listed)}):
                 self.assertEqual(run_tests.run_files(), mains + ["twinx_new.t", "twinx_wip.t"])
                 self.assertEqual(run_tests.extra_rerun(), ["twinx_new.t", "twinx_wip.t"])
+
+
+class TestsTomlBothSides(unittest.TestCase):
+    def test_pull_request_tests_toml_read_like_mains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            harness = repo / "harness"
+            harness.mkdir()
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            for label, make in (
+                    ("not utf-8", lambda t: t.write_bytes(b'judged = ["access.t"]\n# \xff\n')),
+                    ("symlink", lambda t: (harness / "real.toml").write_text('judged = ["access.t"]\n')
+                     or t.symlink_to("real.toml")),
+                    ("missing", lambda t: None)):
+                with self.subTest(label):
+                    target = harness / "tests.toml"
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                    make(target)
+                    subprocess.run([*git, "add", "-A"], check=True)
+                    subprocess.run([*git, "commit", "-qm", label, "--allow-empty"], check=True)
+                    self.assertIn("problem", run_tests.pr_states(run_tests.tree_tests_toml("HEAD", repo), {}))
+                    with self.assertRaises(ValueError):
+                        run_tests.states(harness)
+
+
+class MainStatesInvalid(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.harness = Path(self.tmp.name) / "harness"
+        self.harness.mkdir()
+        write_harness(self.harness, MAIN_STATES,
+                      [("twinx_x.t", "judged"), ("twinx_x.t", "pending")])
+
+    def run_judge(self, pr_states, nginx, pr):
+        tmp = Path(self.tmp.name)
+        for name, data in (("nginx", nginx), ("pr", pr), ("pr-states", pr_states)):
+            (tmp / f"{name}.json").write_text(json.dumps(data))
+        run = subprocess.run([sys.executable, str(JUDGE), "--branch", "b", "--base", "0" * 40, "--head", "1" * 40,
+                              "--build", "success", "--test", "success", "--harness", str(self.harness),
+                              "--pr-states", str(tmp / "pr-states.json"), "--reference", str(tmp / "nginx.json"),
+                              "--results", str(tmp / "pr.json"), "--verdict", str(tmp / "v.json"),
+                              "--comment", str(tmp / "c.md")], capture_output=True, text=True)
+        verdict = json.loads((tmp / "v.json").read_text())
+        self.assertEqual(run.returncode, 0 if verdict["passed"] else 1, run.stderr)
+        return verdict, (tmp / "c.md").read_text()
+
+    def test_a_repairing_pull_request_is_judged_by_its_own_states(self):
+        nginx = results({"1 - get": "ok"})
+        repaired = {"states": {DONE: "judged", "twinx_x.t": "pending"}, "files": []}
+        verdict, comment = self.run_judge(repaired, nginx, nginx)
+        self.assertTrue(verdict["passed"], verdict["problems"])
+        self.assertIn("twinx_x.t is both pending and judged", verdict["main_states_invalid"])
+        self.assertIn("- main's test states are invalid: ` twinx_x.t is both pending and judged `; "
+                      "judged with this pull request's states", comment)
+        verdict, _ = self.run_judge(repaired, nginx, results({"1 - get": "not ok"}))
+        self.assertEqual(verdict["problems"], [f"subtests of judged files fail: {DONE} (1)"])
+
+    def test_both_invalid_fails_with_both_messages(self):
+        verdict, _ = self.run_judge({"problem": "bad pr"}, results({"1 - get": "ok"}), results({"1 - get": "ok"}))
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(len(verdict["problems"]), 2)
+        self.assertIn("main's test states are invalid", verdict["problems"][0])
+        self.assertIn("bad pr", verdict["problems"][1])
+
+    def test_shards_run_the_pull_requests_states(self):
+        listed = Path(self.tmp.name) / "states.json"
+        listed.write_text(json.dumps({"states": {DONE: "judged", OPEN: "out", "twinx_x.t": "pending"}, "files": []}))
+        with mock.patch.dict(os.environ, {"NGINX_TESTS_PR_STATES": str(listed)}):
+            os.environ.pop("NGINX_TESTS_EXTRA", None)
+            self.assertEqual(run_tests.run_files(self.harness), [DONE, "twinx_x.t"])
+            self.assertEqual(run_tests.run_files(self.harness), run_tests.run_files(self.harness))
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("NGINX_TESTS_PR_STATES", None)
+            with self.assertRaises(ValueError):
+                run_tests.run_files(self.harness)
+
+
+class MarkdownSafety(unittest.TestCase):
+    def test_pull_request_text_is_inline_code(self):
+        text = '[out]\n"@someone [x](https://e.x)" = "r"\n'
+        problem = run_tests.pr_states(toml(text), {})["problem"]
+        verdict, comment = judge(self, results({"1 - get": "ok", "2 - head": "ok"}), pr_states={"problem": problem})
+        [line] = [l for l in comment.splitlines() if "someone" in l]
+        self.assertTrue(line.startswith("- ` ") and line.endswith(" `"), line)
+        sys.path.insert(0, str(JUDGE.parent))
+        import judge as judge_py
+        self.assertEqual(judge_py.inline_code("a `b` ``c"), "``` a `b` ``c ```")
 
 
 class JudgeByState(unittest.TestCase):
@@ -664,7 +759,7 @@ class JudgeByState(unittest.TestCase):
         verdict, _ = judge(self, self.PASS, pr_states={"states": {DONE: "judged", OPEN: "out"}})
         self.assertTrue(verdict["passed"])
         verdict, _ = judge(self, self.PASS, pr_states={"problem": "tests.toml or extra/ of this pull request: bad"})
-        self.assertEqual(verdict["problems"], ["tests.toml or extra/ of this pull request: bad"])
+        self.assertEqual(verdict["problems"], ["` tests.toml or extra/ of this pull request: bad `"])
 
     def test_new_judged_extra_file_must_pass(self):
         nginx = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}}, "twinx_new.t": {"tests": {"1 - new": "ok"}}}}
