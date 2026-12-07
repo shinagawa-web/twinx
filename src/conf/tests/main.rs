@@ -1,0 +1,332 @@
+use super::*;
+
+#[test]
+fn working_directory_and_alert_logs() {
+    let c = build_text("working_directory wd; error_log a.log; error_log b.log emerg; error_log c.log alert; http { }").unwrap();
+    assert_eq!(c.working_directory, Some(PathBuf::from("wd")));
+    assert_eq!((c.alert_logs.len(), c.notice_logs.len()), (2, 1));
+    assert_eq!(build_text("ssl_object_cache_inheritable x;").unwrap_err(), "invalid value \"x\" in \"ssl_object_cache_inheritable\" directive, it must be \"on\" or \"off\" in t.conf:1");
+    assert_eq!(build_text("http { }").unwrap().working_directory, None);
+    assert!(build_text("working_directory;").is_err());
+    assert!(build_text("http { working_directory wd; }").is_err());
+}
+
+#[test]
+fn main_context_directives_are_taken() {
+    let c = build_text("worker_priority -5; worker_rlimit_core 1m; master_process off; lock_file logs/nginx.lock; debug_points abort; pcre_jit on; http { }").unwrap();
+    assert!(build_text("debug_points STOP; http { }").is_ok());
+    assert_eq!((c.priority, c.rlimit_core, c.master_process), (-5, Some(1 << 20), false));
+    let c = build_text("worker_priority +10; http { }").unwrap();
+    assert_eq!((c.priority, c.rlimit_core, c.master_process), (10, None, true));
+    for (conf, err) in [
+        ("worker_priority x;", "\"worker_priority\" directive invalid number in t.conf:1"),
+        ("worker_priority 1; worker_priority 2;", "\"worker_priority\" directive is duplicate in t.conf:1"),
+        ("worker_rlimit_core x;", "\"worker_rlimit_core\" directive invalid value in t.conf:1"),
+        ("master_process no;", "invalid value \"no\" in \"master_process\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("debug_points x;", "invalid value \"x\" in t.conf:1"),
+        ("debug_points stop; debug_points abort;", "\"debug_points\" directive is duplicate in t.conf:1"),
+        ("pcre_jit x;", "invalid value \"x\" in \"pcre_jit\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("http { pcre_jit on; }", "\"pcre_jit\" directive is not allowed here in t.conf:1"),
+    ] {
+        assert_eq!(build_text(conf).unwrap_err(), err, "{conf}");
+    }
+}
+
+#[test]
+fn worker_rlimit_nofile() {
+    assert_eq!(build_text("worker_rlimit_nofile 32; http { }").unwrap().rlimit_nofile, Some(32));
+    assert_eq!(build_text("http { }").unwrap().rlimit_nofile, None);
+    assert_eq!(build_text("worker_rlimit_nofile x;").unwrap_err(), "invalid number in t.conf:1");
+}
+
+#[test]
+fn user() {
+    // SAFETY: geteuid() always succeeds.
+    if unsafe { libc::geteuid() } == 0 { return }
+    let c = build_text("user nobody;\nuser nosuchuser nosuchgroup; http { }").unwrap();
+    let warning = "the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in t.conf:";
+    assert_eq!(c.warnings, [format!("{warning}1"), format!("{warning}2")]);
+    assert!(c.user.is_none());
+    assert!(build_text("http { }").unwrap().user.is_none());
+}
+
+#[test]
+fn user_when_analyzing() {
+    // Checking does not know how the server will be started, so it does not warn.
+    let c = crate::config::analysis(|| build_text("user nobody; http { }").unwrap()).0;
+    assert!(c.warnings.is_empty());
+    assert!(c.user.is_none());
+}
+
+#[test]
+fn default_user() {
+    let u = super::default_user().unwrap();
+    // SAFETY: as in account().
+    let nobody = unsafe { &*libc::getpwnam(c"nobody".as_ptr()) };
+    assert_eq!((u.name.as_c_str(), u.uid), (c"nobody", nobody.pw_uid));
+    assert_eq!(account("nosuchuser", "nogroup", "").unwrap_err(), "getpwnam(\"nosuchuser\") failed");
+    assert_eq!(account("nobody", "nosuchgroup", "").unwrap_err(), "getgrnam(\"nosuchgroup\") failed");
+}
+
+#[test]
+fn worker_processes() {
+    assert_eq!(build_text("worker_processes 2; events { }").unwrap().workers, 2);
+    assert!(build_text("worker_processes auto; events { }").unwrap().workers >= 1);
+    assert_eq!(build_text("worker_processes x;").unwrap_err(), "invalid value \"x\" in \"worker_processes\" directive in t.conf:1");
+}
+
+#[test]
+fn worker_cpu_affinity() {
+    let c = build_text("worker_processes 3; worker_cpu_affinity 0101 10 10; events { }").unwrap();
+    assert_eq!((c.worker_cpus(0), c.worker_cpus(1), c.worker_cpus(2)), (Some(vec![0, 2]), Some(vec![1]), Some(vec![1])));
+    assert!(c.warnings.is_empty());
+    // Spaces do not count as CPUs; the last mask serves the workers past the masks.
+    let c = build_text("worker_processes 4; worker_cpu_affinity \"1 0\" 0001; events { }").unwrap();
+    assert_eq!((c.worker_cpus(0), c.worker_cpus(3)), (Some(vec![1]), Some(vec![0])));
+    assert_eq!(c.warnings, ["the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes"]);
+    // One mask for all workers is no mismatch.
+    assert!(build_text("worker_processes 4; worker_cpu_affinity 11; events { }").unwrap().warnings.is_empty());
+    // "auto" takes the n-th CPU of the mask, going round it.
+    let c = build_text("worker_processes 4; worker_cpu_affinity auto 1010; events { }").unwrap();
+    assert_eq!([0, 1, 2, 3].map(|n| c.worker_cpus(n)), [Some(vec![1]), Some(vec![3]), Some(vec![1]), Some(vec![3])]);
+    assert!(c.warnings.is_empty());
+    assert_eq!(build_text("worker_cpu_affinity auto 0000; events { }").unwrap().worker_cpus(0), None);
+    assert_eq!(build_text("worker_cpu_affinity auto; events { }").unwrap().worker_cpus(0), Some(vec![0]));
+    assert_eq!(build_text("events { }").unwrap().worker_cpus(0), None);
+}
+
+#[test]
+fn tuning() {
+    let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; open_file_cache off; open_file_cache_valid 60s; open_file_cache_min_uses 3; open_file_cache_errors on; server { listen 80; location / { open_file_cache max=10 off; } } }";
+    assert!(build_text(ok).is_ok());
+    let config = build_text("events { } http { open_file_cache max=10 inactive=30s; open_file_cache_valid 2m; open_file_cache_min_uses 3; open_file_cache_errors on; server { listen 127.0.0.1:8080; location / { } location /off/ { open_file_cache off; } } }").unwrap();
+    let server = &config.servers[0];
+    let u = server.level.open_file_cache_use;
+    assert_eq!((u.valid, u.min_uses, u.errors), (120, 3, true));
+    assert!(server.level.open_file_cache.is_some());
+    let of = |at: usize| server.locations[at].level.open_file_cache.clone();
+    let shared = server.locations.iter().position(|l| l.level.open_file_cache.is_some()).expect("a location with the cache");
+    assert!(Arc::ptr_eq(&of(shared).unwrap(), server.level.open_file_cache.as_ref().unwrap()), "a location shares the cache it inherits");
+    assert!(server.locations.iter().any(|l| l.level.open_file_cache.is_none()));
+    let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; uninitialized_variable_warn off; server { listen 80; location / { if ($uri) { uninitialized_variable_warn on; } } } }";
+    assert!(build_text(ok).is_ok());
+    // nginx warns of the obsolete ones, whatever the value, and does not count them as duplicates.
+    let c = build_text("events { } http { http2_max_field_size x; server { http2_max_header_size 1k;\nhttp2_max_requests 1; http2_max_requests 2; } }").unwrap();
+    assert_eq!(c.warnings, [
+        "the \"http2_max_field_size\" directive is obsolete, use the \"large_client_header_buffers\" directive instead in t.conf:1",
+        "the \"http2_max_header_size\" directive is obsolete, use the \"large_client_header_buffers\" directive instead in t.conf:1",
+        "the \"http2_max_requests\" directive is obsolete, use the \"keepalive_requests\" directive instead in t.conf:2",
+        "the \"http2_max_requests\" directive is obsolete, use the \"keepalive_requests\" directive instead in t.conf:2",
+    ]);
+    let c = build_text("events { } http { http2_idle_timeout x; http2_idle_timeout 1s; server { http2_recv_timeout 1s; http2_max_concurrent_pushes x; location / { http2_push /a; http2_push_preload yes; } } }").unwrap();
+    assert_eq!(c.warnings, [
+        "the \"http2_idle_timeout\" directive is obsolete, use the \"keepalive_timeout\" directive instead in t.conf:1",
+        "the \"http2_idle_timeout\" directive is obsolete, use the \"keepalive_timeout\" directive instead in t.conf:1",
+        "the \"http2_recv_timeout\" directive is obsolete, use the \"client_header_timeout\" directive instead in t.conf:1",
+        "the \"http2_max_concurrent_pushes\" directive is obsolete, ignored in t.conf:1",
+        "the \"http2_push\" directive is obsolete, ignored in t.conf:1",
+        "the \"http2_push_preload\" directive is obsolete, ignored in t.conf:1",
+    ]);
+    assert!(build_text("events { } http { http2_recv_buffer_size 17; http2_pool_size 4k; server { http2_streams_index_size 64; } }").is_ok());
+    for (conf, err) in [
+        ("http2_recv_buffer_size 16;", "\"http2_recv_buffer_size\" directive value is too small in t.conf:1"),
+        ("http2_recv_buffer_size x;", "\"http2_recv_buffer_size\" directive invalid value in t.conf:1"),
+        ("server { http2_recv_buffer_size 64; }", "\"http2_recv_buffer_size\" directive is not allowed here in t.conf:1"),
+        ("http2_pool_size 64;", "the pool size must be no less than 112 in t.conf:1"),
+        ("http2_pool_size 1000;", "the pool size must be a multiple of 16 in t.conf:1"),
+        ("http2_pool_size 1k; http2_pool_size 1k;", "\"http2_pool_size\" directive is duplicate in t.conf:1"),
+        ("http2_streams_index_size 3;", "\"http2_streams_index_size\" directive must be a power of two in t.conf:1"),
+        ("http2_streams_index_size 0;", "\"http2_streams_index_size\" directive must be a power of two in t.conf:1"),
+        ("http2_streams_index_size x;", "\"http2_streams_index_size\" directive invalid number in t.conf:1"),
+        ("http2_streams_index_size +4;", "\"http2_streams_index_size\" directive invalid number in t.conf:1"),
+        ("http2_streams_index_size 9223372036854775808;", "\"http2_streams_index_size\" directive invalid number in t.conf:1"),
+        ("output_buffers +2 32k;", "\"output_buffers\" directive invalid value in t.conf:1"),
+        ("output_buffers 2 0;", "\"output_buffers\" directive invalid value in t.conf:1"),
+        ("large_client_header_buffers +4 8k;", "\"large_client_header_buffers\" directive invalid value in t.conf:1"),
+        ("client_body_in_single_buffer yes;", "invalid value \"yes\" in \"client_body_in_single_buffer\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("client_body_in_single_buffer on; client_body_in_single_buffer on;", "\"client_body_in_single_buffer\" directive is duplicate in t.conf:1"),
+        ("server { location / { http2_idle_timeout 1s; } }", "\"http2_idle_timeout\" directive is not allowed here in t.conf:1"),
+    ] {
+        assert_eq!(build_text(&format!("events {{ }} http {{ {conf} }}")).unwrap_err(), err, "{conf}");
+    }
+    for (conf, err) in [
+        ("events { use kqueue; }", "invalid event type \"kqueue\" in t.conf:1"),
+        ("events { use epoll; use epoll; }", "\"use\" directive is duplicate in t.conf:1"),
+        ("events { use poll; }", "invalid event type \"poll\" in t.conf:1"),
+        ("events { multi_accept yes; }", "invalid value \"yes\" in \"multi_accept\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("worker_cpu_affinity 0102; events { }", "invalid character \"2\" in \"worker_cpu_affinity\" in t.conf:1"),
+        ("worker_cpu_affinity auto 01 10; events { }", "invalid number of arguments in \"worker_cpu_affinity\" directive in t.conf:1"),
+        ("events { } http { gzip_comp_level 10; }", "value must be between 1 and 9 in t.conf:1"),
+        ("events { } http { gzip_comp_level x; }", "\"gzip_comp_level\" directive invalid number in t.conf:1"),
+        ("events { } http { gzip_buffers 0 8k; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
+        ("events { } http { gzip_buffers 16 x; }", "\"gzip_buffers\" directive invalid value in t.conf:1"),
+        ("events { } http { aio sendfile; }", "\"aio\" directive invalid value in t.conf:1"),
+        ("events { } http { aio threads=nosuch; }", "unknown thread pool \"nosuch\" in t.conf:1"),
+        ("events { } http { aio_write yes; }", "invalid value \"yes\" in \"aio_write\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("events { } http { ssl_buffer_size 1g; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
+        ("events { } http { ssl_buffer_size -1; }", "\"ssl_buffer_size\" directive invalid value in t.conf:1"),
+        ("events { } http { ssl_early_data yes; }", "invalid value \"yes\" in \"ssl_early_data\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("events { } http { open_file_cache max=0; }", "invalid \"open_file_cache\" parameter \"max=0\" in t.conf:1"),
+        ("events { } http { open_file_cache max=+5; }", "invalid \"open_file_cache\" parameter \"max=+5\" in t.conf:1"),
+        ("events { } http { open_file_cache inactive=10s; }", "\"open_file_cache\" must have the \"max\" parameter in t.conf:1"),
+        ("events { } http { open_file_cache max=10 foo=1; }", "invalid \"open_file_cache\" parameter \"foo=1\" in t.conf:1"),
+        ("events { } http { open_file_cache off inactive=x; }", "invalid \"open_file_cache\" parameter \"inactive=x\" in t.conf:1"),
+        ("events { } http { open_file_cache off; open_file_cache off; }", "\"open_file_cache\" directive is duplicate in t.conf:1"),
+        ("events { } http { open_file_cache_valid x; }", "\"open_file_cache_valid\" directive invalid value in t.conf:1"),
+        ("events { } http { open_file_cache_min_uses x; }", "\"open_file_cache_min_uses\" directive invalid number in t.conf:1"),
+        ("events { } http { open_file_cache_errors maybe; }", "invalid value \"maybe\" in \"open_file_cache_errors\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("events { } http { uninitialized_variable_warn yes; }", "invalid value \"yes\" in \"uninitialized_variable_warn\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("events { } http { http2_max_requests 1 2; }", "invalid number of arguments in \"http2_max_requests\" directive in t.conf:1"),
+        ("events { } http { server { location / { http2_max_field_size 8k; } } }", "\"http2_max_field_size\" directive is not allowed here in t.conf:1"),
+    ] {
+        assert_eq!(build_text(conf).err().as_deref(), Some(err), "{conf}");
+    }
+}
+
+#[test]
+fn worker_connections() {
+    assert_eq!(build_text("events { worker_connections 3; } http { server { listen 127.0.0.1:1; } server { listen 127.0.0.1:2; } }").unwrap().connections, 3);
+    assert_eq!(build_text("events { worker_connections 2; } http { server { listen 127.0.0.1:1; } server { listen 127.0.0.1:2; } }").unwrap_err(), "2 worker_connections are not enough for 2 listening sockets");
+    assert_eq!(build_text("events { worker_connections 0; }").unwrap_err(), "0 worker_connections are not enough for 0 listening sockets");
+    assert_eq!(build_text("events { worker_connections -1; }").unwrap_err(), "invalid number \"-1\" in t.conf:1");
+    assert_eq!(build_text("events { worker_connections 1; worker_connections 1; }").unwrap_err(), "\"worker_connections\" directive is duplicate in t.conf:1");
+    assert_eq!(build_text("http { }").unwrap().connections, 512);
+}
+
+#[test]
+fn worker_shutdown_timeout() {
+    assert_eq!(build_text("worker_shutdown_timeout 10ms; http { }").unwrap().shutdown_timeout, Some(Duration::from_millis(10)));
+    assert_eq!(build_text("worker_shutdown_timeout x;").unwrap_err(), "invalid value in t.conf:1");
+}
+
+#[test]
+fn events_and_thread_pools() {
+    let c = build_text("thread_pool p threads=2 max_queue=16; timer_resolution 100ms; events { epoll_events 1; worker_aio_requests 16; accept_mutex on; accept_mutex_delay 100ms; } http { aio threads=p; server { location / { aio threads=default; } } } thread_pool q threads=1;").unwrap();
+    assert_eq!(c.timer_resolution, Duration::from_millis(100));
+    assert_eq!(build_text("events { }").unwrap().timer_resolution, Duration::ZERO);
+    // A pool name with variables is looked up at run time, as nginx does.
+    assert!(build_text("events { } http { aio threads=$host; server { location / { aio threads=pool_${uri}; } } }").is_ok());
+    assert!(build_text("events { } http { aio threads=$nope; }").unwrap_err().starts_with("unknown \"nope\" variable"));
+    for (conf, err) in [
+        ("thread_pool p threads=2; thread_pool p threads=3; events { }", "duplicate thread pool \"p\""),
+        ("thread_pool p threads=0; events { }", "invalid threads value \"threads=0\""),
+        ("thread_pool p max_queue=x threads=1; events { }", "invalid max_queue value \"max_queue=x\""),
+        ("thread_pool p max_queue=1; events { }", "\"thread_pool\" must have \"threads\" parameter"),
+        ("thread_pool p threads=1; events { } http { aio threads=q; }", "unknown thread pool \"q\""),
+        ("events { epoll_events x; }", "\"epoll_events\" directive invalid number"),
+        ("events { worker_aio_requests -1; }", "\"worker_aio_requests\" directive invalid number"),
+        ("events { epoll_events +1; }", "\"epoll_events\" directive invalid number"),
+        ("events { accept_mutex_delay x; }", "\"accept_mutex_delay\" directive invalid value"),
+        ("events { epoll_events 1; epoll_events 1; }", "\"epoll_events\" directive is duplicate"),
+        ("timer_resolution x; events { }", "\"timer_resolution\" directive invalid value"),
+        ("events { timer_resolution 1s; }", "\"timer_resolution\" directive is not allowed here"),
+    ] {
+        assert_eq!(build_text(conf).unwrap_err(), format!("{err} in t.conf:1"), "{conf}");
+    }
+    assert!(build_text("thread_pool p threads=1 foo=1; events { }").is_ok());
+}
+
+#[test]
+fn quic_bpf_is_accepted_as_a_no_op() {
+    // Accepted without a stage test, as the user decided in #814.
+    let server = "http { server { listen 127.0.0.1:8080; } }";
+    for value in ["on", "off"] {
+        assert!(build_text(&format!("quic_bpf {value};\n{server}")).is_ok(), "{value}");
+        let (built, notes) = analyzed(&format!("quic_bpf {value};\n{server}"));
+        assert!(built.is_ok() && notes.is_empty(), "{value}: {built:?} {notes:?}");
+    }
+    for (text, error) in [
+        ("http { quic_bpf on; }", "\"quic_bpf\" directive is not allowed here in t.conf:1"),
+        ("quic_bpf yes;", "invalid value \"yes\" in \"quic_bpf\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("quic_bpf;", "invalid number of arguments in \"quic_bpf\" directive in t.conf:1"),
+        ("quic_bpf on off;", "invalid number of arguments in \"quic_bpf\" directive in t.conf:1"),
+        ("quic_bpf on;\nquic_bpf off;", "\"quic_bpf\" directive is duplicate in t.conf:2"),
+    ] {
+        assert_eq!(build_text(text).unwrap_err(), error, "{text}");
+    }
+}
+
+#[test]
+fn load_module_is_checked_as_nginx_does_and_loads_nothing() {
+    // The files, under the prefix build_text gives: an ELF header is all twinx looks at.
+    let dir = analysis_dir("load_module");
+    std::fs::create_dir_all(dir.join("modules")).unwrap();
+    let elf = [b"\x7fELF".as_slice(), &[0; 60]].concat();
+    for name in ["ngx_http_geoip_module.so", "ngx_stream_geoip_module.so", "ngx_http_image_filter_module.so"] {
+        std::fs::write(dir.join("modules").join(name), &elf).unwrap();
+    }
+    std::fs::write(dir.join("short.so"), &elf[..63]).unwrap();
+    std::fs::write(dir.join("text.so"), [b'#'; 64]).unwrap();
+    let prefix = dir.parent().unwrap();
+    // Given before events, which build_text adds first when there is none.
+    let server = "events { }\nhttp { server { listen 127.0.0.1:8080; } }";
+    let absolute = dir.join("modules/ngx_stream_geoip_module.so").display().to_string();
+    // A module twinx lacks is accepted too: loading it has no effect, its directives are still refused.
+    for path in ["load_module/modules/ngx_http_geoip_module.so", &absolute, "load_module/modules/ngx_http_image_filter_module.so"] {
+        assert!(build_text(&format!("load_module {path};\n{server}")).is_ok(), "{path}");
+        let (built, notes) = analyzed(&format!("load_module {path};\n{server}"));
+        assert!(built.is_ok(), "{path}: {built:?}");
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+    assert!(build_text(&format!("load_module load_module/modules/ngx_http_geoip_module.so;\nload_module {absolute};\n{server}")).is_ok());
+    assert_eq!(build_text("load_module load_module/modules/ngx_http_image_filter_module.so;\nevents { }\nhttp { image_filter_buffer 1m; }").unwrap_err(),
+        "\"image_filter_buffer\" directive is not supported by twinx: it needs libgd in t.conf:3");
+    let failed = |name: &str, why: &str| {
+        let full = prefix.join(name).display().to_string();
+        format!("dlopen() \"{full}\" failed ({full}: {why}) in t.conf:1")
+    };
+    let refused = [
+        // A file that is not there fails as in nginx, with glibc's dlerror() text.
+        ("load_module load_module/missing.so;\nevents { }".to_string(), failed("load_module/missing.so", "cannot open shared object file: No such file or directory")),
+        ("load_module load_module/modules;\nevents { }".to_string(), failed("load_module/modules", "cannot read file data: Is a directory")),
+        ("load_module load_module/short.so;\nevents { }".to_string(), failed("load_module/short.so", "file too short")),
+        ("load_module load_module/text.so;\nevents { }".to_string(), failed("load_module/text.so", "invalid ELF header")),
+        ("load_module load_module/modules/ngx_http_geoip_module.so;\nload_module load_module/../load_module/modules/ngx_http_geoip_module.so;\nevents { }".to_string(), "module \"ngx_http_geoip_module\" is already loaded in t.conf:2".to_string()),
+    ];
+    for (text, error) in refused {
+        assert_eq!(build_text(&text).unwrap_err(), error, "{text}");
+        assert_eq!(analyzed(&text).0.unwrap_err(), error, "{text}");
+    }
+    let refused = [
+        ("events { }\nload_module modules/ngx_http_geoip_module.so;", "\"load_module\" directive is specified too late in t.conf:2"),
+        ("load_module;\nevents { }", "invalid number of arguments in \"load_module\" directive in t.conf:1"),
+        ("load_module a b;\nevents { }", "invalid number of arguments in \"load_module\" directive in t.conf:1"),
+        ("http { load_module modules/ngx_http_geoip_module.so; }\nevents { }", "\"load_module\" directive is not allowed here in t.conf:1"),
+    ];
+    for (text, error) in refused {
+        assert_eq!(build_text(text).unwrap_err(), error, "{text}");
+        assert_eq!(analyzed(text).0.unwrap_err(), error, "{text}");
+    }
+}
+
+#[test]
+fn env_keeps_and_sets_variables_as_nginx_does() {
+    let c = build_text("env A;\nenv B=1;\nenv C=x=y;\nenv A=2;\nenv MISSING;\nevents { }").unwrap();
+    assert_eq!(c.env, ["A", "B=1", "C=x=y", "A=2", "MISSING"]);
+    let pairs = |v: Vec<(std::ffi::OsString, std::ffi::OsString)>| v.into_iter().map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect::<Vec<_>>();
+    let parent = [("PATH", "/bin"), ("A", "a"), ("TZ", "UTC"), ("HOME", "/h")];
+    let env = |c: &Config, parent: &[(&str, &str)]| pairs(c.environment(parent.iter().map(|(k, v)| ((*k).into(), (*v).into()))));
+    // Everything else is left out; TZ is kept though not named; the first A wins, as getenv() finds it.
+    assert_eq!(env(&c, &parent), ["A=a", "B=1", "C=x=y", "TZ=UTC"]);
+    // A name the parent does not have is not set; neither is TZ.
+    assert_eq!(env(&c, &[("PATH", "/bin")]), ["B=1", "C=x=y", "A=2"]);
+    // TZ named by "env" is not added again.
+    let tz = build_text("env TZ=JST-9;\nevents { }").unwrap();
+    assert_eq!(env(&tz, &parent), ["TZ=JST-9"]);
+    assert_eq!(env(&build_text("events { }").unwrap(), &parent), ["TZ=UTC"]);
+    // Any argument is taken, as ngx_set_env takes it.
+    assert!(build_text("env =x;\nevents { }").is_ok());
+    assert_eq!(build_text("events { }\nhttp { env A; }").unwrap_err(), "\"env\" directive is not allowed here in t.conf:2");
+}
+
+#[test]
+fn debug_connection_is_ignored_with_nginx_warning_as_in_a_build_without_debug() {
+    // Any one argument, as ngx_event_debug_connection reads the address only --with-debug.
+    let c = build_text("events {\ndebug_connection 127.0.0.1;\ndebug_connection unix:;\ndebug_connection not-an-address.invalid;\n}").unwrap();
+    let warning = |line: usize| format!("\"debug_connection\" is ignored, you need to rebuild nginx using --with-debug option to enable it in t.conf:{line}");
+    assert_eq!(c.warnings, [warning(2), warning(3), warning(4)]);
+    let (built, notes) = analyzed("events {\ndebug_connection 10.0.0.1/8;\n}");
+    assert_eq!(built.unwrap().warnings, [warning(2)]);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(build_text("debug_connection 127.0.0.1;\nevents { }").unwrap_err(), "\"debug_connection\" directive is not allowed here in t.conf:1");
+}

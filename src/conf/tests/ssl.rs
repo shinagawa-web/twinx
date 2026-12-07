@@ -1,0 +1,385 @@
+use super::*;
+
+#[test]
+fn ssl_buffer_size_below_what_rustls_makes_is_refused_in_a_server_that_does_tls() {
+    let tls = |size: &str| build_text(&format!("events {{ }} http {{ ssl_buffer_size {size}; server {{ listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; }} }}"));
+    assert_eq!(tls("26").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (26) is not implemented by twinx in t.conf:1");
+    assert_eq!(tls("0").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (0) is not implemented by twinx in t.conf:1");
+    assert_eq!(tls("27").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(27));
+    assert!(tls("1k").is_ok());
+    assert!(build_text("events { } http { ssl_buffer_size 0; server { listen 127.0.0.1:8080; } }").is_ok());
+}
+
+#[test]
+fn shared_session_caches() {
+    let c = build_text("http { server { ssl_session_cache builtin shared:SSL:1m; } server { ssl_session_cache builtin; } server { ssl_session_cache none; } }").unwrap();
+    assert_eq!(c.servers.iter().map(|s| s.level.ssl_sessions.zone.is_some()).collect::<Vec<_>>(), [true, false, false]);
+}
+
+#[test]
+fn ssl_refused() {
+    let refused = |text: &str| build_text(&format!("http {{ {text} }}")).unwrap_err();
+    let pair = "ssl_certificate c.crt; ssl_certificate_key c.key;";
+    assert_eq!(refused("server { listen 127.0.0.1:8080; ssl_certificate c.crt; }"), "no \"ssl_certificate_key\" is defined for certificate \"c.crt\"");
+    assert_eq!(refused(&format!("server {{ {pair} ssl_certificate d.crt; }}")), "no \"ssl_certificate_key\" is defined for certificate \"d.crt\"");
+    assert_eq!(refused(&format!("server {{ {pair} ssl_verify_client optional; }}")), "no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client");
+    assert_eq!(refused("server { ssl_reject_handshake on; ssl_verify_client optional_no_ca; ssl_ocsp on; }"), "\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"");
+    assert_eq!(refused("server { listen 127.0.0.1:8443 ssl; }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:1");
+    assert_eq!(refused("server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; }\nserver { listen 127.0.0.1:8443; }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:2");
+    assert_eq!(refused("server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; }\nserver { listen 127.0.0.1:8443 default_server; }"), "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in t.conf:2");
+    assert!(build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; } server { listen 127.0.0.1:8443; ssl_reject_handshake on; } }").is_ok());
+    assert_eq!(refused("ssl_session_cache shared:S:1k;"), "session cache \"shared:S:1k\" is too small in t.conf:1");
+    assert_eq!(refused("ssl_session_cache shared:S:1x;"), "invalid session cache \"shared:S:1x\" in t.conf:1");
+    assert_eq!(refused("ssl_session_cache builtin:1k;"), "invalid session cache \"builtin:1k\" in t.conf:1");
+    assert_eq!(refused("ssl_session_cache builtin:;"), "invalid session cache \"builtin:\" in t.conf:1");
+    assert!(build_text("http { ssl_session_cache builtin:1000; }").is_ok());
+    let builtin = |conf: &str| build_text(&format!("http {{ server {{ {conf} }} }}")).unwrap().servers[0].level.ssl_sessions.builtin;
+    assert_eq!(builtin("ssl_session_cache builtin:1000;"), 1000);
+    assert_eq!(builtin("ssl_session_cache builtin;"), 20480);
+    assert_eq!(builtin("ssl_session_cache builtin:1 builtin;"), 20480);
+    assert_eq!(builtin("ssl_session_cache builtin builtin:7;"), 7);
+    assert_eq!(builtin("ssl_session_cache shared:B:1m builtin:7;"), 7);
+    assert_eq!(refused("ssl_session_cache shared:S:1m; server { ssl_session_cache builtin shared:S:2m; }"), "the size 2097152 of shared memory zone \"S\" conflicts with already declared size 1048576 in t.conf:1");
+    assert!(build_text("http { ssl_session_cache shared:S:1m; server { ssl_session_cache shared:S:1m; } }").is_ok());
+}
+
+#[test]
+fn grpc_ssl_ciphers_set_the_suites_offered_to_the_backend() {
+    let c = build_text("http { server { listen 127.0.0.1:8080; grpc_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256; location / { grpc_pass grpcs://127.0.0.1:8081; } location /p/ { proxy_pass https://127.0.0.1:8081; } } }").unwrap();
+    let suites = |l: &Level, grpc: bool| { let ssl = if grpc { &l.grpc_ssl } else { &l.proxy_ssl }; ssl.tls.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).collect::<Vec<_>>() };
+    let (g, p) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+    assert_eq!(suites(g, true).last(), Some(&rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256));
+    assert_eq!(suites(g, true).iter().filter(|s| !format!("{s:?}").starts_with("TLS13")).count(), 1);
+    assert!(suites(p, false).len() > suites(g, true).len());
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_ciphers NOPE; } } }").unwrap_err();
+    assert!(e.contains("SSL_CTX_set_cipher_list(\"NOPE\") failed"), "{e}");
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_ciphers @SECLEVEL=0; } } }").unwrap_err();
+    assert!(e.contains("\"grpc_ssl_ciphers\" value"), "{e}");
+    assert!(build_text("http { server { listen 127.0.0.1:8080; location / { grpc_ssl_ciphers NOPE; } } }").is_ok());
+}
+
+#[test]
+fn uwsgi_ssl_ciphers_set_the_suites_offered_to_the_backend() {
+    let c = build_text("http { server { listen 127.0.0.1:8080; uwsgi_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; location / { uwsgi_pass suwsgi://127.0.0.1:8081; } location /p/ { proxy_pass https://127.0.0.1:8081; } } }").unwrap();
+    let suites = |ssl: &SslTo| ssl.tls.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect::<Vec<_>>();
+    let (u, p) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+    assert_eq!(suites(&u.uwsgi_ssl), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
+    assert!(suites(&p.proxy_ssl).len() > 1);
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { uwsgi_pass suwsgi://127.0.0.1:8081; uwsgi_ssl_ciphers @SECLEVEL=0; } } }").unwrap_err();
+    assert!(e.contains("\"uwsgi_ssl_ciphers\" value"), "{e}");
+}
+
+#[test]
+fn grpc_ssl_settings_are_apart_from_proxy_ssl() {
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8081; grpc_ssl_verify on; } } }").unwrap_err();
+    assert!(e.contains("no grpc_ssl_trusted_certificate for grpc_ssl_verify"), "{e}");
+    assert!(build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; grpc_ssl_verify on; } } }").is_ok());
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { grpc_ssl_verify_depth x; } } }").unwrap_err();
+    assert!(e.contains("invalid value \"x\" in \"grpc_ssl_verify_depth\" directive"), "{e}");
+    let c = build_text("http { grpc_ssl_name $host; grpc_ssl_server_name on; server { listen 127.0.0.1:8080; grpc_ssl_certificate $arg_c.crt; grpc_ssl_certificate_key k.key; location / { } } }").unwrap();
+    let l = &c.servers[0].level;
+    assert!(l.grpc_ssl.name.is_some() && l.grpc_ssl.server_name && l.grpc_ssl.certificate_vars.is_some());
+    assert!(l.proxy_ssl.name.is_none() && !l.proxy_ssl.server_name && l.proxy_ssl.certificate_vars.is_none());
+    assert_eq!(ssl_to("grpc_ssl_crl"), Some((1, "crl")));
+    assert_eq!(ssl_to("proxy_ssl_protocols"), Some((0, "protocols")));
+    assert_eq!(ssl_to("uwsgi_ssl_conf_command"), Some((2, "conf_command")));
+    assert_eq!(ssl_to("grpc_ssl_ciphers"), Some((1, "ciphers")));
+}
+
+#[test]
+fn upstream_ssl_conf_commands_are_kept_per_module_and_replaced_as_a_whole() {
+    let c = build_text("http { proxy_ssl_conf_command Options -SessionTicket; uwsgi_ssl_conf_command Certificate c.crt; server { listen 127.0.0.1:8080; \
+        location / { proxy_ssl_conf_command PrivateKey k.key; } location /u { } } }").unwrap();
+    let (own, inherited) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
+    assert_eq!(own.proxy_ssl.conf_commands.len(), 1);
+    assert!(own.proxy_ssl.conf_commands[0].0 == "PrivateKey" && own.proxy_ssl.conf_commands[0].1.ends_with("/k.key"));
+    assert_eq!(inherited.proxy_ssl.conf_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
+    assert!(inherited.uwsgi_ssl.conf_commands[0].1.ends_with("/c.crt") && inherited.grpc_ssl.conf_commands.is_empty());
+}
+
+#[test]
+fn upstream_ssl_conf_commands_are_carried_out_or_refused() {
+    let proxied = |commands: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; location / {{ proxy_pass https://127.0.0.1:8443; {commands} }} }} }}"));
+    for ok in ["proxy_ssl_conf_command Groups X25519;", "proxy_ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384; proxy_ssl_conf_command CipherString ECDHE-RSA-AES128-GCM-SHA256;",
+        "proxy_ssl_conf_command MinProtocol TLSv1.3; proxy_ssl_conf_command Options -SessionTicket;", "proxy_ssl_conf_command Protocol -TLSv1.3;"] {
+        assert!(proxied(ok).is_ok(), "{ok}");
+    }
+    assert_eq!(proxied("proxy_ssl_conf_command Curves nothing;").unwrap_err(), "SSL_CONF_cmd(\"Curves\", \"nothing\") failed");
+    assert_eq!(proxied("proxy_ssl_conf_command VerifyMode Peer;").unwrap_err(), "\"VerifyMode\" in \"proxy_ssl_conf_command\" is not implemented by twinx");
+    // A module that is not used makes no context, so its commands are not carried out, as in nginx.
+    assert!(proxied("grpc_ssl_conf_command VerifyMode Peer;").is_ok());
+    let grpc = "http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8443; grpc_ssl_conf_command SignatureAlgorithms RSA+SHA256; } } }";
+    assert_eq!(build_text(grpc).unwrap_err(), "\"SignatureAlgorithms\" in \"grpc_ssl_conf_command\" is not implemented by twinx");
+    let stream = |commands: &str| build_text(&format!("stream {{ server {{ listen 127.0.0.1:8080; proxy_pass 127.0.0.1:8443; proxy_ssl on; {commands} }} }}"));
+    assert!(stream("proxy_ssl_conf_command Groups X25519; proxy_ssl_conf_command MaxProtocol TLSv1.2;").is_ok());
+    assert!(stream("proxy_ssl_conf_command NumTickets 1;").unwrap_err().starts_with("\"NumTickets\" in \"proxy_ssl_conf_command\" is not implemented by twinx"));
+}
+
+#[test]
+fn proxy_ssl_verify() {
+    let e = build_text("http { proxy_ssl_verify on; server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; } } }").unwrap_err();
+    assert!(e.contains("no proxy_ssl_trusted_certificate for proxy_ssl_verify"), "{e}");
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_ssl_verify_depth x; } } }").unwrap_err();
+    assert!(e.contains("invalid value \"x\" in \"proxy_ssl_verify_depth\" directive"), "{e}");
+    let c = build_text("http { proxy_ssl_verify on; proxy_ssl_name $host; server { listen 127.0.0.1:8080; location / { proxy_ssl_verify_depth 2; } } }").unwrap();
+    assert!(c.servers[0].level.proxy_ssl.verify && c.servers[0].level.proxy_ssl.name.is_some());
+}
+
+#[test]
+fn ssl_certificates_of_a_level_replace_those_inherited() {
+    let c = build_text("http { ssl_certificate_compression on; ssl_certificate a$ssl_server_name.crt; ssl_certificate_key a$ssl_server_name.key; server { listen 127.0.0.1:8080; ssl_certificate b$ssl_server_name.crt; ssl_certificate_key b$ssl_server_name.key; ssl_certificate c$ssl_server_name.crt; ssl_certificate_key c$ssl_server_name.key; ssl_certificate_compression off; } server { listen 127.0.0.1:8081; } }").unwrap();
+    let names = |files: &[PathBuf]| files.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    let (own, inherited) = (&c.servers[0].level, &c.servers[1].level);
+    assert_eq!((names(&own.ssl_certificate), names(&own.ssl_certificate_key)), (vec!["b$ssl_server_name.crt".to_string(), "c$ssl_server_name.crt".into()], vec!["b$ssl_server_name.key".to_string(), "c$ssl_server_name.key".into()]));
+    assert_eq!(names(&inherited.ssl_certificate), ["a$ssl_server_name.crt"]);
+    assert_eq!((own.ssl_certificate_compression, inherited.ssl_certificate_compression), (false, true));
+    assert!(c.servers.iter().all(|s| s.tls.is_some()));
+}
+
+#[test]
+fn proxy_ssl_certificate_cache() {
+    assert!(cert_cache("proxy_ssl_certificate_cache", &["off".into()]).unwrap().is_none());
+    assert!(cert_cache("proxy_ssl_certificate_cache", &["max=4".into(), "inactive=1s".into(), "valid=2s".into()]).unwrap().is_some());
+    assert_eq!(cert_cache("proxy_ssl_certificate_cache", &["valid=2s".into()]).unwrap_err(), "\"proxy_ssl_certificate_cache\" must have the \"max\" parameter");
+    assert_eq!(cert_cache("ssl_certificate_cache", &[]).unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter");
+    assert_eq!(cert_cache("proxy_ssl_certificate_cache", &["max=0".into()]).unwrap_err(), "invalid parameter \"max=0\"");
+    assert_eq!(cert_cache("proxy_ssl_certificate_cache", &["size=1".into()]).unwrap_err(), "invalid parameter \"size=1\"");
+    let c = build_text("http { server { listen 127.0.0.1:8080; proxy_ssl_certificate $arg_c.crt; proxy_ssl_certificate_key k.key; location / { } } }").unwrap();
+    assert!(c.servers[0].level.proxy_ssl.certificate_vars.is_some());
+    let c = build_text("http { server { listen 127.0.0.1:8080; proxy_ssl_certificate \"\"; proxy_ssl_certificate_key \"\"; location / { } } }").unwrap();
+    assert!(c.servers[0].level.proxy_ssl.certificate_vars.is_none());
+}
+
+#[test]
+fn ssl_protocols() {
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(protocols(&args(&["TLSv1", "TLSv1.2"])).unwrap(), [true, false]);
+    assert_eq!(protocols(&args(&["tlsv1.3"])).unwrap(), [false, true]);
+    assert_eq!(protocols(&args(&["TLSv1.4"])).unwrap_err(), "invalid value \"TLSv1.4\"");
+    // As nginx: each ssl_protocols at a level adds to the earlier ones, and a protocol named
+    // again only warns.
+    let c = build_text("events { } http { ssl_protocols TLSv1.2 tlsv1.2; server { ssl_protocols TLSv1; ssl_protocols TLSv1.3 TLSv1; } }").unwrap();
+    assert_eq!(c.warnings, ["duplicate value \"tlsv1.2\" in t.conf:1", "duplicate value \"TLSv1\" in t.conf:1"]);
+    assert_eq!(c.servers[0].level.ssl_protocols, [false, true]);
+    let c = build_text("events { } stream { ssl_protocols TLSv1.2; server { listen 127.0.0.1:8443; ssl_protocols TLSv1.3; ssl_protocols TLSv1.2 TLSv1.3; return x; } }").unwrap();
+    assert_eq!(c.warnings, ["duplicate value \"TLSv1.3\" in t.conf:1"]);
+    let c = build_text("events { } mail { ssl_protocols TLSv1.2 TLSv1.2; }").unwrap();
+    assert_eq!(c.warnings, ["duplicate value \"TLSv1.2\" in t.conf:1"]);
+    assert_eq!(build_text("events { } stream { ssl_protocols TLSv1.2; ssl_protocols x; }").unwrap_err(), "invalid value \"x\" in t.conf:1");
+    let c = build_text("http { ssl_protocols TLSv1.2; server { listen 127.0.0.1:8080; } }").unwrap();
+    assert_eq!(c.servers[0].level.ssl_protocols, [true, false]);
+}
+
+#[test]
+fn upstream_ssl_protocols_add_up_and_warn_as_nginx_does() {
+    // proxy_ssl_protocols, grpc_ssl_protocols and uwsgi_ssl_protocols are bitmasks too: each
+    // one at a level adds to the earlier ones, a protocol named again only warns.
+    for m in ["proxy", "grpc", "uwsgi"] {
+        let c = build_text(&format!("events {{ }} http {{ server {{ location / {{ {m}_ssl_protocols TLSv1.2; {m}_ssl_protocols TLSv1.3 tlsv1.2; }} }} }}")).unwrap();
+        assert_eq!(c.warnings, ["duplicate value \"tlsv1.2\" in t.conf:1"], "{m}");
+        let l = &c.servers[0].locations[0].level;
+        assert_eq!([&l.proxy_ssl, &l.grpc_ssl, &l.uwsgi_ssl][["proxy", "grpc", "uwsgi"].iter().position(|n| *n == m).unwrap()].protocols, [true, true], "{m}");
+        // A lower level starts again from nothing.
+        let c = build_text(&format!("events {{ }} http {{ {m}_ssl_protocols TLSv1.2; server {{ location / {{ {m}_ssl_protocols TLSv1.3; }} }} }}")).unwrap();
+        assert!(c.warnings.is_empty(), "{m}");
+        assert_eq!(build_text(&format!("http {{ {m}_ssl_protocols TLSv1.2; {m}_ssl_protocols x; }}")).unwrap_err(), "invalid value \"x\" in t.conf:1");
+    }
+    let c = build_text("events { } stream { proxy_ssl_protocols TLSv1.3; server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9001; proxy_ssl on; proxy_ssl_protocols TLSv1.2; proxy_ssl_protocols TLSv1.2 TLSv1; } }").unwrap();
+    assert_eq!(c.warnings, ["duplicate value \"TLSv1.2\" in t.conf:1"]);
+    assert_eq!(c.stream[0].proxy_ssl_protocols, [true, false]);
+}
+
+#[test]
+fn upstream_ssl_protocols_twinx_cannot_speak_are_refused_only_where_used() {
+    // nginx makes no context where the module is not used: only TLS 1.0 there still warns (#1046).
+    for m in ["proxy", "grpc", "uwsgi"] {
+        let c = build_text(&format!("events {{ }} http {{ server {{ location / {{ {m}_ssl_protocols TLSv1; {m}_ssl_protocols TLSv1; }} }} }}")).unwrap();
+        assert_eq!(c.warnings, ["duplicate value \"TLSv1\" in t.conf:1"], "{m}");
+    }
+    // A lower level that uses it makes it again, and is refused.
+    assert!(build_text("events { } http { server { location / { proxy_ssl_protocols TLSv1; location /a { proxy_pass https://127.0.0.1:8081; } } } }").is_err());
+}
+
+#[test]
+fn ssl_session_timeout_invalid_value_is_told_as_nginx_does() {
+    for conf in ["http { ssl_session_timeout x; }", "http { server { ssl_session_timeout -1; } }", "mail { auth_http 127.0.0.1:80; ssl_session_timeout x; }", "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; ssl_session_timeout 1y1x; } }"] {
+        assert_eq!(build_text(conf).unwrap_err(), "\"ssl_session_timeout\" directive invalid value in t.conf:1", "{conf}");
+    }
+}
+
+#[test]
+fn ssl_stapling() {
+    let c = build_text("http { ssl_stapling on; ssl_stapling_verify on; ssl_stapling_responder http://127.0.0.1:8081/; server { ssl_stapling_file resp.der; } }").unwrap();
+    let l = &c.servers[0].level;
+    assert_eq!((l.ssl_stapling, l.ssl_stapling_verify, l.ssl_stapling_responder.as_deref()), (true, true, Some("http://127.0.0.1:8081/")));
+    assert!(l.ssl_stapling_file.as_ref().unwrap().ends_with("resp.der"));
+    assert!(build_text("http { ssl_stapling_responder https://a; }").is_ok());
+}
+
+#[test]
+fn ssl_ocsp() {
+    let c = build_text("http { ssl_ocsp leaf; ssl_ocsp_responder http://127.0.0.1:8080/x; ssl_ocsp_cache shared:OCSP:1m; ssl_verify_client optional_no_ca; server { listen 127.0.0.1:8080; ssl_ocsp_cache off; } }").unwrap();
+    let level = &c.servers[0].level;
+    assert_eq!((level.ssl_ocsp, level.ssl_ocsp_responder.as_deref(), level.ssl_ocsp_cache.as_deref(), level.ssl_verify_client), (Some(true), Some("http://127.0.0.1:8080/x"), None, 3));
+    assert_eq!(ocsp_cache("shared:OCSP:1m"), Ok(Some("OCSP".to_string())));
+    assert_eq!(ocsp_cache("shared::1m"), Err("invalid value \"shared::1m\"".to_string()));
+    assert!(build_text("http { ssl_ocsp yes; }").unwrap_err().starts_with("invalid value \"yes\" in \"ssl_ocsp\" directive"));
+    // Like nginx, the URL is read only for a server that does TLS with "ssl_ocsp" on.
+    for text in ["http { ssl_ocsp_responder 1; }", "http { server { listen 127.0.0.1:8080; ssl_ocsp_responder 1; } }", "http { ssl_ocsp on; ssl_ocsp_responder 1; server { listen 127.0.0.1:8080; } }"] { assert!(build_text(text).is_ok(), "{text}") }
+    let text = "http { ssl_ocsp on; ssl_ocsp_responder https://a; server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; } }";
+    assert!(build_text(text).unwrap_err().starts_with("invalid URL prefix in OCSP responder \"https://a\""));
+}
+
+#[test]
+fn ssl_session_ticket_keys_replace_those_inherited() {
+    let c = build_text("http { ssl_session_ticket_key a; ssl_session_ticket_key b; server { } server { ssl_session_ticket_key c; } }").unwrap();
+    let names = |i: usize| c.servers[i].level.ssl_session_ticket_key.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    assert_eq!((names(0), names(1)), (vec!["a".to_string(), "b".to_string()], vec!["c".to_string()]));
+}
+
+#[test]
+fn ssl_ciphers_of_only_dhe_suites_are_refused_without_tls13() {
+    // rustls has no DHE suite: with TLS 1.3 off nothing is left, so the list is refused; with
+    // it on, as nginx always offers the TLS 1.3 suites, twinx offers those alone.
+    let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
+    let refused = |at: &str| format!("\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx in t.conf:{at}");
+    assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nserver {{ {tls}\nssl_ciphers DHE-RSA-AES128-GCM-SHA256; }} }}")).unwrap_err(), refused("3"));
+    assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nssl_ciphers kDHE;\nserver {{ {tls} }} }}")).unwrap_err(), refused("2"));
+    for text in [format!("http {{ ssl_ciphers DHE; server {{ {tls} }} }}"), format!("http {{ ssl_protocols TLSv1.2 TLSv1.3; ssl_ciphers DHE-RSA-AES128-GCM-SHA256; server {{ {tls} }} }}"), "http { ssl_protocols TLSv1.2; ssl_ciphers DHE; server { listen 127.0.0.1:8080; } }".to_string()] {
+        assert!(build_text(&text).is_ok(), "{text}");
+    }
+}
+
+#[test]
+fn ssl_session_ticket_keys_with_early_data_are_refused() {
+    let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
+    let refused = |at: &str| format!("\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx in t.conf:{at}");
+    // Both inherited from http: the server is named; one in the server: that directive is.
+    assert_eq!(build_text(&format!("http {{ ssl_session_ticket_key k; ssl_early_data on;\nserver {{ {tls} }} }}")).unwrap_err(), refused("2"));
+    assert_eq!(build_text(&format!("http {{ ssl_session_ticket_key k;\nserver {{ {tls}\nssl_early_data on; }} }}")).unwrap_err(), refused("3"));
+    assert_eq!(build_text(&format!("http {{ ssl_early_data on;\nserver {{ {tls}\nssl_session_ticket_key k; }} }}")).unwrap_err(), refused("3"));
+    // No tickets, early data off where the server is, or no TLS in the server: nothing is dropped.
+    for text in [format!("http {{ ssl_session_ticket_key k; ssl_early_data on; ssl_session_tickets off; server {{ {tls} }} }}"), format!("http {{ ssl_session_ticket_key k; ssl_early_data on; server {{ {tls} ssl_early_data off; }} }}"), "http { ssl_session_ticket_key k; ssl_early_data on; server { listen 127.0.0.1:8080; } }".to_string()] {
+        assert!(build_text(&text).is_ok(), "{text}");
+    }
+}
+
+#[test]
+fn ssl_conf_commands() {
+    // nginx applies them only to a server that does TLS.
+    for text in ["http { ssl_conf_command 1 1; }", "http { server { listen 127.0.0.1:8080; ssl_conf_command 1 1; } }"] { assert!(build_text(text).is_ok(), "{text}") }
+    let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command 1 1; } }";
+    assert!(build_text(text).unwrap_err().starts_with("SSL_CONF_cmd(\"1\", \"1\") failed"));
+    let mut options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: true, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
+    let commands = |c: &[(&str, &str)]| c.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+    let run = |c: &[(&str, &str)], options: &mut crate::tls::Options| server_conf_commands("ssl_conf_command", &commands(c), options);
+    let files = run(&[("Options", "-SessionTicket, -ServerPreference"), ("Certificate", "/c.crt"), ("PrivateKey", "/c.key")], &mut options).unwrap();
+    assert!(!options.sessions.tickets && !options.prefer);
+    assert_eq!(files, [vec![PathBuf::from("/c.crt")], vec![PathBuf::from("/c.key")]]);
+    run(&[("Options", "SessionTicket,ServerPreference,KTLS")], &mut options).unwrap();
+    assert!(options.sessions.tickets && options.prefer);
+    run(&[("options", "-sessionticket, ktls,-Ktls,-Compression")], &mut options).unwrap();
+    assert!(!options.sessions.tickets);
+    let refused = |what: &str| format!("{what} in \"ssl_conf_command\" is not implemented by twinx");
+    // OpenSSL does not know these: they fail as in nginx.
+    for (name, value) in [("Options", "KTLS,"), ("Options", "Nothing"), ("Protocol", "TLSv1.4"), ("MinProtocol", "tlsv1.2"), ("Groups", "nothing"), ("Ciphersuites", "TLS_NOTHING"), ("CipherString", "NOTHING"), ("Nothing", "1")] {
+        assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed"));
+    }
+    // OpenSSL takes these, twinx does not carry them out: refused, never dropped.
+    for ((name, value), what) in [(("Options", "Bugs"), "\"Options Bugs\""), (("Options", "-NoRenegotiation"), "\"Options -NoRenegotiation\""), (("Options", "Compression"), "\"Options Compression\""),
+        (("Protocol", "TLSv1.1"), "\"Protocol TLSv1.1\""), (("Protocol", "ALL"), "\"Protocol ALL\""), (("Ciphersuites", "TLS_AES_128_CCM_SHA256"), "\"Ciphersuites TLS_AES_128_CCM_SHA256\""),
+        (("SignatureAlgorithms", "RSA+SHA256"), "\"SignatureAlgorithms\""), (("numtickets", "4"), "\"NumTickets\""), (("VerifyCAFile", "/ca.crt"), "\"VerifyCAFile\"")] {
+        assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), refused(what), "{name} {value}");
+    }
+    let fresh = || crate::tls::Options { protocols: [true, true], ..options.clone() };
+    let protocols = |c: &[(&str, &str)]| { let mut o = fresh(); run(c, &mut o).map(|_| o.protocols) };
+    assert_eq!(protocols(&[("MinProtocol", "TLSv1.3")]), Ok([false, true]));
+    assert_eq!(protocols(&[("MaxProtocol", "TLSv1.2")]), Ok([true, false]));
+    assert_eq!(protocols(&[("MaxProtocol", "TLSv1.1")]), Ok([false, false]));
+    assert_eq!(protocols(&[("MinProtocol", "TLSv1.3"), ("MinProtocol", "None")]), Ok([true, true]));
+    // The bounds and the protocols on are kept apart, as in OpenSSL.
+    assert_eq!(protocols(&[("MinProtocol", "TLSv1.3"), ("Protocol", "TLSv1.2")]), Ok([false, true]));
+    assert_eq!(protocols(&[("Protocol", "-ALL,TLSv1.3,-SSLv3")]), Ok([false, true]));
+    assert_eq!(protocols(&[("Protocol", "-TLSv1.3"), ("Protocol", "+TLSv1.3")]), Ok([true, true]));
+    assert_eq!(protocols(&[("Ciphersuites", "")]), Ok([true, false]));
+    let mut o = fresh();
+    run(&[("CipherString", "ECDHE-RSA-AES128-GCM-SHA256"), ("Groups", "X25519:P-256"), ("Ciphersuites", "TLS_CHACHA20_POLY1305_SHA256:TLS_NOTHING:TLS_AES_256_GCM_SHA384")], &mut o).unwrap();
+    assert_eq!((o.ciphers.as_deref(), o.curves.as_deref()), (Some("ECDHE-RSA-AES128-GCM-SHA256"), Some("X25519:P-256")));
+    let names: Vec<_> = o.tls13.unwrap().iter().map(|s| format!("{:?}", s.suite())).collect();
+    assert_eq!(names, ["TLS13_CHACHA20_POLY1305_SHA256", "TLS13_AES_256_GCM_SHA384"]);
+    // A refused command stops serving at the server that does TLS, with the directive named.
+    let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command RecordPadding 16; } }";
+    assert_eq!(build_text(text).unwrap_err(), refused("\"RecordPadding\""));
+    let c = build_text("http { ssl_conf_command Options SessionTicket; server { listen 127.0.0.1:8080; ssl_conf_command Certificate c.crt; } }").unwrap();
+    let level = &c.servers[0].level;
+    assert_eq!(level.ssl_conf_command.len(), 1);
+    assert!(level.ssl_conf_command[0].1.ends_with("/c.crt") && level.ssl_conf_command[0].1.len() > "/c.crt".len());
+}
+
+#[test]
+fn proxy_send_lowat_is_ignored_with_a_warning_and_proxy_ssl_ciphers_is_taken() {
+    let c = build_text("http { server { location / { proxy_pass http://127.0.0.1:8081; proxy_send_lowat 1k; } } }").unwrap();
+    assert_eq!(c.warnings, ["\"proxy_send_lowat\" is not supported, ignored in t.conf:1"]);
+    assert!(build_text("http { server { location / { proxy_send_lowat x; } } }").unwrap_err().contains("\"proxy_send_lowat\" directive invalid value"));
+    let c = build_text("http { server { location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; } } }").unwrap();
+    let suites: Vec<_> = c.servers[0].locations[0].level.proxy_ssl.tls.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect();
+    assert_eq!(suites, [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
+    let e = build_text("http { server { location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_ciphers NOPE; } } }").unwrap_err();
+    assert!(e.contains("SSL_CTX_set_cipher_list(\"NOPE\") failed"), "{e}");
+}
+
+#[test]
+fn http3_stream_buffer_size_is_a_size_inherited_by_servers() {
+    let c = build_text("http { http3_stream_buffer_size 1m; server { } server { http3_stream_buffer_size 64; } }").unwrap();
+    assert_eq!((c.servers[0].level.http3_stream_buffer_size, c.servers[1].level.http3_stream_buffer_size), (1 << 20, 64));
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.http3_stream_buffer_size, 64 << 10);
+    let e = build_text("http { http3_stream_buffer_size 1x; }").unwrap_err();
+    assert!(e.contains("\"http3_stream_buffer_size\" directive invalid value"), "{e}");
+    assert!(build_text("http { server { location / { http3_stream_buffer_size 1k; } } }").is_err());
+}
+
+#[test]
+fn http3_and_quic_options_are_inherited_by_servers() {
+    let c = build_text("http { http3 off; http3_hq on; http3_max_concurrent_streams 10; quic_active_connection_id_limit 5; quic_gso on; server { } server { http3 on; http3_hq off; http3_max_concurrent_streams 1; quic_active_connection_id_limit 3; } }").unwrap();
+    let options = |l: &Level| (l.http3, l.http3_hq, l.http3_max_concurrent_streams, l.quic_active_connection_id_limit);
+    assert_eq!(options(&c.servers[0].level), (false, true, 10, 5));
+    assert_eq!(options(&c.servers[1].level), (true, false, 1, 3));
+    assert_eq!(options(&build_text("http { server { } }").unwrap().servers[0].level), (true, false, 128, 2));
+    let gso = build_text("http { quic_gso on; server { } server { quic_gso off; } }").unwrap();
+    assert_eq!((gso.servers[0].level.quic_gso, gso.servers[1].level.quic_gso), (true, false));
+    assert!(!build_text("http { server { } }").unwrap().servers[0].level.quic_gso);
+    for (conf, err) in [
+        ("http3 yes;", "invalid value \"yes\" in \"http3\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("http3_max_concurrent_streams x;", "invalid number in t.conf:1"),
+        ("quic_active_connection_id_limit x;", "invalid number in t.conf:1"),
+        ("quic_gso on; quic_gso on;", "\"quic_gso\" directive is duplicate in t.conf:1"),
+        ("quic_gso yes;", "invalid value \"yes\" in \"quic_gso\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+        ("server { location / { http3_hq on; } }", "\"http3_hq\" directive is not allowed here in t.conf:1"),
+    ] {
+        assert_eq!(build_text(&format!("http {{ {conf} }}")).unwrap_err(), err, "{conf}");
+    }
+}
+
+#[test]
+fn quic_host_key_must_be_a_file_with_a_key() {
+    let dir = std::env::temp_dir().join(format!("twinx-quic-host-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("host.key"), "x".repeat(32)).unwrap();
+    std::fs::write(dir.join("empty.key"), "").unwrap();
+    let built = |name: &str| build(&crate::config::parse(&format!("events {{ }} http {{ server {{ quic_host_key {name}; }} }}"), Path::new("t.conf")).unwrap(), &dir);
+    assert_eq!(built("host.key").unwrap().servers[0].level.quic_host_key.as_deref(), Some("x".repeat(32).as_bytes()));
+    let empty = dir.join("empty.key");
+    assert_eq!(built("empty.key").unwrap_err(), format!("\"{}\" zero key size in t.conf:1", empty.display()));
+    let missing = dir.join("missing.key");
+    assert_eq!(built("missing.key").unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", missing.display()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quic_retry_is_a_flag_inherited_by_servers() {
+    let c = build_text("http { quic_retry on; server { } server { quic_retry off; } }").unwrap();
+    assert_eq!((c.servers[0].level.quic_retry, c.servers[1].level.quic_retry), (true, false));
+    assert!(!build_text("http { server { } }").unwrap().servers[0].level.quic_retry);
+    assert!(build_text("http { quic_retry yes; }").is_err());
+    assert!(build_text("http { server { location / { quic_retry on; } } }").is_err());
+}

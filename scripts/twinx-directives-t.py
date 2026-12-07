@@ -11,7 +11,7 @@ reason: NOT_ALLOWED or ARG_COUNT. The verdicts come from the table, which
 scripts/nginx-directives.py generates from nginx's source. The test ends with
 "accepted: N of M" and "refused: N of M".
 
-An accepted case of a directive in LACKS of src/conf.rs, one twinx refuses on
+An accepted case of a directive in LACKS of src/conf/mod.rs, one twinx refuses on
 purpose as it lacks what the directive needs (libgd for image_filter, libxslt
 for xslt), is a "twinx refuses" case instead: nginx must accept it, and twinx
 must name its reason, "directive is not supported by twinx: it needs ...". The
@@ -40,7 +40,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 TABLE = REPO / "src" / "nginx_directives.rs"
-CONF = REPO / "src" / "conf.rs"
+CONF = REPO / "src" / "conf" / "mod.rs"
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_directives.t"
 
 # Sample arguments valid where the directive is allowed: (arguments, block body).
@@ -508,7 +508,7 @@ def geoip_files():
 
 
 def lacks():
-    """(name or prefix ending in *, what twinx lacks) of LACKS in src/conf.rs."""
+    """(name or prefix ending in *, what twinx lacks) of LACKS in src/conf/mod.rs."""
     text = re.search(r"^const LACKS: [^=]+= &\[\n(.*?)^\];", CONF.read_text(), re.M | re.S).group(1)
     return [(n, needs) for names, needs in re.findall(r'\(&\[([^\]]*)\], "([^"]+)"\)', text)
             for n in re.findall(r'"([^"]+)"', names)]
@@ -527,7 +527,7 @@ def directive(name, args, body):
     return f"{text} {body}" if body is not None else f"{text};"
 
 
-# Directives nginx does not have, as in src/conf.rs's test of them (task 1.1):
+# Directives nginx does not have, as in the test of them in src/conf/tests/analysis.rs (task 1.1):
 # (name, arguments, block body), tried in a location in serving mode only.
 UNKNOWN = [
     ("more_set_headers", ['"X: y"'], None),

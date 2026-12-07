@@ -1,0 +1,141 @@
+use super::*;
+
+#[test]
+fn chunked_transfer_encoding() {
+    let c = build_text("http { server { location /a { chunked_transfer_encoding off; } location /b { } } }").unwrap();
+    let l = &c.servers[0].locations;
+    assert_eq!((l[0].level.chunked, l[1].level.chunked), (false, true));
+    assert!(build_text("http { chunked_transfer_encoding x; }").is_err());
+}
+
+#[test]
+fn body_files_and_no_limit() {
+    let c = build_text("http { server { client_max_body_size 0; client_body_in_file_only clean; client_body_temp_path /t 1 2; } }").unwrap();
+    let l = &c.servers[0].level;
+    assert_eq!((l.max_body, l.body_in_file_only, l.body_clean, l.body_temp_levels.as_slice()), (u64::MAX, true, true, &[1, 2][..]));
+    assert_eq!(build_text("http { client_body_in_file_only yes; }").unwrap_err(), "invalid value \"yes\" in t.conf:1");
+    assert_eq!(build_text("http { client_body_temp_path /t 0; }").unwrap_err(), "invalid value in t.conf:1");
+    assert_eq!(build_text("http { client_body_temp_path /t 5 6; }").unwrap_err(), "invalid value in t.conf:1");
+}
+
+#[test]
+fn headers_inherited() {
+    let c = build_text(
+        "http { add_header A a; add_trailer T t; server { \
+         location /m { add_header_inherit merge; add_header B b; add_trailer U u; } \
+         location /o { add_header_inherit off; add_trailer_inherit merge; } location /n { add_header B b; } } }",
+    )
+    .unwrap();
+    let names = |l: &Level| (l.add_header.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(""), l.add_trailer.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(""));
+    let [m, o, n] = [0, 1, 2].map(|i| names(&c.servers[0].locations[i].level));
+    assert_eq!((m.0.as_str(), m.1.as_str(), o.0.as_str(), o.1.as_str(), n.0.as_str(), n.1.as_str()), ("AB", "U", "", "T", "B", "T"));
+    assert_eq!(c.servers[0].locations[0].level.add_inherit, [Inherit::Merge, Inherit::On]);
+    assert_eq!(build_text("http { add_header_inherit yes; }").unwrap_err(), "invalid value \"yes\" in \"add_header_inherit\" directive, it must be \"on\", \"off\" or \"merge\" in t.conf:1");
+}
+
+#[test]
+fn max_headers() {
+    let c = build_text("http { max_headers 5; server { } server { max_headers 7; } }").unwrap();
+    assert_eq!((c.servers[0].level.max_headers, c.servers[1].level.max_headers), (5, 7));
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.max_headers, 1000);
+    assert_eq!(build_text("http { max_headers x; }").unwrap_err(), "invalid number in t.conf:1");
+}
+
+#[test]
+fn early_hints() {
+    let c = build_text("http { early_hints $uri 1; server { location / { } location /off { early_hints 0; } } }").unwrap();
+    let [on, off] = [0, 1].map(|i| c.servers[0].locations[i].level.early_hints.len());
+    assert_eq!((on, off), (2, 1));
+    assert!(build_text("http { server { early_hints; } }").is_err());
+}
+
+#[test]
+fn keepalive_settings() {
+    let c = build_text("http { server { keepalive_requests 2; keepalive_timeout 1 9; location /a { keepalive_timeout 30s; keepalive_time 1s; keepalive_disable none; } location /b { keepalive_disable safari msie6; } } }").unwrap();
+    let s = &c.servers[0];
+    let (a, b) = (&s.locations[0].level, &s.locations[1].level);
+    assert_eq!((s.level.keepalive_requests, s.level.keepalive_timeout, s.level.keepalive_header), (2, Duration::from_secs(1), Some(9)));
+    assert_eq!((a.keepalive_requests, a.keepalive_timeout, a.keepalive_header, a.keepalive_time), (2, Duration::from_secs(30), Some(9), Duration::from_secs(1)));
+    assert_eq!((a.keepalive_disable_msie6, a.keepalive_disable_safari, b.keepalive_disable_msie6, b.keepalive_disable_safari), (false, false, true, true));
+    assert_eq!((s.level.keepalive_time, s.level.keepalive_disable_msie6), (Duration::from_secs(3600), true));
+    assert_eq!(build_text("http { keepalive_requests x; }").unwrap_err(), "invalid number in t.conf:1");
+    assert_eq!(build_text("http { keepalive_timeout 1x; }").unwrap_err(), "\"keepalive_timeout\" directive invalid value in t.conf:1");
+    assert_eq!(build_text("http { keepalive_disable opera; }").unwrap_err(), "invalid value \"opera\" in t.conf:1");
+}
+
+#[test]
+fn header_buffers() {
+    let c = build_text("http { connection_pool_size 128; client_header_buffer_size 128; server { large_client_header_buffers 5 256; } }").unwrap();
+    assert_eq!((c.servers[0].level.header_buffer, c.servers[0].level.large_header_buffers), (128, (5, 256)));
+    let e = build_text("http { large_client_header_buffers 0 1k; }").unwrap_err();
+    assert_eq!(e, "\"large_client_header_buffers\" directive invalid value in t.conf:1");
+    assert!(build_text("http { connection_pool_size 1x; }").is_err());
+}
+
+#[test]
+fn reset_timedout_connection() {
+    let c = build_text("http { reset_timedout_connection on; server { location /a { reset_timedout_connection off; } location /b { } } server { } }").unwrap();
+    let (s, l) = (&c.servers[0], &c.servers[0].locations);
+    assert_eq!((s.level.reset_timedout_connection, l[0].level.reset_timedout_connection, l[1].level.reset_timedout_connection, c.servers[1].level.reset_timedout_connection), (true, false, true, true));
+    assert!(!build_text("http { server { } }").unwrap().servers[0].level.reset_timedout_connection);
+}
+
+#[test]
+fn lingering_close() {
+    let c = build_text("http { lingering_close always; server { location /a { lingering_close on; } location /b { } } server { lingering_close off; } }").unwrap();
+    let l = &c.servers[0].locations;
+    assert_eq!((l[0].level.lingering_close, l[1].level.lingering_close, c.servers[1].level.lingering_close), (Some(false), Some(true), None));
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.lingering_close, Some(false));
+    assert_eq!(build_text("http { lingering_close yes; }").unwrap_err(), "invalid value \"yes\" in \"lingering_close\" directive, it must be \"off\", \"on\" or \"always\" in t.conf:1");
+}
+
+#[test]
+fn sendfile() {
+    let of = |text: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; {text} }} }}")).map(|c| { let l = c.servers[0].level.clone(); (l.sendfile, l.sendfile_max_chunk, l.tcp_nopush, l.tcp_nodelay) });
+    assert_eq!(of(""), Ok((false, 2 << 20, false, true)));
+    assert_eq!(of("sendfile on; sendfile_max_chunk 0; tcp_nopush ON; tcp_nodelay off;"), Ok((true, 0, true, false)));
+    for (text, error) in [
+        ("sendfile_max_chunk x;", "\"sendfile_max_chunk\" directive invalid value"),
+        ("sendfile_max_chunk 1g;", "\"sendfile_max_chunk\" directive invalid value"),
+        ("tcp_nopush 1;", "invalid value \"1\" in \"tcp_nopush\" directive, it must be \"on\" or \"off\""),
+        ("tcp_nodelay on; tcp_nodelay on;", "\"tcp_nodelay\" directive is duplicate"),
+        ("sendfile_max_chunk 1; sendfile_max_chunk 1;", "\"sendfile_max_chunk\" directive is duplicate"),
+        ("location / { if ($args) { sendfile_max_chunk 1; } }", "\"sendfile_max_chunk\" directive is not allowed here"),
+        ("location / { if ($args) { tcp_nopush on; } }", "\"tcp_nopush\" directive is not allowed here"),
+    ] {
+        assert!(of(text).unwrap_err().starts_with(error), "{text} {:?}", of(text));
+    }
+    assert!(of("location / { if ($args) { sendfile on; } }").is_ok());
+    assert!(of("postpone_output 0; location / { postpone_output 2k; }").is_ok());
+    let postpone = |text: &str| build_text(&format!("http {{ server {{ listen 127.0.0.1:8080; {text} }} }}")).unwrap().servers[0].level.postpone_output;
+    assert_eq!((postpone(""), postpone("postpone_output 0;"), postpone("postpone_output 2k;")), (1460, 0, 2048));
+    for (text, error) in [
+        ("postpone_output x;", "\"postpone_output\" directive invalid value"),
+        ("postpone_output 1; postpone_output 1;", "\"postpone_output\" directive is duplicate"),
+        ("location / { if ($args) { postpone_output 1; } }", "\"postpone_output\" directive is not allowed here"),
+    ] {
+        assert!(of(text).unwrap_err().starts_with(error), "{text} {:?}", of(text));
+    }
+}
+
+#[test]
+fn send_timeout() {
+    let c = build_text("http { send_timeout 2s; server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8081; send_timeout 0; } }").unwrap();
+    assert_eq!((c.servers[0].level.send_timeout, c.servers[1].level.send_timeout), (Duration::from_secs(2), Duration::ZERO));
+    assert_eq!(build_text("http { }").unwrap().servers.first().map(|s| s.level.send_timeout), None);
+}
+
+#[test]
+fn http2_and_client_timeouts() {
+    let c = build_text("http { http2_chunk_size 1; client_body_timeout 2s; server { http2_max_concurrent_streams 1; client_header_timeout 3s; location / { output_buffers 2 1m; http2_chunk_size 64k; } } }").unwrap();
+    let (s, l) = (&c.servers[0].level, &c.servers[0].locations[0].level);
+    assert_eq!((s.http2_chunk_size, s.http2_max_concurrent_streams, s.client_header_timeout, l.client_body_timeout, l.http2_chunk_size), (1, 1, Duration::from_secs(3), Duration::from_secs(2), 64 << 10));
+    assert!(build_text("http { http2_chunk_size 0; }").is_err());
+    let c = build_text("http { http2_body_preread_size 2147483647; server { http2_body_preread_size 0; } server { } }").unwrap();
+    assert_eq!((c.servers[0].level.http2_body_preread_size, c.servers[1].level.http2_body_preread_size), (0, (1 << 31) - 1));
+    assert_eq!(build_text("http { server { } }").unwrap().servers[0].level.http2_body_preread_size, 1 << 16);
+    assert!(build_text("http { http2_body_preread_size 2147483648; }").is_err());
+    assert!(build_text("http { output_buffers 0 1m; }").is_err());
+    assert!(build_text("http { client_body_in_file_only CLEAN; client_body_in_single_buffer ON; }").is_ok());
+    assert!(build_text("http { http2_max_concurrent_streams x; }").is_err());
+}
