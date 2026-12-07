@@ -91,6 +91,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("proxy_ssl_server_name", SSM, 1, 1, false),
     ("proxy_ssl_name", SSM, 1, 1, false),
     ("proxy_ssl_verify", SSM, 1, 1, false),
+    ("proxy_ssl_ciphers", SSM, 1, 1, false),
+    ("proxy_ssl_protocols", SSM, 1, usize::MAX, false),
+    ("proxy_socket_keepalive", SSM, 1, 1, false),
     ("resolver", SSM | SUPS, 1, usize::MAX, false),
     ("resolver_timeout", SSM | SUPS, 1, 1, false),
     ("proxy_ssl_trusted_certificate", SSM, 1, 1, false),
@@ -2483,6 +2486,9 @@ impl Builder<'_> {
                 "proxy_ssl_password_file" => { s.proxy_ssl_files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
                 "proxy_ssl_certificate_cache" => s.proxy_ssl_cache = cert_cache(&d.name, &d.args).map_err(at)?,
                 "proxy_ssl_server_name" => { s.proxy_ssl_server_name = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "proxy_ssl_protocols" => { s.proxy_ssl_protocols = protocols(&d.args).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "proxy_ssl_ciphers" => { s.proxy_ssl_ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "proxy_socket_keepalive" => s.socket_keepalive = flag(d).map_err(at)?,
                 "server_names_hash_bucket_size" | "server_names_hash_max_size" => { size(&d.args[0]).map_err(|_| at("invalid value".into()))?; }
                 "resolver" if d.args == ["off"] => s.resolver = None,
                 "resolver" => s.resolver = Some(self.stream_resolver(d).map_err(at)?),
@@ -2611,7 +2617,7 @@ impl Builder<'_> {
             let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
             s.proxy_ssl_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
             // nginx carries the commands out only on the context it makes when proxy_ssl is on.
-            let mut protocols = [true, true];
+            let mut protocols = s.proxy_ssl_protocols;
             let done = if on { conf_commands("proxy_ssl_conf_command", &s.proxy_ssl_commands, &mut protocols)? } else { Commanded::default() };
             let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
                 (None, None) => fixed,
@@ -2620,7 +2626,9 @@ impl Builder<'_> {
             let cert = fixed.as_ref().filter(|_| !crate::config::analyzing()).map(|(c, k)| (c.as_path(), k.as_path(), s.proxy_ssl_files.2.as_deref()));
             let v = &s.proxy_ssl_verify;
             let verify = (on && v.0 && !crate::config::analyzing()).then(|| crate::tls::verify(v.1.as_deref(), v.2.as_deref(), v.3)).transpose()?;
-            let suites = done.ciphers.as_deref().map(crate::tls::ciphers).transpose()?;
+            // nginx reads the cipher list only when it proxies over TLS (ngx_stream_proxy_set_ssl),
+            // and a CipherString command replaces it, as in http.
+            let suites = done.ciphers.as_deref().or(s.proxy_ssl_ciphers.as_deref()).filter(|_| on).map(crate::tls::ciphers).transpose().map_err(|e| e.replace("\"ssl_ciphers\"", "\"proxy_ssl_ciphers\""))?;
             let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
             let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false) };
             s.proxy_ssl = if on { Some(crate::tls::client_suites((s.proxy_ssl_reuse, s.proxy_ssl_server_name, protocols), commanded, cert, verify)?) } else { None };
@@ -7473,7 +7481,7 @@ mod tests {
         // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
         let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
         assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), not_implemented("debug_connection"));
-        assert_eq!(build_text("stream { server { listen 1; return 1; proxy_socket_keepalive on; } }").unwrap_err(), not_implemented("proxy_socket_keepalive"));
+        assert_eq!(build_text("stream { server { listen 1; return 1; open_log_file_cache off; } }").unwrap_err(), not_implemented("open_log_file_cache"));
         // A name nginx does not have stays unknown.
         assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
     }
@@ -7712,9 +7720,9 @@ mod tests {
         assert!(built.is_ok(), "{built:?}");
         assert_eq!(notes, ["t.conf:2: \"debug_connection\" directive is not implemented by twinx"]);
         // What is inside a skipped block is looked at too.
-        let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; proxy_socket_keepalive on; proxy_pass u; } }");
+        let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; open_log_file_cache off; proxy_pass u; } }");
         assert!(built.is_ok(), "{built:?}");
-        assert_eq!(notes, ["t.conf:1: \"proxy_socket_keepalive\" directive is not implemented by twinx"]);
+        assert_eq!(notes, ["t.conf:1: \"open_log_file_cache\" directive is not implemented by twinx"]);
         // Serving is unchanged: it stops at the directive.
         assert_eq!(build_text("events { debug_connection 127.0.0.1; }").unwrap_err(), "\"debug_connection\" directive is not implemented by twinx in t.conf:1");
     }
@@ -7734,12 +7742,12 @@ mod tests {
         // A stream directive in http is refused there too.
         assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
         // Each directive is noted as not implemented, and what comes after is read to the end.
-        let text = "events { }\nstream {\nproxy_socket_keepalive on;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
+        let text = "events { }\nstream {\nopen_log_file_cache off;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
         let (built, notes) = analyzed(text);
         let built = built.unwrap();
         assert_eq!((built.servers.len(), built.mail.len(), built.stream.len()), (1, 1, 1));
         let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" directive is not implemented by twinx");
-        assert_eq!(notes, [noted("proxy_socket_keepalive", 3)]);
+        assert_eq!(notes, [noted("open_log_file_cache", 3)]);
         // One nginx does not have is noted as unknown, as in http.
         let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
         assert!(built.is_ok(), "{built:?}");
@@ -7813,6 +7821,47 @@ mod tests {
         ] {
             assert_eq!(err(conf, ""), e, "{conf}");
             assert_eq!(err("", conf), e, "{conf}");
+        }
+    }
+
+    #[test]
+    fn stream_proxy_ssl_ciphers_protocols_and_socket_keepalive_are_read_as_nginx_does() {
+        // The versions a client offers: rustls shows them only in its Debug output.
+        let versions = |c: &rustls::ClientConfig| { let d = format!("{c:?}"); let v = &d[d.find("versions: [").unwrap()..]; let v = &v[..v.find(']').unwrap()]; (v.contains("TLSv1_2"), v.contains("TLSv1_3")) };
+        let build = |stream: &str, server: &str| build_text(&format!("stream {{ {stream} server {{ listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9001; {server} }} }}"));
+        let tls12 = |c: &Config| c.stream[0].proxy_ssl.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect::<Vec<_>>();
+        // Each is accepted in stream and in a stream server, and reaches the upstream TLS client.
+        let all = "proxy_ssl on; proxy_ssl_protocols TLSv1.2; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; proxy_socket_keepalive on;";
+        for c in [build(all, "").unwrap(), build("", all).unwrap(), build("proxy_ssl_protocols TLSv1.2; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; proxy_socket_keepalive on;", "proxy_ssl on;").unwrap()] {
+            let s = &c.stream[0];
+            assert!(s.socket_keepalive);
+            let client = s.proxy_ssl.as_ref().unwrap();
+            assert_eq!(versions(client), (true, false));
+            assert_eq!(tls12(&c), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
+        }
+        // A server that sets one gets its own client, with what it inherits for the rest.
+        let c = build("proxy_ssl on; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384;", "proxy_ssl_protocols TLSv1.3;").unwrap();
+        let client = c.stream[0].proxy_ssl.as_ref().unwrap();
+        assert_eq!(versions(client), (false, true));
+        assert_eq!(tls12(&c), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
+        // The defaults: TLSv1.2 and TLSv1.3, nginx's DEFAULT ciphers, no keepalive.
+        let c = build("proxy_ssl on;", "").unwrap();
+        let client = c.stream[0].proxy_ssl.as_ref().unwrap();
+        assert!(versions(client) == (true, true) && !c.stream[0].socket_keepalive);
+        assert_eq!(tls12(&c).len(), 6);
+        // nginx reads the cipher list only when it proxies over TLS.
+        assert!(build("proxy_ssl_ciphers NOPE;", "").is_ok());
+        let e = build("proxy_ssl_ciphers NOPE;", "proxy_ssl on;").unwrap_err();
+        assert!(e.contains("SSL_CTX_set_cipher_list(\"NOPE\") failed"), "{e}");
+        for (conf, e) in [
+            ("proxy_socket_keepalive maybe;", "invalid value \"maybe\" in \"proxy_socket_keepalive\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("proxy_socket_keepalive on; proxy_socket_keepalive off;", "\"proxy_socket_keepalive\" directive is duplicate in t.conf:1"),
+            ("proxy_ssl_protocols TLSv9;", "invalid value \"TLSv9\" in t.conf:1"),
+            ("proxy_ssl_ciphers a; proxy_ssl_ciphers b;", "\"proxy_ssl_ciphers\" directive is duplicate in t.conf:1"),
+            ("proxy_ssl_ciphers a b;", "invalid number of arguments in \"proxy_ssl_ciphers\" directive in t.conf:1"),
+        ] {
+            assert_eq!(build(conf, "").err().unwrap_or_default(), e, "{conf}");
+            assert_eq!(build("", conf).err().unwrap_or_default(), e, "{conf}");
         }
     }
 
