@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: directio and
 # directio_alignment take effect (#1017). For a file of at least the directio
 # size, nginx sets O_DIRECT on the file's descriptor (ngx_open_cached_file,
