@@ -111,7 +111,6 @@ Of the 628 directive names nginx has, twinx accepts 599 and does not accept 29. 
 twinx accepts these options and does nothing with them, because what they change is not seen by a client. Each has a case in `harness/nginx-tests/extra/twinx_noop.t` showing that nginx 1.30.6 and twinx give the same response with it set.
 
 - `access_log ... buffer=` / `flush=`: twinx writes each line when its request ends, so lines appear earlier than with nginx, never later; the response is the same.
-- `postpone_output`: only decides how a response is split into writes; the bytes the client gets are the same.
 - `output_buffers`: only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the response is the same.
 - `proxy_cache_path ... loader_files=` / `loader_sleep=` / `loader_threshold=`: only pace nginx's cache loader process, which twinx does not have; the answers, from the upstream and from the cache, are the same. twinx checks the values as nginx does.
 - `ssl_conf_command Options KTLS`: only lets OpenSSL hand TLS to the kernel; twinx keeps TLS in its own process, and the answers are the same.
@@ -127,7 +126,6 @@ twinx accepts these options and does nothing with them, because what they change
 - `multi_accept`: only decides whether a worker accepts all new connections at once or one at a time; the answers are the same. twinx checks the value as nginx does.
 - `accept_mutex`: only makes nginx's workers take turns accepting connections; the answers are the same. twinx checks the value as nginx does.
 - `use`: only chooses nginx's connection processing method; twinx has its own, and the answers are the same. twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`, `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`.
-- `worker_cpu_affinity`: only binds worker processes to CPUs; the answers are the same. twinx checks the masks as nginx does.
 - `gzip_buffers`: only sizes the buffers nginx compresses a response into; twinx compresses in its own, and the body after decoding is the same. twinx checks the values as nginx does.
 - `reset_timedout_connection`: only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx checks the value as nginx does.
 - `ssl_dhparam`: nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3 suites alone.
