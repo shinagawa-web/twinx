@@ -1231,6 +1231,8 @@ pub struct Level {
     pub ssl_verify_client: u8,
     pub ssl_trusted_certificate: Option<PathBuf>,
     pub ssl_dhparam: Option<PathBuf>,
+    /// "ssl_buffer_size": the most plaintext bytes nginx gathers before each SSL_write, and where it is.
+    pub ssl_buffer_size: Option<(u64, String)>,
     pub ssl_client_certificate: Option<PathBuf>,
     pub ssl_crl: Option<PathBuf>,
     pub ssl_verify_depth: usize,
@@ -3268,8 +3270,16 @@ impl Builder<'_> {
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
         // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
+        // nginx gathers at most ssl_buffer_size bytes before each SSL_write, so no TLS record carries
+        // more plaintext. rustls cannot make records of fewer than 27 plaintext bytes (32 with the
+        // header), so such a size is refused in a server that does TLS, or only noted when checking.
+        if let Some((size, at)) = l.ssl_buffer_size.as_ref().filter(|b| b.0 < crate::tls::MIN_BUFFER && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake)) {
+            let what = format!("\"ssl_buffer_size\" below {} bytes ({size}) is not implemented by twinx", crate::tls::MIN_BUFFER);
+            if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
+        }
         if !crate::config::analyzing() {
-            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options)).transpose()?;
+            let buffer = l.ssl_buffer_size.as_ref().map(|b| b.0);
+            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options).map(|t| t.with_buffer(buffer))).transpose()?;
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
@@ -3526,8 +3536,7 @@ impl Builder<'_> {
                 // Only checked: rustls has no DHE suites, so nginx's DH parameters are never used
                 // with the ECDHE clients both answer; the file must still be there, as nginx reads it.
                 "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
-                // Only checked: the TLS record size does not change what a client gets.
-                "ssl_buffer_size" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
                 "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
                 "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
@@ -6426,6 +6435,16 @@ mod tests {
         assert_eq!(build_text("worker_processes 2; events { }").unwrap().workers, 2);
         assert!(build_text("worker_processes auto; events { }").unwrap().workers >= 1);
         assert_eq!(build_text("worker_processes x;").unwrap_err(), "invalid value \"x\" in \"worker_processes\" directive in t.conf:1");
+    }
+
+    #[test]
+    fn ssl_buffer_size_below_what_rustls_makes_is_refused_in_a_server_that_does_tls() {
+        let tls = |size: &str| build_text(&format!("events {{ }} http {{ ssl_buffer_size {size}; server {{ listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; }} }}"));
+        assert_eq!(tls("26").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (26) is not implemented by twinx in t.conf:1");
+        assert_eq!(tls("0").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (0) is not implemented by twinx in t.conf:1");
+        assert_eq!(tls("27").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(27));
+        assert!(tls("1k").is_ok());
+        assert!(build_text("events { } http { ssl_buffer_size 0; server { listen 127.0.0.1:8080; } }").is_ok());
     }
 
     #[test]
