@@ -356,12 +356,11 @@ impl Zone {
     /// a temporary file is left; a file whose name is not an entry's, or too small to be one, or
     /// one the zone has no room for, is removed.
     fn add_file(&self, file: &std::path::Path) {
-        let Some(name) = file.file_name().and_then(|n| n.to_str()) else { return };
-        if name.ends_with(".tmp") { return }
-        let md5 = (name.len() == 32 && name.is_ascii()).then(|| (0..16).map(|i| u8::from_str_radix(&name[2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>()).flatten();
+        if file.extension().is_some_and(|e| e == "tmp") { return }
+        let Some(md5) = loaded_key(file) else { return };
         let Ok(meta) = std::fs::symlink_metadata(file) else { return };
         let bsize = self.dir.as_deref().and_then(fs).map_or(512, |f| f.0);
-        let added = md5.filter(|_| meta.len() >= 8).and_then(|m| <[u8; 16]>::try_from(m).ok()).is_some_and(|md5| self.keys.locked(|t| {
+        let added = md5.filter(|_| meta.len() >= 8).is_some_and(|md5| self.keys.locked(|t| {
             let now = crate::clock::seconds();
             if let Some(i) = t.find(&md5) { t.slots[i].accessed = now; t.push(i); return true }
             if t.head.count >= t.capacity { t.head.watermark = t.head.count - t.head.count / 8; return false }
@@ -589,13 +588,38 @@ fn blocks(m: &std::fs::Metadata, bsize: u64) -> u64 {
     size.div_ceil(bsize)
 }
 
+/// The key the cache loader reads from a file's path, as ngx_http_file_cache_add_file does:
+/// None for a temporary file of nginx's, whose path ends in a dot and 10 more characters, which
+/// is left; Some(None) for a path shorter than 32 bytes or whose last 32 are not hex digits,
+/// which is removed; else the key, from the last 32 bytes of the path.
+fn loaded_key(file: &std::path::Path) -> Option<Option<[u8; 16]>> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = file.as_os_str().as_bytes();
+    if path.len() < 32 { return Some(None) }
+    if path.len() >= 32 + 1 + 10 && path[path.len() - 11] == b'.' { return None }
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let tail = &path[path.len() - 32..];
+    let mut md5 = [0; 16];
+    for (i, b) in md5.iter_mut().enumerate() {
+        let (Some(hi), Some(lo)) = (hex(tail[2 * i]), hex(tail[2 * i + 1])) else { return Some(None) };
+        *b = (hi << 4) | lo;
+    }
+    Some(Some(md5))
+}
+
 /// The files under dir, as nginx's cache loader walks them (ngx_walk_tree): what is neither a
-/// file nor a directory is removed.
+/// file nor a directory is removed, and a directory whose path ends in "/temp" is not walked
+/// (ngx_http_file_cache_manage_directory), as it may hold the temporary files of a
+/// *_temp_path.
 fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+    use std::os::unix::ffi::OsStrExt;
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let Ok(kind) = e.file_type() else { continue };
-        if kind.is_dir() { walk(&e.path(), files) } else if kind.is_file() { files.push(e.path()) } else { let _ = std::fs::remove_file(e.path()); }
+        let path = e.path();
+        if kind.is_dir() {
+            if !path.as_os_str().as_bytes().ends_with(b"/temp") { walk(&path, files) }
+        } else if kind.is_file() { files.push(path) } else { let _ = std::fs::remove_file(path); }
     }
 }
 
@@ -966,6 +990,39 @@ mod tests {
         store(&z, "e");
         assert!(z.get("e").is_some() && again.get("e").is_none());
         assert_eq!(again.load(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_reads_keys_as_nginx() {
+        let md5 = "0123456789abcdefABCDEF0123456789";
+        let key = |p: &str| loaded_key(std::path::Path::new(p));
+        let want = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89];
+        assert_eq!(key(&format!("/c/{md5}")), Some(Some(want)));
+        // The key is the last 32 characters of the path, whatever comes before them.
+        assert_eq!(key(&format!("/c/x-{md5}")), Some(Some(want)));
+        // nginx's temporary files, a dot and 10 digits after the name, are left.
+        assert_eq!(key(&format!("/c/{md5}.0000000001")), None);
+        // Too short, or not hex digits in the last 32: removed.
+        assert_eq!(key("/c/0123"), Some(None));
+        assert_eq!(key(&format!("/c/{}", "g".repeat(32))), Some(None));
+        assert_eq!(key(&format!("/c/+1{}", &md5[2..])), Some(None));
+    }
+
+    #[test]
+    fn loader_skips_temp_directories() {
+        let (z, dir) = zone("loadtemp", 1 << 20, (u64::MAX, 0), Manager::default());
+        let temp = dir.join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(temp.join("0000000001"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("ab")).unwrap();
+        std::fs::write(dir.join("ab").join("junk"), b"x").unwrap();
+        let nginx_temp = dir.join(format!("{}.0000000002", "0".repeat(32)));
+        std::fs::write(&nginx_temp, b"x").unwrap();
+        assert_eq!(z.load(), None);
+        assert!(temp.join("0000000001").exists() && nginx_temp.exists());
+        assert!(!dir.join("ab").join("junk").exists());
+        assert_eq!(z.keys.locked(|t| t.head.count), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
