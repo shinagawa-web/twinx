@@ -63,17 +63,13 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
 }
 
 /// The listening sockets a worker accepts on: of the sockets of an address with reuseport, only
-/// its own, the others closed as nginx's ngx_event_process_init does, so the kernel sends it no
-/// connection it would not take.
+/// its own. As nginx's ngx_event_process_init, which skips the other workers' sockets but does
+/// not close them, the worker still holds them all; it only polls its own.
 pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::Result<Vec<(TcpListener, SocketAddr)>> {
-    use std::os::fd::AsRawFd;
     let mut mine = Vec::new();
     for (i, (l, addr)) in listeners.iter().enumerate() {
         let clones: Vec<usize> = listeners.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
-        if clones.len() == 1 || clones.get(worker % clones.len()) == Some(&i) { mine.push((l.try_clone()?, *addr)); continue }
-        // SAFETY: the worker never drops the master's listeners (it ends with process::exit), so
-        // this descriptor is closed once, here.
-        unsafe { libc::close(l.as_raw_fd()) };
+        if clones.len() == 1 || clones.get(worker % clones.len()) == Some(&i) { mine.push((l.try_clone()?, *addr)) }
     }
     Ok(mine)
 }
