@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""Generate src/nginx_directives.rs: every directive nginx has.
-
-It clones nginx's source at TAG shallowly into a temporary directory and
-reads every module's ngx_command_t array under src/core, src/event,
-src/http, src/stream and src/mail. For each directive it takes its name,
-its module, its contexts, the number of arguments it takes and whether it
-is a block. A flag it does not know stops it.
-
-Usage: scripts/nginx-directives.py [--source DIR]
-
---source reads an nginx checkout already at TAG instead of cloning one.
-"""
 
 import argparse
 import os
@@ -24,7 +12,6 @@ REPO = "https://github.com/nginx/nginx"
 DIRS = ["core", "event", "http", "stream", "mail"]
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "nginx_directives.rs")
 
-# Context flags, in the order the Rust enum lists them.
 CONTEXTS = {
     "NGX_MAIN_CONF": "Main",
     "NGX_ANY_CONF": "Any",
@@ -44,7 +31,6 @@ CONTEXTS = {
 }
 CONTEXT_ORDER = list(CONTEXTS.values())
 
-# Argument counts each NGX_CONF_TAKE* flag allows.
 TAKES = {
     "NGX_CONF_NOARGS": [0],
     "NGX_CONF_TAKE1": [1],
@@ -66,7 +52,6 @@ ARG_KINDS = {
     "NGX_CONF_2MORE": "TwoOrMore",
     "NGX_CONF_ANY": "Any",
 }
-# Flags that say nothing about where or how a directive is written.
 IGNORED = {"NGX_DIRECT_CONF"}
 
 COMMANDS_RE = re.compile(r"ngx_command_t\s+(\w+)\[\]\s*=\s*\{(.*?)\n\};", re.S)
@@ -80,7 +65,6 @@ def fail(msg):
 
 
 def defines(root):
-    """Every #define in the tree whose name could be a flag."""
     out = {}
     for d in DIRS:
         for dirpath, _, files in os.walk(os.path.join(root, "src", d)):
@@ -94,7 +78,6 @@ def defines(root):
 
 
 def tokens(expr, macros, where, seen=()):
-    """The flag names in expr, with macros expanded."""
     out = []
     for tok in re.split(r"[|()\s]+", expr):
         if not tok:

@@ -23,18 +23,13 @@ pwhash = "1"
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
 quinn-proto = { version = "0.11", default-features = false }
 
-# quinn-proto with a patch so that twinx never starts a QUIC key update on its own
-# before the confidentiality limit (#880); see vendor/quinn-proto/PATCH.md.
 [patch.crates-io]
 quinn-proto = { path = "vendor/quinn-proto" }
 
 [profile.release]
-# One unit: the functions a request goes through are inlined across modules.
 codegen-units = 1
 lto = "fat"
 
-# The quick build for tests (the judge, local runs of the harness): no LTO and every
-# core. Shipped binaries and performance numbers stay on release.
 [profile.fast]
 inherits = "release"
 lto = false

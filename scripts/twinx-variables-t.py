@@ -1,24 +1,4 @@
 #!/usr/bin/env python3
-"""Generate harness/nginx-tests/extra/twinx_variable_names.t from src/nginx_variables.rs.
-
-The test checks that a reference to each variable of the table does not stop
-the reading of a configuration: nginx's -t (for twinx, "twinx check") goes to
-the end. There is one case for each variable of the table, in the protocol it
-belongs to: in http "return 200 $name;" in a location, in stream
-"return $name;" in a server. A prefix variable (such as http_ or arg_) is
-referenced with a sample suffix (PREFIX_SAMPLES). A variable of a dynamic
-module of the reference image is preceded by the load_module of that module
-(DYNAMIC).
-
-The variables of LEFT_OUT are not written: nginx itself cannot make them
-valid in the reference image. -v lists them with their reason.
-
-The names of STREAM_REFUSED are referenced in stream the same way: nginx
-does not have them there and stops with 'unknown "name" variable', so their
-cases expect the reading to stop.
-
-Usage: scripts/twinx-variables-t.py [-v]
-"""
 
 import os
 import re
@@ -32,7 +12,6 @@ ENTRY = re.compile(
     r'NginxVariable \{ name: "([^"]+)", protocol: "([^"]+)", module: "([^"]+)", prefix: (true|false) \}'
 )
 
-# The suffix a prefix variable is referenced with.
 PREFIX_SAMPLES = {
     "arg_": "a",
     "cookie_": "a",
@@ -47,17 +26,13 @@ PREFIX_SAMPLES = {
 
 MODULES_DIR = "/usr/lib/nginx/modules"
 
-# (protocol, module) -> the dynamic module of the reference image to load.
 DYNAMIC = {
     ("http", "geoip"): "ngx_http_geoip_module.so",
     ("stream", "geoip"): "ngx_stream_geoip_module.so",
 }
 
-# (name, protocol) -> why nginx itself cannot make it valid in the reference image.
 LEFT_OUT = {}
 
-# Names nginx 1.30.6 refuses in stream: one it has nowhere, and http ones
-# (plain and prefixed) that the stream module does not have.
 STREAM_REFUSED = [
     "nope",
     "request_uri",

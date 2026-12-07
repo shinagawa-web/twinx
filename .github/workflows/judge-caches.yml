@@ -1,23 +1,10 @@
 name: judge-caches
 
-# Builds main, with and without its unit tests, and measures nginx on every push to
-# main, and saves them in the Actions cache under the keys judge.yml restores
-# (harness/judge-keys.sh). The builds are saved under main's commit, every push, so that
-# a pull request builds incrementally on the newest main (#1097).
-# judge.yml cannot save them itself: runs on pull_request_target may only read the
-# cache ("Cache mode: read", "cache write denied: token has no writable scopes",
-# #727), and runs on a push to main may write it. A push whose keys are already
-# saved (docs and the like) only looks them up.
-#
-# Only main's code runs here, and as in the judge only in containers
-# (harness/judge.sh); the results are written on the runner, by the harness.
-
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
-# Only the newest main matters to the next judge.
 concurrency:
   group: judge-caches
   cancel-in-progress: true
@@ -26,8 +13,6 @@ permissions:
   contents: read
 
 jobs:
-  # build: the whole target directory after cargo build (judge.yml's shards);
-  # unit: after cargo test --no-run as well (judge.yml's unit job).
   deps:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -53,7 +38,6 @@ jobs:
           key: ${{ steps.keys.outputs[matrix.kind] }}${{ github.sha }}
           lookup-only: true
 
-      # From scratch, not on an older cache: nothing stale piles up in what is saved.
       - name: Build main
         if: steps.cache.outputs.cache-hit != 'true'
         env:
@@ -91,12 +75,10 @@ jobs:
           key: ${{ steps.keys.outputs.reference }}
           lookup-only: true
 
-      # As in judge.yml: ssl_ktls.t runs only where the kernel's TLS module is loaded.
       - name: Load the kernel's TLS module
         if: steps.cache.outputs.cache-hit != 'true'
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
-      # From a copy of the harness, as the judge runs it.
       - name: Run nginx-tests against nginx
         if: steps.cache.outputs.cache-hit != 'true'
         run: |

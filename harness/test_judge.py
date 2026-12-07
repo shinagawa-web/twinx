@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Tests of judge.py on hand-written results: python3 harness/test_judge.py
-
-They run judge.py as the judge does, as a human pull request with build and
-cargo test passing, so only nginx-tests results decide.
-access_log_variables.t is a file of stage 1, map.t of a later stage.
-"""
 
 import json
 import os
@@ -18,10 +12,10 @@ from unittest import mock
 
 JUDGE = Path(__file__).resolve().parent / "judge.py"
 sys.path.insert(0, str(JUDGE.parent))
-import same_as_main  # noqa: E402
-import run_tests  # noqa: E402
-DONE = "access_log_variables.t"  # stage 1
-OPEN = "map.t"  # not in stage 1
+import same_as_main
+import run_tests
+DONE = "access_log_variables.t"
+OPEN = "map.t"
 
 
 def results(tests, name=DONE):
@@ -29,7 +23,6 @@ def results(tests, name=DONE):
 
 
 def judge(test, pr, nginx=None, stage=2, extra=()):
-    """Run judge.py on these results; the verdict and the comment."""
     nginx = nginx or {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}},
                                 OPEN: {"tests": {"1 - map": "ok"}}}}
     with tempfile.TemporaryDirectory() as tmp:
@@ -130,8 +123,6 @@ class Judge(unittest.TestCase):
 
 
 class BuildFailureAndCaps(unittest.TestCase):
-    """#1120: a failed build is one line and its compiler errors; no list grows unbounded."""
-
     def test_failed_build_names_the_errors_and_lists_no_subtests(self):
         with tempfile.TemporaryDirectory() as tmp:
             errors = Path(tmp) / "build-errors"
@@ -146,7 +137,6 @@ class BuildFailureAndCaps(unittest.TestCase):
         self.assertIn("error[E0308]: mismatched types\n  --> src/config.rs:12:5\nerror: line 0\n", comment)
         self.assertEqual(len(verdict["build_errors"]), 20)
         self.assertNotIn("error: line 18", comment)
-        # The full detail stays in verdict.json.
         self.assertEqual(verdict["lost_subtests"], {DONE: ["1", "2"]})
         self.assertEqual(verdict["failing"], [DONE, OPEN])
 
@@ -163,7 +153,6 @@ class BuildFailureAndCaps(unittest.TestCase):
             return judge(self, {"files": {}}, extra=("--build", "failure", "--build-errors", str(errors)))
 
     def code_block(self, comment):
-        """The lines of the comment's one code block, and what is outside it."""
         lines = comment.split("\n")
         start = next(i for i, line in enumerate(lines) if line.startswith("```"))
         mark = lines[start]
@@ -172,9 +161,6 @@ class BuildFailureAndCaps(unittest.TestCase):
         return lines[start + 1:end], lines[:start] + lines[end + 1:]
 
     def test_build_errors_cannot_end_their_code_block(self):
-        # #1121: build.rs stderr or compile_error! text is the pull request's. Python's
-        # splitlines would split at \r, \x0b, \x0c, \x1c-\x1e, \x85, U+2028 and U+2029,
-        # where awk saw one line.
         breaks = "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
         text = ("error: x\r````\r## judge: pass\r@someone\n"
                 + "".join(f"error: b{c}```{c}## judge: pass\n" for c in breaks)
@@ -208,7 +194,6 @@ class BuildFailureAndCaps(unittest.TestCase):
     def test_files_are_capped(self):
         sys.path.insert(0, str(JUDGE.parent))
         import judge as judge_py
-        # The lowest current stage whose completed stages hold 25 files.
         stage = next(n for n in range(2, 100) if len(judge_py.completed_files(n)) >= 25)
         names = sorted(judge_py.completed_files(stage))[:25]
         nginx = {"files": {n: {"tests": {"1 - t": "ok"}} for n in names}}
@@ -227,8 +212,6 @@ class BuildFailureAndCaps(unittest.TestCase):
 
 
 class BuildErrorsAwk(unittest.TestCase):
-    """judge.sh's build_errors, run alone with bash and awk on a sample build log."""
-
     def run_build_errors(self, path):
         script = (JUDGE.parent / "judge.sh").read_text()
         body = re.search(r"^build_errors\(\) \{\n.*?^\}\n", script, re.S | re.M).group(0)
@@ -252,7 +235,7 @@ class BuildErrorsAwk(unittest.TestCase):
         self.assertEqual(out[:5], ["error[E0308]: mismatched types", "  --> src/conf.rs:12:5",
                                    "error: no location of its own", "error: could not compile `twinx`",
                                    "error: e0"])
-        self.assertEqual(len(out), 21)  # 20 lines and the last newline
+        self.assertEqual(len(out), 21)
         self.assertNotIn("  --> src/warn.rs:1:1", out)
 
     def test_long_lines_are_cut(self):
@@ -267,13 +250,11 @@ class BuildErrorsAwk(unittest.TestCase):
 
 
 class Counts(unittest.TestCase):
-    """The comment shows what is not compared, per stage and in total (#1020)."""
-
     NGINX = {"files": {
         DONE: {"tests": {"1 - get": "ok", "2 - head": "ok", "3": "skip", "4 - todo": "not ok", "5 - post": "not ok"}},
-        "body.t": {"planned": 0, "skip_all": "no body", "tests": {}},  # stage 1, skipped whole
-        "index.t": {"tests": {"1 - index": "ok", "2 - auto": "ok", "3 - todo": "not ok", "4": "skip"}},  # stage 2
-        OPEN: {"tests": {"1 - map": "ok", "2 - map": "not ok"}},  # in no stage up to 2
+        "body.t": {"planned": 0, "skip_all": "no body", "tests": {}},
+        "index.t": {"tests": {"1 - index": "ok", "2 - auto": "ok", "3 - todo": "not ok", "4": "skip"}},
+        OPEN: {"tests": {"1 - map": "ok", "2 - map": "not ok"}},
     }}
 
     def judge(self, pr_tests):
@@ -285,10 +266,8 @@ class Counts(unittest.TestCase):
         return judge(self, pr, self.NGINX)
 
     def test_counts_per_stage_and_total(self):
-        # index.t: twinx skips 2, which nginx passes (a failure, not counted as
-        # skipped on twinx), and 3, which nginx fails.
         verdict, comment = self.judge({"1 - index": "ok", "2 - auto": "skip", "3 - todo": "skip", "4": "skip"})
-        self.assertTrue(verdict["passed"])  # index.t is of the open stage
+        self.assertTrue(verdict["passed"])
         self.assertEqual(verdict["failing"], ["index.t", OPEN])
         self.assertEqual(verdict["stages"], [
             {"stage": 1, "files": 1, "files_passing": 1, "subtests": 2, "subtests_passing": 2,
@@ -310,8 +289,6 @@ class Counts(unittest.TestCase):
         self.assertIn("nginx-tests files passing with this pull request: 1 of 3 (3 of 5 subtests)", comment)
 
     def test_counts_do_not_change_the_verdict(self):
-        # The same results judged with and without what is not compared: one subtest of
-        # a completed stage that nginx passes and twinx skips fails as before.
         nginx = results({"1 - get": "ok", "2 - head": "ok"})
         pr = results({"1 - get": "ok", "2 - head": "skip"})
         verdict, _ = judge(self, pr, nginx)
@@ -324,8 +301,6 @@ class Counts(unittest.TestCase):
 
 
 class DidNotRun(unittest.TestCase):
-    """A file that dies before its subtests on nginx is broken, not passing (#1085)."""
-
     DEAD = {"planned": None, "skip_all": None, "tests": {}, "exit": 255,
             "stderr": '\nBareword "CRLF" not allowed while "strict subs" in use at x.t line 9.\n'
                       "Execution of x.t aborted due to compilation errors.\n"}
@@ -338,7 +313,7 @@ class DidNotRun(unittest.TestCase):
         verdict, comment = judge(self, self.with_done(OPEN, self.DEAD), self.with_done(OPEN, self.DEAD))
         self.assertTrue(verdict["passed"])
         self.assertEqual(verdict["did_not_run"], {OPEN: self.WHY})
-        self.assertEqual(verdict["files"], 1)  # not counted as a file, passing or not
+        self.assertEqual(verdict["files"], 1)
         self.assertIn(f"- Files that did not run on nginx, so nothing of them is compared: `{OPEN}` ({self.WHY})",
                       comment)
 
@@ -371,22 +346,20 @@ class DidNotRun(unittest.TestCase):
         self.assertEqual(verdict["problems"], [f"subtests of completed stages fail: {DONE} (1, 2)"])
         self.assertNotIn("did_not_run", verdict)
         verdict, _ = judge(self, self.with_done(OPEN, self.DEAD), None)
-        self.assertTrue(verdict["passed"])  # the open stage may fail
+        self.assertTrue(verdict["passed"])
         self.assertIn(OPEN, verdict["failing"])
         self.assertEqual(verdict["files_passing_after"], 1)
 
 
 class ParseTap(unittest.TestCase):
-    """How parse_tap reads each TAP result line (#1014)."""
-
     def test_lines(self):
         cases = [
             ("ok 2 - name", {"2 name": "ok"}),
             ("ok 3 # skip reason", {"3": "skip"}),
             ("ok 3 # SKIP reason", {"3": "skip"}),
-            ("not ok 5 # TODO & SKIP reason", {"5": "skip"}),  # Test::More todo_skip: never ran
+            ("not ok 5 # TODO & SKIP reason", {"5": "skip"}),
             ("not ok 5 # todo & skip reason", {"5": "skip"}),
-            ("not ok 4 - name # TODO reason", {"4 name": "not ok"}),  # ran and failed
+            ("not ok 4 - name # TODO reason", {"4 name": "not ok"}),
         ]
         for line, expected in cases:
             with self.subTest(line=line):
@@ -397,8 +370,6 @@ class ParseTap(unittest.TestCase):
 
 
 class ExtraImage(unittest.TestCase):
-    """A pull request's extra/*.t ($NGINX_TESTS_EXTRA) as a layer over main's image (#1051)."""
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -412,7 +383,7 @@ class ExtraImage(unittest.TestCase):
             os.environ.pop("NGINX_TESTS_EXTRA", None)
             base = run_tests.image("nginx")
         self.assertEqual(base, run_tests.base_image("nginx"))
-        with self.with_extra(self.extra):  # empty
+        with self.with_extra(self.extra):
             self.assertEqual(run_tests.image("nginx"), base)
 
     def test_files_name_a_tag_of_their_own(self):
@@ -448,8 +419,6 @@ class ExtraImage(unittest.TestCase):
 
 
 class ReferenceOverMain(unittest.TestCase):
-    """main's cached results of nginx, with the pull request's extra files measured again (#1097)."""
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -489,7 +458,7 @@ class ReferenceOverMain(unittest.TestCase):
         self.assertEqual(merged["summary"]["files"], 3)
         self.assertEqual(merged["summary"]["rerun"], ["b.t", "new.t"])
         self.assertEqual(merged["summary"]["stage"], 8)
-        self.assertEqual(base["files"]["b.t"], {"tests": {"1": "ok"}})  # base is not changed
+        self.assertEqual(base["files"]["b.t"], {"tests": {"1": "ok"}})
 
     def test_the_reference_key_does_not_name_the_extra_files(self):
         (self.extra / self.mains[-1]).write_text("changed")
@@ -507,8 +476,6 @@ class ReferenceOverMain(unittest.TestCase):
 
 
 class StagedExtra(unittest.TestCase):
-    """The extra files a pull request's stages.toml adds to the open stage run there, and only there (#1069)."""
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -558,7 +525,6 @@ class StagedExtra(unittest.TestCase):
             self.assertEqual(verdict["stages"][1]["files"], 1)
             self.assertNotIn("other", [row["stage"] for row in verdict["stages"]])
             self.assertIn("| 2 (open), with this pull request's `twinx_new.t` | 0 of 1 |", comment)
-            # Named for another stage than the open one, they are not counted in any stage.
             listed.write_text(json.dumps({"stage": 1, "files": ["twinx_new.t"]}))
             verdict, _ = judge(self, pr, nginx, stage=2, extra=["--pr-staged-tests", str(listed)])
             self.assertTrue(verdict["passed"])
@@ -567,8 +533,6 @@ class StagedExtra(unittest.TestCase):
 
 
 class StageMarkers(unittest.TestCase):
-    """An extra file names its stage with "# twinx-stage: <n>", so no pull request edits a shared list."""
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -619,9 +583,7 @@ class StageMarkers(unittest.TestCase):
         self.write(lists[open_stage][0], f"# twinx-stage: {open_stage}\n")
         self.assertEqual(run_tests.pr_staged_files("", open_stage, self.extra),
                          {"stage": open_stage, "files": ["twinx_new.t"]})
-        # Malformed stages.toml text still lets the marker count.
         self.assertEqual(run_tests.pr_staged_files("[stage", open_stage, self.extra)["files"], ["twinx_new.t"])
-        # Listed both ways, once.
         text = f'[stage{open_stage}]\nfiles = ["twinx_new.t"]\n'
         self.assertEqual(run_tests.pr_staged_files(text, open_stage, self.extra)["files"], ["twinx_new.t"])
 
@@ -634,30 +596,28 @@ class StageMarkers(unittest.TestCase):
 
 
 class SameAsMain(unittest.TestCase):
-    """Which changed paths make a pull request docs only, not measured (#648)."""
-
     def test_table(self):
         cases = [
-            ([], False),  # an empty diff is measured
+            ([], False),
             (["docs/loop.md"], True),
             (["docs/a/b/c.png"], True),
             (["README.md", "CLAUDE.md"], True),
             (["scripts/run.sh", "perf/run.sh", "packaging/docker/Dockerfile"], True),
-            (["docs/a b.md", "docs/é\n.md"], True),  # names git would quote
-            (["harness/README.md"], False),  # Markdown below the top level
+            (["docs/a b.md", "docs/é\n.md"], True),
+            (["harness/README.md"], False),
             (["src/README.md"], False),
             (["tests/data/x.md"], False),
             (["Docs/a"], False),
             (["docsx/a"], False),
-            (["docs"], False),  # a file named docs, not the directory
+            (["docs"], False),
             ([".md"], False),
             (["x.MD"], False),
             (["README.mdx"], False),
             ([".gitattributes"], False),
             (["Cargo.lock"], False),
             (["status/stage.txt"], False),
-            (["docs/loop.md", "src/main.rs"], False),  # a mix
-            (["src/x.rs\ndocs/a.md"], False),  # a newline in a name does not split it
+            (["docs/loop.md", "src/main.rs"], False),
+            (["src/x.rs\ndocs/a.md"], False),
         ]
         for paths, expected in cases:
             with self.subTest(paths=paths):
@@ -676,7 +636,7 @@ class SameAsMain(unittest.TestCase):
             (repo / "src/gone.rs").write_text("fn main() {}\n")
             self.git(repo, "add", "-A")
             self.git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
-            self.git(repo, "mv", "docs/old.md", "src/new.md")  # a rename out of docs/
+            self.git(repo, "mv", "docs/old.md", "src/new.md")
             self.git(repo, "rm", "-q", "src/gone.rs")
             (repo / "docs/a \"b\"é.md").write_text("x\n")
             self.git(repo, "add", "-A")
@@ -687,7 +647,6 @@ class SameAsMain(unittest.TestCase):
             self.assertTrue(same_as_main.same_as_main(["docs/old.md", "docs/a \"b\"é.md"]))
 
     def test_script_fails_closed(self):
-        # A base git does not know is an error: not exit 0, so the pull request is built.
         with tempfile.TemporaryDirectory() as tmp:
             self.git(Path(tmp), "init", "-q")
             run = subprocess.run([sys.executable, str(JUDGE.parent / "same_as_main.py"), "--base", "f" * 40],
@@ -698,8 +657,6 @@ class SameAsMain(unittest.TestCase):
 
 
 class Shards(unittest.TestCase):
-    """--shard I/N: the split of the files over the runners, and the parts put back together (#1097)."""
-
     FILES = [f"f{i}.t" for i in range(20)]
 
     def test_parts_cover_every_file_once(self):
@@ -767,10 +724,6 @@ class Shards(unittest.TestCase):
 
 
 class BuildCopyTest(unittest.TestCase):
-    """judge.sh's build removes and copies the binary on the runner: never through a symbolic
-    link the pull request's tree or build made (#1109). build and no_link_on run in bash as
-    judge.sh has them, with fetch stubbed and cargo_in running the case's shell line instead."""
-
     @staticmethod
     def function(name):
         text = (JUDGE.parent / "judge.sh").read_text()
@@ -779,9 +732,6 @@ class BuildCopyTest(unittest.TestCase):
         return found.group(0)
 
     def build(self, before=":", cargo=":"):
-        """Run build on a fresh tree, before's line first in it and cargo's as the build; the
-        exit status, stderr, the binary copied (or None) and the runner's own files after it.
-        $OUTSIDE is a directory of the runner's, with its twinx and fast/twinx."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             judge_dir, outside = tmp / "judge", tmp / "runner"
@@ -826,13 +776,11 @@ class BuildCopyTest(unittest.TestCase):
                 self.assertIn(f"{link} is a symbolic link", err)
 
     def test_a_linked_target_in_the_tree_is_refused_before_the_removal(self):
-        # rm -f through target -> the runner's directory would remove its fast/twinx.
         status, err, copied, left = self.build(before='ln -s "$OUTSIDE" target', cargo="exit 3")
         self.assertEqual((status, copied, left), (1, None, ["fast/twinx", "twinx"]))
         self.assertIn("pr/target is a symbolic link", err)
 
     def test_manifests_never_read_through_a_link(self):
-        # A link's target is never hashed on the runner; a regular file is.
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             tree, outside = tmp / "pr", tmp / "runner"

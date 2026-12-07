@@ -1,11 +1,5 @@
 name: perf-image
 
-# Builds the measuring image (perf/lib/Dockerfile) for both architectures and pushes it to
-# ghcr.io/shinagawa-web/twinx/perf, tagged by perf/lib/image-tag.sh, so that the jobs of a
-# run pull it instead of each building it (perf/run.sh). Runs on main for any change under
-# perf/lib/, as the files the Dockerfile copies are listed only in it; a tag already pushed
-# is left as it is.
-
 on:
   push:
     branches: [main]

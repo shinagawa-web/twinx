@@ -1,38 +1,4 @@
 #!/usr/bin/env python3
-"""Write harness/nginx-tests/extra/twinx_directives.t from src/nginx_directives.rs.
-
-The test checks the verdict of the server under test's -t (for twinx, of
-"twinx check") on small configurations. Every directive of the table is tried
-in each context the table allows it in (accepted). Each directive with an
-accepted case is also tried, on that case's skeleton and arguments, in a context
-where it is not allowed and with one argument too few and one too many, where
-its kind allows them (refused). On nginx a refused case must name nginx's
-reason: NOT_ALLOWED or ARG_COUNT. The verdicts come from the table, which
-scripts/nginx-directives.py generates from nginx's source. The test ends with
-"accepted: N of M" and "refused: N of M".
-
-An accepted case of a directive in LACKS of src/conf/mod.rs, one twinx refuses on
-purpose as it lacks what the directive needs (libgd for image_filter, libxslt
-for xslt), is a "twinx refuses" case instead: nginx must accept it, and twinx
-must name its reason, "directive is not supported by twinx: it needs ...". The
-test also ends with "twinx refuses: N of M".
-
-With TWINX_DIRECTIVES_SERVING=1 in its environment, the test runs in serving
-mode instead: twinx is measured with "twinx -t", as serving reads a
-configuration, on the accepted cases and on UNKNOWN, directives nginx does not
-have. An accepted case passes when -t accepts it or refuses it as "not
-implemented by twinx", a directive of UNKNOWN when -t refuses it as an
-"unknown directive". It ends with "accepted or not implemented: N of M", the
-ways the accepted cases went, and "unknown: N of M".
-
-The arguments of an accepted case come from CONTEXT_SAMPLES, else SAMPLES, else
-the table's kind ("on" for a flag, "1" for each argument). PREREQS adds the
-lines a directive needs first, such as the zone it names. LEFT_OUT and
-LEFT_OUT_CASES list the (directive, context) pairs left out, and why; the
-generator prints them with -v.
-
-  scripts/twinx-directives-t.py
-"""
 
 import re
 import sys
@@ -43,10 +9,7 @@ TABLE = REPO / "src" / "nginx_directives.rs"
 CONF = REPO / "src" / "conf" / "mod.rs"
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_directives.t"
 
-# Sample arguments valid where the directive is allowed: (arguments, block body).
-# A flag directive needs none: it gets "on".
 SAMPLES = {
-    # ngx_http_core_module
     "aio": ("off", None),
     "alias": ("html/", None),
     "auth_delay": ("1s", None),
@@ -112,7 +75,6 @@ SAMPLES = {
     "upstream": ("u2", "{ server 127.0.0.1:8082; }"),
     "variables_hash_bucket_size": ("64", None),
     "variables_hash_max_size": ("1024", None),
-    # ngx_http_proxy_module
     "proxy_bind": ("127.0.0.1", None),
     "proxy_buffer_size": ("4k", None),
     "proxy_buffers": ("8 4k", None),
@@ -161,7 +123,6 @@ SAMPLES = {
     "proxy_store_access": ("user:rw", None),
     "proxy_temp_file_write_size": ("16k", None),
     "proxy_temp_path": ("proxy_temp2 1 2", None),
-    # a sample of other modules
     "access_log": ("off", None),
     "add_header": ("X-A b", None),
     "add_trailer": ("X-A b", None),
@@ -185,7 +146,6 @@ SAMPLES = {
     "worker_processes": ("1", None),
     "worker_rlimit_nofile": ("1024", None),
     "worker_shutdown_timeout": ("10s", None),
-    # values of a type the kind's default "1" is not
     "add_header_inherit": ("off", None),
     "add_trailer_inherit": ("off", None),
     "allow": ("127.0.0.1", None),
@@ -276,7 +236,6 @@ SAMPLES = {
     "uwsgi_store_access": ("user:rw", None),
     "uwsgi_temp_file_write_size": ("16k", None),
     "zone": ("z 64k", None),
-    # directives that need a file of FILES or a prerequisite of PREREQS
     "grpc_ssl_password_file": ("password", None),
     "include": ("empty.conf", None),
     "limit_req": ("zone=rz", None),
@@ -301,15 +260,11 @@ SAMPLES = {
     "xslt_stylesheet": ("test.xslt", None),
 }
 
-# Directives left out: no sample argument that is valid without
-# more set up than one directive.
 LEFT_OUT = {}
 
-# (directive, context) left out of the accepted cases, and why; "*" for every context.
 LEFT_OUT_CASES = {
 }
 
-# Arguments for a directive in one context: (arguments, block body).
 CONTEXT_SAMPLES = {
     ("geoip_city", "Http"): ("city.dat", None),
     ("geoip_city", "Stream"): ("city.dat", None),
@@ -342,7 +297,6 @@ CONTEXT_SAMPLES = {
 
 HTTP = "http { %%TEST_GLOBALS_HTTP%% "
 
-# Lines a directive needs first: directive -> {(context or "*", the text they follow): lines}.
 PREREQS = {
     "limit_conn": {("*", HTTP): "limit_conn_zone $remote_addr zone=cz:1m; ",
                    ("*", "stream { "): "limit_conn_zone $remote_addr zone=cz:1m; "},
@@ -357,8 +311,6 @@ PREREQS = {
                               ("*", "stream { "): "proxy_ssl_certificate_key localhost.key; "},
 }
 
-# Files written into the test directory first, for the directives that read one
-# while parsing: name -> contents.
 FILES = {
     "empty.conf": "",
     "password": "secret\n",
@@ -366,8 +318,6 @@ FILES = {
     "entities.dtd": '<!ENTITY nbsp "&#xa0;">\n',
     "test.xslt": '<xsl:stylesheet version="1.0"'
     ' xmlns:xsl="http://www.w3.org/1999/XSL/Transform"/>\n',
-    # made once with openssl: a self-signed prime256v1 certificate valid for
-    # 100 years, its key, and an empty CRL it signed
     "localhost.crt": """-----BEGIN CERTIFICATE-----
 MIIBXTCCAQSgAwIBAgIUNng08szpRcQUArN6J35EuyTKmoYwCgYIKoZIzj0EAwIw
 FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwMzAwNDAyNloYDzIxMjYxMTA5
@@ -394,7 +344,6 @@ OlbSjxDzIDvcooHV7j0oO/AUrpIYd2pqCX0Wt+C9CA==
 """,
 }
 
-# Where a directive is put: each context's configuration, with X for it.
 WRAP = {
     "Main": "X events { }",
     "Events": "events { X }",
@@ -419,34 +368,26 @@ WRAP = {
     "MailServer": "events { } mail { server { listen 127.0.0.1:8025; protocol imap;"
     " auth_http 127.0.0.1:8081; X } }",
 }
-# include is allowed in every context: it is tried in http.
 WRAP["Any"] = WRAP["Http"]
 
-# A line of a skeleton that the directive under test replaces: a stream server
-# has one handler, a mail server one protocol.
 REPLACES = {
     "return": "return x; ", "proxy_pass": "return x; ", "pass": "return x; ",
     "protocol": "protocol imap; ", "events": "events { }",
 }
 
-# Modules the reference image has as dynamic modules, loaded first.
 DYNAMIC = {
     "ngx_http_geoip_module", "ngx_http_image_filter_module",
     "ngx_http_xslt_filter_module", "ngx_stream_geoip_module",
 }
 
-# Modules the reference nginx is not built with: their directives are unknown to it.
 NOT_BUILT = {
     "ngx_devpoll_module", "ngx_eventport_module", "ngx_iocp_module", "ngx_kqueue_module",
     "ngx_http_perl_module", "ngx_http_degradation_module",
 }
 
-# The context a directive is tried in where it is allowed: the innermost first,
-# for TEST_GLOBALS_HTTP sets some directives in http already.
 ALLOWED_ORDER = ["HttpLocation", "HttpServer", "Http", "HttpUpstream", "Events", "Main",
                  "HttpLocationIf", "HttpServerIf", "HttpLimitExcept"]
 
-# The context it is tried in where it is not: nearest to where it is allowed.
 REFUSED_ORDER = ["Http", "HttpServer", "HttpLocation", "HttpUpstream", "Events", "Main"]
 
 ENTRY = re.compile(
@@ -456,7 +397,6 @@ ENTRY = re.compile(
 
 
 def table():
-    """name -> list of (module, contexts, args, counts, block)."""
     entries = {}
     for m in ENTRY.finditer(TABLE.read_text()):
         name, module, contexts, args, counts, block = m.groups()
@@ -472,8 +412,6 @@ def pack_node(n):
 
 
 def geoip_files():
-    """Legacy GeoIP databases, as nginx-tests' geoip.t makes them: a country
-    (IPv6), a city and an organization database. name -> bytes."""
     country = b""
     for i in range(157):
         if i == 2:
@@ -508,14 +446,12 @@ def geoip_files():
 
 
 def lacks():
-    """(name or prefix ending in *, what twinx lacks) of LACKS in src/conf/mod.rs."""
     text = re.search(r"^const LACKS: [^=]+= &\[\n(.*?)^\];", CONF.read_text(), re.M | re.S).group(1)
     return [(n, needs) for names, needs in re.findall(r'\(&\[([^\]]*)\], "([^"]+)"\)', text)
             for n in re.findall(r'"([^"]+)"', names)]
 
 
 def twinx_refusal(name, lacked):
-    """twinx's text for a directive it refuses on purpose, or None."""
     for n, needs in lacked:
         if name == n or (n.endswith("*") and name.startswith(n[:-1])):
             return f'"{name}" directive is not supported by twinx: it needs {needs}'
@@ -527,8 +463,6 @@ def directive(name, args, body):
     return f"{text} {body}" if body is not None else f"{text};"
 
 
-# Directives nginx does not have, as in the test of them in src/conf/tests/analysis.rs (task 1.1):
-# (name, arguments, block body), tried in a location in serving mode only.
 UNKNOWN = [
     ("more_set_headers", ['"X: y"'], None),
     ("vhost_traffic_status_zone", [], None),
@@ -542,13 +476,9 @@ ARG_COUNT = 'invalid number of arguments in "%s" directive'
 
 
 def cases(name, entries, samples):
-    """(description, configuration, "refused", nginx's text) of one directive:
-    in a context it is not allowed in, and with too few and too many arguments,
-    built on the accepted case of samples, {context: (module, kind, counts, args, body)}."""
     allowed = sorted({c for e in entries for c in e[1]})
     if not samples:
         return []
-    # a sample with arguments first, so that server's refused cases are those of upstream's
     order = [c for c in ALLOWED_ORDER if c in samples] or list(samples)
     where = next((c for c in order if samples[c][3]), order[0])
     module, kind, counts, args, body = samples[where]
@@ -751,7 +681,6 @@ def perl_string(s):
 
 
 def default_args(kind, counts):
-    """Arguments from the table's kind alone: "on" for a flag, else n words."""
     if kind == "Flag":
         return ["on"]
     n = {"OneOrMore": 1, "TwoOrMore": 2, "Any": 0}.get(kind)
@@ -776,8 +705,6 @@ def wrap(context, text, name, module):
 
 
 def accepted(name, entries, lacked):
-    """(description, configuration, "accepted") in each context the table allows,
-    and (context, reason) of those left out."""
     out, left, samples = [], [], {}
     seen = set()
     for module, contexts, kind, counts, block in entries:

@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Generate src/nginx_variables.rs: the variables nginx has, from its source.
-
-It clones nginx at TAG shallowly into a temporary directory outside the
-repository, reads every ngx_http_variable_t and ngx_stream_variable_t array
-under src/, and every ngx_http_add_variable() or ngx_stream_add_variable()
-call whose name is a static ngx_str_t of the same file (such as
-$invalid_referer or $secure_link). It writes each variable's name, protocol
-(http or stream), module and whether it is a prefix variable (such as http_
-or arg_). Code under "#if 0" is skipped: no nginx build has it.
-
-Variables whose names come from the configuration (map, geo,
-split_clients, set, perl_set, js_set, regex captures, $memcached_key) are
-not listed.
-
-Usage: scripts/nginx-variables.py [nginx source directory]
-"""
 
 import os
 import re
@@ -34,10 +18,8 @@ COND = re.compile(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)")
 
 
 def without_if0(text):
-    """Return text without the lines under "#if 0" (up to its #else, #elif
-    or #endif), which no nginx build compiles."""
     out = []
-    stack = []  # for each open #if: whether its current branch is "#if 0"
+    stack = []
     for line in text.splitlines(keepends=True):
         m = COND.match(line)
         if m:
@@ -63,8 +45,6 @@ def module_of(path, protocol):
 
 
 def array_body(text, start):
-    """Return the text between the array's opening brace at start and its
-    matching closing brace."""
     depth = 0
     for i in range(start, len(text)):
         if text[i] == "{":
