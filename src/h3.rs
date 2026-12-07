@@ -30,6 +30,9 @@ const MAX_TABLE_CAPACITY: usize = 4096;
 const MAX_BLOCKED_STREAMS: usize = 16;
 
 static SOCKETS: Mutex<Vec<(UdpSocket, SocketAddr)>> = Mutex::new(Vec::new());
+/// The host key of servers without "quic_host_key": made at random by the master once per
+/// configuration it loads, as nginx does, so that the workers it forks share it.
+static HOST_KEY: Mutex<[u8; 32]> = Mutex::new([0; 32]);
 
 static STATIC: [(&str, &str); 99] = [
     (":authority", ""), (":path", "/"), ("age", "0"), ("content-disposition", ""), ("content-length", "0"),
@@ -74,6 +77,9 @@ pub fn fds() -> Vec<std::os::fd::RawFd> {
 }
 
 pub fn bind(config: &Config) -> Result<(), String> {
+    let mut key = [0; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key).map_err(|_| "RAND_bytes() failed".to_string())?;
+    *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key;
     let mut addrs = Vec::new();
     for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -119,11 +125,13 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let mut transport = transport(level.http3_stream_buffer_size);
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(level.http3_max_concurrent_streams).unwrap_or(quinn::VarInt::MAX));
     server.transport_config(Arc::new(transport));
-    server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token());
+    let random = *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (reset, token) = keys(level.quic_host_key.as_deref().unwrap_or(&random));
+    server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token()).token_key(token);
     socket.set_nonblocking(true).ok()?;
     // nginx takes "quic_gso" of the default server of the address, as twinx does "quic_retry".
     let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
-    quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+    quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::new(reset), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
 }
 
 /// The socket an endpoint sends with: with "quic_gso" on, quinn sends several datagrams in one
@@ -164,6 +172,15 @@ impl quinn::AsyncUdpSocket for NoGso {
     fn may_fragment(&self) -> bool {
         self.0.may_fragment()
     }
+}
+
+/// The stateless reset key and the address validation token key, both derived from the host key as
+/// nginx does, so that resets and tokens hold across workers and, with "quic_host_key", reloads.
+fn keys(host_key: &[u8]) -> (Arc<ring::hmac::Key>, Arc<ring::hkdf::Prk>) {
+    let derive = |label: &[u8]| ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, label).extract(host_key);
+    let mut reset = [0; 32];
+    derive(b"stateless_reset_key").expand(&[], ring::hkdf::HKDF_SHA256).and_then(|okm| okm.fill(&mut reset)).unwrap_or_else(|_| unreachable!("32 bytes fit SHA-256"));
+    (Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &reset)), Arc::new(derive(b"av_token_key")))
 }
 
 const RETRY_TOKEN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3);
@@ -996,6 +1013,22 @@ fn literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_host_key_gives_the_same_reset_and_token_keys() {
+        use quinn_proto::crypto::{HandshakeTokenKey, HmacKey};
+        let (reset, token) = keys(b"host key one");
+        let (same_reset, same_token) = keys(b"host key one");
+        let (other_reset, other_token) = keys(b"host key two");
+        let mut tag = vec![0; reset.signature_len()];
+        reset.sign(b"connection id", &mut tag);
+        assert!(same_reset.verify(b"connection id", &tag).is_ok());
+        assert!(other_reset.verify(b"connection id", &tag).is_err());
+        let mut sealed = b"token".to_vec();
+        token.aead_from_hkdf(b"random").seal(&mut sealed, &[]).unwrap();
+        assert_eq!(same_token.aead_from_hkdf(b"random").open(&mut sealed.clone(), &[]).unwrap(), b"token");
+        assert!(other_token.aead_from_hkdf(b"random").open(&mut sealed, &[]).is_err());
+    }
 
     #[test]
     fn one_new_token_is_sent_and_tokens_may_be_used_again_within_their_lifetime() {
