@@ -61,9 +61,6 @@ NOOPS = [
      " same are found. A maximum size too small only makes nginx warn. nginx refuses to start with a size"
      " of 0 or a map key longer than the bucket, and twinx refuses them as nginx does, for the sizes set"
      " in the http and stream blocks."),
-    ("listen ... reuseport",
-     "only spreads connections over the workers, each with a socket of its own; twinx's workers share"
-     " one socket, and the answers are the same."),
     ("listen ... rcvbuf=` / `sndbuf=",
      "only size the socket's kernel buffers; the answers are the same. twinx checks the values as nginx"
      " does."),

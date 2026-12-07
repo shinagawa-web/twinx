@@ -481,7 +481,8 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         alert(config, &format!("chdir(\"{}\") failed ({}: {reason})", dir.display(), e.raw_os_error().unwrap_or(0)));
         std::process::exit(2)
     }
-    serve(config, listeners, set);
+    let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
+    serve(config, &listeners, set);
     std::process::exit(0)
 }
 

@@ -48,15 +48,37 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map_or(crate::conf::LISTEN_BACKLOG, |b| b.1);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
     let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or([None; 2], |b| b.1);
+    let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && config.servers.iter().any(|s| s.reuseport.contains(&addr));
+    // As ngx_clone_listening: with reuseport, one socket for each worker, which accepts only on
+    // its own (see `own`), and the kernel spreads the connections over them. The n-th of the open
+    // sockets on an address, kept over a reload or passed to a new binary, is the n-th worker's.
+    let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
     let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(Default::default, |o| o.1);
-    let get = |addr| open.iter().find(|o| o.1 == addr).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), sockopts(addr)), |o| o.0.try_clone());
-    addrs.into_iter().map(|addr| get(addr).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
+    let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr)), |o| -> std::io::Result<TcpListener> {
+        // A socket opened without reuseport takes it on, as nginx's add_reuseport on a reload.
+        if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
+        o.0.try_clone()
+    });
+    addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
 }
 
-fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], opts: crate::conf::SockOpts) -> std::io::Result<TcpListener> {
+/// The listening sockets a worker accepts on: of the sockets of an address with reuseport, only
+/// its own. As nginx's ngx_event_process_init, which skips the other workers' sockets but does
+/// not close them, the worker still holds them all; it only polls its own.
+pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::Result<Vec<(TcpListener, SocketAddr)>> {
+    let mut mine = Vec::new();
+    for (i, (l, addr)) in listeners.iter().enumerate() {
+        let clones: Vec<usize> = listeners.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
+        if clones.len() == 1 || clones.get(worker % clones.len()) == Some(&i) { mine.push((l.try_clone()?, *addr)) }
+    }
+    Ok(mine)
+}
+
+fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], reuseport: bool, opts: crate::conf::SockOpts) -> std::io::Result<TcpListener> {
     if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
     socket.set_reuse_address(true)?;
+    if reuseport { socket.set_reuse_port(true)?; }
     if let Some(n) = rcvbuf { socket.set_recv_buffer_size(n)?; }
     if let Some(n) = sndbuf { socket.set_send_buffer_size(n)?; }
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
@@ -5364,12 +5386,12 @@ pub(crate) mod tests {
 
     #[test]
     fn listens_with_the_backlog() {
-        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true, [None; 2], Default::default()).unwrap();
+        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true, [None; 2], false, Default::default()).unwrap();
         let addr = l.local_addr().unwrap();
         let _client = TcpStream::connect(addr).unwrap();
         assert_eq!(l.accept().unwrap().1.ip(), addr.ip());
-        assert!(listen(addr, 511, true, [None; 2], Default::default()).is_err());
-        let sized = socket2::Socket::from(listen("127.0.0.1:0".parse().unwrap(), 511, true, [Some(16384), Some(32768)], Default::default()).unwrap());
+        assert!(listen(addr, 511, true, [None; 2], false, Default::default()).is_err());
+        let sized = socket2::Socket::from(listen("127.0.0.1:0".parse().unwrap(), 511, true, [Some(16384), Some(32768)], false, Default::default()).unwrap());
         assert_eq!((sized.recv_buffer_size().unwrap(), sized.send_buffer_size().unwrap()), (32768, 65536));
     }
 
@@ -6032,6 +6054,24 @@ pub(crate) mod tests {
         assert!(bind(&config, &[]).unwrap_err().starts_with(&format!("bind() to {addr} failed")));
         let open = vec![(open.into_iter().next().unwrap().0, addr)];
         assert_eq!(bind(&config, &open).unwrap()[0].0.local_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn binds_a_socket_for_each_worker_with_reuseport() {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let bound = |conf: &str, option: &str| {
+            let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} {option}; }} }}");
+            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let listeners = bind(&config, &[]).unwrap();
+            let reuse: Vec<bool> = listeners.iter().map(|l| socket2::SockRef::from(&l.0).reuse_port().unwrap()).collect();
+            // Kept as they are over a reload.
+            assert_eq!(bind(&config, &listeners).unwrap().len(), listeners.len());
+            reuse
+        };
+        assert_eq!(bound("worker_processes 2;", "reuseport"), [true, true]);
+        assert_eq!(bound("worker_processes 1;", "reuseport"), [true]);
+        assert_eq!(bound("worker_processes 2; master_process off;", "reuseport"), [true]);
+        assert_eq!(bound("worker_processes 2;", ""), [false]);
     }
 
     #[test]
