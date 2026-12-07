@@ -107,7 +107,7 @@ class Judge(unittest.TestCase):
             "changed": ["twinx_a.t", "twinx_b.t"], "added": ["twinx_new.t"],
             "deleted": ["twinx_gone.t"], "ignored": ["twinx_link.t"]})
         self.assertIn("- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on "
-                      "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where main's stages.toml lists them) "
+                      "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where main's stages.toml lists them, or the pull request's under the open stage) "
                       "`twinx_new.t`; deleted (main's copy runs) `twinx_gone.t`; "
                       "not a regular file (main's copy runs) `twinx_link.t`\n", comment)
 
@@ -253,6 +253,66 @@ class ExtraImage(unittest.TestCase):
         (command,), options = runs[0]
         self.assertEqual(command, ["docker", "build", "-q", "--network", "none", "-t", tag, "-f", "-", str(self.extra)])
         self.assertEqual(options["input"], b"FROM base:tag\nCOPY twinx_a.t twinx_b.t /nginx-tests/\n")
+
+
+class StagedExtra(unittest.TestCase):
+    """The extra files a pull request's stages.toml adds to the open stage run there, and only there (#1069)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.extra = Path(self.tmp.name) / "extra"
+        self.extra.mkdir()
+        for name in ("twinx_new.t", "twinx_other.t"):
+            (self.extra / name).write_text("new")
+        stages = run_tests.tomllib.loads((run_tests.HARNESS / "stages.toml").read_text())
+        self.open = max(int(k[len("stage"):]) for k in stages if k[len("stage"):].isdigit())
+
+    def staged(self, text, stage=None):
+        return run_tests.pr_staged_files(text, stage or self.open, self.extra)
+
+    def test_only_names_under_the_open_stage_that_are_extra_files(self):
+        mains = run_tests.main_stage_files(self.open)
+        text = (f'[stage1]\nfiles = ["twinx_other.t"]\n'
+                f'[stage{self.open}]\nfiles = ["{mains[0]}", "twinx_new.t", "missing.t", "../x.t", '
+                f'"a b.t", "twinx_new.t", 5]\n')
+        self.assertEqual(self.staged(text), {"stage": self.open, "files": ["twinx_new.t"]})
+
+    def test_malformed_stages_give_none(self):
+        for text in ("[stage", f'stage{self.open} = 3', f'[stage{self.open}]\nfiles = "twinx_new.t"'):
+            with self.subTest(text=text):
+                self.assertEqual(self.staged(text)["files"], [])
+
+    def test_run_tests_adds_them_to_the_open_stage_only(self):
+        listed = Path(self.tmp.name) / "staged.json"
+        listed.write_text(json.dumps({"stage": self.open, "files": ["twinx_new.t", "../evil.t", "missing.t"]}))
+        env = {"NGINX_TESTS_EXTRA": str(self.extra), "NGINX_TESTS_EXTRA_STAGED": str(listed)}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(run_tests.stage_files(self.open),
+                             run_tests.main_stage_files(self.open) + ["twinx_new.t"])
+            self.assertEqual(run_tests.stage_files(self.open - 1), run_tests.main_stage_files(self.open - 1))
+        with mock.patch.dict(os.environ, {"NGINX_TESTS_EXTRA_STAGED": str(listed)}):
+            os.environ.pop("NGINX_TESTS_EXTRA", None)
+            self.assertEqual(run_tests.stage_files(self.open), run_tests.main_stage_files(self.open))
+
+    def test_judge_counts_them_in_the_open_stage_and_never_judges_them(self):
+        nginx = {"files": {DONE: {"tests": {"1 - get": "ok"}}, "twinx_new.t": {"tests": {"1 - new": "ok"}}}}
+        pr = {"files": {DONE: {"tests": {"1 - get": "ok"}}, "twinx_new.t": {"tests": {"1 - new": "not ok"}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            listed = Path(tmp) / "staged.json"
+            listed.write_text(json.dumps({"stage": 2, "files": ["twinx_new.t", "../evil.t"]}))
+            verdict, comment = judge(self, pr, nginx, stage=2, extra=["--pr-staged-tests", str(listed)])
+            self.assertTrue(verdict["passed"])
+            self.assertEqual(verdict["stages"][1]["added_by_pr"], ["twinx_new.t"])
+            self.assertEqual(verdict["stages"][1]["files"], 1)
+            self.assertNotIn("other", [row["stage"] for row in verdict["stages"]])
+            self.assertIn("| 2 (open), with this pull request's `twinx_new.t` | 0 of 1 |", comment)
+            # Named for another stage than the open one, they are not counted in any stage.
+            listed.write_text(json.dumps({"stage": 1, "files": ["twinx_new.t"]}))
+            verdict, _ = judge(self, pr, nginx, stage=2, extra=["--pr-staged-tests", str(listed)])
+            self.assertTrue(verdict["passed"])
+            self.assertEqual(verdict["stages"][-1]["stage"], "other")
+            self.assertNotIn("added_by_pr", verdict["stages"][0])
 
 
 class SameAsMain(unittest.TestCase):

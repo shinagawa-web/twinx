@@ -44,7 +44,7 @@ FIXER_MAY_TOUCH = ("src/", "tests/", "benches/", "Cargo.toml", "Cargo.lock")
 # the lines "<state>\t<name>" it writes: the label the comment gives each state.
 PR_EXTRA_STATES = {
     "changed": "changed",
-    "added": "added (run where main's stages.toml lists them)",
+    "added": "added (run where main's stages.toml lists them, or the pull request's under the open stage)",
     "deleted": "deleted (main's copy runs)",
     "ignored": "not a regular file (main's copy runs)",
 }
@@ -137,6 +137,20 @@ def pr_extra_tests(path):
     return {state: sorted(found[state]) for state in PR_EXTRA_STATES if state in found}
 
 
+def pr_staged_tests(path, stage):
+    """The extra files judge.yml added to the open stage from the pull request's stages.toml
+    (run_tests.pr_staged_files' JSON), when that stage is this one; else none."""
+    if not path:
+        return []
+    try:
+        found = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(found, dict) or found.get("stage") != stage or not isinstance(found.get("files"), list):
+        return []
+    return [n for n in found["files"] if isinstance(n, str) and PR_EXTRA_NAME.fullmatch(n)]
+
+
 def pr_extra_lines(verdict):
     found = verdict.get("pr_extra_tests")
     if not found:
@@ -192,6 +206,8 @@ def count_table(verdict):
     for row in verdict["stages"]:
         label = row["stage"] if row["stage"] == "other" else (
             str(row["stage"]) if row["stage"] in completed else f"{row['stage']} (open)")
+        if row.get("added_by_pr"):
+            label += ", with this pull request's " + ", ".join(f"`{n}`" for n in row["added_by_pr"])
         lines.append(count_row(label, row))
     lines.append(count_row("Total", verdict["total"]))
     lines += ["", "Only subtests nginx passes are compared. Not compared: subtests nginx skips; "
@@ -216,6 +232,9 @@ def main():
     parser.add_argument("--results", help="run_tests.py results for twinx built from the merged tree")
     parser.add_argument("--pr-extra-tests",
                         help="the pull request's extra/*.t judge.yml took or kept main's copy of, as <state>\\t<name> lines")
+    parser.add_argument("--pr-staged-tests",
+                        help="the extra files the pull request's stages.toml adds to the open stage "
+                        "(run_tests.pr_staged_files' JSON); counted in that stage, never judged")
     parser.add_argument("--verdict", required=True, help="where to write the verdict JSON")
     parser.add_argument("--comment", required=True, help="where to write the Markdown comment")
     args = parser.parse_args()
@@ -293,8 +312,13 @@ def main():
     if extra_tests:
         verdict["pr_extra_tests"] = extra_tests
     staged = stage_files()
+    # Only the open stage takes the pull request's files; completed stages stay main's.
+    added_by_pr = [n for n in pr_staged_tests(args.pr_staged_tests, args.stage) if n not in staged.get(args.stage, [])]
+    staged[args.stage] = staged.get(args.stage, []) + added_by_pr
     verdict["stages"] = [{"stage": n, **counts(staged.get(n, []), reference, results, expected)}
                          for n in range(1, args.stage + 1)]
+    if added_by_pr:
+        verdict["stages"][-1]["added_by_pr"] = added_by_pr
     others = set(reference) - {f for n in range(1, args.stage + 1) for f in staged.get(n, [])}
     if others:
         verdict["stages"].append({"stage": "other", **counts(sorted(others), reference, results, expected)})

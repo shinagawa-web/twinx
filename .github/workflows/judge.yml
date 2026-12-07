@@ -67,6 +67,12 @@ jobs:
       # results are not restored for changed tests and judge.sh measures nginx on them. The
       # list goes to the comment (judge.py --pr-extra-tests). If the pull request does not
       # merge, nothing is taken and judge.sh pr fails it.
+      # main's stages.toml decides what runs, but an extra file the pull request adds would
+      # then never run (#1069): of the merged stages.toml, read as data only (tomllib), the
+      # names under the open stage (main's status/stage.txt) that match the name above and
+      # are among the files taken are run too, as files of that stage
+      # ($NGINX_TESTS_EXTRA_STAGED, run_tests.pr_staged_files). The completed stages stay
+      # main's lists, so a pull request cannot change what is judged.
       - name: Take the pull request's extra tests
         run: |
           extra=harness/nginx-tests/extra
@@ -96,6 +102,20 @@ jobs:
           [ ! -f "$list" ] || cat "$list"
           if compgen -G "$taken_dir/*.t" > /dev/null; then
             echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
+            staged="$JUDGE_DIR/out/pr-staged-tests"
+            # No pipefail here: the if takes python's status, which fails without a stages.toml.
+            if git cat-file blob "$tree:harness/stages.toml" 2>/dev/null |
+              python3 -I -c '
+          import json, sys
+          sys.path.insert(0, sys.argv[1])
+          import run_tests
+          found = run_tests.pr_staged_files(sys.stdin.buffer.read().decode("utf-8", "replace"), int(sys.argv[2]), sys.argv[3])
+          print(json.dumps(found))' "$RUNNER_TEMP/harness" "$(cat status/stage.txt)" "$taken_dir" > "$staged"; then
+              cat "$staged"
+              echo "NGINX_TESTS_EXTRA_STAGED=$staged" >> "$GITHUB_ENV"
+            else
+              rm -f "$staged"
+            fi
           fi
 
       # ssl_ktls.t runs only where the kernel's TLS module is loaded, and runners
