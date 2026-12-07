@@ -42,6 +42,10 @@ pub struct Shared {
     pub slice_range: std::sync::Mutex<Option<String>>,
     pub userid: std::sync::Mutex<Option<std::sync::Arc<crate::userid::Userid>>>,
     pub userid_ctx: std::sync::Mutex<Option<crate::userid::Ctx>>,
+    /// The error logs of the location when its uninitialized_variable_warn is on, else None.
+    pub uninitialized: std::sync::Mutex<Option<Vec<(std::sync::Arc<crate::log::Log>, usize)>>>,
+    /// The variables this request has been warned of, as nginx keeps the empty value it gave them.
+    pub warned: std::sync::Mutex<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -221,6 +225,37 @@ static USER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn add_user(name: &str) {
     USER.lock().unwrap().push(name.to_string());
+}
+
+/// Variables "set" declares first, which nginx gives ngx_http_rewrite_var as their handler: one read
+/// before it has a value is warned of when uninitialized_variable_warn is on. A variable a regex,
+/// "map" or "auth_request_set" declared before keeps the handler that one gave it, which warns of nothing.
+static SET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn add_set(name: &str) {
+    let declared = USER.lock().unwrap().iter().chain(CAPTURES.lock().unwrap().iter()).any(|u| u == name);
+    let mut set = SET.lock().unwrap();
+    if !declared && !set.iter().any(|n| n == name) { set.push(name.to_string()); }
+}
+
+/// Whether "set" declares any variable that may be warned of, so that a request keeps the error logs to warn in.
+pub fn set_used() -> bool {
+    !SET.lock().unwrap().is_empty()
+}
+
+/// ngx_http_rewrite_var: a variable "set" declares, read before it has a value, makes nginx log
+/// at warn `using uninitialized "NAME" variable` when uninitialized_variable_warn is on. nginx keeps
+/// the empty value it gives the variable for the request, so it warns once a request, and also with
+/// the directive off: a later read, in a location where it is on, finds the kept value and is not warned of.
+fn uninitialized(r: &Request, name: &str) {
+    if !SET.lock().unwrap().iter().any(|n| n == name) { return }
+    {
+        let mut warned = r.shared.warned.lock().unwrap();
+        if warned.iter().any(|n| n == name) { return }
+        warned.push(name.to_string());
+    }
+    let Some(logs) = r.shared.uninitialized.lock().unwrap().clone() else { return };
+    crate::http::log_to(&logs, r, "warn", &format!("using uninitialized \"{name}\" variable"), "");
 }
 
 /// Whether nginx 1.30.6 defines the variable in `protocol` ("http" or "stream"), by name or by a prefix
@@ -556,7 +591,10 @@ impl Var {
             Var::LimitRate => r.shared.limit_rate.get().unwrap_or(0).to_string(),
             Var::Capture(name) => r.captures.iter().find(|c| c.0 == *name)?.1.clone(),
             Var::Unprovided(_) => return None,
-            Var::User(name) => r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name)?.1.clone(),
+            Var::User(name) => {
+                let found = r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
+                found.or_else(|| { uninitialized(r, name); None })?
+            }
             Var::UpstreamAddr => s.upstream_addr.clone().or_else(|| r.upstream_addr.clone())?,
             Var::UpstreamStatus => s.upstream_status.clone().or_else(|| r.upstream_status.clone())?,
             Var::UpstreamCacheStatus => r.shared.cache_status.lock().unwrap().map(str::to_string)?,
