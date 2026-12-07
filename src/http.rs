@@ -411,6 +411,8 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let mut phase = Phase::default();
         let default = config.servers.iter().find(|s| s.listen.contains(&listen)).unwrap_or(&config.servers[0]);
         let buffers = |host: Option<&str>| server(config, listen, host).0.level.large_header_buffers;
+        // Whether client_header_timeout ran out, and if so whether the request line had come.
+        let mut timed_out = None;
         // The room is one u32, so that the future of the connection stays small.
         let (end, overflowed, mut room) = loop {
             if !buf.is_empty() && !(requests == 1 && crate::h2::PREFACE.starts_with(&buf[..buf.len().min(crate::h2::PREFACE.len())])) { phase.reading() }
@@ -435,18 +437,30 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 None => None,
             };
             let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
+            // client_header_timeout: as nginx, from the accept for the first request, from its
+            // first byte for a later one; between requests keepalive_timeout waits instead.
+            let pipe = matches!(stream, Stream::Pipe(_));
+            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { connected } else { started }).checked_add(default.level.client_header_timeout)).flatten();
             let got = if let Some(n) = early { n } else {
                 let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
                 place.iter().for_each(|p| Seat::waiting(p, true));
                 let waiting = (first && !matches!(stream, Stream::Pipe(_))).then(|| Counted::new(Stat::Waiting));
-                let read = read_until(&mut stream, &mut buf, &mut timer, || wait.and_then(|t| crate::clock::coarse().checked_add(t)));
+                let read = read_until(&mut stream, &mut buf, &mut timer, || head_by.or_else(|| wait.and_then(|t| crate::clock::coarse().checked_add(t))));
                 let shut = async { if kept { shut().await } else { std::future::pending().await } };
                 let got = match &place { Some(p) => tokio::select! { n = read => n, () = p.close.notified() => 0, () = shut => 0 }, None => tokio::select! { n = read => n, () = shut => 0 } };
                 place.iter().for_each(|p| Seat::waiting(p, false));
                 drop(waiting);
                 got
             };
-            if got == 0 { return; }
+            if got == 0 {
+                // nginx closes the request with 408 and no answer once part of it has come;
+                // a connection that sent nothing is just closed.
+                if !buf.is_empty() && head_by.is_some_and(|d| Instant::now() >= d) {
+                    timed_out = Some(buf.contains(&b'\n'));
+                    break (buf.len(), Some(408), 0);
+                }
+                return;
+            }
             if first { started = Instant::now(); }
         };
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(b"PRI * HTTP/2.0\r\n") && !matches!(stream, Stream::Pipe(_)) {
@@ -485,6 +499,11 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         buf.drain(..end);
         let parsed = overflowed.map_or(parsed, Err);
         let parsed = origin.as_ref().and_then(|o| o.refuse).map_or(parsed, Err);
+        if let Some(line_read) = timed_out {
+            // TODO(#1057): mark the connection timed out (Shared.timedout) for reset_timedout_connection.
+            let action = if line_read { "headers" } else { "line" };
+            log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client request {action}"), "");
+        }
         let (server, captures) = server(config, listen, r.host.as_deref());
         name_captures(&mut r, captures);
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
@@ -562,9 +581,14 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                         }
                         Err(status) => break Err(status),
                     } }
-                    if read_into(&mut stream, &mut buf, None).await == 0 {
-                        if let Some(s) = spill { s.remove(level); }
-                        return;
+                    // client_body_timeout is the time between two reads of the body. On expiry nginx
+                    // terminates the request with 408: no answer, 408 in the access log.
+                    let asked = Instant::now();
+                    if read_into(&mut stream, &mut buf, Some(level.client_body_timeout)).await == 0 {
+                        if let Some(s) = spill.take() { s.remove(level); }
+                        if asked.elapsed() < level.client_body_timeout { return; }
+                        // TODO(#1057): mark the connection timed out (Shared.timedout) for reset_timedout_connection.
+                        break Err(408);
                     }
                 }
             }
