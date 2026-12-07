@@ -74,6 +74,13 @@ def fence(lines):
     return "`" * max(3, longest + 1)
 
 
+def code(text):
+    text = "".join(map(visible, text))
+    mark = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{mark}{pad}{text}{pad}{mark}"
+
+
 def counts(names, reference, results, expected):
     c = {"files": 0, "files_passing": 0, "subtests": 0, "subtests_passing": 0,
          "skipped_on_nginx": 0, "files_skipped_whole": 0, "nginx_fails": 0, "skipped_on_twinx": 0}
@@ -146,14 +153,14 @@ def pr_extra_lines(verdict):
     if not found:
         return []
     return ["- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on twinx: "
-            + "; ".join(f"{PR_EXTRA_STATES[state]} " + ", ".join(f"`{n}`" for n in names)
+            + "; ".join(f"{PR_EXTRA_STATES[state]} " + ", ".join(map(code, names))
                         for state, names in found.items())]
 
 
 def markdown(verdict):
     lines = [f"## judge: {'pass' if verdict['passed'] else 'fail'}", ""]
     if verdict["problems"]:
-        lines += ["Problems:", ""] + [f"- {p}" for p in verdict["problems"]] + [""]
+        lines += ["Problems:", ""] + [f"- {code(p)}" for p in verdict["problems"]] + [""]
     if verdict.get("build_errors"):
         mark = fence(verdict["build_errors"])
         lines += [f"The compiler's first errors (at most {MAX_BUILD_ERROR_LINES} lines):", "", mark,
@@ -167,16 +174,16 @@ def markdown(verdict):
         *pr_extra_lines(verdict),
         f"- {verdict['judged_passing']} of {len(verdict['judged'])} judged files pass",
         "- Pending (recorded, not judged): "
-        + (", ".join(capped((f"`{f}`" for f in verdict["pending"]), MAX_FILES)) or "none"),
+        + (", ".join(capped(map(code, verdict["pending"]), MAX_FILES)) or "none"),
     ]
     if verdict.get("build_failed"):
         lines.append("- Failing: not listed, since twinx did not build")
     else:
-        lines.append("- Failing: " + (", ".join(capped((f"`{f}`" for f in verdict["failing"]), MAX_FILES))
+        lines.append("- Failing: " + (", ".join(capped(map(code, verdict["failing"]), MAX_FILES))
                                       or "none"))
     if verdict.get("did_not_run"):
         lines.append("- Files that did not run on nginx, so nothing of them is compared: "
-                     + "; ".join(capped((f"`{n}` ({why})" for n, why in verdict["did_not_run"].items()),
+                     + "; ".join(capped((f"{code(n)} ({code(why)})" for n, why in verdict["did_not_run"].items()),
                                         MAX_FILES)))
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
