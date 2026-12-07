@@ -2564,7 +2564,7 @@ impl Builder<'_> {
                     commands.get_or_insert_default().push((d.args[0].clone(), value));
                     proxy_ssl.get_or_insert(s.proxy_ssl.is_some());
                 }
-                "ssl_session_cache" => (s.sessions.cache, s.sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (s.sessions.cache, s.sessions.builtin, s.sessions.zone) = self.session_cache(d)?,
                 "proxy_next_upstream_tries" => s.next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
                 "proxy_next_upstream_timeout" => s.next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_bind" => {
@@ -2689,7 +2689,10 @@ impl Builder<'_> {
         Ok(s)
     }
 
-    fn session_cache(&mut self, d: &Directive) -> Result<(bool, Option<&'static crate::shm::Zone>), String> {
+    /// The session cache of ssl_session_cache: whether sessions are kept, how many sessions the
+    /// builtin cache holds (nginx leaves OpenSSL's default of 20480 for "builtin" and calls
+    /// SSL_CTX_sess_set_cache_size(N) for "builtin:N"; the last one given wins), and the shared zone.
+    fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<&'static crate::shm::Zone>), String> {
         let at = |m: String| format!("{m} in {}", d.at);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;
@@ -2701,7 +2704,8 @@ impl Builder<'_> {
             zone = Some(crate::shm::zone(name, n).map_err(at)?);
         }
         let cache = d.args.iter().all(|a| a != "off" && a != "none");
-        Ok((cache, zone.filter(|_| cache)))
+        let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(crate::tls::BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });
+        Ok((cache, builtin.unwrap_or(crate::tls::BUILTIN), zone.filter(|_| cache)))
     }
 
     fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
@@ -2758,7 +2762,7 @@ impl Builder<'_> {
                 "ssl_ciphers" => l.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => l.prefer = flag(d).map_err(at)?,
                 "ssl_session_tickets" => l.sessions.tickets = flag(d).map_err(at)?,
-                "ssl_session_cache" => (l.sessions.cache, l.sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (l.sessions.cache, l.sessions.builtin, l.sessions.zone) = self.session_cache(d)?,
                 "ssl_session_timeout" => l.sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_conf_command" => {
                     if !block[..i].iter().any(|b| b.name == d.name) { l.conf_commands.clear() }
@@ -3449,7 +3453,7 @@ impl Builder<'_> {
                 }
                 "http2" => level.http2 = flag(d).map_err(at)?,
                 "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
-                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.zone) = self.session_cache(d)?,
+                "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.builtin, level.ssl_sessions.zone) = self.session_cache(d)?,
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
                 "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
@@ -7045,6 +7049,11 @@ mod tests {
         assert_eq!(refused("ssl_session_cache builtin:1k;"), "invalid session cache \"builtin:1k\" in t.conf:1");
         assert_eq!(refused("ssl_session_cache builtin:;"), "invalid session cache \"builtin:\" in t.conf:1");
         assert!(build_text("http { ssl_session_cache builtin:1000; }").is_ok());
+        let builtin = |conf: &str| build_text(&format!("http {{ server {{ {conf} }} }}")).unwrap().servers[0].level.ssl_sessions.builtin;
+        assert_eq!(builtin("ssl_session_cache builtin:1000;"), 1000);
+        assert_eq!(builtin("ssl_session_cache builtin;"), 20480);
+        assert_eq!(builtin("ssl_session_cache builtin:1 builtin;"), 20480);
+        assert_eq!(builtin("ssl_session_cache builtin builtin:7 shared:B:1m;"), 7);
         assert_eq!(refused("ssl_session_cache shared:S:1m; server { ssl_session_cache builtin shared:S:2m; }"), "the size 2097152 of shared memory zone \"S\" conflicts with already declared size 1048576 in t.conf:1");
         assert!(build_text("http { ssl_session_cache shared:S:1m; server { ssl_session_cache shared:S:1m; } }").is_ok());
     }

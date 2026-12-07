@@ -324,6 +324,53 @@ impl rustls::server::StoresServerSessions for Kept {
     }
 }
 
+/// nginx's builtin session cache: OpenSSL's internal cache, which holds as many sessions as
+/// SSL_CTX_sess_set_cache_size gives (0 is no limit) and, when it is full, drops the oldest one to
+/// add a new one. Nothing is allocated ahead, unlike rustls's ServerSessionMemoryCache, so a large
+/// "builtin:N" costs only the sessions kept.
+#[derive(Debug)]
+struct Builtin {
+    max: usize,
+    kept: Mutex<(std::collections::HashMap<Vec<u8>, Vec<u8>>, std::collections::VecDeque<Vec<u8>>)>,
+}
+
+impl Builtin {
+    fn new(max: usize) -> Builtin {
+        Builtin { max: if max == 0 { usize::MAX } else { max }, kept: Mutex::default() }
+    }
+}
+
+impl rustls::server::StoresServerSessions for Builtin {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let (map, oldest) = &mut *kept;
+        if map.insert(key.clone(), value).is_none() {
+            oldest.push_back(key);
+            while map.len() > self.max {
+                let Some(old) = oldest.pop_front() else { break };
+                map.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner()).0.get(key).cloned()
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let (map, oldest) = &mut *kept;
+        let value = map.remove(key)?;
+        oldest.retain(|k| k.as_slice() != key);
+        Some(value)
+    }
+
+    fn can_cache(&self) -> bool {
+        true
+    }
+}
+
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -338,10 +385,16 @@ pub struct ServerTls {
     ocsp: Option<crate::ocsp::Ocsp>,
 }
 
+/// The number of sessions nginx's builtin cache holds when ssl_session_cache gives no size:
+/// OpenSSL's SSL_SESSION_CACHE_MAX_SIZE_DEFAULT.
+pub const BUILTIN: usize = 20480;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Sessions {
     pub tickets: bool,
     pub cache: bool,
+    /// The sessions the builtin cache holds, from "builtin:N"; 0 means no limit, as in OpenSSL.
+    pub builtin: usize,
     pub zone: Option<&'static crate::shm::Zone>,
     pub timeout: u64,
     pub early_data: bool,
@@ -349,7 +402,7 @@ pub struct Sessions {
 
 impl Default for Sessions {
     fn default() -> Sessions {
-        Sessions { tickets: true, cache: false, zone: None, timeout: 300, early_data: false }
+        Sessions { tickets: true, cache: false, builtin: BUILTIN, zone: None, timeout: 300, early_data: false }
     }
 }
 
@@ -802,7 +855,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let stored = sessions.cache || sessions.early_data;
     config.session_storage = match sessions.zone {
         Some(zone) => Arc::new(Shared(zone, sessions.timeout, context)),
-        None if stored => Arc::new(Kept(rustls::server::ServerSessionMemoryCache::new(20480))),
+        None if stored => Arc::new(Kept(Arc::new(Builtin::new(if sessions.cache { sessions.builtin } else { BUILTIN })))),
         None => Arc::new(rustls::server::NoServerSessionStorage {}),
     };
     let file = options.ticket_keys.iter().map(|f| TicketKey::load(f)).collect::<Result<Vec<_>, _>>()?;
@@ -1814,6 +1867,24 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
         for _ in 0..3 { assert_eq!(kept.take(b"id").as_deref(), Some(&b"session"[..])); }
         assert_eq!(kept.get(b"id").as_deref(), Some(&b"session"[..]));
         assert!(kept.take(b"other").is_none());
+    }
+
+    #[test]
+    fn builtin_cache_holds_its_size() {
+        use rustls::server::StoresServerSessions;
+        let one = Builtin::new(1);
+        assert!(one.put(b"a".to_vec(), b"1".to_vec()) && one.put(b"b".to_vec(), b"2".to_vec()));
+        assert!(one.get(b"a").is_none());
+        assert_eq!(one.get(b"b").as_deref(), Some(&b"2"[..]));
+        let two = Builtin::new(2);
+        for k in [&b"a"[..], b"b", b"a", b"c"] { two.put(k.to_vec(), k.to_vec()); }
+        assert!(two.get(b"a").is_none() && two.get(b"b").is_some() && two.get(b"c").is_some());
+        assert_eq!(two.take(b"b").as_deref(), Some(&b"b"[..]));
+        two.put(b"d".to_vec(), Vec::new());
+        assert!(two.get(b"c").is_some() && two.get(b"d").is_some());
+        let unlimited = Builtin::new(0);
+        for i in 0..100u8 { unlimited.put(vec![i], Vec::new()); }
+        assert!(unlimited.get(&[0]).is_some());
     }
 
     #[test]

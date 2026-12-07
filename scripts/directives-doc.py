@@ -51,9 +51,6 @@ NOOPS = [
     ("ssl_conf_command Options KTLS",
      "only lets OpenSSL hand TLS to the kernel; twinx keeps TLS in its own process, and the answers are the"
      " same."),
-    ("ssl_session_cache builtin:",
-     "the size is not kept: twinx's builtin cache always holds 20480 sessions, so it differs only past"
-     " the size given. Sessions are resumed as with nginx. twinx checks the size as nginx does."),
     ("ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1",
      "twinx has only TLS 1.2 and TLS 1.3. nginx's OpenSSL keeps the older protocols off at its default"
      " security level, so a TLS 1.0 client gets no answer from either."),
