@@ -1384,6 +1384,8 @@ pub struct Server {
     pub backlogs: Vec<(SocketAddr, i32)>,
     pub buffers: Vec<(SocketAddr, [Option<usize>; 2])>,
     pub ipv6only_off: Vec<SocketAddr>,
+    /// `listen ... so_keepalive=`, `deferred` and `fastopen=` of each address that has any.
+    pub sockopts: Vec<(SocketAddr, SockOpts)>,
     pub http2: Vec<SocketAddr>,
     pub proxy_protocol: Vec<SocketAddr>,
     /// Each address listened on, and whether it is QUIC, which is UDP and so apart from TCP.
@@ -1396,6 +1398,17 @@ pub struct Server {
 /// The directives naming a file that TLS loads, which reading for checking and explaining does not;
 /// so do "ssl_conf_command Certificate" and "ssl_conf_command PrivateKey".
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl", "uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_password_file", "uwsgi_ssl_trusted_certificate", "uwsgi_ssl_crl"];
+/// The socket options of `listen` that nginx sets in ngx_configure_listening_sockets.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SockOpts {
+    /// SO_KEEPALIVE on or off, and TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT, each set when not 0.
+    pub keepalive: Option<(bool, [u32; 3])>,
+    /// TCP_DEFER_ACCEPT.
+    pub deferred: bool,
+    /// TCP_FASTOPEN with the queue length.
+    pub fastopen: Option<i32>,
+}
+
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
 // setfib= is left out: nginx has it only where SO_SETFIB exists, and on Linux it says
 // "invalid parameter".
@@ -3125,7 +3138,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level, at: &str) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -3162,19 +3175,23 @@ impl Builder<'_> {
                     }
                     let buffer = |name: &str| d.args[1..].iter().rev().find_map(|a| a.strip_prefix(name)).and_then(|v| size(v).ok()).map(|n| n as usize);
                     if let b @ [Some(_), _] | b @ [_, Some(_)] = [buffer("rcvbuf="), buffer("sndbuf=")] { s.buffers.extend(addrs.iter().map(|addr| (*addr, b))); }
-                    // twinx sets none of the others, but checks their values as nginx does.
+                    // nginx checks each value, and sets the last one given, as ngx_http_core_listen does.
+                    let mut opts = SockOpts::default();
                     for a in &d.args[1..] {
                         let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
                         let ok = match name {
                             "rcvbuf" | "sndbuf" => size(value).is_ok(),
-                            "fastopen" => atoi(value),
-                            "so_keepalive" => so_keepalive(value),
+                            // nginx keeps the number in an int, as these casts do.
+                            "fastopen" => value.parse::<i64>().ok().filter(|_| atoi(value)).map(|n| opts.fastopen = Some(n as i32)).is_some(),
+                            "so_keepalive" => so_keepalive(value).map(|k| opts.keepalive = Some(k)).is_some(),
+                            "deferred" => { opts.deferred = true; true }
                             _ => true,
                         };
                         if ok { continue }
                         if name == "so_keepalive" { return Err(format!("invalid so_keepalive value: \"{value}\" in {}", d.at)); }
                         return Err(format!("invalid {name} \"{a}\" in {}", d.at));
                     }
+                    if opts != SockOpts::default() { s.sockopts.extend(addrs.iter().filter(|_| !quic).map(|addr| (*addr, opts))); }
                     let mut ipv6only = true;
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("ipv6only=")) {
                         ipv6only = match a {
@@ -5604,14 +5621,19 @@ fn atoi(s: &str) -> bool {
 }
 
 /// Whether nginx takes the value of `listen ... so_keepalive=`: "on", "off", or
-/// "idle:intvl:cnt", each part optional but not all of them empty or 0.
-fn so_keepalive(value: &str) -> bool {
-    if value == "on" || value == "off" { return true }
+/// "idle:intvl:cnt", each part optional but not all of them empty or 0. It gives SO_KEEPALIVE
+/// on or off, and the idle and interval seconds and the count, 0 for a part not given.
+fn so_keepalive(value: &str) -> Option<(bool, [u32; 3])> {
+    if value == "on" || value == "off" { return Some((value == "on", [0; 3])) }
     let mut parts = value.splitn(3, ':');
     let (idle, intvl, cnt) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs()) };
-    let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok() } else { None };
-    matches!((time(idle), time(intvl), cnt), (Some(i), Some(v), Some(c)) if i > 0 || v > 0 || c > 0)
+    // nginx keeps each in an int, as these casts do.
+    let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs() as u32) };
+    let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok().map(|c| c as u32) } else { None };
+    match (time(idle), time(intvl), cnt) {
+        (Some(i), Some(v), Some(c)) if i > 0 || v > 0 || c > 0 => Some((true, [i, v, c])),
+        _ => None,
+    }
 }
 
 pub fn size(s: &str) -> Result<u64, String> {
@@ -5973,6 +5995,21 @@ mod tests {
             let e = build_text(&format!("events {{}} http {{ server {{ listen 127.0.0.1:8080 backlog={bad}; }} }}")).unwrap_err();
             assert!(e.starts_with(&format!("invalid backlog \"{bad}\" in ")), "{e}");
         }
+    }
+
+    #[test]
+    fn listen_sockopts() {
+        let c = build_text("events {} http { server { listen 127.0.0.1:8080 so_keepalive=30s:10s:3 deferred; listen 127.0.0.1:8081 fastopen=16 so_keepalive=off; listen 127.0.0.1:8082 so_keepalive=on; listen 127.0.0.1:8083; } }").unwrap();
+        let opts = |keepalive, deferred, fastopen| SockOpts { keepalive, deferred, fastopen };
+        assert_eq!(c.servers[0].sockopts, vec![
+            ("127.0.0.1:8080".parse().unwrap(), opts(Some((true, [30, 10, 3])), true, None)),
+            ("127.0.0.1:8081".parse().unwrap(), opts(Some((false, [0; 3])), false, Some(16))),
+            ("127.0.0.1:8082".parse().unwrap(), opts(Some((true, [0; 3])), false, None)),
+        ]);
+        assert_eq!(so_keepalive("::5"), Some((true, [0, 0, 5])));
+        for bad in ["::", "0:0:0", "x", "1s:1s:x"] { assert_eq!(so_keepalive(bad), None, "{bad}"); }
+        let e = build_text("events {} http { server { listen 127.0.0.1:8080 fastopen=x; } }").unwrap_err();
+        assert!(e.starts_with("invalid fastopen \"fastopen=x\" in "), "{e}");
     }
 
     #[test]

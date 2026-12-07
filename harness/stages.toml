@@ -375,10 +375,12 @@ files = [
   "stream_udp_wildcard.t",
   # answers whose upstream connection fails after the head (#1036)
   "twinx_upstream_cut_off.t",
-  # workers bound to the CPUs of worker_cpu_affinity (#1017)
-  "twinx_worker_cpu_affinity.t",
+  # listen so_keepalive=, deferred and fastopen= set on the socket (#1017)
+  "twinx_listen_options.t",
   # uninitialized_variable_warn warns of a "set" variable read unset (#1017)
   "twinx_uninitialized_variable_warn.t",
+  # workers bound to the CPUs of worker_cpu_affinity (#1017)
+  "twinx_worker_cpu_affinity.t",
 ]
 
 # The nginx-tests files no stage lists (#1018): nginx skips each of them whole
