@@ -72,6 +72,9 @@ files = [
   "ssl_session_reuse.t", "ssl_session_ticket_key.t", "ssl_sigalgs.t", "ssl_sni.t",
   "ssl_sni_protocols.t", "ssl_sni_reneg.t", "ssl_sni_sessions.t", "ssl_stapling.t",
   "ssl_verify_client.t", "ssl_verify_client_trusted.t", "ssl_verify_depth.t",
+  # Added after stage 9 (#1018): it runs in the image (OpenSSL 3.5+) and twinx
+  # passed it then.
+  "ssl_sigalg.t",
 ]
 
 # Stage 4, done at v0.4.0 (2026-11-24): HTTP/2. Files that need, besides the modules and test client features
@@ -166,9 +169,10 @@ files = [
 # modules and test client features of stages 1 to 5, only map, geo,
 # split_clients, charset, auth_basic, autoindex, limit_req, limit_conn, realip
 # and auth_request; files that also need fastcgi, uwsgi, scgi, memcached, grpc,
-# HTTP/3, stream, access, unix sockets or other modules wait. config_dump.t is
-# left out: its map is only dumped, never used, so accepting map without doing
-# it would pass it.
+# HTTP/3, stream, access, unix sockets or other modules wait. config_dump.t was
+# left out at first (its map is only dumped, never used, so accepting map
+# without doing it would pass it); twinx carries out map and this stage judges
+# map.t, so it was added after stage 9 (#1018), when twinx passed it.
 [stage7]
 files = [
   "auth_basic.t", "auth_delay.t", "auth_request_set.t", "autoindex.t",
@@ -184,6 +188,7 @@ files = [
   "realip.t", "realip_remote_addr.t", "realip_remote_port.t", "split_clients.t",
   "ssl_certificate.t", "ssl_store_keys.t", "syslog.t",
   "twinx_limit_req_gone.t",
+  "config_dump.t",
 ]
 
 # Stage 8: access, fastcgi and stub_status (#520 step 2). Files that need,
@@ -196,7 +201,8 @@ files = [
 # Stage 8 was cut at v0.8.0 (2026-12-04): these are the 130 files that passed
 # then, except the HTTP/3 files and proxy_h2_keepalive.t. The 144 others moved
 # to stage 9: 39 http, all 24 HTTP/3 and QUIC files, the 33 group B extra tests
-# and 48 stream files.
+# and 48 stream files. After stage 9, three files over unix sockets that twinx
+# passed were added (#1018).
 [stage8]
 files = [
   "auth_request.t", "auth_request_satisfy.t", "fastcgi.t", "fastcgi_body.t",
@@ -259,6 +265,8 @@ files = [
   "mail_smtp_greeting_delay.t", "mail_smtp_xclient.t", "mail_ssl.t",
   "mail_ssl_conf_command.t", "mail_ssl_session_reuse.t",
   "worker_shutdown_timeout_mail.t",
+  # unix sockets, added after stage 9 (#1018) (3)
+  "fastcgi_unix.t", "proxy_unix.t", "realip_hostname.t",
 ]
 
 # Stage 9: what stage 8 had not passed at the cut at v0.8.0 (2026-12-04),
@@ -267,7 +275,8 @@ files = [
 # h3_bpf_upgrade.t (needs TEST_NGINX_UNSAFE) are left out. Stage 9 was completed
 # at v0.9.0 (2026-12-07), when every file passed on the judge (579 of 579,
 # #1006); proxy_h2_keepalive.t, which was here too (#865), moved to stage 10
-# (#983).
+# (#983). After that, 16 files no stage had listed and twinx passed were added
+# (#1018): 3 http upstream files, 2 that need http_v3, and 11 extra tests.
 [stage9]
 files = [
   # http (38)
@@ -332,13 +341,64 @@ files = [
   "stream_upstream_resolver.t", "stream_upstream_service.t",
   "stream_upstream_service_reload.t", "stream_upstream_zone.t",
   "stream_upstream_zone_ssl.t", "stream_variables.t",
+  # http, added after stage 9 (#1018) (5): upstream groups, and two files
+  # that need http_v3
+  "upstream_ip_hash.t", "upstream_ip_hash_ipv6.t", "upstream_least_conn.t",
+  "proxy_early_hints.t", "proxy_trailers.t",
+  # extra tests, added after stage 9 (#1018) (11)
+  "twinx_explain.t", "twinx_log_subrequest.t", "twinx_noop.t",
+  "twinx_setups.t", "twinx_trap_fastcgi.t", "twinx_trap_headers.t",
+  "twinx_trap_if.t", "twinx_trap_location_order.t",
+  "twinx_trap_proxy_slash.t", "twinx_tuning.t", "twinx_variable_names.t",
 ]
 
-# Stage 10: only proxy_h2_keepalive.t, held out of the completed stages (#983).
+# Stage 10: proxy_h2_keepalive.t, held out of the completed stages (#983).
 # It misses rarely on the judge: the test daemon writes DATA+END_STREAM and
 # GOAWAY apart and a request can slip between them, a window nginx has too
 # (#865). The Fixer routines are off until the next stage is decided.
+# Then three files no stage had listed that nginx passes and twinx does not yet
+# (#1018): access.t (twinx refuses `allow unix:` / `deny unix:`), geo_unix.t
+# ($geo of a unix-socket client, and the socket file left at exit) and
+# twinx_directives.t (directives nginx accepts and twinx refuses, and three
+# referer directives twinx accepts in http where nginx refuses them). Of the
+# refused ones, image_filter and xslt stay refused on purpose (twinx carries
+# neither), so their cases will change to expect twinx's refusal; load_module
+# will be accepted with its value checked as nginx checks it (twinx has its
+# modules built in).
 [stage10]
 files = [
   "proxy_h2_keepalive.t",
+  "access.t", "geo_unix.t", "twinx_directives.t",
 ]
+
+# The nginx-tests files no stage lists (#1018): nginx skips each of them whole
+# in the judge's image, so there is nothing to judge.
+#
+# Modules that are not in nginx 1.30.6:
+#   control_api.t, control_api_unix.t (control_api); control_api_upgrade.t
+#   (needs TEST_NGINX_UNSAFE, then control_api); json_set.t (json);
+#   tunnel.t, tunnel_auth_basic.t, tunnel_next_upstream.t (tunnel);
+#   upstream_least_time.t (least_time is NGINX Plus only).
+# The image's nginx is not built --with-debug:
+#   debug_connection.t, debug_connection_syslog.t, debug_connection_unix.t.
+# geoip is only a dynamic module in the image, and Test::Nginx does not load it:
+#   geoip.t, geoip2.t, stream_geoip.t, stream_geoip2.t.
+# No perl module:
+#   gunzip_perl.t, gzip_flush.t, perl.t, perl_gzip.t, perl_sleep.t,
+#   perl_ssi.t, ssl_certificate_perl.t, sub_filter_perl.t.
+# image_filter is only a dynamic module (and image_filter.t also needs the GD
+# Perl module, which the image lacks):
+#   image_filter.t, image_filter_finalize.t, image_filter_webp.t.
+# xslt is only a dynamic module:
+#   sub_filter_ssi.t, xslt.t, xslt_external_entities.t, xslt_params.t.
+# Tests run as uid 65534, not root:
+#   h3_bpf.t (must be root); h3_bpf_upgrade.t (needs TEST_NGINX_UNSAFE, then
+#   root).
+# Needs TEST_NGINX_UNSAFE, then softhsm2-util and pkcs11-provider, which the
+# image lacks:
+#   ssl_provider_keys.t.
+# Needs TEST_NGINX_UNSAFE (it listens on a wildcard address):
+#   stream_udp_wildcard.t. It runs once the judge sets TEST_NGINX_UNSAFE
+#   (#1013, PR #1021) and goes to stage 10 then: nginx passes 3 of 3, twinx
+#   2 of 3 (no reply to a datagram sent to 127.0.0.2 on a wildcard UDP
+#   listener).
