@@ -609,8 +609,7 @@ use POSIX qw/ WNOHANG /;
 
 my $serving = $ENV{TWINX_DIRECTIVES_SERVING};
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite gzip upstream_keepalive/)
-	->plan($serving ? %d : %d);
+my $t = Test::Nginx->new()->has(qw/http proxy rewrite gzip upstream_keepalive/);
 
 # the files the directives under test read
 %s
@@ -624,6 +623,12 @@ my @cases = (
 """
 
 TAIL = """);
+
+# one test for each case but the refused ones in serving mode and the unknown
+# ones otherwise; the count follows the list, so adding a case leaves this
+# line alone
+$t->plan(scalar grep { $_ ne ($serving ? 'refused' : 'unknown') }
+	@cases[map { 4 * $_ + 2 } 0 .. @cases / 4 - 1]);
 
 # twinx is measured with "twinx check", not -t, but in serving mode; when it
 # fails a case, the first line of what it wrote is noted under the case. On
@@ -864,8 +869,7 @@ def main():
     files = "".join(f"$t->write_file({perl_string(n)}, {perl_string(c)});\n" for n, c in FILES.items())
     files += "".join(f"$t->write_file({perl_string(n)}, pack('H*', '{c.hex()}'));\n"
                      for n, c in geoip_files().items())
-    OUT.write_text(HEAD % (len(accepted_cases) + len(unknown_cases), len(accepted_cases) + len(refused_cases),
-                          files) + body + TAIL % ())
+    OUT.write_text(HEAD % (files,) + body + TAIL % ())
     reasons = {}
     for _, _, why in left:
         reasons[why] = reasons.get(why, 0) + 1

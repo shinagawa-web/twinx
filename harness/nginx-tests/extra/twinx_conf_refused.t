@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(163);
+	->has_daemon('openssl');
 
 ###############################################################################
 
@@ -341,6 +341,11 @@ my @texts = (
 		=> 'server { set $' . ('v' x 47) . ' 1; }',
 	'emerg could not build variables_hash, you should increase variables_hash_bucket_size: 64',
 );
+
+# one test for each case above, and four for what nginx does not refuse
+# below; the count follows the lists, so adding a case leaves this line alone
+
+$t->plan(@http / 2 + @server / 2 + @texts / 3 + 4);
 
 # files for ssl_dhparam: DH parameters of 1024 bits, which nginx refuses at
 # OpenSSL's default security level 2, a certificate and an empty file, which
