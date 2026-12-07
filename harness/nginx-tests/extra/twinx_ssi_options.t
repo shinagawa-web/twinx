@@ -13,7 +13,10 @@
 # response read through small proxy buffers, except that with
 # ssi_ignore_recycled_buffers on the proxied response stops: ssi holds the
 # proxy buffers and nginx does not send the whole body (the row marked
-# "stops"; the request waits 3 seconds for it).
+# "stops"; the request waits 3 seconds for it). That response is still open
+# when the test ends, and a server shutting down gracefully waits for it until
+# the proxy's 60 second timeouts; worker_shutdown_timeout ends it after 1
+# second instead.
 # Checked against nginx 1.30.6.
 
 ###############################################################################
@@ -94,6 +97,7 @@ $t->write_file_expand('nginx.conf', <<"END");
 %%TEST_GLOBALS%%
 
 daemon off;
+worker_shutdown_timeout 1s;
 
 events {
 }

@@ -10948,27 +10948,36 @@ sub check {
 			or POSIX::_exit(127);
 	}
 
-	for (1 .. 1000) {
-		if (waitpid($pid, WNOHANG) == $pid) {
-			my $status = $?;
-			my $err = $t->read_file('check.err');
-			$wrote = $err . $t->read_file('check.out');
-			if ($status != 0) {
-				($said) = split /\n/, $err;
-				$said //= 'exit status ' . ($status >> 8);
-				$said =~ s/\Q$d\E/<testdir>/g;
-			}
-			return 'accepted' if $status == 0;
-			return 'refused for another reason'
-				if !$twinx && $text ne '' && index($err, $text) < 0;
-			return 'refused';
-		}
-		select undef, undef, undef, 0.01;
+	# wait for it to exit, at most 10 seconds; a blocking wait, not a poll
+	# every 10 ms, which made each of the thousands of cases take at least
+	# 10 ms
+
+	my $status;
+	eval {
+		local $SIG{ALRM} = sub { die "timed out\n" };
+		alarm(10);
+		$status = $? if waitpid($pid, 0) == $pid;
+		alarm(0);
+	};
+	alarm(0);
+
+	unless (defined $status) {
+		kill 'KILL', $pid;
+		waitpid($pid, 0);
+		return 'timed out';
 	}
 
-	kill 'KILL', $pid;
-	waitpid($pid, 0);
-	return 'timed out';
+	my $err = $t->read_file('check.err');
+	$wrote = $err . $t->read_file('check.out');
+	if ($status != 0) {
+		($said) = split /\n/, $err;
+		$said //= 'exit status ' . ($status >> 8);
+		$said =~ s/\Q$d\E/<testdir>/g;
+	}
+	return 'accepted' if $status == 0;
+	return 'refused for another reason'
+		if !$twinx && $text ne '' && index($err, $text) < 0;
+	return 'refused';
 }
 
 ###############################################################################
