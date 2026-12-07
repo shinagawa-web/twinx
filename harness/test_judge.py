@@ -25,24 +25,29 @@ def results(tests, name=DONE):
     return {"files": {name: {"tests": tests}}}
 
 
+def judge(test, pr, nginx=None, stage=2, extra=()):
+    """Run judge.py on these results; the verdict and the comment."""
+    nginx = nginx or {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}},
+                                OPEN: {"tests": {"1 - map": "ok"}}}}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for name, data in (("nginx", nginx), ("pr", pr)):
+            (tmp / f"{name}.json").write_text(json.dumps(data))
+        run = subprocess.run(
+            [sys.executable, str(JUDGE), "--branch", "human", "--base", "0" * 40, "--head", "1" * 40,
+             "--build", "success", "--test", "success", "--stage", str(stage),
+             "--reference", str(tmp / "nginx.json"), "--results", str(tmp / "pr.json"),
+             "--verdict", str(tmp / "verdict.json"), "--comment", str(tmp / "comment.md"), *extra],
+            capture_output=True, text=True,
+        )
+        verdict = json.loads((tmp / "verdict.json").read_text())
+        test.assertEqual(run.returncode, 0 if verdict["passed"] else 1)
+        return verdict, (tmp / "comment.md").read_text()
+
+
 class Judge(unittest.TestCase):
     def judge(self, pr, nginx=None, stage=2, extra=()):
-        nginx = nginx or {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}},
-                                    OPEN: {"tests": {"1 - map": "ok"}}}}
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            for name, data in (("nginx", nginx), ("pr", pr)):
-                (tmp / f"{name}.json").write_text(json.dumps(data))
-            run = subprocess.run(
-                [sys.executable, str(JUDGE), "--branch", "human", "--base", "0" * 40, "--head", "1" * 40,
-                 "--build", "success", "--test", "success", "--stage", str(stage),
-                 "--reference", str(tmp / "nginx.json"), "--results", str(tmp / "pr.json"),
-                 "--verdict", str(tmp / "verdict.json"), "--comment", str(tmp / "comment.md"), *extra],
-                capture_output=True, text=True,
-            )
-            verdict = json.loads((tmp / "verdict.json").read_text())
-            self.assertEqual(run.returncode, 0 if verdict["passed"] else 1)
-            return verdict, (tmp / "comment.md").read_text()
+        return judge(self, pr, nginx, stage, extra)
 
     def test_completed_stage_subtest_that_fails_fails(self):
         verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "not ok"}))
@@ -92,6 +97,63 @@ class Judge(unittest.TestCase):
         self.assertTrue(verdict["passed"])
         self.assertNotIn("docs_only", verdict)
         self.assertNotIn("Docs only", comment)
+
+
+class Counts(unittest.TestCase):
+    """The comment shows what is not compared, per stage and in total (#1020)."""
+
+    NGINX = {"files": {
+        DONE: {"tests": {"1 - get": "ok", "2 - head": "ok", "3": "skip", "4 - todo": "not ok", "5 - post": "not ok"}},
+        "body.t": {"planned": 0, "skip_all": "no body", "tests": {}},  # stage 1, skipped whole
+        "index.t": {"tests": {"1 - index": "ok", "2 - auto": "ok", "3 - todo": "not ok", "4": "skip"}},  # stage 2
+        OPEN: {"tests": {"1 - map": "ok", "2 - map": "not ok"}},  # in no stage up to 2
+    }}
+
+    def judge(self, pr_tests):
+        pr = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok", "3": "skip",
+                                         "4 - todo": "skip", "5 - post": "not ok"}},
+                        "body.t": {"skip_all": "no body", "tests": {}},
+                        "index.t": {"tests": pr_tests},
+                        OPEN: {"skip_all": "no map", "tests": {}}}}
+        return judge(self, pr, self.NGINX)
+
+    def test_counts_per_stage_and_total(self):
+        # index.t: twinx skips 2, which nginx passes (a failure, not counted as
+        # skipped on twinx), and 3, which nginx fails.
+        verdict, comment = self.judge({"1 - index": "ok", "2 - auto": "skip", "3 - todo": "skip", "4": "skip"})
+        self.assertTrue(verdict["passed"])  # index.t is of the open stage
+        self.assertEqual(verdict["failing"], ["index.t", OPEN])
+        self.assertEqual(verdict["stages"], [
+            {"stage": 1, "files": 1, "files_passing": 1, "subtests": 2, "subtests_passing": 2,
+             "skipped_on_nginx": 1, "files_skipped_whole": 1, "nginx_fails": 2, "skipped_on_twinx": 1},
+            {"stage": 2, "files": 1, "files_passing": 0, "subtests": 2, "subtests_passing": 1,
+             "skipped_on_nginx": 1, "files_skipped_whole": 0, "nginx_fails": 1, "skipped_on_twinx": 1},
+            {"stage": "other", "files": 1, "files_passing": 0, "subtests": 1, "subtests_passing": 0,
+             "skipped_on_nginx": 0, "files_skipped_whole": 0, "nginx_fails": 1, "skipped_on_twinx": 1},
+        ])
+        self.assertEqual(verdict["total"], {"files": 3, "files_passing": 1, "subtests": 5, "subtests_passing": 3,
+                                            "skipped_on_nginx": 2, "files_skipped_whole": 1, "nginx_fails": 4,
+                                            "skipped_on_twinx": 3})
+        self.assertIn("| Stage | Files passing | Subtests passing | Skipped on nginx | Files skipped whole "
+                      "| nginx fails | Skipped on twinx |", comment)
+        self.assertIn("| 1 | 1 of 1 | 2 of 2 | 1 | 1 | 2 | 1 |", comment)
+        self.assertIn("| 2 (open) | 0 of 1 | 1 of 2 | 1 | 0 | 1 | 1 |", comment)
+        self.assertIn("| other | 0 of 1 | 0 of 1 | 0 | 0 | 1 | 1 |", comment)
+        self.assertIn("| Total | 1 of 3 | 3 of 5 | 2 | 1 | 4 | 3 |", comment)
+        self.assertIn("nginx-tests files passing with this pull request: 1 of 3 (3 of 5 subtests)", comment)
+
+    def test_counts_do_not_change_the_verdict(self):
+        # The same results judged with and without what is not compared: one subtest of
+        # a completed stage that nginx passes and twinx skips fails as before.
+        nginx = results({"1 - get": "ok", "2 - head": "ok"})
+        pr = results({"1 - get": "ok", "2 - head": "skip"})
+        verdict, _ = judge(self, pr, nginx)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], [f"subtests of completed stages fail: {DONE} (2)"])
+        self.assertEqual(verdict["total"]["skipped_on_twinx"], 0)
+        verdict, _ = self.judge({"1 - index": "ok", "2 - auto": "ok", "3 - todo": "not ok", "4": "skip"})
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["problems"], [])
 
 
 class ParseTap(unittest.TestCase):

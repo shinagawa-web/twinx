@@ -69,10 +69,52 @@ def passing(results, name):
     return {n for n, s in file["tests"].items() if s == "ok"} if file else set()
 
 
+def stage_files():
+    """Stage number -> its files, from harness/stages.toml."""
+    stages = tomllib.loads((Path(__file__).resolve().parent / "stages.toml").read_text())
+    return {int(k[len("stage"):]): v.get("files", []) for k, v in stages.items()
+            if k.startswith("stage") and k[len("stage"):].isdigit()}
+
+
 def completed_files(stage):
     """The files of the completed stages: those of harness/stages.toml below stage."""
-    stages = tomllib.loads((Path(__file__).resolve().parent / "stages.toml").read_text())
-    return {f for n in range(1, stage) for f in stages.get(f"stage{n}", {}).get("files", [])}
+    files = stage_files()
+    return {f for n in range(1, stage) for f in files.get(n, [])}
+
+
+def counts(names, reference, results, expected):
+    """What the run did with the files names, for the comment; it decides nothing.
+
+    files and subtests are what is compared (nginx passes them), and how many of
+    them twinx passes. The rest is what is not compared: subtests nginx skips,
+    files nginx skips whole (their subtests are not counted), subtests nginx runs
+    and does not pass (not ok, TODO included), and of those the ones twinx skips.
+    A subtest nginx passes and twinx skips is not counted there: it fails.
+    """
+    c = {"files": 0, "files_passing": 0, "subtests": 0, "subtests_passing": 0,
+         "skipped_on_nginx": 0, "files_skipped_whole": 0, "nginx_fails": 0, "skipped_on_twinx": 0}
+    for name in names:
+        ref = reference.get(name)
+        if ref is None:
+            continue
+        run = results.get(name) or {}
+        ran = run.get("tests", {})
+        if ref.get("skip_all"):
+            c["files_skipped_whole"] += 1
+        for key, state in ref.get("tests", {}).items():
+            if state == "skip":
+                c["skipped_on_nginx"] += 1
+            elif state != "ok":
+                c["nginx_fails"] += 1
+                if run.get("skip_all") or ran.get(key) == "skip":
+                    c["skipped_on_twinx"] += 1
+        if name in expected:
+            got = expected[name] & passing(results, name)
+            c["files"] += 1
+            c["files_passing"] += got == expected[name]
+            c["subtests"] += len(expected[name])
+            c["subtests_passing"] += len(got)
+    return c
 
 
 def stage_range(stages):
@@ -97,8 +139,35 @@ def markdown(verdict):
         "the open stage's are recorded, not judged",
     ]
     lines.append("- Failing: " + (", ".join(f"`{f}`" for f in verdict["failing"]) or "none"))
+    if verdict.get("stages"):
+        lines += ["", *count_table(verdict)]
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
+
+
+COLUMNS = ("Files passing", "Subtests passing", "Skipped on nginx", "Files skipped whole",
+           "nginx fails", "Skipped on twinx")
+
+
+def count_row(label, c):
+    return (f"| {label} | {c['files_passing']} of {c['files']} | {c['subtests_passing']} of {c['subtests']} "
+            f"| {c['skipped_on_nginx']} | {c['files_skipped_whole']} | {c['nginx_fails']} | {c['skipped_on_twinx']} |")
+
+
+def count_table(verdict):
+    """The compared counts per stage and in total, beside what is not compared."""
+    completed = set(verdict["completed_stages"])
+    lines = ["| Stage | " + " | ".join(COLUMNS) + " |", "|---" * (len(COLUMNS) + 1) + "|"]
+    for row in verdict["stages"]:
+        label = row["stage"] if row["stage"] == "other" else (
+            str(row["stage"]) if row["stage"] in completed else f"{row['stage']} (open)")
+        lines.append(count_row(label, row))
+    lines.append(count_row("Total", verdict["total"]))
+    lines += ["", "Only subtests nginx passes are compared. Not compared: subtests nginx skips; "
+              "files nginx skips whole, whose subtests are not counted; subtests nginx fails "
+              "(not ok, TODO included); and of those, the ones twinx skips. "
+              "A subtest nginx passes and twinx skips fails like any other."]
+    return lines
 
 
 def main():
@@ -185,6 +254,13 @@ def main():
         "subtests_passing_after": sum(len(t & passing(results, n)) for n, t in expected.items()),
         "failing": sorted(set(expected) - set(passing_after)),
     }
+    staged = stage_files()
+    verdict["stages"] = [{"stage": n, **counts(staged.get(n, []), reference, results, expected)}
+                         for n in range(1, args.stage + 1)]
+    others = set(reference) - {f for n in range(1, args.stage + 1) for f in staged.get(n, [])}
+    if others:
+        verdict["stages"].append({"stage": "other", **counts(sorted(others), reference, results, expected)})
+    verdict["total"] = counts(reference, reference, results, expected)
     Path(args.verdict).write_text(json.dumps(verdict, indent=2))
     Path(args.comment).write_text(markdown(verdict))
     print(json.dumps(verdict, indent=2))
