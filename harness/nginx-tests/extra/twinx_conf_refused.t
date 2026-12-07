@@ -24,7 +24,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
-	->has_daemon('openssl')->plan(132);
+	->has_daemon('openssl')->plan(153);
 
 ###############################################################################
 
@@ -249,6 +249,72 @@ my @texts = (
 	'proxy_ssl_protocols value given again in stream'
 		=> '{ events { } stream { proxy_ssl_protocols TLSv1.2; proxy_ssl_protocols TLSv1.2; } }',
 	'warn duplicate value "TLSv1.2"',
+	'map_hash_bucket_size in kilobytes' => 'map_hash_bucket_size 1k;',
+	'emerg "map_hash_bucket_size" directive invalid number',
+	'types_hash_max_size with a sign' => 'types_hash_max_size +1024;',
+	'emerg "types_hash_max_size" directive invalid number',
+	'server_names_hash_max_size not a number' => 'server_names_hash_max_size x;',
+	'emerg "server_names_hash_max_size" directive invalid number',
+	'referer_hash_bucket_size in kilobytes'
+		=> 'server { location / { referer_hash_bucket_size 1k; } }',
+	'emerg "referer_hash_bucket_size" directive invalid number',
+	'proxy_headers_hash_bucket_size with a sign' => 'proxy_headers_hash_bucket_size +64;',
+	'emerg "proxy_headers_hash_bucket_size" directive invalid number',
+	'variables_hash_max_size with a sign' => 'variables_hash_max_size +1024;',
+	'emerg "variables_hash_max_size" directive invalid number',
+	'stream server_names_hash_bucket_size in kilobytes'
+		=> '{ events { } stream { server_names_hash_bucket_size 1k; } }',
+	'emerg "server_names_hash_bucket_size" directive invalid number',
+	'stream server_names_hash_max_size with a sign'
+		=> '{ events { } stream { server_names_hash_max_size +512; } }',
+	'emerg "server_names_hash_max_size" directive invalid number',
+	'stream server_names_hash_max_size 0'
+		=> '{ events { } stream { server_names_hash_max_size 0;'
+		. ' server { listen 127.0.0.1:8090; server_name a; return x; }'
+		. ' server { listen 127.0.0.1:8090; server_name b; return x; } } }',
+	'emerg could not build server_names_hash, you should increase server_names_hash_max_size: 0',
+	'stream server name too long for server_names_hash_bucket_size'
+		=> '{ events { } stream {'
+		. ' server { listen 127.0.0.1:8090; server_name ' . ('a' x 47) . '; return x; }'
+		. ' server { listen 127.0.0.1:8090; server_name b; return x; } } }',
+	'emerg could not build server_names_hash, you should increase server_names_hash_bucket_size: 64',
+	'server names that fit no server_names_hash_max_size'
+		=> 'server_names_hash_max_size 1;'
+		. ' server { listen 127.0.0.1:8080; server_name a b c d; }'
+		. ' server { listen 127.0.0.1:8080; server_name e f g; }',
+	'warn could not build optimal server_names_hash, you should increase either server_names_hash_max_size: 1 or server_names_hash_bucket_size: 64; ignoring server_names_hash_bucket_size',
+	'wildcard server names that fit no server_names_hash_max_size'
+		=> 'server_names_hash_max_size 1;'
+		. ' server { listen 127.0.0.1:8080; server_name *.a.com *.b.com; }'
+		. ' server { listen 127.0.0.1:8080; server_name *.c.com *.d.com; }',
+	'warn could not build optimal server_names_hash, you should increase either server_names_hash_max_size: 1 or server_names_hash_bucket_size: 64; ignoring server_names_hash_bucket_size',
+	'type too long for types_hash_bucket_size'
+		=> 'server { types { a/b ' . ('e' x 47) . '; } }',
+	'emerg could not build types_hash, you should increase types_hash_bucket_size: 64',
+	'types that fit no types_hash_max_size'
+		=> 'types_hash_max_size 1; types { a/b a b c d e f g; } server { }',
+	'warn could not build optimal types_hash, you should increase either types_hash_max_size: 1 or types_hash_bucket_size: 64; ignoring types_hash_bucket_size',
+	'default types with types_hash_max_size 0 in a server'
+		=> 'server { types_hash_max_size 0; }',
+	'emerg could not build types_hash, you should increase types_hash_max_size: 0',
+	'map keys that fit no map_hash_max_size'
+		=> 'map_hash_max_size 1; map $uri $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; }',
+	'warn could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size',
+	'map hostnames that fit no map_hash_max_size'
+		=> 'map_hash_max_size 1; map $host $m { hostnames; *.a.com 1; *.b.com 2; *.c.com 3; *.d.com 4; }',
+	'warn could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size',
+	'referers that fit no referer_hash_max_size'
+		=> 'server { referer_hash_max_size 1; valid_referers *.a.com *.b.com *.c.com *.d.com; }',
+	'warn could not build optimal referer_hash, you should increase either referer_hash_max_size: 1 or referer_hash_bucket_size: 64; ignoring referer_hash_bucket_size',
+	'proxy_set_header name too long for proxy_headers_hash_bucket_size'
+		=> 'server { proxy_set_header ' . ('X' x 47) . ' 1; }',
+	'emerg could not build proxy_headers_hash, you should increase proxy_headers_hash_bucket_size: 64',
+	'proxy headers that fit no proxy_headers_hash_max_size'
+		=> 'server { location / { proxy_headers_hash_max_size 1; proxy_hide_header X-A; } }',
+	'warn could not build optimal proxy_headers_hash, you should increase either proxy_headers_hash_max_size: 1 or proxy_headers_hash_bucket_size: 64; ignoring proxy_headers_hash_bucket_size',
+	'variable name too long for variables_hash_bucket_size'
+		=> 'server { set $' . ('v' x 47) . ' 1; }',
+	'emerg could not build variables_hash, you should increase variables_hash_bucket_size: 64',
 );
 
 # files for ssl_dhparam: DH parameters of 1024 bits, which nginx refuses at
@@ -375,7 +441,7 @@ sub handshake {
 }
 
 # what -t says of a configuration: the level and text of its first emerg or
-# warn line, without where it is
+# warn line, without where it is if it says
 
 sub said {
 	my ($t, $conf) = @_;
@@ -402,7 +468,7 @@ sub said {
 	unlink "$d/nginx.pid";
 
 	my $err = $t->read_file('test.err');
-	return $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*) in \S+:\d+$/m ? "$1 $2" : $err;
+	return $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/m ? "$1 $2" : $err;
 }
 
 # whether a server starts with a configuration: "refused" or "accepted"
