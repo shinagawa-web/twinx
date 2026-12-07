@@ -963,14 +963,43 @@ impl Response {
 const PIECE: u64 = 32768;
 
 #[derive(Debug)]
-struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>> }
+/// directio: the alignment of reads when nginx's directio put O_DIRECT on the file, else 0.
+struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
 
 impl FileBody {
     fn read(&self, at: u64, buf: &mut [u8], asked: (&Request, &Level)) -> bool {
+        if self.directio > 0 { return self.got(self.read_direct(self.start + at, buf, asked), buf.len(), asked) }
         self.got(self.file.read_at(buf, self.start + at), buf.len(), asked)
     }
 
+    /// A read of a file with O_DIRECT, as nginx's ngx_output_chain does it: a read at an offset
+    /// and of a length aligned to directio_alignment goes into a buffer aligned the same; any other
+    /// read turns O_DIRECT off while it reads, as ngx_output_chain_copy_buf does for an unaligned
+    /// buffer.
+    fn read_direct(&self, from: u64, buf: &mut [u8], (r, level): (&Request, &Level)) -> std::io::Result<usize> {
+        let align = self.directio;
+        if from.is_multiple_of(align as u64) && buf.len().is_multiple_of(align) {
+            let mut room = vec![0u8; buf.len() + align];
+            let skip = room.as_ptr().align_offset(align);
+            let aligned = &mut room[skip..skip + buf.len()];
+            let got = self.file.read_at(aligned, from);
+            if let Ok(n) = got { buf[..n].copy_from_slice(&aligned[..n]); }
+            return got
+        }
+        let path = self.path.display();
+        if let Err(e) = directio_set(&self.file, false) { log_at(level, r, "alert", &format!("fcntl(!O_DIRECT) \"{path}\" failed {}", os_error(&e)), ""); }
+        let got = self.file.read_at(buf, from);
+        if let Err(e) = directio_set(&self.file, true) { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{path}\" failed {}", os_error(&e)), ""); }
+        got
+    }
+
     fn read_spare(&self, at: u64, buf: &mut Vec<u8>, len: usize, asked: (&Request, &Level)) -> bool {
+        if self.directio > 0 {
+            let mut part = vec![0; len];
+            let read = self.read(at, &mut part, asked);
+            if read { buf.extend_from_slice(&part); }
+            return read
+        }
         let spare = buf.spare_capacity_mut()[..len].as_mut_ptr().cast();
         // SAFETY: pread writes at most len bytes into the spare capacity.
         let got = usize::try_from(unsafe { libc::pread(std::os::fd::AsRawFd::as_raw_fd(&self.file), spare, len, (self.start + at) as libc::off_t) });
@@ -1000,7 +1029,8 @@ fn load(r: &Request, level: &Level, resp: &mut Response) {
 }
 
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
-    let direct = asked.1.sendfile && file.coder.is_none() && matches!(stream, Stream::Tcp(_));
+    // With directio nginx reads the file instead of using sendfile (ngx_output_chain_as_is).
+    let direct = asked.1.sendfile && file.coder.is_none() && file.directio == 0 && matches!(stream, Stream::Tcp(_));
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { file.len.min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending) = (send_timeout(asked.1), Some(ending));
     let written = async {
@@ -1012,7 +1042,9 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
             return sent
         }
         loop {
-            let n = file.len.min(PIECE);
+            // With directio, first a read up to the next aligned offset, as ngx_output_chain_align_file_buf.
+            let align = file.directio as u64;
+            let n = if align > 0 && !file.start.is_multiple_of(align) { (align - file.start % align).min(file.len).min(PIECE) } else { file.len.min(PIECE) };
             let piece = &mut buf[..n as usize];
             if !file.read(0, piece, asked) { return false }
             (file.start, file.len) = (file.start + n, file.len - n);
@@ -3740,7 +3772,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None }));
+    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 }));
     Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
@@ -3771,7 +3803,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let start = if args(r).is_empty() { None } else { Template::parse("$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
     let start = start.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..size).contains(s));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None })), size);
+    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None, directio: 0 })), size);
     if let Some(start) = start {
         let rest = file.take().map(|f| f.file)?;
         body = FLV_HEADER.to_vec();
@@ -3949,8 +3981,32 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         headers.push(("ETag".to_string(), etag));
     }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = Some(Box::new(FileBody { file, path: gz.unwrap_or(path), start: 0, len: meta.len(), coder: None }));
+    let path = gz.unwrap_or(path);
+    // As ngx_open_and_stat_file: O_DIRECT on a file of at least the directio size.
+    let directio = match level.directio.filter(|&size| size <= meta.len()).map(|_| directio_set(&file, true)) {
+        Some(Ok(())) => (level.directio_alignment.max(1) as usize).next_power_of_two(),
+        Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); 0 }
+        None => 0,
+    };
+    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
+}
+
+/// nginx's ngx_directio_on and ngx_directio_off: O_DIRECT set on the file or taken off.
+fn directio_set(file: &std::fs::File, on: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+        // SAFETY: fcntl on an open descriptor, with flags only.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 { return Err(std::io::Error::last_os_error()) }
+        let flags = if on { flags | libc::O_DIRECT } else { flags & !libc::O_DIRECT };
+        // SAFETY: as above.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } == -1 { return Err(std::io::Error::last_os_error()) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, on);
+    Ok(())
 }
 
 fn content_type(level: &Level, ext: &str) -> Cow<'static, str> {
