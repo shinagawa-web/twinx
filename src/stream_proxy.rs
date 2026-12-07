@@ -1254,9 +1254,15 @@ pub struct Datagrams {
     pub first: Vec<u8>,
     pub more: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pub detach: Option<Box<dyn FnOnce()>>,
+    /// The address the client sent to on a wildcard socket, for answers to leave from it.
+    pub source: Option<std::net::IpAddr>,
 }
 
 impl Datagrams {
+    async fn send(&self, data: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+        crate::stream_udp::send(&self.socket, data, peer, self.source).await
+    }
+
     fn detach(&mut self) {
         if let Some(detach) = self.detach.take() { detach() }
     }
@@ -1303,7 +1309,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
     }
     if let Some(ret) = &server.ret {
         let text = session.eval(ret, &now);
-        if d.socket.send_to(&text, session.peer).await.is_ok() { t.sent.set(text.len() as u64) }
+        if d.send(&text, session.peer).await.is_ok() { t.sent.set(text.len() as u64) }
         return
     }
     if server.pass_to.is_some() || (server.pass.is_none() && server.group.is_none() && server.pass_var.is_none()) {
@@ -1343,7 +1349,7 @@ async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
                         download.read(n);
                         if t.first_byte.get().is_none() { t.first_byte.set(Some(Instant::now())) }
                         t.upstream_received.set(t.upstream_received.get() + n as u64);
-                        if d.socket.send_to(&buf[..n], session.peer).await.is_ok() { t.sent.set(t.sent.get() + n as u64) }
+                        if d.send(&buf[..n], session.peer).await.is_ok() { t.sent.set(t.sent.get() + n as u64) }
                     }
                     Err(e) => {
                         reading = false;
@@ -1549,7 +1555,7 @@ mod tests {
             let maps = Maps::default();
             let run = |responses, requests, sent: Option<&'static [u8]>| {
                 let (to, more) = tokio::sync::mpsc::unbounded_channel();
-                let datagrams = Datagrams { socket: front.clone(), first: b"1".to_vec(), more, detach: Some(Box::new(|| {})) };
+                let datagrams = Datagrams { socket: front.clone(), first: b"1".to_vec(), more, detach: Some(Box::new(|| {})), source: None };
                 let server = Server { pass: Some(backend.local_addr().unwrap()), responses, requests, timeout: Duration::from_millis(200), ..Server::default() };
                 if let Some(data) = sent { to.send(data.to_vec()).unwrap() }
                 let session = Session::new(&maps, (listen, peer, listen), true);
@@ -1583,7 +1589,7 @@ mod tests {
             let maps = Maps::default();
             let (to, more) = tokio::sync::mpsc::unbounded_channel();
             to.send(vec![b'y'; 1000]).unwrap();
-            let datagrams = Datagrams { socket: front.clone(), first: vec![b'x'; 1000], more, detach: Some(Box::new(|| {})) };
+            let datagrams = Datagrams { socket: front.clone(), first: vec![b'x'; 1000], more, detach: Some(Box::new(|| {})), source: None };
             let server = Server { pass: Some(backend.local_addr().unwrap()), responses: Some(0), requests: 2, upload_rate: vec![Piece::Text("500".into())], ..Server::default() };
             let session = Session::new(&maps, (listen, listen, listen), true);
             let started = Instant::now();
