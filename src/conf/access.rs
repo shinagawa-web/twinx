@@ -1,6 +1,29 @@
 //! The access module: the free functions that read allow, deny and set_real_ip_from.
 
 use super::*;
+
+// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
+macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub auth_basic: Option<Template>,
+    pub secure_link: Option<Arc<crate::secure_link::SecureLink>>,
+    pub auth_basic_user_file: Option<(Template, PathBuf)>,
+    pub auth_delay: Duration,
+    pub auth_request: Option<String>,
+    pub auth_request_set: Vec<Op>,
+    pub limit_req: Vec<crate::limit::Limit>,
+    pub limit_req_log_level: usize = 4,
+    pub limit_req_status: u16 = 503,
+    pub limit_req_dry_run: bool,
+    pub limit_conn: Vec<crate::limit::ConnLimit>,
+    pub limit_conn_log_level: usize = 4,
+    pub limit_conn_status: u16 = 503,
+    pub limit_conn_dry_run: bool,
+    pub real_ip_from: Vec<crate::geo::Net>,
+    pub access: Vec<(Option<crate::geo::Net>, bool)>,
+    pub satisfy_any: bool,
+    pub real_ip_header: String = "X-Real-IP".into(),
+    pub real_ip_recursive: bool,
+} } }
 use super::rewrite::set;
 
 /// KTLS changes nothing: twinx keeps TLS in user space.

@@ -2,6 +2,44 @@
 
 use super::*;
 
+// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
+macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub proxy_cookie_domain: Option<Vec<CookieRewrite>>,
+    pub proxy_cookie_path: Option<Vec<CookieRewrite>>,
+    pub proxy_cookie_flags: Option<Vec<CookieFlags>>,
+    pub proxy_redirect: Option<Vec<CookieRewrite>> = Some(Vec::new()),
+    pub proxy: Option<Arc<Proxy>>,
+    /// The proxy_pass directive's URL as written and where it is, as `twinx explain` says them.
+    pub proxy_pass: Option<Written>,
+    pub proxy_set_header: Vec<(String, Template, Written)>,
+    pub proxy_hide_header: Vec<String>,
+    pub proxy_pass_header: Vec<String>,
+    pub proxy_intercept_errors: bool,
+    pub proxy_pass_request_headers: bool = true,
+    pub proxy_pass_request_body: bool = true,
+    pub proxy_request_buffering: bool = true,
+    pub proxy_http_11: bool = true,
+    pub proxy_h2: bool,
+    pub proxy_pass_trailers: bool,
+    pub proxy_buffer_size: usize = 4 << 10,
+    pub proxy_buffering: bool = true,
+    pub proxy_force_ranges: bool,
+    pub proxy_buffers: (usize, usize) = (8, 4 << 10),
+    pub proxy_busy_buffers_size: Option<usize>,
+    pub proxy_next_upstream: Vec<String> = vec!["error".into(), "timeout".into()],
+    pub proxy_next_upstream_tries: usize,
+    pub proxy_next_upstream_timeout: Duration,
+    pub proxy_connect_timeout: Duration = Duration::from_secs(60),
+    pub proxy_read_timeout: Duration = Duration::from_secs(60),
+    pub proxy_send_timeout: Duration = Duration::from_secs(60),
+    pub proxy_bind: Option<(Template, bool)>,
+    pub proxy_method: Option<Template>,
+    pub proxy_set_body: Option<Template>,
+    pub proxy_limit_rate: Template,
+    pub proxy_ignore_client_abort: bool,
+    pub proxy_socket_keepalive: bool,
+} } }
+
 /// Finds each prefix location whose `proxy_pass` has a URI part that disagrees with it about the
 /// trailing slash. nginx replaces the part of the request URI that matched the location with
 /// that URI, so `location /a/ { proxy_pass http://b/c; }` sends `/a/x` as `/cx`, and
