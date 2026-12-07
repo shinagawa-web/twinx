@@ -544,7 +544,8 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let parsed = overflowed.map_or(parsed, Err);
         let parsed = origin.as_ref().and_then(|o| o.refuse).map_or(parsed, Err);
         if let Some(line_read) = timed_out {
-            // TODO(#1057): mark the connection timed out (Shared.timedout) for reset_timedout_connection.
+            // As ngx_http_read_request_header: c->timedout, so that reset_timedout_connection applies.
+            r.shared.timedout.store(true, Ordering::Relaxed);
             let action = if line_read { "headers" } else { "line" };
             log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client request {action}"), "");
         }
@@ -632,7 +633,9 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                     if read_into(&mut stream, &mut buf, wait).await == 0 {
                         if let Some(s) = spill.take() { s.remove(level); }
                         if wait.is_none_or(|w| asked.elapsed() < w) { return; }
-                        // TODO(#1057): mark the connection timed out (Shared.timedout) for reset_timedout_connection.
+                        // As ngx_http_do_read_client_request_body: c->timedout, so that
+                        // reset_timedout_connection resets the connection instead of closing it.
+                        r.shared.timedout.store(true, Ordering::Relaxed);
                         break Err(408);
                     }
                 }
@@ -5979,6 +5982,21 @@ pub(crate) mod tests {
             drop(client);
             within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
         });
+    }
+
+    #[test]
+    fn body_timeout_resets_with_reset_timedout_connection() {
+        let _busy = serving_on();
+        for (flag, reset) in [("on", true), ("off", false)] {
+            block_on(async {
+                let (mut client, task) = served(&format!("client_body_timeout 200ms; reset_timedout_connection {flag}; location / {{ proxy_pass http://127.0.0.1:9; }}")).await;
+                client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n12345").await.unwrap();
+                let read = client.read_to_end(&mut Vec::new()).await;
+                assert_eq!(matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset), reset, "{flag}: {read:?}");
+                drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            });
+        }
     }
 
     #[test]
