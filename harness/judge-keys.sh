@@ -18,7 +18,9 @@ deps=$({ cat Cargo.lock Cargo.toml rust-toolchain.toml \
   && PYTHONPATH="$HARNESS" python3 -c 'import run_tests; print(run_tests.RUST_IMAGE)' \
   && grep '^TWINX_PROFILE=' "$HARNESS/judge.sh"; } | sha256sum | cut -d ' ' -f 1)
 image=$(PYTHONPATH="$HARNESS" python3 -c 'import run_tests; print(run_tests.image("nginx").split(":")[1])')
-files=$(cat "$HARNESS/stages.toml" status/stage.txt "$HARNESS/run_tests.py" | sha256sum | cut -c 1-12)
+# With $NGINX_TESTS_EXTRA_STAGED (judge.yml), also the files it adds to the open stage.
+files=$(cat "$HARNESS/stages.toml" status/stage.txt "$HARNESS/run_tests.py" \
+  ${NGINX_TESTS_EXTRA_STAGED:+"$NGINX_TESTS_EXTRA_STAGED"} | sha256sum | cut -c 1-12)
 
 echo "deps=deps-$deps"
 echo "reference=nginx-reference-$image-$files"
