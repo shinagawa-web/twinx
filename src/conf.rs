@@ -5549,10 +5549,10 @@ fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy
     Ok(())
 }
 
-type CachePath = ((String, u64), Vec<usize>, i64, (u64, u64), crate::cache::Manager);
+type CachePath = ((String, u64), Vec<usize>, i64, (u64, u64), (crate::cache::Manager, bool));
 
 fn cache_path(args: &[String]) -> Result<CachePath, String> {
-    let (mut zone, mut levels, mut inactive, mut limits, mut manager) = (None, Vec::new(), 600, (u64::MAX, 0), crate::cache::Manager::default());
+    let (mut zone, mut levels, mut inactive, mut limits, mut manager, mut use_temp) = (None, Vec::new(), 600, (u64::MAX, 0), crate::cache::Manager::default(), true);
     for a in args {
         let Some((name, value)) = a.split_once('=') else { return Err(format!("invalid parameter \"{a}\"")) };
         let ok = match name {
@@ -5561,7 +5561,7 @@ fn cache_path(args: &[String]) -> Result<CachePath, String> {
                 levels = parsed.filter(|l| l.len() <= 3).ok_or_else(|| format!("invalid \"levels\" \"{a}\""))?;
                 true
             }
-            "use_temp_path" => matches!(value, "on" | "off"),
+            "use_temp_path" => matches!(value, "on" | "off").then(|| use_temp = value == "on").is_some(),
             "keys_zone" => {
                 let (n, s) = value.split_once(':').ok_or_else(|| format!("invalid keys zone size \"{a}\""))?;
                 let s = size(s).map_err(|_| format!("invalid keys zone size \"{a}\""))?;
@@ -5580,7 +5580,7 @@ fn cache_path(args: &[String]) -> Result<CachePath, String> {
         };
         if !ok { return Err(format!("invalid {name} value \"{a}\"")); }
     }
-    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits, manager))
+    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits, (manager, use_temp)))
 }
 
 fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
