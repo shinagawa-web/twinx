@@ -46,6 +46,12 @@ those earlier results, longest first, and files the results do not have start
 before all of them, since a new file may be slow. A long file that starts late
 otherwise decides when the run ends. The output keeps the order of the files.
 
+With --shard I/N (the judge, #1097), only the I-th of N parts of the files runs, so N
+runners share them (shard_files): longest first, each file to the part with the fewest
+seconds so far, by the seconds in --durations; files it does not have are spread by a
+hash of their name. Every runner must give the same files and durations, so that the
+parts do not overlap. merge_shards puts the parts' results back together.
+
 Exit status: 0 when it ran, 2 when it could not (no Docker, unknown file).
 """
 
@@ -288,14 +294,93 @@ def longest_first(files, path):
     The seconds come from earlier results (from --out) at path. Without them, the
     files keep their order.
     """
-    try:
-        known = json.loads(Path(path).read_text())["files"] if path else {}
-        seconds = {name: float(r["seconds"]) for name, r in known.items()
-                   if isinstance(r, dict) and isinstance(r.get("seconds"), (int, float))}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        seconds = {}
+    seconds = read_seconds(path)
     # sorted is stable, so files with the same seconds, and unknown files, keep their order.
     return sorted(range(len(files)), key=lambda i: (files[i] in seconds, -seconds.get(files[i], 0)))
+
+
+def read_seconds(path):
+    """Each file's seconds in earlier results (from --out) at path; {} without them."""
+    try:
+        known = json.loads(Path(path).read_text())["files"] if path else {}
+        return {name: float(r["seconds"]) for name, r in known.items()
+                if isinstance(r, dict) and isinstance(r.get("seconds"), (int, float))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def parse_shard(text):
+    """(I, N) from "I/N", 1 <= I <= N; ValueError otherwise."""
+    index, _, count = text.partition("/")
+    index, count = int(index), int(count)
+    if not 1 <= index <= count:
+        raise ValueError(f"not a shard: {text}")
+    return index, count
+
+
+def shard_files(files, count, seconds):
+    """files in count parts (lists, in files' order) for count runners.
+
+    Files without seconds go first, each to the part a hash of its name picks (stable
+    across runners and runs). Then the files with seconds, longest first, each to the
+    part with the fewest seconds so far (the lowest part on a tie); a file without
+    seconds counts as the mean of the known ones.
+    """
+    parts = [[] for _ in range(count)]
+    load = [0.0] * count
+    mean = sum(seconds.values()) / len(seconds) if seconds else 0.0
+    for name in files:
+        if name not in seconds:
+            part = int(hashlib.sha256(name.encode()).hexdigest(), 16) % count
+            parts[part].append(name)
+            load[part] += mean
+    for name in sorted((f for f in files if f in seconds), key=lambda f: (-seconds[f], f)):
+        part = min(range(count), key=lambda i: (load[i], i))
+        parts[part].append(name)
+        load[part] += seconds[name]
+    position = {name: i for i, name in enumerate(files)}
+    return [sorted(part, key=position.get) for part in parts]
+
+
+def merge_shards(parts):
+    """The results of the N runs of --shard I/N (from --out), as one run's results.
+
+    Fails (ValueError) unless the parts are shards 1 to N of the same N, each once, no file
+    is in two of them, every part split the same files (its summary's "split") and the parts
+    together hold exactly those files: a missing part or file would otherwise read as not run.
+    """
+    shards = {}
+    for part in parts:
+        index, count = parse_shard(str(part["summary"].get("shard", "")))
+        if index in shards or (shards and count != next(iter(shards.values()))["count"]):
+            raise ValueError(f"shard {index}/{count} twice or of another count")
+        shards[index] = {"count": count, "part": part}
+    if not shards or sorted(shards) != list(range(1, next(iter(shards.values()))["count"] + 1)):
+        raise ValueError(f"shards {sorted(shards)}: not all of them")
+    files = {}
+    for index in sorted(shards):
+        for name, result in shards[index]["part"]["files"].items():
+            if name in files:
+                raise ValueError(f"{name} in two shards")
+            files[name] = result
+    splits = {json.dumps(s["part"]["summary"].get("split")) for s in shards.values()}
+    if len(splits) != 1:
+        raise ValueError("the shards split different lists of files; re-run the judge")
+    split = shards[1]["part"]["summary"].get("split")
+    if not isinstance(split, list):
+        raise ValueError("a shard does not say which files were split")
+    if set(files) != set(split):
+        missing, extra = sorted(set(split) - set(files)), sorted(set(files) - set(split))
+        raise ValueError(f"the shards do not cover the files split: missing {missing}, not split {extra}")
+    first = shards[1]["part"]["summary"]
+    summary = {key: first.get(key) for key in ("target", "image", "stage")}
+    summary.update({
+        "finished_at": max(s["part"]["summary"].get("finished_at", "") for s in shards.values()),
+        "seconds": max(s["part"]["summary"].get("seconds", 0) for s in shards.values()),
+        "files": len(files),
+        "shards": {str(i): s["part"]["summary"].get("seconds") for i, s in sorted(shards.items())},
+    })
+    return {"summary": summary, "files": files}
 
 
 def parse_tap(text):
@@ -390,12 +475,22 @@ def main():
                         help="run twinx check on each configuration a test starts twinx with (twinx only)")
     parser.add_argument("--over", help="with --nginx: run only the files of $NGINX_TESTS_EXTRA in the stage, "
                         "and write these results (from --out) with theirs laid over them to --out")
+    parser.add_argument("--shard", help="I/N: run only the I-th of N parts of the files (shard_files), "
+                        "split by the seconds in --durations")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("NGINX_TESTS_JOBS", 8)))
     args = parser.parse_args()
     if args.check_configs and not args.twinx:
         parser.error("--check-configs needs --twinx")
     if args.over and (not args.nginx or args.files or not args.out):
         parser.error("--over needs --nginx and --out, and no files")
+    shard = None
+    if args.shard:
+        try:
+            shard = parse_shard(args.shard)
+        except ValueError:
+            parser.error("--shard needs I/N with 1 <= I <= N")
+        if args.over:
+            parser.error("--shard does not go with --over")
 
     if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
         print("harness: cannot reach the Docker daemon", file=sys.stderr)
@@ -407,6 +502,10 @@ def main():
     if unknown:
         print(f"harness: not in stages 1-{stage}: {unknown}", file=sys.stderr)
         return 2
+    split = None
+    if shard:
+        split = sorted(files)
+        files = shard_files(files, shard[1], read_seconds(args.durations))[shard[0] - 1]
 
     binary = None
     if args.twinx:
@@ -447,6 +546,10 @@ def main():
         "seconds": round(time.monotonic() - started, 1),
         "files": len(results),
     }
+    if shard:
+        summary["shard"] = f"{shard[0]}/{shard[1]}"
+        # Every file split over the shards, so merge_shards can check the parts cover exactly them.
+        summary["split"] = split
     out = {"summary": summary, "files": {r["file"]: r for r in results}}
     if args.over:
         out = merge_results(json.loads(Path(args.over).read_text()), out, [p.name for p in extra_files()])
