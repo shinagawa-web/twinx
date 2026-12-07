@@ -3903,8 +3903,11 @@ impl Builder<'_> {
                     let n: u64 = d.args[0].parse().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
                     if !n.is_power_of_two() { return Err(at(format!("\"{}\" directive must be a power of two", d.name))) }
                 }
+                // nginx compiles a pool name with variables as a complex value and looks the pool
+                // up at run time, so only the variables are checked at load.
                 "aio" => match d.args[0].as_str() {
                     "on" | "off" | "threads" | "threads=default" => {}
+                    a if a.starts_with("threads=") && a[8..].contains('$') => { Template::parse(&a[8..]).map_err(at)?; }
                     a if a.starts_with("threads=") && self.thread_pools.iter().any(|p| *p == a[8..]) => {}
                     a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                     _ => return Err(invalid()),
@@ -6873,6 +6876,9 @@ mod tests {
         let c = build_text("thread_pool p threads=2 max_queue=16; timer_resolution 100ms; events { epoll_events 1; worker_aio_requests 16; accept_mutex on; accept_mutex_delay 100ms; } http { aio threads=p; server { location / { aio threads=default; } } } thread_pool q threads=1;").unwrap();
         assert_eq!(c.timer_resolution, Duration::from_millis(100));
         assert_eq!(build_text("events { }").unwrap().timer_resolution, Duration::ZERO);
+        // A pool name with variables is looked up at run time, as nginx does.
+        assert!(build_text("events { } http { aio threads=$host; server { location / { aio threads=pool_${uri}; } } }").is_ok());
+        assert!(build_text("events { } http { aio threads=$nope; }").unwrap_err().starts_with("unknown \"nope\" variable"));
         for (conf, err) in [
             ("thread_pool p threads=2; thread_pool p threads=3; events { }", "duplicate thread pool \"p\""),
             ("thread_pool p threads=0; events { }", "invalid threads value \"threads=0\""),

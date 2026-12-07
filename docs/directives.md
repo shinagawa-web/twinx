@@ -143,7 +143,7 @@ twinx accepts these options and does nothing with them, because what they change
 
 twinx reads these directives and checks their values exactly as nginx 1.30.6 does, refusing what nginx refuses, but they have no effect in twinx, for the reason given: nothing a client or an operator sees could change with them. They are not no-ops, which change nothing a client sees although twinx could carry them out.
 
-- `aio`: only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines or `default`. nginx also takes a pool name with variables (`threads=$pool`), which twinx still refuses (#1017).
+- `aio`: only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and whose pool nginx looks up at run time.
 - `aio_write`: only makes nginx write temporary files in a thread pool; no answer changes. twinx checks the value as nginx does.
 - `thread_pool`: only sets the threads and queue of the pool nginx reads files in with `aio threads`; twinx's I/O threads are tokio's, so a thread count can never match, and no answer changes. twinx checks the name, `threads=` and `max_queue=` as nginx does.
 - `read_ahead`: on Linux nginx only passes it to posix_fadvise(), which nothing outside the kernel sees; no answer changes. twinx checks the size as nginx does.
