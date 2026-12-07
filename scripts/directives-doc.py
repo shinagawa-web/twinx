@@ -119,10 +119,6 @@ NOOPS = [
      " level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be"
      " left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3"
      " suites alone."),
-    ("uninitialized_variable_warn",
-     "only decides whether nginx warns in its error log of a variable used before it is set; twinx never"
-     " writes that warning, as nginx with `off`, and the response is the same. twinx checks the value as"
-     " nginx does."),
     ("http2_max_field_size` / `http2_max_header_size` / `http2_max_requests",
      "obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for"
      " `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the"
