@@ -2402,8 +2402,11 @@ type FastcgiTail = (Option<(Arc<Upstream>, Addr, usize)>, Option<Box<dyn Fn(&[u8
 /// Passes a FastCGI answer's stdout on after its head. When the connection fails before the answer
 /// is whole, the pipe is told so, and the answer is cut off as nginx cuts it: a failed read always,
 /// and the end of the connection only for a buffered answer with fastcgi_keep_conn, the one case
-/// where nginx's event pipe still waits for a record then. Otherwise the end of the connection, or
-/// for a buffered answer without fastcgi_keep_conn its empty stdout record, ends the answer.
+/// where nginx's event pipe still waits for a record then. Otherwise the end of the connection ends
+/// the answer. A buffered answer without fastcgi_keep_conn is done at its empty stdout record, but
+/// nginx's event pipe only parses a buffer that is full or read to its end, so it does not close the
+/// connection there: it reads on to FCGI_END_REQUEST or the end, ignoring later stdout, and a failed
+/// read after that record no longer cuts the answer off.
 async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::DuplexStream, wait: Duration, (home, stderr): FastcgiTail, (failed, buffered): (crate::stream::Failed, bool)) {
     let (mut chunk, mut done) = (vec![0; 16384], false);
     loop {
@@ -2420,10 +2423,12 @@ async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::Dup
                 return
             }
         }
-        if done { return }
+        // Reading on after the empty stdout record keeps the connection open as nginx keeps it, so the
+        // application can still send FCGI_END_REQUEST.
         let lost = match tokio::time::timeout(wait, from.stream.read(&mut chunk)).await {
             Ok(Ok(n)) if n > 0 => { buf.extend_from_slice(&chunk[..n]); continue }
             Ok(Ok(_)) => (buffered && home.is_some()).then_some((None, std::io::ErrorKind::UnexpectedEof)),
+            Ok(Err(_)) if done => None,
             Ok(Err(e)) => Some((e.raw_os_error(), e.kind())),
             Err(_) => Some((None, std::io::ErrorKind::TimedOut)),
         };
