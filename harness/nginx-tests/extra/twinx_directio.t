@@ -1,7 +1,5 @@
 #!/usr/bin/perl
 
-# twinx-stage: 10
-
 use warnings;
 use strict;
 
