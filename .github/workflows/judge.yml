@@ -231,6 +231,7 @@ jobs:
             ${{ runner.temp }}/judge/out/reference.json
             ${{ runner.temp }}/judge/out/pr-extra-tests
             ${{ runner.temp }}/judge/out/pr-staged-tests
+            ${{ runner.temp }}/judge/out/build-errors
           if-no-files-found: ignore
 
   # cargo test of the merged tree, on a runner of its own, beside the shards.

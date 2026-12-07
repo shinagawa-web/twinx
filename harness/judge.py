@@ -50,6 +50,15 @@ PR_EXTRA_STATES = {
 }
 PR_EXTRA_NAME = re.compile(r"[A-Za-z0-9_.-]+\.t")
 
+# How much of a list the comment shows (#1120): at most MAX_FILES files and, of each,
+# MAX_SUBTESTS subtest numbers, then how many more. verdict.json and results.json keep it all.
+MAX_FILES = 20
+MAX_SUBTESTS = 10
+# The compiler's error lines the comment shows when twinx does not build, and the most of
+# each line: judge.sh's build_errors picks them from the build log.
+MAX_BUILD_ERROR_LINES = 20
+MAX_BUILD_ERROR_WIDTH = 300
+
 
 def changed_files(base, head):
     out = subprocess.run(
@@ -92,6 +101,23 @@ def did_not_run(file):
         return "timed out or never finished"
     lines = [line.strip() for line in (file.get("stderr") or "").splitlines() if line.strip()]
     return lines[0] if lines else f"exit {file.get('exit')}, no output on stderr"
+
+
+def capped(items, limit):
+    """items, the first limit of them and then how many more when there are more."""
+    items = list(items)
+    if len(items) <= limit:
+        return items
+    return items[:limit] + [f"… and {len(items) - limit} more"]
+
+
+def build_errors(path):
+    """The first compiler error lines judge.sh saved from a failed build, bounded."""
+    if not path or not Path(path).is_file():
+        return []
+    text = Path(path).read_text(errors="replace")
+    lines = [line.rstrip()[:MAX_BUILD_ERROR_WIDTH] for line in text.splitlines() if line.strip()]
+    return lines[:MAX_BUILD_ERROR_LINES]
 
 
 def stage_files():
@@ -183,6 +209,10 @@ def markdown(verdict):
     lines = [f"## judge: {'pass' if verdict['passed'] else 'fail'}", ""]
     if verdict["problems"]:
         lines += ["Problems:", ""] + [f"- {p}" for p in verdict["problems"]] + [""]
+    if verdict.get("build_errors"):
+        # Four backticks, so that no line of the compiler's closes the block.
+        lines += [f"The compiler's first errors (at most {MAX_BUILD_ERROR_LINES} lines):", "", "````",
+                  *verdict["build_errors"], "````", ""]
     role = f"- Role: {verdict['role'] or 'unknown'}" + (f", target `{verdict['target']}`" if verdict["target"] else "")
     if verdict.get("docs_only"):
         lines += [role, *pr_extra_lines(verdict),
@@ -198,10 +228,15 @@ def markdown(verdict):
         f"- Judged: the files of the completed stages ({stage_range(verdict['completed_stages'])}); "
         "the open stage's are recorded, not judged",
     ]
-    lines.append("- Failing: " + (", ".join(f"`{f}`" for f in verdict["failing"]) or "none"))
+    if verdict.get("build_failed"):
+        lines.append("- Failing: not listed, since twinx did not build")
+    else:
+        lines.append("- Failing: " + (", ".join(capped((f"`{f}`" for f in verdict["failing"]), MAX_FILES))
+                                      or "none"))
     if verdict.get("did_not_run"):
         lines.append("- Files that did not run on nginx, so nothing of them is compared: "
-                     + "; ".join(f"`{n}` ({why})" for n, why in verdict["did_not_run"].items()))
+                     + "; ".join(capped((f"`{n}` ({why})" for n, why in verdict["did_not_run"].items()),
+                                        MAX_FILES)))
     if verdict.get("stages"):
         lines += ["", *count_table(verdict)]
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
@@ -242,6 +277,8 @@ def main():
     parser.add_argument("--head", required=True, help="the pull request head commit")
     parser.add_argument("--build", required=True, choices=["success", "failure", "skipped"])
     parser.add_argument("--test", required=True, choices=["success", "failure", "skipped"])
+    parser.add_argument("--build-errors",
+                        help="the compiler's error lines judge.sh saved when the build failed")
     parser.add_argument("--reference", required=True, help="run_tests.py results for nginx")
     parser.add_argument("--stage", required=True, type=int,
                         help="the current stage (status/stage.txt on main); the stages below it are completed")
@@ -264,7 +301,8 @@ def main():
     elif role == "fix":
         problems += [f"a Fixer pull request may not touch {path}"
                      for _, path in changed_files(args.base, args.head) if not path.startswith(FIXER_MAY_TOUCH)]
-    if args.build == "failure":
+    build_failed = args.build == "failure"
+    if build_failed:
         problems.append("cargo build failed")
     if args.test == "failure":
         problems.append("cargo test failed")
@@ -291,29 +329,35 @@ def main():
     expected = {name: passing(reference, name) for name in reference}
     expected = {name: tests for name, tests in expected.items() if tests}
     completed = completed_files(args.stage)
-    failing_completed = []
+    lost_completed = {}
     for name, tests in sorted(expected.items()):
         if name not in completed:
             continue
         lost = sorted(tests - passing(results, name), key=lambda k: int(k.split()[0]))
         if lost:
-            failing_completed.append(f"{name} ({', '.join(k.split()[0] for k in lost)})")
-    if failing_completed:
-        problems.append("subtests of completed stages fail: " + "; ".join(failing_completed))
+            lost_completed[name] = [k.split()[0] for k in lost]
+    # When twinx did not build, every subtest fails for that one reason: the build failure
+    # says it, and a list of them would only bury it (#1120).
+    if lost_completed and not build_failed:
+        problems.append("subtests of completed stages fail: " + "; ".join(capped(
+            (f"{name} ({', '.join(capped(numbers, MAX_SUBTESTS))})" for name, numbers in lost_completed.items()),
+            MAX_FILES)))
     # A file that never ran on nginx expects nothing of twinx, so it would pass unseen.
     not_run = {name: why for name in sorted(reference) if (why := did_not_run(reference[name]))}
-    problems += [f"{name} did not run on nginx: {why}" for name, why in not_run.items() if name in completed]
+    problems += capped((f"{name} did not run on nginx: {why}" for name, why in not_run.items() if name in completed),
+                       MAX_FILES)
 
     def file_passes(run, name):
         return expected[name] <= passing(run, name)
 
     passing_after = [n for n in expected if file_passes(results, n)]
-    if role == "fix":
+    if role == "fix" and not build_failed:
         if target not in expected:
             problems.append(f"{target} is not an nginx-tests file that nginx passes in the current stages")
         elif target not in passing_after:
             missing = sorted(expected[target] - passing(results, target), key=lambda k: int(k.split()[0]))
-            problems.append(f"{target} still does not pass: subtests {', '.join(k.split()[0] for k in missing)}")
+            problems.append(f"{target} still does not pass: subtests "
+                            + ", ".join(capped((k.split()[0] for k in missing), MAX_SUBTESTS)))
 
     verdict = {
         "branch": args.branch,
@@ -330,6 +374,12 @@ def main():
         "subtests_passing_after": sum(len(t & passing(results, n)) for n, t in expected.items()),
         "failing": sorted(set(expected) - set(passing_after)),
     }
+    if build_failed:
+        verdict["build_failed"] = True
+        if errors := build_errors(args.build_errors):
+            verdict["build_errors"] = errors
+    if lost_completed:
+        verdict["lost_subtests"] = lost_completed
     if extra_tests:
         verdict["pr_extra_tests"] = extra_tests
     if not_run:

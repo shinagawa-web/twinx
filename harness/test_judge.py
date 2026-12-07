@@ -128,6 +128,62 @@ class Judge(unittest.TestCase):
         self.assertNotIn("Docs only", comment)
 
 
+
+class BuildFailureAndCaps(unittest.TestCase):
+    """#1120: a failed build is one line and its compiler errors; no list grows unbounded."""
+
+    def test_failed_build_names_the_errors_and_lists_no_subtests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = Path(tmp) / "build-errors"
+            errors.write_text("error[E0308]: mismatched types\n  --> src/config.rs:12:5\n\n"
+                              + "".join(f"error: line {i}\n" for i in range(40)) + "x" * 1000 + "\n")
+            verdict, comment = judge(self, {"files": {}},
+                                     extra=("--build", "failure", "--build-errors", str(errors)))
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], ["cargo build failed"])
+        self.assertNotIn("subtests of completed stages fail", comment)
+        self.assertIn("- Failing: not listed, since twinx did not build", comment)
+        self.assertIn("error[E0308]: mismatched types\n  --> src/config.rs:12:5\nerror: line 0\n", comment)
+        self.assertEqual(len(verdict["build_errors"]), 20)
+        self.assertNotIn("error: line 18", comment)
+        # The full detail stays in verdict.json.
+        self.assertEqual(verdict["lost_subtests"], {DONE: ["1", "2"]})
+        self.assertEqual(verdict["failing"], [DONE, OPEN])
+
+    def test_failed_build_without_saved_errors_is_one_line(self):
+        verdict, comment = judge(self, {"files": {}}, extra=("--build", "failure"))
+        self.assertEqual(verdict["problems"], ["cargo build failed"])
+        self.assertNotIn("build_errors", verdict)
+        self.assertNotIn("````", comment)
+
+    def test_subtests_of_a_file_are_capped(self):
+        nginx = {"files": {DONE: {"tests": {f"{i} - t": "ok" for i in range(1, 26)}}}}
+        verdict, _ = judge(self, results({}), nginx)
+        self.assertEqual(verdict["problems"], [
+            f"subtests of completed stages fail: {DONE} (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, … and 15 more)"])
+        self.assertEqual(len(verdict["lost_subtests"][DONE]), 25)
+
+    def test_files_are_capped(self):
+        sys.path.insert(0, str(JUDGE.parent))
+        import judge as judge_py
+        # The lowest current stage whose completed stages hold 25 files.
+        stage = next(n for n in range(2, 100) if len(judge_py.completed_files(n)) >= 25)
+        names = sorted(judge_py.completed_files(stage))[:25]
+        nginx = {"files": {n: {"tests": {"1 - t": "ok"}} for n in names}}
+        verdict, comment = judge(self, {"files": {}}, nginx, stage)
+        [problem] = verdict["problems"]
+        self.assertTrue(problem.endswith("; … and 5 more"), problem)
+        self.assertEqual(problem.count("(1)"), 20)
+        self.assertIn(", … and 5 more", comment.split("- Failing: ")[1].splitlines()[0])
+        self.assertEqual(len(verdict["failing"]), 25)
+
+    def test_capped(self):
+        sys.path.insert(0, str(JUDGE.parent))
+        import judge as judge_py
+        self.assertEqual(judge_py.capped([1, 2], 2), [1, 2])
+        self.assertEqual(judge_py.capped(iter([1, 2, 3]), 2), [1, 2, "… and 1 more"])
+
+
 class Counts(unittest.TestCase):
     """The comment shows what is not compared, per stage and in total (#1020)."""
 
