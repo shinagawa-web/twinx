@@ -5989,7 +5989,7 @@ pub(crate) mod tests {
         let _busy = serving_on();
         for (flag, reset) in [("on", true), ("off", false)] {
             block_on(async {
-                let (mut client, task) = served(&format!("client_body_timeout 200ms; reset_timedout_connection {flag}; location / {{ proxy_pass http://127.0.0.1:9; }}")).await;
+                let (mut client, task) = served(&format!("client_body_timeout 1s; reset_timedout_connection {flag}; location / {{ proxy_pass http://127.0.0.1:9; }}")).await;
                 client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n12345").await.unwrap();
                 let read = client.read_to_end(&mut Vec::new()).await;
                 assert_eq!(matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset), reset, "{flag}: {read:?}");
