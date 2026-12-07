@@ -10,7 +10,11 @@ pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, beg
 #[derive(Debug)]
 enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>) }
 
-struct Gzip { deflate: Deflate, crc: Crc, held: bool, filled: bool }
+// postpone and waiting are postpone_gzipping: input is kept in waiting, not deflated, until more
+// than postpone bytes came, a flush or the end (nginx's ngx_http_gzip_filter_buffer); from is how
+// much of it deflate took once it started. no_buffer is gzip_no_buffer: once deflate took all the
+// input it has, what it wrote goes on without waiting for a full buffer.
+struct Gzip { deflate: Deflate, crc: Crc, held: bool, filled: bool, postpone: usize, waiting: Option<Vec<u8>>, from: usize, no_buffer: bool }
 
 impl std::fmt::Debug for Gzip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,7 +93,16 @@ impl Coder {
             while (length as i64) < (1i64 << (window - 1)) - 262 { (window, memory) = (window - 1, memory.saturating_sub(1)); }
         }
         let out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 3];
-        Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Deflate::new(level as i32, window, memory.max(1)), crc: Crc::new(), held: true, filled: false }), out) }
+        Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Deflate::new(level as i32, window, memory.max(1)), crc: Crc::new(), held: true, filled: false, postpone: 0, waiting: None, from: 0, no_buffer: false }), out) }
+    }
+
+    /// With postpone_gzipping and gzip_no_buffer.
+    pub fn shaped(mut self, (postpone, no_buffer): (usize, bool)) -> Coder {
+        if let Coding::Gzip(gzip) = &mut self.coding {
+            (gzip.postpone, gzip.no_buffer) = (postpone, no_buffer);
+            if postpone > 0 { gzip.waiting = Some(Vec::new()); }
+        }
+        self
     }
 
     pub fn gunzip() -> Coder {
@@ -114,9 +127,20 @@ impl Coder {
         let all = match &mut self.coding {
             Coding::Gzip(gzip) => {
                 let flush = flush || cut;
+                if let Some(waiting) = gzip.waiting.as_mut() {
+                    if gzip.postpone > 0 && !flush && waiting.len() + data.len() <= gzip.postpone {
+                        waiting.extend_from_slice(data);
+                        (self.taken, self.begun, self.ready) = (0, false, 0);
+                        return Ok(true)
+                    }
+                }
+                if !gzip.started(&mut self.out)? {
+                    self.ready = self.out.len() / BUFFER * BUFFER;
+                    return Ok(false)
+                }
                 let sync = if flush && (gzip.held || !data.is_empty()) { SYNC } else { NO_FLUSH };
                 let all = gzip.code(&mut self.out, data, &mut self.taken, sync)?;
-                self.ready = if all && flush { self.out.len() } else { self.out.len() / BUFFER * BUFFER };
+                self.ready = if all && (flush || gzip.no_buffer) { self.out.len() } else { self.out.len() / BUFFER * BUFFER };
                 all
             }
             Coding::Gunzip(gunzip) => {
@@ -142,7 +166,8 @@ impl Coder {
     pub fn end(&mut self) -> Result<(), String> {
         match &mut self.coding {
             Coding::Gzip(gzip) => {
-                gzip.code(&mut self.out, &[], &mut 0, FINISH)?;
+                let waiting = gzip.waiting.take().unwrap_or_default();
+                gzip.code(&mut self.out, waiting.get(gzip.from..).unwrap_or_default(), &mut 0, FINISH)?;
                 self.out.extend(gzip.crc.sum().to_le_bytes());
                 self.out.extend(gzip.crc.amount().to_le_bytes());
                 if let Some(to) = &self.to { *to.gzip.lock().unwrap() = Some((gzip.deflate.total_in(), 10 + gzip.deflate.total_out() + 8)); }
@@ -170,6 +195,16 @@ fn grow(out: &mut Vec<u8>) {
 }
 
 impl Gzip {
+    /// Deflates what postpone_gzipping kept, if it has not yet; false while the output is full.
+    fn started(&mut self, out: &mut Vec<u8>) -> Result<bool, String> {
+        let Some(waiting) = self.waiting.take() else { return Ok(true) };
+        self.postpone = 0;
+        let mut from = self.from;
+        let all = self.code(out, &waiting, &mut from, NO_FLUSH)?;
+        if all { self.from = 0; } else { (self.waiting, self.from) = (Some(waiting), from); }
+        Ok(all)
+    }
+
     fn code(&mut self, out: &mut Vec<u8>, data: &[u8], taken: &mut usize, flush: i32) -> Result<bool, String> {
         let end = flush == FINISH;
         loop {
