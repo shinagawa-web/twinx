@@ -308,6 +308,65 @@ class ExtraImage(unittest.TestCase):
         self.assertEqual(options["input"], b"FROM base:tag\nCOPY twinx_a.t twinx_b.t /nginx-tests/\n")
 
 
+class ReferenceOverMain(unittest.TestCase):
+    """main's cached results of nginx, with the pull request's extra files measured again (#1097)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.extra = Path(self.tmp.name)
+        self.stage = int((run_tests.REPO / "status" / "stage.txt").read_text().strip())
+        self.mains = run_tests.main_stage_files(self.stage)
+
+    def test_only_extra_files_of_the_stage_run_again(self):
+        changed = self.mains[-1]
+        (self.extra / changed).write_text("changed")
+        (self.extra / "twinx_unstaged_new.t").write_text("added, in no stage")
+        with mock.patch.dict(os.environ, {"NGINX_TESTS_EXTRA": str(self.extra)}):
+            os.environ.pop("NGINX_TESTS_EXTRA_STAGED", None)
+            self.assertEqual(run_tests.extra_rerun(self.stage), [changed])
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("NGINX_TESTS_EXTRA", None)
+            self.assertEqual(run_tests.extra_rerun(self.stage), [])
+
+    def test_staged_new_files_run_too(self):
+        (self.extra / "twinx_new.t").write_text("new")
+        listed = self.extra / "staged.json"
+        listed.write_text(json.dumps({"stage": self.stage, "files": ["twinx_new.t"]}))
+        env = {"NGINX_TESTS_EXTRA": str(self.extra), "NGINX_TESTS_EXTRA_STAGED": str(listed)}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(run_tests.extra_rerun(self.stage), ["twinx_new.t"])
+
+    def test_merge_lays_fresh_results_over_mains_and_leaves_no_stale_one(self):
+        base = {"summary": {"target": "nginx", "image": "main", "stage": 8, "files": 3},
+                "files": {"a.t": {"tests": {"1": "ok"}}, "b.t": {"tests": {"1": "ok"}},
+                          "gone.t": {"tests": {"1": "ok"}}}}
+        fresh = {"summary": {"image": "main-extra"}, "files": {"b.t": {"tests": {"1": "not ok"}},
+                                                               "new.t": {"tests": {"1": "ok"}}}}
+        merged = run_tests.merge_results(base, fresh, ["b.t", "new.t", "gone.t"])
+        self.assertEqual(merged["files"], {"a.t": {"tests": {"1": "ok"}}, "b.t": {"tests": {"1": "not ok"}},
+                                           "new.t": {"tests": {"1": "ok"}}})
+        self.assertEqual(merged["summary"]["image"], "main-extra")
+        self.assertEqual(merged["summary"]["files"], 3)
+        self.assertEqual(merged["summary"]["rerun"], ["b.t", "new.t"])
+        self.assertEqual(merged["summary"]["stage"], 8)
+        self.assertEqual(base["files"]["b.t"], {"tests": {"1": "ok"}})  # base is not changed
+
+    def test_the_reference_key_does_not_name_the_extra_files(self):
+        (self.extra / self.mains[-1]).write_text("changed")
+        listed = self.extra / "staged.json"
+        listed.write_text(json.dumps({"stage": self.stage, "files": []}))
+
+        def keys(env):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("NGINX_TESTS_EXTRA")} | env
+            out = subprocess.run(["bash", str(run_tests.HARNESS / "judge-keys.sh")], cwd=run_tests.REPO,
+                                 env=env, capture_output=True, text=True, check=True).stdout
+            return dict(line.split("=", 1) for line in out.splitlines())
+
+        self.assertEqual(keys({"NGINX_TESTS_EXTRA": str(self.extra), "NGINX_TESTS_EXTRA_STAGED": str(listed)}),
+                         keys({}))
+
+
 class StagedExtra(unittest.TestCase):
     """The extra files a pull request's stages.toml adds to the open stage run there, and only there (#1069)."""
 

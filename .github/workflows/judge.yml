@@ -62,9 +62,10 @@ jobs:
       # them over main's published images in a layer of their own, built without network
       # (seconds, no apt). On this runner the files are only data (git, a hash, COPY); Perl
       # runs them only in the disposable containers without network (harness/run_tests.py)
-      # that already run the pull request's twinx. The image tag, and with it the key of
-      # nginx's cached results (judge-keys.sh), then adds a hash of the files, so main's
-      # results are not restored for changed tests and judge.sh measures nginx on them. The
+      # that already run the pull request's twinx. The image tag then adds a hash of the
+      # files; the key of nginx's cached results (judge-keys.sh) does not: main's results are
+      # restored, and judge.sh measures nginx again only on the files taken, those whose
+      # content differs from main's, and lays their results over main's (#1097). The
       # list goes to the comment (judge.py --pr-extra-tests). If the pull request does not
       # merge, nothing is taken and judge.sh pr fails it.
       # main's stages.toml decides what runs, but an extra file the pull request adds would
@@ -126,7 +127,7 @@ jobs:
       - name: Load the kernel's TLS module
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
-      # From main's files and the pull request's extra tests ($NGINX_TESTS_EXTRA): the pull
+      # From main's files only, not the pull request's extra tests (#1097): the pull
       # request is merged only in the measuring step. Runs on
       # pull_request_target may only read the cache ("Cache mode: read"), so
       # judge-caches.yml builds and measures main on every push and saves both under
