@@ -9,7 +9,7 @@
 #
 #   build=      the prefix of main's whole target directory after cargo build, with the
 #               cargo registry (#1097): Cargo.lock, Cargo.toml, the toolchain, the rust
-#               image and judge.sh's TWINX_PROFILE line. judge-caches.yml saves under the
+#               image and judge.sh's TWINX_* lines. judge-caches.yml saves under the
 #               prefix and main's commit; judge.yml restores the newest under the prefix
 #               (restore-keys), so the pull request's twinx builds incrementally
 #   unit=       the same after cargo test --no-run as well, for judge.yml's unit job
@@ -21,7 +21,7 @@ HARNESS=$(cd "$(dirname "$0")" && pwd)
 
 deps=$({ cat Cargo.lock Cargo.toml rust-toolchain.toml \
   && PYTHONPATH="$HARNESS" python3 -c 'import run_tests; print(run_tests.RUST_IMAGE)' \
-  && grep '^TWINX_PROFILE=' "$HARNESS/judge.sh"; } | sha256sum | cut -d ' ' -f 1)
+  && grep '^TWINX_' "$HARNESS/judge.sh"; } | sha256sum | cut -d ' ' -f 1)
 image=$(PYTHONPATH="$HARNESS" python3 -c 'import run_tests; print(run_tests.base_image("nginx").split(":")[1])')
 files=$(cat "$HARNESS/stages.toml" status/stage.txt "$HARNESS/run_tests.py" | sha256sum | cut -c 1-12)
 

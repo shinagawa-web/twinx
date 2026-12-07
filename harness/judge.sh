@@ -49,6 +49,11 @@ IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests
 # Cargo.toml's quick build for tests: no LTO, every core. On this line, since the
 # dependencies' cache key hashes it; release builds stay for shipping and perf.
 TWINX_PROFILE=fast
+# The unit tests (#1097): twinx itself at opt-level 1, its dependencies as fast builds them,
+# so the test build, the unit job's longest part, takes about half the time; and more
+# threads than the 4 vCPU, as the tests mostly sleep. Hashed into the cache keys as well.
+TWINX_UNIT_CONFIG=profile.fast.package.twinx.opt-level=1
+TWINX_UNIT_THREADS=8
 OUT="$JUDGE_DIR/out"
 mkdir -p "$OUT" "$JUDGE_DIR/cargo"
 cd "$TWINX_REPO"
@@ -92,11 +97,13 @@ cargo_in() {
 
 # Build the unit tests in the tree at $1 and run them; succeeds only when both do. build
 # leaves the test harness out, so that it compiles here while nginx-tests runs; same
-# profile as build, so twinx itself is not built again.
+# profile as build, so the dependencies are not built again ($TWINX_UNIT_CONFIG changes
+# only twinx's own crate).
 unit_tests() {
   # Every core, though this compile overlaps nginx-tests: it is the longer of the two
   # (#579), and nginx-tests' files mostly sleep.
-  cargo_in "$1" none test --profile "$TWINX_PROFILE" --offline
+  cargo_in "$1" none test --profile "$TWINX_PROFILE" --offline --config "$TWINX_UNIT_CONFIG" \
+    -- --test-threads="$TWINX_UNIT_THREADS"
 }
 
 # unit_tests beside nginx-tests: its output waits, so that the two do not mix.
@@ -168,7 +175,7 @@ deps() {
   git archive HEAD | tar -x -C "$tree"
   build "$tree" "$JUDGE_DIR/main-twinx"
   if [ -n "${DEPS_TESTS:-}" ]; then
-    cargo_in "$tree" none test --profile "$TWINX_PROFILE" --offline --no-run
+    cargo_in "$tree" none test --profile "$TWINX_PROFILE" --offline --config "$TWINX_UNIT_CONFIG" --no-run
   fi
   mv "$tree/target" "$DEPS_OUT/target"
   mv "$JUDGE_DIR/cargo/registry" "$DEPS_OUT/cargo/"
