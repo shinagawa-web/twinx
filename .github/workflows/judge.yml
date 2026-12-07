@@ -82,6 +82,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/judge/out"
           git rev-parse HEAD > "$RUNNER_TEMP/judge/out/base"
 
+      # The rust image the build runs in, pulled while the next steps restore the caches
+      # (#1097). The pull goes on in the background; judge.sh's own docker pull of the same
+      # image then only waits for it. Its name is from main's harness.
+      - name: Start pulling the rust image
+        run: |
+          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$RUNNER_TEMP/harness")
+          nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
+
       # One exception to main's harness (#1051): the pull request's own
       # harness/nginx-tests/extra/*.t, added or changed, are laid over main's nginx-tests
       # images, so new cases run on nginx and on twinx before they merge. Taken from the pull
@@ -163,17 +171,20 @@ jobs:
       # pull_request_target may only read the cache ("Cache mode: read"), so
       # judge-caches.yml builds and measures main on every push and saves both under
       # these keys (harness/judge-keys.sh); a miss here is only slower.
-      - name: Name main's dependencies and nginx's results
+      - name: Name main's build and nginx's results
         id: keys
         shell: bash
         run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
 
-      - name: Restore main's dependencies
+      # The newest of main's target directories under the key (restore-keys): every push to
+      # main saves one under its commit, so twinx builds incrementally on the nearest main.
+      - name: Restore main's build
         id: deps-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/deps
-          key: ${{ steps.keys.outputs.deps }}
+          key: ${{ steps.keys.outputs.build }}${{ steps.base.outputs.sha }}
+          restore-keys: ${{ steps.keys.outputs.build }}
 
       - name: Restore nginx's results
         id: reference-cache
@@ -195,7 +206,8 @@ jobs:
         id: measure
         env:
           BASE: ${{ steps.base.outputs.sha }}
-          DEPS: ${{ steps.deps-cache.outputs.cache-hit == 'true' && format('{0}/deps', runner.temp) || '' }}
+          # cache-hit is true only on the exact key; a restore-keys match restores too.
+          DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
           SHARD: ${{ matrix.shard }}/4
           # The verdict is the judge job's.
           VERDICT_STEP: 'true'
@@ -255,27 +267,39 @@ jobs:
           mkdir -p "$RUNNER_TEMP/judge/out"
           git rev-parse HEAD > "$RUNNER_TEMP/judge/out/base"
 
+      # The rust image the build runs in, pulled while the next steps restore the caches
+      # (#1097). The pull goes on in the background; judge.sh's own docker pull of the same
+      # image then only waits for it. Its name is from main's harness.
+      - name: Start pulling the rust image
+        run: |
+          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$RUNNER_TEMP/harness")
+          nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
+
       # From main's files only, not the pull request's extra tests (#1097): the pull
       # request is merged only in the measuring step. Runs on
       # pull_request_target may only read the cache ("Cache mode: read"), so
       # judge-caches.yml builds and measures main on every push and saves both under
       # these keys (harness/judge-keys.sh); a miss here is only slower.
-      - name: Name main's dependencies and nginx's results
+      - name: Name main's build
         id: keys
         shell: bash
         run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
 
-      - name: Restore main's dependencies
+      # The newest of main's target directories under the key (restore-keys): every push to
+      # main saves one under its commit, so twinx builds incrementally on the nearest main.
+      - name: Restore main's build with its unit tests
         id: deps-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/deps
-          key: ${{ steps.keys.outputs.deps }}
+          key: ${{ steps.keys.outputs.unit }}${{ steps.base.outputs.sha }}
+          restore-keys: ${{ steps.keys.outputs.unit }}
 
       - name: Run the unit tests
         env:
           BASE: ${{ steps.base.outputs.sha }}
-          DEPS: ${{ steps.deps-cache.outputs.cache-hit == 'true' && format('{0}/deps', runner.temp) || '' }}
+          # cache-hit is true only on the exact key; a restore-keys match restores too.
+          DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
         run: '"$RUNNER_TEMP/harness/judge.sh" unit'
 
       # Also when the step above failed (see the shard job's upload).
