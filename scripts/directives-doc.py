@@ -116,7 +116,9 @@ NOOPS = [
      "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are"
      " the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable"
      " file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security"
-     " level asks for."),
+     " level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be"
+     " left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3"
+     " suites alone."),
     ("uninitialized_variable_warn",
      "only decides whether nginx warns in its error log of a variable used before it is set; twinx never"
      " writes that warning, as nginx with `off`, and the response is the same. twinx checks the value as"
