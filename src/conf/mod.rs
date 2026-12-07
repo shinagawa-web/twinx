@@ -15,6 +15,22 @@ use crate::vars::{Escape, Part, Template};
 
 mod stream;
 use stream::{check_stream_variables, named_captures, stream_peer, stream_reads, stream_unimplemented, stream_upstream, target_file};
+mod backends;
+use backends::fastcgi_traps;
+mod cache;
+use cache::{cache_path, temp_levels};
+mod listen;
+use listen::{listen, listen_addr, listen_name, listen_ports, so_keepalive};
+mod log;
+use log::{log_buffer, log_cache, log_escape, log_level, log_parameters, syslog};
+mod proxy;
+use proxy::{cookie_flags, cookie_rewrite, proxy_pass_slashes};
+mod ssl;
+use ssl::{cert_cache, certified, conf_command_file, conf_commands, ocsp_cache, protocols, protocols_at, server_conf_commands, ssl_to, verify_client};
+mod upstream;
+use upstream::{http_peer, upstream_keepalive};
+#[cfg(test)]
+use upstream::peer;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
@@ -1579,11 +1595,6 @@ impl Default for MailLevel {
     }
 }
 
-fn verify_client(value: &str) -> Result<u8, String> {
-    let i = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == value);
-    i.map(|i| i as u8).ok_or_else(|| format!("invalid value \"{value}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\""))
-}
-
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let built = build_main(main, prefix);
     // When checking, a variable nginx has and twinx does not provide is noted where it is first used.
@@ -1767,60 +1778,6 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
     Ok(config)
-}
-
-const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
-
-/// A syslog target: severity= counts only for access logs, an error log line goes with its own level.
-fn syslog(params: &str, access: bool) -> Result<Arc<crate::log::Log>, String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer is writable and its length is given.
-    let host = (unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0).then(|| String::from_utf8_lossy(buf.split(|&b| b == 0).next().unwrap_or_default()).to_lowercase());
-    let mut s = crate::log::Syslog { facility: 23, severity: access.then_some(6), tag: "nginx".into(), hostname: host };
-    let mut server = None;
-    for p in params.split_terminator(',') {
-        let (name, value) = p.split_once('=').unwrap_or((p, ""));
-        match name {
-            "server" => server = Some(value),
-            "facility" => s.facility = FACILITIES.iter().position(|f| *f == value).ok_or_else(|| format!("unknown syslog facility \"{value}\""))?,
-            "severity" => s.severity = Some(LEVELS.iter().position(|l| *l == value).map(|i| 7 - i).ok_or_else(|| format!("unknown syslog severity \"{value}\""))?).filter(|_| access).or(s.severity),
-            "tag" if value.len() > 32 || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => return Err(format!("syslog \"tag\" {}", if value.len() > 32 { "length exceeds 32" } else { "only allows alphanumeric characters and underscore" })),
-            "tag" => s.tag = value.to_string(),
-            "nohostname" => s.hostname = None,
-            _ => return Err(format!("unknown syslog parameter \"{p}\"")),
-        }
-    }
-    let server = server.ok_or("no syslog server specified")?;
-    let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
-    // Read for checking and explaining, nothing is resolved and the log goes nowhere.
-    let file = if crate::config::analyzing() { File::open("/dev/null").map_err(|e| e.to_string())? } else { connect(&named).ok_or_else(|| format!("host not found in \"{server}\""))? };
-    Ok(Arc::new(crate::log::Log { file, syslog: Some(s) }))
-}
-
-fn connect(server: &str) -> Option<File> {
-    use std::net::ToSocketAddrs;
-    let addr = server.to_socket_addrs().ok()?.next()?;
-    let socket = std::net::UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
-    socket.connect(addr).ok()?;
-    Some(File::from(std::os::fd::OwnedFd::from(socket)))
-}
-
-/// The level an error_log directive names, if any. A debug_* word, which only a build with
-/// debug support writes for, reads as debug.
-fn log_level(d: &Directive) -> Result<Option<usize>, String> {
-    const DEBUG: &[&str] = &["debug_core", "debug_alloc", "debug_mutex", "debug_event", "debug_http", "debug_mail", "debug_stream"];
-    let (mut level, mut debug) = (None, false);
-    for a in &d.args[1..] {
-        if let Some(l) = LEVELS.iter().position(|v| v == a) {
-            if level.is_some() || debug { return Err(format!("duplicate log level \"{a}\" in {}", d.at)); }
-            level = Some(l);
-        } else if DEBUG.contains(&a.as_str()) && level.is_none() {
-            debug = true;
-        } else {
-            return Err(format!("invalid log level \"{a}\" in {}", d.at));
-        }
-    }
-    Ok(level.or(debug.then_some(0)))
 }
 
 /// The blocks that hold entries, not directives, and so are not looked into for what twinx does
@@ -4337,79 +4294,14 @@ pub fn local_addr(s: &str) -> Option<SocketAddr> {
     ip(s).or_else(|| s.strip_prefix('[')?.strip_suffix(']').and_then(ip)).or_else(|| s.parse().ok())
 }
 
-/// The `buffer=`, `flush=`, `gzip` and `if=` parameters of an access_log. As nginx does, `gzip`
-/// without `buffer=` buffers 64k.
-fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
-    let (mut buffer, mut flush, mut gzip, mut condition) = (None, None, None, None);
-    for a in args.iter().skip(2) {
-        match a.split_once('=').unwrap_or((a, "")) {
-            ("buffer", v) => buffer = Some(size(v).map_err(|_| format!("invalid buffer size \"{v}\""))?).filter(|s| *s > 0),
-            ("flush", v) => flush = Some(millis(v).map_err(|_| format!("invalid flush time \"{v}\""))?),
-            ("gzip", v) => gzip = Some(if v.is_empty() { 1 } else { v.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| format!("invalid compression level \"{v}\""))? }),
-            ("if", v) => condition = Some(v.to_string()),
-            _ => return Err(format!("invalid parameter \"{a}\"")),
-        }
-    }
-    if flush.is_some() && buffer.is_none() && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
-    let buffer = buffer.or(gzip.map(|_| 64 * 1024));
-    Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
-}
-
-/// The buffer of an access log to a file; lines to a syslog server or to a path with variables
-/// are written as they come.
-fn log_buffer(file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>) -> Option<Arc<crate::log::Buffer>> {
-    let file = file.as_ref().filter(|f| f.syslog.is_none())?;
-    buffer.map(|(size, flush)| Arc::new(crate::log::Buffer::new(file.clone(), size, flush)))
-}
-
 struct LogParameters {
     buffer: Option<(usize, Option<Duration>)>,
     gzip: Option<u32>,
     condition: Option<String>,
 }
 
-fn log_escape(e: &str) -> Result<Escape, String> {
-    let modes = [("default", Escape::Default), ("json", Escape::Json), ("none", Escape::None)];
-    modes.into_iter().find(|m| m.0 == e).map(|m| m.1).ok_or_else(|| format!("unknown log format escaping \"{e}\""))
-}
-
-fn log_cache(args: &[String]) -> Result<Option<Arc<Cache>>, String> {
-    if args[0] == "off" { return Ok(None); }
-    let mut values = [("max", 0), ("inactive", 10), ("min_uses", 1), ("valid", 60)];
-    for a in args {
-        let invalid = format!("invalid \"open_log_file_cache\" parameter \"{a}\"");
-        let (name, value) = a.split_once('=').ok_or(invalid.clone())?;
-        let slot = values.iter_mut().find(|v| v.0 == name).ok_or(invalid.clone())?;
-        slot.1 = if ["max", "min_uses"].contains(&name) { value.parse().ok() } else { crate::expires::parse_time(value) }.filter(|v| *v >= 0).ok_or(invalid)?;
-    }
-    let [max, inactive, min_uses, valid] = values.map(|v| v.1);
-    if max == 0 { return Err("\"open_log_file_cache\" must have \"max\" parameter".into()); }
-    let secs = |s: i64| Duration::from_secs(s as u64);
-    Ok(Some(Arc::new(Cache::new(max as usize, secs(inactive), min_uses as u32, secs(valid)))))
-}
-
 fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
-}
-
-fn ssl_to(name: &str) -> Option<(usize, &str)> {
-    const NAMES: [&str; 14] = ["session_reuse", "certificate", "certificate_key", "certificate_cache", "password_file", "verify", "trusted_certificate", "crl", "verify_depth", "name", "server_name", "protocols", "ciphers", "conf_command"];
-    let (module, rest) = ["proxy_ssl_", "grpc_ssl_", "uwsgi_ssl_"].iter().enumerate().find_map(|(i, p)| name.strip_prefix(p).map(|r| (i, r)))?;
-    NAMES.contains(&rest).then_some((module, rest))
-}
-
-fn cert_cache(name: &str, args: &[String]) -> Result<Option<Arc<crate::tls::CertCache>>, String> {
-    let mut values = [("max", 0), ("inactive", 10), ("valid", 60)];
-    for a in args {
-        if a == "off" { return Ok(None); }
-        let invalid = format!("invalid parameter \"{a}\"");
-        let (name, value) = a.split_once('=').ok_or(invalid.clone())?;
-        let slot = values.iter_mut().find(|v| v.0 == name).ok_or(invalid.clone())?;
-        slot.1 = if name == "max" { value.parse().ok().filter(|v| *v > 0) } else { crate::expires::parse_time(value).filter(|v| *v >= 0) }.ok_or(invalid)?;
-    }
-    let [max, inactive, valid] = values.map(|v| v.1 as u64);
-    if max == 0 { return Err(format!("\"{name}\" must have the \"max\" parameter")); }
-    Ok(Some(Arc::new(crate::tls::CertCache::new(max as usize, valid, inactive))))
 }
 
 fn try_files(args: &[String]) -> Result<TryFiles, String> {
@@ -4436,71 +4328,6 @@ fn location(args: &[String]) -> Result<(Match, String), String> {
         }
     };
     Ok((kind, path.clone()))
-}
-
-fn peer(args: &[String]) -> Result<Peer, String> {
-    let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(name)?, port)));
-    let addr = match (unix_url(&args[0]), name) {
-        (Some((path, _)), _) => Addr::Unix(Path::new(path).into()),
-        (None, Some((name, port))) => Addr::Name(name.into(), port),
-        (None, None) => listen(&args[0]).map_err(|_| format!("host not found in upstream \"{}\"", args[0]))?.into(),
-    };
-    if matches!(addr, Addr::Inet(a) if a.port() == 0) || matches!(addr, Addr::Name(_, 0)) { return Err(format!("invalid port in upstream \"{}\"", args[0])); }
-    let (mut values, mut backup, mut down, mut drain, mut route) = ([("weight", 1u64), ("max_fails", 1), ("fail_timeout", 10), ("max_conns", 0)], false, false, false, None);
-    for a in &args[1..] {
-        if a == "backup" { backup = true; continue; }
-        if let Some(r) = a.strip_prefix("route=") { route = Some(r.to_string()); continue; }
-        if a == "down" || a == "drain" { (down, drain) = (true, a == "drain"); continue; }
-        let invalid = || format!("invalid parameter \"{a}\"");
-        let (name, value) = a.split_once('=').ok_or_else(invalid)?;
-        let slot = values.iter_mut().find(|v| v.0 == name).ok_or_else(invalid)?;
-        slot.1 = value.trim_end_matches('s').parse().map_err(|_| invalid())?;
-        if name == "weight" && slot.1 == 0 { return Err(invalid()); }
-    }
-    let [weight, max_fails, fail_timeout, max_conns] = values.map(|v| v.1);
-    Ok(Peer { addr, name: args[0].as_str().into(), route, weight: weight as i64, max_fails, fail_timeout, backup, down, drain, max_conns })
-}
-
-fn http_peer(args: &[String]) -> Result<(Resolving, Peer), String> {
-    let (resolve, service) = (args[1..].iter().any(|a| a == "resolve"), args[1..].iter().find_map(|a| a.strip_prefix("service=")));
-    let rest = || args[1..].iter().filter(|a| *a != "resolve" && !a.starts_with("service="));
-    let host = &args[0];
-    if let Some(service) = service {
-        if service.is_empty() { return Err("service is empty".into()) }
-        if !resolve { return Err(format!("service upstream \"{host}\" requires \"resolve\" parameter")) }
-        if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
-        if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
-        let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
-        let p = peer(&std::iter::once("0.0.0.0:1".to_string()).chain(rest().cloned()).collect::<Vec<_>>())?;
-        return Ok((Some((host.clone(), 0, Some(name))), Peer { name: host.as_str().into(), ..p }))
-    }
-    if resolve && host.parse::<SocketAddr>().is_err() && !host.starts_with("unix:") {
-        let (name, port) = host.rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{host}\""))?;
-        let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{host}\""))?;
-        let p = peer(&std::iter::once(format!("0.0.0.0:{port}")).chain(rest().cloned()).collect::<Vec<_>>())?;
-        return Ok((Some((name.to_string(), port, None)), Peer { name: host.as_str().into(), ..p }))
-    }
-    Ok((None, peer(&std::iter::once(host.clone()).chain(rest().cloned()).collect::<Vec<_>>())?))
-}
-
-fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
-    let mut k = Keepalive::default();
-    for d in block.iter().filter(|d| d.name.starts_with("keepalive")) {
-        let at = |e: String| format!("{e} in {}", d.at);
-        let directive = |e: &str| at(format!("\"{}\" directive {e}", d.name));
-        let time = || millis(&d.args[0]).map_err(|e| directive(&e));
-        match d.name.as_str() {
-            "keepalive" => {
-                k.max = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"keepalive\" directive", d.args[0])))?;
-                if let Some(a) = d.args.get(1).filter(|a| *a != "local") { return Err(at(format!("invalid parameter \"{a}\""))); }
-                k.local = d.args.len() > 1;
-            }
-            "keepalive_requests" => k.requests = d.args[0].parse().map_err(|_| directive("invalid number"))?,
-            "keepalive_time" => k.time = time()?,
-            _ => k.timeout = time()?,
-        }
-    }
-    Ok((k.max > 0).then_some(k))
 }
 
 fn expires(args: &[String]) -> Result<Template, String> {
@@ -5002,45 +4829,6 @@ fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
-/// Finds each prefix location whose `proxy_pass` has a URI part that disagrees with it about the
-/// trailing slash. nginx replaces the part of the request URI that matched the location with
-/// that URI, so `location /a/ { proxy_pass http://b/c; }` sends `/a/x` as `/cx`, and
-/// `location /a { proxy_pass http://b/c/; }` sends `/a/x` as `/c//x`. Exact, regex and named
-/// locations, `if` and `limit_except` are left out: there nginx does not replace, or refuses a
-/// URI part. So are a `proxy_pass` with variables and a location that rewrites the URI.
-fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
-    fn uri(pass: &str) -> Option<&str> {
-        let lower = pass.to_ascii_lowercase();
-        let rest = &pass[["http://", "https://"].iter().find(|s| lower.starts_with(*s))?.len()..];
-        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("unix:") { return rest[5..].find(':').map(|i| &rest[5 + i + 1..]) }
-        rest.find('/').map(|i| &rest[i..])
-    }
-    fn walk(block: &[Directive], out: &mut Vec<(String, String)>) {
-        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location")) {
-            let inner = d.block.as_deref().unwrap_or_default();
-            walk(inner, out);
-            if d.name != "location" || inner.iter().any(|e| e.name == "rewrite") { continue }
-            let loc = match d.args.as_slice() {
-                [m, l] if m == "^~" => l.as_str(),
-                [l] if l.starts_with("^~") => &l[2..],
-                [l] if !l.starts_with(['=', '~', '@']) => l.as_str(),
-                _ => continue,
-            };
-            let Some(pass) = inner.iter().find(|e| e.name == "proxy_pass" && e.args.len() == 1 && !e.args[0].contains('$')) else { continue };
-            let Some(to) = uri(&pass.args[0]).filter(|u| !u.is_empty()) else { continue };
-            let (request, sent) = match (loc.ends_with('/'), to.ends_with('/')) {
-                (true, false) => (format!("{loc}x"), format!("{to}x")),
-                (false, true) => (format!("{loc}/x"), format!("{to}/x")),
-                _ => continue,
-            };
-            out.push((pass.at.clone(), format!("\"proxy_pass {}\" in location \"{loc}\" of {} sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash", pass.args[0], d.at)));
-        }
-    }
-    let mut out = Vec::new();
-    walk(block, &mut out);
-    out
-}
-
 /// The regexes that always match a URI, as each one starts with "/".
 const CATCH_ALL: [&str; 13] = ["", ".", "/", "^", "^/", ".*", "^.*", ".*$", "^.*$", "(.*)", "^(.*)$", "^/.*", "^/(.*)"];
 
@@ -5164,48 +4952,6 @@ fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
-/// Finds the FastCGI traps at each level with its own `fastcgi_pass`, from the directives
-/// analysis kept: no `fastcgi_param SCRIPT_FILENAME` applies there (the stock `fastcgi_params`
-/// file has none, unlike `fastcgi.conf`), so PHP-FPM finds no script; or a regex location for
-/// `.php` passes the request on without checking that the script exists (`try_files`, or an
-/// `if` with `-f` or `-e`), so with `cgi.fix_pathinfo` a request such as `/uploads/x.jpg/a.php`
-/// runs `x.jpg` as PHP. Whether SCRIPT_FILENAME is passed is only noted as not known when an
-/// include was not read, since it may have set it.
-fn fastcgi_traps(block: &[Directive]) -> Vec<(String, String)> {
-    fn kept(block: &[Directive], name: &str) -> Vec<Skipped> {
-        SKIPPED.with_borrow(|t| t.get(&(block.as_ptr() as usize)).map(|k| k.iter().filter(|s| s.name == name).cloned().collect()).unwrap_or_default())
-    }
-    fn checks(d: &Directive) -> bool {
-        d.name == "try_files" || d.name == "if" && d.args.iter().any(|a| matches!(a.trim_start_matches('('), "-f" | "!-f" | "-e" | "!-e"))
-    }
-    fn walk(block: &[Directive], params: &[Skipped], php: Option<&Directive>, unread: bool, out: &mut Vec<(String, String)>) {
-        for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location" | "if")) {
-            let inner = d.block.as_deref().unwrap_or_default();
-            let own = kept(inner, "fastcgi_param");
-            let params = if own.is_empty() { params } else { &own };
-            let regex = d.name == "location" && matches!(d.args.first().map(String::as_str), Some("~" | "~*"))
-                && d.args.get(1).is_some_and(|r| r.to_ascii_lowercase().contains("\\.php"));
-            let php = if regex && !inner.iter().any(checks) { Some(d) } else if d.name == "if" { php } else { None };
-            if let Some(pass) = kept(inner, "fastcgi_pass").first() {
-                let at = format!("{}:{}", pass.file, pass.line);
-                if params.iter().any(|p| p.args.first().is_some_and(|n| n == "SCRIPT_FILENAME")) {
-                } else if unread {
-                    crate::config::note(&at, "whether \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\" is not known: an include was not read".into());
-                } else {
-                    out.push((at.clone(), "no \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\": PHP-FPM gets no script to run (the stock \"fastcgi_params\" has none, \"fastcgi.conf\" has it)".into()));
-                }
-                if let Some(l) = php {
-                    out.push((at, format!("location \"{}\" of {} passes to FastCGI without checking that the script exists, as \"try_files $uri =404\" does: with cgi.fix_pathinfo, \"/uploads/x.jpg/a.php\" runs \"/uploads/x.jpg\" as PHP", l.args.join(" "), l.at)));
-                }
-            }
-            walk(inner, params, php, unread, out);
-        }
-    }
-    let mut out = Vec::new();
-    walk(block, &kept(block, "fastcgi_param"), None, crate::config::unread_includes(), &mut out);
-    out
-}
-
 pub(crate) fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -5261,30 +5007,6 @@ pub(crate) fn pcre(p: &str) -> String {
     out + rest
 }
 
-fn protocols(args: &[String]) -> Result<[bool; 2], String> {
-    if let Some(a) = args.iter().find(|a| !["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"].iter().any(|p| p.eq_ignore_ascii_case(a))) { return Err(format!("invalid value \"{a}\"")) }
-    Ok(["TLSv1.2", "TLSv1.3"].map(|p| args.iter().any(|a| a.eq_ignore_ascii_case(p))))
-}
-
-/// ssl_protocols `d` after the directives `before` it at the same level, as
-/// ngx_conf_set_bitmask_slot reads it: each one at a level adds its protocols to those of the
-/// earlier ones, and a protocol named again only warns (nginx's `duplicate value "V"`, pushed to
-/// `warnings`). Whether TLS 1.2 and TLS 1.3 are on.
-fn protocols_at(before: &[Directive], d: &Directive, warnings: &mut Vec<String>) -> Result<[bool; 2], String> {
-    const NAMES: [&str; 6] = ["SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
-    protocols(&d.args)?;
-    let mut set = [false; 6];
-    for a in before.iter().filter(|b| b.name == d.name).flat_map(|b| &b.args) {
-        if let Some(k) = NAMES.iter().position(|p| p.eq_ignore_ascii_case(a)) { set[k] = true }
-    }
-    for a in &d.args {
-        let k = NAMES.iter().position(|p| p.eq_ignore_ascii_case(a)).unwrap_or_default();
-        if set[k] { warnings.push(format!("duplicate value \"{a}\" in {}", d.at)) }
-        set[k] = true;
-    }
-    Ok([set[4], set[5]])
-}
-
 /// KTLS changes nothing: twinx keeps TLS in user space.
 /// Like nginx, what is not an address or a network is a host name, resolved once when reading:
 /// so "1" is 0.0.0.1, as inet_aton() reads it.
@@ -5298,31 +5020,6 @@ fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
     if nets.is_empty() { Err(not_found()) } else { Ok(nets) }
 }
 
-/// The commands of OpenSSL's SSL_CONF_cmd that nginx can give in a configuration file (nginx sets
-/// the file, server, client and certificate flags), by the name OpenSSL takes in any case there.
-const SSL_CONF_COMMANDS: &[&str] = &[
-    "SignatureAlgorithms", "ClientSignatureAlgorithms", "Curves", "Groups", "ECDHParameters", "CipherString", "Ciphersuites",
-    "Protocol", "MinProtocol", "MaxProtocol", "Options", "VerifyMode", "Certificate", "PrivateKey", "ServerInfoFile",
-    "ChainCAPath", "ChainCAFile", "ChainCAStore", "VerifyCAPath", "VerifyCAFile", "VerifyCAStore", "RequestCAFile", "ClientCAFile",
-    "RequestCAPath", "ClientCAPath", "RequestCAStore", "ClientCAStore", "DHParameters", "RecordPadding", "NumTickets",
-];
-
-/// The names "Options" takes in OpenSSL 3.
-const SSL_OPTIONS: &[&str] = &[
-    "SessionTicket", "EmptyFragments", "Bugs", "Compression", "ServerPreference", "NoResumptionOnRenegotiation", "DHSingle", "ECDHSingle",
-    "UnsafeLegacyRenegotiation", "UnsafeLegacyServerConnect", "NoRenegotiation", "AllowNoDHEKEX", "PreferNoDHEKEX", "PrioritizeChaCha",
-    "MiddleboxCompat", "AntiReplay", "ExtendedMasterSecret", "CANames", "KTLS", "KTLSTxZerocopySendfile", "IgnoreUnexpectedEOF",
-    "EncryptThenMac", "NoTxCertificateCompression", "NoRxCertificateCompression",
-];
-
-/// The protocols OpenSSL's "Protocol", "MinProtocol" and "MaxProtocol" name, oldest first.
-const SSL_VERSIONS: &[&str] = &["SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"];
-
-/// Whether the value of this command is a file name, which nginx takes from the prefix.
-fn conf_command_file(name: &str) -> bool {
-    ["Certificate", "PrivateKey"].iter().any(|n| n.eq_ignore_ascii_case(name))
-}
-
 /// What a list of "ssl_conf_command" or of an upstream "*_ssl_conf_command" sets.
 #[derive(Debug, Default)]
 struct Commanded {
@@ -5332,96 +5029,6 @@ struct Commanded {
     ciphers: Option<String>,
     tls13: Option<Vec<rustls::SupportedCipherSuite>>,
     groups: Option<String>,
-}
-
-/// The commands carried out in order, as OpenSSL's SSL_CONF_cmd carries them out on nginx's context,
-/// over the protocols the directive's "*_protocols" gives. A command OpenSSL does not know, or a
-/// value it does not take, fails as in nginx. A command or value OpenSSL takes that twinx does not
-/// carry out is refused as not implemented: twinx never drops one.
-/// Carried out: Certificate, PrivateKey, CipherString, Ciphersuites, Groups, Curves, Protocol,
-/// MinProtocol, MaxProtocol, and Options SessionTicket, ServerPreference, KTLS and -Compression.
-fn conf_commands(directive: &str, commands: &[(String, String)], protocols: &mut [bool; 2]) -> Result<Commanded, String> {
-    let mut done = Commanded::default();
-    let (mut mask, mut bounds) = (*protocols, [0, SSL_VERSIONS.len() - 1]);
-    for (name, value) in commands {
-        let failed = || format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed");
-        let refused = |what: String| format!("{what} in \"{directive}\" is not implemented by twinx");
-        let Some(command) = SSL_CONF_COMMANDS.iter().copied().find(|c| c.eq_ignore_ascii_case(name)) else { return Err(failed()) };
-        // OpenSSL takes the names of a list in any case, each with "-" to clear it or "+" or nothing to set it.
-        let list = |names: &[&'static str]| value.split(',').map(str::trim).map(|o| {
-            let (on, word) = o.strip_prefix('-').map_or((true, o.strip_prefix('+').unwrap_or(o)), |o| (false, o));
-            names.iter().copied().find(|n| n.eq_ignore_ascii_case(word)).map(|n| (on, n)).ok_or_else(failed)
-        }).collect::<Result<Vec<_>, _>>();
-        match command {
-            "Certificate" | "PrivateKey" => done.files[usize::from(command == "PrivateKey")].push(PathBuf::from(value)),
-            "Options" => for (on, option) in list(SSL_OPTIONS)? {
-                match (option, on) {
-                    ("SessionTicket", _) => done.tickets = Some(on),
-                    ("ServerPreference", _) => done.prefer = Some(on),
-                    // Kernel TLS only moves the work; rustls never compresses, as OpenSSL by default.
-                    ("KTLS", _) | ("Compression", false) => {}
-                    _ => return Err(refused(format!("\"{command} {}{option}\"", if on { "" } else { "-" }))),
-                }
-            },
-            "Protocol" => for (on, protocol) in list(&["ALL", "SSLv2", "SSLv3", "TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3", "DTLSv1", "DTLSv1.2"])? {
-                match protocol {
-                    "ALL" if !on => mask = [false, false],
-                    "TLSv1.2" => mask[0] = on,
-                    "TLSv1.3" => mask[1] = on,
-                    // Clearing a protocol twinx never does changes nothing; SSLv2 is not in OpenSSL 3.
-                    _ if !on || protocol == "SSLv2" => {}
-                    _ => return Err(refused(format!("\"{command} {protocol}\""))),
-                }
-            },
-            "MinProtocol" | "MaxProtocol" => {
-                let max = command == "MaxProtocol";
-                bounds[usize::from(max)] = match SSL_VERSIONS.iter().position(|v| v == value) {
-                    Some(i) => i,
-                    None if value == "None" => if max { SSL_VERSIONS.len() - 1 } else { 0 },
-                    None => return Err(failed()),
-                };
-            }
-            "CipherString" => match crate::tls::ciphers(value) {
-                Ok(_) => done.ciphers = Some(value.clone()),
-                Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
-                Err(_) => return Err(failed()),
-            },
-            "Ciphersuites" => match crate::tls::ciphersuites(value) {
-                Ok(suites) => done.tls13 = Some(suites),
-                Err(e) if e.ends_with("is not implemented by twinx") => return Err(refused(format!("\"{command} {value}\""))),
-                Err(_) => return Err(failed()),
-            },
-            "Groups" | "Curves" => match crate::tls::curves(value) {
-                Ok(_) => done.groups = Some(value.clone()),
-                Err(_) => return Err(failed()),
-            },
-            _ => return Err(refused(format!("\"{command}\""))),
-        }
-    }
-    // An empty "Ciphersuites" leaves TLS 1.3 no suite, so it is not used, as in OpenSSL.
-    if done.tls13.as_ref().is_some_and(Vec::is_empty) { (mask[1], done.tls13) = (false, None); }
-    let within = |v: &str| SSL_VERSIONS.iter().position(|s| *s == v).is_some_and(|i| bounds[0] <= i && i <= bounds[1]);
-    *protocols = [mask[0] && within("TLSv1.2"), mask[1] && within("TLSv1.3")];
-    Ok(done)
-}
-
-/// "ssl_conf_command" carried out on a server's options; the certificate and key files it names.
-fn server_conf_commands(directive: &str, commands: &[(String, String)], options: &mut crate::tls::Options) -> Result<[Vec<PathBuf>; 2], String> {
-    let done = conf_commands(directive, commands, &mut options.protocols)?;
-    if let Some(on) = done.tickets { options.sessions.tickets = on }
-    if let Some(on) = done.prefer { options.prefer = on }
-    if done.ciphers.is_some() { options.ciphers = done.ciphers }
-    if done.groups.is_some() { options.curves = done.groups }
-    if done.tls13.is_some() { options.tls13 = done.tls13 }
-    Ok(done.files)
-}
-
-fn ocsp_cache(value: &str) -> Result<Option<String>, String> {
-    if value == "off" { return Ok(None) }
-    let zone = value.strip_prefix("shared:").and_then(|z| z.rsplit_once(':')).filter(|(name, n)| !name.is_empty() && size(n).is_ok());
-    let (name, n) = zone.ok_or_else(|| format!("invalid value \"{value}\""))?;
-    crate::ocsp::zone(name, size(n)?)?;
-    Ok(Some(name.to_string()))
 }
 
 pub(crate) fn flag(d: &Directive) -> Result<bool, String> {
@@ -5462,25 +5069,6 @@ fn condition(args: &[String]) -> Result<Condition, String> {
     }
 }
 
-fn cookie_flags(args: &[String]) -> Result<Option<CookieFlags>, String> {
-    if args == ["off"] { return Ok(None); }
-    let cookie = match args[0].strip_prefix('~') {
-        Some(re) => CookiePattern::Regex(regex::Regex::new(&format!("(?i){}", pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?),
-        None => CookiePattern::Text(Template::parse(&args[0])?),
-    };
-    let flag = |f: &String| Template::parse(f).and_then(|t| if t.0.iter().all(|p| matches!(p, Part::Text(_))) && !COOKIE_FLAGS.iter().any(|k| k.eq_ignore_ascii_case(f)) { Err(format!("invalid parameter \"{f}\"")) } else { Ok(t) });
-    Ok(Some(CookieFlags { cookie, flags: args[1..].iter().map(flag).collect::<Result<_, _>>()? }))
-}
-
-fn cookie_rewrite(args: &[String], domain: bool) -> Result<Option<CookieRewrite>, String> {
-    if args.len() == 1 { return if args[0] == "off" { Ok(None) } else { Err(format!("invalid parameter \"{}\"", args[0])) }; }
-    let dot = |s: &str| Template::parse(if domain { s.strip_prefix('.').unwrap_or(s) } else { s });
-    let Some(re) = args[0].strip_prefix('~') else { return Ok(Some(CookieRewrite { pattern: CookiePattern::Text(dot(&args[0])?), replacement: dot(&args[1])? })) };
-    let (caseless, re) = if domain { (true, re) } else { re.strip_prefix('*').map_or((false, re), |re| (true, re)) };
-    let regex = regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
-    Ok(Some(CookieRewrite { pattern: CookiePattern::Regex(regex), replacement: Template::parse(&args[1])? }))
-}
-
 fn size_value(s: &str) -> Result<Template, String> {
     let t = Template::parse(s)?;
     if t.0.iter().all(|p| matches!(p, Part::Text(_))) { size(s)?; }
@@ -5500,87 +5088,14 @@ fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy
     Ok(())
 }
 
-type CachePath = ((String, u64), Vec<usize>, i64, (u64, u64), (crate::cache::Manager, crate::cache::Manager, bool));
-
-fn cache_path(args: &[String]) -> Result<CachePath, String> {
-    let (mut zone, mut levels, mut inactive, mut limits, mut manager, mut loader, mut use_temp) = (None, Vec::new(), 600, (u64::MAX, 0), crate::cache::Manager::default(), crate::cache::Manager::default(), true);
-    for a in args {
-        let Some((name, value)) = a.split_once('=') else { return Err(format!("invalid parameter \"{a}\"")) };
-        let ok = match name {
-            "levels" => {
-                let parsed: Option<Vec<usize>> = if value.is_empty() { Some(Vec::new()) } else { value.split(':').map(|l| matches!(l, "1" | "2").then(|| l.parse().unwrap())).collect() };
-                levels = parsed.filter(|l| l.len() <= 3).ok_or_else(|| format!("invalid \"levels\" \"{a}\""))?;
-                true
-            }
-            "use_temp_path" => matches!(value, "on" | "off").then(|| use_temp = value == "on").is_some(),
-            "keys_zone" => {
-                let (n, s) = value.split_once(':').ok_or_else(|| format!("invalid keys zone size \"{a}\""))?;
-                let s = size(s).map_err(|_| format!("invalid keys zone size \"{a}\""))?;
-                if s < 2 * page_size() { return Err(format!("keys zone \"{a}\" is too small")); }
-                zone = Some((n.to_string(), s)).filter(|z| !z.0.is_empty());
-                true
-            }
-            "inactive" => crate::expires::parse_time(value).map(|t| inactive = t).is_some(),
-            "max_size" => offset(value).map(|n| limits.0 = n).is_ok(),
-            "min_free" => offset(value).map(|n| limits.1 = n).is_ok(),
-            "manager_files" => atoi(value) && value.parse().map(|n| manager.files = n).is_ok(),
-            "manager_sleep" => millis(value).map(|t| manager.sleep = t).is_ok(),
-            "manager_threshold" => millis(value).map(|t| manager.threshold = t).is_ok(),
-            "loader_files" => atoi(value) && value.parse().map(|n| loader.files = n).is_ok(),
-            "loader_sleep" => millis(value).map(|t| loader.sleep = t).is_ok(),
-            "loader_threshold" => millis(value).map(|t| loader.threshold = t).is_ok(),
-            _ => return Err(format!("invalid parameter \"{a}\"")),
-        };
-        if !ok { return Err(format!("invalid {name} value \"{a}\"")); }
-    }
-    Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits, (manager, loader, use_temp)))
-}
-
-fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
-    let levels: Vec<usize> = args.iter().map(|a| a.parse().ok().filter(|&n| n > 0 && a.bytes().all(|c| c.is_ascii_digit()))).collect::<Option<_>>()?;
-    (levels.iter().sum::<usize>() <= 10).then_some(levels)
-}
-
 pub(crate) fn page_size() -> u64 {
     // SAFETY: sysconf only reads a value of the system.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
 
-fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
-    let mut noted = std::collections::HashSet::new();
-    let has = |s: &Server| !s.level.ssl_certificate.is_empty();
-    for addr in servers.iter().flat_map(|s| &s.ssl) {
-        let on: Vec<usize> = (0..servers.len()).filter(|&i| servers[i].listen.contains(addr)).collect();
-        let default = on.iter().copied().find(|&i| servers[i].defaults.contains(addr)).unwrap_or(on[0]);
-        let missing = if has(&servers[default]) { None } else if !servers[default].level.ssl_reject_handshake { Some(default) } else { on.into_iter().find(|&i| !has(&servers[i]) && !servers[i].level.ssl_reject_handshake) };
-        let Some(i) = missing else { continue };
-        let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
-        // Read for checking and explaining, the certificate may be in a file that includes this one.
-        if !crate::config::analyzing() { return Err(format!("{what} in {}", at[i])) }
-        if noted.insert(i) { crate::config::note(at[i], what.into()) }
-    }
-    Ok(())
-}
-
 /// Whether nginx's ngx_atoi takes the string: digits only, at least one, and no overflow.
 fn atoi(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
-}
-
-/// Whether nginx takes the value of `listen ... so_keepalive=`: "on", "off", or
-/// "idle:intvl:cnt", each part optional but not all of them empty or 0. It gives SO_KEEPALIVE
-/// on or off, and the idle and interval seconds and the count, 0 for a part not given.
-fn so_keepalive(value: &str) -> Option<(bool, [u32; 3])> {
-    if value == "on" || value == "off" { return Some((value == "on", [0; 3])) }
-    let mut parts = value.splitn(3, ':');
-    let (idle, intvl, cnt) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    // nginx keeps each in an int, as these casts do.
-    let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs() as u32) };
-    let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok().map(|c| c as u32) } else { None };
-    match (time(idle), time(intvl), cnt) {
-        (Some(i), Some(v), Some(c)) if i > 0 || v > 0 || c > 0 => Some((true, [i, v, c])),
-        _ => None,
-    }
 }
 
 pub fn size(s: &str) -> Result<u64, String> {
@@ -5655,43 +5170,6 @@ fn ret(args: &[String]) -> Result<(u16, Template), String> {
     Ok((code, Template::parse(args.get(1).map_or("", |t| t.as_str()))?))
 }
 
-fn listen_ports(arg: &str) -> Result<Vec<SocketAddr>, String> {
-    if let Some(path) = arg.strip_prefix("unix:") { return Ok(vec![crate::unix::addr(Path::new(path))]) }
-    let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
-    let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
-        let addr = listen_addr(arg)?;
-        return if addr.port() == 0 { Err(format!("invalid port in \"{arg}\" of the \"listen\" directive")) } else { Ok(vec![addr]) };
-    };
-    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
-    let (from, to) = port(from).zip(port(to)).ok_or_else(|| format!("invalid port in \"{arg}\" of the \"listen\" directive"))?;
-    let host = arg[..at].strip_suffix(':').unwrap_or(&arg[..at]);
-    (from <= to).then_some(()).ok_or_else(|| format!("invalid port range in \"{arg}\" of the \"listen\" directive"))?;
-    (from..=to).map(|p| listen_addr(&if host.is_empty() { p.to_string() } else { format!("{host}:{p}") })).collect()
-}
-
-/// The address of a listen directive. "*" is any address, as in nginx. Read for checking and
-/// explaining, a host name is not resolved: it is taken as any address on its port.
-fn listen_addr(arg: &str) -> Result<SocketAddr, String> {
-    let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
-    let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
-    if let Some((_, port)) = host_port(&addr, 80).filter(|_| crate::config::analyzing() && listen_name(&addr).is_some()) {
-        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
-    }
-    listen(&addr).map_err(|_| format!("host not found in \"{arg}\" of the \"listen\" directive"))
-}
-
-/// The host name in the address of a listen directive, when it is neither an address, nor "*", nor only a port.
-fn listen_name(arg: &str) -> Option<&str> {
-    if arg.starts_with("unix:") { return None }
-    let host = match arg.rsplit_once(':') {
-        Some((host, port)) if !port.contains(']') => host,
-        _ if arg.bytes().all(|b| b.is_ascii_digit() || b == b'-') => return None,
-        _ => arg,
-    };
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    (!host.is_empty() && host != "*" && host.parse::<IpAddr>().is_err()).then_some(host)
-}
-
 /// A host name that reading for checking and explaining keeps as it is, instead of resolving it.
 fn unresolved(name: &str) -> Option<&str> {
     (crate::config::analyzing() && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
@@ -5707,12 +5185,6 @@ fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 type Resolving = Option<(String, u16, Option<String>)>;
-
-fn listen(arg: &str) -> Result<SocketAddr, String> {
-    let with_port = if arg.contains(':') { arg.to_string() } else if arg.parse::<u16>().is_ok() { format!("0.0.0.0:{arg}") } else { format!("{arg}:80") };
-    let addr = with_port.to_socket_addrs().ok().and_then(|mut a| a.next());
-    addr.ok_or_else(|| format!("host not found in \"{arg}\" of the \"listen\" directive"))
-}
 
 #[cfg(test)]
 mod tests;
