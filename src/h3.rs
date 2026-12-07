@@ -121,7 +121,49 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     server.transport_config(Arc::new(transport));
     server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token());
     socket.set_nonblocking(true).ok()?;
-    quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+    // nginx takes "quic_gso" of the default server of the address, as twinx does "quic_retry".
+    let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
+    quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+}
+
+/// The socket an endpoint sends with: with "quic_gso" on, quinn sends several datagrams in one
+/// call with UDP_SEGMENT where the system has it, as nginx does; off, one datagram a call, as
+/// nginx does by default.
+fn segmenting(socket: Arc<dyn quinn::AsyncUdpSocket>, gso: bool) -> Arc<dyn quinn::AsyncUdpSocket> {
+    if gso { socket } else { Arc::new(NoGso(socket)) }
+}
+
+#[derive(Debug)]
+struct NoGso(Arc<dyn quinn::AsyncUdpSocket>);
+
+impl quinn::AsyncUdpSocket for NoGso {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.0.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.0.try_send(transmit)
+    }
+
+    fn poll_recv(&self, cx: &mut std::task::Context, bufs: &mut [std::io::IoSliceMut<'_>], meta: &mut [quinn::udp::RecvMeta]) -> std::task::Poll<std::io::Result<usize>> {
+        self.0.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.0.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.0.may_fragment()
+    }
 }
 
 const RETRY_TOKEN_LIFETIME: std::time::Duration = std::time::Duration::from_secs(3);
@@ -1035,6 +1077,23 @@ mod tests {
         let logged = std::fs::read_to_string(&log).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(logged, "201 PASSED\n499 DELAYED\n");
+    }
+
+    #[test]
+    fn quic_gso_off_sends_one_datagram_a_call() {
+        crate::stream::block_on(async {
+            let wrapped = || {
+                let socket = udp("127.0.0.1:0".parse().unwrap()).unwrap();
+                socket.set_nonblocking(true).unwrap();
+                quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).unwrap()
+            };
+            let system = wrapped().max_transmit_segments();
+            assert_eq!(segmenting(wrapped(), true).max_transmit_segments(), system);
+            let off = segmenting(wrapped(), false);
+            assert_eq!(off.max_transmit_segments(), 1);
+            assert_eq!(off.max_receive_segments(), wrapped().max_receive_segments());
+            assert_eq!(off.local_addr().unwrap().ip(), std::net::Ipv4Addr::LOCALHOST);
+        });
     }
 
     fn quic_of(tls: rustls::ServerConfig, early: bool) -> Quic {
