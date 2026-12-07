@@ -126,7 +126,7 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(level.http3_max_concurrent_streams).unwrap_or(quinn::VarInt::MAX));
     server.transport_config(Arc::new(transport));
     let random = *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (reset, token) = keys(level.quic_host_key.as_deref().unwrap_or(&random));
+    let (reset, token) = host_keys(level.quic_host_key.as_deref().unwrap_or(&random));
     server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token()).token_key(token);
     socket.set_nonblocking(true).ok()?;
     // nginx takes "quic_gso" of the default server of the address, as twinx does "quic_retry".
@@ -176,7 +176,7 @@ impl quinn::AsyncUdpSocket for NoGso {
 
 /// The stateless reset key and the address validation token key, both derived from the host key as
 /// nginx does, so that resets and tokens hold across workers and, with "quic_host_key", reloads.
-fn keys(host_key: &[u8]) -> (Arc<ring::hmac::Key>, Arc<ring::hkdf::Prk>) {
+fn host_keys(host_key: &[u8]) -> (Arc<ring::hmac::Key>, Arc<ring::hkdf::Prk>) {
     let derive = |label: &[u8]| ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, label).extract(host_key);
     let mut reset = [0; 32];
     derive(b"stateless_reset_key").expand(&[], ring::hkdf::HKDF_SHA256).and_then(|okm| okm.fill(&mut reset)).unwrap_or_else(|_| unreachable!("32 bytes fit SHA-256"));
