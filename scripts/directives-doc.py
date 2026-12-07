@@ -234,7 +234,7 @@ def main():
         " twinx has not (xslt, image_filter, `ssl_engine`, `ssl_ech_file`); and with nginx's own"
         " \"unknown directive\" for one whose module the reference nginx is not built with (perl,"
         " degradation, and the event modules of other systems than Linux). `load_module` is accepted and"
-        " loads nothing, as twinx has its modules built in: a file that is there must be one dlopen() could"
+        " loads nothing, as twinx has its modules built in: the file must be there and be one dlopen() could"
         " open, as nginx checks it, and a directive of a module twinx lacks is still refused where it is used.",
         "",
         "A directive is counted once for each module that has it, in that module's contexts:"
