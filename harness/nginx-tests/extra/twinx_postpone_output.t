@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: postpone_output (#1017).
 # nginx's write filter holds output back while less than postpone_output
 # bytes (1460 by default) are pending and no buffer flushes or ends the

@@ -35,9 +35,6 @@ PARSER = {"include"}
 # harness/nginx-tests/extra/twinx_tuning.t, which show nginx and twinx give the
 # same response with it set: add a row there and an entry here together.
 NOOPS = [
-    ("access_log ... buffer=` / `flush=",
-     "twinx writes each line when its request ends, so lines appear earlier than with nginx, never later;"
-     " the response is the same."),
     ("output_buffers",
      "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the"
      " response is the same."),
@@ -88,9 +85,6 @@ NOOPS = [
     ("reset_timedout_connection",
      "only makes nginx reset a timed-out connection instead of closing it; the answers are the same. twinx"
      " checks the value as nginx does."),
-    ("ssl_buffer_size",
-     "only sizes the TLS records nginx sends; the answers over TLS 1.2 and 1.3 are the same. twinx checks"
-     " the value as nginx does."),
     ("ssl_dhparam",
      "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are"
      " the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable"

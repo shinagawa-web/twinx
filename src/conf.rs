@@ -1231,6 +1231,8 @@ pub struct Level {
     pub ssl_verify_client: u8,
     pub ssl_trusted_certificate: Option<PathBuf>,
     pub ssl_dhparam: Option<PathBuf>,
+    /// "ssl_buffer_size": the most plaintext bytes nginx gathers before each SSL_write, and where it is.
+    pub ssl_buffer_size: Option<(u64, String)>,
     pub ssl_client_certificate: Option<PathBuf>,
     pub ssl_crl: Option<PathBuf>,
     pub ssl_verify_depth: usize,
@@ -3268,8 +3270,16 @@ impl Builder<'_> {
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
         // Read for checking and explaining, nothing is loaded: the files were noted where they are named.
+        // nginx gathers at most ssl_buffer_size bytes before each SSL_write, so no TLS record carries
+        // more plaintext. rustls cannot make records of fewer than 27 plaintext bytes (32 with the
+        // header), so such a size is refused in a server that does TLS, or only noted when checking.
+        if let Some((size, at)) = l.ssl_buffer_size.as_ref().filter(|b| b.0 < crate::tls::MIN_BUFFER && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake)) {
+            let what = format!("\"ssl_buffer_size\" below {} bytes ({size}) is not implemented by twinx", crate::tls::MIN_BUFFER);
+            if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
+        }
         if !crate::config::analyzing() {
-            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options)).transpose()?;
+            let buffer = l.ssl_buffer_size.as_ref().map(|b| b.0);
+            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options).map(|t| t.with_buffer(buffer))).transpose()?;
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
@@ -3526,8 +3536,7 @@ impl Builder<'_> {
                 // Only checked: rustls has no DHE suites, so nginx's DH parameters are never used
                 // with the ECDHE clients both answer; the file must still be there, as nginx reads it.
                 "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
-                // Only checked: the TLS record size does not change what a client gets.
-                "ssl_buffer_size" => { size(&d.args[0]).map_err(|_| invalid())?; }
+                "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
                 "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
                 "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
                 "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
@@ -4187,7 +4196,7 @@ impl Builder<'_> {
             None if crate::config::analyzing() => return Ok(None),
             None => return Err(Err(format!("unknown log format \"{name}\""))),
         };
-        let (gzip, condition) = log_parameters(args).map_err(Err)?;
+        let LogParameters { buffer, gzip, condition } = log_parameters(args).map_err(Err)?;
         let template = |v: &str| crate::stream_proxy::template_with(v, &self.stream_maps).map_err(Ok);
         let condition = condition.map(|c| template(&c)).transpose()?;
         let path = template(&self.path(&args[0]).to_string_lossy())?;
@@ -4199,10 +4208,10 @@ impl Builder<'_> {
         } else {
             crate::stream_proxy::Target::Path(path)
         };
-        Ok(Some(Arc::new(crate::stream_proxy::AccessLog { target, format, condition, gzip })))
+        let buffer = log_buffer(&target_file(&target), buffer);
+        Ok(Some(Arc::new(crate::stream_proxy::AccessLog { target, format, condition, gzip, buffer })))
     }
 
-    /// Lines are written as soon as requests end, so buffer and flush are only checked.
     fn access_log(&mut self, args: &[String], at: &str) -> Result<Option<Arc<AccessLog>>, String> {
         if args[0] == "off" { return Ok(None); }
         let name = args.get(1).map_or("combined", |n| n.as_str());
@@ -4215,12 +4224,14 @@ impl Builder<'_> {
             }
             None => return Err(format!("unknown log format \"{name}\"")),
         };
-        let (gzip, condition) = log_parameters(args)?;
+        let LogParameters { buffer, gzip, condition } = log_parameters(args)?;
         let condition = condition.map(|c| Template::parse(&c)).transpose()?;
         let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
         let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(syslog(params, true)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
-        Ok(Some(Arc::new(AccessLog { target, format, condition, gzip })))
+        let file = match &target { Target::File(f) => Some(f.clone()), Target::Path(_) => None };
+        let buffer = log_buffer(&file, buffer);
+        Ok(Some(Arc::new(AccessLog { target, format, condition, gzip, buffer })))
     }
 
     fn default_redirect(&self, p: &Proxy) -> Option<CookieRewrite> {
@@ -4428,19 +4439,39 @@ pub fn local_addr(s: &str) -> Option<SocketAddr> {
     ip(s).or_else(|| s.strip_prefix('[')?.strip_suffix(']').and_then(ip)).or_else(|| s.parse().ok())
 }
 
-fn log_parameters(args: &[String]) -> Result<(Option<u32>, Option<String>), String> {
-    let (mut buffer, mut flush, mut gzip, mut condition) = (false, false, None, None);
+/// The `buffer=`, `flush=`, `gzip` and `if=` parameters of an access_log. As nginx does, `gzip`
+/// without `buffer=` buffers 64k.
+fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
+    let (mut buffer, mut flush, mut gzip, mut condition) = (None, None, None, None);
     for a in args.iter().skip(2) {
         match a.split_once('=').unwrap_or((a, "")) {
-            ("buffer", v) => buffer = size(v).map_err(|_| format!("invalid buffer size \"{v}\""))? > 0,
-            ("flush", v) => flush = crate::expires::parse_time(v.strip_suffix("ms").unwrap_or(v)).ok_or_else(|| format!("invalid flush time \"{v}\""))? >= 0,
+            ("buffer", v) => buffer = Some(size(v).map_err(|_| format!("invalid buffer size \"{v}\""))?).filter(|s| *s > 0),
+            ("flush", v) => flush = Some(millis(v).map_err(|_| format!("invalid flush time \"{v}\""))?),
             ("gzip", v) => gzip = Some(if v.is_empty() { 1 } else { v.parse().ok().filter(|l| (1..=9).contains(l)).ok_or_else(|| format!("invalid compression level \"{v}\""))? }),
             ("if", v) => condition = Some(v.to_string()),
             _ => return Err(format!("invalid parameter \"{a}\"")),
         }
     }
-    if flush && !buffer && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
-    Ok((gzip, condition))
+    if flush.is_some() && buffer.is_none() && gzip.is_none() { return Err(format!("no buffer is defined for access_log \"{}\"", args[0])); }
+    let buffer = buffer.or(gzip.map(|_| 64 * 1024));
+    Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
+}
+
+/// The buffer of an access log to a file; lines to a syslog server or to a path with variables
+/// are written as they come.
+fn log_buffer(file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>) -> Option<Arc<crate::log::Buffer>> {
+    let file = file.as_ref().filter(|f| f.syslog.is_none())?;
+    buffer.map(|(size, flush)| Arc::new(crate::log::Buffer::new(file.clone(), size, flush)))
+}
+
+fn target_file(target: &crate::stream_proxy::Target) -> Option<Arc<crate::log::Log>> {
+    match target { crate::stream_proxy::Target::File(f) => Some(f.clone()), crate::stream_proxy::Target::Path(_) => None }
+}
+
+struct LogParameters {
+    buffer: Option<(usize, Option<Duration>)>,
+    gzip: Option<u32>,
+    condition: Option<String>,
 }
 
 fn log_escape(e: &str) -> Result<Escape, String> {
@@ -6428,6 +6459,16 @@ mod tests {
         assert_eq!(build_text("worker_processes 2; events { }").unwrap().workers, 2);
         assert!(build_text("worker_processes auto; events { }").unwrap().workers >= 1);
         assert_eq!(build_text("worker_processes x;").unwrap_err(), "invalid value \"x\" in \"worker_processes\" directive in t.conf:1");
+    }
+
+    #[test]
+    fn ssl_buffer_size_below_what_rustls_makes_is_refused_in_a_server_that_does_tls() {
+        let tls = |size: &str| build_text(&format!("events {{ }} http {{ ssl_buffer_size {size}; server {{ listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; }} }}"));
+        assert_eq!(tls("26").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (26) is not implemented by twinx in t.conf:1");
+        assert_eq!(tls("0").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (0) is not implemented by twinx in t.conf:1");
+        assert_eq!(tls("27").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(27));
+        assert!(tls("1k").is_ok());
+        assert!(build_text("events { } http { ssl_buffer_size 0; server { listen 127.0.0.1:8080; } }").is_ok());
     }
 
     #[test]
