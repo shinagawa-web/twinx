@@ -231,7 +231,7 @@ jobs:
   judge:
     name: judge
     needs: [main, shard, unit]
-    if: always() && github.event.pull_request.head.repo.full_name == github.repository
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -242,6 +242,15 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       TWINX_REPO: ${{ github.workspace }}
     steps:
+      - name: Refuse pull requests from forks
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          mkdir -p "$RUNNER_TEMP/judge/out"
+          echo "JUDGE_DIR=$RUNNER_TEMP/judge" >> "$GITHUB_ENV"
+          printf '## judge: fail\n\nPull requests from forks are not judged. Push the branch to this repository and open the pull request from there.\n' > "$RUNNER_TEMP/judge/out/comment.md"
+          echo "judge: pull requests from forks are not judged; push the branch to this repository" >&2
+          exit 1
+
       - uses: actions/download-artifact@v4
         with:
           pattern: judge-part-*-${{ github.event.pull_request.number }}
