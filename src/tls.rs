@@ -797,7 +797,8 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     // client still resumes: ssl_session_cache's shared zone when there is one, else an in-memory
     // cache, even with "ssl_session_cache off" or "none", and with no ticketer even when
     // ssl_session_tickets is on. In TLS 1.3 the client then gets a ticket that only names the
-    // stored session, which it resumes the same way; ssl_session_ticket_key is checked but unused.
+    // stored session, which it resumes the same way. ssl_session_ticket_key with early data on is
+    // refused at load (src/conf.rs), so no keys are dropped here unless tickets are off.
     let stored = sessions.cache || sessions.early_data;
     config.session_storage = match sessions.zone {
         Some(zone) => Arc::new(Shared(zone, sessions.timeout, context)),
@@ -1086,7 +1087,17 @@ pub async fn client_verify(stream: &crate::stream::Stream, tls: &ServerTls) -> S
     chain_verified(chain, tls).await.unwrap_or_else(|| "FAILED:certificate status request failed".to_string())
 }
 
-pub async fn accept_fixed(tcp: TcpStream, tls: &ServerTls, timeout: Duration) -> Option<(Stream, Session)> {
+/// Answers a ClientHello of TLS 1.1 or older that rustls refused as OpenSSL does (see too_old);
+/// any other refused hello is closed without an alert, as before.
+async fn refuse_old(tcp: &mut TcpStream, came: &[u8]) {
+    if let Some(alert) = too_old(came) { let _ = tcp.write_all(&alert).await; }
+}
+
+pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration) -> Option<(Stream, Session)> {
+    // A hello of TLS 1.1 or older is small enough to come whole at once.
+    let mut first = [0u8; 2048];
+    let n = tokio::time::timeout(timeout, tcp.peek(&mut first)).await.ok()?.ok()?;
+    if too_old(&first[..n]).is_some() { refuse_old(&mut tcp, &first[..n]).await; return None }
     let stream = tokio::time::timeout(timeout, tokio_rustls::TlsAcceptor::from(tls.config.clone()).accept(tcp)).await.ok()?.ok()?;
     let conn = stream.get_ref().1;
     let protocol = conn.protocol_version().map(|v| format!("{v:?}").replace('_', ".")).unwrap_or_default();
@@ -1111,6 +1122,44 @@ pub fn sni(records: &[u8]) -> Option<String> {
         rest = &more[len..];
     }
     hello_name(&msg)
+}
+
+/// The protocol_version alert OpenSSL answers a ClientHello of TLS 1.1 or older with (no
+/// supported_versions extension and a version below TLS 1.2), in a record of the version the
+/// hello names, as tls_early_post_process_client_hello does before any other check: twinx, like
+/// the OpenSSL of nginx at its default security level, makes no TLS 1.0 or 1.1 session. rustls
+/// first asks such a hello for the signature_algorithms extension, which TLS 1.0 and 1.1 have not,
+/// so it would answer handshake_failure instead. None for any other hello, or for one not all come.
+pub fn too_old(records: &[u8]) -> Option<[u8; 7]> {
+    let (mut msg, mut rest) = (Vec::new(), records);
+    while let [0x16, _, _, hi, lo, more @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*hi, *lo]));
+        msg.extend_from_slice(more.get(..len)?);
+        rest = &more[len..];
+    }
+    let [1, _, _, _, hi, lo, ..] = msg[..] else { return None };
+    if u16::from_be_bytes([hi, lo]) >= 0x0303 || hello_extension(&msg, 43)?.is_some() { return None }
+    Some([0x15, hi, lo, 0x00, 0x02, 0x02, 0x46])
+}
+
+/// Extension `kind` of a whole ClientHello handshake message: Some(None) when it has none.
+fn hello_extension(msg: &[u8], kind: u16) -> Option<Option<&[u8]>> {
+    let take = |at: &mut usize, n: usize| { let part = msg.get(*at..*at + n); *at += n; part };
+    let u16_at = |b: &[u8]| usize::from(u16::from_be_bytes([b[0], b[1]]));
+    if msg.len() < 4 || msg.len() - 4 < u16_at(&msg[2..4]) | usize::from(msg[1]) << 16 { return None }
+    let mut at = 4 + 2 + 32;
+    let n = usize::from(*take(&mut at, 1)?.first()?); take(&mut at, n)?;
+    let n = u16_at(take(&mut at, 2)?); take(&mut at, n)?;
+    let n = usize::from(*take(&mut at, 1)?.first()?); take(&mut at, n)?;
+    // A hello of TLS 1.0 may have no extensions at all.
+    let Some(n) = take(&mut at, 2) else { return Some(None) };
+    let end = u16_at(n) + at;
+    while at + 4 <= end {
+        let (k, len) = (u16_at(take(&mut at, 2)?), u16_at(take(&mut at, 2)?));
+        let ext = take(&mut at, len)?;
+        if k == usize::from(kind) { return Some(Some(ext)) }
+    }
+    Some(None)
 }
 
 /// The cipher suites of a ClientHello handshake message, or the one of a ServerHello.
@@ -1239,13 +1288,18 @@ const UNRECOGNIZED_NAME: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70];
 
 pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
     let handshake = async {
-        let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
+        let (mut acceptor, mut buf, mut came) = (rustls::server::Acceptor::default(), Vec::new(), Vec::new());
         let accepted = loop {
             buf.clear();
             if crate::stream::read_into(&mut tcp, &mut buf, None).await == 0 { return None }
+            came.extend_from_slice(&buf);
             let mut data = &buf[..];
             while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
-            if let Some(accepted) = acceptor.accept().ok()? { break accepted }
+            match acceptor.accept() {
+                Ok(Some(accepted)) => break accepted,
+                Ok(None) => {}
+                Err(_) => { refuse_old(&mut tcp, &came).await; return None }
+            }
         };
         let Some((config, chosen)) = choose(accepted.client_hello().server_name())? else {
             let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
@@ -1270,7 +1324,11 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
         came.extend_from_slice(&buf);
         let mut data = &buf[..];
         while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
-        if let Some(accepted) = acceptor.accept().ok()? { break accepted }
+        match acceptor.accept() {
+            Ok(Some(accepted)) => break accepted,
+            Ok(None) => {}
+            Err(_) => { refuse_old(&mut tcp, &came).await; return None }
+        }
     };
     let hello = accepted.client_hello();
     // rustls gives the name in lower case and not at all for an address; $ssl_server_name is the name as sent.
@@ -2135,6 +2193,41 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let tls = client((false, true, [true, true]), None, None).unwrap();
             let refused = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("virtual")), Duration::from_secs(5), &tls).await.err().unwrap();
             assert!(format!("{refused:?}").contains("UnrecognisedName"), "{refused:?}");
+            assert!(accepted.await.unwrap());
+        });
+    }
+
+    /// A ClientHello record of `version` with the extensions `ext` (none at all when None).
+    fn old_hello(version: [u8; 2], ext: Option<&[u8]>) -> Vec<u8> {
+        let mut body = [&version[..], &[7; 32], &[0], &[0, 2, 0, 0x2f], &[1, 0]].concat();
+        if let Some(ext) = ext { body.extend_from_slice(&(ext.len() as u16).to_be_bytes()); body.extend_from_slice(ext); }
+        let msg = [&[1, 0][..], &(body.len() as u16).to_be_bytes(), &body].concat();
+        [&[0x16, 3, 1][..], &(msg.len() as u16).to_be_bytes(), &msg].concat()
+    }
+
+    #[test]
+    fn a_hello_of_tls_1_1_or_older_gets_a_protocol_version_alert() {
+        // As OpenSSL: fatal protocol_version, in a record of the version the hello names.
+        assert_eq!(too_old(&old_hello([3, 2], None)), Some([0x15, 3, 2, 0, 2, 2, 70]));
+        assert_eq!(too_old(&old_hello([3, 1], Some(&[0, 0x0d, 0, 0]))), Some([0x15, 3, 1, 0, 2, 2, 70]));
+        // A hello of TLS 1.2, or one that names its versions, goes on to rustls; so does a part of one.
+        assert_eq!(too_old(&old_hello([3, 3], None)), None);
+        assert_eq!(too_old(&old_hello([3, 1], Some(&[0, 43, 0, 3, 2, 3, 4]))), None);
+        let whole = old_hello([3, 2], None);
+        assert_eq!(too_old(&whole[..whole.len() - 1]), None);
+        assert_eq!(too_old(b"GET / HTTP/1.1\r\n"), None);
+        // And a server answers it so, where rustls alone would have closed without a word.
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let accepted = tokio::task::spawn_local(async move {
+                let tcp = l.accept().await.unwrap().0;
+                accept_choosing(tcp, Duration::from_secs(5), |_| -> Option<Option<(Arc<ServerConfig>, ())>> { panic!("no server is chosen for it") }).await.is_none()
+            });
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(&old_hello([3, 2], None)).await.unwrap();
+            let mut answer = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut tcp, &mut answer).await.unwrap();
+            assert_eq!(answer, [0x15, 3, 2, 0, 2, 2, 70]);
             assert!(accepted.await.unwrap());
         });
     }

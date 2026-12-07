@@ -51,19 +51,67 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "JUDGE_DIR=$RUNNER_TEMP/judge" >> "$GITHUB_ENV"
 
+      # One exception to main's harness (#1051): the pull request's own
+      # harness/nginx-tests/extra/*.t, added or changed, are laid over main's nginx-tests
+      # images, so new cases run on nginx and on twinx before they merge. Taken from the pull
+      # request merged into main (as judge.sh pr merges it), so a change on main the pull
+      # request lacks is kept. A file the pull request deletes keeps main's copy: main's
+      # stages.toml still runs it, and without it nginx would pass none of its subtests and
+      # nothing in it would be judged. Only regular files named extra/<name>.t; nothing else
+      # of the pull request's harness. They go to $NGINX_TESTS_EXTRA, and run_tests.py copies
+      # them over main's published images in a layer of their own, built without network
+      # (seconds, no apt). On this runner the files are only data (git, a hash, COPY); Perl
+      # runs them only in the disposable containers without network (harness/run_tests.py)
+      # that already run the pull request's twinx. The image tag, and with it the key of
+      # nginx's cached results (judge-keys.sh), then adds a hash of the files, so main's
+      # results are not restored for changed tests and judge.sh measures nginx on them. The
+      # list goes to the comment (judge.py --pr-extra-tests). If the pull request does not
+      # merge, nothing is taken and judge.sh pr fails it.
+      - name: Take the pull request's extra tests
+        run: |
+          extra=harness/nginx-tests/extra
+          list="$JUDGE_DIR/out/pr-extra-tests"
+          taken_dir="$RUNNER_TEMP/pr-extra-tests"
+          mkdir -p "$JUDGE_DIR/out" "$taken_dir"
+          git fetch -q origin "pull/$PR_NUMBER/head" && [ "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD" ] || exit 0
+          merged=$(git merge-tree --write-tree HEAD "$PR_HEAD") || exit 0
+          tree=${merged%%$'\n'*}
+          git diff --name-status --no-renames -z HEAD "$tree" -- "$extra/" |
+            while IFS= read -r -d '' state && IFS= read -r -d '' path; do
+              [[ "$path" =~ ^harness/nginx-tests/extra/([A-Za-z0-9_.-]+\.t)$ ]] || continue
+              name=${BASH_REMATCH[1]}
+              case "$state" in
+                D) printf 'deleted\t%s\n' "$name" >> "$list"; continue ;;
+                A) taken=added ;;
+                *) taken=changed ;;
+              esac
+              mode=$(git ls-tree --format='%(objectmode)' "$tree" -- "$path")
+              if [ "$mode" != 100644 ] && [ "$mode" != 100755 ]; then
+                printf 'ignored\t%s\n' "$name" >> "$list"
+                continue
+              fi
+              git cat-file blob "$tree:$path" > "$taken_dir/$name"
+              printf '%s\t%s\n' "$taken" "$name" >> "$list"
+            done
+          [ ! -f "$list" ] || cat "$list"
+          if compgen -G "$taken_dir/*.t" > /dev/null; then
+            echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
+          fi
+
       # ssl_ktls.t runs only where the kernel's TLS module is loaded, and runners
       # differ in that; loading it here makes nginx run the file on every runner.
       - name: Load the kernel's TLS module
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
-      # From main's files: the pull request is merged only in the measuring step. Runs on
+      # From main's files and the pull request's extra tests ($NGINX_TESTS_EXTRA): the pull
+      # request is merged only in the measuring step. Runs on
       # pull_request_target may only read the cache ("Cache mode: read"), so
       # judge-caches.yml builds and measures main on every push and saves both under
       # these keys (harness/judge-keys.sh); a miss here is only slower.
       - name: Name main's dependencies and nginx's results
         id: keys
         shell: bash
-        run: harness/judge-keys.sh >> "$GITHUB_OUTPUT"
+        run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
 
       - name: Restore main's dependencies
         id: deps-cache

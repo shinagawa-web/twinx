@@ -148,6 +148,9 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("map", STREAM, 2, 2, true),
     ("split_clients", STREAM, 2, 2, true),
     ("geo", STREAM, 1, 2, true),
+    ("geoip_country", STREAM, 1, 2, false),
+    ("geoip_city", STREAM, 1, 2, false),
+    ("geoip_org", STREAM, 1, 2, false),
     ("limit_conn_zone", STREAM, 2, 2, false),
     ("limit_conn", SSM, 2, 2, false),
     ("limit_conn_dry_run", SSM, 1, 1, false),
@@ -1457,7 +1460,7 @@ struct Builder<'a> {
     stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
     thread_pools: Vec<String>,
     stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
-    stream_resolvers: HashMap<usize, Arc<Resolver>>,
+    resolvers: HashMap<usize, Arc<Resolver>>,
 }
 
 #[derive(Clone)]
@@ -1547,7 +1550,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), stream_resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
@@ -2082,12 +2085,13 @@ fn nginx_named(name: &str) -> impl Iterator<Item = &'static crate::nginx_directi
 }
 
 impl Builder<'_> {
-    /// One resolver per stream `resolver` directive, so everything inheriting it shares its cache.
-    fn stream_resolver(&mut self, d: &Directive) -> Result<Arc<Resolver>, String> {
+    /// One resolver per `resolver` directive, so everything inheriting it shares its cache, as in nginx:
+    /// upstreams that resolve the same name with the http level resolver ask once and see the same answer.
+    fn resolver(&mut self, d: &Directive) -> Result<Arc<Resolver>, String> {
         let key = std::ptr::from_ref(d) as usize;
-        if let Some(r) = self.stream_resolvers.get(&key) { return Ok(r.clone()) }
+        if let Some(r) = self.resolvers.get(&key) { return Ok(r.clone()) }
         let r = Arc::new(Resolver::parse(&d.args, &d.at)?);
-        self.stream_resolvers.insert(key, r.clone());
+        self.resolvers.insert(key, r.clone());
         Ok(r)
     }
 
@@ -2186,7 +2190,7 @@ impl Builder<'_> {
         }
         for d in block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|e| e.name == "set" && e.args.len() == 2) {
             let name = d.args[0].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[0], d.at))?;
-            if crate::stream_proxy::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
+            if crate::stream_proxy::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) || crate::geoip::VARIABLES.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
             self.stream_maps.push(name.to_string());
         }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
@@ -2245,7 +2249,7 @@ impl Builder<'_> {
                 if e.name == "resolver" || e.name == "resolver_timeout" {
                     self.check(e, SUPS)?;
                     let at = |m: String| format!("{m} in {}", e.at);
-                    if e.name == "resolver_timeout" { resolver_timeout = seconds(&e.args[0]).map_err(at)? } else { resolver = Some(self.stream_resolver(e).map_err(at)?) }
+                    if e.name == "resolver_timeout" { resolver_timeout = seconds(&e.args[0]).map_err(at)? } else { resolver = Some(self.resolver(e).map_err(at)?) }
                     continue
                 }
                 if e.name == "hash" {
@@ -2311,7 +2315,7 @@ impl Builder<'_> {
                 if !shared { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
                 let resolver = match resolver {
                     Some(r) => Some(r),
-                    None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.stream_resolver(r).map_err(|m| format!("{m} in {}", r.at))).transpose()?,
+                    None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.resolver(r).map_err(|m| format!("{m} in {}", r.at))).transpose()?,
                 };
                 if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| !inner.iter().any(|e| e.name == "resolver_timeout")) { resolver_timeout = seconds(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
@@ -2334,6 +2338,7 @@ impl Builder<'_> {
         }
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
+        crate::geoip::configure_stream(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>())?;
         let mut servers: Vec<Arc<crate::stream_proxy::Server>> = Vec::new();
         let mut ats = Vec::new();
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
@@ -2508,7 +2513,7 @@ impl Builder<'_> {
                 "proxy_socket_keepalive" => s.socket_keepalive = flag(d).map_err(at)?,
                 "server_names_hash_bucket_size" | "server_names_hash_max_size" => { size(&d.args[0]).map_err(|_| at("invalid value".into()))?; }
                 "resolver" if d.args == ["off"] => s.resolver = None,
-                "resolver" => s.resolver = Some(self.stream_resolver(d).map_err(at)?),
+                "resolver" => s.resolver = Some(self.resolver(d).map_err(at)?),
                 "resolver_timeout" => s.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
                 "proxy_ssl_verify" | "proxy_ssl_trusted_certificate" | "proxy_ssl_crl" | "proxy_ssl_verify_depth" => {
                     let v = &mut s.proxy_ssl_verify;
@@ -2836,7 +2841,14 @@ impl Builder<'_> {
         };
         let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
         let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false) };
-        s.tls = Some(crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify)?);
+        // nginx makes no context for a module that is not used, so what rustls cannot make, as
+        // protocols of none of TLS 1.2 and 1.3, is let be there: a lower level that uses it makes
+        // it again, and fails then (#1046).
+        s.tls = match crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify) {
+            Ok(tls) => Some(tls),
+            Err(e) if used => return Err(e),
+            Err(_) => None,
+        };
         Ok(())
     }
 
@@ -2952,7 +2964,7 @@ impl Builder<'_> {
                 let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
                 let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| seconds(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
-                upstream.resolver = Some((Arc::new(Resolver::parse(&resolver.args, &resolver.at).map_err(|m| format!("{m} in {}", resolver.at))?), timeout));
+                upstream.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
                 upstream.resolving = resolving.into_iter().map(|(r, _)| r).collect();
                 remembering.push((d.args[0].clone(), zone.args[0].clone()));
             }
@@ -3035,7 +3047,7 @@ impl Builder<'_> {
         self.conn_zones = crate::limit::declare_conn(block, 8 * page_size())?;
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
-        let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level).map(|s| Server { at: d.at.clone(), ..s })).collect::<Result<_, _>>()?;
+        let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| Server { at: d.at.clone(), ..s })).collect::<Result<_, _>>()?;
         certified(&servers, &block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect::<Vec<_>>())?;
         let given = |block: &[Directive], name| block.iter().any(|d| d.name == name);
         let default = |name| !given(block, name) && block.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), name));
@@ -3054,7 +3066,7 @@ impl Builder<'_> {
         Ok(servers)
     }
 
-    fn server(&mut self, block: &[Directive], parent: &Level) -> Result<Server, String> {
+    fn server(&mut self, block: &[Directive], parent: &Level, at: &str) -> Result<Server, String> {
         let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
@@ -3149,6 +3161,15 @@ impl Builder<'_> {
                 Err(e) if e.ends_with("is not implemented by twinx") => return Err(format!("{e} in {at}")),
                 _ => {}
             }
+        }
+        // rustls offers no early data on a ticket from its own ticketer, so twinx cannot encrypt
+        // tickets with the keys and still take early data on them as nginx does: refused in a server
+        // that does TLS, or only noted when checking. Either may come from the http level.
+        let sessions = &l.ssl_sessions;
+        if sessions.early_data && sessions.tickets && !l.ssl_session_ticket_key.is_empty() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
+            let what = "\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx".to_string();
+            let at = block.iter().rev().find(|d| d.name == "ssl_early_data" || d.name == "ssl_session_ticket_key").map_or(at, |d| d.at.as_str());
+            if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
         }
         let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone(), tls13: None };
         // nginx applies "ssl_conf_command" only to a server that does TLS, so a bad one elsewhere is never seen.
@@ -4050,7 +4071,8 @@ impl Builder<'_> {
         if let Some(redirects) = redirects { level.proxy_redirect = redirects; }
         let ssl = level.proxy.as_ref().is_some_and(|p| p.ssl);
         let used = [ssl && !level.grpc && !level.uwsgi, ssl && level.grpc, ssl && level.uwsgi];
-        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0]) {
+        let unmade = [&level.proxy_ssl, &level.grpc_ssl, &level.uwsgi_ssl].map(|s| s.tls.is_none());
+        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0] || (used[m.0] && unmade[m.0])) {
             self.ssl_to_tls([&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module], used[module], name)?;
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
@@ -6376,6 +6398,10 @@ mod tests {
         assert_eq!(u.resolver.as_ref().unwrap().1, Duration::from_secs(30));
         let own = up("http { resolver 127.0.0.1:5353; resolver_timeout 5s; upstream u { zone z 1m; server example.net:80 resolve; resolver 127.0.0.1:5354; resolver_timeout 2s; } }").unwrap();
         assert_eq!(own.resolver.as_ref().unwrap().1, Duration::from_secs(2));
+        // As in nginx, upstreams inheriting one resolver directive share it and its cache; their own directive is apart.
+        let c = build_text("http { resolver 127.0.0.1:5353; upstream u { zone z 1m; server a.net resolve service=http; } upstream u2 { zone z2 1m; server a.net:80 resolve; } upstream u3 { zone z3 1m; server a.net:80 resolve; resolver 127.0.0.1:5353; } }").unwrap();
+        let resolver = |name: &str| c.upstreams.iter().find(|u| u.name == name).unwrap().resolver.as_ref().unwrap().0.clone();
+        assert!(Arc::ptr_eq(&resolver("u"), &resolver("u2")) && !Arc::ptr_eq(&resolver("u"), &resolver("u3")));
         assert!(up("http { upstream u { server 127.0.0.1:1 resolve; } }").unwrap().resolving.is_empty());
         let err = |text: &str| up(text).unwrap_err();
         assert_eq!(err("http { resolver 127.0.0.1; upstream u { server example.net:80 resolve; } }"), "resolving names at run time requires upstream \"u\" in t.conf:1 to be in shared memory");
@@ -7306,6 +7332,17 @@ mod tests {
     }
 
     #[test]
+    fn upstream_ssl_protocols_twinx_cannot_speak_are_refused_only_where_used() {
+        // nginx makes no context where the module is not used: only TLS 1.0 there still warns (#1046).
+        for m in ["proxy", "grpc", "uwsgi"] {
+            let c = build_text(&format!("events {{ }} http {{ server {{ location / {{ {m}_ssl_protocols TLSv1; {m}_ssl_protocols TLSv1; }} }} }}")).unwrap();
+            assert_eq!(c.warnings, ["duplicate value \"TLSv1\" in t.conf:1"], "{m}");
+        }
+        // A lower level that uses it makes it again, and is refused.
+        assert!(build_text("events { } http { server { location / { proxy_ssl_protocols TLSv1; location /a { proxy_pass https://127.0.0.1:8081; } } } }").is_err());
+    }
+
+    #[test]
     fn ssl_session_timeout_invalid_value_is_told_as_nginx_does() {
         for conf in ["http { ssl_session_timeout x; }", "http { server { ssl_session_timeout -1; } }", "mail { auth_http 127.0.0.1:80; ssl_session_timeout x; }", "mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:8025; protocol smtp; ssl_session_timeout 1y1x; } }"] {
             assert_eq!(build_text(conf).unwrap_err(), "\"ssl_session_timeout\" directive invalid value in t.conf:1", "{conf}");
@@ -7383,6 +7420,20 @@ mod tests {
         let c = build_text("http { ssl_session_ticket_key a; ssl_session_ticket_key b; server { } server { ssl_session_ticket_key c; } }").unwrap();
         let names = |i: usize| c.servers[i].level.ssl_session_ticket_key.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!((names(0), names(1)), (vec!["a".to_string(), "b".to_string()], vec!["c".to_string()]));
+    }
+
+    #[test]
+    fn ssl_session_ticket_keys_with_early_data_are_refused() {
+        let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
+        let refused = |at: &str| format!("\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx in t.conf:{at}");
+        // Both inherited from http: the server is named; one in the server: that directive is.
+        assert_eq!(build_text(&format!("http {{ ssl_session_ticket_key k; ssl_early_data on;\nserver {{ {tls} }} }}")).unwrap_err(), refused("2"));
+        assert_eq!(build_text(&format!("http {{ ssl_session_ticket_key k;\nserver {{ {tls}\nssl_early_data on; }} }}")).unwrap_err(), refused("3"));
+        assert_eq!(build_text(&format!("http {{ ssl_early_data on;\nserver {{ {tls}\nssl_session_ticket_key k; }} }}")).unwrap_err(), refused("3"));
+        // No tickets, early data off where the server is, or no TLS in the server: nothing is dropped.
+        for text in [format!("http {{ ssl_session_ticket_key k; ssl_early_data on; ssl_session_tickets off; server {{ {tls} }} }}"), format!("http {{ ssl_session_ticket_key k; ssl_early_data on; server {{ {tls} ssl_early_data off; }} }}"), "http { ssl_session_ticket_key k; ssl_early_data on; server { listen 127.0.0.1:8080; } }".to_string()] {
+            assert!(build_text(&text).is_ok(), "{text}");
+        }
     }
 
     #[test]
@@ -8000,6 +8051,33 @@ mod tests {
         assert_eq!(build_text("stream { server { listen 9000; return 1; set v 1; } }").unwrap_err(), "invalid variable name \"v\" in t.conf:1");
         assert_eq!(build_text("stream { server { listen 9000; return 1; set $Remote_Addr 1; } }").unwrap_err(), "the duplicate \"Remote_Addr\" variable in t.conf:1");
         assert!(build_text("stream { set $v 1; server { listen 9000; return 1; } }").is_err());
+    }
+
+    #[test]
+    fn stream_geoip_databases_are_checked_as_nginx_checks_them() {
+        let dir = std::env::temp_dir().join(format!("twinx-stream-geoip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let country = dir.join("country.dat");
+        std::fs::write(&country, [0; 12]).unwrap();
+        let path = country.display();
+        let server = "server { listen 9000; return \"$geoip_country_code $geoip_city $geoip_org\"; }";
+        let c = build_text(&format!("stream {{ geoip_country {path}; {server} }}")).unwrap();
+        assert!(c.stream[0].ret.as_ref().unwrap().iter().any(|p| *p == crate::stream_proxy::Piece::Var("geoip_country_code".into())));
+        assert!(build_text(&format!("stream {{ geoip_country {path} utf8; {server} }}")).is_ok());
+        let missing = dir.join("missing.dat");
+        let cases = [
+            (format!("stream {{ geoip_country {}; {server} }}", missing.display()), format!("GeoIP_open(\"{}\") failed in t.conf:1", missing.display())),
+            (format!("stream {{ geoip_country {path} latin1; {server} }}"), "invalid parameter \"latin1\" in t.conf:1".to_string()),
+            (format!("stream {{ geoip_city {path}; {server} }}"), format!("invalid GeoIP City database \"{path}\" type:1 in t.conf:1")),
+            (format!("stream {{ geoip_org {path}; {server} }}"), format!("invalid GeoIP database \"{path}\" type:1 in t.conf:1")),
+            (format!("stream {{ geoip_country {path};\ngeoip_country {path}; {server} }}"), "\"geoip_country\" directive is duplicate in t.conf:2".to_string()),
+            (format!("stream {{ server {{ listen 9000; return 1; geoip_country {path}; }} }}"), "\"geoip_country\" directive is not allowed here in t.conf:1".to_string()),
+            ("stream { server { listen 9000; return 1; set $geoip_org 1; } }".to_string(), "the duplicate \"geoip_org\" variable in t.conf:1".to_string()),
+        ];
+        for (text, error) in cases {
+            assert_eq!(build_text(&text).unwrap_err(), error, "{text}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
