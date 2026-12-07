@@ -105,9 +105,9 @@ jobs:
                                       run_tests.tree_entries(sys.argv[2], "."), sys.argv[1])
           print(json.dumps(found))' "$RUNNER_TEMP/harness" "$tree" > "$states" || rm -f "$states"
           [ ! -f "$states" ] || cat "$states"
-          [ ! -f "$states" ] || echo "NGINX_TESTS_PR_STATES=$states" >> "$GITHUB_ENV"
           if compgen -G "$taken_dir/*.t" > /dev/null || compgen -G "$taken_dir/pending/*.t" > /dev/null; then
             echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
+            [ ! -f "$states" ] || echo "NGINX_TESTS_PR_STATES=$states" >> "$GITHUB_ENV"
           fi
 
       - name: Load the kernel's TLS module

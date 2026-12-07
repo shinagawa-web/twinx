@@ -296,10 +296,7 @@ def pr_states(tests_toml, entries, harness=HARNESS):
         found = states_of(tests_toml, entries)
     except (ValueError, AttributeError, TypeError) as error:
         return {"problem": f"tests.toml or extra/ of this pull request: {error}"}
-    try:
-        mains = set(main_run_files(harness, fallback=False))
-    except (ValueError, OSError):
-        mains = set()
+    mains = set(main_run_files(harness))
     files = sorted(n for n, s in found.items()
                    if s in ("judged", "pending") and n.startswith("twinx_") and n not in mains)
     return {"states": found, "files": files}
@@ -319,33 +316,8 @@ def pr_states_files():
     return [n for n in names if isinstance(n, str) and EXTRA_NAME.fullmatch(n) and n in present]
 
 
-def recorded_pr_states():
-    path = os.environ.get("NGINX_TESTS_PR_STATES")
-    if not path:
-        return None
-    try:
-        found = json.loads(Path(path).read_text()).get("states")
-    except (OSError, ValueError, AttributeError):
-        return None
-    if not isinstance(found, dict) or not all(
-            isinstance(n, str) and EXTRA_NAME.fullmatch(n) and s in ("judged", "pending", "out")
-            for n, s in found.items()):
-        return None
-    return found
-
-
-def effective_states(harness=HARNESS, pr=None):
-    try:
-        return states(harness), None
-    except (ValueError, OSError) as error:
-        if pr is None:
-            raise
-        return pr, str(error)
-
-
-def main_run_files(harness=HARNESS, fallback=True):
-    found, _ = effective_states(harness, recorded_pr_states() if fallback else None)
-    return sorted(name for name, state in found.items() if state in ("judged", "pending"))
+def main_run_files(harness=HARNESS):
+    return sorted(name for name, state in states(harness).items() if state in ("judged", "pending"))
 
 
 def run_files(harness=HARNESS):

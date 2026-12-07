@@ -69,13 +69,6 @@ def build_errors(path):
     return [line[:MAX_BUILD_ERROR_WIDTH] for line in lines if line.strip()][:MAX_BUILD_ERROR_LINES]
 
 
-def inline_code(text):
-    text = "".join(map(visible, text))[:MAX_BUILD_ERROR_WIDTH]
-    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
-    mark = "`" * (longest + 1)
-    return f"{mark} {text} {mark}"
-
-
 def fence(lines):
     longest = max((len(run) for line in lines for run in re.findall(r"`+", line)), default=0)
     return "`" * max(3, longest + 1)
@@ -130,7 +123,7 @@ def pr_states(path):
     if not isinstance(found, dict):
         return None, "the pull request's tests.toml and extra/ were not read"
     if isinstance(found.get("problem"), str):
-        return None, inline_code(found["problem"])
+        return None, "".join(map(visible, found["problem"]))[:MAX_BUILD_ERROR_WIDTH]
     states = found.get("states")
     if not isinstance(states, dict) or not all(
             isinstance(n, str) and PR_EXTRA_NAME.fullmatch(n) and s in STATES for n, s in states.items()):
@@ -170,9 +163,6 @@ def markdown(verdict):
                   f"- Docs only, not measured: the pull request changes only {same_as_main.DESCRIPTION}",
                   "", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
         return "\n".join(lines) + "\n"
-    if verdict.get("main_states_invalid"):
-        lines.append(f"- main's test states are invalid: {inline_code(verdict['main_states_invalid'])}; "
-                     "judged with this pull request's states")
     lines += [
         *pr_extra_lines(verdict),
         f"- nginx-tests files passing with this pull request: "
@@ -267,17 +257,12 @@ def main():
 
     expected = {name: passing(reference, name) for name in reference}
     expected = {name: tests for name, tests in expected.items() if tests}
+    main_states = run_tests.states(args.harness)
     pr, problem = pr_states(args.pr_states)
-    try:
-        main_states, main_invalid = run_tests.effective_states(args.harness, pr)
-    except (ValueError, OSError) as error:
-        main_states, main_invalid = {}, str(error)
-        problems.append(f"main's test states are invalid: {inline_code(main_invalid)}")
-        main_invalid = None
     if problem:
         problems.append(problem)
         pr = {}
-    elif not main_invalid:
+    else:
         problems += capped(moved_off_judged(main_states, pr), MAX_FILES)
     judged = {n for n, s in main_states.items() if s == "judged"} | {n for n, s in pr.items() if s == "judged"}
     pending = ({n for n, s in main_states.items() if s == "pending"}
@@ -314,7 +299,6 @@ def main():
         "pending": sorted(pending),
         "passed": not problems,
         "problems": problems,
-        **({"main_states_invalid": main_invalid} if main_invalid else {}),
         "files": len(expected),
         "files_passing_after": len(passing_after),
         "subtests": sum(len(t) for t in expected.values()),
