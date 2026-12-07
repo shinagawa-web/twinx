@@ -134,6 +134,11 @@ const DIRECTIVES: &[(&str, u16, usize, usize, bool)] = &[
     ("ssl_ocsp_cache", SSM, 1, 1, false),
     ("ssl_alpn", SSM, 1, usize::MAX, false),
     ("ssl_session_tickets", SSM, 1, 1, false),
+    ("ssl_certificate_compression", SSM, 1, 1, false),
+    ("ssl_dhparam", SSM, 1, 1, false),
+    ("ssl_ecdh_curve", SSM, 1, 1, false),
+    ("ssl_session_ticket_key", SSM, 1, 1, false),
+    ("ssl_session_timeout", SSM, 1, 1, false),
     ("set_real_ip_from", SSM, 1, 1, false),
     ("allow", SSM, 1, 1, false),
     ("deny", SSM, 1, 1, false),
@@ -2333,10 +2338,15 @@ impl Builder<'_> {
                 if server.ocsp.is_some() && server.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
                 if let Some(url) = server.ocsp_responder.as_ref().filter(|u| server.ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
             }
+            if !server.certificates.is_empty() || server.reject_handshake {
+                // nginx reads the DH parameters of a server that does TLS when it starts.
+                if let Some(file) = server.dhparam.as_ref().filter(|_| !crate::config::analyzing()) { crate::tls::dhparam(file)?; }
+                if server.stapling.0 && server.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
+            }
             if !server.certificates.is_empty() && !crate::config::analyzing() {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let ocsp = server.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: server.ocsp_responder.clone(), cache: server.ocsp_cache.clone() });
-                let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: false, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: None, crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: Vec::new(), stapling: server.stapling.0.then(|| server.stapling.1.clone()), client_ca: server.client_certificate.clone() };
+                let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: server.compress, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: server.curves.clone(), crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: server.ticket_keys.clone(), stapling: server.stapling.0.then(|| server.stapling.1.clone()), client_ca: server.client_certificate.clone() };
                 let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
                 let trust: Vec<&Path> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
                 if let Some((list, at)) = &server.ciphers {
@@ -2384,6 +2394,7 @@ impl Builder<'_> {
         let mut proxy_ssl = None;
         let mut commands: Option<Vec<(String, String)>> = None;
         let mut ssl_commands: Option<Vec<(String, String)>> = None;
+        let mut ticket_keys: Option<Vec<PathBuf>> = None;
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 check_unread(std::slice::from_ref(d), Some(context))?;
@@ -2501,6 +2512,11 @@ impl Builder<'_> {
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path_or_template(&d.args[0])),
                 "ssl_certificate_key" => keys.get_or_insert_default().push(self.path_or_template(&d.args[0])),
                 "ssl_session_tickets" => s.sessions.tickets = flag(d).map_err(at)?,
+                "ssl_session_timeout" => s.sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
+                "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
+                "ssl_certificate_compression" => s.compress = flag(d).map_err(at)?,
+                "ssl_dhparam" => s.dhparam = Some(self.path(&d.args[0])),
+                "ssl_ecdh_curve" => s.curves = Some(d.args[0].clone()),
                 "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
                 "ssl_certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
                 "ssl_protocols" => s.protocols = protocols(&d.args).map_err(at)?,
@@ -2574,6 +2590,8 @@ impl Builder<'_> {
         if let Some(keys) = keys { s.keys = keys }
         if let Some(commands) = commands { s.proxy_ssl_commands = commands }
         if let Some(commands) = ssl_commands { s.conf_commands = commands }
+        // As certificates: the keys of a level replace those it inherits (ngx_conf_merge_ptr_value).
+        if let Some(keys) = ticket_keys { s.ticket_keys = keys }
         if let Some(on) = proxy_ssl {
             let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
             let names = s.proxy_ssl_files.0.clone().zip(s.proxy_ssl_files.1.clone()).filter(|(c, _)| !c.is_empty());
@@ -7516,6 +7534,49 @@ mod tests {
         assert_eq!(c.stream[0].conf_commands, [("Options".to_string(), "-SessionTicket".to_string())]);
         assert!(c.stream[1].conf_commands.len() == 2 && c.stream[1].conf_commands[1].1.ends_with("/c.crt"));
         assert_eq!(build_text("stream { server { listen 9000; return 1; ssl_protocols TLSv9; } }").unwrap_err(), "invalid value \"TLSv9\" in t.conf:1");
+    }
+
+    #[test]
+    fn stream_ssl_server_options_are_read_and_checked_as_nginx_does() {
+        let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("stream-ssl.crt"), crate::http::tests::CERT).unwrap();
+        std::fs::write(dir.join("stream-ssl.key"), crate::http::tests::KEY).unwrap();
+        std::fs::write(dir.join("stream-ssl.ticket"), [7u8; 80]).unwrap();
+        let tls = "ssl_certificate stream-ssl.crt; ssl_certificate_key stream-ssl.key;";
+        let build = |stream: &str, server: &str| build_text(&format!("stream {{ {tls} {stream} server {{ listen 127.0.0.1:9443 ssl; return 1; {server} }} }}"));
+        let err = |stream: &str, server: &str| build(stream, server).err().unwrap_or_default();
+        // Each is accepted in stream and in a stream server, and the values reach the server's TLS.
+        let all = "ssl_certificate_compression on; ssl_ecdh_curve X25519:prime256v1; ssl_session_ticket_key stream-ssl.ticket; ssl_session_timeout 1h;";
+        for c in [build(all, "").unwrap(), build("", all).unwrap()] {
+            let s = &c.stream[0];
+            assert_eq!((s.compress, s.curves.as_deref(), s.ticket_keys.len(), s.sessions.timeout), (true, Some("X25519:prime256v1"), 1, 3600));
+            assert!(!s.tls.as_ref().unwrap().config.cert_compressors.is_empty());
+        }
+        let plain = build("", "").unwrap();
+        assert!(plain.stream[0].tls.as_ref().unwrap().config.cert_compressors.is_empty());
+        assert_eq!(plain.stream[0].sessions.timeout, 300);
+        // OpenSSL's refusals are twinx's too.
+        assert_eq!(err("ssl_ecdh_curve nosuch;", ""), "SSL_CTX_set1_curves_list(\"nosuch\") failed");
+        assert!(err("", "ssl_session_ticket_key nosuch.key;").starts_with("open() \""), "{}", err("", "ssl_session_ticket_key nosuch.key;"));
+        // A server's ticket keys replace those of stream.
+        assert!(build("ssl_session_ticket_key nosuch.key;", "ssl_session_ticket_key stream-ssl.ticket;").is_ok());
+        // nginx reads the DH parameters, the curves and the keys only for a server that does TLS.
+        assert!(err("ssl_dhparam nosuch.pem;", "").starts_with("BIO_new_file(\""));
+        assert!(build_text("stream { ssl_dhparam nosuch.pem; ssl_ecdh_curve nosuch; server { listen 127.0.0.1:9000; return 1; } }").is_ok());
+        assert_eq!(err("ssl_stapling on;", "ssl_certificate_compression on;"), "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"");
+        for (conf, e) in [
+            ("ssl_certificate_compression maybe;", "invalid value \"maybe\" in \"ssl_certificate_compression\" directive, it must be \"on\" or \"off\" in t.conf:1"),
+            ("ssl_session_timeout x;", "\"ssl_session_timeout\" directive invalid value in t.conf:1"),
+            ("ssl_session_timeout -1;", "\"ssl_session_timeout\" directive invalid value in t.conf:1"),
+            ("ssl_dhparam a; ssl_dhparam b;", "\"ssl_dhparam\" directive is duplicate in t.conf:1"),
+            ("ssl_ecdh_curve auto; ssl_ecdh_curve auto;", "\"ssl_ecdh_curve\" directive is duplicate in t.conf:1"),
+            ("ssl_session_timeout 1; ssl_session_timeout 2;", "\"ssl_session_timeout\" directive is duplicate in t.conf:1"),
+            ("ssl_session_timeout 1 2;", "invalid number of arguments in \"ssl_session_timeout\" directive in t.conf:1"),
+        ] {
+            assert_eq!(err(conf, ""), e, "{conf}");
+            assert_eq!(err("", conf), e, "{conf}");
+        }
     }
 
     #[test]
