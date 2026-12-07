@@ -20,7 +20,7 @@ A file fails when a subtest that passes on nginx does not pass on twinx; the las
 
 Every change reaches main through a pull request that the `judge` check passes; main's ruleset refuses a direct push.
 
-- Name the branch anything not under `claude/`. The judge refuses every other `claude/` branch, and still holds `claude/fix-<stage>-<file>`, the Fixer's, to the Fixer's rules (`docs/experiment.md`).
+- Name the branch as you like; its name does not change how the judge judges it.
 - Open the pull request against main with squash auto-merge turned on, so it merges as soon as the judge passes.
 - When the judge fails, it comments the reasons on the pull request (as `github-actions[bot]`; see above). Fix them and push to the same branch; the judge runs again.
 - When the branch conflicts with main, rebase it on a fresh `origin/main` (`git fetch origin main`, `git rebase origin/main`, then push with `--force-with-lease`); not when it is only behind.

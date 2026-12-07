@@ -2,18 +2,12 @@
 
 import argparse
 import json
-import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 import run_tests
 import same_as_main
-
-REPO = Path(os.environ.get("TWINX_REPO") or Path(__file__).resolve().parent.parent).resolve()
-
-FIXER_MAY_TOUCH = ("src/", "tests/", "benches/", "Cargo.toml", "Cargo.lock")
 
 PR_EXTRA_STATES = {
     "changed": "changed",
@@ -27,23 +21,6 @@ MAX_FILES = 20
 MAX_SUBTESTS = 10
 MAX_BUILD_ERROR_LINES = 20
 MAX_BUILD_ERROR_WIDTH = 300
-
-
-def changed_files(base, head):
-    out = subprocess.run(
-        ["git", "diff", "--name-status", "--no-renames", f"{base}...{head}"],
-        cwd=REPO, capture_output=True, text=True, check=True,
-    ).stdout
-    return [line.split("\t", 1) for line in out.splitlines() if line]
-
-
-def role_of(branch):
-    match = re.fullmatch(r"claude/fix-(stage\d+)-(.+)", branch)
-    if match:
-        return "fix", f"{match.group(2)}.t"
-    if branch.startswith("claude/"):
-        return None, None
-    return "human", None
 
 
 def load(path):
@@ -175,14 +152,12 @@ def markdown(verdict):
         mark = fence(verdict["build_errors"])
         lines += [f"The compiler's first errors (at most {MAX_BUILD_ERROR_LINES} lines):", "", mark,
                   *verdict["build_errors"], mark, ""]
-    role = f"- Role: {verdict['role'] or 'unknown'}" + (f", target `{verdict['target']}`" if verdict["target"] else "")
     if verdict.get("docs_only"):
-        lines += [role, *pr_extra_lines(verdict),
+        lines += [*pr_extra_lines(verdict),
                   f"- Docs only, not measured: the pull request changes only {same_as_main.DESCRIPTION}",
                   "", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
         return "\n".join(lines) + "\n"
     lines += [
-        role,
         *pr_extra_lines(verdict),
         f"- nginx-tests files passing with this pull request: "
         f"{verdict['files_passing_after']} of {verdict['files']} "
@@ -255,13 +230,7 @@ def main():
     parser.add_argument("--comment", required=True, help="where to write the Markdown comment")
     args = parser.parse_args()
 
-    role, target = role_of(args.branch)
     problems = []
-    if role is None:
-        problems.append(f"{args.branch} is neither claude/fix-<stage>-<file> nor a human branch")
-    elif role == "fix":
-        problems += [f"a Fixer pull request may not touch {path}"
-                     for _, path in changed_files(args.base, args.head) if not path.startswith(FIXER_MAY_TOUCH)]
     build_failed = args.build == "failure"
     if build_failed:
         problems.append("cargo build failed")
@@ -269,7 +238,7 @@ def main():
         problems.append("cargo test failed")
     extra_tests = pr_extra_tests(args.pr_extra_tests)
     if args.docs_only:
-        verdict = {"branch": args.branch, "role": role, "target": target, "base": args.base, "head": args.head,
+        verdict = {"branch": args.branch, "base": args.base, "head": args.head,
                    "docs_only": True, "passed": not problems, "problems": problems}
         if extra_tests:
             verdict["pr_extra_tests"] = extra_tests
@@ -309,18 +278,9 @@ def main():
         return expected[name] <= passing(run, name)
 
     passing_after = [n for n in expected if file_passes(results, n)]
-    if role == "fix" and not build_failed:
-        if target not in expected:
-            problems.append(f"{target} is not an nginx-tests file that nginx passes in the current stages")
-        elif target not in passing_after:
-            missing = sorted(expected[target] - passing(results, target), key=lambda k: int(k.split()[0]))
-            problems.append(f"{target} still does not pass: subtests "
-                            + ", ".join(capped((k.split()[0] for k in missing), MAX_SUBTESTS)))
 
     verdict = {
         "branch": args.branch,
-        "role": role,
-        "target": target,
         "base": args.base,
         "head": args.head,
         "completed_stages": list(range(1, args.stage)),

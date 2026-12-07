@@ -90,11 +90,11 @@ jobs:
           for arch in ("x86_64", "aarch64"):
               ref = json.load(open(f"dist/nginx-tests-nginx-{arch}.json"))["files"]
               run = json.load(open(f"dist/nginx-tests-twinx-{arch}.json"))
-              got, stage = run["files"], run["summary"]["stage"]
+              got = run["files"]
               expected = {f: ok(r) for f, r in ref.items() if ok(r)}
               passing = sorted(f for f, t in expected.items() if t <= ok(got[f]))
               subtests = sum(len(t & ok(got[f])) for f, t in expected.items())
-              print(f"- {arch} Linux, stages 1 to {stage}: {len(passing)} of {len(expected)} files pass, "
+              print(f"- {arch} Linux: {len(passing)} of {len(expected)} files pass ({len(got)} files ran), "
                     f"{subtests} of {sum(len(t) for t in expected.values())} subtests")
           print()
           print("The binaries are built in rust:1.100-slim-bookworm (glibc 2.36). The JSON files hold every "
