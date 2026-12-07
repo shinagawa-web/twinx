@@ -1460,7 +1460,7 @@ struct Builder<'a> {
     stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
     thread_pools: Vec<String>,
     stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
-    stream_resolvers: HashMap<usize, Arc<Resolver>>,
+    resolvers: HashMap<usize, Arc<Resolver>>,
 }
 
 #[derive(Clone)]
@@ -1550,7 +1550,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), stream_resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, formats, logs: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), rlimit_nofile: None, rlimit_core: None, priority: 0, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     // Read first: the http block loads its certificates as it says.
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
@@ -2089,12 +2089,13 @@ fn nginx_named(name: &str) -> impl Iterator<Item = &'static crate::nginx_directi
 }
 
 impl Builder<'_> {
-    /// One resolver per stream `resolver` directive, so everything inheriting it shares its cache.
-    fn stream_resolver(&mut self, d: &Directive) -> Result<Arc<Resolver>, String> {
+    /// One resolver per `resolver` directive, so everything inheriting it shares its cache, as in nginx:
+    /// upstreams that resolve the same name with the http level resolver ask once and see the same answer.
+    fn resolver(&mut self, d: &Directive) -> Result<Arc<Resolver>, String> {
         let key = std::ptr::from_ref(d) as usize;
-        if let Some(r) = self.stream_resolvers.get(&key) { return Ok(r.clone()) }
+        if let Some(r) = self.resolvers.get(&key) { return Ok(r.clone()) }
         let r = Arc::new(Resolver::parse(&d.args, &d.at)?);
-        self.stream_resolvers.insert(key, r.clone());
+        self.resolvers.insert(key, r.clone());
         Ok(r)
     }
 
@@ -2252,7 +2253,7 @@ impl Builder<'_> {
                 if e.name == "resolver" || e.name == "resolver_timeout" {
                     self.check(e, SUPS)?;
                     let at = |m: String| format!("{m} in {}", e.at);
-                    if e.name == "resolver_timeout" { resolver_timeout = seconds(&e.args[0]).map_err(at)? } else { resolver = Some(self.stream_resolver(e).map_err(at)?) }
+                    if e.name == "resolver_timeout" { resolver_timeout = seconds(&e.args[0]).map_err(at)? } else { resolver = Some(self.resolver(e).map_err(at)?) }
                     continue
                 }
                 if e.name == "hash" {
@@ -2318,7 +2319,7 @@ impl Builder<'_> {
                 if !shared { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
                 let resolver = match resolver {
                     Some(r) => Some(r),
-                    None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.stream_resolver(r).map_err(|m| format!("{m} in {}", r.at))).transpose()?,
+                    None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.resolver(r).map_err(|m| format!("{m} in {}", r.at))).transpose()?,
                 };
                 if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| !inner.iter().any(|e| e.name == "resolver_timeout")) { resolver_timeout = seconds(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
@@ -2516,7 +2517,7 @@ impl Builder<'_> {
                 "proxy_socket_keepalive" => s.socket_keepalive = flag(d).map_err(at)?,
                 "server_names_hash_bucket_size" | "server_names_hash_max_size" => { size(&d.args[0]).map_err(|_| at("invalid value".into()))?; }
                 "resolver" if d.args == ["off"] => s.resolver = None,
-                "resolver" => s.resolver = Some(self.stream_resolver(d).map_err(at)?),
+                "resolver" => s.resolver = Some(self.resolver(d).map_err(at)?),
                 "resolver_timeout" => s.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
                 "proxy_ssl_verify" | "proxy_ssl_trusted_certificate" | "proxy_ssl_crl" | "proxy_ssl_verify_depth" => {
                     let v = &mut s.proxy_ssl_verify;
@@ -2967,7 +2968,7 @@ impl Builder<'_> {
                 let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
                 let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| seconds(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
-                upstream.resolver = Some((Arc::new(Resolver::parse(&resolver.args, &resolver.at).map_err(|m| format!("{m} in {}", resolver.at))?), timeout));
+                upstream.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
                 upstream.resolving = resolving.into_iter().map(|(r, _)| r).collect();
                 remembering.push((d.args[0].clone(), zone.args[0].clone()));
             }
@@ -6401,6 +6402,10 @@ mod tests {
         assert_eq!(u.resolver.as_ref().unwrap().1, Duration::from_secs(30));
         let own = up("http { resolver 127.0.0.1:5353; resolver_timeout 5s; upstream u { zone z 1m; server example.net:80 resolve; resolver 127.0.0.1:5354; resolver_timeout 2s; } }").unwrap();
         assert_eq!(own.resolver.as_ref().unwrap().1, Duration::from_secs(2));
+        // As in nginx, upstreams inheriting one resolver directive share it and its cache; their own directive is apart.
+        let c = build_text("http { resolver 127.0.0.1:5353; upstream u { zone z 1m; server a.net resolve service=http; } upstream u2 { zone z2 1m; server a.net:80 resolve; } upstream u3 { zone z3 1m; server a.net:80 resolve; resolver 127.0.0.1:5353; } }").unwrap();
+        let resolver = |name: &str| c.upstreams.iter().find(|u| u.name == name).unwrap().resolver.as_ref().unwrap().0.clone();
+        assert!(Arc::ptr_eq(&resolver("u"), &resolver("u2")) && !Arc::ptr_eq(&resolver("u"), &resolver("u3")));
         assert!(up("http { upstream u { server 127.0.0.1:1 resolve; } }").unwrap().resolving.is_empty());
         let err = |text: &str| up(text).unwrap_err();
         assert_eq!(err("http { resolver 127.0.0.1; upstream u { server example.net:80 resolve; } }"), "resolving names at run time requires upstream \"u\" in t.conf:1 to be in shared memory");
