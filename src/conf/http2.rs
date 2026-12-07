@@ -2,6 +2,14 @@
 
 use super::*;
 
+// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
+macro_rules! http2_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub http2_chunk_size: usize = 8 << 10,
+    pub http2_body_preread_size: i64 = 1 << 16,
+    pub http2_max_concurrent_streams: usize = 128,
+    pub http2: bool,
+} } }
+
 impl Builder<'_> {
     pub(super) fn http2_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);

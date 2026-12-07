@@ -2,6 +2,15 @@
 
 use super::*;
 
+// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
+macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub access_log: Vec<Arc<AccessLog>>,
+    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
+    pub log_not_found: bool = true,
+    /// log_subrequest: a subrequest answered at this level is also written to its access logs.
+    pub log_subrequest: bool,
+} } }
+
 const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
 
 /// A syslog target: severity= counts only for access logs, an error log line goes with its own level.

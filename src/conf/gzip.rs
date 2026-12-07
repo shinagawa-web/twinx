@@ -2,6 +2,32 @@
 
 use super::*;
 
+// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
+macro_rules! gzip_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub gzip_static: Option<bool>,
+    pub gzip: bool,
+    pub gzip_types: Vec<String>,
+    pub gunzip: bool,
+    pub gzip_vary: bool,
+    pub gzip_min_length: u64 = 20,
+    /// postpone_gzipping in bytes, 0 by default.
+    pub postpone_gzipping: usize,
+    pub gzip_no_buffer: bool,
+    /// gzip_buffers' number and size; (0, 0) is nginx's default, 32 4k.
+    pub gzip_buffers: (usize, usize),
+    /// 0 is nginx's default, 1.
+    pub gzip_comp_level: u32,
+    /// log2 of gzip_window and gzip_hash's memory level; 0 is nginx's default, 15 and 8.
+    pub gzip_window: u8,
+    pub gzip_hash: u8,
+    pub gzip_http_11: bool = true,
+    /// gzip_proxied as nginx's bits of GZIP_PROXIED, for requests with Via.
+    pub gzip_proxied: u16 = GZIP_PROXIED[0].1,
+    /// gzip_disable: the caseless regexes of the User-Agent, and "msie6".
+    pub gzip_disable: Vec<regex::Regex>,
+    pub gzip_disable_msie6: bool,
+} } }
+
 impl Builder<'_> {
     pub(super) fn gzip_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
         let Pending { disables, .. } = p;
