@@ -11,7 +11,7 @@ import same_as_main
 
 PR_EXTRA_STATES = {
     "changed": "changed",
-    "added": "added (run where main's stages list them, or under the open stage by the pull request's stages.toml or marker)",
+    "added": "added (run where the pull request places them: extra/ judged, extra/pending/ pending)",
     "deleted": "deleted (main's copy runs)",
     "ignored": "not a regular file (main's copy runs)",
 }
@@ -74,15 +74,6 @@ def fence(lines):
     return "`" * max(3, longest + 1)
 
 
-def stage_files():
-    return run_tests.stage_lists(Path(__file__).resolve().parent)
-
-
-def completed_files(stage):
-    files = stage_files()
-    return {f for n in range(1, stage) for f in files.get(n, [])}
-
-
 def counts(names, reference, results, expected):
     c = {"files": 0, "files_passing": 0, "subtests": 0, "subtests_passing": 0,
          "skipped_on_nginx": 0, "files_skipped_whole": 0, "nginx_fails": 0, "skipped_on_twinx": 0}
@@ -119,16 +110,35 @@ def pr_extra_tests(path):
     return {state: sorted(found[state]) for state in PR_EXTRA_STATES if state in found}
 
 
-def pr_staged_tests(path, stage):
+STATES = ("judged", "pending", "out")
+
+
+def pr_states(path):
     if not path:
-        return []
+        return None, "the pull request's tests.toml and extra/ were not read"
     try:
         found = json.loads(Path(path).read_text())
     except (OSError, ValueError):
-        return []
-    if not isinstance(found, dict) or found.get("stage") != stage or not isinstance(found.get("files"), list):
-        return []
-    return [n for n in found["files"] if isinstance(n, str) and PR_EXTRA_NAME.fullmatch(n)]
+        return None, "the pull request's tests.toml and extra/ were not read"
+    if not isinstance(found, dict):
+        return None, "the pull request's tests.toml and extra/ were not read"
+    if isinstance(found.get("problem"), str):
+        return None, found["problem"]
+    states = found.get("states")
+    if not isinstance(states, dict) or not all(
+            isinstance(n, str) and PR_EXTRA_NAME.fullmatch(n) and s in STATES for n, s in states.items()):
+        return None, "the pull request's tests.toml and extra/ were not read"
+    return states, None
+
+
+def moved_off_judged(main, pr):
+    problems = []
+    for name in sorted(n for n, s in main.items() if s == "judged"):
+        if name not in pr:
+            problems.append(f"{name}: judged on main, removed by this pull request")
+        elif pr[name] != "judged":
+            problems.append(f"{name}: judged on main, moved to {pr[name]}")
+    return problems
 
 
 def pr_extra_lines(verdict):
@@ -138,10 +148,6 @@ def pr_extra_lines(verdict):
     return ["- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on twinx: "
             + "; ".join(f"{PR_EXTRA_STATES[state]} " + ", ".join(f"`{n}`" for n in names)
                         for state, names in found.items())]
-
-
-def stage_range(stages):
-    return f"{stages[0]}-{stages[-1]}" if len(stages) > 1 else (str(stages[0]) if stages else "none")
 
 
 def markdown(verdict):
@@ -162,8 +168,7 @@ def markdown(verdict):
         f"- nginx-tests files passing with this pull request: "
         f"{verdict['files_passing_after']} of {verdict['files']} "
         f"({verdict['subtests_passing_after']} of {verdict['subtests']} subtests)",
-        f"- Judged: the files of the completed stages ({stage_range(verdict['completed_stages'])}); "
-        "the open stage's are recorded, not judged",
+        f"- Judged: {len(verdict['judged'])} files; pending (recorded, not judged): {len(verdict['pending'])}",
     ]
     if verdict.get("build_failed"):
         lines.append("- Failing: not listed, since twinx did not build")
@@ -174,7 +179,7 @@ def markdown(verdict):
         lines.append("- Files that did not run on nginx, so nothing of them is compared: "
                      + "; ".join(capped((f"`{n}` ({why})" for n, why in verdict["did_not_run"].items()),
                                         MAX_FILES)))
-    if verdict.get("stages"):
+    if verdict.get("states"):
         lines += ["", *count_table(verdict)]
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
@@ -190,14 +195,9 @@ def count_row(label, c):
 
 
 def count_table(verdict):
-    completed = set(verdict["completed_stages"])
-    lines = ["| Stage | " + " | ".join(COLUMNS) + " |", "|---" * (len(COLUMNS) + 1) + "|"]
-    for row in verdict["stages"]:
-        label = row["stage"] if row["stage"] == "other" else (
-            str(row["stage"]) if row["stage"] in completed else f"{row['stage']} (open)")
-        if row.get("added_by_pr"):
-            label += ", with this pull request's " + ", ".join(f"`{n}`" for n in row["added_by_pr"])
-        lines.append(count_row(label, row))
+    lines = ["| State | " + " | ".join(COLUMNS) + " |", "|---" * (len(COLUMNS) + 1) + "|"]
+    for row in verdict["states"]:
+        lines.append(count_row(row["state"], row))
     lines.append(count_row("Total", verdict["total"]))
     lines += ["", "Only subtests nginx passes are compared. Not compared: subtests nginx skips; "
               "files nginx skips whole, whose subtests are not counted; subtests nginx fails "
@@ -216,16 +216,15 @@ def main():
     parser.add_argument("--build-errors",
                         help="the compiler's error lines judge.sh saved when the build failed")
     parser.add_argument("--reference", required=True, help="run_tests.py results for nginx")
-    parser.add_argument("--stage", required=True, type=int,
-                        help="the current stage (status/stage.txt on main); the stages below it are completed")
+    parser.add_argument("--harness", default=str(Path(__file__).resolve().parent),
+                        help="main's harness, whose tests.toml and extra/ give main's states")
     parser.add_argument("--docs-only", action="store_true",
                         help="the pull request changes only paths same_as_main.py lets through: not built or measured")
     parser.add_argument("--results", help="run_tests.py results for twinx built from the merged tree")
     parser.add_argument("--pr-extra-tests",
                         help="the pull request's extra/*.t judge.yml took or kept main's copy of, as <state>\\t<name> lines")
-    parser.add_argument("--pr-staged-tests",
-                        help="the extra files the pull request's stages.toml adds to the open stage "
-                        "(run_tests.pr_staged_files' JSON); counted in that stage, never judged")
+    parser.add_argument("--pr-states",
+                        help="the pull request's states, read as data (run_tests.pr_states' JSON)")
     parser.add_argument("--verdict", required=True, help="where to write the verdict JSON")
     parser.add_argument("--comment", required=True, help="where to write the Markdown comment")
     args = parser.parse_args()
@@ -258,20 +257,32 @@ def main():
 
     expected = {name: passing(reference, name) for name in reference}
     expected = {name: tests for name, tests in expected.items() if tests}
-    completed = completed_files(args.stage)
+    main_states = run_tests.states(args.harness)
+    pr, problem = pr_states(args.pr_states)
+    if problem:
+        problems.append(problem)
+        pr = {}
+    else:
+        problems += moved_off_judged(main_states, pr)
+    judged = {n for n, s in main_states.items() if s == "judged"} | {n for n, s in pr.items() if s == "judged"}
+    pending = ({n for n, s in main_states.items() if s == "pending"}
+               | {n for n, s in pr.items() if s == "pending"}) - judged
+    if reference:
+        problems += capped((f"{name}: judged, but nginx-tests did not run it" for name in sorted(judged)
+                            if name not in reference), MAX_FILES)
     lost_completed = {}
     for name, tests in sorted(expected.items()):
-        if name not in completed:
+        if name not in judged:
             continue
         lost = sorted(tests - passing(results, name), key=lambda k: int(k.split()[0]))
         if lost:
             lost_completed[name] = [k.split()[0] for k in lost]
     if lost_completed and not build_failed:
-        problems.append("subtests of completed stages fail: " + "; ".join(capped(
+        problems.append("subtests of judged files fail: " + "; ".join(capped(
             (f"{name} ({', '.join(capped(numbers, MAX_SUBTESTS))})" for name, numbers in lost_completed.items()),
             MAX_FILES)))
     not_run = {name: why for name in sorted(reference) if (why := did_not_run(reference[name]))}
-    problems += capped((f"{name} did not run on nginx: {why}" for name, why in not_run.items() if name in completed),
+    problems += capped((f"{name} did not run on nginx: {why}" for name, why in not_run.items() if name in judged),
                        MAX_FILES)
 
     def file_passes(run, name):
@@ -283,7 +294,8 @@ def main():
         "branch": args.branch,
         "base": args.base,
         "head": args.head,
-        "completed_stages": list(range(1, args.stage)),
+        "judged": sorted(judged),
+        "pending": sorted(pending),
         "passed": not problems,
         "problems": problems,
         "files": len(expected),
@@ -302,16 +314,11 @@ def main():
         verdict["pr_extra_tests"] = extra_tests
     if not_run:
         verdict["did_not_run"] = not_run
-    staged = stage_files()
-    added_by_pr = [n for n in pr_staged_tests(args.pr_staged_tests, args.stage) if n not in staged.get(args.stage, [])]
-    staged[args.stage] = staged.get(args.stage, []) + added_by_pr
-    verdict["stages"] = [{"stage": n, **counts(staged.get(n, []), reference, results, expected)}
-                         for n in range(1, args.stage + 1)]
-    if added_by_pr:
-        verdict["stages"][-1]["added_by_pr"] = added_by_pr
-    others = set(reference) - {f for n in range(1, args.stage + 1) for f in staged.get(n, [])}
+    verdict["states"] = [{"state": "judged", **counts(sorted(judged), reference, results, expected)},
+                         {"state": "pending", **counts(sorted(pending), reference, results, expected)}]
+    others = set(reference) - judged - pending
     if others:
-        verdict["stages"].append({"stage": "other", **counts(sorted(others), reference, results, expected)})
+        verdict["states"].append({"state": "other", **counts(sorted(others), reference, results, expected)})
     verdict["total"] = counts(reference, reference, results, expected)
     Path(args.verdict).write_text(json.dumps(verdict, indent=2))
     Path(args.comment).write_text(markdown(verdict))

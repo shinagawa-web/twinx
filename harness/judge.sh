@@ -278,7 +278,7 @@ unit() {
 aggregate() {
   local docs build test
   docs=$(sed -n 's/^docs_only=//p' "$PARTS/shard-1/pr-status")
-  for f in reference.json pr-extra-tests pr-staged-tests build-errors; do
+  for f in reference.json pr-extra-tests pr-states build-errors; do
     [ ! -f "$PARTS/shard-1/$f" ] || cp "$PARTS/shard-1/$f" "$OUT/$f"
   done
   if [ -n "$docs" ]; then
@@ -298,17 +298,16 @@ open(sys.argv[2], "w").write(json.dumps(run_tests.merge_shards(parts), indent=2)
 }
 
 verdict() {
-  local build test stage extra=()
+  local build test extra=()
   build=$(sed -n 's/^build=//p' "$OUT/pr-status")
   test=$(sed -n 's/^test=//p' "$OUT/pr-status")
   [ -z "$(sed -n 's/^docs_only=//p' "$OUT/pr-status")" ] || extra=(--docs-only)
   [ "$build" != failure ] || [ ! -f "$OUT/build-errors" ] || extra+=(--build-errors "$OUT/build-errors")
   [ ! -f "$OUT/pr-extra-tests" ] || extra+=(--pr-extra-tests "$OUT/pr-extra-tests")
-  [ ! -f "$OUT/pr-staged-tests" ] || extra+=(--pr-staged-tests "$OUT/pr-staged-tests")
-  stage=$(git -C "$TWINX_REPO" show "$BASE:status/stage.txt")
+  [ ! -f "$OUT/pr-states" ] || extra+=(--pr-states "$OUT/pr-states")
   python3 "$HARNESS/judge.py" \
     --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" "${extra[@]}" \
-    --stage "$stage" --reference "$OUT/reference.json" \
+    --reference "$OUT/reference.json" \
     --results "$OUT/results.json" \
     --verdict "$OUT/verdict.json" --comment "$OUT/comment.md"
 }

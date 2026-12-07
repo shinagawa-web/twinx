@@ -78,8 +78,9 @@ jobs:
           tree=${merged%%$'\n'*}
           git diff --name-status --no-renames -z HEAD "$tree" -- "$extra/" |
             while IFS= read -r -d '' state && IFS= read -r -d '' path; do
-              [[ "$path" =~ ^harness/nginx-tests/extra/([A-Za-z0-9_.-]+\.t)$ ]] || continue
-              name=${BASH_REMATCH[1]}
+              [[ "$path" =~ ^harness/nginx-tests/extra/(pending/)?([A-Za-z0-9_.-]+\.t)$ ]] || continue
+              sub=${BASH_REMATCH[1]}
+              name=${BASH_REMATCH[2]}
               case "$state" in
                 D) printf 'deleted\t%s\n' "$name" >> "$list"; continue ;;
                 A) taken=added ;;
@@ -90,25 +91,26 @@ jobs:
                 printf 'ignored\t%s\n' "$name" >> "$list"
                 continue
               fi
-              git cat-file blob "$tree:$path" > "$taken_dir/$name"
+              mkdir -p "$taken_dir/$sub"
+              git cat-file blob "$tree:$path" > "$taken_dir/$sub$name"
               printf '%s\t%s\n' "$taken" "$name" >> "$list"
             done
           [ ! -f "$list" ] || cat "$list"
-          if compgen -G "$taken_dir/*.t" > /dev/null; then
-            echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
-            staged="$JUDGE_DIR/out/pr-staged-tests"
-            if git cat-file blob "$tree:harness/stages.toml" 2>/dev/null |
-              python3 -I -c '
+          states="$JUDGE_DIR/out/pr-states"
+          paths="$RUNNER_TEMP/pr-extra-paths"
+          git ls-tree -r -z --name-only "$tree" -- "$extra/" > "$paths"
+          git cat-file blob "$tree:harness/tests.toml" 2>/dev/null |
+            python3 -I -c '
           import json, sys
           sys.path.insert(0, sys.argv[1])
           import run_tests
-          found = run_tests.pr_staged_files(sys.stdin.buffer.read().decode("utf-8", "replace"), int(sys.argv[2]), sys.argv[3])
-          print(json.dumps(found))' "$RUNNER_TEMP/harness" "$(cat status/stage.txt)" "$taken_dir" > "$staged"; then
-              cat "$staged"
-              echo "NGINX_TESTS_EXTRA_STAGED=$staged" >> "$GITHUB_ENV"
-            else
-              rm -f "$staged"
-            fi
+          paths = [p for p in open(sys.argv[2], "rb").read().decode("utf-8", "replace").split("\0") if p]
+          found = run_tests.pr_states(sys.stdin.buffer.read().decode("utf-8", "replace"), paths, sys.argv[1])
+          print(json.dumps(found))' "$RUNNER_TEMP/harness" "$paths" > "$states" || rm -f "$states"
+          [ ! -f "$states" ] || cat "$states"
+          if compgen -G "$taken_dir/*.t" > /dev/null || compgen -G "$taken_dir/pending/*.t" > /dev/null; then
+            echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
+            [ ! -f "$states" ] || echo "NGINX_TESTS_PR_STATES=$states" >> "$GITHUB_ENV"
           fi
 
       - name: Load the kernel's TLS module
@@ -159,7 +161,7 @@ jobs:
             ${{ runner.temp }}/judge/out/results.json
             ${{ runner.temp }}/judge/out/reference.json
             ${{ runner.temp }}/judge/out/pr-extra-tests
-            ${{ runner.temp }}/judge/out/pr-staged-tests
+            ${{ runner.temp }}/judge/out/pr-states
             ${{ runner.temp }}/judge/out/build-errors
           if-no-files-found: ignore
 
