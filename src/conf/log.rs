@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const LOG_DIRECTIVES: &[Spec] = &[
+    ("error_log", MAIN | HSL, 1, usize::MAX, false),
+    ("log_not_found", HSL, 1, 1, false),
+    ("log_format", STREAM, 2, usize::MAX, false),
+    ("access_log", SSM, 1, usize::MAX, false),
+    ("error_log", SSM, 1, usize::MAX, false),
+    ("error_log", MSM, 1, usize::MAX, false),
+    ("log_format", HTTP, 2, usize::MAX, false),
+    ("access_log", HSL | LIF | LMT, 1, usize::MAX, false),
+    ("log_subrequest", HSL, 1, 1, false),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub access_log: Vec<Arc<AccessLog>>,

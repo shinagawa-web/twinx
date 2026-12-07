@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const SSI_DIRECTIVES: &[Spec] = &[
+    ("ssi", HSL | LIF, 1, 1, false),
+    ("ssi_types", HSL, 1, usize::MAX, false),
+    ("ssi_last_modified", HSL, 1, 1, false),
+    ("ssi_silent_errors", HSL, 1, 1, false),
+    ("ssi_value_length", HSL, 1, 1, false),
+    ("ssi_min_file_chunk", HSL, 1, 1, false),
+    ("ssi_ignore_recycled_buffers", HSL, 1, 1, false),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! ssi_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub ssi: bool,

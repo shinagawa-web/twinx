@@ -2,6 +2,39 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const ACCESS_DIRECTIVES: &[Spec] = &[
+    ("set_real_ip_from", SSM, 1, 1, false),
+    ("allow", SSM, 1, 1, false),
+    ("deny", SSM, 1, 1, false),
+    ("limit_conn", SSM, 2, 2, false),
+    ("limit_conn_dry_run", SSM, 1, 1, false),
+    ("limit_conn_log_level", SSM, 1, 1, false),
+    ("set_real_ip_from", MSM, 1, 1, false),
+    ("auth_basic", HSL | LMT, 1, 1, false),
+    ("allow", HSL | LMT, 1, 1, false),
+    ("deny", HSL | LMT, 1, 1, false),
+    ("satisfy", HSL, 1, 1, false),
+    ("secure_link", HSL, 1, 1, false),
+    ("secure_link_md5", HSL, 1, 1, false),
+    ("secure_link_secret", HSL, 1, 1, false),
+    ("limit_req", HSL, 1, 3, false),
+    ("limit_req_log_level", HSL, 1, 1, false),
+    ("limit_req_status", HSL, 1, 1, false),
+    ("limit_req_dry_run", HSL, 1, 1, false),
+    ("limit_conn", HSL, 2, 2, false),
+    ("limit_conn_log_level", HSL, 1, 1, false),
+    ("limit_conn_status", HSL, 1, 1, false),
+    ("limit_conn_dry_run", HSL, 1, 1, false),
+    ("set_real_ip_from", HSL, 1, 1, false),
+    ("real_ip_header", HSL, 1, 1, false),
+    ("real_ip_recursive", HSL, 1, 1, false),
+    ("auth_basic_user_file", HSL | LMT, 1, 1, false),
+    ("auth_delay", HSL, 1, 1, false),
+    ("auth_request", HSL, 1, 1, false),
+    ("auth_request_set", HSL, 2, 2, false),
+];
+
 // The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub auth_basic: Option<Template>,

@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const FILTER_DIRECTIVES: &[Spec] = &[
+    ("add_before_body", HSL, 1, 1, false),
+    ("add_after_body", HSL, 1, 1, false),
+    ("addition_types", HSL, 1, usize::MAX, false),
+    ("sub_filter", HSL, 2, 2, false),
+    ("sub_filter_once", HSL, 1, 1, false),
+    ("sub_filter_last_modified", HSL, 1, 1, false),
+    ("sub_filter_types", HSL, 1, usize::MAX, false),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! filter_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub addition: [String; 2],

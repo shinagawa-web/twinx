@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const LOCATION_DIRECTIVES: &[Spec] = &[
+    ("index", HSL, 1, usize::MAX, false),
+    ("try_files", SRV | LOC, 2, usize::MAX, false),
+    ("root", HSL | LIF, 1, 1, false),
+    ("recursive_error_pages", HSL, 1, 1, false),
+    ("error_page", HSL | LIF, 2, usize::MAX, false),
+    ("internal", LOC, 0, 0, false),
+    ("alias", LOC, 1, 1, false),
+    ("default_type", HSL, 1, 1, false),
+    ("types", HSL, 0, 0, true),
+];
+
 // The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! location_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub root: PathBuf,

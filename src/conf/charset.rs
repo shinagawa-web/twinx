@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const CHARSET_DIRECTIVES: &[Spec] = &[
+    ("charset", HSL | LIF, 1, 1, false),
+    ("source_charset", HSL | LIF, 1, 1, false),
+    ("override_charset", HSL | LIF, 1, 1, false),
+    ("charset_types", HSL, 1, usize::MAX, false),
+    ("charset_map", HTTP, 2, 2, true),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! charset_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub charset: Option<Template>,

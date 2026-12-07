@@ -49,7 +49,7 @@ fn directives_given_twice() {
     // A quic listen is a socket of its own, so it is no duplicate of a TCP one on the same port.
     let conf = "http { server { listen 8080; listen 8080 quic; } }";
     assert!(crate::config::analysis(|| build_text(conf)).0.is_ok(), "{conf}");
-    assert!(REPEATED.iter().all(|r| DIRECTIVES.iter().any(|d| d.0 == *r)));
+    assert!(REPEATED.iter().all(|r| directives().any(|d| d.0 == *r)));
 }
 
 #[test]

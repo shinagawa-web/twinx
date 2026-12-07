@@ -2,6 +2,98 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const SSL_DIRECTIVES: &[Spec] = &[
+    ("ssl_session_cache", SSM, 1, 2, false),
+    ("ssl_reject_handshake", SSM, 1, 1, false),
+    ("ssl_stapling", SSM, 1, 1, false),
+    ("ssl_stapling_file", SSM, 1, 1, false),
+    ("ssl_stapling_responder", SSM, 1, 1, false),
+    ("ssl_stapling_verify", SSM, 1, 1, false),
+    ("ssl_certificate", SSM, 1, 1, false),
+    ("ssl_certificate_key", SSM, 1, 1, false),
+    ("ssl_password_file", SSM, 1, 1, false),
+    ("ssl_certificate_cache", SSM, 1, 3, false),
+    // no-op `ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1`: twinx has only TLS 1.2 and TLS
+    // 1.3. nginx's OpenSSL keeps the older protocols off at its default security level, so a TLS
+    // 1.0 client gets no answer from either.
+    ("ssl_protocols", SSM, 1, usize::MAX, false),
+    ("ssl_ciphers", SSM, 1, 1, false),
+    ("ssl_prefer_server_ciphers", SSM, 1, 1, false),
+    // no-op `ssl_conf_command Options KTLS`: only lets OpenSSL hand TLS to the kernel; twinx keeps
+    // TLS in its own process, and the answers are the same.
+    ("ssl_conf_command", SSM, 2, 2, false),
+    ("ssl_verify_client", SSM, 1, 1, false),
+    ("ssl_verify_depth", SSM, 1, 1, false),
+    ("ssl_client_certificate", SSM, 1, 1, false),
+    ("ssl_trusted_certificate", SSM, 1, 1, false),
+    ("ssl_crl", SSM, 1, 1, false),
+    ("ssl_ocsp", SSM, 1, 1, false),
+    ("ssl_ocsp_responder", SSM, 1, 1, false),
+    ("ssl_ocsp_cache", SSM, 1, 1, false),
+    ("ssl_session_tickets", SSM, 1, 1, false),
+    ("ssl_certificate_compression", SSM, 1, 1, false),
+    // no-op `ssl_dhparam`: nginx uses the DH parameters only for DHE suites, which rustls has not;
+    // with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx
+    // refuses: a missing or unreadable file, a file of no DH parameters, and parameters below the
+    // 2048 bits OpenSSL's default security level asks for. A server whose `ssl_ciphers` allows only
+    // DHE suites with TLS 1.3 off would be left with none, so twinx refuses it as not implemented;
+    // with TLS 1.3 on it offers the TLS 1.3 suites alone.
+    ("ssl_dhparam", SSM, 1, 1, false),
+    ("ssl_ecdh_curve", SSM, 1, 1, false),
+    ("ssl_session_ticket_key", SSM, 1, 1, false),
+    ("ssl_session_timeout", SSM, 1, 1, false),
+    ("ssl_certificate", MSM, 1, 1, false),
+    ("ssl_certificate_key", MSM, 1, 1, false),
+    ("ssl_verify_client", MSM, 1, 1, false),
+    ("ssl_client_certificate", MSM, 1, 1, false),
+    ("ssl_trusted_certificate", MSM, 1, 1, false),
+    ("ssl_password_file", MSM, 1, 1, false),
+    ("ssl_protocols", MSM, 1, usize::MAX, false),
+    ("ssl_ciphers", MSM, 1, 1, false),
+    ("ssl_prefer_server_ciphers", MSM, 1, 1, false),
+    ("ssl_session_tickets", MSM, 1, 1, false),
+    ("ssl_session_cache", MSM, 1, 2, false),
+    ("ssl_session_timeout", MSM, 1, 1, false),
+    ("ssl_conf_command", MSM, 2, 2, false),
+    ("ssl_certificate_compression", MSM, 1, 1, false),
+    ("ssl_crl", MSM, 1, 1, false),
+    ("ssl_dhparam", MSM, 1, 1, false),
+    ("ssl_ecdh_curve", MSM, 1, 1, false),
+    ("ssl_session_ticket_key", MSM, 1, 1, false),
+    ("ssl_verify_depth", MSM, 1, 1, false),
+    ("ssl_certificate", HTTP | SRV, 1, 1, false),
+    ("ssl_certificate_key", HTTP | SRV, 1, 1, false),
+    ("ssl_certificate_compression", HTTP | SRV, 1, 1, false),
+    ("ssl_ciphers", HTTP | SRV, 1, 1, false),
+    ("ssl_protocols", HTTP | SRV, 1, usize::MAX, false),
+    ("ssl_ecdh_curve", HTTP | SRV, 1, 1, false),
+    ("ssl_prefer_server_ciphers", HTTP | SRV, 1, 1, false),
+    ("ssl_reject_handshake", HTTP | SRV, 1, 1, false),
+    ("ssl_conf_command", HTTP | SRV, 2, 2, false),
+    ("ssl_session_cache", HTTP | SRV, 1, 2, false),
+    ("ssl_session_tickets", HTTP | SRV, 1, 1, false),
+    ("ssl_session_ticket_key", HTTP | SRV, 1, 1, false),
+    ("ssl_certificate_cache", HTTP | SRV, 1, 3, false),
+    ("ssl_session_timeout", HTTP | SRV, 1, 1, false),
+    ("ssl_password_file", HTTP | SRV, 1, 1, false),
+    ("ssl_verify_client", HTTP | SRV, 1, 1, false),
+    ("ssl_trusted_certificate", HTTP | SRV, 1, 1, false),
+    ("ssl_buffer_size", HTTP | SRV, 1, 1, false),
+    ("ssl_dhparam", HTTP | SRV, 1, 1, false),
+    ("ssl_early_data", HTTP | SRV, 1, 1, false),
+    ("ssl_client_certificate", HTTP | SRV, 1, 1, false),
+    ("ssl_crl", HTTP | SRV, 1, 1, false),
+    ("ssl_ocsp", HTTP | SRV, 1, 1, false),
+    ("ssl_stapling", HTTP | SRV, 1, 1, false),
+    ("ssl_stapling_file", HTTP | SRV, 1, 1, false),
+    ("ssl_stapling_responder", HTTP | SRV, 1, 1, false),
+    ("ssl_stapling_verify", HTTP | SRV, 1, 1, false),
+    ("ssl_ocsp_responder", HTTP | SRV, 1, 1, false),
+    ("ssl_ocsp_cache", HTTP | SRV, 1, 1, false),
+    ("ssl_verify_depth", HTTP | SRV, 1, 1, false),
+];
+
 // The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub ssl_certificate: Vec<PathBuf>,

@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const REWRITE_DIRECTIVES: &[Spec] = &[
+    ("return", SSRV, 1, 1, false),
+    ("set", SSRV, 2, 2, false),
+    ("rewrite_log", HSL | SIF | LIF, 1, 1, false),
+    ("return", SRV | LOC | SIF | LIF, 1, 2, false),
+    ("break", SRV | LOC | SIF | LIF, 0, 0, false),
+    ("set", SRV | LOC | SIF | LIF, 2, 2, false),
+    ("if", SRV | LOC, 1, usize::MAX, true),
+    ("rewrite", SRV | LOC | SIF | LIF, 2, 3, false),
+    ("uninitialized_variable_warn", HSL | SIF | LIF, 1, 1, false),
+];
+
 // The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! rewrite_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub rewrite_log: bool,

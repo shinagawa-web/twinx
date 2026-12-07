@@ -2,6 +2,116 @@
 
 use super::*;
 
+/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
+pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
+    ("resolver", SSM | SUPS, 1, usize::MAX, false),
+    ("resolver_timeout", SSM | SUPS, 1, 1, false),
+    ("tcp_nodelay", SSM, 1, 1, false),
+    ("resolver", MSM, 1, usize::MAX, false),
+    ("resolver_timeout", MSM, 1, 1, false),
+    ("keepalive_requests", UPS, 1, 1, false),
+    ("keepalive_time", UPS, 1, 1, false),
+    ("keepalive_timeout", UPS, 1, 1, false),
+    ("client_header_buffer_size", HTTP | SRV, 1, 1, false),
+    ("large_client_header_buffers", HTTP | SRV, 2, 2, false),
+    // no-op `connection_pool_size`: only sizes a connection's memory pool; the response is the
+    // same.
+    ("connection_pool_size", HTTP | SRV, 1, 1, false),
+    ("max_headers", HTTP | SRV, 1, 1, false),
+    ("ignore_invalid_headers", HTTP | SRV, 1, 1, false),
+    ("underscores_in_headers", HTTP | SRV, 1, 1, false),
+    ("merge_slashes", HTTP | SRV, 1, 1, false),
+    ("client_body_buffer_size", HSL, 1, 1, false),
+    ("client_body_in_file_only", HSL, 1, 1, false),
+    // no-op `client_body_in_single_buffer`: only decides how nginx holds a request body in memory;
+    // `$request_body` and the answers are the same.
+    ("client_body_in_single_buffer", HSL, 1, 1, false),
+    ("client_max_body_size", HSL, 1, 1, false),
+    ("add_header", HSL | LIF, 2, 3, false),
+    ("add_trailer", HSL | LIF, 2, 3, false),
+    ("add_header_inherit", HSL | LIF, 1, 1, false),
+    ("add_trailer_inherit", HSL | LIF, 1, 1, false),
+    ("chunked_transfer_encoding", HSL, 1, 1, false),
+    ("keepalive_requests", HSL, 1, 1, false),
+    ("keepalive_timeout", HSL, 1, 2, false),
+    ("lingering_close", HSL, 1, 1, false),
+    ("lingering_time", HSL, 1, 1, false),
+    ("lingering_timeout", HSL, 1, 1, false),
+    ("keepalive_min_timeout", HSL, 1, 1, false),
+    ("msie_padding", HSL, 1, 1, false),
+    ("keepalive_time", HSL, 1, 1, false),
+    ("keepalive_disable", HSL, 1, usize::MAX, false),
+    ("early_hints", HSL, 1, usize::MAX, false),
+    ("expires", HSL | LIF, 1, 2, false),
+    ("post_action", HSL | LIF, 1, 1, false),
+    ("absolute_redirect", HSL, 1, 1, false),
+    ("server_tokens", HSL, 1, 1, false),
+    ("server_name_in_redirect", HSL, 1, 1, false),
+    ("port_in_redirect", HSL, 1, 1, false),
+    ("disable_symlinks", HSL, 1, 2, false),
+    ("send_timeout", HSL, 1, 1, false),
+    ("max_ranges", HSL, 1, 1, false),
+    ("resolver", HSL | UPS, 1, usize::MAX, false),
+    ("resolver_timeout", HSL | UPS, 1, 1, false),
+    ("sendfile", HSL | LIF, 1, 1, false),
+    ("sendfile_max_chunk", HSL, 1, 1, false),
+    ("tcp_nopush", HSL, 1, 1, false),
+    ("postpone_output", HSL, 1, 1, false),
+    ("tcp_nodelay", HSL, 1, 1, false),
+    ("etag", HSL, 1, 1, false),
+    ("reset_timedout_connection", HSL, 1, 1, false),
+    // validated `aio`: only makes nginx read files asynchronously or in a thread pool; no answer
+    // changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a
+    // pool that `thread_pool` defines or `default`, or a pool name with variables
+    // (`threads=$pool`), whose variables are checked and whose pool nginx looks up at run time.
+    ("aio", HSL, 1, 1, false),
+    // validated `aio_write`: only makes nginx write temporary files in a thread pool; no answer
+    // changes. twinx checks the value as nginx does.
+    ("aio_write", HSL, 1, 1, false),
+    ("directio", HSL, 1, 1, false),
+    ("directio_alignment", HSL, 1, 1, false),
+    // validated `read_ahead`: on Linux nginx only passes it to posix_fadvise(), which nothing
+    // outside the kernel sees; no answer changes. twinx checks the size as nginx does.
+    ("read_ahead", HSL, 1, 1, false),
+    ("open_file_cache_events", HSL, 1, 1, false),
+    ("send_lowat", HSL, 1, 1, false),
+    ("request_pool_size", HTTP | SRV, 1, 1, false),
+    ("limit_rate", HSL | LIF, 1, 1, false),
+    ("limit_rate_after", HSL | LIF, 1, 1, false),
+    ("if_modified_since", HSL, 1, 1, false),
+    ("autoindex", HSL, 1, 1, false),
+    ("stub_status", SRV | LOC, 0, 1, false),
+    ("empty_gif", LOC, 0, 0, false),
+    ("random_index", LOC, 1, 1, false),
+    ("slice", HSL, 1, 1, false),
+    ("valid_referers", SRV | LOC, 1, usize::MAX, false),
+    ("userid", HSL, 1, 1, false),
+    ("userid_service", HSL, 1, 1, false),
+    ("userid_name", HSL, 1, 1, false),
+    ("userid_domain", HSL, 1, 1, false),
+    ("userid_path", HSL, 1, 1, false),
+    ("userid_expires", HSL, 1, 1, false),
+    ("userid_flags", HSL, 1, 3, false),
+    ("userid_p3p", HSL, 1, 1, false),
+    ("userid_mark", HSL, 1, 1, false),
+    ("referer_hash_max_size", SRV | LOC, 1, 1, false),
+    ("referer_hash_bucket_size", SRV | LOC, 1, 1, false),
+    ("msie_refresh", HSL, 1, 1, false),
+    ("subrequest_output_buffer_size", HSL, 1, 1, false),
+    ("autoindex_format", HSL, 1, 1, false),
+    ("autoindex_exact_size", HSL, 1, 1, false),
+    ("autoindex_localtime", HSL, 1, 1, false),
+    ("modern_browser", HSL, 1, 2, false),
+    ("ancient_browser", HSL, 1, usize::MAX, false),
+    ("modern_browser_value", HSL, 1, 1, false),
+    ("ancient_browser_value", HSL, 1, 1, false),
+    // no-op `output_buffers`: only sets the buffers nginx reads a file from disk with; twinx reads
+    // in its own pieces, and the response is the same.
+    ("output_buffers", HSL, 2, 2, false),
+    ("client_header_timeout", HTTP | SRV, 1, 1, false),
+    ("client_body_timeout", HSL, 1, 1, false),
+];
+
 // The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub add_header: Vec<(String, Template, bool, Written)>,
