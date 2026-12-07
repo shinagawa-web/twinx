@@ -165,10 +165,9 @@ def markdown(verdict):
         return "\n".join(lines) + "\n"
     lines += [
         *pr_extra_lines(verdict),
-        f"- nginx-tests files passing with this pull request: "
-        f"{verdict['files_passing_after']} of {verdict['files']} "
-        f"({verdict['subtests_passing_after']} of {verdict['subtests']} subtests)",
-        f"- Judged: {len(verdict['judged'])} files; pending (recorded, not judged): {len(verdict['pending'])}",
+        f"- {verdict['judged_passing']} of {len(verdict['judged'])} judged files pass",
+        "- Pending (recorded, not judged): "
+        + (", ".join(capped((f"`{f}`" for f in verdict["pending"]), MAX_FILES)) or "none"),
     ]
     if verdict.get("build_failed"):
         lines.append("- Failing: not listed, since twinx did not build")
@@ -179,31 +178,8 @@ def markdown(verdict):
         lines.append("- Files that did not run on nginx, so nothing of them is compared: "
                      + "; ".join(capped((f"`{n}` ({why})" for n, why in verdict["did_not_run"].items()),
                                         MAX_FILES)))
-    if verdict.get("states"):
-        lines += ["", *count_table(verdict)]
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
-
-
-COLUMNS = ("Files passing", "Subtests passing", "Skipped on nginx", "Files skipped whole",
-           "nginx fails", "Skipped on twinx")
-
-
-def count_row(label, c):
-    return (f"| {label} | {c['files_passing']} of {c['files']} | {c['subtests_passing']} of {c['subtests']} "
-            f"| {c['skipped_on_nginx']} | {c['files_skipped_whole']} | {c['nginx_fails']} | {c['skipped_on_twinx']} |")
-
-
-def count_table(verdict):
-    lines = ["| State | " + " | ".join(COLUMNS) + " |", "|---" * (len(COLUMNS) + 1) + "|"]
-    for row in verdict["states"]:
-        lines.append(count_row(row["state"], row))
-    lines.append(count_row("Total", verdict["total"]))
-    lines += ["", "Only subtests nginx passes are compared. Not compared: subtests nginx skips; "
-              "files nginx skips whole, whose subtests are not counted; subtests nginx fails "
-              "(not ok, TODO included); and of those, the ones twinx skips. "
-              "A subtest nginx passes and twinx skips fails like any other."]
-    return lines
 
 
 def main():
@@ -296,6 +272,7 @@ def main():
         "base": args.base,
         "head": args.head,
         "judged": sorted(judged),
+        "judged_passing": sum(1 for n in judged if n in reference and n not in not_run and n not in lost_completed),
         "pending": sorted(pending),
         "passed": not problems,
         "problems": problems,
