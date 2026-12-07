@@ -41,8 +41,13 @@ RUN perl /tmp/order.pl && rm /tmp/order.pl
 # check, written in its style and checked against nginx 1.30.6.
 COPY extra/*.t /nginx-tests/
 
+# nginx's dynamic modules in /usr/lib/nginx/modules stay, as the release image
+# has them: the tests that load them (twinx_geoip.t, twinx_variable_names.t,
+# twinx_directives.t) find the same files in both images, so twinx can check a
+# load_module file as nginx does, a missing one included (#1018, #1044).
+# Without the nginx binary they cannot serve anything.
 FROM nginx AS twinx
-RUN rm -rf /usr/sbin/nginx /usr/sbin/nginx-debug /usr/lib/nginx /etc/nginx /docker-entrypoint.sh /docker-entrypoint.d
+RUN rm -rf /usr/sbin/nginx /usr/sbin/nginx-debug /etc/nginx /docker-entrypoint.sh /docker-entrypoint.d
 COPY rename.pl /tmp/rename.pl
 RUN perl /tmp/rename.pl && rm /tmp/rename.pl
 ENTRYPOINT []
