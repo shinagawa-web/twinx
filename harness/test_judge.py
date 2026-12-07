@@ -8,6 +8,7 @@ access_log_variables.t is a file of stage 1, map.t of a later stage.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -590,9 +591,9 @@ class Shards(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_tests.parse_shard(bad)
 
-    def part(self, shard, files):
+    def part(self, shard, files, split=("a.t", "b.t")):
         return {"summary": {"target": "twinx", "image": "i", "stage": 8, "shard": shard,
-                            "seconds": 10, "finished_at": "t"},
+                            "seconds": 10, "finished_at": "t", "split": list(split)},
                 "files": {f: {"file": f, "tests": {"1 - x": "ok"}} for f in files}}
 
     def test_merge_puts_parts_together(self):
@@ -610,6 +611,21 @@ class Shards(unittest.TestCase):
                       []):
             with self.assertRaises(ValueError):
                 run_tests.merge_shards(parts)
+
+    def test_merge_fails_unless_the_parts_cover_exactly_the_split(self):
+        for parts, says in (
+                ([self.part("1/2", ["a.t"]), self.part("2/2", [])], "missing ['b.t']"),
+                ([self.part("1/2", ["a.t"]), self.part("2/2", ["b.t", "c.t"])], "not split ['c.t']"),
+                ([self.part("1/2", ["a.t"]), self.part("2/2", ["b.t"], split=("a.t", "b.t", "c.t"))],
+                 "different lists"),
+                ([self.part("1/2", ["a.t"], split=()), self.part("2/2", ["b.t"], split=())], "not split"),
+        ):
+            with self.assertRaisesRegex(ValueError, re.escape(says)):
+                run_tests.merge_shards(parts)
+        part = self.part("1/1", ["a.t"])
+        del part["summary"]["split"]
+        with self.assertRaisesRegex(ValueError, "which files"):
+            run_tests.merge_shards([part])
 
 
 if __name__ == "__main__":

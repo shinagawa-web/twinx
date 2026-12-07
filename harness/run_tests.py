@@ -345,8 +345,9 @@ def shard_files(files, count, seconds):
 def merge_shards(parts):
     """The results of the N runs of --shard I/N (from --out), as one run's results.
 
-    Fails (ValueError) unless the parts are shards 1 to N of the same N, each once, and
-    no file is in two of them: a missing part would otherwise read as files not run.
+    Fails (ValueError) unless the parts are shards 1 to N of the same N, each once, no file
+    is in two of them, every part split the same files (its summary's "split") and the parts
+    together hold exactly those files: a missing part or file would otherwise read as not run.
     """
     shards = {}
     for part in parts:
@@ -362,6 +363,15 @@ def merge_shards(parts):
             if name in files:
                 raise ValueError(f"{name} in two shards")
             files[name] = result
+    splits = {json.dumps(s["part"]["summary"].get("split")) for s in shards.values()}
+    if len(splits) != 1:
+        raise ValueError("the shards split different lists of files; re-run the judge")
+    split = shards[1]["part"]["summary"].get("split")
+    if not isinstance(split, list):
+        raise ValueError("a shard does not say which files were split")
+    if set(files) != set(split):
+        missing, extra = sorted(set(split) - set(files)), sorted(set(files) - set(split))
+        raise ValueError(f"the shards do not cover the files split: missing {missing}, not split {extra}")
     first = shards[1]["part"]["summary"]
     summary = {key: first.get(key) for key in ("target", "image", "stage")}
     summary.update({
@@ -492,7 +502,9 @@ def main():
     if unknown:
         print(f"harness: not in stages 1-{stage}: {unknown}", file=sys.stderr)
         return 2
+    split = None
     if shard:
+        split = sorted(files)
         files = shard_files(files, shard[1], read_seconds(args.durations))[shard[0] - 1]
 
     binary = None
@@ -536,6 +548,8 @@ def main():
     }
     if shard:
         summary["shard"] = f"{shard[0]}/{shard[1]}"
+        # Every file split over the shards, so merge_shards can check the parts cover exactly them.
+        summary["split"] = split
     out = {"summary": summary, "files": {r["file"]: r for r in results}}
     if args.over:
         out = merge_results(json.loads(Path(args.over).read_text()), out, [p.name for p in extra_files()])

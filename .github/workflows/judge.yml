@@ -21,10 +21,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # main's commit, read once, so that every job judges against the same one: with
+  # auto-merge, main often moves between the starts of the jobs below. A re-run of the
+  # failed jobs keeps this job's output, so the parts it re-makes match the others.
+  main:
+    name: main's commit
+    # Pull requests from forks are not judged, so they can never be merged.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.main.outputs.sha }}
+    steps:
+      - name: Read main's commit
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api "repos/${{ github.repository }}/commits/main" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "judge: no commit for main ($sha)" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   # nginx-tests on the pull request's twinx, a quarter of the files on each runner.
   shard:
     name: nginx-tests ${{ matrix.shard }}/4
-    # Pull requests from forks are not judged, so they can never be merged.
+    needs: main
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -42,7 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.main.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -178,11 +201,19 @@ jobs:
           VERDICT_STEP: 'true'
         run: '"$RUNNER_TEMP/harness/judge.sh" pr'
 
+      # Also when the step above failed: a pull request that does not merge leaves its
+      # comment.md and verdict.json here, and the judge job comments them.
+      # No run_attempt in the name: a re-run of the failed jobs replaces only their parts
+      # (overwrite) and the judge job reads the parts the other jobs left.
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: judge-part-shard-${{ matrix.shard }}-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          name: judge-part-shard-${{ matrix.shard }}-${{ github.event.pull_request.number }}
+          overwrite: true
           path: |
             ${{ runner.temp }}/judge/out/base
+            ${{ runner.temp }}/judge/out/comment.md
+            ${{ runner.temp }}/judge/out/verdict.json
             ${{ runner.temp }}/judge/out/pr-status
             ${{ runner.temp }}/judge/out/results.json
             ${{ runner.temp }}/judge/out/reference.json
@@ -193,6 +224,7 @@ jobs:
   # cargo test of the merged tree, on a runner of its own, beside the shards.
   unit:
     name: unit tests
+    needs: main
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -206,7 +238,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.main.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -246,11 +278,16 @@ jobs:
           DEPS: ${{ steps.deps-cache.outputs.cache-hit == 'true' && format('{0}/deps', runner.temp) || '' }}
         run: '"$RUNNER_TEMP/harness/judge.sh" unit'
 
+      # Also when the step above failed (see the shard job's upload).
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: judge-part-unit-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          name: judge-part-unit-${{ github.event.pull_request.number }}
+          overwrite: true
           path: |
             ${{ runner.temp }}/judge/out/base
+            ${{ runner.temp }}/judge/out/comment.md
+            ${{ runner.temp }}/judge/out/verdict.json
             ${{ runner.temp }}/judge/out/unit-status
           if-no-files-found: ignore
 
@@ -259,7 +296,7 @@ jobs:
   # succeeded and the verdict passes. Only main's harness runs here, on the results files.
   judge:
     name: judge
-    needs: [shard, unit]
+    needs: [main, shard, unit]
     if: always() && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -273,15 +310,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: judge-part-*-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          pattern: judge-part-*-${{ github.event.pull_request.number }}
           path: ${{ runner.temp }}/parts-download
         continue-on-error: true
 
-      # Every job must have succeeded and judged against the same main; main may move
-      # between their checkouts.
+      # Every job must have succeeded and judged against main's commit the main job read.
+      # A pull request that does not merge fails a job, which left the comment saying so.
       - name: Require every shard and the unit tests
         id: base
         env:
+          MAIN_SHA: ${{ needs.main.outputs.sha }}
           SHARD_RESULT: ${{ needs.shard.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
         run: |
@@ -293,21 +331,30 @@ jobs:
           [ "$SHARD_RESULT" = success ] || problem="the nginx-tests shards did not finish ($SHARD_RESULT)"
           [ "$UNIT_RESULT" = success ] || problem="${problem:+$problem; }the unit-test job did not finish ($UNIT_RESULT)"
           for i in 1 2 3 4; do
-            d="$RUNNER_TEMP/parts-download/judge-part-shard-$i-$PR_NUMBER-$GITHUB_RUN_ATTEMPT"
+            d="$RUNNER_TEMP/parts-download/judge-part-shard-$i-$PR_NUMBER"
             [ -d "$d" ] && cp -r "$d" "$PARTS/shard-$i" || problem="${problem:+$problem; }no results from shard $i"
           done
-          d="$RUNNER_TEMP/parts-download/judge-part-unit-$PR_NUMBER-$GITHUB_RUN_ATTEMPT"
+          d="$RUNNER_TEMP/parts-download/judge-part-unit-$PR_NUMBER"
           [ -d "$d" ] && cp -r "$d" "$PARTS/unit" || problem="${problem:+$problem; }no status from the unit tests"
           bases=$(cat "$PARTS"/*/base 2>/dev/null | sort -u)
-          if [ -z "$problem" ] && ! [[ "$bases" =~ ^[0-9a-f]{40}$ ]]; then
-            problem="the jobs judged against different commits of main; re-run the judge"
+          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || problem="${problem:+$problem; }no commit of main from the main job"
+          if [ -z "$problem" ] && [ "$bases" != "$MAIN_SHA" ]; then
+            problem="the jobs judged against commits of main other than $MAIN_SHA; re-run the judge"
           fi
+          # judge.sh's fail_merge: the part's own comment, as a single job would have left it.
+          for v in "$PARTS"/*/verdict.json; do
+            [ -f "$v" ] && grep -q 'does not merge cleanly' "$v" && [ -f "${v%/*}/comment.md" ] || continue
+            cp "${v%/*}/comment.md" "$JUDGE_DIR/out/comment.md"
+            cp "$v" "$JUDGE_DIR/out/verdict.json"
+            echo "judge: the pull request does not merge cleanly into main" >&2
+            exit 1
+          done
           if [ -n "$problem" ]; then
             printf '## judge: fail\n\nThe judge did not finish: %s. See the workflow run.\n' "$problem" > "$JUDGE_DIR/out/comment.md"
             echo "judge: $problem" >&2
             exit 1
           fi
-          echo "sha=$bases" >> "$GITHUB_OUTPUT"
+          echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
         shell: bash
 
       # main's harness at the commit every job judged against.
@@ -317,8 +364,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The commit must be main's, now or before, and the pull request's head must be here
+      # for judge.py's diff of the files it changes (changed_files).
       - name: Keep main's harness
-        run: cp -r harness "$RUNNER_TEMP/harness"
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          git merge-base --is-ancestor "$BASE" origin/main ||
+            { echo "judge: $BASE is not a commit of main" >&2; exit 1; }
+          git fetch -q origin "pull/$PR_NUMBER/head"
+          git cat-file -e "$PR_HEAD^{commit}" ||
+            { echo "judge: no commit $PR_HEAD of the pull request" >&2; exit 1; }
+          cp -r harness "$RUNNER_TEMP/harness"
 
       # Every subtest nginx passes in the files of the completed stages must pass.
       - name: Judge the pull request
