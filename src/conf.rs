@@ -1877,11 +1877,11 @@ const NOT_BUILT: &[&str] = &[
 /// ngx_load_module does: it must come before the blocks that use modules, the file, under the
 /// prefix, must be one dlopen() can open, and a module is loaded once. twinx has the modules it
 /// carries built in and loads nothing, so an accepted `load_module` has no effect: a directive
-/// of a module twinx lacks is still refused where it is used. Of dlopen()'s checks, those of
-/// a file that is there are made, with glibc's text: whether it can be read and starts as an
-/// ELF file; whether it is an nginx module would take loading it. A file that is not there is
-/// let be, where nginx fails: a host that runs twinx in nginx's place need not have nginx's
-/// modules installed, as the judge's twinx image has not (#1018).
+/// of a module twinx lacks is still refused where it is used. Of dlopen()'s checks, those that
+/// take no loading are made, with glibc's text: whether the file is there, can be read and
+/// starts as an ELF file; whether it is an nginx module would take loading it. A file that is
+/// not there fails as in nginx, so a host that runs twinx in nginx's place needs the modules
+/// its configuration names installed, as the judge's twinx image keeps them (#1018).
 fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(), String> {
     let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let name = file(&d.args[0]);
@@ -1890,11 +1890,7 @@ fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(),
     }
     let full = prefix.join(&d.args[0]);
     let text = |e: std::io::Error| e.to_string().split(" (os error").next().unwrap_or_default().to_string();
-    let opened = match std::fs::File::open(&full) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        opened => Some(opened),
-    };
-    let header = opened.map_or(Ok(()), |o| o.map_err(|e| format!("cannot open shared object file: {}", text(e))).and_then(|f| {
+    let header = std::fs::File::open(&full).map_err(|e| format!("cannot open shared object file: {}", text(e))).and_then(|f| {
         let mut head = Vec::with_capacity(64);
         std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut head).map_err(|e| format!("cannot read file data: {}", text(e)))?;
         match head.len() {
@@ -1902,7 +1898,7 @@ fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(),
             _ if !head.starts_with(b"\x7fELF") => Err("invalid ELF header".to_string()),
             _ => Ok(()),
         }
-    }));
+    });
     if let Err(e) = header {
         let full = full.display();
         return Err(format!("dlopen() \"{full}\" failed ({full}: {e}) in {}", d.at));
@@ -7689,8 +7685,7 @@ mod tests {
         let server = "events { }\nhttp { server { listen 127.0.0.1:8080; } }";
         let absolute = dir.join("modules/ngx_stream_geoip_module.so").display().to_string();
         // A module twinx lacks is accepted too: loading it has no effect, its directives are still refused.
-        // A file that is not there too, as a host running twinx in nginx's place may lack nginx's modules.
-        for path in ["load_module/modules/ngx_http_geoip_module.so", &absolute, "load_module/modules/ngx_http_image_filter_module.so", "load_module/missing.so"] {
+        for path in ["load_module/modules/ngx_http_geoip_module.so", &absolute, "load_module/modules/ngx_http_image_filter_module.so"] {
             assert!(build_text(&format!("load_module {path};\n{server}")).is_ok(), "{path}");
             let (built, notes) = analyzed(&format!("load_module {path};\n{server}"));
             assert!(built.is_ok(), "{path}: {built:?}");
@@ -7704,6 +7699,8 @@ mod tests {
             format!("dlopen() \"{full}\" failed ({full}: {why}) in t.conf:1")
         };
         let refused = [
+            // A file that is not there fails as in nginx, with glibc's dlerror() text.
+            ("load_module load_module/missing.so;\nevents { }".to_string(), failed("load_module/missing.so", "cannot open shared object file: No such file or directory")),
             ("load_module load_module/modules;\nevents { }".to_string(), failed("load_module/modules", "cannot read file data: Is a directory")),
             ("load_module load_module/short.so;\nevents { }".to_string(), failed("load_module/short.so", "file too short")),
             ("load_module load_module/text.so;\nevents { }".to_string(), failed("load_module/text.so", "invalid ELF header")),
