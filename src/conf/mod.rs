@@ -18,15 +18,17 @@ use stream::{check_stream_variables, named_captures, stream_peer, stream_reads, 
 mod backends;
 use backends::fastcgi_traps;
 mod cache;
-use cache::{cache_path, temp_levels};
+use cache::cache_path;
 mod listen;
 use listen::{listen, listen_addr, listen_name, listen_ports, so_keepalive};
 mod log;
 use log::{log_buffer, log_cache, log_escape, log_level, log_parameters, syslog};
 mod proxy;
-use proxy::{cookie_flags, cookie_rewrite, proxy_pass_slashes};
+use proxy::proxy_pass_slashes;
 mod ssl;
-use ssl::{cert_cache, certified, conf_command_file, conf_commands, ocsp_cache, protocols, protocols_at, server_conf_commands, ssl_to, verify_client};
+use ssl::{cert_cache, certified, conf_command_file, conf_commands, ocsp_cache, protocols, protocols_at, server_conf_commands, verify_client};
+#[cfg(test)]
+use ssl::ssl_to;
 mod upstream;
 use upstream::{http_peer, upstream_keepalive};
 #[cfg(test)]
