@@ -1,5 +1,7 @@
 #!/usr/bin/perl
 
+# twinx-stage: 10
+
 # An extra test for twinx, not part of nginx-tests: HTTP/1 client_header_timeout
 # and client_body_timeout (#1059). nginx-tests has no test that lets either of
 # them run out.

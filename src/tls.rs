@@ -627,6 +627,10 @@ impl Staple {
     }
 }
 
+/// The smallest "ssl_buffer_size" twinx can carry out: rustls makes no record smaller than 32
+/// bytes with its 5-byte header.
+pub const MIN_BUFFER: u64 = 27;
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub verify: bool,
@@ -903,10 +907,23 @@ impl ServerTls {
         self
     }
 
+    /// "ssl_buffer_size": nginx gathers at most this many bytes before each SSL_write, so no TLS
+    /// record carries more plaintext. rustls counts the 5-byte record header in its fragment size;
+    /// a size of a full record or more (16k, the default) changes nothing.
+    pub fn with_buffer(mut self, size: Option<u64>) -> ServerTls {
+        let Some(size) = size.filter(|s| *s < 16384) else { return self };
+        let mut config = (*self.config).clone();
+        config.max_fragment_size = Some(size.max(MIN_BUFFER) as usize + 5);
+        self.config = Arc::new(config);
+        self
+    }
+
     pub fn quic(&self, alpn: Vec<Vec<u8>>) -> Option<ServerConfig> {
         if self.named.is_some() { return None }
         let mut config = (*self.config).clone();
         config.alpn_protocols = alpn;
+        // QUIC packets are not TLS records: nginx's ssl_buffer_size does not size them.
+        config.max_fragment_size = None;
         if config.max_early_data_size > 0 {
             config.max_early_data_size = u32::MAX;
         }
