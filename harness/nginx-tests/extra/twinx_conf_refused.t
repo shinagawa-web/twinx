@@ -340,6 +340,25 @@ my @texts = (
 	'variable name too long for variables_hash_bucket_size'
 		=> 'server { set $' . ('v' x 47) . ' 1; }',
 	'emerg could not build variables_hash, you should increase variables_hash_bucket_size: 64',
+	'stream variable name too long for variables_hash_bucket_size'
+		=> '{ events { } stream { map $remote_addr $' . ('v' x 47) . ' { default 1; } } }',
+	'emerg could not build variables_hash, you should increase variables_hash_bucket_size: 64',
+	'stream variables_hash_max_size 0'
+		=> '{ events { } stream { variables_hash_max_size 0; } }',
+	'emerg could not build variables_hash, you should increase variables_hash_max_size: 0',
+	'stream variables_hash_bucket_size too large'
+		=> '{ events { } stream { variables_hash_bucket_size 65536; } }',
+	'emerg could not build variables_hash, too large variables_hash_bucket_size: 65536',
+	'stream map key too long for map_hash_bucket_size'
+		=> '{ events { } stream { map $remote_addr $m { ' . ('k' x 47) . ' 1; } } }',
+	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
+	'stream map_hash_max_size 0'
+		=> '{ events { } stream { map_hash_max_size 0; map $remote_addr $m { a 1; } } }',
+	'emerg could not build map_hash, you should increase map_hash_max_size: 0',
+	'stream map keys that fit no map_hash_max_size'
+		=> '{ events { } stream { map_hash_max_size 1;'
+		. ' map $remote_addr $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; } } }',
+	'warn could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size',
 );
 
 # one test for each case above, and four for what nginx does not refuse

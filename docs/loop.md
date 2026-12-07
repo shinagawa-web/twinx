@@ -36,6 +36,7 @@ Every change reaches main through a pull request that the `judge` check passes. 
 - Wait, for up to 20 minutes, until it is merged.
 - When the judge fails, it comments the reasons on the pull request (as `github-actions[bot]`; see above). Fix them and push to the same branch; the judge runs again. Never close the pull request.
 - When the branch conflicts with main, rebase it as above and keep waiting; not when it is only behind.
+- Do not regenerate `docs/directives.md` (`scripts/directives-doc.py`) in the pull request, even when it changes directives in `src/`; it is regenerated apart from feature pull requests (#1092).
 
 ## Blocked
 
