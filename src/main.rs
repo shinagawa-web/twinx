@@ -340,21 +340,22 @@ fn daemon() -> Result<(), String> {
 fn spawn(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<Vec<pid_t>, String> {
     log(&config.notice_logs, "notice", "start worker processes");
     let mut started = Vec::new();
-    for _ in 0..config.workers {
-        let w = start(config, listeners, set).inspect_err(|_| stop(config, &started, SIGTERM))?;
+    for slot in 0..config.workers {
+        let w = start(config, listeners, set, slot).inspect_err(|_| stop(config, &started, SIGTERM))?;
         started.push(w);
     }
     Ok(started)
 }
 
-fn start(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<pid_t, String> {
+/// Starts the worker of `slot`, which is its number among the workers, as ngx_worker in nginx.
+fn start(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, slot: usize) -> Result<pid_t, String> {
     let mut gate = [-1; 2];
     // SAFETY: pipe() only writes the two descriptors it is given a place for.
     if unsafe { libc::pipe(gate.as_mut_ptr()) } == -1 { gate = [-1; 2] }
     // SAFETY: the master has no other threads, so the child starts in a consistent state.
     let child = unsafe { libc::fork() };
     if child == 0 { wait_for_master(gate) }
-    let w = forked(child, config, listeners, set);
+    let w = forked(child, config, listeners, set, slot);
     if let Ok(w) = &w { log(&config.notice_logs, "notice", &format!("start worker process {w}")) }
     // SAFETY: both descriptors are this process's own and are not used again.
     gate.iter().filter(|&&fd| fd >= 0).for_each(|&fd| unsafe { libc::close(fd); });
@@ -390,7 +391,7 @@ fn reap(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set
             workers.remove(slot);
             continue
         }
-        match start(config, listeners, set) {
+        match start(config, listeners, set, slot) {
             Ok(w) => workers[slot] = w,
             Err(e) => { alert(config, &e); alert(config, "could not respawn worker process"); workers.remove(slot); }
         }
@@ -452,12 +453,12 @@ fn exited(config: &conf::Config, name: &str, pid: pid_t, status: c_int) {
 
 /// Not inlined, so that each process counts what it runs here in its own coverage profile.
 #[inline(never)]
-fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> Result<pid_t, String> {
-    if child == 0 { worker(config, listeners, set) }
+fn forked(child: pid_t, config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, slot: usize) -> Result<pid_t, String> {
+    if child == 0 { worker(config, listeners, set, slot) }
     (child > 0).then_some(child).ok_or_else(|| format!("fork() failed ({})", std::io::Error::last_os_error()))
 }
 
-fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) -> ! {
+fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, slot: usize) -> ! {
     set_environment(config);
     let limit = config.rlimit_nofile.map(|n| libc::rlimit { rlim_cur: n, rlim_max: n });
     // SAFETY: setrlimit() only reads the structure it is given.
@@ -477,7 +478,8 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         alert(config, &format!("chdir(\"{}\") failed ({}: {reason})", dir.display(), e.raw_os_error().unwrap_or(0)));
         std::process::exit(2)
     }
-    serve(config, listeners, set);
+    let listeners = http::own(listeners, slot).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
+    serve(config, &listeners, set);
     std::process::exit(0)
 }
 

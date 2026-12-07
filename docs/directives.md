@@ -122,7 +122,6 @@ twinx accepts these options and does nothing with them, because what they change
 - `connection_pool_size`: only sizes a connection's memory pool; the response is the same.
 - `server_names_hash_bucket_size` / `server_names_hash_max_size`: only size the hash nginx finds a server name in; servers are found by the same names. nginx refuses to start when the names do not fit (two or more servers on one address, a name longer than the bucket), and twinx refuses them as nginx does.
 - `types_hash_max_size` / `proxy_headers_hash_bucket_size` / `proxy_headers_hash_max_size` / `variables_hash_bucket_size` / `variables_hash_max_size` / `map_hash_bucket_size`: only size the hashes nginx finds MIME types, hidden proxy headers, variables and map keys in; the same are found. A maximum size too small only makes nginx warn. nginx refuses to start with a size of 0 or a map key longer than the bucket, and twinx refuses them as nginx does, for the sizes set in the http block.
-- `listen ... reuseport`: only spreads connections over the workers, each with a socket of its own; twinx's workers share one socket, and the answers are the same.
 - `listen ... deferred`: only sets `TCP_DEFER_ACCEPT`, so the connection is accepted once the request arrives; the answers are the same.
 - `listen ... so_keepalive=`: only sets TCP keepalive probes on idle connections; the answers are the same. twinx checks the value as nginx does.
 - `listen ... rcvbuf=` / `sndbuf=`: only size the socket's kernel buffers; the answers are the same. twinx checks the values as nginx does.

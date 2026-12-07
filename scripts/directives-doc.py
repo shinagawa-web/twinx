@@ -71,9 +71,6 @@ NOOPS = [
      " same are found. A maximum size too small only makes nginx warn. nginx refuses to start with a size"
      " of 0 or a map key longer than the bucket, and twinx refuses them as nginx does, for the sizes set"
      " in the http block."),
-    ("listen ... reuseport",
-     "only spreads connections over the workers, each with a socket of its own; twinx's workers share"
-     " one socket, and the answers are the same."),
     ("listen ... deferred",
      "only sets `TCP_DEFER_ACCEPT`, so the connection is accepted once the request arrives; the answers"
      " are the same."),

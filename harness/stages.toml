@@ -375,6 +375,8 @@ files = [
   "stream_udp_wildcard.t",
   # answers whose upstream connection fails after the head (#1036)
   "twinx_upstream_cut_off.t",
+  # listen reuseport: a socket for each worker (#1017)
+  "twinx_listen_reuseport.t",
 ]
 
 # The nginx-tests files no stage lists (#1018): nginx skips each of them whole
