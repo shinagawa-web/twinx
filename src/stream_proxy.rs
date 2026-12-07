@@ -262,7 +262,6 @@ impl Group {
 
     pub fn share(&mut self) -> Result<(), String> {
         let p = crate::shm::zeroed(self.peers.len() * size_of::<AtomicU64>())?;
-        // SAFETY: a new zero filled mapping, aligned to a page and large enough for one counter per peer, kept for the life of the process.
         self.conns = Conns::Shared(unsafe { std::slice::from_raw_parts(p.cast::<AtomicU64>(), self.peers.len()) });
         Ok(())
     }
@@ -535,7 +534,6 @@ impl Default for Server {
     }
 }
 
-/// The pieces of a value with variables, or the name of the first variable twinx does not provide.
 pub fn template_with(value: &str, maps: &[String]) -> Result<Vec<Piece>, String> {
     let (mut pieces, mut rest) = (Vec::new(), value);
     while let Some(i) = rest.find('$') {
@@ -697,7 +695,6 @@ impl Session<'_> {
             "server_name" => self.server_name.borrow().clone(),
             _ if crate::geoip::VARIABLES.iter().any(|v| *v == name) => {
                 drop(up);
-                // ngx_stream_geoip_module looks up the address of the connection, which realip sets.
                 return crate::geoip::stream_value(name, if crate::unix::is(&self.remote) { 0 } else { crate::geo::mapped(self.remote.ip()) })
             }
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
@@ -866,8 +863,6 @@ enum Preread {
     Ended,
 }
 
-/// Reads from the client until the ClientHello is read or is known not to come: a plain
-/// connection is only peeked at, so what is read is still there for the upstream.
 async fn preread(client: &mut crate::stream::Stream, size: usize, timeout: Duration) -> Preread {
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
@@ -1137,8 +1132,6 @@ fn ssl_name(name: &str) -> &str {
 const INFO: usize = 1;
 const ERROR: usize = 4;
 
-/// The socket options nginx sets on an upstream TCP connection: TCP_NODELAY, and SO_KEEPALIVE
-/// with proxy_socket_keepalive.
 fn tcp_up(s: TcpStream, server: &Server) -> Up {
     let _ = s.set_nodelay(true);
     if server.socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); }
@@ -1261,7 +1254,6 @@ pub struct Datagrams {
     pub first: Vec<u8>,
     pub more: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pub detach: Option<Box<dyn FnOnce()>>,
-    /// The address the client sent to on a wildcard socket, for answers to leave from it.
     pub source: Option<std::net::IpAddr>,
 }
 

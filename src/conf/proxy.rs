@@ -1,8 +1,5 @@
-//! The proxy module: the free functions that read the proxy directives.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const PROXY_DIRECTIVES: &[Spec] = &[
     ("proxy_pass", SSRV, 1, 1, false),
     ("proxy_connect_timeout", SSM, 1, 1, false),
@@ -45,14 +42,12 @@ pub(super) const PROXY_DIRECTIVES: &[Spec] = &[
     ("proxy_limit_rate", HSL, 1, 1, false),
 ];
 
-// The fields of `Level` that this module's directives set, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub proxy_cookie_domain: Option<Vec<CookieRewrite>>,
     pub proxy_cookie_path: Option<Vec<CookieRewrite>>,
     pub proxy_cookie_flags: Option<Vec<CookieFlags>>,
     pub proxy_redirect: Option<Vec<CookieRewrite>> = Some(Vec::new()),
     pub proxy: Option<Arc<Proxy>>,
-    /// The proxy_pass directive's URL as written and where it is, as `twinx explain` says them.
     pub proxy_pass: Option<Written>,
     pub proxy_set_header: Vec<(String, Template, Written)>,
     pub proxy_hide_header: Vec<String>,
@@ -83,12 +78,6 @@ macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_socket_keepalive: bool,
 } } }
 
-/// Finds each prefix location whose `proxy_pass` has a URI part that disagrees with it about the
-/// trailing slash. nginx replaces the part of the request URI that matched the location with
-/// that URI, so `location /a/ { proxy_pass http://b/c; }` sends `/a/x` as `/cx`, and
-/// `location /a { proxy_pass http://b/c/; }` sends `/a/x` as `/c//x`. Exact, regex and named
-/// locations, `if` and `limit_except` are left out: there nginx does not replace, or refuses a
-/// URI part. So are a `proxy_pass` with variables and a location that rewrites the URI.
 pub(super) fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
     fn uri(pass: &str) -> Option<&str> {
         let lower = pass.to_ascii_lowercase();
@@ -142,7 +131,6 @@ pub(super) fn cookie_rewrite(args: &[String], domain: bool) -> Result<Option<Coo
 }
 
 impl Builder<'_> {
-    /// Reads the proxy directives of an http level; false when `d` is not one of them.
     pub(super) fn proxy_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
         let Pending { proxy_headers, hidden, passed, cookies, flags, redirects, own_proxy, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);

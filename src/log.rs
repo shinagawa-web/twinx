@@ -16,7 +16,6 @@ pub struct Format {
     pub escape: Escape,
 }
 
-/// Where log lines go: a file, or a syslog server the socket in `file` is connected to.
 #[derive(Debug)]
 pub struct Log {
     pub file: File,
@@ -49,7 +48,6 @@ impl Syslog {
 }
 
 impl Log {
-    /// Writes a whole line: to a syslog server as one datagram, to a file as it is.
     pub fn write_all(&self, line: &[u8]) -> std::io::Result<()> {
         match &self.syslog {
             Some(s) => (&self.file).write(&s.message(line)).map(drop),
@@ -70,14 +68,9 @@ pub struct AccessLog {
     pub format: Arc<Format>,
     pub condition: Option<Template>,
     pub gzip: Option<u32>,
-    /// Set by `buffer=` (or by `gzip`, which buffers 64k without it) for a log to a file.
     pub buffer: Option<Arc<Buffer>>,
 }
 
-/// The lines of one access log file this process has not written yet, as nginx's
-/// ngx_http_log_buf_t: they go to the file when the next line does not fit, when `flush` time has
-/// passed since the first of them, when logs are reopened and when the process exits (a reload
-/// makes the old workers exit).
 #[derive(Debug)]
 pub struct Buffer {
     file: Arc<Log>,
@@ -87,8 +80,6 @@ pub struct Buffer {
     known: std::sync::atomic::AtomicBool,
 }
 
-/// The buffers this process has written to; the master writes no access log lines, so each
-/// worker fills its own list after the fork.
 static BUFFERS: Mutex<Vec<std::sync::Weak<Buffer>>> = Mutex::new(Vec::new());
 static TIMER: std::sync::Once = std::sync::Once::new();
 
@@ -97,8 +88,6 @@ impl Buffer {
         Buffer { file, size, flush, held: Mutex::new((Vec::new(), None)), known: false.into() }
     }
 
-    /// Adds a line, writing what is held first when it does not fit; a line larger than the
-    /// buffer is written at once, as nginx does.
     pub fn write(self: &Arc<Self>, line: &[u8]) {
         if !self.known.swap(true, std::sync::atomic::Ordering::Relaxed) { self.register() }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -114,8 +103,6 @@ impl Buffer {
         held.1 = None;
     }
 
-    /// Makes the buffer known to the flush timer, a reopen and the exit of this process; the
-    /// timer thread starts with the first line of a buffer that has `flush`.
     fn register(self: &Arc<Self>) {
         BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(self));
         if self.flush.is_none() { return }
@@ -141,7 +128,6 @@ fn each(f: impl Fn(&Buffer)) {
     all.iter().for_each(|b| f(b));
 }
 
-/// Writes every buffered line of this process: when logs are reopened and when it exits.
 pub fn flush_all() {
     each(|b| b.out(&mut b.held.lock().unwrap_or_else(|e| e.into_inner())));
 }
@@ -159,7 +145,6 @@ impl AccessLog {
         match (&self.target, &self.buffer) {
             (Target::File(_), Some(buffer)) => buffer.write(&line),
             (Target::File(file), None) => drop(file.write_all(&line)),
-            // As nginx does, nothing is written when the root directory of the request does not exist.
             (Target::Path(_), _) if !level.alias.as_deref().unwrap_or(&level.root).is_dir() => {}
             (Target::Path(path), _) => {
                 let path = PathBuf::from(path.render(r, s));

@@ -164,8 +164,6 @@ pub fn configure(block: &[Directive]) -> Result<(), String> {
     Ok(())
 }
 
-/// The databases of the stream block: geoip_country, geoip_city and geoip_org, as
-/// ngx_stream_geoip_module opens them (it has no geoip_proxy).
 pub fn configure_stream(block: &[Directive]) -> Result<(), String> {
     *STREAM_CONF.lock().unwrap() = Some(Arc::new(parse(block)?));
     Ok(())
@@ -205,8 +203,6 @@ pub fn value(name: &str, r: &Request) -> Option<Vec<u8>> {
     lookup(&conf, name, addr)
 }
 
-/// A stream $geoip_* variable of the client address, mapped as geo::mapped maps it; a client on a
-/// unix socket is 0, which libGeoIP takes as INADDR_NONE in an IPv4 database and as :: in an IPv6 one.
 pub fn stream_value(name: &str, addr: u128) -> Option<Vec<u8>> {
     let conf = STREAM_CONF.lock().unwrap().clone()?;
     lookup(&conf, name, addr)
@@ -283,9 +279,7 @@ mod tests {
         assert_eq!(get("geoip_region_name", at([10, 0, 0, 1])).as_deref(), Some(&b"Moscow City"[..]));
         assert_eq!(get("geoip_latitude", at([10, 0, 0, 1])).as_deref(), Some(&b"55.7543"[..]));
         assert_eq!(get("geoip_city", at([10, 0, 0, 2])), None);
-        // A client on a unix socket is INADDR_NONE to an IPv4 database.
         assert_eq!(get("geoip_city", 0), None);
-        // A database that is not configured gives no value.
         assert_eq!(get("geoip_country_code", at([10, 0, 0, 1])), None);
         assert_eq!(get("geoip_org", at([10, 0, 0, 1])), None);
     }

@@ -24,21 +24,17 @@ pub struct Resolver {
     next: AtomicUsize,
     cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
     names: Mutex<HashMap<IpAddr, (String, Instant)>>,
-    // As nginx's rn->waiting: a name being asked for is asked once, the others wait for its answer.
     asking: Mutex<HashMap<String, watch::Receiver<Option<Step>>>>,
     services: Mutex<HashMap<String, (Vec<Record>, Instant)>>,
     asking_services: Mutex<HashMap<String, watch::Receiver<Option<Records>>>>,
 }
 
-/// What one name's queries answered: its addresses, the CNAME to follow, and until when it is valid.
 type Step = Option<(Vec<IpAddr>, Option<String>, Instant)>;
 
-/// What a service's SRV query answered, after any CNAME: its records and until when they hold.
 type Records = Option<(Vec<Record>, Instant)>;
 
 type Asking<T> = Mutex<HashMap<String, watch::Receiver<Option<T>>>>;
 
-/// The lookup in flight for a name: taken out of the map when it ends, answered or dropped.
 struct InFlight<'a, T> {
     asking: &'a Asking<T>,
     name: &'a str,
@@ -52,8 +48,6 @@ impl<T> Drop for InFlight<'_, T> {
     }
 }
 
-/// Runs `ask` for `name` unless it runs already; then waits for that answer, until `deadline`.
-/// A waiter whose asker went away (its request dropped) asks itself.
 async fn shared<T: Clone, F: Future<Output = T>>(asking: &Asking<T>, name: &str, deadline: Instant, ask: impl Fn() -> F) -> Option<T> {
     loop {
         let waiting = {
@@ -98,7 +92,6 @@ type Record = (u16, u16, u16, String);
 pub type Service = (SocketAddr, u16, u16);
 
 impl Resolver {
-    /// Reads the arguments of a resolver directive at `at`.
     pub fn parse(args: &[String], at: &str) -> Result<Resolver, String> {
         let (mut servers, mut valid, mut types) = (Vec::new(), None, vec![A, AAAA]);
         for a in args {
@@ -115,7 +108,6 @@ impl Resolver {
             }
             let addr = match a.parse().or_else(|_| format!("{a}:53").parse()) {
                 Ok(addr) => addr,
-                // Read for checking and explaining, a host name is left out, not resolved.
                 Err(_) if crate::config::analyzing() && crate::conf::host_port(a, 53).is_some() => {
                     crate::config::note(at, format!("host \"{a}\" not resolved"));
                     continue;
@@ -134,8 +126,6 @@ impl Resolver {
         self.lookup(&name, Instant::now() + timeout, 0).await.map(|(addrs, _)| addrs).filter(|addrs| !addrs.is_empty())
     }
 
-    /// The addresses of `name`, none when the server says it has none, and until when they hold;
-    /// a failed lookup gives no answer and when to ask again.
     pub async fn renew(&self, name: &str, timeout: Duration) -> (Option<Vec<IpAddr>>, Instant) {
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         let found = if queried(&name) { self.lookup(&name, Instant::now() + timeout, 0).await } else { None };
@@ -189,7 +179,6 @@ impl Resolver {
         }
     }
 
-    /// The name an address points to; the error tells whether the server said there is none.
     pub async fn reverse(&self, ip: IpAddr, timeout: Duration) -> Result<String, bool> {
         if let Some((name, _)) = self.names.lock().unwrap().get(&ip).filter(|(_, until)| *until > Instant::now()) { return Ok(name.clone()) }
         let first = self.next.fetch_add(1, Ordering::Relaxed);
@@ -220,7 +209,6 @@ impl Resolver {
     }
 
     async fn ask(&self, name: &str, deadline: Instant) -> Step {
-        // As in nginx: only the CNAME of the answer that came last is followed.
         let first = self.next.fetch_add(1, Ordering::Relaxed);
         let replies = self.query(name, &self.types, first, deadline).await;
         let (mut addrs, mut cname, mut ttl) = (Vec::new(), None, u32::MAX);
@@ -580,7 +568,6 @@ mod tests {
         assert_eq!(block_on(error.resolve("a.b", Duration::from_secs(5))), None);
     }
 
-    /// A server that answers one query at a time, each after `delay`, and counts the queries.
     fn counting(delay: Duration) -> (Asking, std::sync::Arc<AtomicUsize>) {
         let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();

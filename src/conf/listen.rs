@@ -1,15 +1,9 @@
-//! The listen module: the free functions that read the listen directive and its parameters.
-
 use super::*;
 
-/// Whether nginx takes the value of `listen ... so_keepalive=`: "on", "off", or
-/// "idle:intvl:cnt", each part optional but not all of them empty or 0. It gives SO_KEEPALIVE
-/// on or off, and the idle and interval seconds and the count, 0 for a part not given.
 pub(super) fn so_keepalive(value: &str) -> Option<(bool, [u32; 3])> {
     if value == "on" || value == "off" { return Some((value == "on", [0; 3])) }
     let mut parts = value.splitn(3, ':');
     let (idle, intvl, cnt) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    // nginx keeps each in an int, as these casts do.
     let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs() as u32) };
     let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok().map(|c| c as u32) } else { None };
     match (time(idle), time(intvl), cnt) {
@@ -32,8 +26,6 @@ pub(super) fn listen_ports(arg: &str) -> Result<Vec<SocketAddr>, String> {
     (from..=to).map(|p| listen_addr(&if host.is_empty() { p.to_string() } else { format!("{host}:{p}") })).collect()
 }
 
-/// The address of a listen directive. "*" is any address, as in nginx. Read for checking and
-/// explaining, a host name is not resolved: it is taken as any address on its port.
 pub(super) fn listen_addr(arg: &str) -> Result<SocketAddr, String> {
     let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
     let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
@@ -43,7 +35,6 @@ pub(super) fn listen_addr(arg: &str) -> Result<SocketAddr, String> {
     listen(&addr).map_err(|_| format!("host not found in \"{arg}\" of the \"listen\" directive"))
 }
 
-/// The host name in the address of a listen directive, when it is neither an address, nor "*", nor only a port.
 pub(super) fn listen_name(arg: &str) -> Option<&str> {
     if arg.starts_with("unix:") { return None }
     let host = match arg.rsplit_once(':') {

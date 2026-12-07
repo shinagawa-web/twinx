@@ -10,12 +10,6 @@ pub struct Coder { coding: Coding, out: Vec<u8>, ready: usize, taken: usize, beg
 #[derive(Debug)]
 enum Coding { Gzip(Gzip), Gunzip(Gunzip), Recode(Box<[u8; 256]>), Sub(Box<crate::sub::Streaming>) }
 
-// postpone and waiting are postpone_gzipping: input is kept in waiting, not deflated, until more
-// than postpone bytes came, a flush or the end (nginx's ngx_http_gzip_filter_buffer); from is how
-// much of it deflate took once it started. no_buffer is gzip_no_buffer: once deflate took all the
-// input it has, what it wrote goes on without waiting for a full buffer. size and number are
-// gzip_buffers: what is written goes on in whole buffers of size bytes, and deflate stops once
-// number of them are full, as nginx's ngx_http_gzip_filter_get_buf, until they are written.
 struct Gzip { deflate: Deflate, crc: Crc, held: bool, filled: bool, postpone: usize, waiting: Option<Vec<u8>>, from: usize, no_buffer: bool, size: usize, number: usize }
 
 impl std::fmt::Debug for Gzip {
@@ -26,7 +20,6 @@ impl std::fmt::Debug for Gzip {
 
 struct Deflate(Box<libz_sys::z_stream>);
 
-// The stream is only reached through &mut self.
 unsafe impl Send for Deflate {}
 
 unsafe extern "C" fn zalloc(_: libz_sys::voidpf, items: libz_sys::uInt, size: libz_sys::uInt) -> libz_sys::voidpf {
@@ -55,8 +48,6 @@ impl Deflate {
         self.0.total_out as u64
     }
 
-    /// Writes into out up to its capacity or top, whichever is less; true with the status if
-    /// that left no room.
     fn compress(&mut self, data: &[u8], out: &mut Vec<u8>, flush: i32, top: usize) -> Result<(i32, bool), String> {
         let len = out.len();
         out.resize(out.capacity().min(top).max(len), 0);
@@ -92,7 +83,6 @@ impl Coder {
         Coder::gzip_at(to, (1, 15, 8), None)
     }
 
-    /// At gzip_comp_level, from 1 to 9, and the window bits and memory level of gzip_window and gzip_hash.
     pub fn gzip_at(to: Option<std::sync::Arc<crate::vars::Shared>>, (level, mut window, mut memory): (u32, u8, u8), length: Option<u64>) -> Coder {
         if let Some(length) = length.filter(|n| *n > 0) {
             while (length as i64) < (1i64 << (window - 1)) - 262 { (window, memory) = (window - 1, memory.saturating_sub(1)); }
@@ -101,8 +91,6 @@ impl Coder {
         Coder { to, ..Coder::new(Coding::Gzip(Gzip { deflate: Deflate::new(level as i32, window, memory.max(1)), crc: Crc::new(), held: true, filled: false, postpone: 0, waiting: None, from: 0, no_buffer: false, size: BUFFER, number: ALL / BUFFER }), out) }
     }
 
-    /// With postpone_gzipping, gzip_no_buffer and gzip_buffers' number and size; a number or
-    /// size of 0 is nginx's default, 32 4k.
     pub fn shaped(mut self, (postpone, no_buffer, (number, size)): (usize, bool, (usize, usize))) -> Coder {
         if let Coding::Gzip(gzip) = &mut self.coding {
             (gzip.postpone, gzip.no_buffer) = (postpone, no_buffer);
@@ -202,7 +190,6 @@ fn grow(out: &mut Vec<u8>) {
 }
 
 impl Gzip {
-    /// Deflates what postpone_gzipping kept, if it has not yet; false while the output is full.
     fn started(&mut self, out: &mut Vec<u8>) -> Result<bool, String> {
         let Some(waiting) = self.waiting.take() else { return Ok(true) };
         self.postpone = 0;
@@ -224,7 +211,6 @@ impl Gzip {
             self.crc.update(&data[*taken..*taken + used]);
             *taken += used;
             self.held |= used > 0;
-            // After a write that left no room, it is not told whether the flush was done.
             let filled = std::mem::replace(&mut self.filled, full);
             let all = !self.filled && *taken == data.len() && (!filled || flush == NO_FLUSH);
             if all && flush == SYNC { self.held = false; }
@@ -417,8 +403,6 @@ mod tests {
             for piece in [1000, 400_000] {
                 let (mut coder, mut all) = (Coder::gzip(None).shaped((0, false, (number, size))), Vec::new());
                 for part in data.chunks(piece) {
-                    // What is written goes on in whole buffers, at most number of them at a time;
-                    // the whole input at once fills all of them.
                     let parts = coded(&mut coder, part, false).unwrap();
                     if piece == data.len() { assert_eq!(parts[0].len(), whole, "{number} {size}"); }
                     for part in parts {

@@ -37,7 +37,6 @@ fn stream_ssl_server_options_are_read_and_checked_as_nginx_does() {
     let tls = "ssl_certificate stream-ssl.crt; ssl_certificate_key stream-ssl.key;";
     let build = |stream: &str, server: &str| build_text(&format!("stream {{ {tls} {stream} server {{ listen 127.0.0.1:9443 ssl; return 1; {server} }} }}"));
     let err = |stream: &str, server: &str| build(stream, server).err().unwrap_or_default();
-    // Each is accepted in stream and in a stream server, and the values reach the server's TLS.
     let all = "ssl_certificate_compression on; ssl_ecdh_curve X25519:prime256v1; ssl_session_ticket_key stream-ssl.ticket; ssl_session_timeout 1h;";
     for c in [build(all, "").unwrap(), build("", all).unwrap()] {
         let s = &c.stream[0];
@@ -47,12 +46,9 @@ fn stream_ssl_server_options_are_read_and_checked_as_nginx_does() {
     let plain = build("", "").unwrap();
     assert!(plain.stream[0].tls.as_ref().unwrap().config.cert_compressors.is_empty());
     assert_eq!(plain.stream[0].sessions.timeout, 300);
-    // OpenSSL's refusals are twinx's too.
     assert_eq!(err("ssl_ecdh_curve nosuch;", ""), "SSL_CTX_set1_curves_list(\"nosuch\") failed");
     assert!(err("", "ssl_session_ticket_key nosuch.key;").starts_with("open() \""), "{}", err("", "ssl_session_ticket_key nosuch.key;"));
-    // A server's ticket keys replace those of stream.
     assert!(build("ssl_session_ticket_key nosuch.key;", "ssl_session_ticket_key stream-ssl.ticket;").is_ok());
-    // nginx reads the DH parameters, the curves and the keys only for a server that does TLS.
     assert!(err("ssl_dhparam nosuch.pem;", "").starts_with("BIO_new_file(\""));
     assert!(build_text("stream { ssl_dhparam nosuch.pem; ssl_ecdh_curve nosuch; server { listen 127.0.0.1:9000; return 1; } }").is_ok());
     assert_eq!(err("ssl_stapling on;", "ssl_certificate_compression on;"), "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"");
@@ -72,11 +68,9 @@ fn stream_ssl_server_options_are_read_and_checked_as_nginx_does() {
 
 #[test]
 fn stream_proxy_ssl_ciphers_protocols_and_socket_keepalive_are_read_as_nginx_does() {
-    // The versions a client offers: rustls shows them only in its Debug output.
     let versions = |c: &rustls::ClientConfig| { let d = format!("{c:?}"); let v = &d[d.find("versions: [").unwrap()..]; let v = &v[..v.find(']').unwrap()]; (v.contains("TLSv1_2"), v.contains("TLSv1_3")) };
     let build = |stream: &str, server: &str| build_text(&format!("stream {{ {stream} server {{ listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9001; {server} }} }}"));
     let tls12 = |c: &Config| c.stream[0].proxy_ssl.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect::<Vec<_>>();
-    // Each is accepted in stream and in a stream server, and reaches the upstream TLS client.
     let all = "proxy_ssl on; proxy_ssl_protocols TLSv1.2; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; proxy_socket_keepalive on;";
     for c in [build(all, "").unwrap(), build("", all).unwrap(), build("proxy_ssl_protocols TLSv1.2; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; proxy_socket_keepalive on;", "proxy_ssl on;").unwrap()] {
         let s = &c.stream[0];
@@ -85,17 +79,14 @@ fn stream_proxy_ssl_ciphers_protocols_and_socket_keepalive_are_read_as_nginx_doe
         assert_eq!(versions(client), (true, false));
         assert_eq!(tls12(&c), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
     }
-    // A server that sets one gets its own client, with what it inherits for the rest.
     let c = build("proxy_ssl on; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384;", "proxy_ssl_protocols TLSv1.3;").unwrap();
     let client = c.stream[0].proxy_ssl.as_ref().unwrap();
     assert_eq!(versions(client), (false, true));
     assert_eq!(tls12(&c), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
-    // The defaults: TLSv1.2 and TLSv1.3, nginx's DEFAULT ciphers, no keepalive.
     let c = build("proxy_ssl on;", "").unwrap();
     let client = c.stream[0].proxy_ssl.as_ref().unwrap();
     assert!(versions(client) == (true, true) && !c.stream[0].socket_keepalive);
     assert_eq!(tls12(&c).len(), 6);
-    // nginx reads the cipher list only when it proxies over TLS.
     assert!(build("proxy_ssl_ciphers NOPE;", "").is_ok());
     let e = build("proxy_ssl_ciphers NOPE;", "proxy_ssl on;").unwrap_err();
     assert!(e.contains("SSL_CTX_set_cipher_list(\"NOPE\") failed"), "{e}");

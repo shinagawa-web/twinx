@@ -106,7 +106,6 @@ fn upstream_ssl_conf_commands_are_carried_out_or_refused() {
     }
     assert_eq!(proxied("proxy_ssl_conf_command Curves nothing;").unwrap_err(), "SSL_CONF_cmd(\"Curves\", \"nothing\") failed");
     assert_eq!(proxied("proxy_ssl_conf_command VerifyMode Peer;").unwrap_err(), "\"VerifyMode\" in \"proxy_ssl_conf_command\" is not implemented by twinx");
-    // A module that is not used makes no context, so its commands are not carried out, as in nginx.
     assert!(proxied("grpc_ssl_conf_command VerifyMode Peer;").is_ok());
     let grpc = "http { server { listen 127.0.0.1:8080; location / { grpc_pass grpcs://127.0.0.1:8443; grpc_ssl_conf_command SignatureAlgorithms RSA+SHA256; } } }";
     assert_eq!(build_text(grpc).unwrap_err(), "\"SignatureAlgorithms\" in \"grpc_ssl_conf_command\" is not implemented by twinx");
@@ -156,8 +155,6 @@ fn ssl_protocols() {
     assert_eq!(protocols(&args(&["TLSv1", "TLSv1.2"])).unwrap(), [true, false]);
     assert_eq!(protocols(&args(&["tlsv1.3"])).unwrap(), [false, true]);
     assert_eq!(protocols(&args(&["TLSv1.4"])).unwrap_err(), "invalid value \"TLSv1.4\"");
-    // As nginx: each ssl_protocols at a level adds to the earlier ones, and a protocol named
-    // again only warns.
     let c = build_text("events { } http { ssl_protocols TLSv1.2 tlsv1.2; server { ssl_protocols TLSv1; ssl_protocols TLSv1.3 TLSv1; } }").unwrap();
     assert_eq!(c.warnings, ["duplicate value \"tlsv1.2\" in t.conf:1", "duplicate value \"TLSv1\" in t.conf:1"]);
     assert_eq!(c.servers[0].level.ssl_protocols, [false, true]);
@@ -172,14 +169,11 @@ fn ssl_protocols() {
 
 #[test]
 fn upstream_ssl_protocols_add_up_and_warn_as_nginx_does() {
-    // proxy_ssl_protocols, grpc_ssl_protocols and uwsgi_ssl_protocols are bitmasks too: each
-    // one at a level adds to the earlier ones, a protocol named again only warns.
     for m in ["proxy", "grpc", "uwsgi"] {
         let c = build_text(&format!("events {{ }} http {{ server {{ location / {{ {m}_ssl_protocols TLSv1.2; {m}_ssl_protocols TLSv1.3 tlsv1.2; }} }} }}")).unwrap();
         assert_eq!(c.warnings, ["duplicate value \"tlsv1.2\" in t.conf:1"], "{m}");
         let l = &c.servers[0].locations[0].level;
         assert_eq!([&l.proxy_ssl, &l.grpc_ssl, &l.uwsgi_ssl][["proxy", "grpc", "uwsgi"].iter().position(|n| *n == m).unwrap()].protocols, [true, true], "{m}");
-        // A lower level starts again from nothing.
         let c = build_text(&format!("events {{ }} http {{ {m}_ssl_protocols TLSv1.2; server {{ location / {{ {m}_ssl_protocols TLSv1.3; }} }} }}")).unwrap();
         assert!(c.warnings.is_empty(), "{m}");
         assert_eq!(build_text(&format!("http {{ {m}_ssl_protocols TLSv1.2; {m}_ssl_protocols x; }}")).unwrap_err(), "invalid value \"x\" in t.conf:1");
@@ -191,12 +185,10 @@ fn upstream_ssl_protocols_add_up_and_warn_as_nginx_does() {
 
 #[test]
 fn upstream_ssl_protocols_twinx_cannot_speak_are_refused_only_where_used() {
-    // nginx makes no context where the module is not used: only TLS 1.0 there still warns (#1046).
     for m in ["proxy", "grpc", "uwsgi"] {
         let c = build_text(&format!("events {{ }} http {{ server {{ location / {{ {m}_ssl_protocols TLSv1; {m}_ssl_protocols TLSv1; }} }} }}")).unwrap();
         assert_eq!(c.warnings, ["duplicate value \"TLSv1\" in t.conf:1"], "{m}");
     }
-    // A lower level that uses it makes it again, and is refused.
     assert!(build_text("events { } http { server { location / { proxy_ssl_protocols TLSv1; location /a { proxy_pass https://127.0.0.1:8081; } } } }").is_err());
 }
 
@@ -224,7 +216,6 @@ fn ssl_ocsp() {
     assert_eq!(ocsp_cache("shared:OCSP:1m"), Ok(Some("OCSP".to_string())));
     assert_eq!(ocsp_cache("shared::1m"), Err("invalid value \"shared::1m\"".to_string()));
     assert!(build_text("http { ssl_ocsp yes; }").unwrap_err().starts_with("invalid value \"yes\" in \"ssl_ocsp\" directive"));
-    // Like nginx, the URL is read only for a server that does TLS with "ssl_ocsp" on.
     for text in ["http { ssl_ocsp_responder 1; }", "http { server { listen 127.0.0.1:8080; ssl_ocsp_responder 1; } }", "http { ssl_ocsp on; ssl_ocsp_responder 1; server { listen 127.0.0.1:8080; } }"] { assert!(build_text(text).is_ok(), "{text}") }
     let text = "http { ssl_ocsp on; ssl_ocsp_responder https://a; server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; } }";
     assert!(build_text(text).unwrap_err().starts_with("invalid URL prefix in OCSP responder \"https://a\""));
@@ -239,8 +230,6 @@ fn ssl_session_ticket_keys_replace_those_inherited() {
 
 #[test]
 fn ssl_ciphers_of_only_dhe_suites_are_refused_without_tls13() {
-    // rustls has no DHE suite: with TLS 1.3 off nothing is left, so the list is refused; with
-    // it on, as nginx always offers the TLS 1.3 suites, twinx offers those alone.
     let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
     let refused = |at: &str| format!("\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx in t.conf:{at}");
     assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nserver {{ {tls}\nssl_ciphers DHE-RSA-AES128-GCM-SHA256; }} }}")).unwrap_err(), refused("3"));
@@ -254,11 +243,9 @@ fn ssl_ciphers_of_only_dhe_suites_are_refused_without_tls13() {
 fn ssl_session_ticket_keys_with_early_data_are_refused() {
     let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
     let refused = |at: &str| format!("\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx in t.conf:{at}");
-    // Both inherited from http: the server is named; one in the server: that directive is.
     assert_eq!(build_text(&format!("http {{ ssl_session_ticket_key k; ssl_early_data on;\nserver {{ {tls} }} }}")).unwrap_err(), refused("2"));
     assert_eq!(build_text(&format!("http {{ ssl_session_ticket_key k;\nserver {{ {tls}\nssl_early_data on; }} }}")).unwrap_err(), refused("3"));
     assert_eq!(build_text(&format!("http {{ ssl_early_data on;\nserver {{ {tls}\nssl_session_ticket_key k; }} }}")).unwrap_err(), refused("3"));
-    // No tickets, early data off where the server is, or no TLS in the server: nothing is dropped.
     for text in [format!("http {{ ssl_session_ticket_key k; ssl_early_data on; ssl_session_tickets off; server {{ {tls} }} }}"), format!("http {{ ssl_session_ticket_key k; ssl_early_data on; server {{ {tls} ssl_early_data off; }} }}"), "http { ssl_session_ticket_key k; ssl_early_data on; server { listen 127.0.0.1:8080; } }".to_string()] {
         assert!(build_text(&text).is_ok(), "{text}");
     }
@@ -266,7 +253,6 @@ fn ssl_session_ticket_keys_with_early_data_are_refused() {
 
 #[test]
 fn ssl_conf_commands() {
-    // nginx applies them only to a server that does TLS.
     for text in ["http { ssl_conf_command 1 1; }", "http { server { listen 127.0.0.1:8080; ssl_conf_command 1 1; } }"] { assert!(build_text(text).is_ok(), "{text}") }
     let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command 1 1; } }";
     assert!(build_text(text).unwrap_err().starts_with("SSL_CONF_cmd(\"1\", \"1\") failed"));
@@ -281,11 +267,9 @@ fn ssl_conf_commands() {
     run(&[("options", "-sessionticket, ktls,-Ktls,-Compression")], &mut options).unwrap();
     assert!(!options.sessions.tickets);
     let refused = |what: &str| format!("{what} in \"ssl_conf_command\" is not implemented by twinx");
-    // OpenSSL does not know these: they fail as in nginx.
     for (name, value) in [("Options", "KTLS,"), ("Options", "Nothing"), ("Protocol", "TLSv1.4"), ("MinProtocol", "tlsv1.2"), ("Groups", "nothing"), ("Ciphersuites", "TLS_NOTHING"), ("CipherString", "NOTHING"), ("Nothing", "1")] {
         assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed"));
     }
-    // OpenSSL takes these, twinx does not carry them out: refused, never dropped.
     for ((name, value), what) in [(("Options", "Bugs"), "\"Options Bugs\""), (("Options", "-NoRenegotiation"), "\"Options -NoRenegotiation\""), (("Options", "Compression"), "\"Options Compression\""),
         (("Protocol", "TLSv1.1"), "\"Protocol TLSv1.1\""), (("Protocol", "ALL"), "\"Protocol ALL\""), (("Ciphersuites", "TLS_AES_128_CCM_SHA256"), "\"Ciphersuites TLS_AES_128_CCM_SHA256\""),
         (("SignatureAlgorithms", "RSA+SHA256"), "\"SignatureAlgorithms\""), (("numtickets", "4"), "\"NumTickets\""), (("VerifyCAFile", "/ca.crt"), "\"VerifyCAFile\"")] {
@@ -297,7 +281,6 @@ fn ssl_conf_commands() {
     assert_eq!(protocols(&[("MaxProtocol", "TLSv1.2")]), Ok([true, false]));
     assert_eq!(protocols(&[("MaxProtocol", "TLSv1.1")]), Ok([false, false]));
     assert_eq!(protocols(&[("MinProtocol", "TLSv1.3"), ("MinProtocol", "None")]), Ok([true, true]));
-    // The bounds and the protocols on are kept apart, as in OpenSSL.
     assert_eq!(protocols(&[("MinProtocol", "TLSv1.3"), ("Protocol", "TLSv1.2")]), Ok([false, true]));
     assert_eq!(protocols(&[("Protocol", "-ALL,TLSv1.3,-SSLv3")]), Ok([false, true]));
     assert_eq!(protocols(&[("Protocol", "-TLSv1.3"), ("Protocol", "+TLSv1.3")]), Ok([true, true]));
@@ -307,7 +290,6 @@ fn ssl_conf_commands() {
     assert_eq!((o.ciphers.as_deref(), o.curves.as_deref()), (Some("ECDHE-RSA-AES128-GCM-SHA256"), Some("X25519:P-256")));
     let names: Vec<_> = o.tls13.unwrap().iter().map(|s| format!("{:?}", s.suite())).collect();
     assert_eq!(names, ["TLS13_CHACHA20_POLY1305_SHA256", "TLS13_AES_256_GCM_SHA384"]);
-    // A refused command stops serving at the server that does TLS, with the directive named.
     let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command RecordPadding 16; } }";
     assert_eq!(build_text(text).unwrap_err(), refused("\"RecordPadding\""));
     let c = build_text("http { ssl_conf_command Options SessionTicket; server { listen 127.0.0.1:8080; ssl_conf_command Certificate c.crt; } }").unwrap();

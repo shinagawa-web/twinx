@@ -112,7 +112,6 @@ fn servers_resolved_at_run_time() {
     assert_eq!(u.resolver.as_ref().unwrap().1, Duration::from_secs(30));
     let own = up("http { resolver 127.0.0.1:5353; resolver_timeout 5s; upstream u { zone z 1m; server example.net:80 resolve; resolver 127.0.0.1:5354; resolver_timeout 2s; } }").unwrap();
     assert_eq!(own.resolver.as_ref().unwrap().1, Duration::from_secs(2));
-    // As in nginx, upstreams inheriting one resolver directive share it and its cache; their own directive is apart.
     let c = build_text("http { resolver 127.0.0.1:5353; upstream u { zone z 1m; server a.net resolve service=http; } upstream u2 { zone z2 1m; server a.net:80 resolve; } upstream u3 { zone z3 1m; server a.net:80 resolve; resolver 127.0.0.1:5353; } }").unwrap();
     let resolver = |name: &str| c.upstreams.iter().find(|u| u.name == name).unwrap().resolver.as_ref().unwrap().0.clone();
     assert!(Arc::ptr_eq(&resolver("u"), &resolver("u2")) && !Arc::ptr_eq(&resolver("u"), &resolver("u3")));

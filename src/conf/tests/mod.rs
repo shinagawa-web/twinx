@@ -1,5 +1,3 @@
-//! The tests of the configuration, one file per area.
-
 use super::*;
 use crate::config::parse;
 
@@ -14,6 +12,7 @@ mod location;
 mod log;
 mod mail;
 mod main;
+mod notes;
 mod proxy;
 mod rewrite;
 mod ssl;
@@ -42,8 +41,6 @@ fn analysis_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// The data blocks of the checks below, each with entries that look like directives, then a
-/// location after it. nginx 1.30.6 `nginx -t` accepts each. charset_map takes only hex codes.
 const DATA_BLOCK_CONFS: [(&str, &str); 5] = [
     ("types", "types {\ngzip_proxied any;\nproxy_pass x;\nmore_set_headers y;\ncontent_by_lua_block z;\n}"),
     ("map", "map $uri $data_map {\ngzip_proxied any;\nproxy_pass x;\nmore_set_headers y;\ncontent_by_lua_block z;\n}"),

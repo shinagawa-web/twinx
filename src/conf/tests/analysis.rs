@@ -10,13 +10,11 @@ fn dropped_array_entries() {
     assert_eq!(dropped("http { server {\nlocation / {\nadd_header X-A a;\nif ($arg_a) {\nadd_header X-B b;\n} } } }"), [warning("add_header", "X-A", "3", "5")]);
     assert_eq!(dropped("http {\nproxy_set_header X-A a;\nserver { location / {\nproxy_set_header X-B b;\n} } }"), [warning("proxy_set_header", "X-A", "2", "4")]);
     assert_eq!(dropped("http {\nadd_header X-A a;\nserver { location / { location /b {\nadd_header X-B b;\n} } } }"), [warning("add_header", "X-A", "2", "4")]);
-    // the inner level repeats every outer one, has none of its own, or there is no outer one
     assert!(dropped("http { add_header X-A a; server { add_header x-a b; add_header X-B b; } }").is_empty());
     assert!(dropped("http { add_header X-A a; server { location / { return 200; } } }").is_empty());
     assert!(dropped("http { server { location / { add_header X-A a; if ($arg_a) { return 200; } } } }").is_empty());
     assert!(dropped("http { proxy_set_header X-A a; server { add_header X-B b; } }").is_empty());
     assert!(dropped("http { server { location / { proxy_set_header X-A a; } location /b { proxy_set_header X-B b; } } }").is_empty());
-    // add_header_inherit merge keeps them, off drops them on purpose, and both are inherited
     assert!(dropped("http { add_header X-A a; server { add_header_inherit merge; add_header X-B b; location / { add_header X-C c; } } }").is_empty());
     assert!(dropped("http { add_header X-A a; server { add_header_inherit off; add_header X-B b; } }").is_empty());
     assert_eq!(dropped("http { add_header_inherit merge;\nadd_header X-A a; server { location / {\nadd_header_inherit on; add_header X-B b; } } }"), [warning("add_header", "X-A", "2", "3")]);
@@ -32,7 +30,6 @@ fn proxy_pass_slash_mismatches() {
     assert_eq!(found("location ^~ /api {\nproxy_pass http://127.0.0.1:8081/v1/;\n}"), [warning("http://127.0.0.1:8081/v1/", "/api", "/api/x", "/v1//x")]);
     assert_eq!(found("location / {\nproxy_pass http://unix:/tmp/s.sock:/v1;\n}"), [warning("http://unix:/tmp/s.sock:/v1", "/", "/x", "/v1x")]);
     assert_eq!(found("location / { location /api/ {\nproxy_pass https://b/v1;\n} }").len(), 1);
-    // no URI part, slashes that agree, exact and regex locations, variables and rewrites
     for text in ["location /api/ { proxy_pass http://b; }", "location /api/ { proxy_pass http://b/; }", "location /api { proxy_pass http://b/v1; }",
         "location = /api { proxy_pass http://b/v1/; }", "location ~ ^/api { proxy_pass http://b; }", "location /api { proxy_pass http://unix:/tmp/s.sock; }",
         "location /api/ { proxy_pass http://b/v1$request_uri; }", "location /api/ { rewrite ^ /x break; proxy_pass http://b/v1; }"] {
@@ -44,7 +41,6 @@ fn proxy_pass_slash_mismatches() {
 fn fastcgi_traps_found() {
     let warned = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
     let script = "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;";
-    // No SCRIPT_FILENAME: none at all, only others, or the location's own params replacing the server's.
     let w = warned("location /x { fastcgi_pass 127.0.0.1:9000; }");
     assert_eq!(w.len(), 1);
     assert_eq!(w[0].0, "t.conf:2");
@@ -52,11 +48,9 @@ fn fastcgi_traps_found() {
     assert_eq!(warned("location /x { fastcgi_param QUERY_STRING $query_string; fastcgi_pass 127.0.0.1:9000; }").len(), 1);
     let w = warned(&format!("{script}\nlocation /x {{ fastcgi_param A b; fastcgi_pass 127.0.0.1:9000; }}"));
     assert_eq!(w.iter().map(|w| w.1.split_once(':').map_or("", |s| s.0)).collect::<Vec<_>>(), ["\"fastcgi_param SCRIPT_FILENAME\" of t.conf", "no \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\""]);
-    // Inherited from the server, or set in the location.
     assert!(warned(&format!("{script}\nlocation /x {{ fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
     assert!(warned(&format!("location /x {{ {script} fastcgi_pass 127.0.0.1:9000; }}")).is_empty());
     assert!(warned("location /x { }").is_empty());
-    // A .php regex location without a check that the script exists.
     for loc in ["location ~ \\.php$", "location ~ \\.php", "location ~* \\.PHP$", "location ~ [^/]\\.php(/|$)"] {
         let w = warned(&format!("{loc} {{ {script} fastcgi_split_path_info ^(.+\\.php)(/.+)$; fastcgi_pass 127.0.0.1:9000; }}"));
         assert_eq!(w.len(), 1, "{loc}");
@@ -88,7 +82,6 @@ fn location_order_traps() {
     assert_eq!(warned("location ~ . { }\nlocation ~ \\.js$ { }"),
         [(at(3), "location \"~ \\.js$\" is never used: location \"~ .\" of t.conf:2 before it matches every URI".to_string())]);
     assert_eq!(warned("location ~* \\.JPG$ { }\nlocation ~ \\.JPG$ { }").len(), 1);
-    // ^~, an unrelated regex, a longer ^~ prefix, location /, nested locations, ~ before ~*
     assert!(warned("location ^~ /static/ { }\nlocation ~ \\.js$ { }").is_empty());
     assert!(warned("location /static/ { }\nlocation ~ ^/api/ { }").is_empty());
     assert!(warned("location /static/ { }\nlocation ^~ /static/a { }\nlocation ~ ^/static/a { }").is_empty());
@@ -97,7 +90,6 @@ fn location_order_traps() {
     assert!(warned("location ~ \\.JPG$ { }\nlocation ~* \\.JPG$ { }").is_empty());
     assert!(warned("location ~ \\.js$ { }\nlocation ~ \\.css$ { }").is_empty());
     assert_eq!(regex_sample("^/(?<x>a|b)[0-9]+\\.(js|css)$"), "/a0.js");
-    // only "twinx check" says it
     assert!(build_text("http { server { location /s/ { } location ~ \\.js$ { } } }").unwrap().conflicts.is_empty());
 }
 
@@ -109,7 +101,6 @@ fn try_files_skipped_by_if() {
     assert_eq!(warned("http { server { location / {\nif ($arg_a) { add_header X-A a; }\ntry_files $uri /f;\n}\nlocation /b { location /b/c {\ntry_files $uri /f;\nif ($arg_b) { rewrite ^ /x break; } } } } }"),
         [warning("3", "2"), warning("6", "7")]);
     assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) { rewrite ^/a /x; } } } }"), [warning("2", "3")]);
-    // the if leaves, there is no try_files, or the try_files is in another level
     assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { return 404; } } } }").is_empty());
     assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ /x last; } } } }").is_empty());
     assert!(warned("http { server { location / { try_files $uri /f; if ($arg_a) { rewrite ^ /x redirect; } } } }").is_empty());
@@ -146,7 +137,6 @@ fn analysis_knows_a_variable_from_a_skipped_directive() {
     let text = "http {\nmap $http_upgrade $skipped_map_upgrade { default upgrade; '' close; }\ngeo $skipped_geo_inner { default 0; 10.0.0.0/8 1; }\nperl_set $skipped_split 'sub { }';\nserver {\nlisten 127.0.0.1:8080;\nif ($skipped_geo_inner) { return 403; }\nlocation / {\nproxy_set_header Connection $skipped_map_upgrade;\nadd_header X-Variant $skipped_split;\nproxy_pass http://127.0.0.1:8081;\n}\n}\n}\n";
     let (built, notes) = analyzed(text);
     assert!(built.is_ok(), "{built:?}");
-    // map and geo are implemented, so they define their variables without a note.
     assert_eq!(notes, [
         "t.conf:4: unknown directive \"perl_set\"",
         "t.conf:4: the value of $skipped_split (\"perl_set\") is not known",
@@ -155,7 +145,6 @@ fn analysis_knows_a_variable_from_a_skipped_directive() {
 
 #[test]
 fn analysis_does_not_look_into_the_entries_of_a_data_block() {
-    // Entries named like directives twinx does not implement would each be noted if read as directives.
     let text = "http {\nsplit_clients $remote_addr $data_split { 50% gzip_proxied; * accept_mutex; }\nmap $uri $data_map { default 0; gzip_proxied 1; accept_mutex 2; }\nserver { listen 127.0.0.1:8080; add_header X $data_map$data_split; }\n}\n";
     let (built, notes) = analyzed(text);
     assert!(built.is_ok(), "{built:?}");
@@ -167,16 +156,13 @@ fn analysis_knows_the_variables_of_nginx_that_twinx_does_not_provide() {
     let text = "http {\nlog_format f '$upstream_cache_etag $grpc_internal_trailers';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X ${upstream_cache_last_modified}.$upstream_cache_etag;\nadd_header Y $grpc_internal_trailers;\n}\n}\n";
     let (built, notes) = analyzed(text);
     assert!(built.is_ok(), "{built:?}");
-    // Each once, where it is first used.
     assert_eq!(notes, [
         "t.conf:2: the value of $upstream_cache_etag is not known: twinx does not provide it",
         "t.conf:2: the value of $grpc_internal_trailers is not known: twinx does not provide it",
         "t.conf:5: the value of $upstream_cache_last_modified is not known: twinx does not provide it",
     ]);
-    // An unknown variable still stops the reading, as in nginx.
     let (built, _) = analyzed("http { server { listen 127.0.0.1:8080; add_header X $upstream_cache_etag$nope; } }");
     assert!(built.unwrap_err().starts_with("unknown \"nope\" variable"));
-    // When serving, nothing changes.
     assert!(build_text("http { server { listen 127.0.0.1:8080; add_header X $upstream_cache_etag; } }").unwrap_err().starts_with("unknown \"upstream_cache_etag\" variable"));
 }
 
@@ -208,32 +194,24 @@ fn analysis_skips_what_twinx_does_not_implement() {
         "t.conf:6: \"image_filter_buffer\" directive is not supported by twinx: it needs libgd",
         "t.conf:8: host \"late.invalid\" not resolved",
     ]);
-    // Each is looked for wherever directives are read: in upstream, if and limit_except too.
     let (built, notes) = analyzed("events { } http { upstream u { server 127.0.0.1:8081; perl d; } server { if ($uri) { perl b; } location / { if ($uri) { perl c; } limit_except GET { perl a; } } } }");
     assert!(built.is_ok(), "{built:?}");
     assert_eq!(notes, ["t.conf:1: unknown directive \"perl\""; 4]);
-    // Serving still stops at each, as not implemented by twinx, as nginx's blocks and load_module.
     let not_implemented = |n: &str| format!("\"{n}\" directive is not implemented by twinx in t.conf:1");
     assert_eq!(build_text("stream { server { listen 1; return 1; open_log_file_cache off; } }").unwrap_err(), not_implemented("open_log_file_cache"));
-    // A name nginx does not have stays unknown.
     assert_eq!(build_text("http { brotli on; }").unwrap_err(), "unknown directive \"brotli\" in t.conf:1");
 }
 
 #[test]
 fn analysis_notes_what_a_directive_twinx_has_does_not_implement() {
-    // A charset_map to utf-8 is noted, and what follows is still read.
     let text = "http {\ncharset_map koi8-r utf-8 { C0 D18E; }\ncharset_map koi8-r windows-1251 { C0 FE; }\nserver { listen 127.0.0.1:8080; }\n}\nstream { }\n";
     let (built, notes) = analyzed(text);
     assert_eq!(built.unwrap().servers.len(), 1);
-    // Skipped directives are noted first, as they are left out before the rest is read.
     assert_eq!(notes, ["t.conf:2: \"charset_map\" to \"utf-8\" is not implemented by twinx"]);
-    // So is a "set" of $proxy_host or $proxy_port.
     let (built, notes) = analyzed("http {\nserver {\nset $proxy_host x;\nlocation / { set $proxy_port 1; }\n}\n}");
     assert!(built.is_ok(), "{built:?}");
     assert_eq!(notes, ["t.conf:3: \"set\" of the \"$proxy_host\" variable is not implemented by twinx", "t.conf:4: \"set\" of the \"$proxy_port\" variable is not implemented by twinx"]);
-    // What nginx refuses is still refused.
     assert_eq!(analyzed("http { charset_map utf-8 koi8-r { } }").0.unwrap_err(), "\"charset_map\" with \"utf-8\" charset should be given in the second column in t.conf:1");
-    // Serving still stops at each.
     assert_eq!(build_text("http { charset_map koi8-r utf-8 { C0 D18E; } }").unwrap_err(), "\"charset_map\" to \"utf-8\" is not implemented by twinx in t.conf:1");
     assert_eq!(build_text("http { server { set $proxy_port 1; } }").unwrap_err(), "\"set\" of the \"$proxy_port\" variable is not implemented by twinx in t.conf:1");
 }
@@ -247,29 +225,23 @@ fn analysis_keeps_what_it_skips_at_each_level() {
         let found: Vec<_> = if inherited { l.skipped_inherited(name).collect() } else { l.skipped_here(name).collect() };
         found.iter().map(|s| format!("{} {} {}:{} {}", s.name, s.args.join(" "), s.file, s.line, s.level)).collect::<Vec<_>>()
     };
-    // Each is kept with its arguments, file, line and level.
     assert_eq!(at(&s.level, "fastcgi_param", false), ["fastcgi_param B 2 t.conf:4 server", "fastcgi_param C 3 if_not_empty t.conf:5 server"]);
     assert_eq!(at(&s.level, "fastcgi_index", false), ["fastcgi_index i.php t.conf:6 server"]);
-    // As nginx merges an array, the inner level's own replace the outer ones, of the same name only.
     assert_eq!(at(a, "fastcgi_param", true), ["fastcgi_param D 4 t.conf:8 location"]);
     assert_eq!(at(a, "fastcgi_index", true), ["fastcgi_index i.php t.conf:6 server"]);
     assert!(at(a, "fastcgi_index", false).is_empty());
-    // A level with none of its own inherits the outer ones, through nested locations too.
     assert!(at(b, "fastcgi_param", false).is_empty());
     assert_eq!(at(b, "fastcgi_param", true), at(&s.level, "fastcgi_param", true));
     assert_eq!(at(c, "fastcgi_param", true), at(&s.level, "fastcgi_param", true));
     let http = analyzed("http { fastcgi_param A 1; server { } }").0.unwrap();
     assert_eq!(at(&http.servers[0].level, "fastcgi_param", true), ["fastcgi_param A 1 t.conf:1 http"]);
-    // Inside if.
     let Some(Op::If(_, _, inner, _)) = a.script.first() else { panic!("{:?}", a.script) };
     assert_eq!(at(inner, "fastcgi_param", true), ["fastcgi_param D 4 t.conf:8 location"]);
-    // Nothing is kept when serving.
     assert!(build_text("http { server { } }").unwrap().servers[0].level.skipped.is_empty());
 }
 
 #[test]
 fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
-    // As nginx 1.30.6 refuses each.
     let refused = |text: &str| analyzed(text).0.unwrap_err();
     assert_eq!(refused("userid_p3p x;\nevents { }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
     assert_eq!(refused("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"), "\"map\" directive is not allowed here in t.conf:5");
@@ -278,17 +250,14 @@ fn analysis_refuses_a_skipped_directive_where_nginx_does_not_allow_it() {
     assert_eq!(refused("events { } http { server { location / { if ($uri) { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
     assert_eq!(refused("events { } http { server { location / { limit_except GET { userid_p3p x; } } } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
     assert_eq!(refused("events { } http { upstream u { server 127.0.0.1:1; userid_p3p x; } }"), "\"userid_p3p\" directive is not allowed here in t.conf:1");
-    // Where nginx allows it, it is only noted and left out, inside a skipped block too.
     let (built, notes) = analyzed("events { } stream { upstream u { server 127.0.0.1:1; } server { listen 1; open_log_file_cache off; proxy_pass u; } }");
     assert!(built.is_ok(), "{built:?}");
     assert_eq!(notes, ["t.conf:1: \"open_log_file_cache\" directive is not implemented by twinx"]);
-    // Serving is unchanged: it stops at the directive.
     assert_eq!(build_text("stream { server { listen 1; return 1; open_log_file_cache off; } }").unwrap_err(), "\"open_log_file_cache\" directive is not implemented by twinx in t.conf:1");
 }
 
 #[test]
 fn analysis_reads_stream_and_mail_with_the_table() {
-    // As nginx 1.30.6 refuses each, though twinx serves neither.
     let refused = |text: &str| analyzed(text).0.unwrap_err();
     let not_allowed = |name: &str, line: usize| format!("\"{name}\" directive is not allowed here in t.conf:{line}");
     let invalid = |name: &str, line: usize| format!("invalid number of arguments in \"{name}\" directive in t.conf:{line}");
@@ -298,16 +267,13 @@ fn analysis_reads_stream_and_mail_with_the_table() {
     assert_eq!(refused("events { }\nstream {\nupstream u {\nserver 127.0.0.1:1;\nproxy_timeout 1s;\n}\n}"), not_allowed("proxy_timeout", 5));
     assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nuserid_p3p x;\n}\n}"), not_allowed("userid_p3p", 5));
     assert_eq!(refused("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"), invalid("protocol", 5));
-    // A stream directive in http is refused there too.
     assert_eq!(refused("events { }\nhttp {\nproxy_timeout 1s;\n}"), not_allowed("proxy_timeout", 3));
-    // Each directive is noted as not implemented, and what comes after is read to the end.
     let text = "events { }\nstream {\nopen_log_file_cache off;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
     let (built, notes) = analyzed(text);
     let built = built.unwrap();
     assert_eq!((built.servers.len(), built.mail.len(), built.stream.len()), (1, 1, 1));
     let noted = |n: &str, line: usize| format!("t.conf:{line}: \"{n}\" directive is not implemented by twinx");
     assert_eq!(notes, [noted("open_log_file_cache", 3)]);
-    // One nginx does not have is noted as unknown, as in http.
     let (built, notes) = analyzed("events { } stream { server { listen 1; foo_bar 1; } }");
     assert!(built.is_ok(), "{built:?}");
     assert_eq!(notes.last().unwrap(), "t.conf:1: unknown directive \"foo_bar\", perhaps from a third-party module");
@@ -316,15 +282,12 @@ fn analysis_reads_stream_and_mail_with_the_table() {
 #[test]
 fn analysis_checks_the_variables_stream_uses() {
     let read = |text: &str| analyzed(text).0.map(|_| ());
-    // Those nginx has in stream, and those stream defines anywhere in it, are known.
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn \"$remote_addr ${ssl_preread_server_name}\";\n}\n}"), Ok(()));
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_pass $m;\n}\nmap $remote_addr $m { default 127.0.0.1:1; }\n}"), Ok(()));
     assert_eq!(read("events { }\nstream {\nmap $remote_addr $n { ~(?<oct>\\d+) $oct; }\nserver {\nlisten 1;\nset $s $n;\nreturn \"$s$1\";\n}\n}"), Ok(()));
-    // An http-only variable and an unknown one are refused, as nginx refuses them.
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn $request_uri;\n}\n}"), Err("unknown \"request_uri\" variable in t.conf:5".into()));
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nreturn ${nope}x;\n}\n}"), Err("unknown \"nope\" variable in t.conf:5".into()));
     assert_eq!(read("events { }\nstream {\nmap $nope $m { default 1; }\n}"), Err("unknown \"nope\" variable in t.conf:3".into()));
-    // A directive that takes a plain string is left alone, and mail has no variables.
     assert_eq!(read("events { }\nstream {\nserver {\nlisten 1;\nproxy_ssl_ciphers $nope;\n}\n}"), Ok(()));
     assert_eq!(read("events { }\nmail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 1;\nprotocol smtp;\nauth_http_header X-V $nope;\n}\n}"), Ok(()));
 }
@@ -342,11 +305,9 @@ fn analysis_skips_what_nginx_does_not_have_either() {
         "t.conf:8: \"access_by_lua_file\" is Lua (lua-nginx-module), which twinx does not run",
         "t.conf:10: host \"late.invalid\" not resolved",
     ]);
-    // A block of an unknown directive goes with it, and a types block is not looked into.
     let (built, notes) = analyzed("http { types { text/html html; } server { listen 127.0.0.1:8080; geoip2 /x.mmdb { $c country; } } }");
     assert!(built.is_ok(), "{built:?}");
     assert_eq!(notes, ["t.conf:1: unknown directive \"geoip2\", perhaps from a third-party module"]);
-    // Serving still stops at each.
     assert_eq!(build_text("http { more_set_headers \"X: y\"; }").unwrap_err(), "unknown directive \"more_set_headers\" in t.conf:1");
     assert_eq!(build_text("http { server { modsecurity on; } }").unwrap_err(), "unknown directive \"modsecurity\" in t.conf:1");
     assert_eq!(build_text("http { server { location / { access_by_lua_file x.lua; } } }").unwrap_err(), "unknown directive \"access_by_lua_file\" in t.conf:1");
@@ -359,9 +320,7 @@ fn analysis_does_not_take_the_entries_of_a_data_block_as_directives() {
         let text = format!("events {{ }}\nhttp {{\n{block}\nserver {{\nlisten 127.0.0.1:8080;\nlocation / {{ }}\nlocation /after {{ }}\n}}\n}}\n");
         let (built, notes) = analyzed(&text);
         let config = built.unwrap_or_else(|e| panic!("{name}: {e}"));
-        // Read to the end: the locations after the block are there.
         assert_eq!(config.servers[0].locations.len(), 2, "{name}");
-        // Nothing inside the block is noted.
         assert_eq!(notes, Vec::<String>::new(), "{name}");
         for n in &notes {
             assert!(!n.contains("unknown directive") && !n.contains("is Lua") && !n.contains("\"gzip_proxied\""), "{name}: {n}");
@@ -374,8 +333,6 @@ fn analysis_does_not_take_the_entries_of_a_data_block_as_directives() {
 
 #[test]
 fn analysis_notes_and_skips_every_lua_directive() {
-    // Lua code with braces, quotes, words that are directives and no semicolons, which a
-    // block directive is left out with.
     let lua = "{\nlocal t = { proxy_pass = 1, gzip_proxied = \"}\" }\nif ngx.var.uri then ngx.say(\"{\") end\nmore_set_headers(t)\n}";
     let mut passed = 0;
     for &(name, block) in crate::lua_directives::LUA_DIRECTIVES {
@@ -387,10 +344,8 @@ fn analysis_notes_and_skips_every_lua_directive() {
         assert_eq!(notes, [format!("t.conf:6: \"{name}\" is Lua (lua-nginx-module), which twinx does not run")], "{name}");
         passed += 1;
     }
-    // lua-nginx-module v0.10.31: 88 directives, 19 of them blocks.
     assert_eq!(passed, 88);
     assert_eq!(crate::lua_directives::LUA_DIRECTIVES.iter().filter(|l| l.1).count(), 19);
-    // None of them is a directive nginx has.
     assert!(crate::lua_directives::LUA_DIRECTIVES.iter().all(|l| !nginx_has(l.0)));
 }
 
@@ -429,8 +384,6 @@ fn analysis_opens_logs_as_dev_null() {
 fn analysis_looks_up_no_user() {
     let (built, _) = analyzed("user no-such-user no-such-group; http { }");
     assert!(built.unwrap().user.is_none());
-    // Only the super-user looks users up, and takes "nobody" when none is given.
-    // SAFETY: geteuid() always succeeds.
     if unsafe { libc::geteuid() } == 0 {
         assert!(build_text("user no-such-user; http { }").unwrap_err().starts_with("getpwnam(\"no-such-user\") failed"));
         assert!(build_text("http { }").unwrap().user.is_some());
@@ -450,7 +403,6 @@ fn analysis_loads_no_certificate() {
         "t.conf:2: ssl_password_file \"p\" not loaded", "t.conf:2: ssl_session_ticket_key \"k\" not loaded", "t.conf:2: ssl_stapling_file \"s.der\" not loaded",
         "t.conf:2: ssl_conf_command \"c.crt\" not loaded", "t.conf:2: ssl_conf_command \"c.key\" not loaded",
     ]);
-    // A certificate named by variables is loaded only by a handshake.
     let (built, notes) = analyzed("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; } }");
     assert!(built.is_ok() && notes.is_empty(), "{notes:?}");
 }
@@ -484,7 +436,6 @@ fn analysis_resolves_no_host() {
     assert_eq!(build_text(text).unwrap_err(), "host not found in upstream \"no-such-host.invalid:8081\" in t.conf:1");
     assert_eq!(analyzed("http { upstream u { server a.invalid:0; } }").0.unwrap_err(), "invalid port in upstream \"a.invalid:0\" in t.conf:1");
     assert_eq!(analyzed("http { server { listen a.invalid:0; } }").0.unwrap_err(), "invalid port in \"a.invalid:0\" of the \"listen\" directive in t.conf:1");
-    // A name of a listen is any address on its port, so two of them are the same.
     assert_eq!(analyzed("http { server { listen a.invalid:80; listen b.invalid:80; } }").0.unwrap_err(), "a duplicate listen 0.0.0.0:80 in t.conf:1");
 }
 

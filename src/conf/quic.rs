@@ -1,8 +1,5 @@
-//! The quic module: the QUIC and HTTP/3 directives.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const QUIC_DIRECTIVES: &[Spec] = &[
     ("http3_stream_buffer_size", HTTP | SRV, 1, 1, false),
     ("quic_retry", HTTP | SRV, 1, 1, false),
@@ -14,12 +11,10 @@ pub(super) const QUIC_DIRECTIVES: &[Spec] = &[
     ("quic_host_key", HTTP | SRV, 1, 1, false),
 ];
 
-// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! quic_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub http3_stream_buffer_size: u64 = 64 << 10,
     pub quic_retry: bool,
     pub quic_gso: bool,
-    /// The contents of the "quic_host_key" file: the stateless reset and address validation token keys derive from it.
     pub quic_host_key: Option<std::sync::Arc<[u8]>>,
     pub http3: bool = true,
     pub http3_hq: bool,

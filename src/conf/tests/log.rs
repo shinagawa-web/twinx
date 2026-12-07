@@ -22,7 +22,6 @@ fn inherits_and_overrides_error_log() {
     assert!(build_text("http { } error_log;").is_err());
 }
 
-// The error texts are those of nginx 1.30.6.
 #[test]
 fn error_log_levels() {
     for text in ["error_log a.log bogus;", "http { error_log a.log bogus; }", "http { server { location / { error_log stderr bogus; } } }", "error_log a.log warn debug_http;"] {

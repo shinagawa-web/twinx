@@ -18,8 +18,6 @@ pub enum Stream {
 #[derive(Debug)]
 pub struct Pipe { pub end: tokio::io::DuplexStream, pub reader: Option<Box<tokio::sync::watch::Receiver<()>>>, pub failed: Option<Failed> }
 
-/// How the connection behind a pipe failed, if it did: once the pipe is read to its end, reading it
-/// fails so, rather than ending as a whole answer would.
 pub type Failed = std::sync::Arc<std::sync::OnceLock<(Option<i32>, std::io::ErrorKind)>>;
 
 impl From<tokio::io::DuplexStream> for Pipe {
@@ -76,7 +74,6 @@ impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf) };
-        // A TLS alert answering what was read would otherwise wait for the next write.
         let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) => false, Stream::Server(s) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }
         match read {
@@ -162,7 +159,6 @@ pub async fn read_more<S: AsyncRead + Unpin>(s: &mut S, buf: &mut Vec<u8>, max: 
     let mut spare = ReadBuf::uninit(&mut buf.spare_capacity_mut()[..max]);
     std::future::poll_fn(|cx| Pin::new(&mut *s).poll_read(cx, &mut spare)).await?;
     let n = spare.filled().len();
-    // SAFETY: the reader filled the first n bytes past the length.
     unsafe { buf.set_len(buf.len() + n) };
     Ok(n)
 }
@@ -192,7 +188,6 @@ pub async fn write_all<S: AsyncWrite + Unpin>(s: &mut S, data: &[u8], time: Opti
 
 pub async fn write_vectored<S: AsyncWrite + Unpin>(s: &mut S, mut bufs: &mut [IoSlice<'_>], time: Option<Duration>) -> bool {
     loop {
-        // Empty slices are left out: a write of nothing would look like a closed connection.
         IoSlice::advance_slices(&mut bufs, 0);
         if bufs.is_empty() { break }
         let Some(n) = write_once(s, bufs, time).await else { return false };
@@ -213,7 +208,6 @@ pub fn sendfile(tcp: &TcpStream, file: &std::fs::File, at: u64, n: usize) -> std
     use std::os::fd::AsRawFd;
     let mut at = at as libc::off_t;
     tcp.try_io(tokio::io::Interest::WRITABLE, || {
-        // SAFETY: both descriptors are open, and the offset lives through the call.
         match unsafe { libc::sendfile(tcp.as_raw_fd(), file.as_raw_fd(), &mut at, n) } {
             -1 => Err(std::io::Error::last_os_error()),
             n => Ok(n as usize),
@@ -274,7 +268,6 @@ impl Writing<'_, '_> {
 
 fn hung_up(fd: std::os::fd::RawFd) -> bool {
     let mut fd = libc::pollfd { fd, events: libc::POLLRDHUP, revents: 0 };
-    // SAFETY: fd is one pollfd that lives through the call.
     unsafe { libc::poll(&mut fd, 1, 0) != 0 }
 }
 

@@ -31,8 +31,6 @@ pub struct Shared {
     pub internal: std::sync::atomic::AtomicBool,
     pub body_read: std::sync::atomic::AtomicBool,
     pub timedout: std::sync::atomic::AtomicBool,
-    /// reset_timedout_connection of the location that ends the request (after rewrite...last,
-    /// error_page and internal redirects), as nginx reads it from the request it frees.
     pub reset_timedout: std::sync::atomic::AtomicBool,
     pub limit_req: std::sync::OnceLock<&'static str>,
     pub limited: std::sync::Mutex<Option<Box<crate::http::Response>>>,
@@ -46,9 +44,7 @@ pub struct Shared {
     pub slice_range: std::sync::Mutex<Option<String>>,
     pub userid: std::sync::Mutex<Option<std::sync::Arc<crate::userid::Userid>>>,
     pub userid_ctx: std::sync::Mutex<Option<crate::userid::Ctx>>,
-    /// The error logs of the location when its uninitialized_variable_warn is on, else None.
     pub uninitialized: std::sync::Mutex<Option<Vec<(std::sync::Arc<crate::log::Log>, usize)>>>,
-    /// The variables this request has been warned of, as nginx keeps the empty value it gave them.
     pub warned: std::sync::Mutex<Vec<String>>,
 }
 
@@ -65,7 +61,6 @@ pub struct Files {
 }
 
 impl Files {
-    /// $fastcgi_script_name and $fastcgi_path_info, as ngx_http_fastcgi_split gives them.
     fn fastcgi_split(&self, r: &Request) -> (String, String) {
         let (mut script, path_info) = match self.fastcgi_split.as_ref().and_then(|re| re.captures(&r.uri)) {
             Some(c) if c.len() >= 3 => (c.get(1).map_or("", |m| m.as_str()).to_string(), c.get(2).map_or("", |m| m.as_str()).to_string()),
@@ -100,14 +95,12 @@ pub(crate) fn hostname() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
         let mut buf = [0u8; 256];
-        // SAFETY: the buffer is as long as the length given.
         let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
         if ok { String::from_utf8_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]).to_ascii_lowercase() } else { String::new() }
     })
 }
 
 fn tcpinfo(fd: i32, which: u8) -> Option<u32> {
-    // SAFETY: tcp_info is plain data, and the length given is its size.
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let got = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_INFO, (&raw mut info).cast(), &mut len) };
@@ -231,9 +224,6 @@ pub fn add_user(name: &str) {
     USER.lock().unwrap().push(name.to_string());
 }
 
-/// Variables "set" declares first, which nginx gives ngx_http_rewrite_var as their handler: one read
-/// before it has a value is warned of when uninitialized_variable_warn is on. A variable a regex,
-/// "map" or "auth_request_set" declared before keeps the handler that one gave it, which warns of nothing.
 static SET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn add_set(name: &str) {
@@ -242,15 +232,10 @@ pub fn add_set(name: &str) {
     if !declared && !set.iter().any(|n| n == name) { set.push(name.to_string()); }
 }
 
-/// Whether "set" declares any variable that may be warned of, so that a request keeps the error logs to warn in.
 pub fn set_used() -> bool {
     !SET.lock().unwrap().is_empty()
 }
 
-/// ngx_http_rewrite_var: a variable "set" declares, read before it has a value, makes nginx log
-/// at warn `using uninitialized "NAME" variable` when uninitialized_variable_warn is on. nginx keeps
-/// the empty value it gives the variable for the request, so it warns once a request, and also with
-/// the directive off: a later read, in a location where it is on, finds the kept value and is not warned of.
 fn uninitialized(r: &Request, name: &str) {
     if !SET.lock().unwrap().iter().any(|n| n == name) { return }
     {
@@ -262,25 +247,19 @@ fn uninitialized(r: &Request, name: &str) {
     crate::http::log_to(&logs, r, "warn", &format!("using uninitialized \"{name}\" variable"), "");
 }
 
-/// Whether nginx 1.30.6 defines the variable in `protocol` ("http" or "stream"), by name or by a prefix
-/// such as "http_" or "arg_", as NGINX_VARIABLES lists it.
 pub fn nginx_has(name: &str, protocol: &str) -> bool {
     crate::nginx_variables::NGINX_VARIABLES.iter().filter(|v| v.protocol == protocol)
         .any(|v| if v.prefix { name.starts_with(v.name) } else { v.name == name })
 }
 
 thread_local! {
-    /// The variables nginx has and twinx does not provide, that checking found, each once and in order.
     static UNPROVIDED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Takes the variables nginx has and twinx does not provide that checking has found since the last call.
 pub fn take_unprovided() -> Vec<String> {
     UNPROVIDED.take()
 }
 
-/// A variable twinx does not know: when checking, one nginx has in http is known with its value unknown,
-/// as nginx would read it; otherwise it is refused as nginx refuses it.
 fn unknown(name: &str) -> Result<Var, String> {
     if !crate::config::analyzing() || !nginx_has(name, "http") { return Err(format!("unknown \"{name}\" variable")); }
     UNPROVIDED.with_borrow_mut(|u| if !u.iter().any(|n| n == name) { u.push(name.to_string()) });
@@ -291,15 +270,10 @@ pub fn builtin(name: &str) -> bool {
     !matches!(Var::named(name), None | Some(Var::User(_)))
 }
 
-/// Whether nginx 1.30.6 defines the variable with NGX_HTTP_VAR_CHANGEABLE, so that "set" may assign it:
-/// "args", "limit_rate", "proxy_host", "proxy_port", the "ssl_" variables, those of "map" and "geo",
-/// and those of a prefix such as "http_", which nginx adds as variables of their own.
 pub fn changeable(name: &str) -> bool {
     Var::named(name).is_some_and(|v| matches!(v, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::Set(..)) || kept(&v))
 }
 
-/// Whether nginx keeps the value "set" gives the variable for the rest of the request: it is
-/// cacheable, so the value stored for the request is read back instead of the variable's own.
 fn kept(var: &Var) -> bool {
     matches!(var, Var::Geo(_) | Var::Geoip(_) | Var::Map(_) | Var::Split(_) | Var::SslProtocol | Var::SslServerName | Var::SslSessionReused | Var::SslClientVerify | Var::SslClientSDn
         | Var::SslSessionId | Var::SslCipher | Var::SslCiphers | Var::SslCurve | Var::SslCurves | Var::SslSigalg | Var::SslClientSigalg
@@ -448,9 +422,7 @@ pub enum Var {
     Geoip(&'static str),
     Map(crate::map::Slot),
     Split(crate::split::Slot),
-    /// A changeable variable that "set" assigns: the value "set" gave it, else the variable's own.
     Set(String, Box<Var>),
-    /// A variable of nginx that twinx does not provide, known only when checking.
     Unprovided(String),
 }
 
@@ -499,7 +471,6 @@ impl Var {
         let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
         let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
-        // A changeable variable that "set" assigns somewhere has the value "set" gave it, once set.
         let var = var.map(|v| if (kept(&v) || is_prefixed) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
@@ -555,8 +526,6 @@ impl Var {
             Var::SslCurves => r.ssl.as_ref()?.curves.clone(),
             Var::SslAlpnProtocol => r.ssl.as_ref()?.alpn.clone(),
             Var::SslNone => { r.ssl.as_ref()?; String::new() }
-            // nginx gives "1" while the handshake is not complete, that is for a request read from
-            // early data: only the first one on the connection.
             Var::SslEarlyData => if r.ssl.as_ref()?.early && r.requests == 1 { "1".to_string() } else { String::new() },
             Var::DocumentRoot => r.shared.files.lock().unwrap().clone()?.root(r, s),
             Var::FastcgiScriptName => r.shared.files.lock().unwrap().clone()?.fastcgi_split(r).0,
@@ -659,7 +628,6 @@ pub fn bytes(s: &str) -> Vec<u8> {
     out
 }
 
-/// The characters that stand for a byte all begin with the byte 0xf4 in UTF-8.
 pub fn plain(utf8: &[u8]) -> bool {
     !utf8.contains(&0xf4)
 }
@@ -674,7 +642,6 @@ fn joined(headers: &[(String, String)], name: &str, sep: &str) -> Option<String>
     (!values.is_empty()).then(|| values.join(sep))
 }
 
-/// As in nginx, a pair that starts with the name but has no "=" after it hides the pair that follows.
 pub fn cookie(headers: &[(String, String)], name: &str) -> Option<String> {
     for (_, line) in headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("cookie")) {
         let (b, mut at) = (line.as_bytes(), 0);
@@ -916,7 +883,6 @@ pub(crate) mod tests {
         r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
         *r.shared.files.lock().unwrap() = Some(Files { root: "/".into(), ..Files::default() });
         assert_eq!(Template::parse("$realpath_root").unwrap().render(&r, &Sent::default()), "/");
-        // $fastcgi_script_name and $fastcgi_path_info: the URI split, fastcgi_index after a "/".
         let fcgi = Template::parse("[$fastcgi_script_name][$fastcgi_path_info]").unwrap();
         assert_eq!(fcgi.render(&r, &Sent::default()), "[/a][]");
         let split = |uri: &str| {
@@ -1043,16 +1009,12 @@ pub(crate) mod tests {
     #[test]
     fn variables_of_nginx_that_twinx_does_not_provide() {
         let parse = |s: &str| crate::config::analysis(|| (Template::parse(s), take_unprovided())).0;
-        // When checking, they are known, each taken once, and have no value.
         let (t, taken) = parse("$upstream_cache_last_modified $upstream_cache_etag $grpc_internal_trailers $upstream_cache_etag");
         assert_eq!(t.unwrap().render(&request(), &Sent::default()), "   ");
         assert_eq!(taken, ["upstream_cache_last_modified", "upstream_cache_etag", "grpc_internal_trailers"]);
-        // Those twinx provides, and nginx's prefixes twinx provides, are not taken.
         let (t, taken) = parse("$uri $sent_http_x_foo $upstream_http_x");
         assert!(t.is_ok() && taken.is_empty(), "{taken:?}");
-        // A variable nginx does not have is refused as nginx refuses it.
         assert_eq!(parse("$upstream_cache_last_modified$nope").0.unwrap_err(), "unknown \"nope\" variable");
-        // When serving, nothing changes.
         assert_eq!(Template::parse("$upstream_cache_last_modified").unwrap_err(), "unknown \"upstream_cache_last_modified\" variable");
         assert!(take_unprovided().is_empty());
     }
@@ -1065,13 +1027,11 @@ pub(crate) mod tests {
         for name in ["bytes_received", "geoip_country_code", "proxy_protocol_tlv_x", "upstream_addr"] {
             assert!(nginx_has(name, "stream"), "{name}");
         }
-        // An http variable is not a stream one, nor a stream variable an http one.
         for name in ["fastcgi_script_name", "http_host", "request_uri"] {
             assert!(!nginx_has(name, "stream"), "{name}");
         }
         assert!(!nginx_has("bytes_received", "http"));
         assert!(!nginx_has("nope", "http") && !nginx_has("nope", "stream"));
-        // A prefix alone matches, as nginx compares the prefix only.
         assert!(nginx_has("arg_", "http"));
     }
 

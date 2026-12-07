@@ -1,14 +1,10 @@
-//! The mirror module: the mirror directives.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const MIRROR_DIRECTIVES: &[Spec] = &[
     ("mirror", HSL, 1, 1, false),
     ("mirror_request_body", HSL, 1, 1, false),
 ];
 
-// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
 macro_rules! mirror_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub mirror: Vec<String>,
     pub mirror_request_body: bool = true,

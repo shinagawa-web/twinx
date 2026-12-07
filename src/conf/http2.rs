@@ -1,14 +1,7 @@
-//! The http2 module: the HTTP/2 directives.
-
 use super::*;
 
-/// This module's directives, its rows of `DIRECTIVES` (see `Spec` in mod.rs).
 pub(super) const HTTP2_DIRECTIVES: &[Spec] = &[
     ("http2", HTTP | SRV, 1, 1, false),
-    // no-op `http2_max_field_size` / `http2_max_header_size` / `http2_max_requests`: obsolete in
-    // nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for
-    // `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and
-    // the answers are the same.
     ("http2_max_field_size", HTTP | SRV, 1, 1, false),
     ("http2_max_header_size", HTTP | SRV, 1, 1, false),
     ("http2_max_requests", HTTP | SRV, 1, 1, false),
@@ -25,7 +18,15 @@ pub(super) const HTTP2_DIRECTIVES: &[Spec] = &[
     ("http2_max_concurrent_streams", HTTP | SRV, 1, 1, false),
 ];
 
-// The fields of `Level` for this module's directives, with nginx's defaults (see `level!` in mod.rs).
+#[allow(dead_code)]
+pub(super) const HTTP2_NOTES: &[(&str, &str, &str)] = &[
+    (
+        "no-op",
+        "http2_max_field_size` / `http2_max_header_size` / `http2_max_requests",
+        "obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the answers are the same.",
+    ),
+];
+
 macro_rules! http2_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub http2_chunk_size: usize = 8 << 10,
     pub http2_body_preread_size: i64 = 1 << 16,
@@ -39,15 +40,11 @@ impl Builder<'_> {
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "http2" => level.http2 = flag(d).map_err(at)?,
-            // Obsolete: nginx only warns, whatever the value.
             "http2_max_field_size" | "http2_max_header_size" | "http2_max_requests" | "http2_idle_timeout" | "http2_recv_timeout" => {
                 let instead = match d.name.as_str() { "http2_max_requests" => "keepalive_requests", "http2_idle_timeout" => "keepalive_timeout", "http2_recv_timeout" => "client_header_timeout", _ => "large_client_header_buffers" };
                 self.obsolete.push(format!("the \"{}\" directive is obsolete, use the \"{instead}\" directive instead in {}", d.name, d.at));
             }
             "http2_push" | "http2_push_preload" | "http2_max_concurrent_pushes" => self.obsolete.push(format!("the \"{}\" directive is obsolete, ignored in {}", d.name, d.at)),
-            // Only checked: they size nginx's own memory (the pool of an HTTP/2 connection,
-            // each worker's read buffer, the table that finds a stream by its id), not what a
-            // client gets; twinx's HTTP/2 library keeps its own.
             "http2_pool_size" => { pool_size(&d.name, size(&d.args[0]).map_err(|_| invalid())?).map_err(at)?; }
             "http2_recv_buffer_size" => if size(&d.args[0]).map_err(|_| invalid())? <= 16 { return Err(at(format!("\"{}\" directive value is too small", d.name))) },
             "http2_streams_index_size" => {

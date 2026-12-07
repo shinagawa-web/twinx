@@ -1,11 +1,5 @@
-//! The analysis module: the free functions that find what nginx accepts but does differently from what the configuration seems to say.
-
 use super::*;
 
-/// Finds each server name that an earlier server has on the same address, as nginx does when it
-/// builds the server names of an address: a server without `server_name` has the name "", a name
-/// such as ".example.com" also takes "example.com", and regular expressions never conflict. A QUIC
-/// address is apart from the TCP one on the same port.
 pub(super) fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<(String, String)> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
@@ -38,13 +32,8 @@ pub(super) fn conflicting_names(block: &[Directive], servers: &[Server]) -> Vec<
     conflicts
 }
 
-/// The array directives that a level takes from the one around it only when it has none of its
-/// own, as nginx merges them: one at an inner level drops all those of the outer levels.
 const ARRAYS: [&str; 7] = ["add_header", "add_trailer", "proxy_set_header", "grpc_set_header", "fastcgi_param", "scgi_param", "uwsgi_param"];
 
-/// Finds each entry of an array directive that an inner level (server, location, `if` in
-/// location) drops by having entries of its own, unless the inner level repeats its name.
-/// `add_header_inherit merge` (and `add_trailer_inherit`) keeps them; `off` drops them on purpose.
 pub(super) fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mode { On, Off, Merge }
@@ -78,14 +67,8 @@ pub(super) fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
-/// The regexes that always match a URI, as each one starts with "/".
 const CATCH_ALL: [&str; 13] = ["", ".", "/", "^", "^/", ".*", "^.*", ".*$", "^.*$", "(.*)", "^(.*)$", "^/.*", "^/(.*)"];
 
-/// Finds where nginx's order of picking a location surprises: a regex location that answers a
-/// URI under a prefix location without `^~` (the first regex that matches wins over the longest
-/// prefix), and a regex location that an earlier one always answers before it. Only the locations
-/// at a server's own level are compared, and a prefix with nested locations or `location /` is
-/// left out. Each warning on a prefix names a URI checked against the real regexes.
 pub(super) fn location_order(block: &[Directive]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for server in block.iter().filter(|d| d.name == "server") {
@@ -122,8 +105,6 @@ pub(super) fn location_order(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
-/// A string that a regex is likely to match, taking the first branch of each alternation and
-/// each repeated item once. It is a guess: the caller checks it against the regex.
 pub(super) fn regex_sample(p: &str) -> String {
     let (mut out, mut chars, mut skip, mut depth) = (String::new(), p.chars().peekable(), 0usize, 0usize);
     while let Some(c) = chars.next() {
@@ -174,10 +155,6 @@ pub(super) fn regex_sample(p: &str) -> String {
     out
 }
 
-/// Finds each `if` in a location with `try_files` that can let the request go on in the `if`'s
-/// own configuration: nginx's try_files module has no merge, so when the `if` matches, the
-/// request is served without the location's `try_files`. An `if` with a `return`, or a `rewrite`
-/// that ends with `last`, `redirect` or `permanent` or redirects to a URL, is left alone.
 pub(super) fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
     fn leaves(d: &Directive) -> bool {
         d.name == "return" || d.name == "rewrite" && d.args.len() >= 2

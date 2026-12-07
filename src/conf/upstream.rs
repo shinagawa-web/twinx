@@ -1,5 +1,3 @@
-//! The upstream module: the free functions that read the servers and keepalive of an upstream block.
-
 use super::*;
 
 pub(super) fn peer(args: &[String]) -> Result<Peer, String> {

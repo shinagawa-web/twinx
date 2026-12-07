@@ -13,7 +13,6 @@ use crate::stream::Stream;
 use crate::vars::Template;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-/// Name is a host name kept as it is, unresolved: only reading a configuration for checking and explaining makes one.
 pub enum Addr { Inet(SocketAddr), Unix(Arc<std::path::Path>), Name(Arc<str>, u16) }
 
 impl From<SocketAddr> for Addr {
@@ -238,7 +237,6 @@ impl Conn {
         Conn { stream, h2: None, opened, requests: 1, slot: None, seat: None }
     }
 
-    /// The socket itself is peeked, as tokio may not have seen yet what came.
     fn quiet(&mut self) -> bool {
         self.stream.drained() && matches!(self.peek(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
@@ -247,7 +245,6 @@ impl Conn {
         socket2::SockRef::from(self.stream.tcp().expect("a proxied server is connected over TCP")).peek(&mut [MaybeUninit::uninit()])
     }
 
-    /// Tokio may take it for readable still after what was read last: a peek that would block corrects that.
     fn register(&self, waker: &Waker) -> bool {
         let tcp = self.stream.tcp().expect("a proxied server is connected over TCP");
         loop {
@@ -363,7 +360,6 @@ fn same(a: &[Found], b: &[Found]) -> bool {
 #[derive(Debug)]
 struct Zone(&'static AtomicU32, *mut State);
 
-// SAFETY: the states it points to are read and written only while its lock is held.
 unsafe impl Send for Zone {}
 unsafe impl Sync for Zone {}
 
@@ -381,7 +377,6 @@ impl std::ops::DerefMut for Locked<'_> {
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
         let Some(Zone(lock, states)) = &self.0.zone else { return };
-        // SAFETY: the mapping holds one state per peer and its lock is held.
         unsafe { std::ptr::copy_nonoverlapping(self.1.as_ptr(), *states, self.1.len()) }
         lock.store(0, Ordering::Release);
     }
@@ -480,7 +475,6 @@ impl Upstream {
         let state = self.state.get_mut().unwrap();
         if state.is_empty() { return Ok(()) }
         let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
-        // SAFETY: a new zero filled mapping, aligned to a page, with room for the lock and one state per peer, kept for the life of the process.
         unsafe {
             let states = p.cast::<u8>().add(8).cast::<State>();
             std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
@@ -493,7 +487,6 @@ impl Upstream {
         let mut state = self.state.lock().unwrap();
         if let Some(Zone(lock, states)) = &self.zone {
             while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
-            // SAFETY: the mapping holds one state per peer and its lock is held.
             unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), state.len()) }
         }
         Locked(self, state)
@@ -725,7 +718,6 @@ impl Upstream {
     fn sweep(&self, waker: &Waker) -> Option<Option<Instant>> {
         let (mut cache, now) = (self.cache.lock().unwrap(), Instant::now());
         cache.idle.retain(|i| i.fresh(now) && i.conn.register(waker));
-        // All have the same timeout.
         let first = cache.idle.back().map(|i| i.until);
         cache.waker = first.map(|_| waker.clone());
         first
@@ -1268,7 +1260,6 @@ mod tests {
 
     #[test]
     fn a_worker_shutting_down_keeps_none() {
-        // On a thread of its own, as nothing is kept on it from then on.
         std::thread::spawn(|| block_on(async {
             let (u, u2, (l, addr)) = (keeping(Keepalive::default()), keeping(Keepalive::default()), server());
             let ((a, a_other, _), (b, b_other, _), (c, c_other, _)) = (open(&l).await, open(&l).await, open(&l).await);

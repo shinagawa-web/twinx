@@ -41,7 +41,6 @@ fn worker_rlimit_nofile() {
 
 #[test]
 fn user() {
-    // SAFETY: geteuid() always succeeds.
     if unsafe { libc::geteuid() } == 0 { return }
     let c = build_text("user nobody;\nuser nosuchuser nosuchgroup; http { }").unwrap();
     let warning = "the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in t.conf:";
@@ -52,7 +51,6 @@ fn user() {
 
 #[test]
 fn user_when_analyzing() {
-    // Checking does not know how the server will be started, so it does not warn.
     let c = crate::config::analysis(|| build_text("user nobody; http { }").unwrap()).0;
     assert!(c.warnings.is_empty());
     assert!(c.user.is_none());
@@ -61,7 +59,6 @@ fn user_when_analyzing() {
 #[test]
 fn default_user() {
     let u = super::default_user().unwrap();
-    // SAFETY: as in account().
     let nobody = unsafe { &*libc::getpwnam(c"nobody".as_ptr()) };
     assert_eq!((u.name.as_c_str(), u.uid), (c"nobody", nobody.pw_uid));
     assert_eq!(account("nosuchuser", "nogroup", "").unwrap_err(), "getpwnam(\"nosuchuser\") failed");
@@ -80,13 +77,10 @@ fn worker_cpu_affinity() {
     let c = build_text("worker_processes 3; worker_cpu_affinity 0101 10 10; events { }").unwrap();
     assert_eq!((c.worker_cpus(0), c.worker_cpus(1), c.worker_cpus(2)), (Some(vec![0, 2]), Some(vec![1]), Some(vec![1])));
     assert!(c.warnings.is_empty());
-    // Spaces do not count as CPUs; the last mask serves the workers past the masks.
     let c = build_text("worker_processes 4; worker_cpu_affinity \"1 0\" 0001; events { }").unwrap();
     assert_eq!((c.worker_cpus(0), c.worker_cpus(3)), (Some(vec![1]), Some(vec![0])));
     assert_eq!(c.warnings, ["the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes"]);
-    // One mask for all workers is no mismatch.
     assert!(build_text("worker_processes 4; worker_cpu_affinity 11; events { }").unwrap().warnings.is_empty());
-    // "auto" takes the n-th CPU of the mask, going round it.
     let c = build_text("worker_processes 4; worker_cpu_affinity auto 1010; events { }").unwrap();
     assert_eq!([0, 1, 2, 3].map(|n| c.worker_cpus(n)), [Some(vec![1]), Some(vec![3]), Some(vec![1]), Some(vec![3])]);
     assert!(c.warnings.is_empty());
@@ -110,7 +104,6 @@ fn tuning() {
     assert!(server.locations.iter().any(|l| l.level.open_file_cache.is_none()));
     let ok = "worker_cpu_affinity auto 0011; events { multi_accept on; accept_mutex off; use epoll; } http { gzip_comp_level 9; gzip_buffers 16 8k; reset_timedout_connection on; aio threads=default; aio_write off; ssl_buffer_size 0; ssl_early_data off; ssl_dhparam nosuch.pem; uninitialized_variable_warn off; server { listen 80; location / { if ($uri) { uninitialized_variable_warn on; } } } }";
     assert!(build_text(ok).is_ok());
-    // nginx warns of the obsolete ones, whatever the value, and does not count them as duplicates.
     let c = build_text("events { } http { http2_max_field_size x; server { http2_max_header_size 1k;\nhttp2_max_requests 1; http2_max_requests 2; } }").unwrap();
     assert_eq!(c.warnings, [
         "the \"http2_max_field_size\" directive is obsolete, use the \"large_client_header_buffers\" directive instead in t.conf:1",
@@ -204,7 +197,6 @@ fn events_and_thread_pools() {
     let c = build_text("thread_pool p threads=2 max_queue=16; timer_resolution 100ms; events { epoll_events 1; worker_aio_requests 16; accept_mutex on; accept_mutex_delay 100ms; } http { aio threads=p; server { location / { aio threads=default; } } } thread_pool q threads=1;").unwrap();
     assert_eq!(c.timer_resolution, Duration::from_millis(100));
     assert_eq!(build_text("events { }").unwrap().timer_resolution, Duration::ZERO);
-    // A pool name with variables is looked up at run time, as nginx does.
     assert!(build_text("events { } http { aio threads=$host; server { location / { aio threads=pool_${uri}; } } }").is_ok());
     assert!(build_text("events { } http { aio threads=$nope; }").unwrap_err().starts_with("unknown \"nope\" variable"));
     for (conf, err) in [
@@ -228,7 +220,6 @@ fn events_and_thread_pools() {
 
 #[test]
 fn quic_bpf_is_accepted_as_a_no_op() {
-    // Accepted without a stage test, as the user decided in #814.
     let server = "http { server { listen 127.0.0.1:8080; } }";
     for value in ["on", "off"] {
         assert!(build_text(&format!("quic_bpf {value};\n{server}")).is_ok(), "{value}");
@@ -248,7 +239,6 @@ fn quic_bpf_is_accepted_as_a_no_op() {
 
 #[test]
 fn load_module_is_checked_as_nginx_does_and_loads_nothing() {
-    // The files, under the prefix build_text gives: an ELF header is all twinx looks at.
     let dir = analysis_dir("load_module");
     std::fs::create_dir_all(dir.join("modules")).unwrap();
     let elf = [b"\x7fELF".as_slice(), &[0; 60]].concat();
@@ -258,10 +248,8 @@ fn load_module_is_checked_as_nginx_does_and_loads_nothing() {
     std::fs::write(dir.join("short.so"), &elf[..63]).unwrap();
     std::fs::write(dir.join("text.so"), [b'#'; 64]).unwrap();
     let prefix = dir.parent().unwrap();
-    // Given before events, which build_text adds first when there is none.
     let server = "events { }\nhttp { server { listen 127.0.0.1:8080; } }";
     let absolute = dir.join("modules/ngx_stream_geoip_module.so").display().to_string();
-    // A module twinx lacks is accepted too: loading it has no effect, its directives are still refused.
     for path in ["load_module/modules/ngx_http_geoip_module.so", &absolute, "load_module/modules/ngx_http_image_filter_module.so"] {
         assert!(build_text(&format!("load_module {path};\n{server}")).is_ok(), "{path}");
         let (built, notes) = analyzed(&format!("load_module {path};\n{server}"));
@@ -276,7 +264,6 @@ fn load_module_is_checked_as_nginx_does_and_loads_nothing() {
         format!("dlopen() \"{full}\" failed ({full}: {why}) in t.conf:1")
     };
     let refused = [
-        // A file that is not there fails as in nginx, with glibc's dlerror() text.
         ("load_module load_module/missing.so;\nevents { }".to_string(), failed("load_module/missing.so", "cannot open shared object file: No such file or directory")),
         ("load_module load_module/modules;\nevents { }".to_string(), failed("load_module/modules", "cannot read file data: Is a directory")),
         ("load_module load_module/short.so;\nevents { }".to_string(), failed("load_module/short.so", "file too short")),
@@ -306,22 +293,17 @@ fn env_keeps_and_sets_variables_as_nginx_does() {
     let pairs = |v: Vec<(std::ffi::OsString, std::ffi::OsString)>| v.into_iter().map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect::<Vec<_>>();
     let parent = [("PATH", "/bin"), ("A", "a"), ("TZ", "UTC"), ("HOME", "/h")];
     let env = |c: &Config, parent: &[(&str, &str)]| pairs(c.environment(parent.iter().map(|(k, v)| ((*k).into(), (*v).into()))));
-    // Everything else is left out; TZ is kept though not named; the first A wins, as getenv() finds it.
     assert_eq!(env(&c, &parent), ["A=a", "B=1", "C=x=y", "TZ=UTC"]);
-    // A name the parent does not have is not set; neither is TZ.
     assert_eq!(env(&c, &[("PATH", "/bin")]), ["B=1", "C=x=y", "A=2"]);
-    // TZ named by "env" is not added again.
     let tz = build_text("env TZ=JST-9;\nevents { }").unwrap();
     assert_eq!(env(&tz, &parent), ["TZ=JST-9"]);
     assert_eq!(env(&build_text("events { }").unwrap(), &parent), ["TZ=UTC"]);
-    // Any argument is taken, as ngx_set_env takes it.
     assert!(build_text("env =x;\nevents { }").is_ok());
     assert_eq!(build_text("events { }\nhttp { env A; }").unwrap_err(), "\"env\" directive is not allowed here in t.conf:2");
 }
 
 #[test]
 fn debug_connection_is_ignored_with_nginx_warning_as_in_a_build_without_debug() {
-    // Any one argument, as ngx_event_debug_connection reads the address only --with-debug.
     let c = build_text("events {\ndebug_connection 127.0.0.1;\ndebug_connection unix:;\ndebug_connection not-an-address.invalid;\n}").unwrap();
     let warning = |line: usize| format!("\"debug_connection\" is ignored, you need to rebuild nginx using --with-debug option to enable it in t.conf:{line}");
     assert_eq!(c.warnings, [warning(2), warning(3), warning(4)]);
