@@ -106,7 +106,7 @@ pub(super) fn wildcard_init(name: &str, names: &[Vec<u8>], max: u64, bucket: u64
 /// or "" for a server without `server_name`; regular expressions are apart. nginx 1.30.6's
 /// referer module takes them as they are at merge, after the core module's merge has added the
 /// "", so `valid_referers server_names` takes them all, wherever `server_name` is.
-fn block_server_names(d: &Directive) -> Vec<String> {
+pub(super) fn block_server_names(d: &Directive) -> Vec<String> {
     let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
     if given.is_empty() { return vec![String::new()] }
     given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_ascii_lowercase()).collect()

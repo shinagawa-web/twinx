@@ -38,10 +38,9 @@ use main::account;
 mod location;
 use location::{error_page, location, nested, same_locations};
 pub(crate) use location::server_name;
-#[cfg(test)]
 use location::try_files;
 mod hash;
-use hash::{hash_init, hash_numbers, level_hashes, map_hashes, server_names_hash, variables_hash, wildcard_init};
+use hash::{block_server_names, hash_init, hash_numbers, level_hashes, map_hashes, server_names_hash, variables_hash, wildcard_init};
 #[cfg(test)]
 use hash::cacheline;
 mod analysis;

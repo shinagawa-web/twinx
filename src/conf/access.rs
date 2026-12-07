@@ -1,7 +1,5 @@
 //! The access module: the free functions that read allow, deny and set_real_ip_from.
 
-use super::*;
-
 /// KTLS changes nothing: twinx keeps TLS in user space.
 /// Like nginx, what is not an address or a network is a host name, resolved once when reading:
 /// so "1" is 0.0.0.1, as inet_aton() reads it.
