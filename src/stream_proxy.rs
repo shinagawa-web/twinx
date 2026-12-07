@@ -549,7 +549,7 @@ pub fn template_with(value: &str, maps: &[String]) -> Result<Vec<Piece>, String>
         };
         let lower = name.to_ascii_lowercase();
         let capture = !lower.is_empty() && lower.bytes().all(|c| c.is_ascii_digit());
-        if !capture && !VARIABLES.contains(&lower.as_str()) && !maps.contains(&lower) && !lower.starts_with("proxy_protocol_tlv_") { return Err(lower) }
+        if !capture && !VARIABLES.contains(&lower.as_str()) && !crate::geoip::VARIABLES.iter().any(|v| *v == lower) && !maps.contains(&lower) && !lower.starts_with("proxy_protocol_tlv_") { return Err(lower) }
         pieces.push(Piece::Var(lower));
         rest = next;
     }
@@ -694,6 +694,11 @@ impl Session<'_> {
             "ssl_preread_alpn_protocols" => self.preread.borrow().as_ref()?.alpn.clone().unwrap_or_default(),
             "ssl_preread_protocol" => self.preread.borrow().as_ref()?.protocol().to_string(),
             "server_name" => self.server_name.borrow().clone(),
+            _ if crate::geoip::VARIABLES.iter().any(|v| *v == name) => {
+                drop(up);
+                // ngx_stream_geoip_module looks up the address of the connection, which realip sets.
+                return crate::geoip::stream_value(name, if crate::unix::is(&self.remote) { 0 } else { crate::geo::mapped(self.remote.ip()) })
+            }
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {
                 drop(up);
