@@ -2405,13 +2405,14 @@ type FastcgiTail = (Option<(Arc<Upstream>, Addr, usize)>, Option<Box<dyn Fn(&[u8
 /// where nginx's event pipe still waits for a record then. Otherwise the end of the connection, or
 /// for a buffered answer without fastcgi_keep_conn its empty stdout record, ends the answer.
 async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::DuplexStream, wait: Duration, (home, stderr): FastcgiTail, (failed, buffered): (crate::stream::Failed, bool)) {
-    let mut chunk = vec![0; 16384];
+    let (mut chunk, mut done) = (vec![0; 16384], false);
     loop {
         while let Some((kind, content, total)) = crate::fastcgi::next(&buf) {
             if kind == crate::fastcgi::STDERR { if let Some(log) = &stderr { log(&buf[content.clone()]) } }
             let closed = content.is_empty();
-            if kind == crate::fastcgi::STDOUT && tokio::io::AsyncWriteExt::write_all(&mut to, &buf[content]).await.is_err() { return }
-            if kind == crate::fastcgi::STDOUT && closed && buffered && home.is_none() { return }
+            if kind == crate::fastcgi::STDOUT && !done && tokio::io::AsyncWriteExt::write_all(&mut to, &buf[content]).await.is_err() { return }
+            // nginx is done at the empty stdout record, but still logs the stderr records read with it.
+            done |= kind == crate::fastcgi::STDOUT && closed && buffered && home.is_none();
             buf.drain(..total);
             if kind == crate::fastcgi::END_REQUEST {
                 // The whole answer was taken: with fastcgi_keep_conn the connection serves the next request.
@@ -2419,6 +2420,7 @@ async fn fastcgi_stdout(mut from: Conn, mut buf: Vec<u8>, mut to: tokio::io::Dup
                 return
             }
         }
+        if done { return }
         let lost = match tokio::time::timeout(wait, from.stream.read(&mut chunk)).await {
             Ok(Ok(n)) if n > 0 => { buf.extend_from_slice(&chunk[..n]); continue }
             Ok(Ok(_)) => (buffered && home.is_some()).then_some((None, std::io::ErrorKind::UnexpectedEof)),
@@ -5699,7 +5701,7 @@ pub(crate) mod tests {
             let (mut upstream, from) = tokio::io::duplex(1024);
             let (to, mut out) = tokio::io::duplex(1024);
             tokio::io::AsyncWriteExt::write_all(&mut upstream, &records[10..]).await.unwrap();
-            fastcgi_stdout(Conn::new(Stream::Pipe(from.into()), Instant::now()), records[..10].to_vec(), to, Duration::from_secs(1), (None, None)).await;
+            fastcgi_stdout(Conn::new(Stream::Pipe(from.into()), Instant::now()), records[..10].to_vec(), to, Duration::from_secs(1), (None, None), (crate::stream::Failed::default(), false)).await;
             let mut got = Vec::new();
             out.read_to_end(&mut got).await.unwrap();
             got
