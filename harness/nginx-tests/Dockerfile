@@ -8,7 +8,8 @@ ARG NGINX_TESTS_COMMIT=cf2b5bf5f98f578a0a3da13c8c507c996f5f74fe
 
 # Besides Perl and its TLS modules, what nginx-tests' files skip without: FCGI
 # (fastcgi), SCGI (scgi), memcached with Cache::Memcached and ::Fast (memcached),
-# uwsgi with its Python 3 plugin (uwsgi), ffmpeg (mp4, mp4_ssi) and CryptX (grpc).
+# uwsgi with its Python 3 plugin (uwsgi), ffmpeg (mp4, mp4_ssi), CryptX (grpc) and
+# Protocol::WebSocket (proxy_websocket).
 RUN apt-get update -q \
  && apt-get install -y -q --no-install-recommends perl libio-socket-ssl-perl libnet-ssleay-perl libfcgi-perl git ca-certificates \
       libscgi-perl \
@@ -16,12 +17,19 @@ RUN apt-get update -q \
       uwsgi-core uwsgi-plugin-python3 \
       ffmpeg \
       libcryptx-perl \
+      libprotocol-websocket-perl \
  && git init -q /nginx-tests \
  && git -C /nginx-tests fetch -q --depth 1 https://github.com/nginx/nginx-tests.git "$NGINX_TESTS_COMMIT" \
  && git -C /nginx-tests checkout -q FETCH_HEAD \
  && rm -rf /nginx-tests/.git \
  && apt-get purge -y -q git >/dev/null && apt-get autoremove -y -q >/dev/null \
  && rm -rf /var/lib/apt/lists/*
+
+# The subtests nginx-tests marks unsafe: long or timing-sensitive tests, tests
+# that read the error log, that leave processes behind or listen on a wildcard
+# address. Each file runs in its own disposable container with no network, so
+# they cannot touch the machine running them; nginx and twinx both get them.
+ENV TEST_NGINX_UNSAFE=1
 
 COPY tap.pl /nginx-tests/tap.pl
 

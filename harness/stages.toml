@@ -365,10 +365,14 @@ files = [
 # neither), so their cases will change to expect twinx's refusal; load_module
 # will be accepted with its value checked as nginx checks it (twinx has its
 # modules built in).
+# Then stream_udp_wildcard.t, which runs once the judge sets TEST_NGINX_UNSAFE
+# (#1013): twinx passes 2 of 3, with no reply to a datagram sent to 127.0.0.2
+# on a wildcard UDP listener.
 [stage10]
 files = [
   "proxy_h2_keepalive.t",
   "access.t", "geo_unix.t", "twinx_directives.t",
+  "stream_udp_wildcard.t",
 ]
 
 # The nginx-tests files no stage lists (#1018): nginx skips each of them whole
@@ -397,8 +401,3 @@ files = [
 # Needs TEST_NGINX_UNSAFE, then softhsm2-util and pkcs11-provider, which the
 # image lacks:
 #   ssl_provider_keys.t.
-# Needs TEST_NGINX_UNSAFE (it listens on a wildcard address):
-#   stream_udp_wildcard.t. It runs once the judge sets TEST_NGINX_UNSAFE
-#   (#1013, PR #1021) and goes to stage 10 then: nginx passes 3 of 3, twinx
-#   2 of 3 (no reply to a datagram sent to 127.0.0.2 on a wildcard UDP
-#   listener).
