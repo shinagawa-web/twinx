@@ -1,23 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: gzip_no_buffer of #760
-# (group B of #724, plan #736). The backend sends 60000 pseudo-random letters,
-# waits two seconds, then sends the last line and closes; nginx proxies it
-# unbuffered and gzips it, once without gzip_no_buffer and once with
-# gzip_no_buffer on. nginx answers the same both times: status, Content-Encoding,
-# the compressed blocks of the first part sent during the wait, and the body
-# after decoding (compared after decoding, since zlib's bytes may differ). With
-# proxy_buffering off every buffer the upstream passes on is a flush, so gzip
-# flushes after each read with or without gzip_no_buffer; a whole static file
-# that fits in one read never reaches the code gzip_no_buffer changes. So twinx
-# may take gzip_no_buffer as a no-op. On nginx, gzip_no_buffer can garble an
-# answer that needs more than one gzip buffer (it passes on a gzip buffer that
-# zlib still writes into); that is a bug twinx should not copy, so the gzip
-# buffer here is 64k and the whole answer fits in it.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -32,8 +14,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
 use Socket qw/ CRLF /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -76,9 +56,6 @@ http {
 
 EOF
 
-# the first part: 60000 pseudo-random letters, enough for zlib at the default
-# level to write a few compressed blocks before the input ends
-
 my ($x, $first) = (1, '');
 for (1 .. 60000) {
 	$x = ($x * 1103515245 + 12345) % 2**31;
@@ -88,11 +65,6 @@ my $last = "\nend\n";
 
 $t->run_daemon(\&http_daemon, port(8081), $first, $last);
 $t->plan(8)->run()->waitforsocket('127.0.0.1:' . port(8081));
-
-###############################################################################
-
-# each location: the client has the compressed blocks of the first part during
-# the wait (more than 5000 bytes of body, chunk lines included)
 
 for my $loc ('off', 'on') {
 	my $what = $loc eq 'on' ? 'gzip_no_buffer on' : 'without gzip_no_buffer';
@@ -111,11 +83,6 @@ for my $loc ('off', 'on') {
 
 	like($head, qr/^HTTP\/1\.1 200 /, "$what, status");
 }
-
-###############################################################################
-
-# sends the request, then returns the response header, the body bytes read in
-# the second after the header, and the rest of the body
 
 sub get {
 	my ($uri) = @_;
@@ -171,7 +138,6 @@ sub http_daemon {
 			last if /^\x0d?\x0a?$/;
 		}
 
-		# waitforsocket() connects and closes without a request
 		next unless $request;
 
 		print $client "HTTP/1.1 200 OK" . CRLF
@@ -183,5 +149,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

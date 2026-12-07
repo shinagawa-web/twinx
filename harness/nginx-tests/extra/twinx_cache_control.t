@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_start http_end /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -66,8 +58,6 @@ http {
 END
 
 $t->run();
-
-###############################################################################
 
 my $n = 0;
 
@@ -123,8 +113,6 @@ is(join(', ', during("/s2?$keep&d=1", "/s2?$keep")), 'UPDATING 1, EXPIRED 2',
 	'stale-while-revalidate, upper case');
 is(join(', ', during("/s3?$keep&d=1", "/s3?$keep")), 'EXPIRED 3, EXPIRED 2',
 	'stale-while-revalidate, no time');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -261,5 +249,3 @@ sub answer {
 		print $client $_;
 	}
 }
-
-###############################################################################

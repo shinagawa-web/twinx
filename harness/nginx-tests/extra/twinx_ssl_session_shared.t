@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -175,12 +167,6 @@ $t->write_file('ticket.key', '1' x 80);
 
 $t->run();
 
-###############################################################################
-
-# a session made at the first port, offered again at the first port and then
-# at the second one, where the server has another certificate except in the
-# last pair
-
 my @pairs = (
 	[ 8443, 8444, undef, 'ticket key', 'two:.', 'two' ],
 	[ 8445, 8446, undef, 'ticket key and cache', 'two:.', 'two' ],
@@ -206,8 +192,6 @@ foreach my $version ([ 0x0304, 'TLSv1.3' ], [ 0x0303, 'TLSv1.2' ]) {
 		is($other{cert}, "/CN=$cn", "$n, second port certificate");
 	}
 }
-
-###############################################################################
 
 sub get {
 	my ($port, $version, $sni, $ses) = @_;
@@ -257,5 +241,3 @@ sub get {
 	$r{body} = $1 if $r{reply} =~ /\x0d\x0a\x0d\x0a(.*)$/s;
 	return %r;
 }
-
-###############################################################################

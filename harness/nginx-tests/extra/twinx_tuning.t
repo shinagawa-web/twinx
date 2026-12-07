@@ -1,18 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the tuning directives of
-# #652 (task 2.2 of #651), common in real configurations, each carried out or
-# accepted as a no-op. Each row of the table below is one directive: what it
-# sets, in main, events, http or a location of its own, and requests to that
-# location. The same file runs on nginx and on twinx, and each response must be
-# what nginx gives (status, the headers compared, body; a gzipped body after
-# decoding, since zlib's bytes may differ). Passing on nginx shows the
-# expected values are right; passing on twinx shows twinx answers the same.
-# docs/directives.md lists the no-ops with their reasons.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -23,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT :gzip http_content /;
 use Socket qw/ CRLF /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -39,17 +24,6 @@ my %files = (
 	'small.html' => 'small',
 	'large.html' => join('', map { sprintf "%06d\n", $_ } 1 .. 20000),
 );
-
-# each row: the directive, where it is set (main, events, http, location or
-# tls), what is set there, and whether its location gzips; the location is
-# /<n>/ for the row's index n, and every file is in each location's directory
-# and requested from it with and without Accept-Encoding: gzip; a tls row is
-# set in a TLS server of its own, on port 8443 + n, and is requested over TLS
-# 1.2 and over TLS 1.3; #652 lists 30 directives, and "tuning: N of N" below
-# counts the rows done so far
-#
-# to add a row, add it here; a directive of main, events or http goes in the
-# block of that name, so the rows of one block must agree with each other
 
 my @rows = (
 	'multi_accept', 'events', 'multi_accept on;', 0,
@@ -84,11 +58,6 @@ my @rows = (
 	'map_hash_bucket_size', 'http',
 		'map_hash_bucket_size 128; map $uri $tuning { /a 1; }', 0,
 );
-
-# directives that change the answer by the request: each case is a location
-# /a<n>/ of its own with what is set there, the request's headers, besides
-# Accept-Encoding: gzip, and whether nginx answers large.html gzipped and with
-# an ETag
 
 my $msie6 = 'User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)';
 my $msie6_sv1 = 'User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)';
@@ -149,8 +118,6 @@ for my $n (0 .. $#answers) {
 	$locations .= "        location /a$n/ { $answers[$n][1] }\n";
 }
 
-# open_file_cache with files changed on disk: /ofc/ keeps what it opened for
-# 60s, /ofs/ for 1s
 $locations .= "        location /ofc/ { open_file_cache max=10 inactive=60s;"
 	. " open_file_cache_valid 60s; open_file_cache_min_uses 1;"
 	. " open_file_cache_errors on; }\n"
@@ -208,8 +175,6 @@ system('openssl req -x509 -new '
 	. ">>$d/openssl.out 2>&1") == 0
 	or die "Can't create certificate for localhost: $!\n";
 
-# DH parameters, used by nginx only for DHE suites, which these clients do
-# not offer when ECDHE is there
 system("openssl dhparam -dsaparam -out $d/dhparam.pem 2048 >>$d/openssl.out 2>&1") == 0
 	or die "Can't create DH parameters: $!\n";
 
@@ -232,20 +197,10 @@ mkdir "$d/ofi";
 mkdir "$d/ofi/dir";
 $t->write_file('ofi/dir/index.html', 'index');
 
-# per file, and per TLS version for a tls row: plain (status, Content-Type,
-# Content-Length, ETag, body) and with Accept-Encoding: gzip (status,
-# Content-Type, Content-Encoding, Vary, body); per answer case: status,
-# Content-Encoding, ETag, body; for open_file_cache, each of @changes: the
-# first answer in both locations, the answer within valid and the answer
-# after it; the try_files and index cases, first and within valid; and for
-# ssl_early_data, a TLS 1.3 session resumed with 0-RTT: early data accepted,
-# status, $ssl_early_data, body
 $t->plan(keys(%files) * 10 * (map { $_->[3] ? (1, 1) : 1 } @cases)
 	+ 4 * @answers + 4 * @changes + 6 + 4);
 
 $t->run();
-
-###############################################################################
 
 my %passed;
 
@@ -278,7 +233,6 @@ for my $case (@cases) {
 		$ok &= like($head, qr/^HTTP\/1\.1 200 OK\x0d\x0a/, "$what, gzip, status");
 		$ok &= like($head, qr/\x0d\x0aContent-Type: text\/html\x0d\x0a/,
 			"$what, gzip, Content-Type");
-		# gzip_min_length is 20 by default
 		if ($gzip && $size >= 20) {
 			$ok &= like($head, qr/\x0d\x0aContent-Encoding: gzip\x0d\x0a/,
 				"$what, gzip, Content-Encoding");
@@ -297,8 +251,6 @@ for my $case (@cases) {
 	}
 	$passed{$name} = $ok;
 }
-
-# ssl_early_data: the request sent as early data on a resumed TLS 1.3 session
 
 {
 	my ($n) = map { $_->[1] } grep { $_->[0] eq 'ssl_early_data' } @cases;
@@ -344,12 +296,6 @@ for my $n (0 .. $#answers) {
 	$passed{$name} &&= $ok;
 }
 
-# a file served once, then appended to, replaced by a rename, deleted, or
-# created where it was missing: within open_file_cache_valid nginx answers as
-# it did (the same length, Last-Modified and ETag, and the old body from the
-# descriptor it keeps; with open_file_cache_errors on, still 404), and after it
-# as the file is now
-
 my %first;
 my $ofc = 1;
 for my $dir (qw/ ofc ofs /) {
@@ -378,7 +324,6 @@ for my $change (@changes) {
 		"open_file_cache, $change, within valid");
 }
 
-# past the 1s of /ofs/
 select undef, undef, undef, 2.1;
 
 my %now = (append => 'old append and more', rename => 'new rename, longer',
@@ -389,10 +334,6 @@ for my $change (@changes) {
 		? qr/^200 ${\ length $body} \S.* "[0-9a-f]+-[0-9a-f]+" \Q$body\E$/
 		: qr/^404 /, "open_file_cache, $change, after valid");
 }
-
-# try_files and index look their files up through the cache too: within valid
-# a file deleted since is still found and served, and with
-# open_file_cache_errors on a file created since is still not found
 
 my %looked = ('/oft/delete.html' => 'delete', '/oft/create.html' => 'fallback',
 	'/ofi/dir/' => 'index');
@@ -413,11 +354,6 @@ $passed{open_file_cache} &&= $ofc;
 diag("$_: " . ($passed{$_} ? 'done' : 'not done')) for @names;
 diag("tuning: " . (grep { $_ } values %passed) . " of " . @names);
 
-###############################################################################
-
-# status, Content-Length, Last-Modified, ETag and body of a GET, joined by
-# spaces
-
 sub answer {
 	my ($uri) = @_;
 	my ($head, $body) = split /\x0d\x0a\x0d\x0a/, http_get($uri) // '', 2;
@@ -427,10 +363,6 @@ sub answer {
 		qw/ Content-Length Last-Modified ETag /;
 	return join ' ', $status // '-', @h, $body // '';
 }
-
-###############################################################################
-
-# a request over TLS of the version given, with the header given
 
 sub get {
 	my ($uri, $port, $version, $header) = @_;
@@ -443,5 +375,3 @@ sub get {
 		. 'Connection: close' . CRLF . ($header ? $header . CRLF : '') . CRLF,
 		socket => $s);
 }
-
-###############################################################################

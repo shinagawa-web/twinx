@@ -2,18 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# ssl_buffer_size sizes the TLS records of a response: nginx gathers at most
-# that many bytes before each SSL_write, so no record carries more plaintext.
-# A plain TCP relay in front of the server keeps what the server sends, and
-# the TLS 1.2 record headers in it give the length of each application_data
-# record (in TLS 1.3 the handshake is in such records too).
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -26,8 +14,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -91,11 +77,6 @@ $t->run();
 $t->waitforsocket('127.0.0.1:' . port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8082));
 
-###############################################################################
-
-# A TLS 1.2 AES-GCM record adds 24 bytes to its plaintext: an 8-byte nonce
-# and a 16-byte tag; the limit leaves room for any suite.
-
 my $overhead = 64;
 
 like(get(8081), qr/200 OK.*x{8192}$/s, 'response');
@@ -112,8 +93,6 @@ my @default = records("$d/default.bin");
 cmp_ok(max(@default), '>', 1024 + $overhead, 'larger records by default')
 	or diag("records: @default");
 
-###############################################################################
-
 sub get {
 	my ($port) = @_;
 	my $s = IO::Socket::SSL->new(
@@ -124,9 +103,6 @@ sub get {
 	) or return "connect failed: $IO::Socket::SSL::SSL_ERROR";
 	return http_get('/f.html', socket => $s);
 }
-
-# The lengths of the application_data records (content type 23) in what the
-# server sent.
 
 sub records {
 	my ($file) = @_;
@@ -150,12 +126,6 @@ sub max {
 	$max = $_ > $max ? $_ : $max for @_;
 	return $max;
 }
-
-###############################################################################
-
-# Relays each connection to the server, one at a time, and keeps what the
-# server sent in the file. The file is written before the client's side is
-# closed, so it is there when the client has read the whole response.
 
 sub relay_daemon {
 	my ($port, $to, $file) = @_;
@@ -213,5 +183,3 @@ relay:
 		close $client;
 	}
 }
-
-###############################################################################

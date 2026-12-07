@@ -1,21 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: grpc TLS to the server of
-# #754 (group B of #724, plan #736). Each row of the table below is one
-# location that passes to a gRPC backend over TLS (grpcs://), with
-# grpc_ssl_ciphers set or left at its default. The backend is a server of the
-# same configuration that speaks HTTP/2 over TLS 1.2, takes two suites, and
-# answers with the suite the handshake chose ($ssl_cipher). The same file runs
-# on nginx and on twinx, and each response must be what nginx gives: the
-# status and the body.
-# The other names of #754 (grpc_ssl_certificate_cache, grpc_ssl_crl,
-# grpc_ssl_protocols, grpc_ssl_server_name, grpc_ssl_session_reuse,
-# grpc_ssl_verify_depth) twinx already accepts, so this file does not test
-# them.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -26,17 +10,11 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl http_v2 grpc/)
 	->has_daemon('openssl');
-
-# each row: the directive, what its location sets besides grpc_pass, the
-# status and the body (undef: not compared); the location is /<n>/ for the
-# row's index n
 
 my @rows = (
 	[ 'grpc_ssl_ciphers (defaults)', '', 200, undef ],
@@ -120,8 +98,6 @@ system('openssl req -x509 -new '
 
 $t->run()->plan(@rows + grep { defined $_->[3] } @rows);
 
-###############################################################################
-
 for my $n (0 .. $#rows) {
 	my ($name, undef, $status, $body) = @{$rows[$n]};
 
@@ -134,5 +110,3 @@ for my $n (0 .. $#rows) {
 	my ($content) = ($r // '') =~ /\x0d\x0a\x0d\x0a(.*)\z/s;
 	is($content, $body, "$name body");
 }
-
-###############################################################################

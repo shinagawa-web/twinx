@@ -1,21 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: HTTP/2 options that
-# nginx 1.30.6 still accepts but that change nothing a client sees, or only
-# what nginx refuses. Five are obsolete: nginx writes a warning to the error
-# log at start and ignores them, whatever their value (http2_idle_timeout,
-# http2_recv_timeout, http2_push, http2_push_preload,
-# http2_max_concurrent_pushes; server push is gone). Three still work inside
-# nginx (http2_pool_size, http2_streams_index_size, http2_recv_buffer_size)
-# without a change in any answer, and nginx refuses values out of range.
-# Each row of the table below is one option: a server of its own that sets
-# it, and HTTP/2 requests to it. The same file runs on nginx and on twinx, and
-# each response must be what nginx gives (status, the headers compared, body,
-# no PUSH_PROMISE).
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -29,8 +13,6 @@ use Test::Nginx::HTTP2;
 
 use POSIX qw/ WNOHANG /;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
@@ -40,10 +22,6 @@ my %files = (
 	'small.html' => 'small',
 	'large.html' => join('', map { sprintf "%06d\n", $_ } 1 .. 3000),
 );
-
-# each row: the option, the server's own directives and the server's port;
-# http2_recv_buffer_size is set only in http, so it is in http for all of
-# the file, and its row is the server without options of its own
 
 my @rows = (
 	'http2_recv_buffer_size', '', 8080,
@@ -66,8 +44,6 @@ while (my ($name, $conf, $port) = splice @rows, 0, 3) {
 	push @cases, [ $name, $port ];
 }
 
-# the obsolete options, each with the warning nginx writes at start
-
 my %obsolete = (
 	'http2_idle_timeout' => 'obsolete, use the "keepalive_timeout" directive instead',
 	'http2_recv_timeout' => 'obsolete, use the "client_header_timeout" directive instead',
@@ -75,9 +51,6 @@ my %obsolete = (
 	'http2_push_preload' => 'obsolete, ignored',
 	'http2_max_concurrent_pushes' => 'obsolete, ignored',
 );
-
-# what nginx refuses, and the obsolete options it accepts with any value:
-# a name, the option and whether it goes in http rather than in the server
 
 my @starts = (
 	'http2_pool_size below the smallest pool', 'http2_pool_size 64;', 0, 'refused',
@@ -113,14 +86,9 @@ $t->write_file($_, $files{$_}) for keys %files;
 mkdir $t->testdir() . '/push';
 $t->write_file("push/$_", $files{$_}) for keys %files;
 
-# per row and file: status, Content-Type, Content-Length, body, no push;
-# then the idle connections, the streams, the large header, the warnings
-# and the starts
 $t->plan(5 * 2 * @cases + 2 + 1 + 2 + keys(%obsolete) + @starts / 4);
 
 $t->run();
-
-###############################################################################
 
 for my $case (@cases) {
 	my ($name, $port) = @$case;
@@ -142,9 +110,6 @@ for my $case (@cases) {
 	}
 }
 
-# a connection idle for longer than the obsolete timeouts stays open:
-# keepalive_timeout and client_header_timeout are what nginx uses
-
 for my $name ('http2_idle_timeout', 'http2_recv_timeout') {
 	my $s = Test::Nginx::HTTP2->new(port($port{$name}));
 	my $sid = $s->new_stream({ path => '/small.html' });
@@ -158,8 +123,6 @@ for my $name ('http2_idle_timeout', 'http2_recv_timeout') {
 		"$name, open after 1.5s idle");
 }
 
-# more streams at once than http2_streams_index_size
-
 {
 	my $s = Test::Nginx::HTTP2->new(port($port{'http2_streams_index_size'}));
 	my @sids = map { $s->new_stream({ path => '/small.html' }) } 1 .. 9;
@@ -169,8 +132,6 @@ for my $name ('http2_idle_timeout', 'http2_recv_timeout') {
 	is(join(' ', map { $body{$_} // '' } @sids), join(' ', ('small') x 9),
 		'http2_streams_index_size, 9 streams');
 }
-
-# a header and a body far larger than http2_recv_buffer_size
 
 {
 	my $big = 'x' x 3000;
@@ -195,15 +156,11 @@ for my $name ('http2_idle_timeout', 'http2_recv_timeout') {
 
 $t->stop();
 
-# the warnings at start
-
 my $log = $t->read_file('error.log');
 for my $name (sort keys %obsolete) {
 	like($log, qr/\[warn\] .*the "\Q$name\E" directive is \Q$obsolete{$name}\E in /,
 		"$name, warning");
 }
-
-# each on a port of its own, for what starts may not have closed the last yet
 
 my $port = 8100;
 
@@ -213,8 +170,6 @@ while (my ($name, $conf, $http, $expect) = splice @starts, 0, 4) {
 		. ' server { listen 127.0.0.1:8080; http2 on; '
 		. ($http ? '' : $conf) . ' } }'), $expect, $name);
 }
-
-###############################################################################
 
 sub start {
 	my ($t, $port, $conf) = @_;
@@ -247,5 +202,3 @@ sub start {
 	unlink "$d/nginx.pid";
 	return 'accepted';
 }
-
-###############################################################################

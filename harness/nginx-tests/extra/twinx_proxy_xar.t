@@ -1,14 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for X-Accel-Redirect, for variables in named locations, and for captures of
-# server names.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -172,10 +161,6 @@ $t->write_file('t.html', 'SEE-THIS');
 
 $t->run();
 
-###############################################################################
-
-# X-Accel-Redirect
-
 like(xar('/plain/a'), qr/plain:\/plain\/a$/, 'x-accel-redirect');
 like(xar('/plain/a'), qr/^Set-Cookie: a=b\x0d/m, 'x-accel-redirect, set-cookie');
 like(xar('/file/t.html'), qr/SEE-THIS$/, 'x-accel-redirect, file');
@@ -191,8 +176,6 @@ like(xar('t.html'), qr/^HTTP\/1\.1 404 /, 'no slash, file');
 like(xar('@none'), qr/^HTTP\/1\.1 500 /, 'no named location');
 like(xar('/plain/a%20b'), qr/plain:\/plain\/a b$/, 'escaped');
 
-# $upstream_http_
-
 like(http_get('/intercept'), qr!loc:http://example\.com/there x:value c:b s:302:end$!,
 	'upstream variables, named location');
 like(http_get('/not_found'), qr!loc: x:value c: s:404:end$!,
@@ -202,8 +185,6 @@ like(http_get('/intercept_uri'), qr!loc:http://example\.com/there$!,
 like(http_get('/follow_proxy'), qr!shown:saved=http://example.com/there$!,
 	'upstream_http_location, named location, set and proxy_pass');
 
-# server_name
-
 is(host('one-two.example.com', '/'), '1:one 2:two uri:/', 'server name');
 is(host('one-two.example.com', '/file'), 'ONE', 'server name, root');
 is(host('one-two.example.com', '/proxy'), 'two:two', 'server name, proxy_set_header');
@@ -212,8 +193,6 @@ is(host('one-two.example.com', '/rewrite/x'), '1:x 2: uri:/r/x', 'server name, r
 is(host('one-two.example.com', '/if?a=x'), '1: 2:', 'server name, if');
 is(host('ONE-two.example.com', '/'), '1:one 2:two uri:/', 'server name, case');
 is(host('one.example.org', '/'), '1:one name:one', 'server name, named');
-
-###############################################################################
 
 sub xar {
 	my ($to) = @_;
@@ -231,5 +210,3 @@ Connection: close
 EOF
 	return defined $r && $r =~ /\x0d\x0a\x0d\x0a(.*)$/s ? $1 : $r;
 }
-
-###############################################################################

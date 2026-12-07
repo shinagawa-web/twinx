@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -97,8 +89,6 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 like(http_get('/ok'), qr/^HTTP\/1\.1 200 OK\x0d.*X-Status: 200\x0d.*BODY$/s,
 	'status');
 
@@ -144,8 +134,6 @@ is($log{'/99'}, '009 200', '99 in the log');
 is($log{'/1000'}, '009 200', '1000 in the log');
 is($log{'/101'}, '101 101', '101 in the log');
 
-###############################################################################
-
 sub get11 {
 	my ($uri) = @_;
 	return http(<<EOF);
@@ -186,5 +174,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

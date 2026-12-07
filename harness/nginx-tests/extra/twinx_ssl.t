@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -153,10 +145,6 @@ mkdir("$d/dir");
 
 $t->run();
 
-###############################################################################
-
-# redirects without a scheme
-
 my $p = port(8443);
 
 like(get('/return'), qr!Location: https://localhost:$p/to\x0d!, 'return');
@@ -175,14 +163,10 @@ like(get('/proxy/absolute'), qr!Location: https://localhost:$p/proxy/to\x0d!,
 like(get('/rewritten/absolute'), qr!Location: https://localhost:$p/x/to\x0d!,
 	'proxy_redirect');
 
-# status of error pages for 497
-
 like(http_get('/t%20t?a=b', PeerAddr => '127.0.0.1:' . port(8444)),
 	qr! 400 .*uri:/t%20t\?a=b:/page:b=c:400:!s, '497 uri');
 like(http_get('/t%20t?a=b', PeerAddr => '127.0.0.1:' . port(8445)),
 	qr! 400 .*uri:/t%20t\?a=b:400:!s, '497 named');
-
-# neither a handshake nor a request
 
 like(raw("\0" x 100), qr/ 400 .*closed$/s, 'zeros');
 like(raw("\0"), qr/ 400 .*closed$/s, 'one zero');
@@ -190,16 +174,12 @@ like(raw("\x15\x03\x01\x00\x02\x01\x00"), qr/ 400 .*closed$/s, 'alert');
 like(raw(' ' x 10), qr/ 400 .*closed$/s, 'spaces');
 like(raw("\x7f"), qr/ 400 .*closed$/s, 'del');
 
-# name sent by the client
-
 like(sni('second'), qr/sni:second:second:/, 'sni');
 like(sni('SECOND'), qr/sni:SECOND:second:/, 'sni upper case');
 like(sni('second.'), qr/sni:second.:second:/, 'sni last dot');
 like(sni('Second.'), qr/sni:Second.:second:/, 'sni upper case and last dot');
 like(sni('UnKnown'), qr/sni:UnKnown:second:/, 'sni unknown upper case');
 like(sni('127.0.0.1'), qr/sni:127.0.0.1:second:/, 'sni address');
-
-###############################################################################
 
 sub get {
 	my ($uri) = @_;
@@ -239,5 +219,3 @@ sub raw {
 
 	return "$reply open";
 }
-
-###############################################################################

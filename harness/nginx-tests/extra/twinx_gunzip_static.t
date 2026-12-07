@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -70,16 +62,12 @@ $t->write_file('empty.gz', '');
 
 $t->run();
 
-###############################################################################
-
 my $r = get('/whole');
 like($r, qr/^Transfer-Encoding: chunked\x0d$/m, 'length not known before');
 unlike($r, qr/^Content-Length/m, 'no length');
 is(http_content($r), $text, 'gunzip');
 ok(whole($r), 'gunzip ended');
 is(http_content(get('/two')), $text . $text, 'gunzip of two members');
-
-# what is not whole, or not gzip, does not end as if it were
 
 ok(!whole(get('/broken')), 'broken');
 ok(!whole(get('/short')), 'short');
@@ -88,14 +76,10 @@ ok(!whole(get('/sum')), 'wrong checksum');
 ok(!whole(get('/more')), 'junk after the end');
 ok(!whole(get('/empty')), 'empty');
 
-###############################################################################
-
 sub get {
 	my ($uri) = @_;
 	return http("GET $uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
 }
-
-# whether an answer came to its end: its last chunk, or all of its length
 
 sub whole {
 	my ($r) = @_;
@@ -104,5 +88,3 @@ sub whole {
 	return $1 == length($body) if $headers =~ /^Content-Length: (\d+)/m;
 	return $body =~ /\x0d\x0a0\x0d\x0a\x0d\x0a$/ ? 1 : 0;
 }
-
-###############################################################################

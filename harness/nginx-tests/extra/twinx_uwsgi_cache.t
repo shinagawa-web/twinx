@@ -1,22 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the uwsgi cache zone,
-# key and validity directives of #740 (group B of #724, plan #736). A uwsgi
-# responder written here numbers each answer it gives, and answers 404 for a
-# URI with /404 in it. $upstream_cache_status in X-Cache-Status and the
-# number in the body show what the cache did: uwsgi_cache and
-# uwsgi_cache_path store an answer in a zone (in a file named by the md5 of
-# the key, under the levels of the path), uwsgi_cache_key decides which
-# requests share it, uwsgi_cache_valid decides which statuses are stored and
-# for how long, uwsgi_cache_bypass answers from the backend and stores the
-# answer, uwsgi_no_cache answers from the backend and does not store it,
-# uwsgi_cache_methods caches POST, and uwsgi_cache_min_uses stores an answer
-# only on its second request. Each has a row without the directive to
-# compare.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -29,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -135,20 +116,13 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 my $n;
-
-# uwsgi_cache: the answer is stored and given again; with "off" it is not
 
 $n = num(get('/plain/1'), qr/^200 MISS \d+$/, 'cache first');
 is(get('/plain/1'), "200 HIT $n", 'cache hit');
 
 $n = num(get('/cacheoff/1'), qr/^200 - \d+$/, 'cache off');
 is(get('/cacheoff/1'), '200 - ' . ($n + 1), 'cache off again');
-
-# uwsgi_cache_path: levels=1:2 places the file by the md5 of the key; the
-# second zone keeps its own answers for the same key, in its own directory
 
 my $md5 = md5_hex('/plain/1');
 ok(-f $t->testdir() . '/cache/' . substr($md5, -1) . '/'
@@ -161,9 +135,6 @@ is(get('/zone1/d'), "200 HIT $n", 'zone one hit');
 ok(-f $t->testdir() . '/cache2/' . md5_hex('/plain/zone'),
 	'cache path without levels');
 
-# uwsgi_cache_key: $uri shares the answer across arguments, $request_uri
-# does not
-
 $n = num(get('/plain/key?a=1'), qr/^200 MISS \d+$/, 'key uri first');
 is(get('/plain/key?a=2'), "200 HIT $n", 'key uri other args');
 
@@ -171,9 +142,6 @@ $n = num(get('/keyargs/1?a=1'), qr/^200 MISS \d+$/, 'key request_uri first');
 is(get('/keyargs/1?a=2'), '200 MISS ' . ($n + 1),
 	'key request_uri other args');
 is(get('/keyargs/1?a=1'), "200 HIT $n", 'key request_uri same args');
-
-# uwsgi_cache_valid: "200 1m" does not store a 404; "404 1m" stores it and
-# not a 200; "any" stores a 404; a time alone stores a 200 for that time
 
 $n = num(get('/plain/404'), qr/^404 MISS \d+$/, 'valid 200, 404 first');
 is(get('/plain/404'), '404 MISS ' . ($n + 1), 'valid 200, 404 not stored');
@@ -189,20 +157,14 @@ is(get('/validany/404'), "404 HIT $n", 'valid any 404 stored');
 my $s = num(get('/validshort/1'), qr/^200 MISS \d+$/, 'valid 1s first');
 is(get('/validshort/1'), "200 HIT $s", 'valid 1s fresh');
 
-# uwsgi_cache_bypass: the answer comes from the backend and is stored
-
 $n = num(get('/bypass/1'), qr/^200 MISS \d+$/, 'bypass first');
 is(get('/bypass/1?b=1'), '200 BYPASS ' . ($n + 1), 'bypass');
 is(get('/bypass/1'), '200 HIT ' . ($n + 1), 'bypass stores the answer');
 is(get('/bypass/1?b=0'), '200 HIT ' . ($n + 1), 'bypass with 0');
 
-# uwsgi_no_cache: the answer comes from the backend and is not stored
-
 $n = num(get('/nocache/1?n=1'), qr/^200 MISS \d+$/, 'no_cache');
 is(get('/nocache/1'), '200 MISS ' . ($n + 1), 'no_cache did not store');
 is(get('/nocache/1'), '200 HIT ' . ($n + 1), 'stored without no_cache');
-
-# uwsgi_cache_methods: POST is cached; without it, POST is not
 
 $n = num(get('/methods/1', 'POST'), qr/^200 MISS \d+$/, 'methods POST');
 is(get('/methods/1', 'POST'), "200 HIT $n", 'methods POST cached');
@@ -210,21 +172,13 @@ is(get('/methods/1', 'POST'), "200 HIT $n", 'methods POST cached');
 $n = num(get('/plain/post', 'POST'), qr/^200 - \d+$/, 'POST not cached');
 is(get('/plain/post', 'POST'), '200 - ' . ($n + 1), 'POST not cached again');
 
-# uwsgi_cache_min_uses: stored on the second request
-
 $n = num(get('/minuses/1'), qr/^200 MISS \d+$/, 'min_uses first');
 is(get('/minuses/1'), '200 MISS ' . ($n + 1), 'min_uses second');
 is(get('/minuses/1'), '200 HIT ' . ($n + 1), 'min_uses third');
 
-# uwsgi_cache_valid with a time alone: expired after it, a new answer
-
 select undef, undef, undef, 2.5;
 
 like(get('/validshort/1'), qr/^200 EXPIRED (?!$s$)\d+$/, 'valid 1s expired');
-
-###############################################################################
-
-# checks the answer against a pattern and returns its number
 
 sub num {
 	my ($r, $re, $name) = @_;
@@ -232,8 +186,6 @@ sub num {
 	my ($n) = $r =~ /(\d+)$/;
 	return $n // 0;
 }
-
-# "<status> <X-Cache-Status or -> <the number in the body>"
 
 sub get {
 	my ($uri, $method) = @_;
@@ -250,12 +202,6 @@ EOF
 	return ($code // 'none') . ' ' . ($status // '-') . ' '
 		. ($body // 'none');
 }
-
-###############################################################################
-
-# reads the uwsgi request (a 4-byte header, the vars, then CONTENT_LENGTH
-# bytes of body) and answers with a number, one more than the last; a URI
-# with /404 in it gets 404
 
 sub uwsgi_daemon {
 	my ($port) = @_;
@@ -311,5 +257,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

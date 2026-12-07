@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -45,8 +37,6 @@ system("openssl req -x509 -new -config $d/openssl.conf -subj /CN=localhost/ "
 $t->write_file('index.html', 'SEE-THIS');
 $t->run_daemon(\&http_daemon, $t, port(8083));
 $t->waitforsocket('127.0.0.1:' . port(8083));
-
-###############################################################################
 
 my $backends = <<'END';
 
@@ -276,8 +266,6 @@ is(leave($t, '/default/body'), 'closed', 'client gone in the body');
 $t->stop();
 like($t->read_file('code.log'), qr!^/off 499$!m, 'client gone, status');
 
-###############################################################################
-
 sub start {
 	my ($t, $conf) = @_;
 
@@ -370,5 +358,3 @@ sub http_daemon {
 		$t->write_file('state', $state);
 	}
 }
-
-###############################################################################

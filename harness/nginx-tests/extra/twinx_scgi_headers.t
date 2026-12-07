@@ -1,25 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the SCGI header, request
-# and store directives of #745 (group B of #724, plan #736). An SCGI
-# responder written here reads the netstring headers and the body, and
-# answers with the X-Foo request header it was given, the body it read and a
-# count of the requests it answered, and sends the headers X-Secret and
-# X-Accel-Expires; the MODE parameter of a location makes it send
-# X-Accel-Redirect, answer 404, answer a fixed body of ten bytes, or wait a
-# second first. scgi_hide_header and scgi_pass_header change the headers a
-# client gets, scgi_ignore_headers stops the redirect,
-# scgi_pass_request_headers off keeps X-Foo from the responder,
-# scgi_pass_request_body off keeps the body from it, scgi_intercept_errors
-# sends the 404 to error_page, scgi_force_ranges answers a range request with
-# 206, scgi_ignore_client_abort keeps a request whose client went away until
-# the responder answers (the access log has 200, not 499), scgi_store keeps
-# the answer in a file that later requests are served from, and
-# scgi_store_access sets that file's mode.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -32,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -172,46 +150,29 @@ $t->plan(20)->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
-# scgi_hide_header and scgi_pass_header; X-Accel-Expires is hidden by default
-
 like(http_get('/plain'), qr/^X-Secret: s\x0d$/m, 'no hide header');
 unlike(http_get('/hide'), qr/X-Secret/, 'hide header');
 unlike(http_get('/plain'), qr/X-Accel-Expires/, 'no pass header');
 like(http_get('/pass'), qr/^X-Accel-Expires: 10\x0d$/m, 'pass header');
-
-# scgi_ignore_headers
 
 like(http_get('/redirect'), qr/ 200 .*\x0d\x0a\x0d\x0atarget\n$/s,
 	'no ignore headers');
 like(http_get('/ignore'), qr/ 200 .*\x0d\x0a\x0d\x0ahdr:none /s,
 	'ignore headers');
 
-# scgi_pass_request_headers
-
 like(get_foo('/plain'), qr/hdr:bar /, 'pass request headers');
 like(get_foo('/noheaders'), qr/hdr:none /, 'no pass request headers');
 
-# scgi_pass_request_body
-
 like(post('/plain'), qr/ 200 .*body:hello\n/s, 'pass request body');
 like(post('/nobody'), qr/ 200 .*body:\n/s, 'no pass request body');
-
-# scgi_intercept_errors
 
 like(http_get('/error'), qr/ 404 .*upstream 404\n$/s, 'no intercept errors');
 like(http_get('/intercept'), qr/ 404 .*\x0d\x0a\x0d\x0atarget\n$/s,
 	'intercept errors');
 
-# scgi_force_ranges
-
 like(range('/range'), qr/ 200 .*\x0d\x0a\x0d\x0a0123456789$/s,
 	'no force ranges');
 like(range('/force'), qr/ 206 .*\x0d\x0a\x0d\x0a234$/s, 'force ranges');
-
-# scgi_ignore_client_abort: the client closes its connection before the
-# responder answers after a second
 
 abort('/abort');
 abort('/noabort');
@@ -221,14 +182,10 @@ my $log = $t->read_file('abort.log');
 like($log, qr!^/abort 499$!m, 'no ignore client abort');
 like($log, qr!^/noabort 200$!m, 'ignore client abort');
 
-# scgi_store: the second request is served from the stored file
-
 my $first = body(http_get('/store/file'));
 is(body(http_get('/store/file')), $first, 'store');
 isnt(body(http_get('/nostore/file')), body(http_get('/nostore/file')),
 	'no store');
-
-# scgi_store_access
 
 http_get('/access/file');
 
@@ -236,8 +193,6 @@ is(sprintf('%04o', (stat("$d/store/file"))[2] & 07777), '0600',
 	'store access default');
 is(sprintf('%04o', (stat("$d/access/file"))[2] & 07777), '0664',
 	'store access');
-
-###############################################################################
 
 sub body {
 	my ($r) = @_;
@@ -286,15 +241,6 @@ EOF
 	select undef, undef, undef, 0.3;
 	close $s;
 }
-
-###############################################################################
-
-# read the netstring of headers and the body, and answer by the MODE
-# parameter: none, the X-Foo request header, the body and a count of the
-# requests answered, with the headers X-Secret and X-Accel-Expires;
-# 'redirect': the same with X-Accel-Redirect: /target; 'error': 404;
-# 'range': ten fixed bytes with a Content-Length; 'slow': the same as none
-# after a second
 
 sub scgi_daemon {
 	my ($port) = @_;
@@ -365,10 +311,6 @@ sub scgi_daemon {
 	}
 }
 
-# read up to $n bytes of the body, waiting half a second for each part:
-# with scgi_pass_request_body off nginx still sends CONTENT_LENGTH, but no
-# body
-
 sub read_body {
 	my ($s, $n) = @_;
 	my $sel = IO::Select->new($s);
@@ -389,5 +331,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

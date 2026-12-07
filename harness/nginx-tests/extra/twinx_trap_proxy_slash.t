@@ -1,17 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the trailing slash trap of
-# proxy_pass. With a URI part, proxy_pass replaces the part of the request URI
-# that matched a prefix location with it, so a location and a URI part that
-# disagree about the trailing slash glue the rest of the path on, or double the
-# slash: "location /api/ { proxy_pass http://b/v1; }" sends /api/x as /v1x.
-# On nginx each case sends a request through a recording upstream and checks
-# the URI it got. On twinx each case runs "twinx check" and checks that it
-# warns exactly when the trap happens.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -21,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -35,11 +21,6 @@ unless ($twinx) {
 	$t->run_daemon(\&http_daemon, port(8081));
 	$t->waitforsocket('127.0.0.1:' . port(8081));
 }
-
-###############################################################################
-
-# each: a name, whether it falls into the trap, the server's locations, a
-# request, and the URI nginx sends upstream for it
 
 my $b = 'http://127.0.0.1:8081';
 
@@ -97,12 +78,7 @@ if ($twinx) {
 	note("$right of $total as expected");
 }
 
-# Test::Nginx's own checks at exit (no alerts) read the log of a server it
-# started: on twinx, start it once on the last case's configuration
-
 eval { $t->run(); } if $twinx;
-
-###############################################################################
 
 sub conf {
 	my ($conf) = @_;
@@ -129,8 +105,6 @@ sub start {
 	eval { $t->run(); };
 }
 
-# whether "twinx check" warns about the trailing slash of a proxy_pass
-
 sub check {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
@@ -146,8 +120,6 @@ sub sent {
 	return undef unless defined $r && $r =~ /\x0d\x0a\x0d\x0a(.*)$/s;
 	return $1;
 }
-
-# answers with the URI of the request line it got as its body
 
 sub http_daemon {
 	my ($port) = @_;
@@ -178,5 +150,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

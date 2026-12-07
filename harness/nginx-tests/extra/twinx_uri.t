@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for bytes in the URI, and for the request line.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -82,22 +72,14 @@ END
 $t->write_file("f\xff", 'FILE');
 $t->run();
 
-###############################################################################
-
-# %00
-
 like(http_get('/%00'), qr/^HTTP\/1\.1 400 /, 'null');
 like(http_get('/file/uri.log%00.html'), qr/^HTTP\/1\.1 400 /, 'null, a file');
 like(http_get('/a?b=%00'), qr/^HTTP\/1\.1 200 .*uri:\/a:end$/s,
 	'null in the arguments');
 like(http_get('/a/%00/../b'), qr/^HTTP\/1\.1 400 /, 'null in a removed segment');
 
-# not UTF-8
-
 like(http_get('/%FF'), qr/uri:\/\xff:end$/, 'not UTF-8');
 like(http_get('/file/f%FF'), qr/FILE$/, 'not UTF-8, a file');
-
-# regular expressions match bytes
 
 like(http_get('/re/a%FFb'), qr/dot:\/re\/a\xffb$/, 'dot, not UTF-8');
 like(http_get('/re/a%C3%A9b'), qr/uri:/, 'dot, two bytes');
@@ -107,8 +89,6 @@ like(http_get('/end/a%0A'), qr/dollar$/, 'dollar, before the last line break');
 like(http_get('/class/%C3%A9'), qr/uri:/, 'class, two bytes');
 like(http_get('/word/%C3%A9'), qr/uri:/, 'word, not ASCII');
 like(http_get('/case/%E9'), qr/byte$/, 'escaped byte');
-
-# empty lines before a request
 
 like(http("\x0d\x0aGET /a HTTP/1.0\x0d\x0aHost: localhost\x0d\x0a\x0d\x0a"),
 	qr/uri:\/a:end$/, 'empty line');
@@ -123,8 +103,6 @@ like(http("POST /a HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a"
 	. "Connection: close\x0d\x0a\x0d\x0a"),
 	qr/uri:\/a:end.*uri:\/b:end$/s, 'empty line after a body');
 
-# versions
-
 like(line('GET /a HTTP/1.2'), qr!^HTTP/1\.1 200 !, 'HTTP/1.2');
 like(line('GET /protocol HTTP/1.2'), qr!protocol:HTTP/1\.2$!,
 	'HTTP/1.2, server_protocol');
@@ -135,8 +113,6 @@ like(http("GET /a HTTP/1.2\x0d\x0aHost: localhost\x0d\x0a\x0d\x0a"
 	. "GET /b HTTP/1.0\x0d\x0aHost: localhost\x0d\x0a\x0d\x0a"),
 	qr/uri:\/a:end.*uri:\/b:end$/s, 'HTTP/1.2, kept alive');
 
-# the log
-
 $t->stop();
 
 my $log = $t->read_file('uri.log');
@@ -145,11 +121,7 @@ my $raw = $t->read_file('raw.log');
 like($log, qr!^/\\xFF\|/%FF\|-\|GET /%FF HTTP/1\.0$!m, 'log, escaped');
 like($raw, qr!^/\xff$!m, 'log, not escaped');
 
-###############################################################################
-
 sub line {
 	my ($line) = @_;
 	return http("$line\x0d\x0aHost: localhost\x0d\x0aConnection: close\x0d\x0a\x0d\x0a");
 }
-
-###############################################################################

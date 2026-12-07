@@ -1,28 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: "twinx explain" against
-# nginx. Written by scripts/twinx-explain-t.py; do not edit by hand.
-# Each case is a configuration and a request. In the server and location
-# cases every server adds the header "X-S: sN" and every location returns
-# "lN", so on nginx the answer to the request shows which server and location
-# took it. On twinx each case runs "twinx explain" and maps the FILE:LINE it
-# names to the tag on that line. The headers cases compare the "X-*" headers
-# of the answer with explain's "header" lines; the uri cases compare the URI a
-# recording server on port 8082 got with explain's "uri" line; the fastcgi
-# cases compare the params a FastCGI responder on port 8083 got with explain's
-# "fastcgi_param" lines; the if cases compare the upstream an if block proxies
-# through with explain's last "if" line; the limit_except cases compare the
-# upstream a limit_except block proxies through, or a 403, with explain's
-# "limit_except" and "access" lines; the rewrite cases compare the upstream
-# and URI a recording server got, or the status and Location or body, with
-# explain's "rewrite", "return", "upstream" and "uri" lines; the file cases
-# compare the file nginx serves, of those the test writes, with explain's
-# "root", "alias", "index" and "file" lines. Both are
-# compared with what the case expects, in each column the case gives.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -37,15 +14,10 @@ use POSIX ();
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my @columns = qw/server location headers uri proxy_headers fastcgi if limit_except rewrite file/;
-
-# each: a name, the port, the Host header, the URI, the expected value of
-# each column, and the http block's contents
 
 my @files = ('h.txt', 's/inh/a.txt', 's/inh/a b.txt', 'o/own/a.txt', 'o/own/n/a.txt', 'a/b.txt', 'a/f.txt', 'c/x/y.txt', 's/ix/i2.html', 's/dx/index.html', 'd/n/b.txt');
 
@@ -5434,9 +5406,6 @@ my $t = Test::Nginx->new()->has(qw/http rewrite proxy/)
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
-# On nginx, the FastCGI responder the fastcgi cases pass to, in a child process
-# of its own; twinx explain does not connect to it
-
 my $fastcgi_pid;
 unless ($twinx) {
 	my $server = IO::Socket::INET->new(Proto => 'tcp', LocalAddr => '127.0.0.1:' . port(8083),
@@ -5449,8 +5418,6 @@ unless ($twinx) {
 	close $server;
 }
 END { kill 'TERM', $fastcgi_pid if $fastcgi_pid; }
-
-# The files the file cases serve, each holding "P:" and its own path
 
 for my $f (@files) {
 	my $path = $t->testdir() . '/' . $f;
@@ -5486,12 +5453,7 @@ note("$_: $right{$_} of $all{$_}"
 	. ($unevaluated{$_} ? " ($unevaluated{$_} unevaluated)" : ''))
 	for @columns;
 
-# Test::Nginx's own checks at exit (no alerts) read the log of a server it
-# started: on twinx, start it once on the last case's configuration
-
 eval { $t->run(); } if $twinx;
-
-###############################################################################
 
 sub conf {
 	my ($conf) = @_;
@@ -5509,8 +5471,6 @@ http {
 
 END
 }
-
-# READERS: each column's value on nginx, from the answer to the request
 
 sub nginx_answer {
 	my ($port, $host, $uri, $method) = @_;
@@ -5541,9 +5501,6 @@ EOF
 	);
 }
 
-# The upstream and URI the recording server got, as "up=NAME uri=URI", or the
-# status and Location of a redirect, or the status and body of another answer
-
 sub rewrite_answer {
 	my ($status, $head, $body) = @_;
 	$status //= 'none';
@@ -5554,10 +5511,6 @@ sub rewrite_answer {
 	}
 	return "$status $body";
 }
-
-# A FastCGI responder: for each connection, reads one request's records and
-# answers "F:" and the params it got but the HTTP_* ones, sorted, as
-# "NAME=VALUE|..."
 
 sub fastcgi_echo {
 	my ($server) = @_;
@@ -5605,9 +5558,6 @@ sub fastcgi_read {
 	return $buf;
 }
 
-# READERS: each column's value on twinx, from "twinx explain": the tag on the
-# line each of its lines names
-
 sub twinx_explain {
 	my ($t, $port, $host, $uri, $method) = @_;
 	my $d = $t->testdir();
@@ -5639,9 +5589,6 @@ sub twinx_explain {
 	return %got;
 }
 
-# The params the "fastcgi_param" lines say are sent, as the FastCGI responder
-# answers them
-
 sub fastcgi_params {
 	my ($out) = @_;
 	return 'none' unless $out =~ /^fastcgi /m;
@@ -5649,9 +5596,6 @@ sub fastcgi_params {
 	return 'unevaluated' if grep { /^unevaluated / } @params;
 	return join('|', sort map { s/: /=/r } @params);
 }
-
-# The tag on the line of the last "if" line, the level the request takes, or
-# "none"; the "upstream" line must name the upstream of that tag
 
 sub if_taken {
 	my ($out, @lines) = @_;
@@ -5667,10 +5611,6 @@ sub if_taken {
 		unless ($upstream // '') eq $taken;
 	return $taken;
 }
-
-# The tag on the "limit_except" line when it applies, or "none", or "403" when
-# allow and deny answer 403; the "upstream" line must name the upstream of
-# that tag, and there is none after a 403
 
 sub limit_taken {
 	my ($out, @lines) = @_;
@@ -5690,10 +5630,6 @@ sub limit_taken {
 	return $taken;
 }
 
-# What answers the request: the last "rewrite" or "return" line when it does,
-# as "STATUS LOCATION" or "STATUS TEXT", or the "upstream" and "uri" lines as
-# "up=NAME uri=URI", or "500" after too many cycles
-
 sub rewrite_said {
 	my ($out) = @_;
 	return '500' if $out =~ /^rewrite cycles status=500$/m;
@@ -5709,11 +5645,6 @@ sub rewrite_said {
 	my ($up) = ($upstreams[-1] // '') =~ m!^http://([^/\s]+)!;
 	return 'up=' . ($up // 'none') . ' uri=' . ($uris[-1] // 'none');
 }
-
-# The file the "file" lines say is served, as a path under the test's
-# directory: the only one, or for a URI ending in "/" the first that exists.
-# The "root" or "alias" line must name a line with that directive, and its
-# path, up to a variable, must begin the file's
 
 sub file_said {
 	my ($t, $out, $uri, @lines) = @_;
@@ -5740,10 +5671,6 @@ sub file_said {
 	return $file =~ s!^\Q$d\E/!!r;
 }
 
-# The X-A, X-B and Host headers the "proxy_header" lines say are sent, as the
-# recording server answers them; the request sends no other header than Host,
-# which is not passed on
-
 sub proxy_headers {
 	my ($out) = @_;
 	return 'none' unless $out =~ /^proxy_header /m;
@@ -5755,5 +5682,3 @@ sub proxy_headers {
 	}
 	return join('|', @sent);
 }
-
-###############################################################################

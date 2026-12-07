@@ -1,17 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the browser and autoindex
-# options of #759 (group B of #724, plan #736). Each row of the tables below
-# is one directive, set in a location of its own, and the request sent to it.
-# The browser rows return $ancient_browser and $modern_browser for a given
-# User-Agent; the autoindex rows list a directory with one file of a fixed
-# size and mtime, under TZ=XYZ-9 (nine hours east of UTC), and compare its
-# line in the HTML listing. A location with the defaults shows the change.
-# mp4_buffer_size and mp4_max_buffer_size are not here: twinx accepts them.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -23,21 +11,12 @@ use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
 use Socket qw/ CRLF /;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
-
-# a POSIX TZ needs no zone files; nginx reads it at start
 
 $ENV{TZ} = 'XYZ-9';
 
 my $t = Test::Nginx->new()->has(qw/http browser autoindex/);
-
-# browser rows: the directive, what its location sets, the User-Agent sent
-# and the body nginx returns, "a=$ancient_browser m=$modern_browser"; the
-# location is /b<n>/ for the row's index n; with no browser directive, or a
-# browser not listed, nginx counts the browser as ancient
 
 my $msie8 = 'Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 5.1)';
 my $msie6 = 'Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)';
@@ -60,10 +39,6 @@ my @browser = (
 	[ 'modern_browser_value', 'modern_browser msie 7.0; '
 		. 'modern_browser_value new;', $msie6, 'a=1 m=' ],
 );
-
-# autoindex rows: the directive, what its location sets besides autoindex on,
-# and the line of f.bin (50000 bytes, mtime 2023-11-14 22:13:20 UTC) in the
-# listing; the location is /a<n>/ for the row's index n
 
 my @autoindex = (
 	[ 'defaults', '', '14-Nov-2023 22:13 +50000' ],
@@ -115,8 +90,6 @@ utime(1700000000, 1700000000, "$d/dir/f.bin");
 
 $t->plan(@browser * 2 + @autoindex * 2)->run();
 
-###############################################################################
-
 for my $n (0 .. $#browser) {
 	my ($name, $conf, $ua, $body) = @{$browser[$n]};
 	my $what = "$name, $conf User-Agent $ua";
@@ -134,5 +107,3 @@ for my $n (0 .. $#autoindex) {
 	like($r, qr/^HTTP\/1\.1 200 /, "$what, status");
 	like($r, qr/>f\.bin<\/a> +$line\x0d?\x0a/, "$what, f.bin line");
 }
-
-###############################################################################

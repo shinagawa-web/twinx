@@ -1,22 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: http core directives that
-# change how a connection ends or what an answer holds (#761). Each row sets
-# one directive in a location of its own, beside a location that leaves it at
-# its default, and the requests show the difference a client sees:
-#
-#   msie_padding           the padding comment in an error page for MSIE
-#   recursive_error_pages  an error_page target's own error_page is followed
-#   lingering_timeout      how long an unread request body is waited for
-#   lingering_time         how long an unread request body is read at most
-#   keepalive_min_timeout  a keep-alive connection outlives a reload
-#
-# The same file runs on nginx and on twinx, and each answer must be what
-# nginx gives.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -30,8 +13,6 @@ use Test::Nginx;
 use IO::Select;
 use IO::Socket::INET;
 use Time::HiRes qw/ time sleep /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -117,11 +98,6 @@ EOF
 
 $t->run();
 
-###############################################################################
-
-# msie_padding: nginx pads an error page for MSIE (and Chrome) unless it is
-# off
-
 my $msie = 'Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 6.1)';
 my $padding = qr/<!-- a padding to disable MSIE and Chrome friendly error page -->/;
 
@@ -134,20 +110,12 @@ like($r, qr/^HTTP\/1\.1 404 Not Found\x0d\x0a.*<\/html>\x0d\x0a\z/s,
 unlike($r, $padding, 'msie_padding off, no padding');
 unlike(get('/padding/none'), $padding, 'msie_padding on, no padding without MSIE');
 
-# recursive_error_pages: the error_page of the location an error_page leads
-# to is followed only when it is on
-
 $r = get('/recursive/none');
 like($r, qr/^HTTP\/1\.1 200 OK\x0d\x0a/, 'recursive_error_pages on, status');
 like($r, qr/\x0d\x0a\x0d\x0afinal\n\z/, 'recursive_error_pages on, body');
 $r = get('/not-recursive/none');
 like($r, qr/^HTTP\/1\.1 404 Not Found\x0d\x0a/, 'recursive_error_pages off, status');
 like($r, qr/<title>404 Not Found<\/title>/, 'recursive_error_pages off, body');
-
-# lingering_timeout and lingering_time: each POST says it has a long body but
-# sends only some of it, and is answered at once; nginx then reads the rest
-# for lingering_timeout without data, or for lingering_time at most even while
-# data comes. Two connections stay silent and two send a byte every 0.25s.
 
 my %linger = (
 	timeout => post('/linger-timeout/'),
@@ -179,10 +147,6 @@ ok(exists $closed{silent_at_3s}, 'lingering_timeout default, open after 3s');
 ok($closed{time} && $closed{time} < 4.5, 'lingering_time 2s, closed while data comes');
 ok(!$closed{trickle}, 'lingering_time default, open while data comes');
 
-# keepalive_min_timeout: on reload, the old worker closes an idle keep-alive
-# connection, but not one still within keepalive_min_timeout, which then gets
-# an answer
-
 my $idle = keepalive('/keepalive/');
 my $min = keepalive('/keepalive-min/');
 
@@ -198,8 +162,6 @@ $min->syswrite("GET /keepalive-min/ HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a\x0d\
 like(answer($min), qr/^HTTP\/1\.1 200 OK\x0d\x0a.*\x0d\x0a\x0d\x0aok\n\z/s,
 	'keepalive_min_timeout 30s, answered after reload');
 
-###############################################################################
-
 sub get {
 	my ($uri, @headers) = @_;
 	return http(join("\x0d\x0a", "GET $uri HTTP/1.0", 'Host: localhost',
@@ -212,8 +174,6 @@ sub connect_to {
 		or die "Can't connect to nginx: $!\n";
 	return $s;
 }
-
-# reads one answer with a Content-Length body, for up to 5 seconds
 
 sub answer {
 	my ($s) = @_;
@@ -248,5 +208,3 @@ sub keepalive {
 	answer($s);
 	return $s;
 }
-
-###############################################################################

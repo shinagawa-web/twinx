@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -77,8 +69,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 my $n = 0;
 
 for (
@@ -121,8 +111,6 @@ is(state($uri, 'If-None-Match: "e"'), 'MISS 1', 'condition below min_uses');
 is(state($uri, 'If-None-Match: "e"'), '304 MISS', 'condition at min_uses');
 is(state($uri, 'If-None-Match: "e"'), '304 HIT', 'condition past min_uses');
 is(state($uri), 'HIT 2', 'kept at min_uses');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -228,5 +216,3 @@ sub answer {
 	print $client "HTTP/$version $status\x0d\x0a" . $fields
 		. "Connection: close\x0d\x0a\x0d\x0a" . ($method eq 'HEAD' ? '' : $body);
 }
-
-###############################################################################

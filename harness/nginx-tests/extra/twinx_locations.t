@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for nested locations, and for try_files with a directory.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -137,10 +127,6 @@ $t->write_file('site4/dir/index.html', 'DIR4');
 
 $t->run();
 
-###############################################################################
-
-# $uri $uri/
-
 like(http_get('/site/dir/'), qr/DIR$/, 'try_files $uri/, index');
 like(http_get('/site/dir'), qr!^HTTP/1\.1 301 .*/site/dir/\x0d!ms, 'try_files $uri/, no slash');
 like(http_get('/site/int/'), qr/internal$/, 'try_files $uri/, index, another location');
@@ -151,8 +137,6 @@ like(http_get('/site3/dir/'), qr/^HTTP\/1\.1 404 /, 'try_files $uri/ only');
 like(http_get('/site4/dir/'), qr/DIR4$/, 'try_files $uri/ and a URI, index');
 like(http_get('/site4/empty/'), qr/^HTTP\/1\.1 403 /, 'try_files $uri/ and a URI, no index');
 like(http_get('/site4/none/'), qr/fall$/, 'try_files $uri/ and a URI, no directory');
-
-# nested
 
 is(get2('/ab'), 'ab', 'nested, longer');
 is(get2('/abc'), 'abc', 'nested, sibling longer');
@@ -170,12 +154,8 @@ is(get2('/p/r.php'), 'outer php', 'nested, outer regex');
 like(http_get('/set/in', PeerAddr => '127.0.0.1:' . port(8081)),
 	qr/^X-Outer: yes/m, 'nested, inherited');
 
-###############################################################################
-
 sub get2 {
 	my ($uri) = @_;
 	my $r = http_get($uri, PeerAddr => '127.0.0.1:' . port(8081));
 	return defined $r && $r =~ /\x0d\x0a\x0d\x0a(.*)$/s ? $1 : $r;
 }
-
-###############################################################################

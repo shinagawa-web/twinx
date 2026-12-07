@@ -1,20 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the grpc connection and
-# header options of #753 (group B of #724, plan #736). Each row of the table
-# below is one directive, set in a location of its own that passes to a gRPC
-# backend, or a location with the defaults to compare with. The backend is
-# this script, speaking HTTP/2 with Test::Nginx::HTTP2 as nginx-tests' grpc.t
-# does; it answers with the headers the row gives and an X-Peer header naming
-# the address the connection came from. The same file runs on nginx and on
-# twinx, and each response must be what nginx gives: status, the header
-# compared and the body.
-# grpc_socket_keepalive changes nothing a client sees, so its row shows the
-# answer is the same as with the defaults.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -26,17 +11,10 @@ use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_end /;
 use Test::Nginx::HTTP2;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_v2 grpc/);
-
-# each row: the directive, what its location sets besides grpc_pass, the
-# headers the backend adds to its answer, the header compared and its value
-# (undef: not in the answer), and the body; the location is /<n>/ for the
-# row's index n
 
 my @rows = (
 	[ 'grpc_hide_header (defaults)', '',
@@ -98,8 +76,6 @@ END
 
 $t->run()->plan(3 * @rows);
 
-###############################################################################
-
 my $server = IO::Socket::INET->new(
 	Proto => 'tcp',
 	LocalHost => '127.0.0.1',
@@ -122,11 +98,6 @@ for my $n (0 .. $#rows) {
 	my ($content) = ($r // '') =~ /\x0d\x0a\x0d\x0a(.*)\z/s;
 	is($content, $body, "$name body");
 }
-
-###############################################################################
-
-# accept one connection from the server, read its request, and answer it with
-# the given headers, X-Peer and "Hello world"
 
 sub backend {
 	my ($extra) = @_;
@@ -167,7 +138,6 @@ sub backend {
 			{ name => 'grpc-status', value => '0', mode => 2 },
 		]}, $sid);
 
-		# wait until the server is done with the connection
 		1 while $client->sysread($buf, 4096);
 
 		alarm(0);
@@ -176,5 +146,3 @@ sub backend {
 
 	close $client;
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -52,8 +44,6 @@ END
 $t->write_file('t.html', '0123456789');
 $t->run();
 
-###############################################################################
-
 my ($c, $bd) = counted();
 
 ok(@$c && different($c) == @$c,
@@ -78,8 +68,6 @@ ok(@$ca && different($ca) == @$ca && min(@$ca) > max(@$c),
 	'after reload, numbers all different and above those before');
 ok(@$bda && different($bda) == @$bda && min(@$bda) > max(@$bd),
 	'after reload, range boundaries all different and above those before');
-
-###############################################################################
 
 sub counted {
 	my (@c, @bd, $first);
@@ -116,7 +104,6 @@ sub different {
 	return scalar keys %seen;
 }
 
-# A stopped worker is not woken for new connections, so they reach another one.
 sub stop {
 	my ($pid) = @_;
 	kill 'STOP', $pid;
@@ -131,5 +118,3 @@ sub stop {
 
 	return $pid;
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -78,8 +70,6 @@ my $sock = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Local => "$d/sock",
 	or die "Can't create unix socket: $!\n";
 
 $t->run();
-
-###############################################################################
 
 my $long = 'a' x 300;
 
@@ -161,5 +151,3 @@ ok(logged('error', open_failed('off/secret.html', '13: Permission denied'),
 like(http_get('/file.html'), qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0aF$/s,
 	'existing file, 200');
 unlike($t->read_file('e.log'), qr/"\Q$d\E\/file\.html"/, 'existing file, not logged');
-
-###############################################################################

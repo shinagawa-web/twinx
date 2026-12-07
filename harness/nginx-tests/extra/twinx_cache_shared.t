@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -99,8 +91,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 my $h = join '&', map { "h=$_" } 'X-A:+a', 'Server:+own', 'X-Accel-Expires:+60',
 	'Content-Type:+a/b', 'Location:+http://u/b', 'Set-Cookie:+s=1;+path=/;+domain=a';
 
@@ -154,8 +144,6 @@ is(state("/revalidate?${cc}60&h=Vary:+Foo", 'Foo: a'), 'MISS 3',
 	'not modified, vary, another value');
 is(state("/revalidate?${cc}60&h=Vary:+Foo", 'Foo: a'), 'HIT 3',
 	'not modified, vary, another value again');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -279,5 +267,3 @@ sub answer {
 		print $client $_;
 	}
 }
-
-###############################################################################

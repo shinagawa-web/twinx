@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -79,8 +71,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 my $c = join "\n", 'If-Match: "d"', 'If-None-Match: "c"', 'If-Range: "e"', 'Range: bytes=0-1';
 my $all = $c =~ s/\n/; /gr;
 my $n = 0;
@@ -106,11 +96,7 @@ is(asked('GET', '/variable/', "$c\nX-Zone: NAME"), '', 'GET, zone of a variable'
 is(asked('GET', '/off/', $c), $all, 'GET, proxy_cache off');
 is(asked('GET', '/bypass/', $c), '', 'GET, proxy_cache_bypass');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -252,5 +238,3 @@ sub answer {
 		print $client $_;
 	}
 }
-
-###############################################################################

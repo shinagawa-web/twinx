@@ -2,19 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# uninitialized_variable_warn: a variable that "set" declares, read before it
-# has a value, makes nginx log at warn 'using uninitialized "NAME" variable'
-# (ngx_http_rewrite_module.c, ngx_http_rewrite_var) once a request, as the
-# empty value it gives the variable is kept for the request. With the
-# directive off, nothing is logged, and the empty value is kept all the same,
-# so a later read in the same request is not warned of even where it is on.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -24,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -87,8 +72,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 like(http_get('/set'), qr/a=1/, 'set variable');
 http_get('/on');
 http_get('/twice');
@@ -106,5 +89,3 @@ is(scalar @twice, 1, 'warned once a request');
 unlike($t->read_file('off.log'), qr/uninitialized/, 'no warn when off');
 unlike($t->read_file('rewrite.log'), qr/uninitialized/,
 	'no warn of a value kept while off');
-
-###############################################################################

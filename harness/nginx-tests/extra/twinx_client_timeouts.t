@@ -2,13 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: HTTP/1 client_header_timeout
-# and client_body_timeout (#1059). nginx-tests has no test that lets either of
-# them run out.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -20,8 +13,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -71,11 +62,6 @@ END
 
 $t->run();
 
-###############################################################################
-
-# What the server sends after the client stalls, up to the close; undef if
-# the connection is still open after 5 seconds.
-
 sub stalled {
 	my ($sent) = @_;
 	my $s = IO::Socket::INET->new(
@@ -113,5 +99,3 @@ is(stalled("POST / HTTP/1.1\r\nHost: localhost\r\n"
 $t->stop();
 
 is($t->read_file('status.log'), "408\n408\n408\n", '408 in the access log');
-
-###############################################################################

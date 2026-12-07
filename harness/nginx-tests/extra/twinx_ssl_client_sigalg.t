@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for $ssl_client_sigalg with TLS 1.2 and TLS 1.3.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -103,8 +93,6 @@ foreach my $key ('rsa', 'ec') {
 
 $t->run();
 
-###############################################################################
-
 like(get(8443, 'rsa'),
 	qr/protocol:TLSv1.2:\s+client sigalg:rsa_pss_rsae_sha256:/,
 	'tls 1.2, client sigalg rsa');
@@ -123,8 +111,6 @@ like(get(8444, 'ec'),
 like(get(8444), qr/protocol:TLSv1.3:\s+client sigalg::/,
 	'tls 1.3, no client certificate');
 
-###############################################################################
-
 sub get {
 	my ($port, $cert) = @_;
 
@@ -138,5 +124,3 @@ sub get {
 		) : ()
 	);
 }
-
-###############################################################################

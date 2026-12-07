@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_start http_end /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -80,8 +72,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 my $rate = '?z=2500&h=X-Accel-Limit-Rate:+1000';
 
 cmp_ok(seconds("/rate$rate"), '>', 1, 'X-Accel-Limit-Rate');
@@ -121,11 +111,7 @@ like(part($s, 0.7, qr/ab/), qr/\x0d\x0aab\x0d/, 'small, first part');
 like(part($s, 2, qr/(?!)/), qr/cd/, 'small, second part');
 is(state('/small') =~ /abcd|HIT/ ? 1 : 0, 1, 'small, hit');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -285,5 +271,3 @@ sub answer {
 		print $client $_;
 	}
 }
-
-###############################################################################

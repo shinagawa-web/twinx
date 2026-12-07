@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -99,8 +91,6 @@ $t->write_file('inc/comments.conf', "# one\n\n# three\n");
 $t->write_file_expand('inc/listen.conf', "listen 127.0.0.1:8080;\n");
 $t->write_file('inc/close.conf', "server {\n}\n}\n");
 
-###############################################################################
-
 is(refused($t, "events { }\ninclude missing.conf;"),
 	"open() \"$d/missing.conf\" failed (2: No such file or directory)"
 	. " in $d/nginx.conf:2", 'missing file');
@@ -149,16 +139,12 @@ END
 
 $t->run();
 
-###############################################################################
-
 is(get('a', '/'), 'a', 'glob, nested include in server and location');
 is(get('b', '/'), 'b', 'glob, second file');
 is(get('other', '/'), 'a', 'glob, files in sorted order');
 is(get('a', '/if?x=1'), 'a', 'include in if');
 like(http_get('/if'), qr/^HTTP\/1\.1 204 /, 'include in if, condition false');
 is(get('localhost', '/peer'), 'peer', 'include in upstream');
-
-###############################################################################
 
 sub get {
 	my ($host, $uri) = @_;
@@ -203,5 +189,3 @@ sub refused {
 
 	return 'started';
 }
-
-###############################################################################

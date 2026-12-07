@@ -1,16 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: fastcgi_connect_timeout
-# of #748 (group B of #724, plan #736). One listener never accepts, with its
-# listen queue filled by its own connects: the kernel then drops new SYNs, so
-# a connect to it does not finish and only the connect timeout ends it. A
-# short timeout answers 504 soon, a longer one answers 504 later, and the
-# error log says the upstream timed out while connecting. A FastCGI responder
-# written here shows that a backend which accepts is not affected.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -23,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -86,10 +73,6 @@ for (1 .. 50) {
 	select undef, undef, undef, 0.1;
 }
 
-###############################################################################
-
-# a short timeout: 504 well before the longer one
-
 my ($r, $elapsed) = timed('/short');
 like($r, qr/ 504 /, 'short connect timeout');
 cmp_ok($elapsed, '<', 2, 'short connect timeout is short');
@@ -98,23 +81,15 @@ like($t->read_file('short.log'),
 	qr/upstream timed out .* while connecting to upstream/,
 	'connect timeout logged');
 
-# a longer timeout: 504 only after it
-
 ($r, $elapsed) = timed('/long');
 like($r, qr/ 504 /, 'long connect timeout');
 cmp_ok($elapsed, '>=', 2.2, 'long connect timeout waits');
 
-# inherited from the enclosing location
-
 ($r, $elapsed) = timed('/server/inherited');
 ok($r =~ / 504 / && $elapsed < 2, 'connect timeout inherited');
 
-# a backend which accepts answers as usual
-
 like(http_get('/answer'), qr/ 200 .*peer:127\.0\.0\.1\n/s,
 	'connect timeout, backend accepts');
-
-###############################################################################
 
 sub timed {
 	my ($uri) = @_;
@@ -122,10 +97,6 @@ sub timed {
 	my $r = http_get($uri, timeout => 10);
 	return ($r, time() - $start);
 }
-
-###############################################################################
-
-# read the request and answer with the address of the connection
 
 sub fastcgi_daemon {
 	my ($port) = @_;
@@ -164,9 +135,6 @@ sub fastcgi_daemon {
 	}
 }
 
-# a listener that never accepts, with its queue filled by its own connects:
-# the kernel then drops new SYNs, so a connect to it does not finish
-
 sub full_queue_daemon {
 	my ($port, $dir) = @_;
 
@@ -203,5 +171,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

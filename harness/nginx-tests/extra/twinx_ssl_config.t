@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -56,10 +48,6 @@ my $nocert = 'listen 127.0.0.1:8443 ssl;';
 my $ssl = "$nocert $pair";
 my $plain = 'listen 127.0.0.1:8080;';
 
-###############################################################################
-
-# client certificates
-
 my @tests = (
 
 [ "$ssl ssl_verify_client on;", 0, 'verify on, no CA' ],
@@ -80,8 +68,6 @@ my @tests = (
 [ "$ssl ssl_verify_client optional_no_ca; ssl_ocsp on;", 0,
 	'optional_no_ca with OCSP' ],
 
-# certificates of the server
-
 [ "$nocert", 0, 'no certificate' ],
 [ "$nocert ssl_certificate localhost.crt;", 0, 'no key' ],
 [ "$nocert ssl_certificate_key localhost.key;", 0, 'key only' ],
@@ -97,8 +83,6 @@ my @tests = (
 [ "$nocert ssl_reject_handshake on; } server { $nocert server_name b;", 0,
 	'reject handshake, no certificate in another server' ],
 
-# session cache
-
 [ "$ssl ssl_session_cache shared:SSL:1;", 0, 'session cache too small' ],
 [ "$ssl ssl_session_cache shared:SSL:1m; } server { "
 	. "listen 127.0.0.1:8444 ssl; $pair ssl_session_cache shared:SSL:2m;",
@@ -110,8 +94,6 @@ foreach my $test (@tests) {
 	my ($server, $starts, $name) = @$test;
 	is(start($t, $server), $starts ? 'started' : 'refused', $name);
 }
-
-###############################################################################
 
 sub start {
 	my ($t, $server) = @_;
@@ -168,5 +150,3 @@ EOF
 
 	return $state;
 }
-
-###############################################################################

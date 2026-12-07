@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_end /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -107,8 +99,6 @@ system('openssl req -x509 -new '
 
 $t->run();
 
-###############################################################################
-
 my $id = session(8443, 'TLSv1_2');
 my ($pids, $reused, $answered) = resumed(8443, $id);
 is($reused, $answered,
@@ -164,8 +154,6 @@ like(get(8444, $ticket), qr/^\d+ r TLSv1.3$/m,
 like(get(8446, $builtin), qr/^\d+ \. TLSv1.3$/m,
 	'after reload, builtin cache, TLSv1.3 ticket not reused');
 
-###############################################################################
-
 sub session {
 	my ($port, $version) = @_;
 
@@ -209,7 +197,6 @@ sub resumed {
 	return (scalar keys %pids, $reused // 0, $answered // -1);
 }
 
-# A stopped worker is not woken for new connections, so they reach another one.
 sub stop {
 	my ($pid) = @_;
 	kill 'STOP', $pid;
@@ -224,5 +211,3 @@ sub stop {
 
 	return $pid;
 }
-
-###############################################################################

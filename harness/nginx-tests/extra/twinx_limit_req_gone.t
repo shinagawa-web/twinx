@@ -1,16 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# A client that closes its connection while limit_req delays its request ends
-# the request at once, with 499 and "client prematurely closed connection".
-# The delay is a minute here, so a server that sleeps it out does not stop in
-# time.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -21,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -65,8 +52,6 @@ $t->write_file('first', 'ok');
 $t->write_file('delayed', 'ok');
 $t->run();
 
-###############################################################################
-
 like(http_get('/first'), qr/200 OK/, 'first passes');
 
 my $s = http_get('/delayed', start => 1);
@@ -87,5 +72,3 @@ like($t->read_file('gone.log'), qr/client prematurely closed connection/,
 my $started = time();
 $t->stop();
 cmp_ok(time() - $started, '<', 10, 'stops without waiting for the delay');
-
-###############################################################################

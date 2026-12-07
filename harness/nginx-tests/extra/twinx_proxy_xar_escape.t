@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_content /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -100,8 +92,6 @@ $t->run_daemon(\&http_daemon, port(8081), $t->testdir());
 $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
-
-###############################################################################
 
 is(to('/show/a?b'), 'uri:/show/a: args:b: ?:', 'question mark');
 is(to('/show/a?'), 'uri:/show/a: args:: :', 'question mark at the end');
@@ -189,8 +179,6 @@ is(to('/show/a?b.x'), 'uri:/show/a: args:b.x: ?:',
 
 undef $t;
 
-###############################################################################
-
 sub to_all {
 	my ($target) = @_;
 
@@ -239,5 +227,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

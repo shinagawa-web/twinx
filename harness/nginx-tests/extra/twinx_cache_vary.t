@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -78,8 +70,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 my $v = '?h=Vary:+';
 
 is(seq("/a1${v}Foo,+*", 'Foo: a', 'Foo: a', 'Foo: b', 'Foo: a'),
@@ -133,11 +123,7 @@ is(seen('/valid/r4'), ' / ', 'empty etag');
 is(seen('/valid/r5'), ' / If-None-Match: W/"e"', 'weak etag');
 is(seen('/valid/r6'), ' / If-None-Match: "e"', 'two etags, revalidation');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -277,5 +263,3 @@ sub answer {
 		print $client $_;
 	}
 }
-
-###############################################################################

@@ -1,24 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the main context
-# directives of #764 (group B of #724, plan #736). Each row of the table below
-# is one directive, set before the events block, and what is checked for it.
-# The same file runs on nginx and on twinx, and each response must be what
-# nginx gives (status and body).
-#
-# worker_priority and worker_rlimit_core change the worker process that
-# answers: its pid comes from $pid, and the test reads its nice value and its
-# core file limit from /proc. master_process off leaves one process, so $pid
-# is the pid in the pid file; it is set in a second run of its own, since
-# without a master nginx sets no worker priority or limits. lock_file,
-# debug_points and pcre_jit change nothing a client sees on a system with
-# atomic operations, PCRE2 and no internal errors: their rows check that the
-# answers are the same (no-ops), and that nginx makes no lock file.
-# load_module has no row: twinx cannot load nginx's dynamic modules (#764).
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -29,18 +10,12 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 plan(skip_all => 'no /proc') unless -e "/proc/$$/stat";
 
 my $t = Test::Nginx->new()->has(qw/http rewrite/);
-
-# each row: the directive, what is set in main, and the check: "worker"
-# rows check the worker process, "same" rows the answers below, and a
-# "single" row runs nginx again with only that set
 
 my @rows = (
 	'worker_priority', 'worker_priority 10;', 'worker',
@@ -50,8 +25,6 @@ my @rows = (
 	'pcre_jit', 'pcre_jit on;', 'same',
 	'master_process', 'master_process off;', 'single',
 );
-
-# the requests of the "same" rows and nginx's answers: status and body
 
 my @answers = (
 	[ '/index.html', 200, 'index' ],
@@ -72,15 +45,10 @@ for (my $n = 0; $n < @rows / 3; $n++) {
 
 $t->write_file('index.html', 'index');
 
-# per "same" answer: status and body; the worker's pid and the master's,
-# nice value, core file limit and no lock file; per "single" run: the pid
-# and the answers again
 $t->plan(2 * @answers + 4 + @single * (1 + 2 * @answers));
 
 $t->write_file_expand('nginx.conf', conf($main));
 $t->run();
-
-###############################################################################
 
 my %passed;
 
@@ -116,11 +84,6 @@ for my $row (@single) {
 my @names = map { $rows[3 * $_] } 0 .. @rows / 3 - 1;
 diag("$_: " . ($passed{$_} ? 'done' : 'not done')) for @names;
 diag("main context: " . (grep { $_ } values %passed) . " of " . @names);
-
-###############################################################################
-
-# the configuration with what is set in main; a sub that names $t would keep
-# it alive past the end of the tests, and its checks of error.log with it
 
 sub conf {
 	my ($main) = @_;
@@ -174,5 +137,3 @@ sub read_proc {
 	local $/;
 	return <$fh>;
 }
-
-###############################################################################

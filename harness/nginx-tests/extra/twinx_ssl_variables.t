@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -104,10 +96,6 @@ foreach my $key ('rsa') {
 
 $t->run();
 
-###############################################################################
-
-# client certificate
-
 like(get($d, '0x01'), qr/ serial:01:/, 'serial');
 like(get($d, '0x80'), qr/ serial:80:/, 'serial with the first bit');
 like(get($d, '0x0123456789abcdef0123'), qr/ serial:0123456789ABCDEF0123:/,
@@ -124,8 +112,6 @@ my $r = get($d);
 
 like($r, qr/ serial::$/m, 'no client certificate, serial');
 like($r, qr/ fingerprint::$/m, 'no client certificate, fingerprint');
-
-# connection
 
 like($r, qr/ early::$/m, 'early data');
 like($r, qr/ ech:::$/m, 'ech');
@@ -150,8 +136,6 @@ $r = $t->read_file('ssl.log');
 like($r, qr/^80:\w{40}$/m, 'access log');
 like($r, qr/^-:-$/m, 'access log, no client certificate');
 
-###############################################################################
-
 sub get {
 	my ($d, $cert) = @_;
 
@@ -164,5 +148,3 @@ sub get {
 		) : ()
 	);
 }
-
-###############################################################################

@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for variables.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
@@ -27,8 +17,6 @@ my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(19);
 
 mkdir($t->testdir() . '/real');
 symlink('real', $t->testdir() . '/link');
-
-###############################################################################
 
 my $testdir = $t->testdir();
 
@@ -82,8 +70,6 @@ is(get('/x'), '[]', 'proxy_protocol_addr and others, without');
 value('$tcpinfo_rtt $tcpinfo_rttvar $tcpinfo_snd_cwnd $tcpinfo_rcv_space');
 like(get('/x'), qr/^\d+ \d+ \d+ \d+$/, 'tcpinfo_rtt and others');
 
-# in the log
-
 start(<<'END');
     log_format rest "$uri $request_completion $connection_requests";
     access_log %%TESTDIR%%/rest.log rest;
@@ -103,11 +89,7 @@ $t->stop();
 
 is(read_log(), "/log OK 1\n", 'request_completion in the log');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
 
 sub value {
 	my ($text, $more) = @_;
@@ -142,9 +124,6 @@ sub read_log {
 	return eval { $t->read_file('rest.log') } || '';
 }
 
-# Each configuration has an nginx of its own, so that one which is refused does
-# not fail the others.
-
 sub start {
 	my ($http) = @_;
 
@@ -166,5 +145,3 @@ END
 
 	eval { $t->run(); };
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -128,8 +120,6 @@ $t->run();
 $t->waitforsocket('127.0.0.1:' . port(8082));
 $t->waitforsocket('127.0.0.1:' . port(8083));
 
-###############################################################################
-
 my $r = http_get('/plain');
 like($r, qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0ahi$/s, 'http, plain upstream, answer');
 is(seen(), '47 closed', 'http, plain upstream, request received');
@@ -158,8 +148,6 @@ like(http_get('/group_open'), qr/\x0d\x0a\x0d\x0atls$/,
 is(seen(), '16 closed', 'group, upstream stays open, handshake received');
 
 like(http_get('/group_off'), qr/^HTTP\/1\.1 502 /, 'group, next upstream off');
-
-###############################################################################
 
 sub accepted {
 	select undef, undef, undef, 0.1;
@@ -235,5 +223,3 @@ sub stay_open {
 	close $fh;
 	rename "$d/seen.new", "$d/seen";
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -74,8 +66,6 @@ END
 
 $t->write_file('file', '0123456789');
 $t->run();
-
-###############################################################################
 
 my $whole = '200 0123456789';
 my $part = '206 bytes 0-3/10 0123';
@@ -149,8 +139,6 @@ for my $name (sort keys %other) {
 	like($log, qr!^/file \Q$n\E $status$!m, "log, $name, file");
 }
 
-###############################################################################
-
 sub request {
 	my ($uri, $range, $n, $connection) = @_;
 	my $field = defined $range ? "Range: $range\x0d\x0a" : '';
@@ -200,8 +188,6 @@ sub h2 {
 	} [$range], [];
 }
 
-###############################################################################
-
 sub http_daemon {
 	my ($port) = @_;
 
@@ -228,5 +214,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -97,8 +89,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 for (['/l1', '301 Moved', '/next'], ['/l2', '302 Found', '//h.example/x'],
 	['/l3', '201 Created', '/next'],
 	['/l4', '200 OK', '/next'], ['/relative', '302 Found', '/next'])
@@ -154,8 +144,6 @@ is(state("/page$e", 'If-Match: "x"'), '412 MISS own', 'error_page 412');
 is(state("/page$e"), 'MISS 01234567', 'get after error_page 412');
 is(state('/page', 'If-Match: "x"'), '412 HIT own', 'error_page 412, hit');
 is(state("/named$e", 'If-Match: "x"'), '412 MISS named', 'error_page 412, named location');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -279,5 +267,3 @@ sub answer {
 		print $client $_;
 	}
 }
-
-###############################################################################

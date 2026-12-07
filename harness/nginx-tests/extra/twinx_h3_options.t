@@ -1,21 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: HTTP/3 and QUIC options
-# that twinx does not accept yet. Each row of the table below is one option:
-# a server of its own on a QUIC port that sets it, and what an HTTP/3 client
-# sees there. "http3 off" with "http3_hq on" makes nginx choose the hq-interop
-# ALPN instead of h3. http3_max_concurrent_streams and
-# quic_active_connection_id_limit are sent to the client as the QUIC
-# transport parameters initial_max_streams_bidi and active_connection_id_limit.
-# quic_gso and quic_host_key change nothing in the answers this client sees:
-# their rows show the same answer as a server without them (quic_host_key
-# keys the stateless reset and address validation tokens, which this test
-# does not check). The same file runs on nginx and on twinx, and each answer
-# must be what nginx gives.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -27,13 +11,9 @@ use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP3;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-# A row: the directives of its server, the ALPN nginx chooses, the transport
-# parameters it sends (by id), and whether an h3 request gets 200.
 my @rows = (
 	{ name => 'default', conf => '', alpn => 'h3',
 		tp => { 0x08 => 128, 0x0e => 2 }, get => 1 },
@@ -115,8 +95,6 @@ for my $row (@rows) {
 
 $t->plan($plan)->run();
 
-###############################################################################
-
 for my $row (@rows) {
 	my $s = Test::Nginx::HTTP3->new($row->{port});
 
@@ -143,10 +121,6 @@ for my $row (@rows) {
 	is($body, $row->{name}, "$row->{name} body");
 }
 
-###############################################################################
-
-# The protocol in the ALPN extension of the server's EncryptedExtensions.
-
 sub alpn {
 	my ($ee) = @_;
 	return undef unless defined $ee && length($ee) > 6;
@@ -163,8 +137,6 @@ sub alpn {
 	return undef;
 }
 
-# The transport parameters as id => value, the values read as integers.
-
 sub params {
 	my ($buf) = @_;
 	my %tp;
@@ -180,5 +152,3 @@ sub params {
 	}
 	return \%tp;
 }
-
-###############################################################################

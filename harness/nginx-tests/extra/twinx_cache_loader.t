@@ -2,12 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -65,25 +57,15 @@ END
 
 $t->run();
 
-###############################################################################
-
-# The upstream answers with how many times it was asked for the URI, so an
-# answer of 1 after a restart comes from the file the first run cached.
-
 is(state('/a'), 'MISS 1', 'cached');
 is(state('/a'), 'HIT 1', 'hit');
 
 $t->stop();
 $t->run();
 
-# The cache loader starts a minute after nginx; until it has run, the cache is
-# cold, and a key the keys zone does not hold yet is looked for on disk.
-
 is(state('/a'), 'HIT 1', 'hit after restart');
 is(state('/b'), 'MISS 1', 'other key after restart');
 is(state('/b'), 'HIT 1', 'other key cached after restart');
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -184,5 +166,3 @@ sub answer {
 	print $client "HTTP/$version $status\x0d\x0a" . $fields
 		. "Connection: close\x0d\x0a\x0d\x0a" . ($method eq 'HEAD' ? '' : $body);
 }
-
-###############################################################################

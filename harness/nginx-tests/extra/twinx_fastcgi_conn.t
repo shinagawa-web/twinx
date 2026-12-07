@@ -1,19 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the FastCGI connection
-# and timeout directives of #748 (group B of #724, plan #736). A FastCGI
-# responder written here answers with the address it sees the connection
-# come from and the length of the request body it read; a second one accepts
-# connections and never reads nor answers. fastcgi_bind changes the address
-# the responder sees, fastcgi_send_timeout ends a request whose body the
-# backend does not read, fastcgi_next_upstream_tries and
-# fastcgi_next_upstream_timeout decide whether the next server is tried.
-# fastcgi_send_lowat and fastcgi_socket_keepalive change nothing a client
-# sees: their rows show that nginx answers the same with and without them.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -25,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -168,14 +152,10 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port($_)) for 8081, 8082;
 
-###############################################################################
-
 my $p8081 = '127.0.0.1:' . port(8081);
 my $p8082 = '127.0.0.1:' . port(8082);
 my $p8083 = '127.0.0.1:' . port(8083);
 my $p8084 = '127.0.0.1:' . port(8084);
-
-# fastcgi_bind
 
 like(http_get('/plain'), qr/ 200 .*peer:127\.0\.0\.1 /s, 'no bind');
 like(http_get('/bind'), qr/ 200 .*peer:127\.0\.0\.2 /s, 'bind');
@@ -186,8 +166,6 @@ like(http_get('/server_bind/inherited'), qr/ 200 .*peer:127\.0\.0\.2 /s,
 like(http_get('/server_bind/off'), qr/ 200 .*peer:127\.0\.0\.1 /s,
 	'bind off');
 
-# fastcgi_next_upstream_tries
-
 like(http_get('/tries2'), qr/ 502 .*X-Addr: \Q$p8083, $p8084\E\x0d/s,
 	'two tries');
 like(http_get('/tries3'),
@@ -195,26 +173,17 @@ like(http_get('/tries3'),
 like(http_get('/tries0'),
 	qr/ 200 .*X-Addr: \Q$p8083, $p8084, $p8081\E\x0d/s, 'no limit');
 
-# fastcgi_next_upstream_timeout
-
 like(http_get('/timeout'), qr/ 504 .*X-Addr: \Q$p8082\E\x0d/s,
 	'next upstream timeout');
 like(http_get('/notimeout'), qr/ 200 .*X-Addr: \Q$p8082, $p8081\E\x0d/s,
 	'no next upstream timeout');
 
-# fastcgi_send_timeout: an 8m body fills the buffers of a backend which does
-# not read it, and one which reads it gets it whole
-
 like(post('/send'), qr/ 504 /, 'send timeout');
 like(post('/send_read'), qr/ 200 .*body:8000000\n/s, 'send timeout, read');
-
-# fastcgi_send_lowat and fastcgi_socket_keepalive: the same answer
 
 my $plain = body(http_get('/plain'));
 is(join(' ', body(http_get('/lowat')), body(http_get('/keepalive'))),
 	"$plain $plain", 'send_lowat and socket_keepalive');
-
-###############################################################################
 
 sub body {
 	my ($r) = @_;
@@ -233,12 +202,6 @@ Content-Length: $len
 
 EOF
 }
-
-###############################################################################
-
-# 'answer': read the request and answer with the address of the connection
-# and the length of the body; 'hold': accept connections and keep them open,
-# reading and answering nothing
 
 sub fastcgi_daemon {
 	my ($port, $mode) = @_;
@@ -294,5 +257,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

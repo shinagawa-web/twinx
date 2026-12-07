@@ -2,23 +2,6 @@
 
 # twinx-stage: 10
 
-# An extra test for twinx, not part of nginx-tests: answers whose upstream
-# connection fails after the head (#1036). The upstream servers written here
-# answer a head without Content-Length and the body "partial", then either
-# reset the connection or close it. The answer goes to an HTTP/1.1 client
-# chunked; nginx ends it with the last chunk when the upstream's end is the
-# answer's end, and otherwise cuts it off: it closes the connection without
-# the last chunk. That holds for proxy, fastcgi, scgi and uwsgi, buffered and
-# not:
-# - a reset always cuts the answer off;
-# - the end of the connection ends an answer without length (proxy, scgi,
-#   uwsgi, and fastcgi, even before FCGI_END_REQUEST), but cuts off a chunked
-#   proxied answer before its last chunk, and a buffered FastCGI answer with
-#   fastcgi_keep_conn, where nginx still waits for a record.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -33,13 +16,8 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
-
-# each row: the upstream's protocol, how its connection ends, the port of the
-# server answering so, and per location below whether the answer is cut off
 
 my @servers = (
 	[ 'http', 'reset', 8081 ],
@@ -63,8 +41,6 @@ my %buffering = (
 	scgi => 'scgi_buffering', uwsgi => 'uwsgi_buffering',
 	fastcgi => 'fastcgi_buffering',
 );
-
-# each case: the location, its directives, and whether the answer is cut off
 
 my @cases;
 
@@ -119,8 +95,6 @@ $t->run_daemon(\&daemon, port($_->[2]), $_->[0], $_->[1]) for @servers;
 $t->plan(scalar @cases)->run();
 $t->waitforsocket('127.0.0.1:' . port($_->[2])) for @servers;
 
-###############################################################################
-
 for my $c (@cases) {
 	my ($uri, undef, $cut) = @$c;
 	my $r = http(<<EOF);
@@ -141,8 +115,6 @@ EOF
 	}
 }
 
-###############################################################################
-
 sub readn {
 	my ($s, $n) = @_;
 	my $buf = '';
@@ -154,9 +126,6 @@ sub readn {
 
 	return $buf;
 }
-
-# reads the request as the protocol frames it, answers the head and the body
-# apart, then resets or closes the connection
 
 sub daemon {
 	my ($port, $proto, $end) = @_;
@@ -235,5 +204,3 @@ sub fastcgi_stdout {
 	my ($data) = @_;
 	return pack('CCnnCx', 1, 6, 1, length($data), 0) . $data;
 }
-
-###############################################################################

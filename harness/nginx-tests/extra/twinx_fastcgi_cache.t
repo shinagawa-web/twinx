@@ -1,20 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the FastCGI cache
-# directives of #751 (group B of #724, plan #736). A FastCGI responder
-# written here numbers each answer it gives, sends Last-Modified and ETag,
-# and answers a conditional request with 304. $upstream_cache_status in
-# X-Cache-Status and the number in the body show what the cache did:
-# fastcgi_cache_bypass answers from the backend and stores the answer,
-# fastcgi_no_cache answers from the backend and does not store it,
-# fastcgi_cache_methods caches POST, fastcgi_cache_min_uses stores an answer
-# only on its second request, and fastcgi_cache_revalidate asks the backend
-# with a conditional request once the answer expires and keeps the stored
-# one on 304. Each has a row without the directive to compare.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -26,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -103,10 +86,6 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
-# fastcgi_cache_bypass: the answer comes from the backend and is stored
-
 my $first = get('/bypass/1');
 like($first, qr/^MISS \d+$/, 'bypass first');
 ($first) = $first =~ /(\d+)/;
@@ -114,15 +93,11 @@ is(get('/bypass/1?b=1'), 'BYPASS ' . ($first + 1), 'bypass');
 is(get('/bypass/1'), 'HIT ' . ($first + 1), 'bypass stores the answer');
 is(get('/bypass/1?b=0'), 'HIT ' . ($first + 1), 'bypass with 0');
 
-# fastcgi_no_cache: the answer comes from the backend and is not stored
-
 my $n = get('/nocache/1?n=1');
 like($n, qr/^MISS \d+$/, 'no_cache');
 ($n) = $n =~ /(\d+)/;
 is(get('/nocache/1'), 'MISS ' . ($n + 1), 'no_cache did not store');
 is(get('/nocache/1'), 'HIT ' . ($n + 1), 'stored without no_cache');
-
-# fastcgi_cache_methods: POST is cached; without it, POST is not
 
 $n = get('/methods/1', 'POST');
 like($n, qr/^MISS \d+$/, 'methods POST');
@@ -135,8 +110,6 @@ like($n, qr/^- \d+$/, 'POST not cached');
 ($n) = $n =~ /(\d+)/;
 is(get('/plain/post', 'POST'), '- ' . ($n + 1), 'POST not cached again');
 
-# fastcgi_cache_min_uses: stored on the second request
-
 $n = get('/minuses/1');
 like($n, qr/^MISS \d+$/, 'min_uses first');
 ($n) = $n =~ /(\d+)/;
@@ -147,10 +120,6 @@ $n = get('/plain/1');
 like($n, qr/^MISS \d+$/, 'no min_uses first');
 ($n) = $n =~ /(\d+)/;
 is(get('/plain/1'), "HIT $n", 'no min_uses second');
-
-# fastcgi_cache_revalidate: once expired, a conditional request which the
-# backend answers with 304 keeps the stored answer; without it, the backend
-# is asked plainly and its new answer is given
 
 my $r = get('/revalidate/1');
 like($r, qr/^MISS \d+$/, 'revalidate first');
@@ -170,10 +139,6 @@ $n = get('/expire/1');
 like($n, qr/^EXPIRED \d+$/, 'expired');
 isnt(($n =~ /(\d+)/)[0], $e, 'expired new answer');
 
-###############################################################################
-
-# "<X-Cache-Status or -> <the number in the body>"
-
 sub get {
 	my ($uri, $method) = @_;
 	$method //= 'GET';
@@ -187,12 +152,6 @@ EOF
 	my ($body) = $r =~ /\x0d\x0a\x0d\x0an:(\d+)/;
 	return ($status // '-') . ' ' . ($body // 'none');
 }
-
-###############################################################################
-
-# Answers each request with a number, one more than the last, and
-# Last-Modified and ETag; a request with If-None-Match or If-Modified-Since
-# gets 304
 
 sub fastcgi_daemon {
 	my ($port) = @_;
@@ -277,5 +236,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

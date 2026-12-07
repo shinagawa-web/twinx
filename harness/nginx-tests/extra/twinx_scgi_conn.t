@@ -1,21 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the SCGI connection and
-# timeout directives of #743 (group B of #724, plan #736). An SCGI responder
-# written here reads the netstring headers and the body, and answers with the
-# address it sees the connection come from, whether nginx's socket has a
-# keepalive timer, and the length of the body it read; a second one waits two
-# seconds before it answers; a third accepts connections and never reads nor
-# answers; a fourth never accepts, with its listen queue full, so a connect to
-# it does not finish. scgi_bind changes the address the responder sees,
-# scgi_socket_keepalive gives nginx's socket a keepalive timer, the three
-# timeouts end a request with 504, and scgi_next_upstream,
-# scgi_next_upstream_tries and scgi_next_upstream_timeout decide whether the
-# next server is tried (the servers tried are in $upstream_addr).
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -28,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -222,14 +204,10 @@ for (1 .. 50) {
 	select undef, undef, undef, 0.1;
 }
 
-###############################################################################
-
 my $p8081 = '127.0.0.1:' . port(8081);
 my $p8082 = '127.0.0.1:' . port(8082);
 my $p8083 = '127.0.0.1:' . port(8083);
 my $p8084 = '127.0.0.1:' . port(8084);
-
-# scgi_bind
 
 like(http_get('/plain'), qr/ 200 .*peer:127\.0\.0\.1 /s, 'no bind');
 like(http_get('/bind'), qr/ 200 .*peer:127\.0\.0\.2 /s, 'bind');
@@ -240,24 +218,15 @@ like(http_get('/server_bind/inherited'), qr/ 200 .*peer:127\.0\.0\.2 /s,
 like(http_get('/server_bind/off'), qr/ 200 .*peer:127\.0\.0\.1 /s,
 	'bind off');
 
-# scgi_socket_keepalive
-
 like(http_get('/plain'), qr/ 200 .* ka:0 /s, 'no socket keepalive');
 like(http_get('/keepalive'), qr/ 200 .* ka:1 /s, 'socket keepalive');
-
-# scgi_connect_timeout and scgi_read_timeout
 
 like(http_get('/connect'), qr/ 504 /, 'connect timeout');
 like(http_get('/read'), qr/ 504 /, 'read timeout');
 like(http_get('/slow'), qr/ 200 .*peer:127\.0\.0\.1 /s, 'no read timeout');
 
-# scgi_send_timeout: an 8m body fills the buffers of a backend which does
-# not read it, and one which reads it gets it whole
-
 like(post('/send'), qr/ 504 /, 'send timeout');
 like(post('/send_read'), qr/ 200 .*body:8000000\n/s, 'send timeout, read');
-
-# scgi_next_upstream_tries
 
 like(http_get('/tries2'), qr/ 502 .*X-Addr: \Q$p8083, $p8084\E\x0d/s,
 	'two tries');
@@ -266,8 +235,6 @@ like(http_get('/tries3'),
 like(http_get('/tries0'),
 	qr/ 200 .*X-Addr: \Q$p8083, $p8084, $p8081\E\x0d/s, 'no limit');
 
-# scgi_next_upstream
-
 like(http_get('/next_off'), qr/ 502 .*X-Addr: \Q$p8083\E\x0d/s,
 	'next upstream off');
 like(http_get('/next_error'), qr/ 504 .*X-Addr: \Q$p8082\E\x0d/s,
@@ -275,14 +242,10 @@ like(http_get('/next_error'), qr/ 504 .*X-Addr: \Q$p8082\E\x0d/s,
 like(http_get('/next_default'),
 	qr/ 200 .*X-Addr: \Q$p8082, $p8081\E\x0d/s, 'next upstream default');
 
-# scgi_next_upstream_timeout
-
 like(http_get('/timeout'), qr/ 504 .*X-Addr: \Q$p8082\E\x0d/s,
 	'next upstream timeout');
 like(http_get('/notimeout'),
 	qr/ 200 .*X-Addr: \Q$p8082, $p8081\E\x0d/s, 'no next upstream timeout');
-
-###############################################################################
 
 sub post {
 	my ($uri) = @_;
@@ -294,12 +257,6 @@ Content-Length: $len
 
 EOF
 }
-
-###############################################################################
-
-# whether the connection from $peer to $local has a keepalive timer (2) in
-# /proc/net/tcp; the addresses are written there as hex numbers in the host's
-# byte order and the ports in hex
 
 sub keepalive_timer {
 	my ($peer, $local) = @_;
@@ -317,11 +274,6 @@ sub keepalive_timer {
 	}
 	return 0;
 }
-
-# 'answer': read the netstring of headers and the body, and answer with the
-# address of the connection, its keepalive timer and the length of the body;
-# 'slow': the same after two seconds; 'hold': accept connections and keep
-# them open, reading and answering nothing
 
 sub scgi_daemon {
 	my ($port, $mode) = @_;
@@ -379,9 +331,6 @@ sub scgi_daemon {
 	}
 }
 
-# a listener that never accepts, with its queue filled by its own connects:
-# the kernel then drops new SYNs, so a connect to it does not finish
-
 sub full_queue_daemon {
 	my ($port, $dir) = @_;
 
@@ -418,5 +367,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

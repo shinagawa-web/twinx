@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -29,8 +21,6 @@ $t->write_file('t.html', 'SEE-THIS' x 100);
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
-
-###############################################################################
 
 start('log_format f "$uri [$gzip_ratio]";', <<'END');
         gzip on;
@@ -100,8 +90,6 @@ is($log[1], '400 - - -', 'malformed request line');
 is($log[2], '200 GET / /', 'request');
 
 undef $t;
-
-###############################################################################
 
 sub lines {
 	$t->stop();
@@ -177,5 +165,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

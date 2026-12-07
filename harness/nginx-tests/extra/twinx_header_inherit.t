@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
@@ -26,8 +18,6 @@ my $t = Test::Nginx->new()->has(qw/http proxy rewrite/)->plan(28);
 $t->write_file('f', 'SEE-THIS');
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
-
-###############################################################################
 
 start($t, <<'END');
 
@@ -222,8 +212,6 @@ like(http_get('/outer/own/redirect'), qr/PAGE$/, 'own directive instead');
 like(http_get('/foo'), qr/^X-Accel-Foo: bar\x0d$/m, 'other field passed');
 unlike(http_get('/hide/foo'), qr/X-Accel-Foo/, 'other field hidden');
 
-###############################################################################
-
 sub start {
 	my ($t, $conf) = @_;
 
@@ -299,5 +287,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -94,10 +86,6 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
-# answers without a body
-
 my $h = headers('/204');
 is($h->{':status'}, 204, '204');
 is($h->{'content-type'}, undef, '204 type');
@@ -107,15 +95,11 @@ is(headers('/204', 'HEAD')->{'content-type'}, undef, '204 type, HEAD');
 is(headers('/proxy/204')->{'content-type'}, undef, '204 type, proxied');
 is(headers('/304')->{'content-length'}, 0, '304 length');
 
-# an answer does not wait for the body of a request that is not read
-
 is(early('/'), '200 SEE-THIS 0', 'answer before body');
 is(early('/', 100), '200 SEE-THIS 0', 'answer before body, length');
 is(early('/204'), '204  0', '204 before body');
 is(early('/403'), '403 <html> 0', '403 before body');
 is(early('/page'), '404 SEE-THIS 0', 'error page before body');
-
-# idle connections
 
 my $s = Test::Nginx::HTTP2->new(port(8082));
 $s->new_stream();
@@ -132,13 +116,9 @@ is($frame->{last_sid}, 1, 'keepalive timeout last stream');
 is(closed($s), 1, 'keepalive timeout closed');
 is(get($s2, 'GOAWAY')->{code}, 0, 'keepalive timeout after ping');
 
-# many PRIORITY frames
-
 is(priority(100), 'DATA', 'priority below limit');
 is(priority(128), 'GOAWAY 11', 'priority limit');
 is(priority(1000), 'GOAWAY 11', 'priority above limit');
-
-###############################################################################
 
 sub headers {
 	my ($path, $method) = @_;
@@ -235,5 +215,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

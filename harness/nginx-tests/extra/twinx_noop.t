@@ -1,17 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: options twinx accepts but
-# does not carry out (no-ops). Each row of the tables below is one such option:
-# a location, or for a listen parameter a server of its own, that sets it, and
-# requests to it. The same file runs on nginx and on twinx, and each response
-# must be what nginx gives (status, the headers compared, body). Passing on
-# nginx shows the expected values are right; passing on twinx shows the option
-# changes nothing a client sees.
-# docs/directives.md lists these no-ops with their reasons.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -23,17 +11,11 @@ use lib 'lib';
 use Test::Nginx;
 use Socket qw/ CRLF /;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http proxy cache http_ssl socket_ssl/)
 	->has_daemon('openssl');
-
-# each row: the option, the location's own directives, and the files it is
-# requested for; the location is /<n>/ for the row's index n, and every file
-# is in each location's directory
 
 my %files = (
 	'small.html' => 'small',
@@ -47,7 +29,6 @@ my @rows = (
 	'output_buffers',
 		'sendfile off; output_buffers 1 1k;',
 		[qw/ small.html large.html /],
-	# each file twice: a MISS, then a HIT from the cache
 	'proxy_cache_path use_temp_path=off',
 		'proxy_pass http://127.0.0.1:8081; proxy_cache OFF;'
 		. ' proxy_cache_valid 200 1m; add_header X-Cache $upstream_cache_status;',
@@ -60,22 +41,15 @@ my @rows = (
 		'proxy_pass http://127.0.0.1:8081; proxy_cache PACE;'
 		. ' proxy_cache_valid 200 1m; add_header X-Cache $upstream_cache_status;',
 		[qw/ small.html small.html large.html large.html /],
-	# the backend answers /<n>/echo with the X-Body header, which is the
-	# $request_body of the POST requests below
 	'client_body_in_single_buffer',
 		'client_body_in_single_buffer on; client_body_buffer_size 1k;'
 		. ' proxy_set_header X-Body $request_body;'
 		. ' proxy_pass http://127.0.0.1:8081;',
 		[qw/ small.html large.html /],
-	# the hash sizes are set in http, connection_pool_size in the server
-	# with the names requested below
 	'server_names_hash_*, connection_pool_size',
 		'',
 		[qw/ small.html large.html /],
 );
-
-# listen parameters, each in a server on a port of its own: the option, the
-# parameters and the port; the row's files are requested from that server
 
 my @listens = (
 	'listen reuseport', 'reuseport', 8082,
@@ -86,10 +60,6 @@ my @listens = (
 	'listen multipath', 'multipath', 8087,
 	'listen bind', 'bind', 8088,
 );
-
-# TLS options, each in a server on a port of its own: the option, the
-# server's directives and the port; the row's files are requested from that
-# server over TLS 1.2 and over TLS 1.3
 
 my @tls = (
 	'ssl_conf_command Options KTLS',
@@ -200,14 +170,11 @@ for my $n (0 .. $#cases) {
 	$t->write_file("$n/$_", $files{$_}) for keys %files;
 }
 
-# per request: status, Content-Type, Content-Length, ETag and body
 my $requests = 0;
 $requests += (@$_ - 2) * ($tls{$_->[0]} ? 2 : 1) for @cases;
 $t->plan(5 * $requests + 1 + 3 + 4 + 4 + 1);
 
 $t->run();
-
-###############################################################################
 
 my (%passed, $total);
 
@@ -235,8 +202,6 @@ for my $case (@cases) {
 	$passed{$name} = $ok;
 }
 
-# a third request for a cached file is answered from the cache
-
 for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_path=on',
 	'proxy_cache_path loader_*, manager_*')
 {
@@ -244,9 +209,6 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 	$passed{$name} &= like(http_get($uri),
 		qr/\x0d\x0aX-Cache: HIT\x0d\x0a(.*\x0d\x0a)?\x0d\x0asmall\z/s, "$name, $uri, HIT");
 }
-
-# POST bodies smaller and larger than client_body_buffer_size; nginx keeps the
-# larger one in a file, and $request_body is then empty
 
 {
 	my $name = 'client_body_in_single_buffer';
@@ -263,8 +225,6 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 	}
 }
 
-# the server is found by each of its names
-
 {
 	my $name = 'server_names_hash_*, connection_pool_size';
 	my $uri = "/$index{$name}/small.html";
@@ -278,9 +238,6 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 	}
 }
 
-# TLS 1.0, even from a client that allows it, gets no answer: OpenSSL's
-# security level keeps it off in nginx, and twinx has no TLS 1.0
-
 {
 	my $name = 'ssl_protocols SSLv2 SSLv3 TLSv1 TLSv1.1';
 	my $s = IO::Socket::SSL->new(PeerAddr => '127.0.0.1:' . port(8445),
@@ -289,9 +246,6 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 	my $r = $s ? http_get("/$index{$name}/small.html", socket => $s) : '';
 	$passed{$name} &= is($r, '', "$name, TLSv1");
 }
-
-# buffer= and flush= change only when the lines are written: each request's
-# line is in the log once the server has stopped
 
 $t->stop();
 
@@ -303,8 +257,6 @@ $passed{$name} &= is($lines, @{$cases[0]} - 2, "$name, lines logged");
 $total = @cases;
 diag("no-op: " . (grep { $_ } values %passed) . " of $total");
 
-###############################################################################
-
 sub https_get {
 	my ($uri, $port, %extra) = @_;
 	my $s = IO::Socket::SSL->new(
@@ -314,5 +266,3 @@ sub https_get {
 	) or return "connect failed: $IO::Socket::SSL::SSL_ERROR";
 	return http_get($uri, socket => $s);
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +12,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -162,8 +154,6 @@ eval { $t->run(); };
 
 $t->waitforsocket('127.0.0.1:' . port($_)) for 8081 .. 8084;
 
-###############################################################################
-
 my %s;
 
 $s{$_} = put($_) for qw! / /unbuffered /long /next /next_off /slow /h2 !;
@@ -186,8 +176,6 @@ like($r{'/h2'}, qr/ 504 /, 'http2');
 like(end(put('/read')), qr/ 200 .*length:8000000:/s, 'body which is read');
 like(http_get('/read'), qr/ 200 .*length:0:/s, 'no body');
 like(end(put('/', 8080, 10)), qr/ 502 /, 'small body');
-
-###############################################################################
 
 sub conf {
 	my ($conf) = @_;
@@ -351,5 +339,3 @@ sub start {
 	unlink "$d/nginx.pid";
 	return 'accepted';
 }
-
-###############################################################################

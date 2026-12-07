@@ -1,14 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# proxy_cache_path inactive=: an entry not used for that time is removed,
-# and the next request for it goes to the upstream again.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -18,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -62,24 +51,17 @@ $t->run();
 
 my $started = time();
 
-###############################################################################
-
 is(state('/unused'), 'MISS 1', 'first request');
 is(state('/unused'), 'HIT 1', 'cached');
 is(state('/used'), 'MISS 1', 'first request, used');
 
-# Used every second, an entry stays past inactive.
 my @used = map { select undef, undef, undef, 1; state('/used') } 1 .. 3;
 is("@used[1, 2]", 'HIT 1 HIT 1', 'used, kept past inactive');
 
-# nginx's cache manager removes what is inactive on its next run: it runs
-# when it starts, and then, with an empty cache, 10 seconds later.
 select undef, undef, undef, 0.5 while time() - $started < 12;
 
 is(state('/unused'), 'MISS 2', 'inactive, removed');
 is(state('/unused'), 'HIT 2', 'stored again');
-
-###############################################################################
 
 sub state {
 	my ($uri) = @_;
@@ -126,5 +108,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

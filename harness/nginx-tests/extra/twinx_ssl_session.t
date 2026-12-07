@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -123,10 +115,6 @@ foreach my $name ('localhost') {
 
 $t->run();
 
-###############################################################################
-
-# a session is kept in the cache after it was used
-
 my @ports = ([ 8444, 'shared' ], [ 8445, 'builtin' ], [ 8446, 'both' ],
 	[ 8443, 'tickets' ]);
 
@@ -140,8 +128,6 @@ foreach my $test (@ports) {
 	like((get($port, 0x0304, $ses))[0], qr/^r/m, "$name, third time");
 }
 
-# TLSv1.2
-
 my (undef, $ses) = get(8443, 0x0303);
 
 like((get(8443, 0x0303, $ses))[0], qr/^r/m, 'tickets, first time, TLSv1.2');
@@ -151,9 +137,6 @@ like((get(8443, 0x0303, $ses))[0], qr/^r/m, 'tickets, second time, TLSv1.2');
 
 like((get(8444, 0x0303, $ses))[0], qr/^r/m, 'shared, first time, TLSv1.2');
 like((get(8444, 0x0303, $ses))[0], qr/^r/m, 'shared, second time, TLSv1.2');
-
-# builtin:N holds N sessions: with builtin:1, a second session takes the
-# place of the first, so only the newest one is resumed
 
 foreach my $version (0x0304, 0x0303) {
 	my $name = $version == 0x0304 ? 'TLSv1.3' : 'TLSv1.2';
@@ -166,8 +149,6 @@ foreach my $version (0x0304, 0x0303) {
 	like((get(8447, $version, $first))[0], qr/^\.$/m,
 		"builtin:1, older not resumed, $name");
 }
-
-###############################################################################
 
 sub get {
 	my ($port, $version, $ses) = @_;
@@ -211,5 +192,3 @@ sub get {
 	Test::Nginx::log_core('||', $reply);
 	return ($reply, $new);
 }
-
-###############################################################################

@@ -1,13 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-# Tests for the order of the rewrite module's directives.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -17,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -178,8 +168,6 @@ mkdir($t->testdir() . '/dir');
 
 $t->run();
 
-###############################################################################
-
 like(http_get('/ret?a=1'), qr/\x0d\x0aif$/, 'return in if');
 like(http_get('/ret'), qr/\x0d\x0aafter$/, 'return after if');
 like(http_get('/code?a=1'), qr!^HTTP/1\.1 403 !, 'return with a code in if');
@@ -212,11 +200,7 @@ like(get2('/x?b=1'), qr/\x0d\x0a\/x x=2 y=\/x$/, 'server, break in if');
 like(get2('/a?s=1&b=1'), qr/\x0d\x0a\/c x=3 y=\/c$/,
 	'server, rewrite, set and break');
 
-###############################################################################
-
 sub get2 {
 	my ($uri) = @_;
 	return http_get($uri, PeerAddr => '127.0.0.1:' . port(8081));
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour nginx-tests does
-# not check, found by security checks in twinx v0.1.1.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -53,8 +45,6 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 like(http_get('/long'), qr/^HTTP\/1\.1 502 /, 'upstream header line of 64k');
 like(http_get('/many'), qr/^HTTP\/1\.1 502 /, 'upstream sends 1000 headers');
 like(http_get('/folded'), qr/^HTTP\/1\.1 502 /, 'upstream folds a header line');
@@ -62,8 +52,6 @@ like(http_get('/cr'), qr/^HTTP\/1\.1 502 /, 'upstream sends a CR inside a value'
 like(http_get('/nul'), qr/^HTTP\/1\.1 502 /, 'upstream sends a NUL inside a value');
 like(http_get('/connection'), qr/^X-Connection: none\x0d?$/m,
 	'no Connection header sent upstream');
-
-###############################################################################
 
 sub http_daemon {
 	my ($port) = @_;
@@ -113,5 +101,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

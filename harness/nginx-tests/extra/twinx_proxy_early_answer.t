@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -68,8 +60,6 @@ my $count = 0;
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
-
-###############################################################################
 
 my $length = "Content-Length: 10\r\n\r\n";
 my $chunked = "Transfer-Encoding: chunked\r\n\r\n";
@@ -124,14 +114,7 @@ is("$r{server} $r{body}", 'open abcdefghij', 'buffering, rest sent, server conne
 %r = ask('/on/', $chunked . "4\r\nabcd\r\n", "2\r\nef\r\n0\r\n\r\n");
 is("$r{server} $r{body}", 'open abcdef', 'buffering, chunked, server connection');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
-
-# The server writes the state file after it has closed the connection.  Wait
-# long for it, except when no server connection is expected at all.
 
 sub ask {
 	my ($uri, $first, $rest, $expect) = @_;
@@ -230,9 +213,6 @@ sub answer {
 		$body .= $buf if defined $buf;
 	}
 
-	# Close before the state file appears, so that the next request does not
-	# go out on this connection while it is still in twinx's keepalive pool.
-
 	close $client;
 
 	open my $fh, '>', "$d/state$n.new";
@@ -240,5 +220,3 @@ sub answer {
 	close $fh;
 	rename "$d/state$n.new", "$d/state$n";
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -68,10 +60,6 @@ END
 
 $t->run();
 
-###############################################################################
-
-# the lines of a chunked body end with CRLF, and only that
-
 my $end = "0\r\n\r\n";
 
 like(post('/', "5\r\nhello\r\n$end"), qr/^HTTP\/1\.1 200 .*\[hello\]$/s, 'chunked body');
@@ -96,13 +84,9 @@ like(post('/unbuffered', "5\r\nhello\n$end"), qr/^HTTP\/1\.1 400 /,
 like(post('/unbuffered', "5\r\nhello\r\n0\r\n\n"), qr/^HTTP\/1\.1 400 /,
 	'unbuffered, lf at the end');
 
-# and so where the body is not used
-
 like(post('/return', "5\r\nhello\r\n$end"), qr/^HTTP\/1\.1 200 /, 'return');
 like(post('/return', "5\nhello\r\n$end"), qr/^HTTP\/1\.1 400 /, 'return, lf after a size');
 like(post('/return', "5\r\nhello\r\n0\r\n\n"), qr/^HTTP\/1\.1 400 /, 'return, lf at the end');
-
-# after such a body the connection is closed
 
 for my $uri ('/', '/return') {
 	my $r = http("POST $uri HTTP/1.1\r\nHost: localhost\r\n"
@@ -111,12 +95,8 @@ for my $uri ('/', '/return') {
 	unlike($r, qr/SEE-THIS/, "closed after it, $uri");
 }
 
-###############################################################################
-
 sub post {
 	my ($uri, $body) = @_;
 	return http("POST $uri HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
 		. "Transfer-Encoding: chunked\r\n\r\n$body");
 }
-
-###############################################################################

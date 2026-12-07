@@ -1,19 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the FastCGI header,
-# request and store directives of #750 (group B of #724, plan #736). A
-# FastCGI responder written here answers with the X-Foo request header it
-# was given and a count of the requests it answered, and sends the headers
-# X-Secret, X-Accel-Buffering and, for a URI with "accel" in it,
-# X-Accel-Redirect. fastcgi_hide_header and fastcgi_pass_header change the
-# headers a client gets, fastcgi_ignore_headers stops the redirect,
-# fastcgi_pass_request_headers off keeps X-Foo from the responder,
-# fastcgi_store keeps the answer in a file that later
-# requests are served from, and fastcgi_store_access sets that file's mode.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -25,8 +11,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -123,43 +107,29 @@ $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
-# fastcgi_hide_header and fastcgi_pass_header
-
 like(http_get('/plain'), qr/^X-Secret: s\x0d$/m, 'not hidden');
 unlike(http_get('/hide'), qr/X-Secret/, 'hide header');
 unlike(http_get('/plain'), qr/X-Accel-Buffering/, 'not passed');
 like(http_get('/pass'), qr/^X-Accel-Buffering: yes\x0d$/m, 'pass header');
-
-# fastcgi_ignore_headers
 
 like(http_get('/accel'), qr/ 200 .*\x0d\x0a\x0d\x0aredirected\n$/s,
 	'X-Accel-Redirect');
 like(http_get('/accel_ignored'), qr/ 200 .*\x0d\x0a\x0d\x0an:\d+ /s,
 	'ignore headers');
 
-# fastcgi_pass_request_headers
-
 like(get_foo('/headers'), qr/ foo:bar\n$/, 'request headers');
 like(get_foo('/noheaders'), qr/ foo:none\n$/, 'pass request headers off');
-
-# fastcgi_store: the second request is served from the stored file
 
 my $first = body(http_get('/store/file'));
 is(body(http_get('/store/file')), $first, 'store');
 isnt(body(http_get('/nostore/file')), body(http_get('/nostore/file')),
 	'no store');
 
-# fastcgi_store_access
-
 http_get('/access/file');
 is(sprintf('%04o', (stat("$d/store/file"))[2] & 07777), '0600',
 	'store access default');
 is(sprintf('%04o', (stat("$d/access/file"))[2] & 07777), '0664',
 	'store access');
-
-###############################################################################
 
 sub body {
 	my ($r) = @_;
@@ -176,10 +146,6 @@ X-Foo: bar
 
 EOF
 }
-
-###############################################################################
-
-# Answer each request with "n:<count> foo:<X-Foo>".
 
 sub fastcgi_daemon {
 	my ($port) = @_;
@@ -262,5 +228,3 @@ sub readn {
 	}
 	return $buf;
 }
-
-###############################################################################

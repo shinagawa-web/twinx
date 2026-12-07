@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour nginx-tests does
-# not check, found by security checks in twinx v0.1.1.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -81,8 +73,6 @@ END
 
 $t->run();
 
-###############################################################################
-
 like(post('/zero', 'z' x 2097152), qr/^HTTP\/1\.1 200 /, 'client_max_body_size 0 is no limit');
 
 my $testdir = $t->testdir();
@@ -101,11 +91,7 @@ like(http("POST / HTTP/1.0\r\nHost: localhost\r\nContent-Length: +0\r\n\r\n")
 	. http("POST / HTTP/1.0\r\nHost: localhost\r\nContent-Length: 9223372036854775808\r\n\r\nhello"),
 	qr/^HTTP\/1\.1 400 .*HTTP\/1\.1 400 /s, 'Content-Length +0 and past 2^63');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
 
 sub post {
 	my ($uri, $body) = @_;
@@ -120,5 +106,3 @@ sub files {
 	find(sub { push @found, $File::Find::name if -f }, $root) if -d $root;
 	return sort map { substr($_, length($root) + 1) } @found;
 }
-
-###############################################################################

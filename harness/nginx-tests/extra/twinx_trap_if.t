@@ -1,18 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the trap of "if" in a
-# location. An "if" makes an implicit nested location, and when it matches the
-# request is served by the "if"'s own configuration. The try_files module has
-# no merge, so the location's try_files is not run then, unless the "if" ends
-# the request with "return" or moves it on with "rewrite ... last".
-# On nginx each case sends a request whose "if" matches and checks the status:
-# 404 when try_files is skipped, the fallback's 200 when it is run. On twinx
-# each case runs "twinx check" and checks that it warns exactly when the trap
-# happens.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -23,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
@@ -32,13 +17,7 @@ my $t = Test::Nginx->new()->has(qw/http rewrite/)->plan(12);
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 
-# no server starts on twinx, so leave the error log the checks at exit read
 $t->write_file('error.log', '') if $twinx;
-
-###############################################################################
-
-# each: a name, whether it falls into the trap, the server block's contents, a
-# request, and the status nginx gives; /fb answers 200, and no file exists
 
 my $fb = 'location = /fb { return 200 fb; }';
 
@@ -109,8 +88,6 @@ if ($twinx) {
 	note("$right of $total as expected");
 }
 
-###############################################################################
-
 sub conf {
 	my ($conf) = @_;
 	return <<'END' . $conf . "        $fb\n    }\n}\n";
@@ -140,8 +117,6 @@ sub start {
 	eval { $t->run(); };
 }
 
-# whether "twinx check" warns that an "if" skips the location's try_files
-
 sub check {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
@@ -157,5 +132,3 @@ sub status {
 	return undef unless defined $r && $r =~ m!^HTTP/1\.\d (\d{3})!;
 	return $1;
 }
-
-###############################################################################

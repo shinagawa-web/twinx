@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -16,8 +10,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 use Test::Nginx::HTTP2;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -68,8 +60,6 @@ http {
 END
 
 $t->run();
-
-###############################################################################
 
 for (['reset', 'kept'], ['closed', 'kept'], ['off/reset', 'closed'], ['off/closed', 'closed']) {
 	my ($name, $end) = @$_;
@@ -127,11 +117,7 @@ h2('/n?s=404+X&b=none&h=Accept-Ranges:+bytes');
 is(join(' ', map { $h->{$_} } qw/:status x-c/) . " $b", '404 HIT none', '404, hit');
 ok(!exists $h->{'accept-ranges'}, 'accept-ranges of a 404, hit');
 
-# the subs below hold it, so that its last checks would come too late
-
 undef $t;
-
-###############################################################################
 
 sub get {
 	my ($uri, $extra, $method) = @_;
@@ -283,5 +269,3 @@ sub answer {
 		print $client $_;
 	}
 }
-
-###############################################################################

@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -130,8 +122,6 @@ END
 $t->run_daemon(\&http_daemon, port(8081));
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
-###############################################################################
-
 is(post('/'), 'POST length=5 body=hello', 'on');
 is(post('/off'), 'POST length=5 body=', 'off');
 is(post('/off/length'), 'POST length= body=', 'off, no length');
@@ -159,8 +149,6 @@ is(limited('/small?k=length', 3000), 'limited', 'small answer');
 is(limited('/small?k=chunked', 3000), 'limited', 'small answer, chunked');
 is(limited('/small?k=close', 3000), 'limited', 'small answer, no length');
 is(limited('/small/timeout?k=length', 3000), 'limited', 'small answer, read timeout');
-
-###############################################################################
 
 sub post {
 	my ($uri, $body) = @_;
@@ -249,5 +237,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

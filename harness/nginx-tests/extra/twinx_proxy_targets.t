@@ -1,11 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: behaviour of nginx that
-# nginx-tests does not check.
-# Written in nginx-tests' style and checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -15,8 +9,6 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
 use Test::Nginx qw/ :DEFAULT http_start http_end /;
-
-###############################################################################
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -36,13 +28,6 @@ for my $p (8081, 8082) {
 		Proto => 'tcp', LocalAddr => '127.0.0.1', LocalPort => port($p), Listen => 5,
 		Reuse => 1) || die "Can't create listening socket: $!\n");
 }
-
-###############################################################################
-
-# Each part has a server of its own, so that one that is refused leaves the
-# others.
-
-# unix sockets
 
 start($t, <<'END');
 
@@ -91,8 +76,6 @@ like(http_get('/none'), qr!8081 /none none$!, 'next server after a unix socket')
 like(http_get('/alone'), qr!^HTTP/1\.1 502 !, 'no unix socket');
 like(http_get("/var?b=unix:$sock:/x"), qr!unix /x localhost$!, 'unix socket in a variable');
 
-# the scheme, or all, of proxy_pass in variables
-
 start($t, <<'END');
 
     upstream u {
@@ -130,8 +113,6 @@ like(http_get('/u'), qr!^HTTP/1\.1 500 !, 'variable, empty');
 like(http_get('/scheme?a=b'), qr!8081 /scheme\?a=b 127\.0\.0\.1:$p$!, 'scheme in a variable');
 like(http_get('/part'), qr!8081 /x/part 127\.0\.0\.1:$p$!, 'part of the scheme');
 like(http_get('/part?s=x'), qr!^HTTP/1\.1 500 !, 'part of the scheme, not valid');
-
-# max_conns
 
 start($t, <<'END');
 
@@ -192,8 +173,6 @@ release($t, $s);
 is(join(' ', sort map { http_get('/two/') =~ /(808\d) \// } 1 .. 2), '8081 8082',
 	'max_conns, both servers again');
 
-###############################################################################
-
 sub start {
 	my ($t, $conf) = @_;
 
@@ -214,8 +193,6 @@ END
 
 	eval { $t->run(); };
 }
-
-# a request that the first server holds until it is released
 
 sub hold {
 	my ($t, $uri) = @_;
@@ -270,5 +247,3 @@ sub http_daemon {
 		close $client;
 	}
 }
-
-###############################################################################

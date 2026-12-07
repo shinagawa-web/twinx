@@ -1,18 +1,5 @@
 #!/usr/bin/perl
 
-# An extra test for twinx, not part of nginx-tests: the http core directives
-# that change how nginx reads the files it sends (directio,
-# directio_alignment, open_file_cache_events, read_ahead) and how it sends
-# them (send_lowat, request_pool_size). Each row of the tables below is one
-# directive: a location, or for request_pool_size a server of its own, that
-# sets it to a value other than its default, and requests to it. The same file
-# runs on nginx and on twinx, and each response must be what nginx gives
-# (status, the headers compared, body): a file is answered whole and a range
-# of it as a 206, so the directive changes nothing a client sees.
-# Checked against nginx 1.30.6.
-
-###############################################################################
-
 use warnings;
 use strict;
 
@@ -23,16 +10,10 @@ BEGIN { use FindBin; chdir($FindBin::Bin); }
 use lib 'lib';
 use Test::Nginx;
 
-###############################################################################
-
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http/);
-
-# each row: the directive, the location's own directives, and the files it is
-# requested for; the location is /<n>/ for the row's index n, and every file
-# is in each location's directory
 
 my %files = (
 	'small.html' => 'small',
@@ -40,7 +21,6 @@ my %files = (
 );
 
 my @rows = (
-	# large.html is read with O_DIRECT, small.html is not
 	'directio',
 		'directio 4k;',
 		[qw/ small.html large.html /],
@@ -53,13 +33,10 @@ my @rows = (
 	'read_ahead',
 		'read_ahead 1m;',
 		[qw/ small.html large.html /],
-	# nginx on Linux warns that send_lowat is not supported and ignores it
 	'send_lowat',
 		'send_lowat 1k;',
 		[qw/ small.html large.html /],
 );
-
-# request_pool_size is set in a server of its own
 
 my @servers = (
 	'request_pool_size', 'request_pool_size 1k;', 8081,
@@ -111,22 +88,14 @@ for my $n (0 .. $#cases) {
 	$t->write_file("$n/$_", $files{$_}) for keys %files;
 }
 
-# ranges of large.html that do not start or end on a 4k boundary, asked of
-# the rows that read it
-
 my @ranges = ('1000-1999', '4095-8193', '139990-');
 my $ranged = grep { grep { m!/large\.html$! } @$_[2 .. $#$_] } @cases;
-
-# per request: status, Content-Type, Content-Length, ETag and body;
-# per range: status, Content-Range and body
 
 my $requests = 0;
 $requests += @$_ - 2 for @cases;
 $t->plan(5 * $requests + 3 * @ranges * $ranged);
 
 $t->run();
-
-###############################################################################
 
 my (%passed, $total);
 
@@ -150,8 +119,6 @@ for my $case (@cases) {
 	}
 	$passed{$name} = $ok;
 }
-
-# ranges of large.html are cut from the file at any offset
 
 my $large = $files{'large.html'};
 my $size = length $large;
@@ -183,5 +150,3 @@ EOF
 
 $total = @cases;
 diag("core files: " . (grep { $_ } values %passed) . " of $total");
-
-###############################################################################
