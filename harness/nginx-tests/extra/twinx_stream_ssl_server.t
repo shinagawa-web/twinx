@@ -139,6 +139,8 @@ sub get {
 				|| Net::SSLeay->can('CTX_set1_curves_list')
 				or die "Can't set groups\n";
 			$set->($ctx, $groups) or die "Can't set groups\n";
+			Net::SSLeay::CTX_set_cipher_list($ctx, 'ECDHE')
+				or die "Can't set ciphers\n";
 		}
 
 		my $ssl = Net::SSLeay::new($ctx)
