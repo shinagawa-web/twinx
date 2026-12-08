@@ -80,6 +80,9 @@ fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String
 }
 
 fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key, bool), String> {
+    if let Some(spec) = key.to_str().filter(|k| k.starts_with("engine:")) {
+        return crate::pkcs11::engine_key(spec).map(|k| (Key::Signing(k), false)).map_err(|e| engine_error(spec, e));
+    }
     let text = String::from_utf8(read(&stored(key), kept).unwrap_or_default()).unwrap_or_default();
     let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?.unwrap_or_default();
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
@@ -87,6 +90,10 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
     let found = found.filter(|k| provider().key_provider.load_private_key(k.clone_key()).is_ok());
     Ok((Key::Der(found.ok_or_else(|| format!("cannot load certificate key \"{}\"", key.display()))?), encrypted.is_some()))
+}
+
+fn engine_error(key: &str, reason: &str) -> String {
+    format!("cannot load certificate key \"{key}\": {reason}")
 }
 
 fn stored(key: &Path) -> PathBuf {
@@ -3059,5 +3066,13 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 drop(stream);
             }
         });
+    }
+
+    #[test]
+    fn engine_key_errors() {
+        let err = |k: &str| private_key(Path::new(k), None, false).err();
+        assert_eq!(err("engine:pkcs11").as_deref(), Some("cannot load certificate key \"engine:pkcs11\": invalid syntax"));
+        assert_eq!(err("engine:foo:01").as_deref(), Some("cannot load certificate key \"engine:foo:01\": ENGINE_by_id() failed"));
+        assert_eq!(err("engine:pkcs11:slot_x").as_deref(), Some("cannot load certificate key \"engine:pkcs11:slot_x\": ENGINE_load_private_key() failed"));
     }
 }
