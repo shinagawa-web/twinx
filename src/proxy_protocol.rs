@@ -132,7 +132,7 @@ mod tests {
         let mut unknown: &[u8] = b"PROXY UNKNOWN 1 2\r\nrest";
         assert!(rt.block_on(read(&mut unknown)).is_ok_and(|p| p.src.is_none()) && unknown == b"rest");
         assert!(may_start(b"PROXY TCP") && may_start(b"PROXY TCP4 1.2") && !may_start(b"PROXY TCP5") && !may_start(b"PROXZ"));
-        let _kept = keep(u64::MAX, Proxied { src: None, dst: None, tlvs: Vec::new() });
+        let _kept = keep(u64::MAX, Proxied { src: None, dst: None, tlvs: Vec::new() }, Instant::now());
         assert!(of(u64::MAX).is_some());
         drop(_kept);
         assert!(of(u64::MAX).is_none());
