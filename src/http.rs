@@ -339,9 +339,10 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         let _active = Counted::new(Stat::Active);
         let mut stream = stream;
         let proxied = if config.servers.iter().any(|s| s.proxy_protocol.contains(&addr)) {
+            let begun = Instant::now();
             let read = tokio::time::timeout(default_server(&config, addr).level.client_header_timeout, crate::proxy_protocol::read(&mut stream)).await.map_err(|_| String::new()).and_then(|r| r);
             match read {
-                Ok(p) => Some(crate::proxy_protocol::keep(peer.1, p)),
+                Ok(p) => Some(crate::proxy_protocol::keep(peer.1, p, begun)),
                 Err(line) => { if !line.is_empty() { broken(&config, addr, peer, &line) } return }
             }
         } else { None };
@@ -460,7 +461,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             };
             let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
             let pipe = matches!(stream, Stream::Pipe(_));
-            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { connected } else { started }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
+            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, connected) } else { started }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
             let got = if let Some(n) = early { n } else {
                 let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
                 place.iter().for_each(|p| Seat::waiting(p, true));
@@ -5088,6 +5089,11 @@ pub fn default_server(config: &Config, listen: SocketAddr) -> &Server {
     on().find(|s| s.defaults.contains(&listen)).or_else(|| on().next()).unwrap_or(&config.servers[0])
 }
 
+fn head_from(config: &Config, listen: SocketAddr, number: u64, connected: Instant) -> Instant {
+    if !config.servers.iter().any(|s| s.proxy_protocol.contains(&listen)) { return connected }
+    crate::proxy_protocol::accepted(number).unwrap_or(connected)
+}
+
 fn header_timeout(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, default: &Server, requests: u64) -> Duration {
     let sni = ssl.map(|s| s.server_name.trim_end_matches('.').to_ascii_lowercase()).filter(|n| !n.is_empty() && requests > 1);
     sni.map_or(default, |n| server(config, listen, Some(&n)).0).level.client_header_timeout
@@ -8057,6 +8063,26 @@ pub(crate) mod tests {
         let text = logged(&errors);
         assert!(text.contains(" [info] ") && text.ends_with("#0: client timed out (110: Connection timed out) while waiting for request, client: 127.0.0.1, server: 127.0.0.1:80\n"), "{text}");
         assert_eq!(text.lines().count(), 1, "{text}");
+    }
+
+    #[test]
+    fn proxy_protocol_headers_and_first_request_heads_share_one_header_timeout() {
+        let _busy = serving_on();
+        block_on(async {
+            let begun = Instant::now();
+            let (mut client, task) = served_by("client_header_timeout 2s; server { listen 127.0.0.1:80 proxy_protocol; location / { return 200; } }").await;
+            for (after, piece) in [(0, &b"PROXY TCP4 "[..]), (1400, &b"192.0.2.1 192.0.2.2 1 2\r\n"[..]), (100, &b"GET / HTTP/1.1\r\n"[..]), (100, &b"Host: a\r\n"[..])] {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                client.write_all(piece).await.unwrap();
+            }
+            let mut answer = Vec::new();
+            let closed = within(Some(Duration::from_secs(3)), client.read_to_end(&mut answer)).await.is_some();
+            let took = begun.elapsed();
+            drop(client);
+            within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            assert!(closed && !String::from_utf8_lossy(&answer).contains(" 200 "), "{}", String::from_utf8_lossy(&answer));
+            assert!(took >= Duration::from_millis(1800) && took < Duration::from_millis(3000), "{took:?}");
+        });
     }
 
     #[test]
