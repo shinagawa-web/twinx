@@ -926,7 +926,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
                 config.conflicts = conflicting_names(block, &config.servers);
                 config.warnings.extend(numbers_and_maps(block)?);
                 config.warnings.extend(level_hashes(block)?);
-                variables_hash(block)?;
+                variables_hash(block, false, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
                 let sockets: Vec<Vec<(SocketAddr, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
                 config.warnings.extend(server_names_hash(block, &names, &sockets)?);
@@ -944,7 +944,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
                 let block = d.block.as_deref().unwrap_or_default();
                 config.stream = b.stream(block).map_err(|e| hash_error_first(block, e))?;
                 config.warnings.extend(numbers_and_maps(block)?);
-                variables_hash(block)?;
+                variables_hash(block, true, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = config.stream.iter()
                     .map(|s| if s.names.is_empty() && s.name_regexes.is_empty() { vec![String::new()] } else { s.names.clone() }).collect();
                 let sockets: Vec<Vec<(SocketAddr, bool)>> = config.stream.iter()
