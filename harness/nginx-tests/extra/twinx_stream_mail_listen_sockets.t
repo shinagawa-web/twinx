@@ -34,15 +34,15 @@ stream {
 
     server {
         listen       127.0.0.1:8080 backlog=37 rcvbuf=64k sndbuf=32k;
-        listen       127.0.0.1:8081 udp rcvbuf=64k sndbuf=32k;
-        listen       127.0.0.1:8082 udp reuseport;
-        listen       127.0.0.1:8083 udp;
+        listen       127.0.0.1:%%PORT_8981_UDP%% udp rcvbuf=64k sndbuf=32k;
+        listen       127.0.0.1:%%PORT_8982_UDP%% udp reuseport;
+        listen       127.0.0.1:%%PORT_8983_UDP%% udp;
         listen       127.0.0.1:8086 fastopen=16;
         listen       127.0.0.1:8087;
         listen       [::]:%%PORT_8088%% ipv6only=off;
         listen       [::]:%%PORT_8089%%;
-        listen       [::]:%%PORT_8090%% udp ipv6only=off;
-        listen       [::]:%%PORT_8091%% udp;
+        listen       [::]:%%PORT_8984_UDP%% udp ipv6only=off;
+        listen       [::]:%%PORT_8985_UDP%% udp;
         return       "$server_addr\n";
     }
 }
@@ -69,18 +69,18 @@ my %udp = sockets(17);
 is($tcp{port(8080)}[0]{backlog}, 37, 'stream backlog');
 is(bufs($tcp{port(8080)}[0]), '131072 65536', 'stream rcvbuf sndbuf');
 is($tcp{port(8087)}[0]{backlog}, 511, 'stream default backlog');
-is(bufs($udp{port(8081)}[0]), '131072 65536', 'stream udp rcvbuf sndbuf');
+is(bufs($udp{port(8981, udp => 1)}[0]), '131072 65536', 'stream udp rcvbuf sndbuf');
 is($tcp{port(8084)}[0]{backlog}, 41, 'mail backlog');
 is(bufs($tcp{port(8084)}[0]), '131072 65536', 'mail rcvbuf sndbuf');
 
-is(scalar(@{$udp{port(8082)} // []}), 2, 'stream udp reuseport, a socket per worker');
-is(scalar(@{$udp{port(8083)} // []}), 1, 'stream udp, one socket');
-is(udp_get('127.0.0.1', 8082), "127.0.0.1\n", 'stream udp reuseport answer');
+is(scalar(@{$udp{port(8982, udp => 1)} // []}), 2, 'stream udp reuseport, a socket per worker');
+is(scalar(@{$udp{port(8983, udp => 1)} // []}), 1, 'stream udp, one socket');
+is(udp_get('127.0.0.1', 8982), "127.0.0.1\n", 'stream udp reuseport answer');
 
 is(tcp_get('127.0.0.1', 8088), "::ffff:127.0.0.1\n", 'stream ipv6only=off, IPv4 client');
 is(tcp_get('127.0.0.1', 8089), 'refused', 'stream ipv6only default, IPv4 client');
-is(udp_get('127.0.0.1', 8090), "::ffff:127.0.0.1\n", 'stream udp ipv6only=off, IPv4 client');
-is(udp_get('127.0.0.1', 8091), '', 'stream udp ipv6only default, IPv4 client');
+is(udp_get('127.0.0.1', 8984), "::ffff:127.0.0.1\n", 'stream udp ipv6only=off, IPv4 client');
+is(udp_get('127.0.0.1', 8985), '', 'stream udp ipv6only default, IPv4 client');
 like(tcp_get('127.0.0.1', 8093), qr/^\* OK/, 'mail ipv6only=off, IPv4 client');
 
 SKIP: {
@@ -160,7 +160,7 @@ sub tcp_get {
 sub udp_get {
 	my ($host, $port) = @_;
 	my $s = IO::Socket::IP->new(Proto => 'udp', PeerHost => $host,
-		PeerPort => port($port)) or return 'no socket';
+		PeerPort => port($port, udp => 1)) or return 'no socket';
 	$s->send("x");
 	my $r = '';
 	eval {
