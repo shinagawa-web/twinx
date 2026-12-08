@@ -11,13 +11,11 @@ judged = [
   "auth_request_set.t",
   "autoindex.t",
   "autoindex_format.t",
-  "autoindex_win32.t",
   "binary_upgrade.t",
   "body.t",
   "body_chunked.t",
   "charset.t",
   "charset_gzip_static.t",
-  "client_body_early_read.t",
   "config_dump.t",
   "dav.t",
   "dav_chunked.t",
@@ -70,7 +68,6 @@ judged = [
   "h2_limit_req.t",
   "h2_max_headers.t",
   "h2_priority.t",
-  "h2_priority_update.t",
   "h2_proxy_cache.t",
   "h2_proxy_max_temp_file_size.t",
   "h2_proxy_protocol.t",
@@ -123,9 +120,6 @@ judged = [
   "http_listen_wildcard.t",
   "http_location.t",
   "http_location_auto.t",
-  "http_location_predicate.t",
-  "http_location_predicate_extra.t",
-  "http_location_win32.t",
   "http_max_headers.t",
   "http_method.t",
   "http_request_port.t",
@@ -334,7 +328,6 @@ judged = [
   "ssl_session_reuse.t",
   "ssl_session_ticket_key.t",
   "ssl_sigalg.t",
-  "ssl_sigalgs.t",
   "ssl_sni.t",
   "ssl_sni_protocols.t",
   "ssl_sni_reneg.t",
@@ -371,7 +364,6 @@ judged = [
   "stream_proxy_protocol_ipv6.t",
   "stream_proxy_protocol_ssl.t",
   "stream_proxy_ssl.t",
-  "stream_proxy_ssl_alpn.t",
   "stream_proxy_ssl_certificate.t",
   "stream_proxy_ssl_certificate_cache.t",
   "stream_proxy_ssl_certificate_vars.t",
@@ -416,7 +408,6 @@ judged = [
   "stream_upstream.t",
   "stream_upstream_hash.t",
   "stream_upstream_least_conn.t",
-  "stream_upstream_least_time.t",
   "stream_upstream_max_conns.t",
   "stream_upstream_random.t",
   "stream_upstream_resolve.t",
@@ -479,6 +470,8 @@ judged = [
 pending = []
 
 [out]
+"autoindex_win32.t" = "Windows only (Win32API::File)"
+"client_body_early_read.t" = "needs nginx 1.31.5"
 "control_api.t" = "control_api is not in nginx 1.30.6"
 "control_api_unix.t" = "control_api is not in nginx 1.30.6"
 "control_api_upgrade.t" = "needs TEST_NGINX_UNSAFE, then control_api (not in nginx 1.30.6)"
@@ -489,8 +482,12 @@ pending = []
 "geoip2.t" = "geoip is only a dynamic module in the image; Test::Nginx does not load it"
 "gunzip_perl.t" = "no perl module"
 "gzip_flush.t" = "no perl module"
+"h2_priority_update.t" = "nginx 1.30.6 does not signal RFC 9218 priorities (SETTINGS_NO_RFC7540_PRIORITIES), so all 62 subtests skip"
 "h3_bpf.t" = "tests run as uid 65534, and it must be root"
 "h3_bpf_upgrade.t" = "needs TEST_NGINX_UNSAFE, then root"
+"http_location_predicate.t" = "needs nginx 1.31.5"
+"http_location_predicate_extra.t" = "needs nginx 1.31.5"
+"http_location_win32.t" = "Windows only"
 "image_filter.t" = "no GD Perl module, and image_filter is only a dynamic module"
 "image_filter_finalize.t" = "image_filter is only a dynamic module"
 "image_filter_webp.t" = "image_filter is only a dynamic module"
@@ -503,8 +500,11 @@ pending = []
 "proxy_h2_keepalive.t" = "the miss is in the test daemon (DATA+END_STREAM and GOAWAY written apart); nginx has the same window (#983, #865)"
 "ssl_certificate_perl.t" = "no perl module"
 "ssl_provider_keys.t" = "needs TEST_NGINX_UNSAFE, then softhsm2-util and pkcs11-provider (not in the image)"
+"ssl_sigalgs.t" = "ssl_sigalgs is not in nginx 1.30.6; extra/twinx_ssl_sigalgs.t covers it"
 "stream_geoip.t" = "geoip is only a dynamic module in the image; Test::Nginx does not load it"
 "stream_geoip2.t" = "geoip is only a dynamic module in the image; Test::Nginx does not load it"
+"stream_proxy_ssl_alpn.t" = "proxy_ssl_alpn is not in nginx 1.30.6"
+"stream_upstream_least_time.t" = "least_time is NGINX Plus only"
 "sub_filter_multi.t" = "runs split by subtests as extra/twinx_upstream_sub_filter_multi_1.t to _4.t so the parts run in parallel (#1241)"
 "sub_filter_perl.t" = "no perl module"
 "sub_filter_ssi.t" = "xslt is only a dynamic module"

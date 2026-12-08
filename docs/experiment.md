@@ -6,7 +6,7 @@ A reverse proxy that behaves like nginx, built by an agent loop and judged by ng
 
 twinx is judged by nginx's own test suite, nginx-tests (https://github.com/nginx/nginx-tests), pinned to one commit. nginx-tests starts the server under test from the binary it is given, writes each test's configuration, sends requests and checks the answers.
 
-nginx 1.30.6, pinned by its Docker image digest, is the reference: it passes every nginx-tests file at that commit. What nginx does not pass is recorded once per judged file in `harness/nginx-not-passing/<file>.t.json` (the subtests it fails or skips, or that it skips the file whole), rebuilt only when nginx or nginx-tests is upgraded. A file passes when twinx passes every subtest of it except the recorded ones; a file nginx skips whole is not required to run on twinx.
+nginx 1.30.6, pinned by its Docker image digest, is the reference: it passes every nginx-tests file at that commit. What nginx does not pass is recorded once per judged file in `harness/nginx-not-passing/<file>.t.json` (the subtests it fails or skips, or that it skips the file whole, and under `why` the reason for a subtest where it is known, which a rebuild keeps), rebuilt only when nginx or nginx-tests is upgraded. A file nginx 1.30.6 cannot run at all is out in `harness/tests.toml` with its reason. A file passes when twinx passes every subtest of it except the recorded ones; a file nginx skips whole is not required to run on twinx.
 
 ## Which files are judged
 

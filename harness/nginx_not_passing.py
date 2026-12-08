@@ -40,14 +40,25 @@ def write(found, directory):
         if path.name.removesuffix(".json") not in found:
             path.unlink()
     for name, data in found.items():
-        (directory / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
+        path = directory / f"{name}.json"
+        why = {key: reason for key, reason in kept_why(path).items() if key in data.get("subtests", {})}
+        if why:
+            data = {**data, "why": why}
+        path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def kept_why(path):
+    if not path.is_file():
+        return {}
+    why = json.loads(path.read_text()).get("why", {})
+    return why if isinstance(why, dict) else {}
 
 
 def main():
     parser = argparse.ArgumentParser(
         description="Write harness/nginx-not-passing/: per test file run, the subtests nginx does not pass, "
                     "from run_tests.py --nginx results (reference.json of a ci run). "
-                    "Rebuild it only when nginx or nginx-tests is upgraded.")
+                    "Rebuild it only when nginx or nginx-tests is upgraded; the why of a subtest still recorded is kept.")
     parser.add_argument("reference", help="run_tests.py --nginx --out results")
     parser.add_argument("--out", default=str(run_tests.NOT_PASSING), help="the directory to write")
     args = parser.parse_args()
