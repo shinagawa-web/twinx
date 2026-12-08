@@ -970,18 +970,22 @@ impl ServerTls {
         Some(Ok(Arc::new(config)))
     }
 
-    fn for_connection(&self, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Arc<ServerConfig>> {
-        let Some(n) = &self.named else { return Some(self.config.clone()) };
+    fn for_connection(&self, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Result<Arc<ServerConfig>, String>> {
+        let Some(n) = &self.named else { return Some(Ok(self.config.clone())) };
         let r = crate::vars::Request::connection(peer, local, Some(Arc::new(Session { server_name: name.to_string(), ..Session::default() })));
         let sent = crate::vars::Sent::default();
         let mut keys = Vec::new();
         for (cert, key) in &n.files {
             let (cert, key) = (PathBuf::from(cert.render(&r, &sent)), key_path(&n.prefix, &key.render(&r, &sent)));
-            keys.push(cached((&cert, &key, n.passwords.as_deref()), n.cache.as_deref(), &certified).ok()?.ok()?);
+            match cached((&cert, &key, n.passwords.as_deref()), n.cache.as_deref(), &certified) {
+                Ok(Ok(k)) => keys.push(k),
+                Ok(Err(_)) => return None,
+                Err(e) => return Some(Err(e)),
+            }
         }
         let mut config = (*self.config).clone();
         config.cert_resolver = Arc::new(Fixed::new(keys));
-        Some(Arc::new(config))
+        Some(Ok(Arc::new(config)))
     }
 }
 
@@ -1180,9 +1184,9 @@ pub async fn plain(tcp: &TcpStream) -> Option<bool> {
     Some(n == 1 && first[0] != 0x16 && first[0] & 0x80 == 0)
 }
 
-pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr) -> Option<(Stream, Session)> {
+pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr, client: (SocketAddr, u64)) -> Option<(Stream, Session)> {
     let addrs = (tcp.peer_addr().ok()?, tcp.local_addr().ok()?);
-    let taken = async { (tokio::time::timeout(HANDSHAKE, handshake(tcp, config, listen, addrs)).await.ok().flatten(), SIGNED.with(std::cell::Cell::get)) };
+    let taken = async { (tokio::time::timeout(HANDSHAKE, handshake(tcp, config, (listen, client), addrs)).await.ok().flatten(), SIGNED.with(std::cell::Cell::get)) };
     let (taken, [server, client]) = SIGNED.scope(std::cell::Cell::new([None; 2]), taken).await;
     let (stream, tls, mut session, most) = taken?;
     (session.sigalg, session.client_sigalg) = (sigalg(server), sigalg(client));
@@ -1475,7 +1479,7 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
     tokio::time::timeout(timeout, handshake).await.ok().flatten()
 }
 
-async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAddr, addrs: (SocketAddr, SocketAddr)) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, &'a ServerTls, Session, Option<usize>)> {
+async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, (listen, client): (SocketAddr, (SocketAddr, u64)), addrs: (SocketAddr, SocketAddr)) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, &'a ServerTls, Session, Option<usize>)> {
     let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
     let mut came = Vec::new();
     let accepted = loop {
@@ -1499,7 +1503,10 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     let tls = server.tls.as_ref().or(crate::http::default_server(config, listen).tls.as_ref())?;
     let ciphers = hello.cipher_suites().iter().map(|c| cipher(u16::from(*c))).collect::<Vec<_>>().join(":");
     let curves = hello.named_groups().unwrap_or_default().iter().map(|g| curve(u16::from(*g))).collect::<Vec<_>>().join(":");
-    let mut for_connection = (*tls.for_connection(addrs, &name)?).clone();
+    let mut for_connection = match tls.for_connection(addrs, &name)? {
+        Ok(c) => (*c).clone(),
+        Err(e) => { crate::http::log_connection(&server.level.error_log, "error", &format!("{e} while SSL handshaking"), client, listen); return None }
+    };
     let h2 = crate::http::http2(config, listen, server).then_some(&b"h2"[..]);
     let was = Arc::new(Mutex::new(None));
     let current = hello.server_name().map(str::to_string);
@@ -2350,8 +2357,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
         let tls = server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""))), &[], options.clone()).unwrap();
         let addrs = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap());
-        assert!(tls.for_connection(addrs, "c.pem").is_some());
-        assert!(tls.for_connection(addrs, "none").is_none());
+        assert!(matches!(tls.for_connection(addrs, "c.pem"), Some(Ok(_))));
+        assert!(matches!(tls.for_connection(addrs, "none"), Some(Err(_))));
         assert!(server(files, None, &[], options.clone()).is_err());
         assert!(server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""))), &[], Options { protocols: [false, false], ..options }).is_ok());
     }
