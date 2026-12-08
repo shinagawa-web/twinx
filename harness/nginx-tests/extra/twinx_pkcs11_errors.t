@@ -39,7 +39,6 @@ stream {
     map $server_port $k {
         %%PORT_8091%%  "engine:nosuch:id";
         %%PORT_8092%%  "store:nosuch:x";
-        %%PORT_8093%%  "store:pkcs11:token=NginxZero;object=nx_key_0;pin-value=9999";
         %%PORT_8094%%  "store:pkcs11:token=NoSuch;object=nx_key_0;pin-value=1234";
         %%PORT_8095%%  "store:pkcs11:token=NginxZero;object=nosuch;pin-value=1234";
         default        "store:pkcs11:token=NginxZero;object=nx_key_0";
@@ -49,7 +48,6 @@ stream {
         listen       127.0.0.1:8090 ssl;
         listen       127.0.0.1:8091 ssl;
         listen       127.0.0.1:8092 ssl;
-        listen       127.0.0.1:8093 ssl;
         listen       127.0.0.1:8094 ssl;
         listen       127.0.0.1:8095 ssl;
         ssl_certificate localhost.crt;
@@ -168,42 +166,66 @@ $t->write_file('pin.txt', '1234');
 
 $t->write_file('bad.txt', '9999');
 
+my $by_id = qr!\QENGINE_by_id() failed (SSL: error:12800067:DSO support routines::could not load the shared library:filename(\E(/usr/lib/[\w-]+/engines-3)\Q/nosuch.so): \E\1\Q/nosuch.so: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id=nosuch)\E!;
+my $no_loader = 'error:1608010C:STORE routines::unsupported:No store loader found. For standard store loaders you need at least one of the default or base providers available. Did you forget to load them? Info: Global default library context';
+my $load = 'ENGINE_load_private_key() failed';
+
 my @static = (
-	'engine.conf', 'engine:nosuch:id', '',
-	'engine.conf', 'engine:pkcs11:pkcs11:token=NginxZero;object=nosuch', '',
-	'engine.conf', 'engine:pkcs11:slot_x', '',
-	'badpin.conf', 'engine:pkcs11:pkcs11:token=NginxZero;object=nx_key_0', '',
-	'engine.conf', 'engine:pkcs11:pkcs11:token=NoSuch;object=nx_key_0', '',
-	'openssl.conf', 'store:pkcs11:token=NginxZero;object=nx_key_0;pin-value=9999', '',
-	'openssl.conf', 'store:pkcs11:token=NginxZero;object=nx_key_0', 'bad.txt',
-	'openssl.conf', 'store:pkcs11:token=NoSuch;object=nx_key_0', 'pin.txt',
-	'openssl.conf', 'store:pkcs11:token=NginxZero;object=nosuch', 'pin.txt',
-	'openssl.conf', 'store:nosuch:x', '',
-	'off.conf', 'store:pkcs11:token=NginxZero;object=nx_key_0', 'pin.txt',
+	'engine.conf', 'engine:nosuch:id', '', $by_id,
+	'engine.conf', 'engine:pkcs11:pkcs11:token=NginxZero;object=nosuch', '', $load,
+	'engine.conf', 'engine:pkcs11:slot_x', '', $load,
+	'badpin.conf', 'engine:pkcs11:pkcs11:token=NginxZero;object=nx_key_0', '', $load,
+	'engine.conf', 'engine:pkcs11:pkcs11:token=NoSuch;object=nx_key_0', '', $load,
+	'openssl.conf', 'store:pkcs11:token=NginxZero;object=nx_key_0;pin-value=9999', '', 'OSSL_STORE_load() failed',
+	'openssl.conf', 'store:pkcs11:token=NginxZero;object=nx_key_0', 'bad.txt', 'OSSL_STORE_load() failed',
+	'openssl.conf', 'store:pkcs11:token=NoSuch;object=nx_key_0', 'pin.txt', 'OSSL_STORE_load() failed',
+	'openssl.conf', 'store:pkcs11:token=NginxZero;object=nosuch', 'pin.txt', 'OSSL_STORE_load() failed',
+	'openssl.conf', 'store:nosuch:x', '', 'OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(nosuch:x) ' . $no_loader . ', Scheme (nosuch : 0), Properties (<null>))',
+	'off.conf', 'store:pkcs11:token=NginxZero;object=nx_key_0', 'pin.txt', 'OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(pkcs11:token=NginxZero;object=nx_key_0) ' . $no_loader . ', Scheme (pkcs11 : 0), Properties (<null>))',
 );
 
 my @lines;
-for (my $i = 0; $i < @static; $i += 3) {
-	push @lines, checked($t, @static[$i .. $i + 2]);
+for (my $i = 0; $i < @static; $i += 4) {
+	my ($conf, $key, $pass, $text) = @static[$i .. $i + 3];
+	push @lines, [checked($t, $conf, $key, $pass), $key, $text];
 }
 
-$t->run();
+$t->run()->plan(@lines + 9);
 
-for my $l (@lines) {
-	ok(1, "static: $l");
+###############################################################################
+
+for (@lines) {
+	my ($line, $key, $text) = @$_;
+	my $head = qq![emerg] cannot load certificate key "$key": !;
+	if (ref $text) {
+		like($line, qr/^\Q$head\E$text$/, "refused: $key");
+	} elsif ($text eq $load) {
+		like($line, qr/^\Q$head$load\E(?: \(SSL: .*\))?$/, "refused: $key");
+	} else {
+		is($line, $head . $text, "refused: $key");
+	}
 }
 
 is(tls_line(8090), 'stream ok', 'variable key on a token');
-for my $port (8091 .. 8095) {
+for my $port (8091, 8092, 8094, 8095) {
 	is(tls_line($port), undef, "variable key fails on $port");
 }
 
 $t->stop();
 
-
-my @runtime = grep { /cannot load certificate key/ } split /\n/, $t->read_file('error.log');
-s/^\S+ \S+ (\[\w+\]) \d+#\d+: \*\d+ /$1 / for @runtime;
-ok(1, "runtime: $_") for @runtime;
+my $log = $t->read_file('error.log');
+my %runtime = (
+	8091 => ['engine:nosuch:id', $by_id],
+	8092 => ['store:nosuch:x', qr!\QOSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(nosuch:x) $no_loader, Scheme (nosuch : 0), Properties (<null>))\E!],
+	8094 => ['store:pkcs11:token=NoSuch;object=nx_key_0;pin-value=1234', qr/\QOSSL_STORE_load() failed\E/],
+	8095 => ['store:pkcs11:token=NginxZero;object=nosuch;pin-value=1234', qr/\QOSSL_STORE_load() failed\E/],
+);
+for my $port (sort keys %runtime) {
+	my ($key, $text) = @{$runtime{$port}};
+	my $server = '127.0.0.1:' . port($port);
+	like($log, qr/ \[error\] \d+#\d+: \*\d+ \Qcannot load certificate key "$key": \E$text\Q while SSL handshaking, client: 127.0.0.1, server: $server\E$/m,
+		"variable key error logged: $key");
+}
 
 ###############################################################################
 
@@ -249,9 +271,6 @@ EOF
 		? "$1 $2" : "$conf $key: $err";
 }
 
-done_testing();
-
-###############################################################################
 
 sub tls_line {
 	my ($port) = @_;

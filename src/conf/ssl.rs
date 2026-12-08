@@ -83,6 +83,11 @@ pub(super) const SSL_DIRECTIVES: &[Spec] = &[
 #[allow(dead_code)]
 pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
     (
+        "differs",
+        "ssl_certificate_key",
+        "a token key that cannot be loaded is refused at startup, or for a key with variables fails the handshake with an `[error]` line, with nginx's text. For `engine:pkcs11:` keys nginx adds after `ENGINE_load_private_key() failed` the error queue of libp11, such as `(SSL: error:40000065:pkcs11 engine::object not found error:13000080:engine routines::failed loading private key)`, whose first code is a library number OpenSSL hands out when the engine loads; twinx has no libp11 and stops before it. In http a key with variables that cannot be loaded fails the handshake as in nginx, without the error line (`harness/nginx-tests/extra/twinx_pkcs11_errors.t`).",
+    ),
+    (
         "no-op",
         "ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1",
         "twinx has only TLS 1.2 and TLS 1.3. nginx's OpenSSL keeps the older protocols off at its default security level, so a TLS 1.0 client gets no answer from either.",

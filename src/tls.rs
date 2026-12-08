@@ -83,7 +83,7 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
         return crate::pkcs11::engine_key(spec).map(|k| (Key::Signing(k), false)).map_err(|e| engine_error(spec, e));
     }
     let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?;
-    if let Some(spec) = key.to_str().filter(|k| k.starts_with("store:pkcs11:")) {
+    if let Some(spec) = key.to_str().filter(|k| k.strip_prefix("store:").and_then(crate::pkcs11::store_scheme).is_some()) {
         let password = passwords.as_deref().map(|p| p.lines().next().unwrap_or_default());
         let (signing, asked) = crate::pkcs11::store_key(spec, crate::openssl_conf::load(), password)?;
         return Ok((Key::Signing(Arc::new(signing)), asked));
@@ -102,6 +102,7 @@ pub fn key_path(prefix: &Path, key: &str) -> PathBuf {
 }
 
 fn engine_error(key: &str, reason: &str) -> String {
+    if reason == crate::pkcs11::ENGINE_BY_ID { return format!("cannot load certificate key \"{key}\": {}", crate::pkcs11::engine_by_id_failed(key)) }
     format!("cannot load certificate key \"{key}\": {reason}")
 }
 
@@ -954,12 +955,19 @@ impl ServerTls {
         Some(config)
     }
 
-    pub fn with_files(&self, files: &[(PathBuf, PathBuf)]) -> Option<Arc<ServerConfig>> {
+    pub fn with_files(&self, files: &[(PathBuf, PathBuf)]) -> Option<Result<Arc<ServerConfig>, String>> {
         let n = self.named.as_ref()?;
-        let keys = files.iter().map(|(c, k)| cached((c, k, n.passwords.as_deref()), n.cache.as_deref(), &certified).ok()?.ok()).collect::<Option<Vec<_>>>()?;
+        let mut keys = Vec::new();
+        for (c, k) in files {
+            match cached((c, k, n.passwords.as_deref()), n.cache.as_deref(), &certified) {
+                Ok(Ok(key)) => keys.push(key),
+                Ok(Err(_)) => return None,
+                Err(e) => return Some(Err(e)),
+            }
+        }
         let mut config = (*self.config).clone();
         config.cert_resolver = Arc::new(Fixed::new(keys));
-        Some(Arc::new(config))
+        Some(Ok(Arc::new(config)))
     }
 
     fn for_connection(&self, (peer, local): (SocketAddr, SocketAddr), name: &str) -> Option<Arc<ServerConfig>> {
@@ -3091,7 +3099,9 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn engine_key_errors() {
         let err = |k: &str| private_key(Path::new(k), None, false).err();
         assert_eq!(err("engine:pkcs11").as_deref(), Some("cannot load certificate key \"engine:pkcs11\": invalid syntax"));
-        assert_eq!(err("engine:foo:01").as_deref(), Some("cannot load certificate key \"engine:foo:01\": ENGINE_by_id() failed"));
+        let file = format!("/usr/lib/{}-linux-gnu/engines-3/foo.so", std::env::consts::ARCH);
+        let by_id = format!("cannot load certificate key \"engine:foo:01\": ENGINE_by_id() failed (SSL: error:12800067:DSO support routines::could not load the shared library:filename({file}): {file}: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id=foo)");
+        if std::env::var("OPENSSL_ENGINES").is_err() { assert_eq!(err("engine:foo:01"), Some(by_id)) }
         assert_eq!(err("engine:pkcs11:slot_x").as_deref(), Some("cannot load certificate key \"engine:pkcs11:slot_x\": ENGINE_load_private_key() failed"));
     }
 }
