@@ -447,6 +447,22 @@ class Record(unittest.TestCase):
         verdict, _ = run_ci(self, run)
         self.assertEqual(verdict["lost_subtests"], {DONE: "timed out on twinx after its subtests"})
 
+    def test_timeout_fails_with_no_record_exception(self):
+        failed = {"1 - get": "ok", "2 - head": "not ok"}
+        run = {"files": {DONE: {"planned": 2, "tests": failed, "exit": None, "timed_out": True, "stderr": ""}}}
+        for record in ({}, {"subtests": {"2 - head": "not ok"}}, {"skip_all": "x"}, {"did_not_run": "x"}):
+            verdict, comment = run_ci(self, run, {DONE: record})
+            self.assertFalse(verdict["passed"], record)
+            self.assertEqual(verdict["lost_subtests"], {DONE: "timed out on twinx, 2 subtests reported"})
+            self.assertIn("timed out on twinx", comment)
+        run["files"][DONE]["tests"] = {}
+        verdict, _ = run_ci(self, run, {DONE: {"exit": 124}})
+        self.assertEqual(verdict["lost_subtests"], {DONE: "timed out on twinx, 0 subtests reported"})
+
+    def test_generator_records_no_timeout(self):
+        self.assertEqual(nginx_not_passing.record(
+            {"planned": 2, "tests": self.PASS, "exit": None, "timed_out": True}), {})
+
     def test_generator_records_unexplained_exit(self):
         self.assertEqual(nginx_not_passing.record({"planned": 2, "tests": self.PASS, "exit": 255}),
                          {"exit": 255})
@@ -543,6 +559,31 @@ class ExtraImage(unittest.TestCase):
         for command in (mounted, plain):
             for flag in ["--network", "none", "--read-only", "--cap-drop", "ALL", "no-new-privileges"]:
                 self.assertIn(flag, command)
+
+    def run_timed(self, status, seconds):
+        done = mock.Mock(stdout="1..2\nok 1\n", stderr="", returncode=status)
+        with mock.patch.object(run_tests.subprocess, "run", return_value=done), \
+                mock.patch.object(run_tests.time, "monotonic", side_effect=[0, seconds]):
+            return run_tests.run_file("tag", "access.t", Path("/bin/twinx"))
+
+    def test_the_container_timeout_is_recorded_as_a_timeout(self):
+        result = self.run_timed(run_tests.TIMEOUT_STATUS, run_tests.TIMEOUT + 1)
+        self.assertIsNone(result["exit"])
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["tests"], {"1": "ok"})
+
+    def test_exit_124_before_the_limit_is_an_exit(self):
+        result = self.run_timed(run_tests.TIMEOUT_STATUS, 5)
+        self.assertEqual(result["exit"], 124)
+        self.assertNotIn("timed_out", result)
+
+    def test_the_outer_timeout_is_recorded_as_a_timeout(self):
+        expired = run_tests.subprocess.TimeoutExpired("docker", 330, output=b"1..2\nok 1\n", stderr=b"")
+        with mock.patch.object(run_tests.subprocess, "run", side_effect=[expired, None]), \
+                mock.patch.object(run_tests.time, "monotonic", side_effect=[0, 330]):
+            result = run_tests.run_file("tag", "access.t", Path("/bin/twinx"))
+        self.assertIsNone(result["exit"])
+        self.assertTrue(result["timed_out"])
 
     def test_a_name_in_extra_and_in_pending_is_refused(self):
         (self.extra / "pending").mkdir()
