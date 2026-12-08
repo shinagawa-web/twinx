@@ -315,7 +315,6 @@ impl Zone {
     }
 
     fn add_file(&self, file: &std::path::Path) {
-        if file.extension().is_some_and(|e| e == "tmp") { return }
         let Some(md5) = loaded_key(file) else { return };
         let Ok(meta) = std::fs::symlink_metadata(file) else { return };
         let bsize = self.dir.as_deref().and_then(fs).map_or(512, |f| f.0);
@@ -447,8 +446,7 @@ impl Zone {
     fn save(&self, key: &str, e: &Entry) {
         let Some(dir) = &self.dir else { return };
         let file = self.file(dir, key);
-        let temp = file.with_extension("tmp");
-        let _ = owner_dirs(file.parent().unwrap_or(dir)).and_then(|()| std::fs::write(&temp, encode(key, e))).and_then(|()| std::fs::rename(&temp, &file));
+        let _ = owner_dirs(file.parent().unwrap_or(dir)).and_then(|()| write_numbered(&file, &encode(key, e))).and_then(|temp| std::fs::rename(&temp, &file).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }));
     }
 
     fn save_through(&self, key: &str, e: &Entry, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<(), String> {
@@ -463,7 +461,7 @@ impl Zone {
         let file = self.file(dir, key);
         let moved = std::io::Write::write_all(&mut f, &encode(key, e)).and_then(|()| { drop(f); owner_dirs(file.parent().unwrap_or(dir)) })
             .and_then(|()| std::fs::rename(&temp, &file).or_else(|_| {
-                let part = file.with_extension("tmp");
+                let part = numbered(&file, 1);
                 let copied = std::fs::copy(&temp, &part).and_then(|_| std::fs::rename(&part, &file));
                 if copied.is_err() { let _ = std::fs::remove_file(&part); }
                 copied
@@ -539,6 +537,23 @@ impl Zone {
             }
             let aged = Duration::from_millis(u64::try_from(since.saturating_add(age) - now).unwrap_or(0));
             tokio::time::sleep(aged.min(deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(500))).await;
+        }
+    }
+}
+
+fn numbered(file: &std::path::Path, add: u64) -> std::path::PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(format!(".{:010}", crate::shm::temp_number(add) as u32));
+    name.into()
+}
+
+fn write_numbered(file: &std::path::Path, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let mut temp = numbered(file, 1);
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(mut f) => return std::io::Write::write_all(&mut f, data).map(|()| temp.clone()).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => temp = numbered(file, std::process::id().into()),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -948,13 +963,15 @@ mod tests {
         ["a", "b", "c"].iter().for_each(|k| store(&z, k));
         std::fs::write(dir.join("junk"), b"x").unwrap();
         std::fs::write(z.file(&dir, "d").with_extension("tmp"), b"x").unwrap();
+        let crashed = numbered(&z.file(&dir, "d"), 1);
+        std::fs::write(&crashed, b"x").unwrap();
         let loader = Manager { files: 2, sleep: Duration::from_secs(5), threshold: Duration::from_secs(10) };
         let again = Zone::at(dir.clone(), &[], ("load2", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), loader, false)).unwrap();
         assert!(again.get("a").is_some());
         assert_eq!(again.load(), Some(Duration::from_secs(5)));
         assert_eq!(again.load(), Some(Duration::from_secs(5)));
         assert_eq!(again.load(), None);
-        assert!(!dir.join("junk").exists() && z.file(&dir, "d").with_extension("tmp").exists());
+        assert!(!dir.join("junk").exists() && !z.file(&dir, "d").with_extension("tmp").exists() && crashed.exists());
         assert_eq!(again.keys.locked(|t| (t.head.count, t.head.warm, t.head.size > 0)), (3, true, true));
         assert!(again.get("b").is_some() && again.get("c").is_some());
         store(&z, "e");
@@ -974,6 +991,26 @@ mod tests {
         assert_eq!(key("/c/0123"), Some(None));
         assert_eq!(key(&format!("/c/{}", "g".repeat(32))), Some(None));
         assert_eq!(key(&format!("/c/+1{}", &md5[2..])), Some(None));
+    }
+
+    #[test]
+    fn temp_names_as_nginx() {
+        use std::os::unix::ffi::OsStrExt;
+        let (z, dir) = zone("tempnames", 1 << 20, (u64::MAX, 0), Manager::default());
+        store(&z, "k");
+        let file = z.file(&dir, "k");
+        let left: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(left, vec![file.clone()]);
+        let temp = numbered(&file, 1);
+        let name = temp.file_name().unwrap().as_bytes();
+        let (entry, number) = name.split_at(name.len() - 11);
+        assert_eq!((temp.parent(), entry), (file.parent(), file.file_name().unwrap().as_bytes()));
+        assert!(number[0] == b'.' && number[1..].iter().all(u8::is_ascii_digit));
+        assert_eq!(loaded_key(&temp), None);
+        let written = write_numbered(&file, b"x").unwrap();
+        assert!(written != temp && written.as_os_str().len() == temp.as_os_str().len() && std::fs::read(&written).unwrap() == b"x");
+        std::fs::remove_file(&written).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
