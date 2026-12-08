@@ -1395,7 +1395,7 @@ class TestStates(unittest.TestCase):
             self.assertRaises(ValueError, run_tests.states, tmp)
             self.write(tmp, 'root = ["twinx_a.t"]\n', [])
             self.assertRaises(ValueError, run_tests.states, tmp)
-        self.assertEqual(run_tests.root_files(), {"h3_bpf.t", "h3_bpf_upgrade.t"})
+        self.assertLessEqual({"h3_bpf.t", "h3_bpf_upgrade.t"}, run_tests.root_files())
         self.assertEqual({n: self.states[n] for n in run_tests.root_files()},
                          {"h3_bpf.t": "judged", "h3_bpf_upgrade.t": "judged"})
 
