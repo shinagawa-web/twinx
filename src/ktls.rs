@@ -256,11 +256,16 @@ pub struct Ktls {
     early: Vec<u8>,
     closed: bool,
     notified: bool,
+    tickets: bool,
 }
 
 impl Ktls {
     pub fn new(tcp: TcpStream, early: Vec<u8>) -> Ktls {
-        Ktls { tcp, early, closed: false, notified: false }
+        Ktls { tcp, early, closed: false, notified: false, tickets: false }
+    }
+
+    pub fn client(tcp: TcpStream, early: Vec<u8>) -> Ktls {
+        Ktls { tickets: true, ..Ktls::new(tcp, early) }
     }
 
     pub fn tcp(&self) -> &TcpStream {
@@ -294,6 +299,9 @@ impl AsyncRead for Ktls {
                 Err(e) => return Poll::Ready(Err(e)),
             };
             let payload = unsafe { std::slice::from_raw_parts(unfilled.as_ptr() as *const u8, n) };
+            if this.tickets && kind == Some(HANDSHAKE) {
+                continue;
+            }
             return match record(kind, payload) {
                 Ok(Record::Data) => {
                     unsafe { buf.assume_init(n) };

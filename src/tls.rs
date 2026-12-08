@@ -1597,6 +1597,7 @@ pub struct Commanded {
     pub suites: Option<Vec<rustls::SupportedCipherSuite>>,
     pub groups: Option<String>,
     pub no_tickets: bool,
+    pub ktls: bool,
 }
 
 pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded: Commanded, cert: Option<(&Path, &Path, Option<&Path>)>, verify: Option<Verify>) -> Result<Arc<ClientConfig>, String> {
@@ -1607,6 +1608,7 @@ pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded
         None => builder.with_no_client_auth(),
     };
     c.enable_sni = sni;
+    c.enable_secret_extraction = commanded.ktls;
     if commanded.no_tickets { c.resumption = c.resumption.tls12_resumption(rustls::client::Tls12Resumption::SessionIdOnly); }
     if !reuse { c.resumption = rustls::client::Resumption::disabled(); }
     Ok(Arc::new(c))
@@ -1640,10 +1642,36 @@ pub fn h2(config: &Arc<ClientConfig>) -> Arc<ClientConfig> {
 
 pub async fn connect(tcp: TcpStream, (peer, name): (IpAddr, Option<&str>), timeout: Duration, config: &Arc<ClientConfig>) -> std::io::Result<Stream> {
     let name = name.map_or(Ok(ServerName::from(peer)), |n| ServerName::try_from(n.to_string()).map_err(std::io::Error::other))?;
+    if config.enable_secret_extraction {
+        return tokio::time::timeout(timeout, Box::pin(connect_kernel(tcp, name, config.clone()))).await.unwrap_or_else(|_| Err(std::io::ErrorKind::WouldBlock.into()))
+    }
     match tokio::time::timeout(timeout, tokio_rustls::TlsConnector::from(config.clone()).connect(name, tcp)).await {
         Ok(stream) => stream.map(|s| Stream::Client(Box::new(s))),
         Err(_) => Err(std::io::ErrorKind::WouldBlock.into()),
     }
+}
+
+async fn connect_kernel(mut tcp: TcpStream, name: ServerName<'static>, config: Arc<ClientConfig>) -> std::io::Result<Stream> {
+    let refused = || std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "TLS handshake failed");
+    let mut conn = rustls::ClientConnection::new(config.clone(), name.clone()).map_err(std::io::Error::other)?;
+    handshake_records(&mut tcp, &mut conn).await.ok_or_else(refused)?;
+    let stream = tokio_rustls::TlsConnector::from(config).connect_with(name, tcp, |c| *c = conn).await?;
+    client_kernel(stream)
+}
+
+fn client_kernel(stream: tokio_rustls::client::TlsStream<TcpStream>) -> std::io::Result<Stream> {
+    use std::os::fd::AsRawFd;
+    let conn = stream.get_ref().1;
+    let chosen = conn.protocol_version().zip(conn.negotiated_cipher_suite().map(|s| s.suite()));
+    let Some((version, _)) = chosen.filter(|(v, s)| crate::ktls::supported(*v, *s) && crate::ktls::ulp(stream.get_ref().0.as_raw_fd()).is_ok()) else {
+        return Ok(Stream::Client(Box::new(stream)))
+    };
+    let (tcp, mut conn) = stream.into_inner();
+    let mut early = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut conn.reader(), &mut early);
+    let secrets = conn.dangerous_extract_secrets().map_err(std::io::Error::other)?;
+    crate::ktls::start(tcp.as_raw_fd(), version, &secrets)?;
+    Ok(Stream::Ktls(Box::new(crate::ktls::Ktls::client(tcp, early))))
 }
 
 const MAX_RECORD: usize = 16384 + 2048;
@@ -1660,14 +1688,14 @@ pub async fn read_record<S: tokio::io::AsyncRead + Unpin>(io: &mut S, buf: &mut 
     Ok(5 + len)
 }
 
-async fn flush_tls<S: tokio::io::AsyncWrite + Unpin>(io: &mut S, conn: &mut rustls::ServerConnection) -> Option<()> {
+async fn flush_tls<S: tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>, D>(io: &mut S, conn: &mut C) -> Option<()> {
     let mut out = Vec::new();
     while conn.wants_write() { conn.write_tls(&mut out).ok()?; }
     if !out.is_empty() { io.write_all(&out).await.ok()?; }
     Some(())
 }
 
-pub async fn handshake_records<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: &mut S, conn: &mut rustls::ServerConnection) -> Option<()> {
+pub async fn handshake_records<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>, D>(io: &mut S, conn: &mut C) -> Option<()> {
     let mut record = Vec::new();
     loop {
         flush_tls(io, conn).await?;
