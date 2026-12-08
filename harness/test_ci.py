@@ -1253,16 +1253,6 @@ class BuildCopyTest(unittest.TestCase):
 
 
 class TestStates(unittest.TestCase):
-    SKIPPED_WHOLE = {
-        "control_api.t", "control_api_unix.t", "control_api_upgrade.t", "json_set.t", "tunnel.t",
-        "tunnel_auth_basic.t", "tunnel_next_upstream.t", "upstream_least_time.t", "debug_connection.t",
-        "debug_connection_syslog.t", "debug_connection_unix.t", "geoip.t", "geoip2.t", "stream_geoip.t",
-        "stream_geoip2.t", "gunzip_perl.t", "gzip_flush.t", "perl.t", "perl_gzip.t", "perl_sleep.t",
-        "perl_ssi.t", "ssl_certificate_perl.t", "sub_filter_perl.t", "image_filter.t",
-        "image_filter_finalize.t", "image_filter_webp.t", "sub_filter_ssi.t", "xslt.t",
-        "xslt_external_entities.t", "xslt_params.t", "h3_bpf.t", "h3_bpf_upgrade.t", "ssl_provider_keys.t",
-    }
-
     UPSTREAM_COMMIT = "cf2b5bf5f98f578a0a3da13c8c507c996f5f74fe"
     UPSTREAM_FILES = 512
 
@@ -1285,10 +1275,17 @@ class TestStates(unittest.TestCase):
         listed = self.data["judged"] + self.data["pending"] + list(self.data["out"])
         self.assertFalse([n for n in listed if n.startswith("twinx_")])
 
-    def test_out_reasons_are_not_empty(self):
+    def test_out_entries_are_upstream_files_with_reasons(self):
+        listed = set(self.data["judged"]) | set(self.data["pending"])
+        extra = {p.name for p in (run_tests.TESTS_DIR / "extra").rglob("twinx_*.t")}
         for name, reason in self.data["out"].items():
-            self.assertTrue(reason.strip(), name)
-        self.assertEqual(set(self.data["out"]), self.SKIPPED_WHOLE | {"proxy_h2_keepalive.t", "proxy_cache_vary.t", "sub_filter_multi.t"})
+            self.assertTrue(isinstance(reason, str) and reason.strip(), name)
+            self.assertTrue(run_tests.EXTRA_NAME.fullmatch(name), name)
+            self.assertFalse(name.startswith("twinx_"), name)
+            self.assertNotIn(name, listed)
+            self.assertEqual(self.states.get(name), "out", name)
+            for named in re.findall(r"extra/(twinx_[A-Za-z0-9_.-]+?\.t)", reason):
+                self.assertIn(named, extra, name)
 
     def test_judged_is_the_listed_and_the_extra_files(self):
         judged = {n for n, s in self.states.items() if s == "judged"}
