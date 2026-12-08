@@ -1676,26 +1676,56 @@ pub async fn connect(tcp: TcpStream, (peer, name): (IpAddr, Option<&str>), timeo
 }
 
 async fn connect_kernel(mut tcp: TcpStream, name: ServerName<'static>, config: Arc<ClientConfig>) -> std::io::Result<Stream> {
-    let refused = || std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "TLS handshake failed");
-    let mut conn = rustls::ClientConnection::new(config.clone(), name.clone()).map_err(std::io::Error::other)?;
-    handshake_records(&mut tcp, &mut conn).await.ok_or_else(refused)?;
-    let stream = tokio_rustls::TlsConnector::from(config).connect_with(name, tcp, |c| *c = conn).await?;
-    client_kernel(stream)
-}
-
-fn client_kernel(stream: tokio_rustls::client::TlsStream<TcpStream>) -> std::io::Result<Stream> {
     use std::os::fd::AsRawFd;
-    let conn = stream.get_ref().1;
-    let chosen = conn.protocol_version().zip(conn.negotiated_cipher_suite().map(|s| s.suite()));
-    let Some((version, _)) = chosen.filter(|(v, s)| crate::ktls::supported(*v, *s) && crate::ktls::ulp(stream.get_ref().0.as_raw_fd()).is_ok()) else {
-        return Ok(Stream::Client(Box::new(stream)))
-    };
-    let (tcp, mut conn) = stream.into_inner();
-    let mut early = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut conn.reader(), &mut early);
-    let secrets = conn.dangerous_extract_secrets().map_err(std::io::Error::other)?;
-    crate::ktls::start(tcp.as_raw_fd(), version, &secrets)?;
-    Ok(Stream::Ktls(Box::new(crate::ktls::Ktls::client(tcp, early))))
+    use rustls::unbuffered::{ConnectionState, EncodeError};
+    if crate::ktls::ulp(tcp.as_raw_fd()).is_err() {
+        return tokio_rustls::TlsConnector::from(config).connect(name, tcp).await.map(|s| Stream::Client(Box::new(s)))
+    }
+    let refused = |e: rustls::Error| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, e.to_string());
+    let mut conn = rustls::client::UnbufferedClientConnection::new(config, name).map_err(std::io::Error::other)?;
+    let (mut incoming, mut outgoing, mut early) = (Vec::new(), Vec::new(), Vec::new());
+    loop {
+        let status = conn.process_tls_records(&mut incoming);
+        let mut discard = status.discard;
+        let (read, done) = match status.state.map_err(refused)? {
+            ConnectionState::EncodeTlsData(mut state) => {
+                let start = outgoing.len();
+                outgoing.resize(start + 1024, 0);
+                let n = loop {
+                    match state.encode(&mut outgoing[start..]) {
+                        Ok(n) => break n,
+                        Err(EncodeError::InsufficientSize(e)) => outgoing.resize(start + e.required_size, 0),
+                        Err(e) => return Err(std::io::Error::other(e)),
+                    }
+                };
+                outgoing.truncate(start + n);
+                (false, false)
+            }
+            ConnectionState::TransmitTlsData(state) => {
+                tcp.write_all(&outgoing).await?;
+                outgoing.clear();
+                state.done();
+                (false, false)
+            }
+            ConnectionState::BlockedHandshake => (true, false),
+            ConnectionState::ReadTraffic(mut state) => {
+                while let Some(record) = state.next_record() {
+                    let record = record.map_err(refused)?;
+                    discard += record.discard;
+                    early.extend_from_slice(record.payload);
+                }
+                (false, false)
+            }
+            ConnectionState::WriteTraffic(_) => (false, true),
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "TLS handshake failed")),
+        };
+        incoming.drain(..discard);
+        if done && incoming.is_empty() { break }
+        if read { read_record(&mut tcp, &mut incoming).await?; }
+    }
+    let (secrets, kernel) = conn.dangerous_into_kernel_connection().map_err(std::io::Error::other)?;
+    crate::ktls::start(tcp.as_raw_fd(), kernel.protocol_version(), &secrets)?;
+    Ok(Stream::Ktls(Box::new(crate::ktls::Ktls::client(tcp, early, kernel))))
 }
 
 const MAX_RECORD: usize = 16384 + 2048;
@@ -2886,6 +2916,58 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!(&rest, b"app");
             client.write_all(&[0x17, 3, 3, 0xff, 0xff]).await.unwrap();
             assert_eq!(read_record(&mut server, &mut Vec::new()).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        });
+    }
+
+    #[derive(Debug)]
+    struct Counted(rustls::client::ClientSessionMemoryCache, std::sync::atomic::AtomicUsize);
+
+    impl rustls::client::ClientSessionStore for Counted {
+        fn set_kx_hint(&self, name: ServerName<'static>, group: rustls::NamedGroup) { self.0.set_kx_hint(name, group) }
+        fn kx_hint(&self, name: &ServerName<'_>) -> Option<rustls::NamedGroup> { self.0.kx_hint(name) }
+        fn set_tls12_session(&self, name: ServerName<'static>, value: rustls::client::Tls12ClientSessionValue) { self.0.set_tls12_session(name, value) }
+        fn tls12_session(&self, name: &ServerName<'_>) -> Option<rustls::client::Tls12ClientSessionValue> { self.0.tls12_session(name) }
+        fn remove_tls12_session(&self, name: &ServerName<'static>) { self.0.remove_tls12_session(name) }
+        fn insert_tls13_ticket(&self, name: ServerName<'static>, value: rustls::client::Tls13ClientSessionValue) { self.0.insert_tls13_ticket(name, value) }
+        fn take_tls13_ticket(&self, name: &ServerName<'static>) -> Option<rustls::client::Tls13ClientSessionValue> {
+            let ticket = self.0.take_tls13_ticket(name);
+            if ticket.is_some() { self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+            ticket
+        }
+    }
+
+    #[test]
+    fn an_upstream_ktls_connection_takes_one_ticket_and_resumes() {
+        use tokio::io::AsyncWriteExt;
+        let dir = dir();
+        crate::stream::block_on(async {
+            for (protocols, takes) in [("TLSv1.2", 0), ("TLSv1.3", 1)] {
+                let (l, addr) = listener().await;
+                let text = format!("http {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols {protocols}; ssl_session_cache builtin; }} }}");
+                let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap());
+                let accepted = crate::clock::spawn_local(async move {
+                    let mut reused = Vec::new();
+                    for _ in 0..2 {
+                        let (mut stream, session) = accept(l.accept().await.unwrap().0, &config, addr).await.unwrap();
+                        stream.write_all(b"x").await.unwrap();
+                        stream.flush().await.unwrap();
+                        reused.push(session.reused);
+                    }
+                    reused
+                });
+                let store = Arc::new(Counted(rustls::client::ClientSessionMemoryCache::new(8), std::sync::atomic::AtomicUsize::new(0)));
+                let mut c = (*client((true, false, [true, true]), None, None).unwrap()).clone();
+                c.enable_secret_extraction = true;
+                c.resumption = rustls::client::Resumption::store(store.clone());
+                let c = Arc::new(c);
+                for _ in 0..2 {
+                    let mut stream = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &c).await.unwrap();
+                    let mut buf = [0u8; 1];
+                    tokio::io::AsyncReadExt::read_exact(&mut stream, &mut buf).await.unwrap();
+                }
+                assert_eq!(accepted.await.unwrap(), [false, true], "{protocols}");
+                assert_eq!(store.1.load(std::sync::atomic::Ordering::Relaxed), takes, "{protocols}");
+            }
         });
     }
 
