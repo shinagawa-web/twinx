@@ -549,6 +549,7 @@ async fn next_signal(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> c_i
 
 fn main() {
     let list: Vec<String> = std::env::args().skip(1).collect();
+
     if list.first().is_some_and(|c| c == "check") { std::process::exit(check(&list[1..])) }
     if list.first().is_some_and(|c| c == "explain") { std::process::exit(explain(&list[1..])) }
     let a = args(&list).unwrap_or_else(|e| { eprintln!("twinx: {e}"); std::process::exit(1) });
