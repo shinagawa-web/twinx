@@ -5155,7 +5155,7 @@ pub(crate) mod tests {
         let path = d.join("big");
         std::fs::write(&path, vec![b'x'; 5000]).unwrap();
         let cache = Some(std::sync::Arc::new(crate::ofc::Cache::new(10, 60)));
-        let with = Level { open_file_cache: cache.clone(), directio: Some(4096), ..Level::default() };
+        let with = Level { open_file_cache: cache.clone(), directio: Some(4096), directio_alignment: 512, ..Level::default() };
         let without = Level { open_file_cache: cache, ..Level::default() };
         let r = request("GET /big HTTP/1.0\n\n").1;
         let seen = |resp: &Response| {
