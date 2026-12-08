@@ -2396,7 +2396,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let tls = client((false, true, [true, true]), None, None).unwrap();
             let mut conn = rustls::ClientConnection::new(tls, "localhost".try_into().unwrap()).unwrap();
             let mut tcp = TcpStream::connect(addr).await.unwrap();
-            let (mut handshake, mut after, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut wire, mut handshake, mut data, mut plain) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             loop {
                 while conn.wants_write() {
                     let mut out = Vec::new();
@@ -2406,22 +2406,23 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let mut buf = vec![0u8; 65536];
                 let n = tcp.read(&mut buf).await.unwrap();
                 if n == 0 { break }
-                if conn.is_handshaking() { handshake.extend_from_slice(&buf[..n]) } else { after.extend_from_slice(&buf[..n]) }
-                conn.read_tls(&mut &buf[..n]).unwrap();
-                conn.process_new_packets().unwrap();
-                let _ = std::io::Read::read_to_end(&mut conn.reader(), &mut plain);
+                wire.extend_from_slice(&buf[..n]);
+                while let Some(size) = wire.get(3..5).map(|n| 5 + u16::from_be_bytes([n[0], n[1]]) as usize).filter(|size| wire.len() >= *size) {
+                    let record: Vec<u8> = wire.drain(..size).collect();
+                    if conn.is_handshaking() { handshake.push(record.len() - 5) }
+                    conn.read_tls(&mut &record[..]).unwrap();
+                    conn.process_new_packets().unwrap();
+                    let had = plain.len();
+                    let _ = std::io::Read::read_to_end(&mut conn.reader(), &mut plain);
+                    if plain.len() > had { data.push(plain.len() - had) }
+                }
             }
             served.await.unwrap();
             assert_eq!(plain, vec![b'x'; 1000]);
-            let lengths = |wire: &[u8]| {
-                let (mut at, mut all) = (0, Vec::new());
-                while at + 5 <= wire.len() { let n = u16::from_be_bytes([wire[at + 3], wire[at + 4]]) as usize; all.push(n); at += 5 + n; }
-                all
-            };
-            let (handshake, after) = (lengths(&handshake), lengths(&after));
             assert!(handshake.iter().any(|n| *n > 64 + 17), "{handshake:?}");
-            assert_eq!(after.iter().filter(|n| **n == 64 + 17).count(), 15, "{after:?}");
-            assert_eq!(after.iter().filter(|n| **n == 40 + 17).count(), 1, "{after:?}");
+            let mut expected = vec![64; 15];
+            expected.push(40);
+            assert_eq!(data, expected);
         });
     }
 
