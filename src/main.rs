@@ -304,7 +304,7 @@ fn run(a: &Args) -> Result<(), String> {
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
-        serve(&config, &listeners, &set, 0, true);
+        serve(&config, &listeners, &set, 0, Some(a));
         remove_unix_sockets(&config, &listeners, &taken, parent);
         let _ = std::fs::remove_file(&pid);
         log(&config.notice_logs, "notice", "exit");
@@ -528,7 +528,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         std::process::exit(2)
     }
     let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
-    serve(config, &listeners, set, n, false);
+    serve(config, &listeners, set, n, None);
     std::process::exit(0)
 }
 
@@ -555,23 +555,37 @@ fn set_environment(config: &conf::Config) {
     }
 }
 
-fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, worker: usize, single: bool) {
+fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, worker: usize, single: Option<&Args>) {
     crate::clock::keep_for(config.timer_resolution);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap_or_else(|e| fail(&e.to_string(), None));
     tokio::task::LocalSet::new().block_on(&runtime, async {
         let accepting = http::accept(config.clone(), listeners, worker).unwrap_or_else(|e| fail(&e, None));
         let signals = signal_fd(set).unwrap_or_else(|e| fail(&format!("signalfd() failed ({e})"), None));
         let mut sig = SIGHUP;
+        let mut kept = Vec::new();
         while sig == SIGHUP || sig == SIGUSR1 {
-            sig = heard(config, &signals, single).await;
+            sig = heard(config, &signals, single.is_some()).await;
             if sig == SIGUSR1 { reopen(config, None) }
+            if let (SIGHUP, Some(a)) = (sig, single) { reconfigure(a, config, listeners, &mut kept) }
         }
         if sig == SIGQUIT {
             log(&config.notice_logs, "notice", "gracefully shutting down");
-            quit(config, &signals, single, http::shut_down(accepting, config.shutdown_timeout)).await
+            quit(config, &signals, single.is_some(), http::shut_down(accepting, config.shutdown_timeout)).await
         }
     });
     crate::log::flush_all();
+}
+
+fn reconfigure(a: &Args, config: &conf::Config, listeners: &[(TcpListener, SocketAddr)], kept: &mut Vec<TcpListener>) {
+    log(&config.notice_logs, "notice", "reconfiguring");
+    let new = match load(a) {
+        Ok(new) => new,
+        Err(e) => return log(&config.emerg_logs, "emerg", &e),
+    };
+    http::retire(new.connections);
+    let open = |s: &SocketAddr| listeners.iter().any(|l| l.1 == *s) || kept.iter().any(|k| k.local_addr().ok() == Some(*s));
+    let fresh: Vec<SocketAddr> = new.servers.iter().flat_map(|s| &s.sockets).filter(|s| !s.1 && !crate::unix::is(&s.0)).map(|s| s.0).filter(|s| !open(s)).collect();
+    kept.extend(fresh.into_iter().filter_map(|s| TcpListener::bind(s).ok()));
 }
 
 async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, single: bool, shutting: impl Future<Output = ()>) {

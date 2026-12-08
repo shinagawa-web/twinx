@@ -183,6 +183,7 @@ struct Places {
     waiting: std::collections::VecDeque<std::rc::Rc<Place>>,
     warned: i64,
     logs: Vec<Arc<crate::log::Log>>,
+    retired: bool,
 }
 
 #[derive(Debug, Default)]
@@ -195,7 +196,7 @@ struct Place {
 pub(crate) struct Seat(std::rc::Rc<Place>);
 
 thread_local! {
-    static PLACES: RefCell<Places> = RefCell::new(Places { total: 512, free: usize::MAX, waiting: Default::default(), warned: 0, logs: Vec::new() });
+    static PLACES: RefCell<Places> = RefCell::new(Places { total: 512, free: usize::MAX, waiting: Default::default(), warned: 0, logs: Vec::new(), retired: false });
 }
 
 tokio::task_local! {
@@ -204,6 +205,7 @@ tokio::task_local! {
 
 pub(crate) fn seat() -> Result<Seat, usize> {
     PLACES.with_borrow_mut(|p| {
+        if p.retired { return Err(p.total) }
         if p.free <= p.total / 16 && !p.waiting.is_empty() {
             let now = crate::clock::local();
             if p.warned != now.timestamp() {
@@ -274,6 +276,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| s.set_nonblocking(true).and_then(|()| TcpStream::from_std(s)).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
             let seat = match seat() {
                 Ok(seat) => seat,
+                Err(n) if retired() => { if let Ok(s) = stream.into_std() { let _ = std::io::Write::write(&mut &s, not_enough(n).as_bytes()); } continue }
                 Err(n) => { drop(stream); refused(&config, addr, n); continue }
             };
             crate::shm::count(Stat::Handled);
@@ -360,9 +363,21 @@ fn broken(config: &Config, addr: SocketAddr, (peer, number): (SocketAddr, u64), 
     default_server(config, addr).level.error_log.iter().filter(|l| error >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
+pub fn retire(connections: usize) {
+    PLACES.with_borrow_mut(|p| (p.total, p.retired) = (connections, true))
+}
+
+fn retired() -> bool {
+    PLACES.with_borrow(|p| p.retired)
+}
+
+fn not_enough(n: usize) -> String {
+    format!("{} [alert] {}#0: {n} worker_connections are not enough\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id())
+}
+
 fn refused(config: &Config, addr: SocketAddr, n: usize) {
     let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
-    let line = format!("{} [alert] {}#0: {n} worker_connections are not enough\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+    let line = not_enough(n);
     let alert = crate::conf::LEVELS.iter().position(|l| *l == "alert");
     server.level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
