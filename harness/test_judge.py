@@ -268,6 +268,44 @@ class BuildFailureAndCaps(unittest.TestCase):
         self.assertEqual(judge_py.capped(iter([1, 2, 3]), 2), [1, 2, "… and 1 more"])
 
 
+class AggregateReason(unittest.TestCase):
+    def run_aggregate(self, parts, out):
+        script = (JUDGE.parent / "judge.sh").read_text()
+        body = "".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", script, re.S | re.M).group(0)
+                       for name in ("aggregate", "aggregate_exit", "aggregate_parts", "verdict"))
+        env = dict(os.environ, OUT=str(out), PARTS=str(parts), HARNESS=str(JUDGE.parent),
+                   BRANCH="b", BASE="0" * 40, PR_HEAD="1" * 40)
+        return subprocess.run(["bash", "-c", "set -euo pipefail\n" + body + "aggregate"],
+                              env=env, capture_output=True, text=True)
+
+    def test_missing_shard_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parts, out = Path(tmp) / "parts", Path(tmp) / "out"
+            (parts / "shard-1").mkdir(parents=True)
+            out.mkdir()
+            run = self.run_aggregate(parts, out)
+            self.assertNotEqual(run.returncode, 0)
+            comment = (out / "comment.md").read_text()
+            self.assertIn("aggregate stopped at `docs=$(sed -n 's/^docs_only=//p' \"$PARTS/shard-1/pr-status\")`", comment)
+            self.assertIn("judge: aggregate stopped at `docs=", run.stderr)
+
+    def test_broken_shard_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parts, out = Path(tmp) / "parts", Path(tmp) / "out"
+            (parts / "shard-1").mkdir(parents=True)
+            (parts / "unit").mkdir()
+            out.mkdir()
+            (parts / "shard-1" / "pr-status").write_text("build=success\ntest=skipped\n")
+            (parts / "shard-1" / "results.json").write_text("{")
+            (parts / "unit" / "unit-status").write_text("test=success\njudge_tests=success\n")
+            run = self.run_aggregate(parts, out)
+            self.assertNotEqual(run.returncode, 0)
+            comment = (out / "comment.md").read_text()
+            self.assertTrue(comment.startswith("## judge: fail\n\nThe judge did not finish: aggregate stopped at `python3 -c"))
+            self.assertEqual(len(comment.splitlines()), 3)
+            self.assertRegex(run.stderr, r"judge: aggregate stopped at `python3 -c .*` \(exit 1\)")
+
+
 class BuildErrorsAwk(unittest.TestCase):
     def run_build_errors(self, path):
         script = (JUDGE.parent / "judge.sh").read_text()
