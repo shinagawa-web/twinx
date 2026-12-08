@@ -318,7 +318,6 @@ judged = [
   "ssl_conf_command.t",
   "ssl_crl.t",
   "ssl_curve.t",
-  "ssl_engine_keys.t",
   "ssl_ktls.t",
   "ssl_ocsp.t",
   "ssl_password_file.t",
@@ -504,7 +503,8 @@ root = [
 "proxy_cache_vary.t" = "runs as extra/twinx_upstream_proxy_cache_vary.t with a shorter expires and the sleeps that wait it out (#1241)"
 "proxy_h2_keepalive.t" = "the miss is in the test daemon (DATA+END_STREAM and GOAWAY written apart); nginx has the same window (#983, #865)"
 "ssl_certificate_perl.t" = "no perl module"
-"ssl_provider_keys.t" = "needs TEST_NGINX_UNSAFE, then softhsm2-util and pkcs11-provider (not in the image)"
+"ssl_engine_keys.t" = "needs softhsm2-util and the pkcs11 OpenSSL engine, not in the image (with them nginx passes, #1319); twinx loads no engine: keys"
+"ssl_provider_keys.t" = "needs softhsm2-util and pkcs11-provider, not in the image (with them nginx fails subtests 1 and 2, #1319); twinx loads no store:pkcs11: keys"
 "ssl_sigalgs.t" = "ssl_sigalgs is not in nginx 1.30.6; extra/twinx_ssl_sigalgs.t covers it"
 "stream_geoip.t" = "geoip is only a dynamic module in the image; Test::Nginx does not load it"
 "stream_geoip2.t" = "geoip is only a dynamic module in the image; Test::Nginx does not load it"
