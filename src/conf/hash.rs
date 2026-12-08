@@ -191,12 +191,12 @@ pub(super) fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
         Ok(sizes)
     }
     #[allow(clippy::too_many_arguments)]
-    fn walk<'a>(block: &'a [Directive], sizes: Sizes, server: Option<&[String]>, names: &[String], http: &mut Http<'a>, around: &Headers<'a>, around_cache: (bool, bool), out: &mut Vec<String>) -> Result<(), String> {
+    fn walk<'a>(phase: usize, block: &'a [Directive], sizes: Sizes, server: Option<&[String]>, names: &[String], http: &mut Http<'a>, around: &Headers<'a>, around_cache: (bool, bool), out: &mut Vec<String>) -> Result<(), String> {
         let sizes = sizes_of(block, sizes)?;
         let some = |v: &[&'a str]| v.iter().map(|k| Some(*k)).collect::<Vec<_>>();
         let (types_size, proxy_size) = (sizes.types, sizes.proxy);
-        let types_hash = |keys: &[Option<&str>]| hash_init("types_hash", keys, types_size.0, types_size.1);
-        let proxy_hash = |keys: &[Option<&str>]| hash_init("proxy_headers_hash", keys, proxy_size.0, proxy_size.1);
+        let types_hash = |keys: &[Option<&str>]| if phase == 0 { hash_init("types_hash", keys, types_size.0, types_size.1) } else { Ok(None) };
+        let proxy_hash = |keys: &[Option<&str>]| if phase == 2 { hash_init("proxy_headers_hash", keys, proxy_size.0, proxy_size.1) } else { Ok(None) };
         let mine = types(block);
         if server.is_some() {
             if let Some(t) = http.types.as_ref().filter(|_| !http.built[0]) {
@@ -243,7 +243,7 @@ pub(super) fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
         }
         let names = server.unwrap_or(names);
         let referers: Vec<&Directive> = block.iter().filter(|d| d.name == "valid_referers").collect();
-        if !referers.is_empty() {
+        if phase == 1 && !referers.is_empty() {
             let mut keys = HashKeys::default();
             for a in referers.iter().flat_map(|d| &d.args).filter(|a| !a.starts_with('~') && !["none", "blocked"].contains(&a.as_str())) {
                 if a == "server_names" { names.iter().for_each(|n| keys.add(n, true)); continue }
@@ -252,7 +252,7 @@ pub(super) fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
             if !keys.is_empty() { out.extend(keys.build("referer_hash", sizes.referer.0, sizes.referer.1)?) }
         }
         for d in block.iter().filter(|d| d.name == "location") {
-            walk(d.block.as_deref().unwrap_or_default(), sizes, None, names, http, &headers, (cache, cache_built), out)?;
+            walk(phase, d.block.as_deref().unwrap_or_default(), sizes, None, names, http, &headers, (cache, cache_built), out)?;
         }
         Ok(())
     }
@@ -260,13 +260,15 @@ pub(super) fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
     let sizes = sizes_of(block, Sizes { types: (1024, default), referer: (2048, default), proxy: (512, default) })?;
     let set_given = own(block, "proxy_set_header");
     let headers: Headers = (own(block, "proxy_hide_header").unwrap_or_default(), own(block, "proxy_pass_header").unwrap_or_default(), set_given.clone().unwrap_or_default());
-    let mut http = Http { types: types(block), headers: headers.clone(), set_given: set_given.is_some(), built: [false; 3], cache_built: false };
     let cache = cache_on(block).unwrap_or(false);
     let mut out = Vec::new();
-    for d in block.iter().filter(|d| d.name == "server") {
-        let names = block_server_names(d);
-        let around = http.headers.clone();
-        walk(d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
+    for phase in 0..3 {
+        let mut http = Http { types: types(block), headers: headers.clone(), set_given: set_given.is_some(), built: [false; 3], cache_built: false };
+        for d in block.iter().filter(|d| d.name == "server") {
+            let names = block_server_names(d);
+            let around = http.headers.clone();
+            walk(phase, d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
+        }
     }
     Ok(out)
 }
