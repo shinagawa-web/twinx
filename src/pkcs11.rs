@@ -506,6 +506,281 @@ impl rustls::sign::Signer for Pkcs11Signer {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineId {
+    pub uri: bool,
+    pub token: TokenMatch,
+    pub slot: Option<i32>,
+    pub id: Vec<u8>,
+    pub label: Option<Vec<u8>>,
+    pub pin: Option<Vec<u8>>,
+}
+
+pub const ENGINE_SYNTAX: &str = "invalid syntax";
+pub const ENGINE_BY_ID: &str = "ENGINE_by_id() failed";
+pub const ENGINE_LOAD: &str = "ENGINE_load_private_key() failed";
+
+pub fn engine_split(key: &str) -> Result<(&str, &str), &'static str> {
+    let rest = key.strip_prefix("engine:").unwrap_or(key);
+    let (name, id) = rest.split_once(':').ok_or(ENGINE_SYNTAX)?;
+    if name != "pkcs11" {
+        return Err(ENGINE_BY_ID);
+    }
+    Ok((name, id))
+}
+
+fn hex_to_bin(s: &[u8], cap: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let mut byte: u8 = 0;
+        let mut nybbles = 2;
+        while nybbles > 0 && i < s.len() && s[i] != b':' {
+            nybbles -= 1;
+            let v = (s[i] as char).to_digit(16)?;
+            byte = (byte << 4) | v as u8;
+            i += 1;
+        }
+        if i < s.len() && s[i] == b':' {
+            i += 1;
+        }
+        if out.len() == cap {
+            return None;
+        }
+        out.push(byte);
+    }
+    Some(out)
+}
+
+const HEXDIGITS: &[u8] = b"0123456789ABCDEFabcdef";
+
+fn all_hex(s: &[u8]) -> bool {
+    s.iter().all(|c| HEXDIGITS.contains(c))
+}
+
+fn leading_digits(s: &[u8]) -> usize {
+    s.iter().take_while(|c| c.is_ascii_digit()).count()
+}
+
+fn slot_number(s: &[u8]) -> Option<i32> {
+    let n = leading_digits(s);
+    std::str::from_utf8(&s[..n]).ok()?.parse().ok()
+}
+
+pub fn parse_slot_id(s: &str) -> Option<EngineId> {
+    let b = s.as_bytes();
+    if all_hex(b) {
+        return Some(EngineId { id: hex_to_bin(b, b.len() + 1)?, ..EngineId::default() });
+    }
+    if let Some(n) = slot_number(b) {
+        let i = leading_digits(b);
+        if b[i] != b':' || !all_hex(&b[i + 1..]) {
+            return None;
+        }
+        return Some(EngineId { slot: Some(n), id: hex_to_bin(&b[i + 1..], b.len() + 1)?, ..EngineId::default() });
+    }
+    if let Some(hex) = s.strip_prefix("id_") {
+        if !all_hex(hex.as_bytes()) {
+            return None;
+        }
+        return Some(EngineId { id: hex_to_bin(hex.as_bytes(), b.len() + 1)?, ..EngineId::default() });
+    }
+    if let Some(label) = s.strip_prefix("label_") {
+        return Some(EngineId { label: Some(label.as_bytes().to_vec()), ..EngineId::default() });
+    }
+    let rest = s.strip_prefix("slot_")?.as_bytes();
+    let n = slot_number(rest)?;
+    let i = leading_digits(rest);
+    if i == rest.len() {
+        return Some(EngineId { slot: Some(n), ..EngineId::default() });
+    }
+    if rest[i] != b'-' {
+        return None;
+    }
+    let tail = std::str::from_utf8(&rest[i + 1..]).ok()?;
+    if let Some(hex) = tail.strip_prefix("id_") {
+        if !all_hex(hex.as_bytes()) {
+            return None;
+        }
+        return Some(EngineId { slot: Some(n), id: hex_to_bin(hex.as_bytes(), b.len() + 1)?, ..EngineId::default() });
+    }
+    let label = tail.strip_prefix("label_")?;
+    Some(EngineId { slot: Some(n), label: Some(label.as_bytes().to_vec()), ..EngineId::default() })
+}
+
+fn uri_attr(a: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] == b'%' {
+            if a.len() - i < 3 {
+                return None;
+            }
+            out.extend(hex_to_bin(&a[i + 1..i + 3], 1)?);
+            i += 3;
+        } else {
+            out.push(a[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn uri_bytes(a: &[u8]) -> Option<Vec<u8>> {
+    let mut v = uri_attr(a)?;
+    v.truncate(v.iter().position(|c| *c == 0).unwrap_or(v.len()));
+    Some(v)
+}
+
+fn uri_text(a: &[u8]) -> Option<String> {
+    Some(String::from_utf8_lossy(&uri_bytes(a)?).into_owned())
+}
+
+fn pin_source(a: &[u8]) -> Option<Vec<u8>> {
+    let v = uri_text(a)?;
+    if v.starts_with('|') {
+        return None;
+    }
+    let path = if v.len() >= 5 && v.as_bytes()[..5].eq_ignore_ascii_case(b"file:") { &v[5..] } else { &v[..] };
+    let data = std::fs::read(path).ok()?;
+    let end = data.iter().position(|c| *c == b'\n').map_or(data.len(), |n| n + 1);
+    Some(data[..end].to_vec())
+}
+
+pub fn parse_engine_uri(s: &str) -> Option<EngineId> {
+    let b = s.as_bytes();
+    let mut e = EngineId { uri: true, ..EngineId::default() };
+    let mut end = 6;
+    while end + 1 < b.len() {
+        let p = end + 1;
+        end = b[p..].iter().position(|c| matches!(c, b';' | b'?' | b'&')).map_or(b.len(), |n| p + n);
+        let attr = &b[p..end];
+        let value = |name: &'static [u8]| attr.strip_prefix(name);
+        if let Some(v) = value(b"model=".as_slice()) {
+            e.token.model = Some(uri_text(v)?);
+        } else if let Some(v) = value(b"manufacturer=".as_slice()) {
+            e.token.manufacturer = Some(uri_text(v)?);
+        } else if let Some(v) = value(b"token=".as_slice()) {
+            e.token.label = Some(uri_text(v)?);
+        } else if let Some(v) = value(b"serial=".as_slice()) {
+            e.token.serial = Some(uri_text(v)?);
+        } else if let Some(v) = value(b"object=".as_slice()) {
+            e.label = Some(uri_bytes(v)?);
+        } else if let Some(v) = value(b"id=".as_slice()) {
+            e.id = uri_attr(v)?;
+        } else if let Some(v) = value(b"pin-value=".as_slice()) {
+            if e.pin.is_some() {
+                return None;
+            }
+            e.pin = Some(uri_attr(v)?);
+        } else if let Some(v) = value(b"pin-source=".as_slice()) {
+            if e.pin.is_some() {
+                return None;
+            }
+            e.pin = Some(pin_source(v)?);
+        } else if let Some(v) = value(b"type=".as_slice()).or_else(|| value(b"object-type=".as_slice())) {
+            if !matches!(v, b"cert" | b"public" | b"private") {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(e)
+}
+
+pub fn parse_engine_id(s: &str) -> Option<EngineId> {
+    if s.is_empty() {
+        return Some(EngineId::default());
+    }
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"pkcs11:") {
+        return parse_engine_uri(s);
+    }
+    parse_slot_id(s)
+}
+
+pub fn engine_slots(tokens: &[TokenDesc], e: &EngineId) -> Vec<usize> {
+    let matched: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| e.slot.is_some_and(|n| n == t.slot as i32) || (e.uri && e.token.token_fields_match(t)))
+        .map(|(i, _)| i)
+        .collect();
+    if !matched.is_empty() || e.uri || e.slot.is_some() {
+        return matched;
+    }
+    find_token(tokens).into_iter().collect()
+}
+
+pub fn engine_login_slots(tokens: &[TokenDesc], matched: &[usize]) -> (Vec<usize>, bool) {
+    if matched.len() == 1 {
+        return (matched.to_vec(), true);
+    }
+    let init: Vec<usize> = matched.iter().copied().filter(|&i| tokens[i].initialized).collect();
+    if init.len() == 1 {
+        return (init, true);
+    }
+    (matched.iter().copied().filter(|&i| !tokens[i].initialized).collect(), false)
+}
+
+impl Token {
+    fn find_engine_key(&mut self, id: &[u8], label: Option<&[u8]>) -> Option<PrivateKey> {
+        let session = self.session().ok()?;
+        let handles = session.find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)]).ok()?;
+        let want_id = (!id.is_empty()).then_some(id);
+        let any = want_id.is_some() || label.is_some();
+        let mut picked = None;
+        for handle in handles {
+            let (obj_id, obj_label) = id_label(session, handle);
+            if any && !object_matches(want_id, label, &obj_id, &obj_label) {
+                continue;
+            }
+            picked = Some((handle, obj_id, obj_label));
+            if !any {
+                break;
+            }
+        }
+        let (handle, id, label) = picked?;
+        let public = public_parts(session, handle, &id, &label).ok()?;
+        Some(PrivateKey { handle, id, label, public })
+    }
+}
+
+fn engine_try(ctx: &Pkcs11, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &EngineId, pin: Option<&str>, login: bool) -> Option<Arc<dyn rustls::sign::SigningKey>> {
+    for &i in slots {
+        let (slot, desc) = &tokens[i];
+        let mut token = Token {
+            ctx: ctx.clone(),
+            slot: *slot,
+            login_required: login && desc.login_required,
+            pin: pin.map(|p| AuthPin::from(p.to_string())),
+            pid: 0,
+            session: None,
+        };
+        let Some(key) = token.find_engine_key(&e.id, e.label.as_deref()) else { continue };
+        let Ok(key) = Pkcs11Key::new(Arc::new(Mutex::new(token)), &key) else { continue };
+        return Some(Arc::new(key));
+    }
+    None
+}
+
+pub fn engine_key(key: &str) -> Result<Arc<dyn rustls::sign::SigningKey>, &'static str> {
+    let (_, id) = engine_split(key)?;
+    let e = parse_engine_id(id).ok_or(ENGINE_LOAD)?;
+    let conf = crate::openssl_conf::load().engine.unwrap_or_default();
+    let module = conf.module(std::env::var("PKCS11_MODULE_PATH").ok());
+    let pin = e.pin.as_ref().filter(|p| p.first().is_some_and(|c| *c != 0)).map(|p| String::from_utf8_lossy(p).into_owned()).or(conf.pin.clone());
+    let ctx = open_module(Path::new(&module)).map_err(|_| ENGINE_LOAD)?;
+    let tokens = list_tokens(&ctx).map_err(|_| ENGINE_LOAD)?;
+    let descs: Vec<TokenDesc> = tokens.iter().map(|(_, d)| d.clone()).collect();
+    let matched = engine_slots(&descs, &e);
+    if let Some(key) = engine_try(&ctx, &tokens, &matched, &e, None, false) {
+        return Ok(key);
+    }
+    let (slots, login) = engine_login_slots(&descs, &matched);
+    engine_try(&ctx, &tokens, &slots, &e, pin.as_deref(), login).ok_or(ENGINE_LOAD)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UriClass {
     Data,
@@ -592,7 +867,7 @@ pub fn pin_file(path: &Path) -> Option<String> {
 
 const MAX_PIN: usize = 256;
 
-fn pin_source(value: &[u8], env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+fn store_pin_source(value: &[u8], env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let source = String::from_utf8(decode(value)?).ok()?;
     if let Some(path) = source.strip_prefix("file:") {
         pin_file(Path::new(path))
@@ -637,7 +912,7 @@ pub fn parse_uri(uri: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<Uri>
             "id" => u.id = Some(decode(value)?),
             "object" => u.object = Some(utf8(value)?.into_bytes()),
             "pin-value" => u.pin = Some(utf8(value)?),
-            "pin-source" => u.pin = Some(pin_source(value, env)?),
+            "pin-source" => u.pin = Some(store_pin_source(value, env)?),
             _ => u.class = Some(class(value)?),
         }
     }
@@ -871,6 +1146,110 @@ mod tests {
         assert_eq!(mechanism.mechanism_type(), MechanismType::ECDSA);
         assert_eq!(input.len(), 48);
         assert!(sign_input(S::ED25519, b"m").is_none());
+    }
+
+    #[test]
+    fn engine_names() {
+        assert_eq!(engine_split("engine:pkcs11:01"), Ok(("pkcs11", "01")));
+        assert_eq!(engine_split("engine:pkcs11:"), Ok(("pkcs11", "")));
+        assert_eq!(engine_split("engine:pkcs11:pkcs11:token=t;object=k"), Ok(("pkcs11", "pkcs11:token=t;object=k")));
+        assert_eq!(engine_split("engine:pkcs11"), Err(ENGINE_SYNTAX));
+        assert_eq!(engine_split("engine:"), Err(ENGINE_SYNTAX));
+        assert_eq!(engine_split("engine:dynamic:01"), Err(ENGINE_BY_ID));
+        assert_eq!(engine_split("engine::01"), Err(ENGINE_BY_ID));
+        assert_eq!(engine_key("engine:pkcs11").err(), Some(ENGINE_SYNTAX));
+        assert_eq!(engine_key("engine:nosuch:01").err(), Some(ENGINE_BY_ID));
+        assert_eq!(engine_key("engine:pkcs11:slot_x").err(), Some(ENGINE_LOAD));
+    }
+
+    #[test]
+    fn engine_error_texts() {
+        assert_eq!(ENGINE_SYNTAX, "invalid syntax");
+        assert_eq!(ENGINE_BY_ID, "ENGINE_by_id() failed");
+        assert_eq!(ENGINE_LOAD, "ENGINE_load_private_key() failed");
+    }
+
+    fn eid(slot: Option<i32>, id: &[u8], label: Option<&str>) -> Option<EngineId> {
+        Some(EngineId { slot, id: id.to_vec(), label: label.map(|l| l.as_bytes().to_vec()), ..EngineId::default() })
+    }
+
+    #[test]
+    fn engine_legacy_ids() {
+        assert_eq!(parse_engine_id(""), eid(None, b"", None));
+        assert_eq!(parse_engine_id("0102aB"), eid(None, &[1, 2, 0xab], None));
+        assert_eq!(parse_engine_id("abc"), eid(None, &[0xab, 0x0c], None));
+        assert_eq!(parse_engine_id("3:0a0b"), eid(Some(3), &[0x0a, 0x0b], None));
+        assert_eq!(parse_engine_id("3:"), eid(Some(3), b"", None));
+        assert_eq!(parse_engine_id("01:02"), eid(Some(1), &[2], None));
+        assert_eq!(parse_engine_id("3:xy"), None);
+        assert_eq!(parse_engine_id("3x:01"), None);
+        assert_eq!(parse_engine_id("id_0a0b"), eid(None, &[0x0a, 0x0b], None));
+        assert_eq!(parse_engine_id("id_0g"), None);
+        assert_eq!(parse_engine_id("label_my key"), eid(None, b"", Some("my key")));
+        assert_eq!(parse_engine_id("label_"), eid(None, b"", Some("")));
+        assert_eq!(parse_engine_id("slot_7"), eid(Some(7), b"", None));
+        assert_eq!(parse_engine_id("slot_7-id_ff"), eid(Some(7), &[0xff], None));
+        assert_eq!(parse_engine_id("slot_7-label_k"), eid(Some(7), b"", Some("k")));
+        assert_eq!(parse_engine_id("slot_7-name_k"), None);
+        assert_eq!(parse_engine_id("slot_7_id_ff"), None);
+        assert_eq!(parse_engine_id("slot_x"), None);
+        assert_eq!(parse_engine_id("slot_-1"), None);
+        assert_eq!(parse_engine_id("-1:01"), None);
+        assert_eq!(parse_engine_id("key"), None);
+    }
+
+    #[test]
+    fn engine_uris() {
+        let e = parse_engine_id("pkcs11:token=My%20Token;manufacturer=m;model=x;serial=s;object=k;id=%01%02;type=private").unwrap();
+        assert!(e.uri);
+        assert_eq!(e.token.label.as_deref(), Some("My Token"));
+        assert_eq!(e.token.manufacturer.as_deref(), Some("m"));
+        assert_eq!(e.token.model.as_deref(), Some("x"));
+        assert_eq!(e.token.serial.as_deref(), Some("s"));
+        assert_eq!(e.label.as_deref(), Some(b"k".as_slice()));
+        assert_eq!(e.id, vec![1, 2]);
+        assert_eq!(e.slot, None);
+        let e = parse_engine_id("PKCS11:object=k?pin-value=1234").unwrap();
+        assert_eq!(e.pin.as_deref(), Some(b"1234".as_slice()));
+        assert_eq!(parse_engine_id("pkcs11:").map(|e| e.uri), Some(true));
+        assert_eq!(parse_engine_id("pkcs11:id=01;").map(|e| e.id), Some(b"01".to_vec()));
+        assert_eq!(parse_engine_id("pkcs11:object-type=cert").map(|e| e.uri), Some(true));
+        assert_eq!(parse_engine_id("pkcs11:type=secret-key"), None);
+        assert_eq!(parse_engine_id("pkcs11:slot-id=1"), None);
+        assert_eq!(parse_engine_id("pkcs11:;id=01"), None);
+        assert_eq!(parse_engine_id("pkcs11:id=%0"), None);
+        assert_eq!(parse_engine_id("pkcs11:id=%zz"), None);
+        assert_eq!(parse_engine_id("pkcs11:pin-value=1;pin-value=2"), None);
+        assert_eq!(parse_engine_id("pkcs11:pin-source=|cmd"), None);
+    }
+
+    #[test]
+    fn engine_uri_pin_source() {
+        let dir = std::env::temp_dir().join(format!("twinx-engine-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pin");
+        std::fs::write(&file, "5678\nrest\n").unwrap();
+        let e = parse_engine_id(&format!("pkcs11:object=k;pin-source=file:{}", file.display())).unwrap();
+        assert_eq!(e.pin.as_deref(), Some(b"5678\n".as_slice()));
+        let e = parse_engine_id(&format!("pkcs11:pin-source={}", file.display())).unwrap();
+        assert_eq!(e.pin.as_deref(), Some(b"5678\n".as_slice()));
+        assert_eq!(parse_engine_id(&format!("pkcs11:pin-source={}", dir.join("none").display())), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn engine_slot_search() {
+        let tokens = vec![tok(5, "a", true, true, true), tok(9, "b", true, true, true), tok(11, "c", false, false, false)];
+        assert_eq!(engine_slots(&tokens, &parse_engine_id("slot_9").unwrap()), vec![1]);
+        assert_eq!(engine_slots(&tokens, &parse_engine_id("4:01").unwrap()), Vec::<usize>::new());
+        assert_eq!(engine_slots(&tokens, &parse_engine_id("01").unwrap()), vec![0]);
+        assert_eq!(engine_slots(&tokens, &parse_engine_id("label_k").unwrap()), vec![0]);
+        assert_eq!(engine_slots(&tokens, &parse_engine_id("pkcs11:token=b").unwrap()), vec![1]);
+        assert_eq!(engine_slots(&tokens, &parse_engine_id("pkcs11:token=z").unwrap()), Vec::<usize>::new());
+        assert_eq!(engine_slots(&tokens, &parse_engine_id("pkcs11:object=k").unwrap()), vec![0, 1, 2]);
+        assert_eq!(engine_login_slots(&tokens, &[1]), (vec![1], true));
+        assert_eq!(engine_login_slots(&tokens, &[1, 2]), (vec![1], true));
+        assert_eq!(engine_login_slots(&tokens, &[0, 1, 2]), (vec![2], false));
     }
 
     #[test]
