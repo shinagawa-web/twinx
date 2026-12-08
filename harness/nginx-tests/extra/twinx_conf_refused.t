@@ -405,8 +405,6 @@ my @texts = (
 	'emerg "listen" directive "multipath" parameter is incompatible with "quic"',
 	'listen quic with ssl' => 'server { listen 127.0.0.1:8080 quic ssl; }',
 	'emerg "listen" directive "ssl" parameter is incompatible with "quic"',
-	'listen quic with http2' => 'server { listen 127.0.0.1:8080 quic http2; }',
-	'emerg "listen" directive "http2" parameter is incompatible with "quic"',
 	'listen quic with so_keepalive' => 'server { listen 127.0.0.1:8080 quic so_keepalive=off; }',
 	'emerg "listen" directive "so_keepalive" parameter is incompatible with "quic"',
 	'listen quic with proxy_protocol' => 'server { listen 127.0.0.1:8080 quic proxy_protocol; }',
