@@ -44,3 +44,9 @@ incremental = true
 
 [profile.ci.package.twinx]
 opt-level = 1
+
+[profile.unit]
+inherits = "ci"
+
+[profile.unit.package.twinx]
+opt-level = 0

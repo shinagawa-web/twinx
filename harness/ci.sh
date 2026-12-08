@@ -6,6 +6,7 @@ HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
 CI_TESTS_IMAGE=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
 TWINX_PROFILE=ci
+TWINX_UNIT_PROFILE=unit
 TWINX_UNIT_THREADS=8
 OUT="$CI_DIR/out"
 mkdir -p "$OUT" "$CI_DIR/cargo"
@@ -56,8 +57,12 @@ ci_tests() {
     -v "$tree:$tree:ro" -w "$tree" "$CI_TESTS_IMAGE" python3 "$tests"
 }
 
+compile_unit_tests() {
+  cargo_in "$1" none test --profile "$TWINX_UNIT_PROFILE" --offline --no-run
+}
+
 unit_tests() {
-  cargo_in "$1" none test --profile "$TWINX_PROFILE" --offline \
+  cargo_in "$1" none test --profile "$TWINX_UNIT_PROFILE" --offline \
     -- --test-threads="$TWINX_UNIT_THREADS"
 }
 
@@ -133,9 +138,11 @@ deps() {
   docker pull -q "$IMAGE" >/dev/null
   rm -rf "$tree" "$DEPS_OUT" && mkdir -p "$tree" "$DEPS_OUT/cargo"
   git archive HEAD | tar -x -C "$tree"
-  build "$tree" "$CI_DIR/main-twinx"
   if [ -n "${DEPS_TESTS:-}" ]; then
-    cargo_in "$tree" none test --profile "$TWINX_PROFILE" --offline --no-run
+    fetch "$tree"
+    compile_unit_tests "$tree"
+  else
+    build "$tree" "$CI_DIR/main-twinx"
   fi
   mv "$tree/target" "$DEPS_OUT/target"
   mv "$CI_DIR/cargo/registry" "$DEPS_OUT/cargo/"
@@ -236,15 +243,17 @@ unit() {
     printf 'test=skipped\nci_tests=skipped\n' > "$OUT/unit-status"
     return
   fi
-  local tree="$CI_DIR/pr" test=failure ci_tests=failure
+  local tree="$CI_DIR/pr" test=skipped ci_tests=failure
   copy_tree "$tree"
-  ci_tests "$tree" > "$CI_DIR/ci-tests.log" 2>&1 &
-  local ci_tests_pid=$!
+  docker pull -q "$CI_TESTS_IMAGE" >/dev/null 2>&1 &
   docker pull -q "$IMAGE" >/dev/null
   if [ -f "$tree/Cargo.toml" ]; then
-    fetch "$tree" && unit_tests "$tree" && test=success || test=failure
-  else
-    test=skipped
+    fetch "$tree" && compile_unit_tests "$tree" || test=failure
+  fi
+  ci_tests "$tree" > "$CI_DIR/ci-tests.log" 2>&1 &
+  local ci_tests_pid=$!
+  if [ -f "$tree/Cargo.toml" ] && [ "$test" != failure ]; then
+    unit_tests "$tree" && test=success || test=failure
   fi
   wait "$ci_tests_pid" && ci_tests=success || ci_tests=failure
   cat "$CI_DIR/ci-tests.log"
