@@ -97,6 +97,11 @@ pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
         "ssl_dhparam",
         "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3 suites alone.",
     ),
+    (
+        "differs",
+        "ssl_ciphers",
+        "in http, stream and mail, rustls offers for TLS 1.2 only ECDHE suites with AES-GCM or ChaCha20-Poly1305, over the X25519, P-256 and P-384 groups; RSA key exchange, CBC, CCM, ARIA, CAMELLIA and DHE suites and the X448 and P-521 groups are not available, so twinx offers only the suites of the list it has. A TLS 1.2 client that offers only the others, such as IE 11 on Windows 7 or 8.1 with an RSA certificate or Safari 6 to 8, connects to nginx but not to twinx (`harness/nginx-tests/extra/twinx_ssl_legacy_clients.t`). A list left with none of the suites rustls has gives the TLS 1.3 suites alone with TLS 1.3 on, and is refused as not implemented with TLS 1.3 off.",
+    ),
 ];
 
 macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*

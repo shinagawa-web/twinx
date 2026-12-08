@@ -12,7 +12,7 @@ fn notes_name_a_directive_of_their_area() {
     ];
     for &(table, notes) in areas {
         for &(kind, option, reason) in notes {
-            assert!(kind == "no-op" || kind == "validated", "{kind}");
+            assert!(kind == "no-op" || kind == "validated" || kind == "differs", "{kind}");
             let name = option.split('`').next().unwrap().split(' ').next().unwrap();
             assert!(table.iter().any(|d| d.0 == name), "{option}");
             assert!(!reason.is_empty(), "{option}");
