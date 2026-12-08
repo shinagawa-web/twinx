@@ -6,6 +6,7 @@ fn notes_name_a_directive_of_their_area() {
         (MOD_DIRECTIVES, MOD_NOTES),
         (crate::conf::http::HTTP_DIRECTIVES, crate::conf::http::HTTP_NOTES),
         (crate::conf::http2::HTTP2_DIRECTIVES, crate::conf::http2::HTTP2_NOTES),
+        (crate::conf::gzip::GZIP_DIRECTIVES, crate::conf::gzip::GZIP_NOTES),
         (crate::conf::ssl::SSL_DIRECTIVES, crate::conf::ssl::SSL_NOTES),
     ];
     for &(table, notes) in areas {

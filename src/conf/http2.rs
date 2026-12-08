@@ -25,6 +25,16 @@ pub(super) const HTTP2_NOTES: &[(&str, &str, &str)] = &[
         "http2_max_field_size` / `http2_max_header_size` / `http2_max_requests",
         "obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the answers are the same.",
     ),
+    (
+        "validated",
+        "http2_recv_buffer_size",
+        "only sizes the buffer each nginx worker reads HTTP/2 frames into; a smaller one only makes nginx read in more steps, and the answers are the same. twinx checks the size as nginx does: more than 16 bytes, in the http block only.",
+    ),
+    (
+        "validated",
+        "http2_streams_index_size",
+        "only sizes the hash nginx finds a connection's streams in; every stream is found whatever the size, and the answers are the same. twinx checks the value as nginx does: a power of two.",
+    ),
 ];
 
 macro_rules! http2_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*

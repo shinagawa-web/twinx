@@ -19,6 +19,15 @@ pub(super) const GZIP_DIRECTIVES: &[Spec] = &[
     ("gzip_disable", HSL, 1, usize::MAX, false),
 ];
 
+#[allow(dead_code)]
+pub(super) const GZIP_NOTES: &[(&str, &str, &str)] = &[
+    (
+        "validated",
+        "gunzip_buffers",
+        "only sets how many buffers of which size nginx inflates a gzipped response into; with fewer nginx only waits for them to be sent before it inflates more, and the body is the same. twinx checks the number and size as nginx does.",
+    ),
+];
+
 macro_rules! gzip_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub gzip_static: Option<bool>,
     pub gzip: bool,
