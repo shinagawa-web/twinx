@@ -68,7 +68,6 @@ pub fn tick_now() -> Duration {
     TICK.get().map_or_else(now, |t| Duration::from_millis(t.wall_ms))
 }
 
-#[allow(dead_code)]
 pub fn tick_msec() -> u64 {
     TICK.get().map_or_else(msec, |t| t.mono_ms)
 }
