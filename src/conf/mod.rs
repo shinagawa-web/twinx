@@ -2220,8 +2220,7 @@ impl Builder<'_> {
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
         if !crate::config::analyzing() {
-            let buffer = l.ssl_buffer_size.as_ref().map(|b| b.0);
-            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options).map(|t| t.with_buffer(buffer))).transpose()?;
+            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options)).transpose()?;
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
