@@ -22,7 +22,7 @@ use backends::fastcgi_traps;
 mod cache;
 use cache::cache_path;
 mod listen;
-use listen::{listen, listen_addr, listen_name, listen_ports, so_keepalive};
+use listen::{listen, listen_addr, listen_name, listen_ports, listening, so_keepalive};
 #[macro_use]
 mod log;
 use log::{log_buffer, log_cache, log_escape, log_level, log_parameters, syslog};
@@ -620,6 +620,15 @@ pub struct SockOpts {
     pub multipath: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Listening {
+    pub backlog: Option<i32>,
+    pub buffers: [Option<usize>; 2],
+    pub ipv6only_off: bool,
+    pub reuseport: bool,
+    pub opts: SockOpts,
+}
+
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
 const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "accept_filter", "ipv6only", "so_keepalive"];
 
@@ -1160,14 +1169,13 @@ impl Builder<'_> {
             let mut listen = Vec::new();
             let mut guessed = None;
             let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
+            let mut sockets = Vec::new();
             for e in inner.iter().filter(|e| e.name == "listen") {
-                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "ssl", "proxy_protocol"].contains(&p.as_str())) {
-                    let known = ["ipv6only=on", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "multipath"].iter().any(|k| p.starts_with(k));
-                    return Err(if known { format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx in {}", e.at) } else { format!("invalid parameter \"{p}\" in {}", e.at) });
-                }
                 let addr = listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
+                let params = listening(&e.args[1..], &e.at, &["bind", "ssl", "proxy_protocol", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "multipath", "so_keepalive="])?;
                 if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
                 seen.push(addr);
+                if params != Listening::default() { sockets.push((addr, params)) }
                 listen.push(addr);
                 if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
                 if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
@@ -1180,6 +1188,7 @@ impl Builder<'_> {
             let caps = l.capabilities[i].clone().unwrap_or_else(|| protocol.default_capabilities());
             let name = l.server_name.clone().unwrap_or_else(|| crate::vars::hostname().to_lowercase());
             let mut server = crate::mail::Server::new(listen, protocol, name, &caps, l.auth[i].unwrap_or_else(|| protocol.default_auth()));
+            server.sockets = sockets;
             server.timeout = l.timeout;
             server.proxy_timeout = l.proxy_timeout;
             server.pass_error_message = l.pass_error_message;
@@ -1400,7 +1409,7 @@ impl Builder<'_> {
             for e in inner.iter().filter(|e| e.name == "listen") {
                 let udp = e.args[1..].iter().any(|p| p == "udp");
                 if let Some(p) = e.args[1..].iter().find(|p| udp && ["ssl", "proxy_protocol"].contains(&p.as_str())) { return Err(format!("\"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
-                if let Some(p) = e.args[1..].iter().find(|p| !["bind", "proxy_protocol", "ssl", "default_server", "udp"].contains(&p.as_str()) || (udp && e.args[0].starts_with("unix:"))) {
+                if let Some(p) = e.args[1..].iter().find(|p| udp && (!["bind", "proxy_protocol", "ssl", "default_server", "udp"].contains(&p.as_str()) || e.args[0].starts_with("unix:"))) {
                     let known = ["ssl", "udp", "proxy_protocol", "reuseport", "fastopen", "multipath", "deferred", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "setfib=", "accept_filter="].iter().any(|k| p.starts_with(k));
                     if !known { return Err(format!("invalid parameter \"{p}\" in {}", e.at)) }
                     stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
@@ -1410,6 +1419,11 @@ impl Builder<'_> {
                     Some(path) => crate::unix::addr(Path::new(path)),
                     None => listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
                 };
+                if !udp {
+                    let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
+                    for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
+                    if params != crate::conf::Listening::default() { server.sockets.push((addr, params)) }
+                }
                 if seen.contains(&(addr, udp)) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
                 seen.push((addr, udp));
                 if udp { server.udp_listen.push(addr) } else { server.listen.push(addr) }
