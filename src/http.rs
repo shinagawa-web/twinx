@@ -7788,7 +7788,7 @@ pub(crate) mod tests {
         let (addr, _count) = plays(&pieces, false);
         let run = |directives: &str| block_on(async {
             let served = served_by(&passing(addr, directives)).await;
-            while std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis() > 600 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            while !(50..=600).contains(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis()) { tokio::time::sleep(Duration::from_millis(1)).await; }
             arrivals_on(served, HTTP11).await
         });
         let got = run("limit_rate 2000;");
