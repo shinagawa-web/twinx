@@ -561,10 +561,11 @@ fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], se
         let accepting = http::accept(config.clone(), listeners, worker).unwrap_or_else(|e| fail(&e, None));
         let signals = signal_fd(set).unwrap_or_else(|e| fail(&format!("signalfd() failed ({e})"), None));
         let mut sig = SIGHUP;
+        let mut kept = Vec::new();
         while sig == SIGHUP || sig == SIGUSR1 {
             sig = heard(config, &signals, single.is_some()).await;
             if sig == SIGUSR1 { reopen(config, None) }
-            if let (SIGHUP, Some(a)) = (sig, single) { reconfigure(a, config) }
+            if let (SIGHUP, Some(a)) = (sig, single) { reconfigure(a, config, listeners, &mut kept) }
         }
         if sig == SIGQUIT {
             log(&config.notice_logs, "notice", "gracefully shutting down");
@@ -574,9 +575,16 @@ fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], se
     crate::log::flush_all();
 }
 
-fn reconfigure(a: &Args, config: &conf::Config) {
+fn reconfigure(a: &Args, config: &conf::Config, listeners: &[(TcpListener, SocketAddr)], kept: &mut Vec<TcpListener>) {
     log(&config.notice_logs, "notice", "reconfiguring");
-    if let Err(e) = load(a) { log(&config.emerg_logs, "emerg", &e) }
+    let new = match load(a) {
+        Ok(new) => new,
+        Err(e) => return log(&config.emerg_logs, "emerg", &e),
+    };
+    http::retire(new.connections);
+    let open = |s: &SocketAddr| listeners.iter().any(|l| l.1 == *s) || kept.iter().any(|k| k.local_addr().ok() == Some(*s));
+    let fresh: Vec<SocketAddr> = new.servers.iter().flat_map(|s| &s.sockets).filter(|s| !s.1 && !crate::unix::is(&s.0)).map(|s| s.0).filter(|s| !open(s)).collect();
+    kept.extend(fresh.into_iter().filter_map(|s| TcpListener::bind(s).ok()));
 }
 
 async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, single: bool, shutting: impl Future<Output = ()>) {
