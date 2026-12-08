@@ -459,6 +459,7 @@ pub struct Server {
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
     pub maps: Arc<Maps>,
     pub logs: Vec<Arc<AccessLog>>,
+    pub log_cache: Option<Arc<crate::log::Cache>>,
     pub download_rate: Vec<Piece>,
     pub upload_rate: Vec<Piece>,
     pub conn_limits: Vec<crate::limit::ConnLimit<Vec<Piece>>>,
@@ -530,7 +531,7 @@ pub struct Server {
 
 impl Default for Server {
     fn default() -> Server {
-        Server { listen: Vec::new(), udp_listen: Vec::new(), requests: 0, responses: None, proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, buffer: BUFFER, nodelay: true, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_protocols: [true, true], proxy_ssl_ciphers: None, socket_keepalive: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), sets: Vec::new() }
+        Server { listen: Vec::new(), udp_listen: Vec::new(), requests: 0, responses: None, proxy_protocol_listen: Vec::new(), pass: None, group: None, error_log: Vec::new(), ret: None, real_ip_from: Vec::new(), proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), access: Vec::new(), maps: Arc::default(), logs: Vec::new(), log_cache: None, download_rate: Vec::new(), upload_rate: Vec::new(), conn_limits: Vec::new(), conn_dry_run: false, conn_log_level: ERROR, names: Vec::new(), ssl_listen: Vec::new(), defaults: Vec::new(), certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), cert_vars: None, tls: None, preread: false, reject_handshake: false, stapling: Default::default(), preread_buffer: 16384, preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), pass_to: None, bind: None, pass_var: None, groups: Arc::default(), half_close: false, buffer: BUFFER, nodelay: true, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, proxy_ssl: None, proxy_ssl_reuse: true, proxy_ssl_files: (None, None, None), proxy_ssl_vars: None, proxy_ssl_cache: None, proxy_ssl_commands: Vec::new(), proxy_ssl_server_name: false, proxy_ssl_protocols: [true, true], proxy_ssl_ciphers: None, socket_keepalive: false, proxy_ssl_name: None, pass_name: None, proxy_ssl_verify: (false, None, None, 1), resolver: None, resolver_timeout: Duration::from_secs(30), name_regexes: Vec::new(), server_name: String::new(), sessions: crate::tls::Sessions::default(), compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), sets: Vec::new() }
     }
 }
 
@@ -756,7 +757,7 @@ impl Session<'_> {
         out
     }
 
-    fn log(&self, logs: &[Arc<AccessLog>]) {
+    fn log(&self, logs: &[Arc<AccessLog>], cache: Option<&crate::log::Cache>) {
         let now = crate::vars::Now::default();
         for log in logs {
             let skip = log.condition.as_ref().map(|c| self.eval(c, &now)).is_some_and(|c| c.is_empty() || c == b"0");
@@ -769,7 +770,10 @@ impl Session<'_> {
                 (Target::File(file), None) => drop(file.write_all(&line)),
                 (Target::Path(path), _) => {
                     let path = std::path::PathBuf::from(String::from_utf8_lossy(&self.eval(path, &now)).into_owned());
-                    drop(std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(&line)));
+                    match cache {
+                        Some(cache) => cache.write(&path, &line),
+                        None => drop(std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(&line))),
+                    }
                 }
             }
         }
@@ -831,7 +835,7 @@ async fn serve_with(servers: Vec<Arc<Server>>, config: Option<Arc<crate::conf::C
         Box::pin(crate::http::handed(config, stream, to, (local, peer, number))).await;
         return
     }
-    session.log(&server.logs);
+    session.log(&server.logs, server.log_cache.as_deref());
     if let End::Up(mut up) = end { let _ = up.shutdown().await; }
     if let Some(mut client) = client { let _ = client.shutdown().await; }
 }
@@ -1277,7 +1281,7 @@ pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (
     let _busy = crate::http::Busy::new();
     session.error(&server.error_log, INFO, &format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     udp_session(server, &session, datagrams).await;
-    session.log(&server.logs);
+    session.log(&server.logs, server.log_cache.as_deref());
 }
 
 async fn udp_session(server: &Server, session: &Session<'_>, mut d: Datagrams) {
