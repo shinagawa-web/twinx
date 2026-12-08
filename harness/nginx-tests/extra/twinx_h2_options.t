@@ -34,6 +34,9 @@ my @rows = (
 		'http2_max_concurrent_pushes 1; http2_push /small.html; http2_push /large.html;', 8085,
 	'http2_pool_size', 'http2_pool_size 512;', 8086,
 	'http2_streams_index_size', 'http2_streams_index_size 2;', 8087,
+	'http2_max_requests', 'http2_max_requests 1;', 8088,
+	'http2_max_field_size', 'http2_max_field_size 64;', 8089,
+	'http2_max_header_size', 'http2_max_header_size 64;', 8090,
 );
 
 my ($servers, @cases, %port) = ('');
@@ -50,6 +53,9 @@ my %obsolete = (
 	'http2_push' => 'obsolete, ignored',
 	'http2_push_preload' => 'obsolete, ignored',
 	'http2_max_concurrent_pushes' => 'obsolete, ignored',
+	'http2_max_requests' => 'obsolete, use the "keepalive_requests" directive instead',
+	'http2_max_field_size' => 'obsolete, use the "large_client_header_buffers" directive instead',
+	'http2_max_header_size' => 'obsolete, use the "large_client_header_buffers" directive instead',
 );
 
 my @starts = (
@@ -62,6 +68,11 @@ my @starts = (
 	'http2_recv_timeout not a time', 'http2_recv_timeout x;', 0, 'accepted',
 	'http2_push_preload not on or off', 'http2_push_preload yes;', 0, 'accepted',
 	'http2_max_concurrent_pushes not a number', 'http2_max_concurrent_pushes x;', 0, 'accepted',
+	'http2_max_requests not a number', 'http2_max_requests x;', 0, 'accepted',
+	'http2_max_field_size not a size', 'http2_max_field_size x;', 1, 'accepted',
+	'http2_max_header_size not a size', 'http2_max_header_size x;', 0, 'accepted',
+	'http2_max_requests of two values', 'http2_max_requests 1 2;', 1, 'refused',
+	'http2_max_field_size in a location', 'location / { http2_max_field_size 8k; }', 0, 'refused',
 );
 
 $t->write_file_expand('nginx.conf', <<"END");

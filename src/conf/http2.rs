@@ -21,9 +21,9 @@ pub(super) const HTTP2_DIRECTIVES: &[Spec] = &[
 #[allow(dead_code)]
 pub(super) const HTTP2_NOTES: &[(&str, &str, &str)] = &[
     (
-        "no-op",
+        "validated",
         "http2_max_field_size` / `http2_max_header_size` / `http2_max_requests",
-        "obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the answers are the same.",
+        "obsolete in nginx, which sets nothing from them, whatever the value, and the answers are the same. twinx checks them as nginx does: one argument of any value, in the http or server block, with the warning that they are obsolete and `large_client_header_buffers` (`keepalive_requests` for `http2_max_requests`) is used instead.",
     ),
     (
         "validated",
