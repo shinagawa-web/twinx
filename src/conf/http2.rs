@@ -35,6 +35,11 @@ pub(super) const HTTP2_NOTES: &[(&str, &str, &str)] = &[
         "http2_streams_index_size",
         "only sizes the hash nginx finds a connection's streams in; every stream is found whatever the size, and the answers are the same. twinx checks the value as nginx does: a power of two.",
     ),
+    (
+        "validated",
+        "http2_pool_size",
+        "only sizes the memory pool nginx gives an HTTP/2 connection while it reads and sends frames; no answer changes. twinx checks the size as nginx does: no less than 112 and a multiple of 16.",
+    ),
 ];
 
 macro_rules! http2_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
