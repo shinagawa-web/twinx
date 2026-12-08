@@ -9668,9 +9668,9 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert!(got == want);
             drop(client);
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(!send(&mut s, &[&vec![b'x'; 1 << 22]], &mut Pace::new(1 << 20, 0, Instant::now()), None).await);
+            assert!(!send(&mut s, &[&vec![b'x'; 1 << 22]], &mut Pace::new(1 << 20, 0, seconds()), None).await);
             let (mut s, _client) = pair().await;
-            let mut pace = Pace::new(0, 0, Instant::now());
+            let mut pace = Pace::new(0, 0, seconds());
             assert!(!send(&mut s, &[&vec![b'x'; 1 << 24]], &mut pace, Some(Duration::from_millis(200))).await);
             assert!((1..1 << 24).contains(&pace.sent));
         });
@@ -11101,7 +11101,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 file.start += if got == 0 && to > 0 { to } else { 0 };
                 file.len -= file.start;
                 let level = &config.servers[0].level;
-                let sent = send_file(&mut s, file, &Response::default(), (b"head", false), Pace::new(0, 0, Instant::now()), (&r, level), |_, _| Vec::new()).await;
+                let sent = send_file(&mut s, file, &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, level), |_, _| Vec::new()).await;
                 drop(s);
                 assert_eq!(client.read_to_end(&mut Vec::new()).await.unwrap(), 0);
                 sent
@@ -11136,7 +11136,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             length(to);
             block_on(async {
                 let (mut s, mut client) = pair().await;
-                let sent = send_file(&mut s, resp.file.unwrap(), &Response::default(), (b"head", false), Pace::new(0, 0, Instant::now()), (&r, &config.servers[0].level), |_, _| Vec::new()).await;
+                let sent = send_file(&mut s, resp.file.unwrap(), &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, &config.servers[0].level), |_, _| Vec::new()).await;
                 drop(s);
                 let mut got = Vec::new();
                 client.read_to_end(&mut got).await.unwrap();
