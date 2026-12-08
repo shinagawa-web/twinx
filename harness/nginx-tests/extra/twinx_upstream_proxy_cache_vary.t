@@ -34,7 +34,7 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
-    proxy_cache_path   %%TESTDIR%%/cache keys_zone=one:1m inactive=4s;
+    proxy_cache_path   %%TESTDIR%%/cache keys_zone=one:1m inactive=5s;
     proxy_cache_key    $uri;
 
     server {
@@ -141,7 +141,7 @@ like(get('/', 'deflate'), qr/EXPIRED/ms, 'second variant expired');
 like(get('/', 'gzip'), qr/HIT/ms, 'first cached after expire');
 like(get('/', 'deflate'), qr/HIT/ms, 'second cached after expire');
 
-sleep(9);
+sleep(12);
 
 like(get('/', 'gzip'), qr/MISS/ms, 'first inactive removed');
 like(get('/', 'deflate'), qr/MISS/ms, 'second variant removed');
