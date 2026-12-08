@@ -279,7 +279,11 @@ fn run(a: &Args) -> Result<(), String> {
             continue
         }
         log(&config.notice_logs, "notice", "reconfiguring");
-        let Ok((new, open)) = load(a).map(Arc::new).and_then(|c| Ok((c.clone(), http::bind(&c, &listeners)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
+        let Ok((new, open)) = load(a).map(|mut c| {
+            if c.lock_file.as_os_str() != config.lock_file.as_os_str() { log(&config.emerg_logs, "emerg", "\"lock_file\" could not be changed, ignored") }
+            c.lock_file = config.lock_file.clone();
+            Arc::new(c)
+        }).and_then(|c| Ok((c.clone(), http::bind(&c, &listeners)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
         let replaced = std::mem::replace(&mut workers, spawn(&new, &open, &set)?);
         (config, listeners) = (new, open);
         (managing, loading) = (manager_start(&config), loader_start(&config));
