@@ -139,3 +139,29 @@ fn http2_and_client_timeouts() {
     assert!(build_text("http { client_body_in_file_only CLEAN; client_body_in_single_buffer ON; }").is_ok());
     assert!(build_text("http { http2_max_concurrent_streams x; }").is_err());
 }
+
+#[test]
+fn client_header_timeout_millis() {
+    assert_eq!(build_text("http { server { client_header_timeout 200ms; } }").unwrap().servers[0].level.client_header_timeout, Duration::from_millis(200));
+}
+
+#[test]
+fn client_body_timeout_millis() {
+    assert_eq!(build_text("http { server { client_body_timeout 200ms; } }").unwrap().servers[0].level.client_body_timeout, Duration::from_millis(200));
+}
+
+#[test]
+fn send_timeout_millis() {
+    assert_eq!(build_text("http { server { send_timeout 200ms; } }").unwrap().servers[0].level.send_timeout, Duration::from_millis(200));
+}
+
+#[test]
+fn keepalive_time_millis() {
+    assert_eq!(build_text("http { server { keepalive_time 200ms; } }").unwrap().servers[0].level.keepalive_time, Duration::from_millis(200));
+    assert_eq!(build_text("http { keepalive_time 1x; }").unwrap_err(), "\"keepalive_time\" directive invalid value in t.conf:1");
+}
+
+#[test]
+fn resolver_timeout_millis() {
+    assert_eq!(build_text("http { server { resolver_timeout 200ms; } }").unwrap().servers[0].level.resolver_timeout, Duration::from_millis(200));
+}

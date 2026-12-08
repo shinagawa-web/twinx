@@ -147,3 +147,12 @@ fn every_mode_of_sticky_is_implemented() {
     assert!(built.is_ok(), "{built:?}");
     assert!(notes.is_empty(), "{notes:?}");
 }
+
+#[test]
+fn resolver_timeout_millis() {
+    let up = |text: &str| build_text(text).map(|c| c.upstreams.into_iter().next().unwrap());
+    let u = up("http { resolver 127.0.0.1:5353; resolver_timeout 200ms; upstream u { zone z 1m; server example.net:80 resolve; } }").unwrap();
+    assert_eq!(u.resolver.as_ref().unwrap().1, Duration::from_millis(200));
+    let own = up("http { resolver 127.0.0.1:5353; upstream u { zone z 1m; server example.net:80 resolve; resolver 127.0.0.1:5354; resolver_timeout 200ms; } }").unwrap();
+    assert_eq!(own.resolver.as_ref().unwrap().1, Duration::from_millis(200));
+}
