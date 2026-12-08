@@ -115,7 +115,7 @@ twinx accepts these options and does nothing with them, because what they change
 - `connection_pool_size`: only sizes a connection's memory pool; the response is the same.
 - `http2_max_field_size` / `http2_max_header_size` / `http2_max_requests`: obsolete in nginx, which only warns that `large_client_header_buffers` (`keepalive_requests` for `http2_max_requests`) is used instead, whatever the value; twinx gives the same warning, and the answers are the same.
 - `listen ... bind`: only gives an address a socket of its own beside a wildcard listen on the port; twinx always does, and the server chosen is the same.
-- `listen ... rcvbuf=` / `sndbuf=`: only size the socket's kernel buffers; the answers are the same. twinx checks the values as nginx does.
+- `listen ... rcvbuf=` / `sndbuf=` (also on stream `udp` listens, with `reuseport` and `ipv6only=`): only size the socket's kernel buffers; the answers are the same. twinx checks the values as nginx does.
 - `multi_accept`: only decides whether a worker accepts all new connections at once or one at a time; the answers are the same. twinx checks the value as nginx does.
 - `output_buffers`: only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the response is the same.
 - `server_names_hash_bucket_size` / `server_names_hash_max_size`: only size the hash nginx finds a server name in; servers are found by the same names. nginx refuses to start when the names do not fit (two or more servers on one address, a name longer than the bucket), and twinx refuses them as nginx does.

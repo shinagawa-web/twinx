@@ -442,6 +442,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         std::process::exit(2)
     }
     let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
+    stream_udp::own(n);
     serve(config, &listeners, set);
     std::process::exit(0)
 }
