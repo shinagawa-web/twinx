@@ -58,12 +58,13 @@ fn error_log_targets() {
 fn access_log_parameters_and_cache() {
     let c = build_text(
         "http { log_format j escape=json $uri; open_log_file_cache max=3 inactive=20s min_uses=2 valid=1m; server { \
-         access_log l_$arg_n j gzip=9 buffer=1k flush=100ms if=$arg_x; location / { open_log_file_cache off; access_log a.log j gzip; } } }",
+         access_log l_$arg_n j if=$arg_x; access_log b.log j gzip=9 buffer=1k flush=100ms; location / { open_log_file_cache off; access_log a.log j gzip; } } }",
     )
     .unwrap();
     let (s, l) = (&c.servers[0].level, &c.servers[0].locations[0].level);
     let log = &s.access_log[0];
-    assert_eq!((log.format.escape, log.gzip, log.condition.is_some()), (Escape::Json, Some(9), true));
+    assert_eq!((log.format.escape, log.gzip, log.condition.is_some()), (Escape::Json, None, true));
+    assert_eq!((s.access_log[1].gzip, s.access_log[1].buffer.is_some()), (Some(9), true));
     assert!(matches!(log.target, Target::Path(_)) && matches!(l.access_log[0].target, Target::File(_)));
     let cache = s.log_cache.as_ref().unwrap();
     assert_eq!((cache.max, cache.inactive, cache.min_uses, cache.valid), (3, Duration::from_secs(20), 2, Duration::from_secs(60)));
@@ -75,6 +76,10 @@ fn access_log_parameters_and_cache() {
         ("access_log a.log combined buffer=x;", "invalid buffer size \"x\""),
         ("access_log a.log combined flush=x;", "invalid flush time \"x\""),
         ("access_log a.log combined bad;", "invalid parameter \"bad\""),
+        ("access_log l_$host.log combined buffer=4k;", "buffered logs cannot have variables in name"),
+        ("access_log l_$host.log combined gzip;", "buffered logs cannot have variables in name"),
+        ("access_log syslog:server=127.0.0.1 combined buffer=4k;", "logs to syslog cannot be buffered"),
+        ("access_log syslog:server=127.0.0.1 combined gzip;", "logs to syslog cannot be buffered"),
         ("open_log_file_cache inactive=1s;", "\"open_log_file_cache\" must have \"max\" parameter"),
         ("open_log_file_cache max=x;", "invalid \"open_log_file_cache\" parameter \"max=x\""),
         ("open_log_file_cache max;", "invalid \"open_log_file_cache\" parameter \"max\""),

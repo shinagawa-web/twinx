@@ -357,6 +357,34 @@ my @texts = (
 	'emerg "so_keepalive" parameter is incompatible with "quic"',
 	'listen quic with proxy_protocol' => 'server { listen 127.0.0.1:8080 quic proxy_protocol; }',
 	'emerg "proxy_protocol" parameter is incompatible with "quic"',
+	'buffered access_log with variables'
+		=> 'access_log /tmp/$host.log combined buffer=4k;',
+	'emerg buffered logs cannot have variables in name',
+	'gzip access_log with variables'
+		=> 'access_log /tmp/$host.log combined gzip;',
+	'emerg buffered logs cannot have variables in name',
+	'buffered access_log to syslog'
+		=> 'access_log syslog:server=127.0.0.1 combined buffer=4k;',
+	'emerg logs to syslog cannot be buffered',
+	'gzip access_log to syslog'
+		=> 'access_log syslog:server=127.0.0.1 combined gzip;',
+	'emerg logs to syslog cannot be buffered',
+	'buffered stream access_log with variables'
+		=> '{ events { } stream { log_format f $remote_addr;'
+		. ' access_log /tmp/$remote_addr.log f buffer=4k; } }',
+	'emerg buffered logs cannot have variables in name',
+	'gzip stream access_log with variables'
+		=> '{ events { } stream { log_format f $remote_addr;'
+		. ' access_log /tmp/$remote_addr.log f gzip; } }',
+	'emerg buffered logs cannot have variables in name',
+	'buffered stream access_log to syslog'
+		=> '{ events { } stream { log_format f $remote_addr;'
+		. ' access_log syslog:server=127.0.0.1 f buffer=4k; } }',
+	'emerg logs to syslog cannot be buffered',
+	'gzip stream access_log to syslog'
+		=> '{ events { } stream { log_format f $remote_addr;'
+		. ' access_log syslog:server=127.0.0.1 f gzip; } }',
+	'emerg logs to syslog cannot be buffered',
 );
 
 $t->plan(@http / 2 + @server / 2 + @texts / 3 + 4);
