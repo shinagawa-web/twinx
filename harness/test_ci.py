@@ -1505,5 +1505,81 @@ class NginxNotPassing(unittest.TestCase):
         self.assertTrue(run_tests.nginx_records())
 
 
+class KeepTestdir(unittest.TestCase):
+    PLAIN = {"subtests": {}, "skip_all": None, "did_not_run": None}
+
+    def run_kept(self, status, stdout, dest, record=PLAIN, leave=True):
+        runs = []
+
+        def docker(command, **kwargs):
+            runs.append(command)
+            if command[:2] == ["docker", "run"] and leave:
+                mount = next(a for a in command if a.endswith(":/testdir"))
+                testdir = Path(mount.removesuffix(":/testdir")) / "nginx-test-abc"
+                testdir.mkdir()
+                (testdir / "error.log").write_text("exited on signal 9")
+                (testdir / "nginx.conf").write_text("events {}")
+                os.symlink("/etc/passwd", testdir / "link")
+            return mock.Mock(stdout=stdout, stderr="", returncode=status)
+
+        with mock.patch.object(run_tests.subprocess, "run", side_effect=docker), \
+                mock.patch.object(run_tests, "testdir_root", return_value=Path(dest)):
+            result = run_tests.run_file("tag", "access.t", Path("/bin/twinx"), keep=(Path(dest) / "kept", record))
+        return result, runs[0]
+
+    def test_a_failing_judged_file_keeps_its_regular_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, command = self.run_kept(2, "1..6\nok 1\nok 2\nok 3\n", tmp)
+            kept = Path(tmp) / "kept" / "access.t" / "nginx-test-abc"
+            self.assertTrue(result["testdir_kept"])
+            self.assertEqual((kept / "error.log").read_text(), "exited on signal 9")
+            self.assertEqual(sorted(p.name for p in kept.iterdir()), ["error.log", "nginx.conf"])
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["kept"])
+        self.assertIn("TEST_NGINX_LEAVE=1", command)
+        self.assertIn("TMPDIR=/testdir", command)
+
+    def test_a_passing_file_or_an_expected_failure_keeps_nothing(self):
+        expected = {"subtests": {"2": "not ok"}, "skip_all": None, "did_not_run": None, "exit": 1}
+        for status, stdout, record in [(0, "1..2\nok 1\nok 2\n", self.PLAIN),
+                                       (1, "1..2\nok 1\nnot ok 2\n", expected)]:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                result, _ = self.run_kept(status, stdout, tmp, record)
+                self.assertNotIn("testdir_kept", result)
+                self.assertFalse((Path(tmp) / "kept").exists())
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_a_dir_removed_in_the_container_is_not_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, command = self.run_kept(0, "1..2\nok 1\n", tmp, leave=False)
+            self.assertNotIn("testdir_kept", result)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+        self.assertIn("rm -rf /testdir/*", " ".join(command))
+
+    def test_without_keep_the_test_dir_stays_in_the_tmpfs(self):
+        runs = []
+        done = mock.Mock(stdout="1..1\nnot ok 1\n", stderr="", returncode=1)
+        with mock.patch.object(run_tests.subprocess, "run", side_effect=lambda *a, **k: runs.append(a[0]) or done):
+            result = run_tests.run_file("tag", "access.t", Path("/bin/twinx"))
+        self.assertNotIn("TEST_NGINX_LEAVE=1", runs[0])
+        self.assertFalse(any(a.endswith(":/testdir") for a in runs[0]))
+        self.assertNotIn("testdir_kept", result)
+
+    def test_only_judged_files_are_planned_for_keeping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "harness"
+            (harness / "nginx-tests" / "extra").mkdir(parents=True)
+            write_harness(harness, MAIN_STATES)
+            plan = run_tests.keep_plan([DONE, OPEN], Path(tmp) / "kept", harness)
+        self.assertEqual(list(plan), [DONE])
+        self.assertEqual(plan[DONE], (Path(tmp) / "kept", self.PLAIN))
+
+    def test_ci_passes_keep_and_uploads_only_on_a_marker(self):
+        script = (CI.parent / "ci.sh").read_text()
+        self.assertIn('--keep "$OUT/failed"', script)
+        workflow = (run_tests.REPO / ".github" / "workflows" / "ci.yml").read_text()
+        self.assertIn("if: always() && steps.measure.outputs.failed_testdirs == 'true'", workflow)
+        self.assertIn("retention-days: 7", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()
