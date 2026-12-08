@@ -1660,6 +1660,7 @@ impl Builder<'_> {
                 "map" | "geo" | "limit_conn_zone" => {}
                 "limit_conn" => { let l = conns.get_or_insert_default(); l.push(crate::limit::conn_limit(&d.args, l, &self.stream_conn_zones).map_err(at)?) }
                 "limit_conn_dry_run" => s.conn_dry_run = flag(d).map_err(at)?,
+                "open_log_file_cache" => s.log_cache = log_cache(&d.args).map_err(at)?,
                 "limit_conn_log_level" => s.conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
                 "log_format" => {
                     if self.stream_formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }

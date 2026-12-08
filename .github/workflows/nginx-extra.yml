@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: nginx-extra
+  group: nginx-extra-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

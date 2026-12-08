@@ -53,6 +53,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(Default::default, |o| o.1);
     let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr), &config.alert_logs), |o| -> std::io::Result<TcpListener> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
+        alert(&config.alert_logs, configure(&o.0, addr, backlog(addr), buffers(addr), sockopts(addr)));
         o.0.try_clone()
     });
     addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
@@ -77,14 +78,45 @@ fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Opt
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
     socket.bind(&addr.into())?;
     socket.listen(backlog)?;
-    for msg in sockopts(&socket, addr, opts) {
-        let line = format!("{} [alert] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
-        alerts.iter().for_each(|l| { let _ = l.write_all(line.as_bytes()); });
-    }
+    alert(alerts, sockopts(&socket, addr, opts, false));
     Ok(socket.into())
 }
 
-fn sockopts(socket: &socket2::Socket, addr: SocketAddr, opts: crate::conf::SockOpts) -> Vec<String> {
+fn alert(alerts: &[Arc<crate::log::Log>], failed: Vec<String>) {
+    for msg in failed {
+        let line = format!("{} [alert] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+        alerts.iter().for_each(|l| { let _ = l.write_all(line.as_bytes()); });
+    }
+}
+
+fn configure(listener: &TcpListener, addr: SocketAddr, backlog: i32, [rcvbuf, sndbuf]: [Option<usize>; 2], opts: crate::conf::SockOpts) -> Vec<String> {
+    use std::os::fd::AsRawFd;
+    let socket = socket2::SockRef::from(listener);
+    let mut failed = Vec::new();
+    let tcp = crate::unix::path(&addr).is_none();
+    for (label, n, set) in [("SO_RCVBUF", rcvbuf.filter(|_| tcp), libc::SO_RCVBUF), ("SO_SNDBUF", sndbuf.filter(|_| tcp), libc::SO_SNDBUF)] {
+        let Some(n) = n else { continue };
+        let value = n as libc::c_int;
+        if unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, set, (&value as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) } == -1 {
+            failed.push(format!("setsockopt({label}, {n}) {addr} failed, ignored {}", os_error(&std::io::Error::last_os_error())));
+        }
+    }
+    if unsafe { libc::listen(socket.as_raw_fd(), backlog) } == -1 {
+        failed.push(format!("listen() to {addr}, backlog {backlog} failed, ignored {}", os_error(&std::io::Error::last_os_error())));
+    }
+    if tcp { failed.extend(sockopts(&socket, addr, opts, deferred(&socket))) }
+    failed
+}
+
+fn deferred(socket: &socket2::Socket) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    let got = unsafe { libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, (&mut value as *mut libc::c_int).cast(), &mut len) };
+    got == 0 && value != 0
+}
+
+fn sockopts(socket: &socket2::Socket, addr: SocketAddr, opts: crate::conf::SockOpts, deferred: bool) -> Vec<String> {
     use std::os::fd::AsRawFd;
     let mut failed = Vec::new();
     let mut set = |level: i32, name: i32, label: &str, value: libc::c_int, at: &str| {
@@ -99,7 +131,7 @@ fn sockopts(socket: &socket2::Socket, addr: SocketAddr, opts: crate::conf::SockO
         if cnt > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, "TCP_KEEPCNT", cnt as libc::c_int, ""); }
     }
     if let Some(n) = opts.fastopen { set(libc::IPPROTO_TCP, libc::TCP_FASTOPEN, "TCP_FASTOPEN", n, ""); }
-    if opts.deferred { set(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, "TCP_DEFER_ACCEPT", 1, "for "); }
+    if opts.deferred != deferred { set(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, "TCP_DEFER_ACCEPT", opts.deferred.into(), "for "); }
     failed
 }
 
@@ -1619,12 +1651,16 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
     (resp, at, done)
 }
 
-async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
-    sub_answer(server, r, (uri, target), vars).await.0.unwrap_or_default()
+async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Option<Vec<u8>> {
+    match sub_answer(server, r, (uri, target), vars).await.0 { Err(true) => None, got => Some(got.unwrap_or_default()) }
 }
 
-async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> (Result<Vec<u8>, ()>, bool, usize) {
+async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> (Result<Vec<u8>, bool>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
+        error_log(at, &done, &format!("thread pool \"{name}\" not found"));
+        return (Err(true), false, at.subrequest_output_buffer_size);
+    }
     let failed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
     if at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) {
         finish(&mut resp, (at, &done)).await;
@@ -1659,18 +1695,18 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     }
     match ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await {
         Ok(body) => (resp.body, resp.cached) = (body, None),
-        Err(()) => {
-            log_at(level, r, "error", "too big subrequest response while sending to client", "");
+        Err(logged) => {
+            if !logged { log_at(level, r, "error", "too big subrequest response while sending to client", ""); }
             *resp = special(444);
         }
     }
 }
 
-type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, ()>> + 'a>>;
+type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, bool>> + 'a>>;
 
 struct Include<'a> { body: Included<'a>, set: Option<String>, wait: bool }
 
-async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Result<Vec<u8>, ()> {
+async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Result<Vec<u8>, bool> {
     let (mut out, mut pending) = (Vec::new(), Vec::new());
     let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
@@ -1740,10 +1776,10 @@ impl Conditional {
     }
 }
 
-async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Result<Vec<u8>, ()> {
+async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Result<Vec<u8>, bool> {
     use std::task::Poll;
     let (at, mut subs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-    let mut bodies: Vec<Option<Result<Vec<u8>, ()>>> = subs.iter().map(|_| None).collect();
+    let mut bodies: Vec<Option<Result<Vec<u8>, bool>>> = subs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
         let mut ready = true;
         for (sub, body) in subs.iter_mut().zip(bodies.iter_mut()).filter(|(_, b)| b.is_none()) {
@@ -1751,7 +1787,7 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Resul
         }
         if ready { Poll::Ready(()) } else { Poll::Pending }
     }).await;
-    let mut bodies = bodies.into_iter().map(|b| b.unwrap_or(Ok(Vec::new()))).collect::<Result<Vec<_>, ()>>()?;
+    let mut bodies = bodies.into_iter().map(|b| b.unwrap_or(Ok(Vec::new()))).collect::<Result<Vec<_>, bool>>()?;
     let last = if at.last() == Some(&usize::MAX) { bodies.pop().unwrap_or_default() } else { Vec::new() };
     for (&at, body) in at.iter().zip(bodies).rev() { out.splice(at..at, body); }
     Ok(last)
@@ -1788,7 +1824,7 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
             let in_memory = param("set").is_some();
             let body = Box::pin(async move {
                 let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars).await;
-                let body = body.and_then(|b| if in_memory && b.len() > limit { Err(()) } else { Ok(b) })?;
+                let body = body.and_then(|b| if in_memory && b.len() > limit { Err(false) } else { Ok(b) })?;
                 Ok(stub.filter(|_| failed).unwrap_or(body))
             });
             return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
@@ -1840,12 +1876,15 @@ async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Respon
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
-    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
+    let before = if level.addition[0].is_empty() { Some(Vec::new()) } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
+    let Some(mut body) = before else { *resp = special(444); return };
     finish(resp, (level, r)).await;
     load(r, level, resp);
-    let mut body = before;
     body.extend_from_slice(resp.bytes());
-    if !level.addition[1].is_empty() && resp.cut.is_none() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await); }
+    if !level.addition[1].is_empty() && resp.cut.is_none() {
+        let Some(after) = sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await else { *resp = special(444); return };
+        body.extend(after);
+    }
     (resp.body, resp.cached) = (body, None);
 }
 
@@ -6132,12 +6171,30 @@ pub(crate) mod tests {
         socket.bind(&addr.into()).unwrap();
         socket.listen(16).unwrap();
         let opts = crate::conf::SockOpts { keepalive: Some((true, [0, 0, 1000])), ..Default::default() };
-        let failed = sockopts(&socket, addr, opts);
+        let failed = sockopts(&socket, addr, opts, false);
         assert_eq!(failed.len(), 1);
         assert!(failed[0].starts_with("setsockopt(TCP_KEEPCNT, 1000) 127.0.0.1:0 failed, ignored (22: "), "{failed:?}");
         assert!(socket.keepalive().unwrap());
         let listener: TcpListener = socket.into();
         assert!(listener.local_addr().is_ok());
+    }
+
+    #[test]
+    fn a_reload_applies_the_listen_options_to_a_kept_socket() {
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let config = |options: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} http {{ server {{ listen {addr}{options}; }} }}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let first = bind(&config(""), &[]).unwrap();
+        let socket = socket2::SockRef::from(&first[0].0);
+        assert!(!socket.keepalive().unwrap() && !deferred(&socket));
+        let second = bind(&config(" so_keepalive=on rcvbuf=16k sndbuf=32k deferred backlog=64"), &first).unwrap();
+        let socket = socket2::SockRef::from(&second[0].0);
+        assert!(socket.keepalive().unwrap() && deferred(&socket));
+        assert_eq!((socket.recv_buffer_size().unwrap(), socket.send_buffer_size().unwrap()), (32768, 65536));
+        let third = bind(&config(" so_keepalive=off"), &second).unwrap();
+        let socket = socket2::SockRef::from(&third[0].0);
+        assert!(!socket.keepalive().unwrap() && !deferred(&socket));
+        let _client = TcpStream::connect(addr).unwrap();
+        assert!(third[0].0.accept().is_ok());
     }
 
     #[test]
