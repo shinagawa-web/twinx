@@ -35,3 +35,12 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true
+
+[profile.ci.package.twinx]
+opt-level = 1
