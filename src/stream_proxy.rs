@@ -974,6 +974,8 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                         return (Some(stream), End::Done)
                     }
                 }
+                let ktls = owner.tls.as_ref().is_some_and(|t| t.ktls);
+                let Some(stream) = crate::tls::to_kernel(stream, ktls) else { session.status.set(500); return (None, End::Done) };
                 *server = chosen;
                 stream
             }
