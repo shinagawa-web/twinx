@@ -241,7 +241,7 @@ jobs:
           key: ${{ steps.keys.outputs.unit }}${{ steps.base.outputs.sha }}
           restore-keys: ${{ steps.keys.outputs.unit }}
 
-      - name: Run the unit tests
+      - name: Run the unit tests and harness/test_judge.py
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}

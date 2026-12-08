@@ -129,6 +129,17 @@ class Judge(unittest.TestCase):
             self.assertIn("nginx-tests did not run against nginx",
                           json.loads((Path(tmp) / "v.json").read_text())["problems"])
 
+    def test_failed_judge_tests_fail_the_verdict(self):
+        for extra in ((), ("--docs-only",)):
+            verdict, comment = self.judge(results({"1 - get": "ok", "2 - head": "ok"}),
+                                          extra=["--judge-tests", "failure", *extra])
+            self.assertFalse(verdict["passed"])
+            self.assertEqual(verdict["problems"], ["harness/test_judge.py failed"])
+            self.assertIn("- `harness/test_judge.py failed`", comment)
+        for state in ("success", "skipped"):
+            verdict, _ = self.judge(results({"1 - get": "ok", "2 - head": "ok"}), extra=["--judge-tests", state])
+            self.assertTrue(verdict["passed"])
+
     def test_docs_only_passes_without_results(self):
         verdict, comment = self.judge({"files": {}}, {"files": {}}, extra=["--docs-only"])
         self.assertTrue(verdict["passed"])

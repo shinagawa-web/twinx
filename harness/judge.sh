@@ -4,6 +4,7 @@ export NGINX_TESTS_JOBS=12
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
+JUDGE_TESTS_IMAGE=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
 TWINX_PROFILE=fast
 TWINX_UNIT_CONFIG=profile.fast.package.twinx.opt-level=1
 TWINX_UNIT_THREADS=8
@@ -41,6 +42,14 @@ cargo_in() {
     --network "$([ "$network" = net ] && echo bridge || echo none)" \
     -e HOME=/tmp -e CARGO_HOME=/cargo --tmpfs /tmp:rw,exec \
     -v "$JUDGE_DIR/cargo:/cargo" -v "$tree:$tree" -w "$tree" "$IMAGE" cargo "$@"
+}
+
+judge_tests() {
+  local tree=$1
+  docker pull -q "$JUDGE_TESTS_IMAGE" >/dev/null || return 1
+  docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges --network none \
+    -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --tmpfs /tmp:rw,exec \
+    -v "$tree:$tree:ro" -w "$tree" "$JUDGE_TESTS_IMAGE" python3 harness/test_judge.py
 }
 
 unit_tests() {
@@ -261,22 +270,25 @@ pr() {
 unit() {
   merge_pr
   if same_as_main; then
-    echo "test=skipped" > "$OUT/unit-status"
+    printf 'test=skipped\njudge_tests=skipped\n' > "$OUT/unit-status"
     return
   fi
-  local tree="$JUDGE_DIR/pr" test=failure
+  local tree="$JUDGE_DIR/pr" test=failure judge_tests=skipped
   copy_tree "$tree"
+  if [ -f "$tree/harness/test_judge.py" ]; then
+    judge_tests "$tree" && judge_tests=success || judge_tests=failure
+  fi
   docker pull -q "$IMAGE" >/dev/null
   if [ -f "$tree/Cargo.toml" ]; then
     fetch "$tree" && unit_tests "$tree" && test=success || test=failure
   else
     test=skipped
   fi
-  echo "test=$test" > "$OUT/unit-status"
+  printf 'test=%s\njudge_tests=%s\n' "$test" "$judge_tests" > "$OUT/unit-status"
 }
 
 aggregate() {
-  local docs build test
+  local docs build test judge_tests
   docs=$(sed -n 's/^docs_only=//p' "$PARTS/shard-1/pr-status")
   for f in reference.json pr-extra-tests pr-states build-errors; do
     [ ! -f "$PARTS/shard-1/$f" ] || cp "$PARTS/shard-1/$f" "$OUT/$f"
@@ -288,7 +300,9 @@ aggregate() {
     case "$build" in success|skipped) ;; *) build=failure ;; esac
     test=$(sed -n 's/^test=//p' "$PARTS/unit/unit-status")
     [ -n "$test" ] || test=failure
-    printf 'build=%s\ntest=%s\n' "$build" "$test" > "$OUT/pr-status"
+    judge_tests=$(sed -n 's/^judge_tests=//p' "$PARTS/unit/unit-status")
+    [ -n "$judge_tests" ] || judge_tests=failure
+    printf 'build=%s\ntest=%s\njudge_tests=%s\n' "$build" "$test" "$judge_tests" > "$OUT/pr-status"
     python3 -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import run_tests
 parts = [json.load(open(p)) for p in sys.argv[3:]]
 open(sys.argv[2], "w").write(json.dumps(run_tests.merge_shards(parts), indent=2))' \
@@ -298,10 +312,12 @@ open(sys.argv[2], "w").write(json.dumps(run_tests.merge_shards(parts), indent=2)
 }
 
 verdict() {
-  local build test extra=()
+  local build test judge_tests extra=()
   build=$(sed -n 's/^build=//p' "$OUT/pr-status")
   test=$(sed -n 's/^test=//p' "$OUT/pr-status")
   [ -z "$(sed -n 's/^docs_only=//p' "$OUT/pr-status")" ] || extra=(--docs-only)
+  judge_tests=$(sed -n 's/^judge_tests=//p' "$OUT/pr-status")
+  [ -z "$judge_tests" ] || extra+=(--judge-tests "$judge_tests")
   [ "$build" != failure ] || [ ! -f "$OUT/build-errors" ] || extra+=(--build-errors "$OUT/build-errors")
   [ ! -f "$OUT/pr-extra-tests" ] || extra+=(--pr-extra-tests "$OUT/pr-extra-tests")
   [ ! -f "$OUT/pr-states" ] || extra+=(--pr-states "$OUT/pr-states")
