@@ -1,29 +1,31 @@
 use super::*;
 
 #[test]
-fn ssl_buffer_size_below_what_rustls_makes_is_refused_in_a_server_that_does_tls() {
+fn ssl_buffer_size_0_is_refused_in_a_server_that_does_tls() {
     let tls = |size: &str| build_text(&format!("events {{ }} http {{ ssl_buffer_size {size}; server {{ listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; }} }}"));
-    assert_eq!(tls("26").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (26) is not implemented by twinx in t.conf:1");
-    assert_eq!(tls("0").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (0) is not implemented by twinx in t.conf:1");
+    assert_eq!(tls("0").unwrap_err(), "\"ssl_buffer_size\" 0 is not implemented by twinx in t.conf:1");
+    assert_eq!(tls("1").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(1));
+    assert_eq!(tls("26").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(26));
     assert_eq!(tls("27").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(27));
     assert!(tls("1k").is_ok());
     assert!(build_text("events { } http { ssl_buffer_size 0; server { listen 127.0.0.1:8080; } }").is_ok());
 }
 
 #[test]
-fn ssl_buffer_size_below_what_rustls_makes_is_refused_in_a_server_without_a_certificate_on_a_tls_address() {
+fn ssl_buffer_size_0_is_refused_in_a_server_without_a_certificate_on_a_tls_address() {
     let sni = |listen: &str, size: &str| build_text(&format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443 ssl; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; }} server {{ listen {listen}; server_name sni; ssl_buffer_size {size}; }} }}"));
-    assert_eq!(sni("127.0.0.1:8443 ssl", "26").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (26) is not implemented by twinx in t.conf:1");
-    assert_eq!(sni("127.0.0.1:8443", "0").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (0) is not implemented by twinx in t.conf:1");
+    assert_eq!(sni("127.0.0.1:8443", "0").unwrap_err(), "\"ssl_buffer_size\" 0 is not implemented by twinx in t.conf:1");
+    assert_eq!(sni("127.0.0.1:8443 ssl", "1").unwrap().servers[1].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(1));
     assert_eq!(sni("127.0.0.1:8443 ssl", "27").unwrap().servers[1].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(27));
     assert!(sni("127.0.0.1:8080", "0").is_ok());
 }
 
 #[test]
-fn ssl_buffer_size_below_what_rustls_makes_is_accepted_with_an_inherited_certificate_in_a_server_without_tls() {
-    let inherited = |listen: &str| build_text(&format!("events {{ }} http {{ ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; server {{ listen {listen}; ssl_buffer_size 16; }} }}"));
-    assert_eq!(inherited("127.0.0.1:8080").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(16));
-    assert_eq!(inherited("127.0.0.1:8443 ssl").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (16) is not implemented by twinx in t.conf:1");
+fn ssl_buffer_size_0_is_accepted_with_an_inherited_certificate_in_a_server_without_tls() {
+    let inherited = |listen: &str, size: &str| build_text(&format!("events {{ }} http {{ ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; server {{ listen {listen}; ssl_buffer_size {size}; }} }}"));
+    assert_eq!(inherited("127.0.0.1:8080", "0").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(0));
+    assert_eq!(inherited("127.0.0.1:8443 ssl", "0").unwrap_err(), "\"ssl_buffer_size\" 0 is not implemented by twinx in t.conf:1");
+    assert_eq!(inherited("127.0.0.1:8443 ssl", "16").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(16));
 }
 
 #[test]
