@@ -183,10 +183,14 @@ pub(crate) fn attach(sock: RawFd, prog: &OwnedFd) -> Result<(), String> {
 }
 
 pub(crate) fn cookie(sock: RawFd) -> Result<u64, String> {
+    socket_cookie(sock).map_err(|e| failed("quic bpf getsockopt(SO_COOKIE) failed", &e))
+}
+
+pub(crate) fn socket_cookie(sock: RawFd) -> std::io::Result<u64> {
     let mut cookie: u64 = 0;
     let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
     let rc = unsafe { libc::getsockopt(sock, libc::SOL_SOCKET, libc::SO_COOKIE, &mut cookie as *mut u64 as *mut libc::c_void, &mut len) };
-    if rc == -1 { return Err(failed("quic bpf getsockopt(SO_COOKIE) failed", &std::io::Error::last_os_error())) }
+    if rc == -1 { return Err(std::io::Error::last_os_error()) }
     Ok(cookie)
 }
 
