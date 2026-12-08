@@ -341,6 +341,26 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
         "only sets the threads and queue of the pool nginx reads files in with `aio threads`; twinx's I/O threads are tokio's, so a thread count can never match, and no answer changes. twinx checks the name, `threads=` and `max_queue=` as nginx does.",
     ),
     (
+        "validated",
+        "debug_points",
+        "nginx acts on it only in ngx_debug_point(), which it calls when it detects an internal error of its own; no request or signal reaches one, and no answer changes. twinx checks the value as nginx does: `stop` or `abort` in any case, given once.",
+    ),
+    (
+        "validated",
+        "accept_mutex_delay",
+        "only sets how long a worker waits before trying the accept mutex again, with `accept_mutex on` and more than one worker; which worker accepts a connection is not seen, and no answer changes. twinx checks the time as nginx does.",
+    ),
+    (
+        "validated",
+        "epoll_events",
+        "only sets how many events one epoll_wait() call returns, the rest coming at the next call; no answer changes. twinx checks the number as nginx does.",
+    ),
+    (
+        "validated",
+        "worker_aio_requests",
+        "only sizes the io_setup() queue of nginx's file AIO with `aio on`; no answer changes. twinx checks the number as nginx does.",
+    ),
+    (
         "no-op",
         "use",
         "only chooses nginx's connection processing method; twinx has its own, and the answers are the same. twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`, `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`.",
