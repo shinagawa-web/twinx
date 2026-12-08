@@ -276,7 +276,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| s.set_nonblocking(true).and_then(|()| TcpStream::from_std(s)).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
             let seat = match seat() {
                 Ok(seat) => seat,
-                Err(n) if retired() => { let _ = stream.try_write(not_enough(n).as_bytes()); drop(stream); continue }
+                Err(n) if retired() => { if let Ok(s) = stream.into_std() { let _ = std::io::Write::write(&mut &s, not_enough(n).as_bytes()); } continue }
                 Err(n) => { drop(stream); refused(&config, addr, n); continue }
             };
             crate::shm::count(Stat::Handled);
