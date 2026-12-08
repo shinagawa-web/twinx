@@ -689,6 +689,7 @@ pub struct Config {
     pub conflicts: Vec<(String, String)>,
     pub emerg_logs: Vec<Arc<crate::log::Log>>,
     pub alert_logs: Vec<Arc<crate::log::Log>>,
+    pub crit_logs: Vec<Arc<crate::log::Log>>,
     pub notice_logs: Vec<Arc<crate::log::Log>>,
     pub warn_logs: Vec<Arc<crate::log::Log>>,
     pub logs: Vec<(PathBuf, Arc<crate::log::Log>)>,
@@ -834,7 +835,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
     for d in main.iter().filter(|d| d.name == "error_log") {
@@ -881,6 +882,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
                 config.emerg_logs.push(file.clone());
                 if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
+                if level.is_none_or(|l| l <= 5) { config.crit_logs.push(file.clone()) }
                 if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
                 if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file) }
             }

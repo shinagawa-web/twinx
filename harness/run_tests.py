@@ -150,7 +150,8 @@ def place_states(data, extra):
     if not isinstance(root, list):
         raise ValueError("tests.toml: root is not a list")
     for name in root:
-        upstream(name)
+        if not isinstance(name, str) or not EXTRA_NAME.fullmatch(name):
+            raise ValueError(f"tests.toml: not a test file name: {name!r}")
     out = data.get("out", {})
     if not isinstance(out, dict):
         raise ValueError("tests.toml: out is not a table")
