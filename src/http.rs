@@ -233,7 +233,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
     quic.extend(crate::stream_udp::serve(&config));
     quic.extend(crate::stream_proxy::resolving(&config));
     quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).map(|u| tokio::task::spawn_local(u.clone().keep_resolved())));
-    Ok(quic.into_iter().chain([tokio::task::spawn_local(async move {
+    Ok(quic.into_iter().chain([crate::clock::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
             let (addr, tls) = addrs[i];
@@ -245,17 +245,17 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
             };
             crate::shm::count(Stat::Handled);
             if let Some(server) = config.mail.iter().find(|s| s.listen.contains(&addr)) {
-                tokio::task::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
+                crate::clock::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
                 continue
             }
             if config.stream.iter().any(|s| s.listen.contains(&addr)) {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
-                tokio::task::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve_in(config.clone(), stream, (addr, peer, local))));
+                crate::clock::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve_in(config.clone(), stream, (addr, peer, local))));
                 continue
             }
             let (config, fresh) = (config.clone(), Busy::new());
             let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
-            tokio::task::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
+            crate::clock::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
         }
     })]).collect())
 }
