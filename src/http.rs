@@ -232,7 +232,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)]) -> R
     let mut quic = crate::h3::serve(&config);
     quic.extend(crate::stream_udp::serve(&config));
     quic.extend(crate::stream_proxy::resolving(&config));
-    quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).map(|u| tokio::task::spawn_local(u.clone().keep_resolved())));
+    quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).map(|u| crate::clock::spawn_local(u.clone().keep_resolved())));
     Ok(quic.into_iter().chain([crate::clock::spawn_local(async move {
         loop {
             let (i, accepted) = listening.next().await;
@@ -1242,7 +1242,7 @@ impl Drop for Rest {
         let Some(store) = self.store.take() else { return };
         let (mut conn, came) = (self.taken(), [&self.answer[self.end..], &store.raw[..]].concat());
         let (length, chunked, rate, wait, slot) = (self.length, self.chunked, self.rate, self.wait, self.slot.clone());
-        tokio::task::spawn_local(async move {
+        crate::clock::spawn_local(async move {
             let (body, _, _, cut, _) = read_body(&mut conn.stream, &came, length, chunked, rate, wait, slot.as_ref()).await;
             if cut.is_none() { store.put(body); }
         });
@@ -1579,7 +1579,7 @@ fn mirror(server: &Server, level: &Level, r: &Request) {
         sub.method.clone_from(&r.method);
         if level.mirror_request_body { (sub.body, sub.body_file) = (r.body.clone(), r.body_file.clone()); }
         let config = config.clone();
-        let handle = tokio::task::spawn_local(async move {
+        let handle = crate::clock::spawn_local(async move {
             let server = &config.servers[at];
             let method = sub.method.clone();
             let (mut resp, at, done) = run_subrequest(server, &method, sub).await;
@@ -2147,7 +2147,7 @@ async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stre
         let (f, level, update) = (f.clone(), level.clone(), updater(r));
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
         let (zone, key) = (zone.cloned(), key.clone());
-        *r.shared.background.lock().unwrap() = Some(tokio::task::spawn_local(async move {
+        *r.shared.background.lock().unwrap() = Some(crate::clock::spawn_local(async move {
             Box::pin(fastcgi(&f, &level, &update, None)).await;
             if let Some(zone) = zone { zone.release(&key); }
         }));
@@ -2325,7 +2325,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Box::new(move |said: &[u8]| log_at(&logs, &req, "error", &format!("FastCGI sent in stderr: \"{}\" while reading upstream", String::from_utf8_lossy(said).trim_end()), &url)) as Box<dyn Fn(&[u8])>
         });
         let failed = crate::stream::Failed::default();
-        tokio::task::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout.saturating_add(Duration::from_secs(1)), (home, stderr), (failed.clone(), buffered)));
+        crate::clock::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout.saturating_add(Duration::from_secs(1)), (home, stderr), (failed.clone(), buffered)));
         let sizes = fastcgi_sizes(level, buffered);
         out.append(&mut body);
         let rest = Rest { conn: Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: Instant::now(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None };
@@ -4097,7 +4097,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let (p, level, update, prefix) = (p.clone(), level.clone(), updater(r), prefix.to_string());
         if let Some(Some(noted)) = refresh { noted.hand_over(); }
         let (zone, key) = (cache.cloned(), key.clone());
-        *r.shared.background.lock().unwrap() = Some(tokio::task::spawn_local(async move {
+        *r.shared.background.lock().unwrap() = Some(crate::clock::spawn_local(async move {
             Box::pin(proxy(&p, &level, &update, &prefix, None)).await;
             if let Some(zone) = zone { zone.release(&key); }
         }));
@@ -4233,7 +4233,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             (conn, _) => conn,
         };
         let slot = crate::h2::Slot::default();
-        let conn = conn.map(|c| if level.proxy_h2 { let (ours, theirs) = tokio::io::duplex(65536); tokio::task::spawn_local(crate::h2::upstream(c, theirs, if p.ssl { "https" } else { "http" }, level.proxy_buffer_size, slot.clone(), sending)); let mut c = Conn::new(Stream::Pipe(ours.into()), connecting); c.slot = Some(slot.clone()); c } else { c });
+        let conn = conn.map(|c| if level.proxy_h2 { let (ours, theirs) = tokio::io::duplex(65536); crate::clock::spawn_local(crate::h2::upstream(c, theirs, if p.ssl { "https" } else { "http" }, level.proxy_buffer_size, slot.clone(), sending)); let mut c = Conn::new(Stream::Pipe(ours.into()), connecting); c.slot = Some(slot.clone()); c } else { c });
         let begun = conn.is_ok();
         let mut fetched = match conn {
             Ok(conn) => {
@@ -5936,7 +5936,7 @@ pub(crate) mod tests {
             block_on(async {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let port = listener.local_addr().unwrap().port();
-                let upstream = tokio::task::spawn_local(async move {
+                let upstream = crate::clock::spawn_local(async move {
                     let (mut conn, _) = listener.accept().await.unwrap();
                     let mut seen = Vec::new();
                     let _ = conn.read_to_end(&mut seen).await;
@@ -6075,7 +6075,7 @@ pub(crate) mod tests {
     fn tunnel_passes_data_both_ways() {
         block_on(async {
             let ((mut accepted, mut client), (up, mut server)) = (pair().await, pair().await);
-            let t = tokio::task::spawn_local(async move { tunnel(&mut accepted, up, b"early", (Some(Duration::from_secs(5)), None)).await });
+            let t = crate::clock::spawn_local(async move { tunnel(&mut accepted, up, b"early", (Some(Duration::from_secs(5)), None)).await });
             let mut buf = [0u8; 4];
             let mut early = [0u8; 5];
             server.read_exact(&mut early).await.unwrap();
@@ -7432,7 +7432,7 @@ pub(crate) mod tests {
                 let (addr, count) = plays(&after_head(head, pieces, 200), closes);
                 let (http, mut want) = (passing(addr, directives), want.iter().map(|p| p.to_string()).collect::<Vec<_>>());
                 want[0].insert_str(0, sent_head);
-                tokio::task::spawn_local(async move {
+                crate::clock::spawn_local(async move {
                     let (_count, mut got) = (count, arrivals(&http, request).await);
                     let end = got.pop_if(|g| g.1 == "0\r\n\r\n").map(|g| g.1);
                     if let Some(end) = end { got.last_mut().unwrap().1 += &end; }
@@ -7482,7 +7482,7 @@ pub(crate) mod tests {
         block_on(async {
             let all: Vec<_> = cases.into_iter().map(|(head, pieces, closes, directives, request, want)| {
                 let name = format!("{head} {:?} {directives} {request}", pieces.iter().map(String::len).collect::<Vec<_>>());
-                tokio::task::spawn_local(async move {
+                crate::clock::spawn_local(async move {
                     let (client, task, mut server) = asked_through(directives, request).await;
                     let mut steps: Vec<(u128, usize)> = Vec::new();
                     let pieces = after_head(&head, &pieces.iter().map(String::as_str).collect::<Vec<_>>(), 0);
@@ -8057,7 +8057,7 @@ pub(crate) mod tests {
                 let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
                 let (stream, mut client) = pair().await;
                 let (addr, ssl) = ("127.0.0.1:8443".parse().unwrap(), Arc::new(crate::tls::Session { server_name: "sni".into(), ..Default::default() }));
-                let task = tokio::task::spawn_local(async move { connection(&config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new()).await });
+                let task = crate::clock::spawn_local(async move { connection(&config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new()).await });
                 if keepalive { client.write_all(b"GET / HTTP/1.1\r\nHost: sni\r\n\r\n").await.unwrap(); }
                 client.write_all(b"GET /x").await.unwrap();
                 let mut answer = Vec::new();
@@ -8710,7 +8710,7 @@ pub(crate) mod tests {
             (format!("{}ab", LENGTH.replace("30000", "2")), http10, "", format!("{}ab", head("Content-Length: 2\r\n", "close"))),
         ];
         at_once(RATES, |rate| block_on(async {
-            let all: Vec<_> = [false, true].into_iter().flat_map(|resets| cases.iter().cloned().map(move |c| (c, resets))).map(|((answer, request, directives, want), resets)| tokio::task::spawn_local(async move {
+            let all: Vec<_> = [false, true].into_iter().flat_map(|resets| cases.iter().cloned().map(move |c| (c, resets))).map(|((answer, request, directives, want), resets)| crate::clock::spawn_local(async move {
                 let directives = format!("{directives} {rate}");
                 assert_eq!(failed_on(&answer, resets, &directives, request).await, want, "{answer} {resets} {directives}");
             })).collect();
@@ -9095,7 +9095,7 @@ pub(crate) mod tests {
         ];
         let _busy = serving_on();
         block_on(async {
-            let all: Vec<_> = cases.into_iter().map(|(answers, directives, method, status, statuses)| tokio::task::spawn_local(async move {
+            let all: Vec<_> = cases.into_iter().map(|(answers, directives, method, status, statuses)| crate::clock::spawn_local(async move {
                 let servers: Vec<_> = answers.iter().map(|a| silent(a)).collect();
                 let config = passing_to(&servers.iter().map(|s| s.0).collect::<Vec<_>>(), directives);
                 let resp = answered(&config.servers[0], &format!("{method} / HTTP/1.0\n\n")).await;

@@ -462,7 +462,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         let Ok((conn, accepted)) = connecting.into_0rtt() else { return };
         handshaking.set(true);
         let done = handshaking.clone();
-        tokio::task::spawn_local(async move {
+        crate::clock::spawn_local(async move {
             accepted.await;
             done.set(false);
         });
@@ -487,9 +487,9 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let level = &crate::http::default_server(&config, listen).level;
     let session = Rc::new(Session { table: RefCell::new(Table::default()), grew: Notify::new(), decoder: RefCell::new(None), blocked: Cell::new(0), limits: level.large_header_buffers, timeout: level.client_header_timeout, conn: conn.clone() });
     let (peers, uni_session) = (conn.clone(), session.clone());
-    tokio::task::spawn_local(async move {
+    crate::clock::spawn_local(async move {
         while let Ok(uni) = peers.accept_uni().await {
-            tokio::task::spawn_local(unidirectional(uni_session.clone(), uni));
+            crate::clock::spawn_local(unidirectional(uni_session.clone(), uni));
         }
     });
     let (connected, active) = (Instant::now(), Rc::new(Active { count: Cell::new(0), done: Notify::new() }));
@@ -756,7 +756,7 @@ impl Session {
         let tx = decoder.get_or_insert_with(|| {
             let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
             let conn = self.conn.clone();
-            tokio::task::spawn_local(async move {
+            crate::clock::spawn_local(async move {
                 let Ok(mut stream) = conn.open_uni().await else { return };
                 let mut out = vec![DECODER];
                 while let Some(bytes) = rx.recv().await {
@@ -1044,11 +1044,11 @@ mod tests {
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             let (serving, noted) = (endpoint.clone(), seen.clone());
-            tokio::task::spawn_local(async move {
+            crate::clock::spawn_local(async move {
                 while let Some(incoming) = serving.accept().await {
                     noted.borrow_mut().push(incoming.remote_address_validated());
                     if let Some(incoming) = admitted(incoming, true) {
-                        tokio::task::spawn_local(async move { if let Ok(conn) = incoming.await { conn.closed().await; } });
+                        crate::clock::spawn_local(async move { if let Ok(conn) = incoming.await { conn.closed().await; } });
                     }
                 }
             });
@@ -1140,7 +1140,7 @@ mod tests {
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             let serving = endpoint.clone();
-            tokio::task::spawn_local(async move {
+            crate::clock::spawn_local(async move {
                 let incoming = serving.accept().await.unwrap();
                 connection(config, incoming, "127.0.0.1:1".parse().unwrap(), Busy::new()).await;
             });
@@ -1222,13 +1222,13 @@ mod tests {
             let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
             let at = endpoint.local_addr().unwrap();
             let (tell, mut told) = mpsc::unbounded_channel();
-            tokio::task::spawn_local(async move {
+            crate::clock::spawn_local(async move {
                 while let Some(incoming) = endpoint.accept().await {
                     let mut connecting = incoming.accept().unwrap();
                     let data = connecting.handshake_data().await.unwrap().downcast::<Handshake>().unwrap();
                     let (conn, _) = connecting.into_0rtt().ok().unwrap();
                     let _ = tell.send((data.reused, data.early, data.server_name));
-                    tokio::task::spawn_local(async move { conn.closed().await });
+                    crate::clock::spawn_local(async move { conn.closed().await });
                 }
             });
             let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();

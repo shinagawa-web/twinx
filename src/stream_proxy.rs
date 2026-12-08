@@ -1100,7 +1100,7 @@ pub fn resolving(config: &crate::conf::Config) -> Vec<tokio::task::JoinHandle<()
     for g in config.stream.iter().flat_map(|s| s.group.iter().chain(s.groups.iter())).filter(|g| !g.resolving.is_empty()) {
         if !groups.iter().any(|known| Arc::ptr_eq(known, g)) { groups.push(g) }
     }
-    groups.into_iter().map(|g| tokio::task::spawn_local(g.clone().keep_resolved())).collect()
+    groups.into_iter().map(|g| crate::clock::spawn_local(g.clone().keep_resolved())).collect()
 }
 
 async fn resolve(server: &Server, session: &Session<'_>, value: &str) -> Option<Vec<SocketAddr>> {
@@ -1529,7 +1529,7 @@ mod tests {
     fn a_half_closed_side_is_shut_down_on_the_other_and_the_rest_still_flows() {
         crate::stream::block_on(async {
             let ((mut client, mut client_end), (mut up, mut up_end)) = (tokio::io::duplex(64), tokio::io::duplex(64));
-            let piping = tokio::task::spawn_local(async move { pipe(&mut client, &mut up, Duration::from_secs(5), (0, 0), &Traffic::default(), (true, BUFFER)).await });
+            let piping = crate::clock::spawn_local(async move { pipe(&mut client, &mut up, Duration::from_secs(5), (0, 0), &Traffic::default(), (true, BUFFER)).await });
             client_end.shutdown().await.unwrap();
             let mut got = Vec::new();
             assert_eq!(up_end.read_to_end(&mut got).await.unwrap(), 0);
@@ -1611,7 +1611,7 @@ mod tests {
             let server = Arc::new(Server { listen: vec![local], pass: Some(backend.local_addr().unwrap()), bind, ..Server::default() });
             let _client = TcpStream::connect(local).await.unwrap();
             let (accepted, peer) = front.accept().await.unwrap();
-            tokio::task::spawn_local(serve(server, accepted, (local, peer, local)));
+            crate::clock::spawn_local(serve(server, accepted, (local, peer, local)));
             assert_eq!(backend.accept().await.unwrap().1.ip().to_string(), "127.0.0.2");
         });
     }
@@ -1650,7 +1650,7 @@ mod tests {
             let server = Arc::new(Server { listen: vec![local], pass: Some(pass), proxy_protocol: true, ..Server::default() });
             let mut client = TcpStream::connect(local).await.unwrap();
             let (accepted, peer) = front.accept().await.unwrap();
-            tokio::task::spawn_local(serve(server, accepted, (local, peer, local)));
+            crate::clock::spawn_local(serve(server, accepted, (local, peer, local)));
             let (mut theirs, _) = backend.accept().await.unwrap();
             client.write_all(b"ping").await.unwrap();
             let head = format!("PROXY TCP4 127.0.0.1 127.0.0.1 {} {}\r\nping", peer.port(), local.port());
@@ -1680,7 +1680,7 @@ mod tests {
             let server = Arc::new(Server { listen: vec![local], pass: Some(pass), proxy_protocol: true, proxy_ssl, ..Server::default() });
             let mut client = TcpStream::connect(local).await.unwrap();
             let (accepted, peer) = front.accept().await.unwrap();
-            tokio::task::spawn_local(serve(server, accepted, (local, peer, local)));
+            crate::clock::spawn_local(serve(server, accepted, (local, peer, local)));
             let (mut theirs, _) = backend.accept().await.unwrap();
             let head = format!("PROXY TCP4 127.0.0.1 127.0.0.1 {} {}\r\n", peer.port(), local.port());
             let mut got = vec![0; head.len()];
@@ -2155,7 +2155,7 @@ mod tests {
                 let mut client = tokio::net::UnixStream::connect(&path).await.unwrap();
                 let (accepted, peer) = crate::unix::accept(&listener).unwrap();
                 accepted.set_nonblocking(true).unwrap();
-                tokio::task::spawn_local(serve(answer(trusted), TcpStream::from_std(accepted).unwrap(), (addr, peer, addr)));
+                crate::clock::spawn_local(serve(answer(trusted), TcpStream::from_std(accepted).unwrap(), (addr, peer, addr)));
                 client.write_all(b"PROXY TCP4 10.0.0.1 10.0.0.2 1 2\r\n").await.unwrap();
                 let mut got = String::new();
                 client.read_to_string(&mut got).await.unwrap();
@@ -2178,7 +2178,7 @@ mod tests {
             let server = Arc::new(Server { listen: vec![local], pass: Some(crate::unix::addr(&path)), proxy_protocol: true, ..Server::default() });
             let mut client = TcpStream::connect(local).await.unwrap();
             let (accepted, peer) = front.accept().await.unwrap();
-            tokio::task::spawn_local(serve(server, accepted, (local, peer, local)));
+            crate::clock::spawn_local(serve(server, accepted, (local, peer, local)));
             let (mut theirs, _) = backend.accept().await.unwrap();
             client.write_all(b"ping").await.unwrap();
             let head = format!("PROXY TCP4 127.0.0.1 127.0.0.1 {} {}\r\nping", peer.port(), local.port());

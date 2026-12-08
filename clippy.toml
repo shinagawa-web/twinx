@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "tokio::task::spawn_local", reason = "spawn through crate::clock::spawn_local so every poll refreshes the tick" },
+]

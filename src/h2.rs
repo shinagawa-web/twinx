@@ -1381,7 +1381,7 @@ mod tests {
         let slot = Slot::default();
         let told = slot.clone();
         let answer = crate::stream::block_on(async {
-            let bridge = tokio::task::spawn_local(upstream(Stream::Pipe(up.into()), theirs, "http", 4096, slot));
+            let bridge = crate::clock::spawn_local(upstream(Stream::Pipe(up.into()), theirs, "http", 4096, slot));
             ours.write_all(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n").await.unwrap();
             let mut server = Some(server);
             for piece in pieces {
@@ -1487,7 +1487,7 @@ mod tests {
         for (sent, room) in [(Vec::new(), 1 << 16), (head.clone(), 1 << 16), ([head, pings].concat(), 256)] {
             crate::stream::block_on(async {
                 let ((mut ours, theirs), (up, mut server)) = (tokio::io::duplex(1 << 16), tokio::io::duplex(room));
-                let bridge = tokio::task::spawn_local(upstream(Stream::Pipe(up.into()), theirs, "http", 4096, Slot::default()));
+                let bridge = crate::clock::spawn_local(upstream(Stream::Pipe(up.into()), theirs, "http", 4096, Slot::default()));
                 ours.write_all(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n").await.unwrap();
                 let _ = crate::stream::within(Some(Duration::from_millis(50)), server.write_all(&sent)).await;
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1502,7 +1502,7 @@ mod tests {
     fn a_full_pipe_holds_the_server_back() {
         crate::stream::block_on(async {
             let ((mut ours, theirs), (up, mut server)) = (tokio::io::duplex(1 << 16), tokio::io::duplex(1 << 16));
-            let bridge = tokio::task::spawn_local(upstream(Stream::Pipe(up.into()), theirs, "http", 4096, Slot::default()));
+            let bridge = crate::clock::spawn_local(upstream(Stream::Pipe(up.into()), theirs, "http", 4096, Slot::default()));
             ours.write_all(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n").await.unwrap();
             server.write_all(&framed(HEADERS, END_HEADERS, 1, &header_block(200, &[], false))).await.unwrap();
             let mut sent = 0;
@@ -1802,7 +1802,7 @@ mod tests {
         for (framing, want, end) in [(Framing { authority: false, ..GET }, "host: h", END_STREAM), (Framing { length: 2, ..GET }, ":authority: h", 0)] {
             crate::stream::block_on(async {
                 let ((mut ours, theirs), (up, mut server)) = (tokio::io::duplex(1 << 16), tokio::io::duplex(1 << 16));
-                tokio::task::spawn_local(upstream_framed(Stream::Pipe(up.into()), theirs, ("http", 4096, Slot::default()), framing));
+                crate::clock::spawn_local(upstream_framed(Stream::Pipe(up.into()), theirs, ("http", 4096, Slot::default()), framing));
                 ours.write_all(b"GET / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nContent-Length: 9\r\nTE: trailers\r\n\r\n").await.unwrap();
                 let mut got = Vec::new();
                 let at = PREFACE.len() + 9 + 18 + 9 + 4;
@@ -1822,7 +1822,7 @@ mod tests {
         for size in [0, 1, 100, 16384, 1 << 24] {
             crate::stream::block_on(async {
                 let ((mut ours, theirs), (up, mut server)) = (tokio::io::duplex(1 << 16), tokio::io::duplex(1 << 16));
-                tokio::task::spawn_local(upstream_framed(Stream::Pipe(up.into()), theirs, ("http", 4096, Slot::default()), Framing { length: 20000, ..GET }));
+                crate::clock::spawn_local(upstream_framed(Stream::Pipe(up.into()), theirs, ("http", 4096, Slot::default()), Framing { length: 20000, ..GET }));
                 ours.write_all(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 20000\r\n\r\n").await.unwrap();
                 server.write_all(&framed(SETTINGS, 0, 0, &[&[0, 5][..], &u32::to_be_bytes(size)].concat())).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(5)).await;
