@@ -429,7 +429,7 @@ def seconds_of(data):
 def read_seconds(path):
     try:
         return seconds_of(json.loads(Path(path).read_text())) if path else {}
-    except (OSError, ValueError):
+    except Exception:
         return {}
 
 

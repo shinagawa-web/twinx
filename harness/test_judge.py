@@ -955,6 +955,12 @@ class Shards(unittest.TestCase):
         self.assertEqual(plan, run_tests.plan_split(self.FILES, 4, {}))
         self.assertEqual(sorted(plan["files"]), sorted(self.FILES))
 
+    def test_a_huge_integer_in_the_seconds_record_reads_as_no_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "twinx-seconds.json")
+            path.write_text('{"files": {"a.t": {"seconds": 1%s}}}' % ("0" * 399))
+            self.assertEqual(run_tests.read_seconds(path), {})
+
     def test_seconds_keep_only_test_files_with_real_seconds(self):
         data = {"files": {"a.t": {"seconds": 3}, "b.t": {"seconds": 0}, "c.t": {"seconds": True},
                           "d.t": {"seconds": float("nan")}, "../e.t": {"seconds": 1.0},
