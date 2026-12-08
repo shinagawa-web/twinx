@@ -45,12 +45,13 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     crate::h3::bind(config)?;
     crate::stream_udp::bind(config)?;
-    let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map_or(crate::conf::LISTEN_BACKLOG, |b| b.1);
-    let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr));
-    let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or([None; 2], |b| b.1);
-    let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && config.servers.iter().any(|s| s.reuseport.contains(&(addr, false)));
+    let listening = |addr: SocketAddr| config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
+    let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map(|b| b.1).or(listening(addr).backlog).unwrap_or(crate::conf::LISTEN_BACKLOG);
+    let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr)) && !listening(addr).ipv6only_off;
+    let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or_else(|| listening(addr).buffers, |b| b.1);
+    let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && (config.servers.iter().any(|s| s.reuseport.contains(&(addr, false))) || listening(addr).reuseport);
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
-    let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(Default::default, |o| o.1);
+    let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(|| listening(addr).opts, |o| o.1);
     let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr), &config.alert_logs), |o| -> std::io::Result<TcpListener> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         alert(&config.alert_logs, configure(&o.0, addr, backlog(addr), buffers(addr), sockopts(addr)));
@@ -70,7 +71,7 @@ pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::R
 
 fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], reuseport: bool, opts: crate::conf::SockOpts, alerts: &[Arc<crate::log::Log>]) -> std::io::Result<TcpListener> {
     if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
-    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
+    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, opts.multipath.then_some(socket2::Protocol::from(libc::IPPROTO_MPTCP)))?;
     socket.set_reuse_address(true)?;
     if reuseport { socket.set_reuse_port(true)?; }
     if let Some(n) = rcvbuf { socket.set_recv_buffer_size(n)?; }
@@ -7788,7 +7789,7 @@ pub(crate) mod tests {
         let (addr, _count) = plays(&pieces, false);
         let run = |directives: &str| block_on(async {
             let served = served_by(&passing(addr, directives)).await;
-            while std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis() > 600 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            while !(50..=600).contains(&std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis()) { tokio::time::sleep(Duration::from_millis(1)).await; }
             arrivals_on(served, HTTP11).await
         });
         let got = run("limit_rate 2000;");

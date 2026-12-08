@@ -27,6 +27,16 @@ pub(super) const HTTP2_NOTES: &[(&str, &str, &str)] = &[
     ),
     (
         "validated",
+        "http2_recv_buffer_size",
+        "only sizes the buffer each nginx worker reads HTTP/2 frames into; a smaller one only makes nginx read in more steps, and the answers are the same. twinx checks the size as nginx does: more than 16 bytes, in the http block only.",
+    ),
+    (
+        "validated",
+        "http2_streams_index_size",
+        "only sizes the hash nginx finds a connection's streams in; every stream is found whatever the size, and the answers are the same. twinx checks the value as nginx does: a power of two.",
+    ),
+    (
+        "validated",
         "http2_pool_size",
         "only sizes the memory pool nginx gives an HTTP/2 connection while it reads and sends frames; no answer changes. twinx checks the size as nginx does: no less than 112 and a multiple of 16.",
     ),

@@ -13,6 +13,32 @@ pub(super) fn so_keepalive(value: &str, earlier: Option<(bool, [u32; 3])>) -> Op
     }
 }
 
+pub(super) fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listening, String> {
+    let mut l = Listening::default();
+    for a in args {
+        let (name, value) = a.split_once('=').map_or((a.as_str(), None), |(n, v)| (n, Some(v)));
+        let key = if value.is_some() { format!("{name}=") } else { name.to_string() };
+        if !allowed.contains(&key.as_str()) { return Err(format!("invalid parameter \"{a}\" in {at}")) }
+        let invalid = || format!("invalid {name} \"{a}\" in {at}");
+        match (name, value) {
+            ("backlog", Some(v)) => l.backlog = Some(v.parse::<i32>().ok().filter(|n| *n != 0 && atoi(v)).ok_or_else(invalid)?),
+            ("rcvbuf", Some(v)) => l.buffers[0] = Some(size(v).map_err(|_| invalid())? as usize),
+            ("sndbuf", Some(v)) => l.buffers[1] = Some(size(v).map_err(|_| invalid())? as usize),
+            ("fastopen", Some(v)) => l.opts.fastopen = Some(v.parse::<i64>().ok().filter(|_| atoi(v)).ok_or_else(invalid)? as i32),
+            ("so_keepalive", Some(v)) => l.opts.keepalive = Some(so_keepalive(v, l.opts.keepalive).ok_or_else(|| format!("invalid so_keepalive value: \"{v}\" in {at}"))?),
+            ("ipv6only", Some("on")) => l.ipv6only_off = false,
+            ("ipv6only", Some("off")) => l.ipv6only_off = true,
+            ("ipv6only", Some(v)) if v.starts_with('o') => return Err(format!("invalid ipv6only flags \"{v}\" in {at}")),
+            ("ipv6only", Some(_)) => return Err(format!("invalid parameter \"{a}\" in {at}")),
+            ("deferred", None) => l.opts.deferred = true,
+            ("multipath", None) => l.opts.multipath = true,
+            ("reuseport", None) => l.reuseport = true,
+            _ => {}
+        }
+    }
+    Ok(l)
+}
+
 pub(super) fn listen_ports(arg: &str) -> Result<Vec<SocketAddr>, String> {
     if let Some(path) = arg.strip_prefix("unix:") { return Ok(vec![crate::unix::addr(Path::new(path))]) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);

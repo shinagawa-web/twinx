@@ -28,6 +28,8 @@ mod config;
 mod h2;
 mod h3;
 mod http;
+#[allow(dead_code)]
+mod ktls;
 mod log;
 mod lua_directives;
 mod mail;
