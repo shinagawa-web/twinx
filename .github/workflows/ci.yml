@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   shard:
-    name: nginx-tests ${{ matrix.shard }}/4
+    name: nginx-tests ${{ matrix.shard }}/2
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -110,7 +110,7 @@ jobs:
           sys.path.insert(0, sys.argv[1])
           import run_tests
           files = run_tests.run_files()
-          print(json.dumps(run_tests.plan_split(files, 4, run_tests.planned_seconds(files))))' \
+          print(json.dumps(run_tests.plan_split(files, 2, run_tests.planned_seconds(files))))' \
             "$PWD/harness" > "$CI_DIR/out/split.json"
 
       - name: Measure the pull request
@@ -118,7 +118,7 @@ jobs:
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
-          SHARD: ${{ matrix.shard }}/4
+          SHARD: ${{ matrix.shard }}/2
           VERDICT_STEP: 'true'
         run: harness/ci.sh pr
 
@@ -208,6 +208,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      pull-requests: write
     env:
       BRANCH: ${{ github.event.pull_request.head.ref }}
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -246,7 +247,7 @@ jobs:
           problem=
           [ "$SHARD_RESULT" = success ] || problem="the nginx-tests shards did not finish ($SHARD_RESULT)"
           [ "$UNIT_RESULT" = success ] || problem="${problem:+$problem; }the unit-test job did not finish ($UNIT_RESULT)"
-          for i in 1 2 3 4; do
+          for i in 1 2; do
             d="$RUNNER_TEMP/parts-download/ci-part-shard-$i-$PR_NUMBER"
             [ -d "$d" ] && cp -r "$d" "$PARTS/shard-$i" || problem="${problem:+$problem; }no results from shard $i"
           done
@@ -296,21 +297,12 @@ jobs:
             ${{ runner.temp }}/ci/out/comment.md
           if-no-files-found: ignore
 
-  comment:
-    needs: ci
-    if: ${{ !cancelled() && needs.ci.result != 'skipped' && github.event.pull_request.head.repo.full_name == github.repository }}
-    runs-on: ubuntu-24.04
-    permissions:
-      pull-requests: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: ci-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
-        continue-on-error: true
       - name: Comment the verdict on the pull request
+        if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          [ -f comment.md ] || printf '## ci: fail\n\nCI did not finish; see the workflow run.\n' > comment.md
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md
+          comment="$RUNNER_TEMP/ci/out/comment.md"
+          [ -f "$comment" ] || { mkdir -p "$(dirname "$comment")"; printf '## ci: fail\n\nCI did not finish; see the workflow run.\n' > "$comment"; }
+          gh pr comment "$PR_NUMBER" --body-file "$comment"
