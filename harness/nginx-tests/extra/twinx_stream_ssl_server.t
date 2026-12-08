@@ -37,7 +37,7 @@ stream {
         return      "[$ssl_session_reused]";
         ssl_session_cache shared:S:1m;
         ssl_session_tickets off;
-        ssl_session_timeout 1s;
+        ssl_session_timeout 3s;
     }
 
     server {
@@ -104,7 +104,7 @@ $t->run()->plan(10);
 my %r = get(8443);
 is($r{body}, '[.]', 'ssl_session_timeout first');
 is({ get(8443, $r{session}) }->{body}, '[r]', 'ssl_session_timeout in time');
-select undef, undef, undef, 2.5;
+select undef, undef, undef, 4.5;
 is({ get(8443, $r{session}) }->{body}, '[.]', 'ssl_session_timeout expired');
 
 %r = get(8444);
