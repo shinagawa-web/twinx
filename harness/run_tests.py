@@ -33,6 +33,8 @@ TWINX_BINARY = "/usr/local/bin/twinx"
 CHECK_WRAPPER = HARNESS / "check-configs.sh"
 SECONDS_FILE = HARNESS / "seconds.json"
 DEFAULT_SECONDS = 5.0
+SHARD_COUNT = 2
+SECONDS_MOVED = 2.0
 CHECK_BINARY = "/usr/local/bin/twinx-check-configs"
 TIMEOUT = 300
 
@@ -496,6 +498,20 @@ def planned_seconds(files, path=SECONDS_FILE):
 def plan_split(files, count, seconds):
     parts = shard_files(files, count, seconds)
     return {"count": count, "files": {name: i + 1 for i, part in enumerate(parts) for name in part}}
+
+
+def seconds_refresh(files, older, fresh, count=SHARD_COUNT, moved=SECONDS_MOVED):
+    record = record_seconds(older, fresh)
+    newer = seconds_of(record)
+
+    def planned(known):
+        return plan_split(files, count, {name: known.get(name, DEFAULT_SECONDS) for name in files})
+
+    split_changed = planned(older) != planned(newer)
+    moved_files = sorted(name for name in newer
+                         if name not in older or abs(newer[name] - older[name]) > moved)
+    return {"record": record, "split_changed": split_changed, "moved": moved_files,
+            "needed": split_changed or bool(moved_files)}
 
 
 def read_split(path):

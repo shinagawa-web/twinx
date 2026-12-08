@@ -1055,8 +1055,38 @@ class Shards(unittest.TestCase):
         self.assertNotIn("needs: main", judge_yml)
         self.assertNotIn("needs.main", judge_yml)
         self.assertIn('git rev-parse HEAD^2)" = "$PR_HEAD"', judge_yml.split("\n  ci:\n", 1)[1])
-        self.assertIn("restore-keys: twinx-seconds-", caches)
-        self.assertIn("key: twinx-seconds-${{ github.sha }}", caches)
+        self.assertNotIn("twinx-seconds", caches)
+        self.assertNotIn("seconds", caches)
+
+    def test_refresh_opens_a_pull_request_only_when_the_split_or_the_seconds_move(self):
+        files = ["a.t", "b.t", "c.t", "d.t"]
+        older = {"a.t": 30.0, "b.t": 20.0, "c.t": 10.0, "d.t": 5.0}
+        same = run_tests.seconds_refresh(files, older, {"a.t": 29.5, "b.t": 21.0}, count=2, moved=2.0)
+        self.assertFalse(same["needed"])
+        self.assertEqual(same["moved"], [])
+        self.assertEqual(run_tests.seconds_of(same["record"]), {"a.t": 29.5, "b.t": 21.0, "c.t": 10.0, "d.t": 5.0})
+        moved = run_tests.seconds_refresh(files, older, {"d.t": 7.5}, count=2, moved=2.0)
+        self.assertFalse(moved["split_changed"])
+        self.assertEqual(moved["moved"], ["d.t"])
+        self.assertTrue(moved["needed"])
+        split = run_tests.seconds_refresh(files, older, {"d.t": 1.0, "c.t": 1.0, "b.t": 1.0, "a.t": 1.0},
+                                          count=2, moved=100.0)
+        self.assertTrue(split["split_changed"])
+        self.assertTrue(split["needed"])
+        new = run_tests.seconds_refresh(files + ["e.t"], older, {"e.t": 5.0}, count=2, moved=2.0)
+        self.assertEqual(new["moved"], ["e.t"])
+
+    def test_refresh_workflow_writes_the_seconds_and_asks_for_auto_merge(self):
+        root = Path(run_tests.__file__).resolve().parent.parent / ".github" / "workflows"
+        text = (root / "seconds-refresh.yml").read_text()
+        self.assertIn("schedule:", text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn("run_tests.seconds_refresh(run_tests.run_files()", text)
+        self.assertIn("judged_seconds", text)
+        self.assertIn("python3 harness/test_ci.py", text)
+        self.assertIn("gh pr merge", text)
+        self.assertIn("--squash --auto", text)
+        self.assertIn(f"shard: {list(range(1, run_tests.SHARD_COUNT + 1))}", (root / "ci.yml").read_text())
 
     def test_shard_needs_a_handed_split(self):
         script = str(Path(run_tests.__file__))
