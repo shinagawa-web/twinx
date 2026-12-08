@@ -199,6 +199,8 @@ def main():
     parser.add_argument("--head", required=True, help="the pull request head commit")
     parser.add_argument("--build", required=True, choices=["success", "failure", "skipped"])
     parser.add_argument("--test", required=True, choices=["success", "failure", "skipped"])
+    parser.add_argument("--judge-tests", default="skipped", choices=["success", "failure", "skipped"],
+                        help="the pull request's harness/test_judge.py, run in a container by judge.sh unit")
     parser.add_argument("--build-errors",
                         help="the compiler's error lines judge.sh saved when the build failed")
     parser.add_argument("--reference", required=True, help="run_tests.py results for nginx")
@@ -221,6 +223,8 @@ def main():
         problems.append("cargo build failed")
     if args.test == "failure":
         problems.append("cargo test failed")
+    if args.judge_tests == "failure":
+        problems.append("harness/test_judge.py failed")
     extra_tests = pr_extra_tests(args.pr_extra_tests)
     if args.docs_only:
         verdict = {"branch": args.branch, "base": args.base, "head": args.head,
