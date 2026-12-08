@@ -320,9 +320,11 @@ judged = [
   "ssl_conf_command.t",
   "ssl_crl.t",
   "ssl_curve.t",
+  "ssl_engine_keys.t",
   "ssl_ktls.t",
   "ssl_ocsp.t",
   "ssl_password_file.t",
+  "ssl_provider_keys.t",
   "ssl_proxy_protocol.t",
   "ssl_proxy_upgrade.t",
   "ssl_reject_handshake.t",
@@ -468,10 +470,7 @@ judged = [
   "worker_shutdown_timeout_stream.t",
   "working_directory.t",
 ]
-pending = [
-  "ssl_engine_keys.t",
-  "ssl_provider_keys.t",
-]
+pending = []
 root = [
   "h3_bpf.t",
   "h3_bpf_upgrade.t",
