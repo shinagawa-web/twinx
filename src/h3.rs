@@ -76,25 +76,42 @@ pub fn bind(config: &Config) -> Result<(), String> {
     let mut key = [0; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key).map_err(|_| "RAND_bytes() failed".to_string())?;
     *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key;
-    let mut addrs = Vec::new();
-    for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let get = |addr: SocketAddr| sockets.iter().find(|o| o.1 == addr).map_or_else(|| udp(addr), |o| o.0.try_clone());
-    let bound = addrs.into_iter().map(|addr| get(addr).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect::<Result<Vec<_>, _>>()?;
+    let bound = open(config, &sockets)?;
     *sockets = bound;
     Ok(())
 }
 
-fn udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)]) -> Result<Vec<(UdpSocket, SocketAddr)>, String> {
+    let mut addrs = Vec::new();
+    for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    let reuseport = |addr: SocketAddr| config.servers.iter().any(|s| s.reuseport.contains(&(addr, true)));
+    let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
+    let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr).nth(n).map_or_else(|| udp(addr, reuseport(addr)), |o| -> std::io::Result<UdpSocket> {
+        if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
+        o.0.try_clone()
+    });
+    addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
+}
+
+fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, SocketAddr)> {
+    sockets.iter().enumerate().filter(|(i, (_, addr))| {
+        let clones: Vec<usize> = sockets.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
+        clones.len() == 1 || clones.get(worker % clones.len()) == Some(i)
+    }).filter_map(|(_, (s, a))| Some((s.try_clone().ok()?, *a))).collect()
+}
+
+fn udp(addr: SocketAddr, reuseport: bool) -> std::io::Result<UdpSocket> {
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
     socket.set_reuse_address(true)?;
+    if reuseport { socket.set_reuse_port(true)?; }
     if addr.is_ipv6() { socket.set_only_v6(true)?; }
     socket.bind(&addr.into())?;
     Ok(socket.into())
 }
 
-pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
-    let sockets: Vec<_> = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))).collect();
+pub fn serve(config: &Arc<Config>, worker: usize) -> Vec<tokio::task::JoinHandle<()>> {
+    let sockets = own(&SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), worker);
     sockets.into_iter().filter_map(|(socket, addr)| {
         let endpoint = endpoint(config, socket, addr)?;
         let retry = crate::http::default_server(config, addr).level.quic_retry;
@@ -1002,6 +1019,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn binds_a_quic_socket_for_each_worker_with_reuseport() {
+        let addr = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let bound = |conf: &str, option: &str| {
+            let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} quic {option}; }} }}");
+            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let sockets = open(&config, &[]).unwrap();
+            let reuse: Vec<bool> = sockets.iter().map(|s| socket2::SockRef::from(&s.0).reuse_port().unwrap()).collect();
+            assert_eq!(open(&config, &sockets).unwrap().len(), sockets.len());
+            let served: Vec<usize> = (0..sockets.len()).map(|w| own(&sockets, w).len()).collect();
+            assert_eq!(served, vec![1; sockets.len()]);
+            reuse
+        };
+        assert_eq!(bound("worker_processes 2;", "reuseport"), [true, true]);
+        assert_eq!(bound("worker_processes 1;", "reuseport"), [true]);
+        assert_eq!(bound("worker_processes 2; master_process off;", "reuseport"), [true]);
+        assert_eq!(bound("worker_processes 2;", ""), [false]);
+    }
+
+    #[test]
+    fn each_worker_serves_its_own_reuseport_socket_and_every_shared_one() {
+        let one: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let two: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let socket = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sockets = vec![(socket(), one), (socket(), one), (socket(), one), (socket(), two)];
+        let local = |s: &UdpSocket| s.local_addr().unwrap();
+        for worker in 0..3 {
+            let mine = own(&sockets, worker);
+            assert_eq!(mine.iter().map(|s| s.1).collect::<Vec<_>>(), [one, two]);
+            assert_eq!(local(&mine[0].0), local(&sockets[worker].0));
+            assert_eq!(local(&mine[1].0), local(&sockets[3].0));
+        }
+    }
+
+    #[test]
     fn the_same_host_key_gives_the_same_reset_and_token_keys() {
         use quinn_proto::crypto::{HandshakeTokenKey, HmacKey};
         let (reset, token) = host_keys(b"host key one");
@@ -1103,7 +1154,7 @@ mod tests {
     fn quic_gso_off_sends_one_datagram_a_call() {
         crate::stream::block_on(async {
             let wrapped = || {
-                let socket = udp("127.0.0.1:0".parse().unwrap()).unwrap();
+                let socket = udp("127.0.0.1:0".parse().unwrap(), false).unwrap();
                 socket.set_nonblocking(true).unwrap();
                 quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).unwrap()
             };
