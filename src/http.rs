@@ -8054,8 +8054,10 @@ pub(crate) mod tests {
                 if keepalive { client.write_all(b"GET / HTTP/1.1\r\nHost: sni\r\n\r\n").await.unwrap(); }
                 client.write_all(b"GET /x").await.unwrap();
                 let mut answer = Vec::new();
-                let _ = within(Some(Duration::from_secs(3)), client.read_to_end(&mut answer)).await;
+                let closed = within(Some(Duration::from_secs(3)), client.read_to_end(&mut answer)).await.is_some();
+                drop(client);
                 within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+                assert!(closed, "{default} {sni}");
                 assert_eq!(String::from_utf8_lossy(&answer).matches("HTTP/1.1 200").count(), usize::from(keepalive), "{default} {sni}");
             });
         }
