@@ -1450,7 +1450,7 @@ impl Builder<'_> {
                 let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
                 let has = |w: &str| e.args[1..].iter().any(|a| a == w);
                 let clashes = [("fastopen", params.opts.fastopen.is_some()), ("backlog", params.backlog.is_some()), ("deferred", params.opts.deferred), ("multipath", params.opts.multipath), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
-                if let Some((p, _)) = clashes.iter().find(|c| udp && c.1) { return Err(format!("\"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
+                if let Some((p, _)) = clashes.iter().find(|c| udp && c.1) { return Err(format!("\"listen\" directive \"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
                 for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
                 if params != crate::conf::Listening::default() { if udp { server.udp_sockets.push((addr, params)) } else { server.sockets.push((addr, params)) } }
                 if seen.contains(&(addr, udp)) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
@@ -2211,7 +2211,7 @@ impl Builder<'_> {
                     if quic {
                         let has = |w: &str| d.args[1..].iter().any(|a| a == w || a.split_once('=').is_some_and(|(n, _)| n == w));
                         let given = [("fastopen", opts.fastopen.is_some()), ("backlog", has("backlog")), ("deferred", opts.deferred), ("multipath", has("multipath")), ("ssl", has("ssl")), ("http2", has("http2")), ("so_keepalive", opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
-                        if let Some((name, _)) = given.iter().find(|(_, on)| *on) { return Err(format!("\"{name}\" parameter is incompatible with \"quic\" in {}", d.at)); }
+                        if let Some((name, _)) = given.iter().find(|(_, on)| *on) { return Err(format!("\"listen\" directive \"{name}\" parameter is incompatible with \"quic\" in {}", d.at)); }
                     }
                     if !ipv6only { s.ipv6only_off.extend(&addrs); }
                     s.listen.extend(addrs);

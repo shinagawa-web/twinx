@@ -265,9 +265,9 @@ fn stream_servers_pass_connections_on() {
     assert_eq!(err("stream { server { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:x; } }"), "invalid port in upstream \"127.0.0.1:x\" in t.conf:1");
     let c = build_text("stream { proxy_responses 1; server { listen 127.0.0.1:9000 udp; listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; proxy_requests 2; } }").unwrap();
     assert_eq!((c.stream[0].udp_listen.as_slice(), c.stream[0].listen.as_slice(), c.stream[0].requests, c.stream[0].responses), (&["127.0.0.1:9000".parse::<SocketAddr>().unwrap()][..], &["127.0.0.1:9000".parse::<SocketAddr>().unwrap()][..], 2, Some(1)));
-    assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl; proxy_pass 127.0.0.1:1; } }"), "\"ssl\" parameter is incompatible with \"udp\" in t.conf:1");
-    assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl backlog=10; proxy_pass 127.0.0.1:1; } }"), "\"backlog\" parameter is incompatible with \"udp\" in t.conf:1");
-    assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp so_keepalive=off multipath; proxy_pass 127.0.0.1:1; } }"), "\"multipath\" parameter is incompatible with \"udp\" in t.conf:1");
+    assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl; proxy_pass 127.0.0.1:1; } }"), "\"listen\" directive \"ssl\" parameter is incompatible with \"udp\" in t.conf:1");
+    assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp ssl backlog=10; proxy_pass 127.0.0.1:1; } }"), "\"listen\" directive \"backlog\" parameter is incompatible with \"udp\" in t.conf:1");
+    assert_eq!(err("stream { server { listen 127.0.0.1:9000 udp so_keepalive=off multipath; proxy_pass 127.0.0.1:1; } }"), "\"listen\" directive \"multipath\" parameter is incompatible with \"udp\" in t.conf:1");
     let c = build_text("stream { server { listen 127.0.0.1:9000 udp rcvbuf=64k sndbuf=32k reuseport; proxy_pass 127.0.0.1:1; } }").unwrap();
     assert_eq!(c.stream[0].udp_sockets[0].1.buffers, [Some(65536), Some(32768)]);
     assert!(c.stream[0].udp_sockets[0].1.reuseport);
