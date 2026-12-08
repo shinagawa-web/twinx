@@ -2451,6 +2451,7 @@ impl Config {
 fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
     let off = (d.name == "proxy_redirect" || d.name.starts_with("proxy_cookie_")) && before.iter().any(|b| b.name == d.name && b.args == ["off"]);
     if !off && REPEATED.contains(&d.name.as_str()) { return Ok(()) }
+    if d.name.starts_with("map_hash_") && before.iter().any(|b| b.name == "map") { return Err(format!("\"{}\" directive is duplicate in {}", d.name, d.at)) }
     let other = match d.name.as_str() { "root" => "alias", "alias" => "root", _ => "" };
     let field = |n: &str| match n { "proxy_downstream_buffer" | "proxy_upstream_buffer" => "proxy_buffer_size", _ => n }.to_string();
     let Some(b) = before.iter().find(|b| field(&b.name) == field(&d.name) || b.name == other) else { return Ok(()) };
