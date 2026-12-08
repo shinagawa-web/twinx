@@ -134,7 +134,29 @@ mod tests {
 
     fn local(test: impl Future<Output = ()> + 'static) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(refresh).build().unwrap();
-        tokio::task::LocalSet::new().block_on(&runtime, async { spawn_local(test).await.unwrap() });
+        tokio::task::LocalSet::new().block_on(&runtime, async { crate::clock::spawn_local(test).await.unwrap() });
+    }
+
+    #[test]
+    fn every_local_task_is_spawned_through_the_wrapper() {
+        let raw = concat!("tokio::task::", "spawn_local");
+        let wrapper = format!("    {raw}(async move {{");
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { dirs.push(path); continue }
+                if path.extension().is_none_or(|e| e != "rs") { continue }
+                let ours = path.ends_with("src/clock.rs");
+                for (n, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+                    if ours && line == wrapper { continue }
+                    let bare = line.match_indices(concat!("spawn_local", "(")).any(|(at, _)| !line[..at].ends_with("clock::"));
+                    if line.contains(raw) || bare { found.push(format!("{}:{}", path.display(), n + 1)) }
+                }
+            }
+        }
+        assert!(found.is_empty(), "spawn through crate::clock::spawn_local: {found:?}");
     }
 
     fn busy(ms: u64) {
