@@ -33,41 +33,41 @@ stream {
     %%TEST_GLOBALS_STREAM%%
 
     server {
-        listen 8080;
-        listen 8083;
-        listen 8090 udp;
+        listen %%PORT_8080%%;
+        listen %%PORT_8083%%;
+        listen %%PORT_8090_UDP%% udp;
         return "wildcard";
     }
 
     server {
-        listen 127.0.0.1:8080;
-        listen 127.0.0.1:8090 udp;
+        listen 127.0.0.1:%%PORT_8080%%;
+        listen 127.0.0.1:%%PORT_8090_UDP%% udp;
         return "specific";
     }
 
     server {
-        listen 192.0.2.1:8083;
+        listen 192.0.2.1:%%PORT_8083%%;
         return "absent";
     }
 
     server {
-        listen 127.0.0.1:8084;
-        listen 127.0.0.2:8084;
+        listen 127.0.0.1:%%PORT_8084%%;
+        listen 127.0.0.2:%%PORT_8084%%;
         return "specific";
     }
 }
 
 mail {
-    auth_http http://127.0.0.1:8099/;
+    auth_http http://127.0.0.1:%%PORT_8099%%/;
 
     server {
-        listen 8085;
+        listen %%PORT_8085%%;
         protocol smtp;
         server_name wildcard;
     }
 
     server {
-        listen 127.0.0.1:8085;
+        listen 127.0.0.1:%%PORT_8085%%;
         protocol smtp;
         server_name specific;
     }
@@ -80,23 +80,24 @@ $t->run();
 my %tcp = sockets(6, 1 << 10);
 my %udp = sockets(17, 0xffffffff);
 
-is(scalar @{$tcp{8080} || []}, 1, 'stream: one socket on the wildcard');
-is(tcp_read('127.0.0.1', 8080), 'specific', 'stream: server by local address');
-is(tcp_read('127.0.0.2', 8080), 'wildcard', 'stream: other address to wildcard');
-is(scalar @{$tcp{8083} || []}, 1, 'stream: address not on the host');
-is(scalar @{$tcp{8084} || []}, 2, 'stream: no wildcard, socket per address');
+is(scalar @{$tcp{port(8080)} || []}, 1, 'stream: one socket on the wildcard');
+is(tcp_read('127.0.0.1', port(8080)), 'specific', 'stream: server by local address');
+is(tcp_read('127.0.0.2', port(8080)), 'wildcard', 'stream: other address to wildcard');
+is(scalar @{$tcp{port(8083)} || []}, 1, 'stream: address not on the host');
+is(scalar @{$tcp{port(8084)} || []}, 2, 'stream: no wildcard, socket per address');
 
-is(scalar @{$udp{8090} || []}, 1, 'udp: one socket on the wildcard');
-is(udp_read('127.0.0.1', 8090), 'specific', 'udp: server by local address');
-is(udp_read('127.0.0.2', 8090), 'wildcard', 'udp: other address to wildcard');
+is(scalar @{$udp{port(8090)} || []}, 1, 'udp: one socket on the wildcard');
+is(udp_read('127.0.0.1', port(8090)), 'specific', 'udp: server by local address');
+is(udp_read('127.0.0.2', port(8090)), 'wildcard', 'udp: other address to wildcard');
 
-is(scalar @{$tcp{8085} || []}, 1, 'mail: one socket on the wildcard');
-like(tcp_read('127.0.0.1', 8085, 1), qr/^220 specific /, 'mail: server by local address');
-like(tcp_read('127.0.0.2', 8085, 1), qr/^220 wildcard /, 'mail: other address to wildcard');
+is(scalar @{$tcp{port(8085)} || []}, 1, 'mail: one socket on the wildcard');
+like(tcp_read('127.0.0.1', port(8085), 1), qr/^220 specific /, 'mail: server by local address');
+like(tcp_read('127.0.0.2', port(8085), 1), qr/^220 wildcard /, 'mail: other address to wildcard');
 
 $t->stop();
 
-like(refused($t), qr/bind\(\) to 0\.0\.0\.0:8081 failed \(98: Address already in use\)/,
+my $p = port(8081);
+like(refused($t), qr/bind\(\) to 0\.0\.0\.0:$p failed \(98: Address already in use\)/,
 	'stream bind beside wildcard: wildcard bind fails');
 
 ###############################################################################
@@ -107,8 +108,8 @@ sub refused {
 	unlink "$d/bind.log", "$d/bind.err";
 	$n->write_file_expand('bind.conf', "%%TEST_GLOBALS%%\ndaemon off;\n"
 		. "events {\n}\nstream {\n    %%TEST_GLOBALS_STREAM%%\n"
-		. "    server {\n        listen 8081;\n"
-		. "        listen 127.0.0.1:8081 bind;\n        return x;\n"
+		. "    server {\n        listen %%PORT_8081%%;\n"
+		. "        listen 127.0.0.1:%%PORT_8081%% bind;\n        return x;\n"
 		. "    }\n}\n");
 
 	my $pid = fork();
