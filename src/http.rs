@@ -41,15 +41,15 @@ const REASONS: &[(u16, &str)] = &[
 pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
     let mut addrs: Vec<SocketAddr> = Vec::new();
     for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
-    let bound = |a: &SocketAddr| config.servers.iter().any(|s| s.binds.contains(a));
-    let wild = |a: &SocketAddr| a.ip().is_unspecified() && !crate::unix::is(a);
-    let folded: Vec<SocketAddr> = addrs.iter().filter(|a| !wild(a) && !crate::unix::is(a) && !bound(a)).filter(|a| addrs.iter().any(|w| wild(w) && w.port() == a.port() && w.is_ipv4() == a.is_ipv4())).copied().collect();
-    addrs.retain(|a| !folded.contains(a));
-    let port = |a: &SocketAddr| (a.port(), a.is_ipv4(), crate::unix::is(a));
-    let ports: Vec<_> = addrs.iter().map(port).collect();
-    addrs.sort_by_key(|a| (ports.iter().position(|p| *p == port(a)), wild(a)));
-    for addr in config.mail.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
-    for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    fold(&mut addrs, |a| config.servers.iter().any(|s| s.binds.contains(a)));
+    let mut mail = Vec::new();
+    for addr in config.mail.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) && !mail.contains(addr) { mail.push(*addr) } }
+    fold(&mut mail, |a| config.mail.iter().any(|s| s.binds.contains(a)));
+    let mut stream = Vec::new();
+    for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) && !mail.contains(addr) && !stream.contains(addr) { stream.push(*addr) } }
+    fold(&mut stream, |a| config.stream.iter().any(|s| s.binds.contains(&(*a, false))));
+    addrs.extend(mail);
+    addrs.extend(stream);
     crate::h3::bind(config)?;
     crate::stream_udp::bind(config)?;
     let listening = |addr: SocketAddr| config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
@@ -65,6 +65,15 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
         o.0.try_clone()
     });
     addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed {}", os_error(&e)))).collect()
+}
+
+pub(crate) fn fold(addrs: &mut Vec<SocketAddr>, bound: impl Fn(&SocketAddr) -> bool) {
+    let wild = |a: &SocketAddr| a.ip().is_unspecified() && !crate::unix::is(a);
+    let folded: Vec<SocketAddr> = addrs.iter().filter(|a| !wild(a) && !crate::unix::is(a) && !bound(a)).filter(|a| addrs.iter().any(|w| wild(w) && w.port() == a.port() && w.is_ipv4() == a.is_ipv4())).copied().collect();
+    addrs.retain(|a| !folded.contains(a));
+    let port = |a: &SocketAddr| (a.port(), a.is_ipv4(), crate::unix::is(a));
+    let ports: Vec<_> = addrs.iter().map(port).collect();
+    addrs.sort_by_key(|a| (ports.iter().position(|p| *p == port(a)), wild(a)));
 }
 
 pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::Result<Vec<(TcpListener, SocketAddr)>> {
@@ -288,11 +297,14 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
             };
             crate::shm::count(Stat::Handled);
             if let Some(server) = config.mail.iter().find(|s| s.listen.contains(&addr)) {
+                let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
+                let (server, addr) = config.mail.iter().find(|s| local != addr && s.listen.contains(&local)).map_or((server, addr), |s| (s, local));
                 crate::clock::spawn_local(SEAT.scope(seat, crate::mail::serve(server.clone(), stream, (peer, addr, number()))));
                 continue
             }
             if config.stream.iter().any(|s| s.listen.contains(&addr)) {
                 let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
+                let addr = if local != addr && config.stream.iter().any(|s| s.listen.contains(&local)) { local } else { addr };
                 crate::clock::spawn_local(SEAT.scope(seat, crate::stream_proxy::serve_in(config.clone(), stream, (addr, peer, local))));
                 continue
             }
