@@ -9,7 +9,8 @@ pub(super) fn cacheline() -> u64 {
 }
 
 fn hash_number(d: &Directive) -> Result<u64, String> {
-    if atoi(&d.args[0]) { Ok(d.args[0].parse().unwrap_or_default()) } else { Err(format!("\"{}\" directive invalid number in {}", d.name, d.at)) }
+    let arg = d.args.first().map_or("", String::as_str);
+    if atoi(arg) { Ok(arg.parse().unwrap_or_default()) } else { Err(format!("\"{}\" directive invalid number in {}", d.name, d.at)) }
 }
 
 fn hash_numbers(block: &[Directive]) -> Result<(), String> {
@@ -21,12 +22,23 @@ fn hash_numbers(block: &[Directive]) -> Result<(), String> {
 }
 
 pub(super) fn numbers_and_maps(block: &[Directive]) -> Result<Vec<String>, String> {
+    numbers_and_maps_at(block).map_err(|(_, e)| e)
+}
+
+fn numbers_and_maps_at(block: &[Directive]) -> Result<Vec<String>, (usize, String)> {
     let mut out = Vec::new();
-    for d in block {
-        hash_numbers(std::slice::from_ref(d))?;
-        if d.name == "map" { out.extend(map_hash(block, d)?) }
+    for (i, d) in block.iter().enumerate() {
+        hash_numbers(std::slice::from_ref(d)).map_err(|e| (i, e))?;
+        if d.name == "map" { out.extend(map_hash(block, d).map_err(|e| (i, e))?) }
     }
     Ok(out)
+}
+
+pub(super) fn hash_error_first(block: &[Directive], e: String) -> String {
+    fn holds(d: &Directive, at: &str) -> bool { d.at == at || d.block.iter().flatten().any(|c| holds(c, at)) }
+    let Err((i, early)) = numbers_and_maps_at(block) else { return e };
+    let later = e.rsplit_once(" in ").and_then(|(_, at)| block.iter().rposition(|d| holds(d, at)));
+    if later.is_some_and(|k| k > i) { early } else { e }
 }
 
 fn hash_bucket(d: Option<&Directive>, default: u64) -> Result<u64, String> {
