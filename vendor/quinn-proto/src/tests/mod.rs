@@ -2059,6 +2059,18 @@ fn cid_retirement() {
 }
 
 #[test]
+fn server_keeps_initial_remote_cid() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    assert!(!pair.server_conn_mut(server_ch).is_closed());
+    assert_eq!(pair.server_conn_mut(server_ch).active_rem_cid_seq(), 0);
+}
+
+#[test]
 fn finish_stream_flow_control_reordered() {
     let _guard = subscribe();
     let mut pair = Pair::default();

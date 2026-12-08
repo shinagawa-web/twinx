@@ -103,6 +103,28 @@ another server is refused, and the client has to connect again without it. A
 token that decrypts but is expired, from another address or reused keeps
 upstream's handling.
 
+## Change 5: the server keeps the client's first connection ID (#1413)
+
+`src/connection/mod.rs`, `Connection::process_payload`, the
+`Frame::NewConnectionId` arm: the block that made a server still on the
+client's first connection ID switch to the new one at once (upstream's comment
+"switch immediately to enable clientside stateless resets") is removed. A
+connection ID retired by `retire_prior_to` still makes the server move on, and
+a migration still takes a new connection ID for the new path. The test
+`server_keeps_initial_remote_cid` in `src/tests/mod.rs` covers it. Neither place
+carries a comment.
+
+### Why
+
+nginx (`ngx_quic_handle_new_connection_id_frame`) stores the client's new
+connection IDs and keeps sending with the one in use until it is retired or the
+client moves to a new path. Test::Nginx::HTTP3 reads a short-header packet's
+destination connection ID with the length of its own first connection ID, so
+after the client sent NEW_CONNECTION_ID with a 15-byte ID, upstream answered
+with that ID, the client read the packet number two bytes too far and died with
+`sizeof(iv) should be equal to blocksize (16)` on a short packet
+(`twinx_h3_bpf_migration.t`).
+
 ## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
@@ -114,6 +136,8 @@ memory and cover the patches instead:
 - `a_stream_opened_by_the_migrating_packet_keeps_the_old_address_after_validation`
   (change 3, #1329)
 - `an_undecryptable_token_is_refused_with_invalid_token` (change 4)
+- `the_server_keeps_the_client_first_connection_id_after_new_connection_id`
+  (change 5)
 
 A patch that adds a test here adds its twin under twinx's `src/` and names it
 in this list; `harness/test_ci.py` checks that every name listed exists.
@@ -131,8 +155,11 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
    space; if upstream gained a setting for PING-only probes, use it instead.
 4. Check whether upstream gained a way to read a path's validation state or to
    refuse undecryptable tokens; if so, use it instead of changes 3 and 4.
-5. Re-apply the block in `upgrade_crypto` (`git show` the patch commit of #880),
+5. Check whether a server still switches to the client's new connection ID as
+   soon as one arrives in the `Frame::NewConnectionId` arm.
+6. Re-apply the block in `upgrade_crypto` (`git show` the patch commit of #880),
    the probe change (`git show` the patch commit of #890) and the address and
-   token changes (`git show` the patch commit of #906), each in its own
-   commit, then update this file's version and checksum. `diff -r` against the
+   token changes (`git show` the patch commit of #906) and the connection ID
+   change (`git show` the patch commit of #1413), each in its own commit,
+   then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.

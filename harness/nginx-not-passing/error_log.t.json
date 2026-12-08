@@ -3,5 +3,10 @@
     "1": "skip",
     "2": "skip",
     "3": "skip"
+  },
+  "why": {
+    "1": "skip \"no --with-debug\": the reference is the image's release /usr/sbin/nginx 1.30.6, not built --with-debug (/usr/sbin/nginx-debug is; #1315)",
+    "2": "skip \"no --with-debug\": the reference is the image's release /usr/sbin/nginx 1.30.6, not built --with-debug (/usr/sbin/nginx-debug is; #1315)",
+    "3": "skip \"no --with-debug\": the reference is the image's release /usr/sbin/nginx 1.30.6, not built --with-debug (/usr/sbin/nginx-debug is; #1315)"
   }
 }

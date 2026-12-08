@@ -4,6 +4,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
+use rustls::client::ClientConnectionData;
+use rustls::kernel::KernelConnection;
 use rustls::{CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, ProtocolVersion};
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::TcpStream;
@@ -250,22 +252,45 @@ fn record(kind: Option<u8>, payload: &[u8]) -> io::Result<Record> {
     }
 }
 
-#[derive(Debug)]
+const NEW_SESSION_TICKET: u8 = 4;
+
+fn post_handshake(kernel: &mut KernelConnection<ClientConnectionData>, pending: &mut Vec<u8>) -> io::Result<()> {
+    while let [kind, a, b, c, ..] = pending[..] {
+        let end = 4 + ((usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c));
+        if pending.len() < end {
+            break;
+        }
+        if kind != NEW_SESSION_TICKET {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "handshake record after the switch to kernel TLS"));
+        }
+        kernel.handle_new_session_ticket(&pending[4..end]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        pending.drain(..end);
+    }
+    Ok(())
+}
+
 pub struct Ktls {
     tcp: TcpStream,
     early: Vec<u8>,
     closed: bool,
     notified: bool,
-    tickets: bool,
+    kernel: Option<Box<KernelConnection<ClientConnectionData>>>,
+    pending: Vec<u8>,
+}
+
+impl std::fmt::Debug for Ktls {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Ktls").field("tcp", &self.tcp).field("closed", &self.closed).field("kernel", &self.kernel.is_some()).finish()
+    }
 }
 
 impl Ktls {
     pub fn new(tcp: TcpStream, early: Vec<u8>) -> Ktls {
-        Ktls { tcp, early, closed: false, notified: false, tickets: false }
+        Ktls { tcp, early, closed: false, notified: false, kernel: None, pending: Vec::new() }
     }
 
-    pub fn client(tcp: TcpStream, early: Vec<u8>) -> Ktls {
-        Ktls { tickets: true, ..Ktls::new(tcp, early) }
+    pub fn client(tcp: TcpStream, early: Vec<u8>, kernel: KernelConnection<ClientConnectionData>) -> Ktls {
+        Ktls { kernel: Some(Box::new(kernel)), ..Ktls::new(tcp, early) }
     }
 
     pub fn tcp(&self) -> &TcpStream {
@@ -299,7 +324,11 @@ impl AsyncRead for Ktls {
                 Err(e) => return Poll::Ready(Err(e)),
             };
             let payload = unsafe { std::slice::from_raw_parts(unfilled.as_ptr() as *const u8, n) };
-            if this.tickets && kind == Some(HANDSHAKE) {
+            if let (Some(kernel), Some(HANDSHAKE)) = (this.kernel.as_deref_mut(), kind) {
+                this.pending.extend_from_slice(payload);
+                if let Err(e) = post_handshake(kernel, &mut this.pending) {
+                    return Poll::Ready(Err(e));
+                }
                 continue;
             }
             return match record(kind, payload) {
