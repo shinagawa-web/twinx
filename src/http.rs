@@ -7410,7 +7410,10 @@ pub(crate) mod tests {
     }
 
     async fn arrivals(http: &str, request: &str) -> Vec<(u128, String)> {
-        let (mut client, task) = served_by(http).await;
+        arrivals_on(served_by(http).await, request).await
+    }
+
+    async fn arrivals_on((mut client, task): (tokio::net::TcpStream, JoinHandle<()>), request: &str) -> Vec<(u128, String)> {
         client.write_all(request.as_bytes()).await.unwrap();
         let (started, mut all, mut buf) = (Instant::now(), Vec::new(), [0; 16384]);
         while let n @ 1.. = within(Some(Duration::from_secs(4)), client.read(&mut buf)).await.unwrap().unwrap() {
@@ -7726,8 +7729,11 @@ pub(crate) mod tests {
         let data = "x".repeat(1500);
         let pieces = after_head(&length, &[&data, &data], 100);
         let (addr, _count) = plays(&pieces, false);
-        let run = |directives: &str| block_on(arrivals(&passing(addr, directives), HTTP11));
-        while now().subsec_millis() > 600 { thread::sleep(Duration::from_millis(1)); }
+        let run = |directives: &str| block_on(async {
+            let served = served_by(&passing(addr, directives)).await;
+            while std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis() > 600 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            arrivals_on(served, HTTP11).await
+        });
         let got = run("limit_rate 2000;");
         assert_eq!(got.iter().map(|g| g.1.as_str()).collect::<String>(), head("Content-Length: 3000\r\n", "close") + &data + &data);
         assert!((600..2000).contains(&got.last().unwrap().0), "{:?}", got.iter().map(|g| g.0).collect::<Vec<_>>());
