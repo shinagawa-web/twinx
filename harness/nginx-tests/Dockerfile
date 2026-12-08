@@ -8,8 +8,9 @@ ARG NGINX_TESTS_COMMIT=cf2b5bf5f98f578a0a3da13c8c507c996f5f74fe
 
 # Besides Perl and its TLS modules, what nginx-tests' files skip without: FCGI
 # (fastcgi), SCGI (scgi), memcached with Cache::Memcached and ::Fast (memcached),
-# uwsgi with its Python 3 plugin (uwsgi), ffmpeg (mp4, mp4_ssi), CryptX (grpc) and
-# Protocol::WebSocket (proxy_websocket).
+# uwsgi with its Python 3 plugin (uwsgi), ffmpeg (mp4, mp4_ssi), CryptX (grpc),
+# Protocol::WebSocket (proxy_websocket) and openssl with softhsm2, the pkcs11
+# engine and pkcs11-provider (ssl_engine_keys, ssl_provider_keys).
 RUN apt-get update -q \
  && apt-get install -y -q --no-install-recommends perl libio-socket-ssl-perl libnet-ssleay-perl libfcgi-perl git ca-certificates \
       libscgi-perl \
@@ -18,6 +19,7 @@ RUN apt-get update -q \
       ffmpeg \
       libcryptx-perl \
       libprotocol-websocket-perl \
+      openssl softhsm2 libengine-pkcs11-openssl pkcs11-provider \
  && git init -q /nginx-tests \
  && git -C /nginx-tests fetch -q --depth 1 https://github.com/nginx/nginx-tests.git "$NGINX_TESTS_COMMIT" \
  && git -C /nginx-tests checkout -q FETCH_HEAD \
