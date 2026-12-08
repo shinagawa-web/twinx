@@ -601,7 +601,30 @@ def read_checks(directory):
     return checks
 
 
-def run_file(tag, name, binary, check_configs=False, source=None):
+def kept(result, record):
+    import ci
+    return bool(ci.failures(result, record))
+
+
+def keep_testdir(workdir, dest):
+    for top, dirs, files in os.walk(workdir):
+        rel = Path(top).relative_to(workdir)
+        for d in dirs:
+            if not os.path.islink(os.path.join(top, d)):
+                (dest / rel / d).mkdir(parents=True, exist_ok=True)
+        for f in files:
+            path = os.path.join(top, f)
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                (dest / rel).mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, dest / rel / f)
+
+
+def testdir_root():
+    shm = Path("/dev/shm")
+    return shm if shm.is_dir() and os.access(shm, os.W_OK) else None
+
+
+def run_file(tag, name, binary, check_configs=False, source=None, keep=None):
     container = f"twinx-test-{uuid.uuid4().hex[:12]}"
     command = [
         "docker", "run", "--rm", "--name", container, "--network", "none",
@@ -620,7 +643,14 @@ def run_file(tag, name, binary, check_configs=False, source=None):
                     "-v", f"{checks_dir}:/checks", "-e", f"TEST_NGINX_BINARY={CHECK_BINARY}"]
     else:
         command += ["-v", f"{binary}:{TWINX_BINARY}:ro", "-e", f"TEST_NGINX_BINARY={TWINX_BINARY}"]
-    command += [tag, "timeout", str(TIMEOUT), "perl", "tap.pl", name]
+    run = ["timeout", str(TIMEOUT), "perl", "tap.pl", name]
+    if keep is not None:
+        workdir = Path(tempfile.mkdtemp(prefix="twinx-testdir-", dir=testdir_root()))
+        os.chmod(workdir, 0o777)
+        command += ["-v", f"{workdir}:/testdir", "-e", "TMPDIR=/testdir", "-e", "TEST_NGINX_LEAVE=1"]
+        run = ["sh", "-c", '"$@"; s=$?; if [ $s -eq 0 ]; then rm -rf /testdir/*; else chmod -R a+rwX /testdir; fi; '
+               'exit $s', "sh"] + run
+    command += [tag] + run
     started = time.monotonic()
     try:
         done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=TIMEOUT + 30)
@@ -647,7 +677,24 @@ def run_file(tag, name, binary, check_configs=False, source=None):
     if binary is not None and check_configs:
         result["checks"] = read_checks(checks_dir)
         shutil.rmtree(checks_dir, ignore_errors=True)
+    if keep is not None:
+        dest, record = keep
+        if any(workdir.iterdir()) and kept(result, record):
+            keep_testdir(workdir, dest / name)
+            result["testdir_kept"] = True
+        shutil.rmtree(workdir, ignore_errors=True)
     return result
+
+
+def keep_plan(files, dest, harness=HARNESS):
+    found, _ = main_states(harness)
+    judged = sorted(n for n in files if (found or {}).get(n) == "judged")
+    try:
+        records = nginx_not_passing(judged, Path(harness) / "nginx-not-passing")
+    except (OSError, ValueError, AttributeError, TypeError):
+        records = nginx_not_passing(judged, Path(harness) / "absent")
+    dest.mkdir(parents=True, exist_ok=True)
+    return {name: (dest, records[name]) for name in judged}
 
 
 def main():
@@ -667,10 +714,14 @@ def main():
     parser.add_argument("--shard", help="I/N: run only the I-th of N parts of the files, as --split places them")
     parser.add_argument("--split", help="the split every shard is handed (from plan_split); "
                         "files it does not place go by the hash of their name")
+    parser.add_argument("--keep", help="with --twinx: copy the test directory of each judged file that fails "
+                        "into this directory, under the file's name")
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("NGINX_TESTS_JOBS", 8)))
     args = parser.parse_args()
     if args.check_configs and not args.twinx:
         parser.error("--check-configs needs --twinx")
+    if args.keep and not args.twinx:
+        parser.error("--keep needs --twinx")
     if args.over and (not args.nginx or args.files or not args.out):
         parser.error("--over needs --nginx and --out, and no files")
     shard = None
@@ -719,10 +770,12 @@ def main():
                     "seconds": 0, "stderr": f"twinx binary not found at {binary}"} for f in files]
     else:
         order = longest_first(files, args.durations)
+        keeps = keep_plan(files, Path(args.keep)) if args.keep else {}
         results = [None] * len(files)
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             for i, result in zip(order, pool.map(
-                    lambda i: run_file(tag, files[i], binary, args.check_configs, sources.get(files[i])), order)):
+                    lambda i: run_file(tag, files[i], binary, args.check_configs, sources.get(files[i]),
+                                       keeps.get(files[i])), order)):
                 results[i] = result
 
     reference = json.loads(Path(args.reference).read_text())["files"] if args.reference else None

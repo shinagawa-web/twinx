@@ -223,7 +223,8 @@ pr() {
   [ "$build" != success ] || [ -n "${SHARD:-}" ] || start_unit_tests "$tree"
   if [ -n "${SHARD:-}" ]; then
     python3 "$HARNESS/run_tests.py" \
-      --twinx "$binary" "${shard_args[@]}" --out "$OUT/results.json" || true
+      --twinx "$binary" "${shard_args[@]}" --keep "$OUT/failed" --out "$OUT/results.json" || true
+    [ -z "$(ls -A "$OUT/failed" 2>/dev/null)" ] || echo "failed_testdirs=true" >> "${GITHUB_OUTPUT:-/dev/null}"
   else
     python3 "$HARNESS/run_tests.py" \
       --twinx "$binary" --durations "$OUT/durations.json" --out "$OUT/results.json" || true
