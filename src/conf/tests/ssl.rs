@@ -12,7 +12,7 @@ fn ssl_buffer_size_below_what_rustls_makes_is_refused_in_a_server_that_does_tls(
 
 #[test]
 fn ssl_buffer_size_below_what_rustls_makes_is_refused_in_a_server_without_a_certificate_on_a_tls_address() {
-    let sni = |listen: &str, size: &str| build_text(&format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; }} server {{ listen {listen}; server_name sni; ssl_buffer_size {size}; }} }}"));
+    let sni = |listen: &str, size: &str| build_text(&format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443 ssl; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; }} server {{ listen {listen}; server_name sni; ssl_buffer_size {size}; }} }}"));
     assert_eq!(sni("127.0.0.1:8443 ssl", "26").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (26) is not implemented by twinx in t.conf:1");
     assert_eq!(sni("127.0.0.1:8443", "0").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (0) is not implemented by twinx in t.conf:1");
     assert_eq!(sni("127.0.0.1:8443 ssl", "27").unwrap().servers[1].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(27));
