@@ -1,5 +1,8 @@
 {
   "subtests": {
     "47": "skip"
+  },
+  "why": {
+    "47": "skip \"no --with-debug\": the reference is the image's release /usr/sbin/nginx 1.30.6, not built --with-debug (/usr/sbin/nginx-debug is; #1315)"
   }
 }
