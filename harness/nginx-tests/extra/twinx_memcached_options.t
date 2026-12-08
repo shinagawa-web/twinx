@@ -10,7 +10,7 @@ use IO::Socket::INET;
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
-use Test::Nginx qw/ :DEFAULT http_content /;
+use Test::Nginx qw/ :DEFAULT http_content http_end /;
 use Socket qw/ CRLF inet_aton /;
 
 select STDERR; $| = 1;
@@ -100,11 +100,13 @@ for (1 .. 50) {
 	select undef, undef, undef, 0.1;
 }
 
+my @socket = map { http_get("/$_/$rows[$_][3]", start => 1) } 0 .. $#rows;
+
 for my $n (0 .. $#rows) {
 	my ($name, $conf, $pass, $path, $status, $value) = @{$rows[$n]};
 	my $what = "$name, $conf "
 		. (length $path > 20 ? 'a long key' : "key $path") . " from $pass";
-	my $r = http_get("/$n/$path") || '';
+	my $r = http_end($socket[$n]) || '';
 	my ($code) = $r =~ /^HTTP\/1\.1 (\d+) /;
 	$code = 0 unless defined $code;
 
