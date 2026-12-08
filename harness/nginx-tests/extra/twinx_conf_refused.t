@@ -288,6 +288,10 @@ my @texts = (
 		. ' server { listen 127.0.0.1:8080; server_name *.a.com *.b.com; }'
 		. ' server { listen 127.0.0.1:8080; server_name *.c.com *.d.com; }',
 	'warn could not build optimal server_names_hash, you should increase either server_names_hash_max_size: 1 or server_names_hash_bucket_size: 64; ignoring server_names_hash_bucket_size',
+	'types_hash and server_names_hash both too small'
+		=> 'server_names_hash_max_size 0; types_hash_max_size 0;'
+		. ' server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8080; }',
+	'emerg could not build types_hash, you should increase types_hash_max_size: 0',
 	'type too long for types_hash_bucket_size'
 		=> 'server { types { a/b ' . ('e' x 47) . '; } }',
 	'emerg could not build types_hash, you should increase types_hash_bucket_size: 64',
@@ -353,6 +357,27 @@ my @texts = (
 		=> '{ events { } stream { map $remote_addr $m { ' . ('k' x 47) . ' 1; }'
 		. ' server { listen 127.0.0.1:8090; proxy_next_upstream_tries x; } } }',
 	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
+	'map built before a later map_hash_bucket_size'
+		=> 'map $uri $m { /' . ('a' x 50) . ' 1; } map_hash_bucket_size 128;',
+	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
+	'map_hash_bucket_size after a map'
+		=> 'map $uri $m { /a 1; } map_hash_bucket_size 128;',
+	'emerg "map_hash_bucket_size" directive is duplicate',
+	'map_hash_max_size after a map'
+		=> 'map $uri $m { /a 1; } map_hash_max_size 4096;',
+	'emerg "map_hash_max_size" directive is duplicate',
+	'stream map built before a later map_hash_bucket_size'
+		=> '{ events { } stream { map $remote_addr $m { ' . ('k' x 50) . ' 1; }'
+		. ' map_hash_bucket_size 128; } }',
+	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
+	'stream map_hash_bucket_size after a map'
+		=> '{ events { } stream { map $remote_addr $m { a 1; }'
+		. ' map_hash_bucket_size 128; } }',
+	'emerg "map_hash_bucket_size" directive is duplicate',
+	'stream map_hash_max_size after a map'
+		=> '{ events { } stream { map $remote_addr $m { a 1; }'
+		. ' map_hash_max_size 4096; } }',
+	'emerg "map_hash_max_size" directive is duplicate',
 	'stream map keys that fit no map_hash_max_size'
 		=> '{ events { } stream { map_hash_max_size 1;'
 		. ' map $remote_addr $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; } } }',

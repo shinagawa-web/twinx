@@ -867,13 +867,12 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
-                let map_warnings = numbers_and_maps(block)?;
+                config.warnings.extend(numbers_and_maps(block)?);
+                config.warnings.extend(level_hashes(block)?);
+                variables_hash(block)?;
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
                 let sockets: Vec<Vec<(SocketAddr, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
                 config.warnings.extend(server_names_hash(block, &names, &sockets)?);
-                variables_hash(block)?;
-                config.warnings.extend(level_hashes(block)?);
-                config.warnings.extend(map_warnings);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
                 if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
@@ -2220,8 +2219,7 @@ impl Builder<'_> {
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
         if !crate::config::analyzing() {
-            let buffer = l.ssl_buffer_size.as_ref().map(|b| b.0);
-            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options).map(|t| t.with_buffer(buffer))).transpose()?;
+            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options)).transpose()?;
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
@@ -2451,6 +2449,7 @@ impl Config {
 fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
     let off = (d.name == "proxy_redirect" || d.name.starts_with("proxy_cookie_")) && before.iter().any(|b| b.name == d.name && b.args == ["off"]);
     if !off && REPEATED.contains(&d.name.as_str()) { return Ok(()) }
+    if d.name.starts_with("map_hash_") && before.iter().any(|b| b.name == "map") { return Err(format!("\"{}\" directive is duplicate in {}", d.name, d.at)) }
     let other = match d.name.as_str() { "root" => "alias", "alias" => "root", _ => "" };
     let field = |n: &str| match n { "proxy_downstream_buffer" | "proxy_upstream_buffer" => "proxy_buffer_size", _ => n }.to_string();
     let Some(b) = before.iter().find(|b| field(&b.name) == field(&d.name) || b.name == other) else { return Ok(()) };

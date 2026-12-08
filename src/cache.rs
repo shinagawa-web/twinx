@@ -528,7 +528,7 @@ impl Zone {
     pub async fn lock(&self, key: &str, wait: Duration, age: Duration) -> Option<Option<Held>> {
         let (deadline, age) = (Instant::now() + wait, i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
         loop {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            let now = crate::clock::now().as_millis() as i64;
             let (took, since) = self.with(key, |t, i| {
                 let s = &mut t.slots[i];
                 let took = if !s.held { s.held = true; Some(true) } else { (s.since.saturating_add(age) <= now).then_some(false) };

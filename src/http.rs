@@ -84,7 +84,7 @@ fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Opt
 
 fn alert(alerts: &[Arc<crate::log::Log>], failed: Vec<String>) {
     for msg in failed {
-        let line = format!("{} [alert] {}#0: {msg}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+        let line = format!("{} [alert] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
         alerts.iter().for_each(|l| { let _ = l.write_all(line.as_bytes()); });
     }
 }
@@ -204,7 +204,7 @@ tokio::task_local! {
 pub(crate) fn seat() -> Result<Seat, usize> {
     PLACES.with_borrow_mut(|p| {
         if p.free <= p.total / 16 && !p.waiting.is_empty() {
-            let now = chrono::Local::now();
+            let now = crate::clock::local();
             if p.warned != now.timestamp() {
                 p.warned = now.timestamp();
                 let line = format!("{} [warn] {}#0: {} worker_connections are not enough, reusing connections\n", now.format("%Y/%m/%d %H:%M:%S"), std::process::id(), p.total);
@@ -354,14 +354,14 @@ fn watch(epoll: &std::os::fd::OwnedFd, listener: &TcpListener, i: usize, op: i32
 }
 
 fn broken(config: &Config, addr: SocketAddr, (peer, number): (SocketAddr, u64), line: &str) {
-    let line = format!("{} [error] {}#0: *{number} broken header: \"{line}\" while reading PROXY protocol, client: {}, server: {addr}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id(), peer.ip());
+    let line = format!("{} [error] {}#0: *{number} broken header: \"{line}\" while reading PROXY protocol, client: {}, server: {addr}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id(), peer.ip());
     let error = crate::conf::LEVELS.iter().position(|l| *l == "error");
     default_server(config, addr).level.error_log.iter().filter(|l| error >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
 fn refused(config: &Config, addr: SocketAddr, n: usize) {
     let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
-    let line = format!("{} [alert] {}#0: {n} worker_connections are not enough\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+    let line = format!("{} [alert] {}#0: {n} worker_connections are not enough\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
     let alert = crate::conf::LEVELS.iter().position(|l| *l == "alert");
     server.level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
@@ -452,7 +452,7 @@ pub(crate) struct Origin {
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
     let mut fresh = Some(fresh);
     let mut buf = early;
-    let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((Instant::now(), 0), |o| (o.connected, o.number - 1)), None);
+    let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
     let (mut piped, mut nodelay, mut spare) = (false, false, None);
     let mut timer = None;
@@ -1249,7 +1249,7 @@ fn held_up(level: &Level, resp: &Response) -> Option<(Duration, usize)> {
 }
 
 fn note(resp: &mut Response, rest: &Rest, read: usize) {
-    if let Some(t) = resp.upstream_time.as_mut().and_then(|t| t.last_mut()) { t[2] = Some(rest.started.elapsed().as_millis()); }
+    if let Some(t) = resp.upstream_time.as_mut().and_then(|t| t.last_mut()) { t[2] = Some(crate::clock::since(rest.started).as_millis()); }
     if let Some(b) = resp.upstream_bytes.as_mut().and_then(|b| b.last_mut()) { (b[0], b[1]) = (read as u64, (rest.end + read) as u64); }
 }
 
@@ -2362,7 +2362,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         crate::clock::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout.saturating_add(Duration::from_secs(1)), (home, stderr), (failed.clone(), buffered)));
         let sizes = fastcgi_sizes(level, buffered);
         out.append(&mut body);
-        let rest = Rest { conn: Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: Instant::now(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None };
+        let rest = Rest { conn: Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None };
         return Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, rest: Some(Box::new(rest)), unbuffered: !buffered, upstream_addr, fastcgi: true, ..Response::default() };
     }
     let short = length.filter(|n| *n > body.len());
@@ -2738,9 +2738,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     let ranged = resp.status;
     range(r, level, &mut resp);
+    let mut headed = false;
     if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
         error_log(level, r, &format!("thread pool \"{name}\" not found"));
-        *resp = special(444);
+        headed = level.sendfile && matches!(stream, Stream::Tcp(_)) && resp.file.as_ref().is_some_and(|f| f.coder.is_none() && f.directio == 0);
+        if !headed { *resp = special(444); }
     }
     if ranged != 416 && resp.status == 416 {
         for (name, value, ..) in level.add_header.iter().filter(|h| h.2) {
@@ -2750,7 +2752,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     let once = if level.sendfile && matches!(stream, Stream::Tcp(_)) { PIECE / 2 } else { PIECE };
     let coded = resp.file.as_ref().is_some_and(|f| f.coder.is_some());
-    if r.method != "HEAD" && resp.len() as u64 <= once && !coded { load(r, level, &mut resp); }
+    if r.method != "HEAD" && resp.len() as u64 <= once && !coded && !headed { load(r, level, &mut resp); }
     let status = resp.status;
     let silent = [408, 444, 499].contains(&status);
     let mut cut = resp.cut.is_some() && r.method != "HEAD" && !silent && ![204, 304].contains(&status);
@@ -2810,7 +2812,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         (written, (bytes, data), trailers) = Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ending)).await;
         (body, cut) = (bytes.saturating_sub(head_len), resp.cut.is_some());
         if let Some(failed) = resp.cut.as_ref().and_then(|c| c.failed.as_ref()) { error_log(level, r, failed); }
-    } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent) {
+    } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent && !headed) {
         (written, (bytes, data), trailers) = Box::pin(send_file(stream, file, &resp, (&out, chunked), pace, (r, level), ending)).await;
         body = bytes.saturating_sub(head_len);
     } else {
@@ -2830,13 +2832,13 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if !level.access_log.is_empty() {
         let status = if resp.http09 { 9 } else { resp.logged.unwrap_or(resp.status) };
         let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
-        let sent = Sent { status, bytes, body, complete: written && !cut && !silent, connection, ..so_far(*resp, trailers) };
+        let sent = Sent { status, bytes, body, complete: written && !cut && !silent && !headed, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
     if status == 444 || !written && !cut { r.shared.timedout.store(true, Ordering::Relaxed); }
     r.shared.reset_timedout.store(level.reset_timedout_connection, Ordering::Relaxed);
     recycle(out);
-    (written && keepalive && !silent && !cut).then_some(level.keepalive_timeout)
+    (written && keepalive && !silent && !cut && !headed).then_some(level.keepalive_timeout)
 }
 
 fn decimal(space: &mut [u8; 20], mut n: u64) -> &str {
@@ -3294,7 +3296,7 @@ struct Pace { rate: i64, after: i64, start: i64, sent: usize, until: Option<Inst
 
 impl Pace {
     fn new(rate: u64, after: u64, started: Instant) -> Pace {
-        let start = if rate == 0 { 0 } else { (now() - started.elapsed()).as_secs() as i64 };
+        let start = if rate == 0 { 0 } else { (now() - crate::clock::since(started)).as_secs() as i64 };
         Pace { rate: rate as i64, after: after as i64, start, sent: 0, until: None }
     }
 
@@ -3384,7 +3386,7 @@ async fn send_now<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], pace:
 
 fn keeps_alive(r: &Request, level: &Level) -> bool {
     let (post, safari) = (r.method == "POST" && level.keepalive_disable_msie6, level.keepalive_disable_safari);
-    let limits = !level.keepalive_timeout.is_zero() && r.requests < level.keepalive_requests && crate::clock::coarse().saturating_duration_since(r.connected) <= level.keepalive_time;
+    let limits = !level.keepalive_timeout.is_zero() && r.requests < level.keepalive_requests && crate::clock::since(r.connected) <= level.keepalive_time;
     limits && (!post && !safari || { let is = browser(header(r, "user-agent").unwrap_or_default()); !(post && is.0) && !(safari && is.1) })
 }
 
@@ -3839,7 +3841,7 @@ fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     if !crate::autoindex::valid_callback(&callback) { log_at(level, r, "info", &format!("client sent invalid callback name: \"{callback}\""), ""); return special(400); }
     let ctype = match level.autoindex_format { Format::Html => "text/html", Format::Xml => "text/xml; charset=utf-8", Format::Jsonp if !callback.is_empty() => "application/javascript", _ => "application/json" };
     let utf8 = destination(level, r, ctype).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
-    let offset = if level.autoindex_localtime { i64::from(chrono::Local::now().offset().local_minus_utc()) } else { 0 };
+    let offset = if level.autoindex_localtime { i64::from(crate::clock::local().offset().local_minus_utc()) } else { 0 };
     let html = crate::autoindex::Html { utf8, exact_size: level.autoindex_exact_size, offset };
     let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
     listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
@@ -3903,7 +3905,7 @@ pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severi
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
     let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
     if logs.peek().is_none() { return }
-    let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
+    let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let host = header(r, "host").map(|h| format!(", host: \"{h}\"")).unwrap_or_default();
     let upstream = if upstream.is_empty() { String::new() } else { format!(", upstream: \"{upstream}\"") };
     let number = if r.shared.number > 0 { format!("*{} ", r.shared.number) } else { String::new() };
@@ -3915,7 +3917,7 @@ fn log_connection(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
     let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
     if logs.peek().is_none() { return }
-    let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
+    let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let number = if number > 0 { format!("*{number} ") } else { String::new() };
     let line = format!("{time} [{severity}] {}#0: {number}{msg}, client: {}, server: {}\n", std::process::id(), crate::unix::ip(&peer), crate::unix::show(&listen));
     logs.for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
@@ -4025,7 +4027,7 @@ fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
     if let Some(e) = sent("expires") {
         if !p("expired") { return false; }
         let Some(expires) = expires::http_time(e) else { return false };
-        let date = match sent("date") { Some(d) => match expires::http_time(d) { Some(d) => d, None => return false }, None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) };
+        let date = match sent("date") { Some(d) => match expires::http_time(d) { Some(d) => d, None => return false }, None => crate::clock::seconds() };
         return expires < date && !disabled();
     }
     let controls = resp.map(|resp| resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("cache-control")).collect::<Vec<_>>()).unwrap_or_default();
@@ -4247,7 +4249,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let cached = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return special(500); }
-        let (start, mut time, mut counted) = (Instant::now(), [None; 3], [0; 3]);
+        let (start, mut time, mut counted) = (crate::clock::tick_instant(), [None; 3], [0; 3]);
         let handshake = p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_)));
         let names = level.proxy_ssl.certificate_vars.as_ref().filter(|_| handshake).map(|(c, k, prefix)| (c.render(r, &Sent::default()), k.render(r, &Sent::default()), prefix));
         let tls = match (names.filter(|(c, ..)| !c.is_empty()), level.proxy_ssl.tls.as_ref().filter(|_| handshake)) {
@@ -4257,7 +4259,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             },
             (_, tls) => tls.cloned(),
         };
-        let connecting = Instant::now();
+        let connecting = crate::clock::tick_instant();
         let conn = match taken {
             Some(conn) => Ok(conn),
             None => {
@@ -4278,7 +4280,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let begun = conn.is_ok();
         let mut fetched = match conn {
             Ok(conn) => {
-                time[0] = Some(connecting.elapsed().as_millis());
+                time[0] = Some(crate::clock::since(connecting).as_millis());
                 fetch(conn, connecting, (&req, file.as_ref().map(|(n, f)| (f, *n, chunked))), level, client.as_deref_mut(), (&mut time, &mut counted), &rate, unread.as_mut().filter(|_| pass_body), level.max_body, (upgrade, hints, !cacheable && !level.proxy_ignore_client_abort)).await
             }
             Err(e) => Err(e),
@@ -4310,7 +4312,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if counted[0] > 0 && r.method != "HEAD" && answer.as_ref().is_some_and(|a| a.rest.is_none() && (ignored("x-accel-redirect") || !a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")))) {
             log_at(level, r, "warn", &format!("{MORE} while {}", if level.proxy_buffering { "reading upstream" } else { READING_HEAD }), &url(&addr, &uri));
         }
-        time[2] = Some(start.elapsed().as_millis());
+        time[2] = Some(crate::clock::since(start).as_millis());
         times.push(time);
         bytes.push(counted);
         if !(cached && closed && failure == "error") { tries -= 1; }
@@ -4696,7 +4698,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             bytes[1] = answer.len() as u64;
         };
         let Some(end) = end else {
-            time[1] = Some(start.elapsed().as_millis());
+            time[1] = Some(crate::clock::since(start).as_millis());
             let rest = Rest { conn, answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None };
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
@@ -4714,7 +4716,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         }
         answer.drain(..end);
     };
-    time[1] = Some(start.elapsed().as_millis());
+    time[1] = Some(crate::clock::since(start).as_millis());
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
     let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| Box::new(status_line(&answer))), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
@@ -6565,6 +6567,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn upstream_times_in_one_poll_are_equal_after_a_busy_wait() {
+        let _busy = serving_on();
+        let level = Level { proxy_buffer_size: 4096, proxy_read_timeout: Duration::from_secs(1), ..Level::default() };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
+        let (time, took, fetched) = tokio::task::LocalSet::new().block_on(&runtime, async move {
+            crate::clock::spawn_local(async move {
+                let (ours, mut theirs) = tokio::io::duplex(65536);
+                tokio::io::AsyncWriteExt::write_all(&mut theirs, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+                let (start, real) = (crate::clock::tick_instant(), Instant::now());
+                while real.elapsed() < Duration::from_millis(30) { std::hint::spin_loop() }
+                let (mut time, mut bytes) = ([None; 3], [0; 3]);
+                time[0] = Some(crate::clock::since(start).as_millis());
+                let fetched = fetch(Conn::new(Stream::Pipe(ours.into()), start), start, (b"GET / HTTP/1.0\r\n\r\n", None), &level, None, (&mut time, &mut bytes), &|_| 0, None, 0, (false, false, true)).await.is_ok();
+                time[2] = Some(crate::clock::since(start).as_millis());
+                (time, real.elapsed(), fetched)
+            }).await.unwrap()
+        });
+        assert!(fetched && took >= Duration::from_millis(30));
+        assert_eq!(time, [Some(0); 3]);
+    }
+
+    #[test]
     fn intercepts_errors_of_proxied_servers() {
         let _busy = serving_on();
         let (addr, _told) = listening(|_, mut s, _: &Arc<Mutex<()>>| {
@@ -7436,7 +7460,10 @@ pub(crate) mod tests {
     }
 
     async fn arrivals(http: &str, request: &str) -> Vec<(u128, String)> {
-        let (mut client, task) = served_by(http).await;
+        arrivals_on(served_by(http).await, request).await
+    }
+
+    async fn arrivals_on((mut client, task): (tokio::net::TcpStream, JoinHandle<()>), request: &str) -> Vec<(u128, String)> {
         client.write_all(request.as_bytes()).await.unwrap();
         let (started, mut all, mut buf) = (Instant::now(), Vec::new(), [0; 16384]);
         while let n @ 1.. = within(Some(Duration::from_secs(4)), client.read(&mut buf)).await.unwrap().unwrap() {
@@ -7752,8 +7779,11 @@ pub(crate) mod tests {
         let data = "x".repeat(1500);
         let pieces = after_head(&length, &[&data, &data], 100);
         let (addr, _count) = plays(&pieces, false);
-        let run = |directives: &str| block_on(arrivals(&passing(addr, directives), HTTP11));
-        while now().subsec_millis() > 600 { thread::sleep(Duration::from_millis(1)); }
+        let run = |directives: &str| block_on(async {
+            let served = served_by(&passing(addr, directives)).await;
+            while std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis() > 600 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            arrivals_on(served, HTTP11).await
+        });
         let got = run("limit_rate 2000;");
         assert_eq!(got.iter().map(|g| g.1.as_str()).collect::<String>(), head("Content-Length: 3000\r\n", "close") + &data + &data);
         assert!((600..2000).contains(&got.last().unwrap().0), "{:?}", got.iter().map(|g| g.0).collect::<Vec<_>>());

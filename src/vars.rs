@@ -302,7 +302,7 @@ pub struct Now(OnceCell<DateTime<Local>>);
 
 impl Now {
     pub fn get(&self) -> &DateTime<Local> {
-        self.0.get_or_init(|| DateTime::from_timestamp_millis(crate::clock::now().as_millis() as i64).map_or_else(Local::now, |t| t.with_timezone(&Local)))
+        self.0.get_or_init(crate::clock::local)
     }
 
     pub fn text(&self, iso: bool) -> Vec<u8> {
@@ -500,7 +500,7 @@ impl Var {
             Var::Request => r.line.clone(),
             Var::Connection => r.shared.number.to_string(),
             Var::ConnectionRequests => r.requests.to_string(),
-            Var::ConnectionTime => { let ms = r.connected.elapsed().as_millis(); format!("{}.{:03}", ms / 1000, ms % 1000) }
+            Var::ConnectionTime => { let ms = crate::clock::since(r.connected).as_millis(); format!("{}.{:03}", ms / 1000, ms % 1000) }
             Var::Host => r.host.clone().unwrap_or_else(|| r.server_name.to_string()),
             Var::RequestUri => Some(r.request_uri()).filter(|u| !u.is_empty())?.to_string(),
             Var::RequestPort => request_port(r).to_string(),
@@ -821,9 +821,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn connection_time_in_one_poll_is_zero_after_a_busy_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
+        let (now, later) = tokio::task::LocalSet::new().block_on(&runtime, async {
+            crate::clock::spawn_local(async {
+                let t = Template::parse("$connection_time").unwrap();
+                let r = Request { connected: crate::clock::tick_instant(), ..request() };
+                let start = Instant::now();
+                while start.elapsed() < std::time::Duration::from_millis(30) { std::hint::spin_loop() }
+                let now = t.render(&r, &Sent::default());
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                (now, t.render(&r, &Sent::default()))
+            }).await.unwrap()
+        });
+        assert_eq!(now, "0.000");
+        assert!(later.as_str() >= "0.029" && later.as_str() < "1.000", "{later}");
+    }
+
+    #[test]
     fn request_time_is_zero_when_the_start_is_ahead() {
         let t = Template::parse("$request_time").unwrap();
         assert_eq!(t.render(&Request { started: crate::clock::tick_instant() + std::time::Duration::from_secs(5), ..request() }, &Sent::default()), "0.000");
+    }
+
+    #[test]
+    fn date_time_local_and_msec_in_one_poll_keep_one_second_over_a_boundary() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
+        let (second, date, local, msec, real) = tokio::task::LocalSet::new().block_on(&runtime, async {
+            crate::clock::spawn_local(async {
+                let second = crate::clock::seconds();
+                while chrono::Utc::now().timestamp() <= second { std::hint::spin_loop() }
+                let mut date = String::new();
+                crate::clock::date(|d| date += d);
+                let render = |t: &str| Template::parse(t).unwrap().render(&request(), &Sent::default());
+                (second, date, render("$time_local"), render("$msec"), chrono::Utc::now().timestamp())
+            }).await.unwrap()
+        });
+        assert!(real > second);
+        assert_eq!(crate::expires::http_time(&date), Some(second), "{date}");
+        assert_eq!(DateTime::parse_from_str(&local, "%d/%b/%Y:%H:%M:%S %z").unwrap().timestamp(), second, "{local}");
+        assert_eq!(msec.split('.').next().unwrap().parse::<i64>().unwrap(), second, "{msec}");
     }
 
     pub(crate) fn request() -> Request {

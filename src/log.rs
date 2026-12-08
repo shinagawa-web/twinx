@@ -42,7 +42,7 @@ impl Syslog {
         let level = || std::str::from_utf8(line.get(20..)?).ok()?.strip_prefix('[')?.split(']').next();
         let severity = self.severity.or_else(|| Some(7 - crate::conf::LEVELS.iter().position(|l| Some(*l) == level())?)).unwrap_or(3);
         let host = self.hostname.as_ref().map(|h| format!("{h} ")).unwrap_or_default();
-        let head = format!("<{}>{} {host}{}: ", self.facility * 8 + severity, chrono::Local::now().format("%b %e %H:%M:%S"), self.tag);
+        let head = format!("<{}>{} {host}{}: ", self.facility * 8 + severity, crate::clock::local().format("%b %e %H:%M:%S"), self.tag);
         [head.as_bytes(), line].concat()
     }
 }

@@ -666,7 +666,7 @@ fn alert(config: &conf::Config, msg: &str) {
 }
 
 fn log(logs: &[Arc<crate::log::Log>], level: &str, msg: &str) {
-    let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
+    let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let line = format!("{time} [{level}] {}#0: {msg}\n", std::process::id());
     logs.iter().for_each(|f| { let _ = f.write_all(line.as_bytes()); });
 }
@@ -677,7 +677,7 @@ fn emerg(msg: &str, log: Option<&Path>) {
 
 fn report(level: &str, msg: &str, log: Option<&Path>) {
     eprintln!("twinx: [{level}] {msg}");
-    let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
+    let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let line = format!("{time} [{level}] {}#0: {msg}\n", std::process::id());
     let file = log.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
     let _ = file.map(|mut f| f.write_all(line.as_bytes()));
