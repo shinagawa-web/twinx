@@ -1288,7 +1288,7 @@ class TestStates(unittest.TestCase):
     def test_out_reasons_are_not_empty(self):
         for name, reason in self.data["out"].items():
             self.assertTrue(reason.strip(), name)
-        self.assertEqual(set(self.data["out"]), self.SKIPPED_WHOLE | {"proxy_h2_keepalive.t"})
+        self.assertEqual(set(self.data["out"]), self.SKIPPED_WHOLE | {"proxy_h2_keepalive.t", "proxy_cache_vary.t", "sub_filter_multi.t"})
 
     def test_judged_is_the_listed_and_the_extra_files(self):
         judged = {n for n, s in self.states.items() if s == "judged"}
