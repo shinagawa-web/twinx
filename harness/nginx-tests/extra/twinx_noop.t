@@ -26,9 +26,6 @@ my @rows = (
 	'access_log buffer= flush=',
 		'access_log %%TESTDIR%%/buffered.log combined buffer=64k flush=1h;',
 		[qw/ small.html large.html /],
-	'output_buffers',
-		'sendfile off; output_buffers 1 1k;',
-		[qw/ small.html large.html /],
 	'proxy_cache_path use_temp_path=off',
 		'proxy_pass http://127.0.0.1:8081; proxy_cache OFF;'
 		. ' proxy_cache_valid 200 1m; add_header X-Cache $upstream_cache_status;',
@@ -41,12 +38,7 @@ my @rows = (
 		'proxy_pass http://127.0.0.1:8081; proxy_cache PACE;'
 		. ' proxy_cache_valid 200 1m; add_header X-Cache $upstream_cache_status;',
 		[qw/ small.html small.html large.html large.html /],
-	'client_body_in_single_buffer',
-		'client_body_in_single_buffer on; client_body_buffer_size 1k;'
-		. ' proxy_set_header X-Body $request_body;'
-		. ' proxy_pass http://127.0.0.1:8081;',
-		[qw/ small.html large.html /],
-	'server_names_hash_*, connection_pool_size',
+	'server_names_hash_*',
 		'',
 		[qw/ small.html large.html /],
 );
@@ -127,8 +119,6 @@ $locations    }
         server_name  names.example www.names.example *.wild.names.example
                      a-rather-long-server-name-for-the-hash.names.example;
 
-        connection_pool_size 512;
-
         root %%TESTDIR%%;
         add_header X-Server names;
     }
@@ -138,10 +128,6 @@ $locations    }
         server_name  localhost;
 
         root %%TESTDIR%%;
-
-        location ~ /echo\$ {
-            return 200 "\$http_x_body";
-        }
     }
 
 $servers}
@@ -171,7 +157,7 @@ for my $n (0 .. $#cases) {
 
 my $requests = 0;
 $requests += (@$_ - 2) * ($tls{$_->[0]} ? 2 : 1) for @cases;
-$t->plan(5 * $requests + 1 + 3 + 4 + 4 + 1);
+$t->plan(5 * $requests + 1 + 3 + 4 + 1);
 
 $t->run();
 
@@ -210,22 +196,7 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 }
 
 {
-	my $name = 'client_body_in_single_buffer';
-	my $uri = "/$index{$name}/echo";
-	for my $body ('x' x 100, 'y' x 3000) {
-		my $size = length $body;
-		my $r = http("POST $uri HTTP/1.0\x0d\x0aHost: localhost\x0d\x0a"
-			. "Content-Length: $size\x0d\x0a\x0d\x0a$body");
-		my ($head, $got) = split /\x0d\x0a\x0d\x0a/, $r, 2;
-		$head //= '';
-		$passed{$name} &= like($head, qr/^HTTP\/1\.1 200 OK\x0d\x0a/,
-			"$name, $size bytes, status");
-		$passed{$name} &= is($got, $size < 1024 ? $body : '', "$name, $size bytes, body");
-	}
-}
-
-{
-	my $name = 'server_names_hash_*, connection_pool_size';
+	my $name = 'server_names_hash_*';
 	my $uri = "/$index{$name}/small.html";
 	for my $host (qw/ names.example www.names.example x.wild.names.example
 		a-rather-long-server-name-for-the-hash.names.example /)

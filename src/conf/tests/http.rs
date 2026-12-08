@@ -74,6 +74,9 @@ fn header_buffers() {
     let e = build_text("http { large_client_header_buffers 0 1k; }").unwrap_err();
     assert_eq!(e, "\"large_client_header_buffers\" directive invalid value in t.conf:1");
     assert!(build_text("http { connection_pool_size 1x; }").is_err());
+    let e = build_text("http { connection_pool_size 16k; server { large_client_header_buffers 4 16k; } server { } }").unwrap_err();
+    assert_eq!(e, "the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"");
+    assert!(build_text("http { connection_pool_size 16k; large_client_header_buffers 4 16k; server { } }").is_ok());
 }
 
 #[test]
