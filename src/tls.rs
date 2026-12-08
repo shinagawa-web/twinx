@@ -97,6 +97,10 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     Ok((Key::Der(found.ok_or_else(|| format!("cannot load certificate key \"{}\"", key.display()))?), encrypted.is_some()))
 }
 
+pub fn key_path(prefix: &Path, key: &str) -> PathBuf {
+    if ["engine:", "store:"].iter().any(|s| key.starts_with(s)) { PathBuf::from(key) } else { prefix.join(key) }
+}
+
 fn engine_error(key: &str, reason: &str) -> String {
     format!("cannot load certificate key \"{key}\": {reason}")
 }
@@ -809,6 +813,7 @@ struct Named {
     files: Vec<(crate::vars::Template, crate::vars::Template)>,
     passwords: Option<PathBuf>,
     cache: Option<Arc<CertCache>>,
+    prefix: PathBuf,
 }
 
 fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Path>), cache: Option<&CertCache>, check: &dyn Fn(Vec<CertificateDer<'static>>, Key) -> Result<T, rustls::Error>) -> Result<Result<T, rustls::Error>, String> {
@@ -883,7 +888,7 @@ fn sigalg(scheme: Option<SignatureScheme>) -> String {
     scheme.map(u16::from).map_or_else(String::new, |id| SIGALGS.iter().find(|s| s.0 == id).map_or_else(|| format!("0x{id:04x}"), |s| s.1.to_string()))
 }
 
-pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Option<Option<Arc<CertCache>>>, trust: &[&Path], options: Options) -> Result<ServerTls, String> {
+pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Option<(Option<Arc<CertCache>>, &Path)>, trust: &[&Path], options: Options) -> Result<ServerTls, String> {
     let mut fixed = Vec::new();
     for (cert, key) in files.iter().filter(|_| named.is_none()) {
         let (chain, key) = load(cert, key, passwords, true)?;
@@ -891,7 +896,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     }
     let template = |p: &Path| crate::vars::Template::parse(&p.to_string_lossy());
     let templates = || files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
-    let named = named.map(|cache| Named { files: templates().unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache });
+    let named = named.map(|(cache, prefix)| Named { files: templates().unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache, prefix: prefix.to_path_buf() });
     let trusted = trust.iter().map(|p| trusted(p)).collect::<Result<Vec<_>, _>>()?.concat();
     let suites = options.ciphers.as_deref().map(|list| server_ciphers(list, options.protocols)).transpose()?;
     let groups = options.curves.as_deref().map(curves).transpose()?;
@@ -963,7 +968,7 @@ impl ServerTls {
         let sent = crate::vars::Sent::default();
         let mut keys = Vec::new();
         for (cert, key) in &n.files {
-            let (cert, key) = (PathBuf::from(cert.render(&r, &sent)), PathBuf::from(key.render(&r, &sent)));
+            let (cert, key) = (PathBuf::from(cert.render(&r, &sent)), key_path(&n.prefix, &key.render(&r, &sent)));
             keys.push(cached((&cert, &key, n.passwords.as_deref()), n.cache.as_deref(), &certified).ok()?.ok()?);
         }
         let mut config = (*self.config).clone();
@@ -2327,12 +2332,12 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let names = [(&*dir.join("$ssl_server_name"), &*dir.join("k.pem"))];
         let files = (&names[..], None);
         let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
-        let tls = server(files, Some(Some(Arc::new(CertCache::new(4, 60, 10)))), &[], options.clone()).unwrap();
+        let tls = server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""))), &[], options.clone()).unwrap();
         let addrs = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap());
         assert!(tls.for_connection(addrs, "c.pem").is_some());
         assert!(tls.for_connection(addrs, "none").is_none());
         assert!(server(files, None, &[], options.clone()).is_err());
-        assert!(server(files, Some(Some(Arc::new(CertCache::new(4, 60, 10)))), &[], Options { protocols: [false, false], ..options }).is_ok());
+        assert!(server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""))), &[], Options { protocols: [false, false], ..options }).is_ok());
     }
 
     #[test]
