@@ -51,7 +51,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && config.servers.iter().any(|s| s.reuseport.contains(&addr));
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
     let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(Default::default, |o| o.1);
-    let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr)), |o| -> std::io::Result<TcpListener> {
+    let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr), &config.alert_logs), |o| -> std::io::Result<TcpListener> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         o.0.try_clone()
     });
@@ -67,7 +67,7 @@ pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::R
     Ok(mine)
 }
 
-fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], reuseport: bool, opts: crate::conf::SockOpts) -> std::io::Result<TcpListener> {
+fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], reuseport: bool, opts: crate::conf::SockOpts, alerts: &[Arc<crate::log::Log>]) -> std::io::Result<TcpListener> {
     if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
     socket.set_reuse_address(true)?;
@@ -77,23 +77,30 @@ fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Opt
     if addr.is_ipv6() { socket.set_only_v6(ipv6only)?; }
     socket.bind(&addr.into())?;
     socket.listen(backlog)?;
-    sockopts(&socket, opts);
+    for msg in sockopts(&socket, addr, opts) {
+        let line = format!("{} [alert] {}#0: {msg}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+        alerts.iter().for_each(|l| { let _ = l.write_all(line.as_bytes()); });
+    }
     Ok(socket.into())
 }
 
-fn sockopts(socket: &socket2::Socket, opts: crate::conf::SockOpts) {
+fn sockopts(socket: &socket2::Socket, addr: SocketAddr, opts: crate::conf::SockOpts) -> Vec<String> {
     use std::os::fd::AsRawFd;
-    let set = |level: i32, name: i32, value: libc::c_int| {
-        unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+    let mut failed = Vec::new();
+    let mut set = |level: i32, name: i32, label: &str, value: libc::c_int, at: &str| {
+        if unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&value as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t) } == -1 {
+            failed.push(format!("setsockopt({label}, {value}) {at}{addr} failed, ignored {}", os_error(&std::io::Error::last_os_error())));
+        }
     };
     if let Some((on, [idle, intvl, cnt])) = opts.keepalive {
-        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, on.into());
-        if idle > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle as libc::c_int); }
-        if intvl > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, intvl as libc::c_int); }
-        if cnt > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, cnt as libc::c_int); }
+        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, "SO_KEEPALIVE", on.into(), "");
+        if idle > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, "TCP_KEEPIDLE", idle as libc::c_int, ""); }
+        if intvl > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, "TCP_KEEPINTVL", intvl as libc::c_int, ""); }
+        if cnt > 0 { set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, "TCP_KEEPCNT", cnt as libc::c_int, ""); }
     }
-    if let Some(n) = opts.fastopen { set(libc::IPPROTO_TCP, libc::TCP_FASTOPEN, n); }
-    if opts.deferred { set(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 1); }
+    if let Some(n) = opts.fastopen { set(libc::IPPROTO_TCP, libc::TCP_FASTOPEN, "TCP_FASTOPEN", n, ""); }
+    if opts.deferred { set(libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, "TCP_DEFER_ACCEPT", 1, "for "); }
+    failed
 }
 
 static SHUTTING: AtomicBool = AtomicBool::new(false);
@@ -6028,6 +6035,21 @@ pub(crate) mod tests {
         assert!(bind(&config, &[]).unwrap_err().starts_with(&format!("bind() to {addr} failed")));
         let open = vec![(open.into_iter().next().unwrap().0, addr)];
         assert_eq!(bind(&config, &open).unwrap()[0].0.local_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn failed_listen_sockopt_is_reported_and_ignored() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.bind(&addr.into()).unwrap();
+        socket.listen(16).unwrap();
+        let opts = crate::conf::SockOpts { keepalive: Some((true, [0, 0, 1000])), ..Default::default() };
+        let failed = sockopts(&socket, addr, opts);
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].starts_with("setsockopt(TCP_KEEPCNT, 1000) 127.0.0.1:0 failed, ignored (22: "), "{failed:?}");
+        assert!(socket.keepalive().unwrap());
+        let listener: TcpListener = socket.into();
+        assert!(listener.local_addr().is_ok());
     }
 
     #[test]
