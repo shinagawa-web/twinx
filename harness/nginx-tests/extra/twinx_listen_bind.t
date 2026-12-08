@@ -33,24 +33,24 @@ http {
     %%TEST_GLOBALS_HTTP%%
 
     server {
-        listen 8080;
-        listen 8083;
+        listen %%PORT_8080%%;
+        listen %%PORT_8083%%;
         return 200 "wildcard";
     }
 
     server {
-        listen 127.0.0.1:8080;
+        listen 127.0.0.1:%%PORT_8080%%;
         return 200 "specific";
     }
 
     server {
-        listen 192.0.2.1:8083;
+        listen 192.0.2.1:%%PORT_8083%%;
         return 200 "absent";
     }
 
     server {
-        listen 127.0.0.1:8084;
-        listen 127.0.0.2:8084;
+        listen 127.0.0.1:%%PORT_8084%%;
+        listen 127.0.0.2:%%PORT_8084%%;
         return 200 "specific";
     }
 }
@@ -61,22 +61,24 @@ $t->run();
 
 my %found = sockets();
 
-is(scalar @{$found{8080} || []}, 1, 'no bind: one socket on the wildcard');
-is(body('127.0.0.1', 8080), 'specific', 'no bind: server by local address');
-is(body('127.0.0.2', 8080), 'wildcard', 'no bind: other address to wildcard');
+is(scalar @{$found{port(8080)} || []}, 1, 'no bind: one socket on the wildcard');
+is(body('127.0.0.1', port(8080)), 'specific', 'no bind: server by local address');
+is(body('127.0.0.2', port(8080)), 'wildcard', 'no bind: other address to wildcard');
 
-is(scalar @{$found{8083} || []}, 1, 'address not on the host: wildcard only');
-is(body('127.0.0.1', 8083), 'wildcard', 'address not on the host: wildcard');
+is(scalar @{$found{port(8083)} || []}, 1, 'address not on the host: wildcard only');
+is(body('127.0.0.1', port(8083)), 'wildcard', 'address not on the host: wildcard');
 
-is(scalar @{$found{8084} || []}, 2, 'no wildcard: socket per address');
+is(scalar @{$found{port(8084)} || []}, 2, 'no wildcard: socket per address');
 
 $t->stop();
 
+my $p = port(8081);
+
 for my $opt ('bind', 'backlog=64') {
 	my $log = refused($t, $opt);
-	like($log, qr/bind\(\) to 0\.0\.0\.0:8081 failed \(98: Address already in use\)/,
+	like($log, qr/bind\(\) to 0\.0\.0\.0:$p failed \(98: Address already in use\)/,
 		"$opt beside wildcard: wildcard bind fails");
-	unlike($log, qr/bind\(\) to 127\.0\.0\.1:8081 failed/,
+	unlike($log, qr/bind\(\) to 127\.0\.0\.1:$p failed/,
 		"$opt beside wildcard: specific bound first");
 }
 
@@ -88,8 +90,8 @@ sub refused {
 	unlink "$d/bind.log", "$d/bind.err";
 	$n->write_file_expand('bind.conf', "%%TEST_GLOBALS%%\ndaemon off;\n"
 		. "events {\n}\nhttp {\n    %%TEST_GLOBALS_HTTP%%\n"
-		. "    server {\n        listen 8081;\n"
-		. "        listen 127.0.0.1:8081 $opt;\n        return 200 x;\n"
+		. "    server {\n        listen %%PORT_8081%%;\n"
+		. "        listen 127.0.0.1:%%PORT_8081%% $opt;\n        return 200 x;\n"
 		. "    }\n}\n");
 
 	my $pid = fork();

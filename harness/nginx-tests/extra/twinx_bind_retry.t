@@ -16,7 +16,7 @@ use Time::HiRes qw/ time sleep /;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(10);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(12);
 
 $t->write_file_expand('retry.conf', <<'END');
 
@@ -32,7 +32,30 @@ http {
     %%TEST_GLOBALS_HTTP%%
 
     server {
-        listen 127.0.0.1:8081;
+        listen 127.0.0.1:%%PORT_8081%%;
+        return 200 "ok";
+    }
+}
+
+END
+
+$t->write_file_expand('three.conf', <<'END');
+
+%%TEST_GLOBALS%%
+
+daemon off;
+error_log three.log notice;
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen 127.0.0.1:%%PORT_8081%%;
+        listen 127.0.0.1:%%PORT_8082%%;
+        listen 127.0.0.1:%%PORT_8083%%;
         return 200 "ok";
     }
 }
@@ -81,22 +104,38 @@ undef $holder;
 is($code, 0, 'test config: port in use ignored');
 unlike($out . slurp("$d/retry.log"), qr/bind\(\) to 127\.0\.0\.1:\d+ failed/, 'test config: no bind() failure');
 
+my @held = (hold(8081), hold(8083));
+$pid = server($d, 'three');
+$status = finish($pid, 15);
+undef @held;
+my @lines = map { /\[(emerg|notice)\] \d+#\d+: (.*bind\(\).*)$/ ? "$1 $2" : () }
+	split /\n/, slurp("$d/three.log");
+my @busy = map { "emerg bind() to 127.0.0.1:" . port($_)
+	. " failed (98: Address already in use)" } 8081, 8083;
+my @want = ((map { (@busy, 'notice try again to bind() after 500ms') } 1 .. 5),
+	'emerg still could not bind()');
+
+is(join("\n", @lines), join("\n", @want), 'two held: each busy address per try');
+ok(defined $status && $status != 0, 'two held: exits with failure');
+
 ###############################################################################
 
 sub hold {
+	my ($n) = @_;
 	my $s = IO::Socket::IP->new(Proto => 'tcp', LocalHost => '127.0.0.1',
-		LocalPort => port(8081), Listen => 5, ReuseAddr => 1)
+		LocalPort => port($n // 8081), Listen => 5, ReuseAddr => 1)
 		or die "Can't hold port: $!\n";
 	return $s;
 }
 
 sub server {
-	my ($dir) = @_;
+	my ($dir, $name) = @_;
+	$name //= 'retry';
 	my $p = fork();
 	die "Unable to fork(): $!\n" unless defined $p;
 	if ($p == 0) {
-		open STDERR, '>', "$dir/retry.err";
-		exec($Test::Nginx::NGINX, '-p', "$dir/", '-c', 'retry.conf', '-e', 'retry.log')
+		open STDERR, '>', "$dir/$name.err";
+		exec($Test::Nginx::NGINX, '-p', "$dir/", '-c', "$name.conf", '-e', "$name.log")
 			or POSIX::_exit(1);
 	}
 	return $p;
