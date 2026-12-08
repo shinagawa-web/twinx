@@ -259,13 +259,16 @@ unit() {
   fi
   local tree="$JUDGE_DIR/pr" test=failure judge_tests=failure
   copy_tree "$tree"
-  judge_tests "$tree" && judge_tests=success || judge_tests=failure
+  judge_tests "$tree" > "$JUDGE_DIR/judge-tests.log" 2>&1 &
+  local judge_tests_pid=$!
   docker pull -q "$IMAGE" >/dev/null
   if [ -f "$tree/Cargo.toml" ]; then
     fetch "$tree" && unit_tests "$tree" && test=success || test=failure
   else
     test=skipped
   fi
+  wait "$judge_tests_pid" && judge_tests=success || judge_tests=failure
+  cat "$JUDGE_DIR/judge-tests.log"
   printf 'test=%s\njudge_tests=%s\n' "$test" "$judge_tests" > "$OUT/unit-status"
 }
 

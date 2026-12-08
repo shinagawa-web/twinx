@@ -1148,6 +1148,27 @@ class BuildCopyTest(unittest.TestCase):
         self.assertIn("judge_tests=success", self.unit_status(False, True))
         self.assertIn("judge_tests=skipped", self.unit_status(True, False))
 
+    def test_unit_runs_judge_tests_beside_the_unit_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            judge_dir = Path(tmp)
+            (judge_dir / "out").mkdir()
+            (judge_dir / "pr/harness").mkdir(parents=True)
+            (judge_dir / "pr/harness/test_judge.py").write_text("")
+            (judge_dir / "pr/Cargo.toml").write_text("")
+            script = "\n".join([
+                "set -euo pipefail", 'OUT="$JUDGE_DIR/out"',
+                self.function("unit"), self.function("judge_tests"),
+                "merge_pr() { :; }", "copy_tree() { :; }", "fetch() { :; }", "same_as_main() { false; }",
+                'unit_tests() { touch "$JUDGE_DIR/unit-started"; false; }',
+                'docker() { [ "$1" != run ] && return 0; for _ in $(seq 50); do '
+                '[ -f "$JUDGE_DIR/unit-started" ] && { echo judge-tests-ran; return 0; }; sleep 0.1; done; return 1; }',
+                "unit"])
+            run = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True,
+                                 env={**os.environ, "JUDGE_DIR": str(judge_dir), "IMAGE": "i", "JUDGE_TESTS_IMAGE": "j"})
+            status = (judge_dir / "out/unit-status").read_text().splitlines()
+            self.assertEqual(status, ["test=failure", "judge_tests=success"])
+            self.assertIn("judge-tests-ran", run.stdout)
+
     def test_manifests_never_read_through_a_link(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
