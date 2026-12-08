@@ -135,8 +135,8 @@ jobs:
           [ ! -f "$states" ] || cat "$states"
           if compgen -G "$taken_dir/*.t" > /dev/null || compgen -G "$taken_dir/pending/*.t" > /dev/null; then
             echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
-            [ ! -f "$states" ] || echo "NGINX_TESTS_PR_STATES=$states" >> "$GITHUB_ENV"
           fi
+          [ ! -f "$states" ] || echo "NGINX_TESTS_PR_STATES=$states" >> "$GITHUB_ENV"
 
       - name: Load the kernel's TLS module
         run: sudo modprobe tls && test -r /proc/net/tls_stat

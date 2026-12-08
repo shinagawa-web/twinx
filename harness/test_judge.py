@@ -660,6 +660,48 @@ class PrStates(unittest.TestCase):
                 self.assertEqual(run_tests.extra_rerun(), ["twinx_new.t", "twinx_wip.t"])
 
 
+class InvalidMain(unittest.TestCase):
+    BOTH = [("twinx_x.t", "judged"), ("twinx_x.t", "pending")]
+
+    def test_run_files_fall_back_to_the_pull_requests_states(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "harness"
+            harness.mkdir()
+            write_harness(harness, MAIN_STATES, self.BOTH)
+            self.assertIsNone(run_tests.main_states(harness)[0])
+            with mock.patch.dict(os.environ):
+                os.environ.pop("NGINX_TESTS_PR_STATES", None)
+                self.assertEqual(run_tests.run_files(harness), [])
+                self.assertEqual(run_tests.plan_split(run_tests.run_files(harness), 4, {}), {"count": 4, "files": {}})
+            found = run_tests.pr_states(toml(f'judged = ["{DONE}"]\npending = ["{OPEN}"]\n'),
+                                        {"twinx_x.t": (True, None)}, harness)
+            self.assertEqual(found["states"], {DONE: "judged", OPEN: "pending", "twinx_x.t": "judged"})
+            listed = Path(tmp) / "states.json"
+            listed.write_text(json.dumps(found))
+            with mock.patch.dict(os.environ, {"NGINX_TESTS_PR_STATES": str(listed)}):
+                self.assertEqual(run_tests.run_files(harness), [DONE, OPEN, "twinx_x.t"])
+            listed.write_text(json.dumps({"problem": "bad"}))
+            with mock.patch.dict(os.environ, {"NGINX_TESTS_PR_STATES": str(listed)}):
+                self.assertEqual(run_tests.run_files(harness), [])
+
+    def test_judged_by_the_pull_requests_states(self):
+        verdict, comment = judge(self, JudgeByState.PASS, pr_states={"states": {OPEN: "pending"}, "files": []},
+                                 main_extra=self.BOTH)
+        self.assertTrue(verdict["passed"], verdict["problems"])
+        self.assertEqual((verdict["judged"], verdict["pending"]), ([], [OPEN]))
+        self.assertIn("- main's test states are invalid: `twinx_x.t is both pending and judged`; "
+                      "judged with this pull request's states\n", comment)
+
+    def test_fails_when_the_pull_requests_states_are_invalid_too(self):
+        verdict, comment = judge(self, JudgeByState.PASS,
+                                 pr_states={"problem": "tests.toml or extra/ of this pull request: bad"},
+                                 main_extra=self.BOTH)
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], ["main's test states are invalid: twinx_x.t is both pending and judged",
+                                               "tests.toml or extra/ of this pull request: bad"])
+        self.assertNotIn("judged with this pull request's states", comment)
+
+
 class TestsTomlBothSides(unittest.TestCase):
     def test_pull_request_tests_toml_read_like_mains(self):
         with tempfile.TemporaryDirectory() as tmp:
