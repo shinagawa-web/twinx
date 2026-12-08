@@ -802,19 +802,16 @@ fn log(logs: &[Arc<crate::log::Log>], level: &str, msg: &str) {
 }
 
 fn bind(config: &conf::Config, open: &[(TcpListener, SocketAddr)], stderr: bool) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
-    let in_use = http::os_error(&std::io::Error::from_raw_os_error(libc::EADDRINUSE));
-    for _ in 0..5 {
-        match http::bind(config, open) {
-            Err(e) if e.ends_with(&in_use) => {
-                if stderr { eprintln!("twinx: [emerg] {e}") }
-                log(&config.emerg_logs, "emerg", &e);
-                log(&config.notice_logs, "notice", "try again to bind() after 500ms");
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            bound => return bound,
+    http::bind(config, open, |failed| match failed {
+        Some(e) => {
+            if stderr { eprintln!("twinx: [emerg] {e}") }
+            log(&config.emerg_logs, "emerg", e);
         }
-    }
-    Err("still could not bind()".to_string())
+        None => {
+            log(&config.notice_logs, "notice", "try again to bind() after 500ms");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    })
 }
 
 fn emerg(msg: &str, log: Option<&Path>) {

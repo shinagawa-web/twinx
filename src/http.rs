@@ -38,7 +38,7 @@ const REASONS: &[(u16, &str)] = &[
     (507, "Insufficient Storage"),
 ];
 
-pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
+pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl FnMut(Option<&str>)) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
     let mut addrs: Vec<SocketAddr> = Vec::new();
     for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
     fold(&mut addrs, |a| config.servers.iter().any(|s| s.binds.contains(a)));
@@ -50,8 +50,6 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     fold(&mut stream, |a| config.stream.iter().any(|s| s.binds.contains(&(*a, false))));
     addrs.extend(mail);
     addrs.extend(stream);
-    crate::h3::bind(config)?;
-    crate::stream_udp::bind(config)?;
     let listening = |addr: SocketAddr| config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map(|b| b.1).or(listening(addr).backlog).unwrap_or(crate::conf::LISTEN_BACKLOG);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr)) && !listening(addr).ipv6only_off;
@@ -64,7 +62,34 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
         alert(&config.alert_logs, configure(&o.0, addr, backlog(addr), buffers(addr), sockopts(addr)));
         o.0.try_clone()
     });
-    addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|l| (l, addr)).map_err(|e| format!("bind() to {addr} failed {}", os_error(&e)))).collect()
+    let plan: Vec<(SocketAddr, usize)> = addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).collect();
+    let mut bound: Vec<Option<TcpListener>> = plan.iter().map(|_| None).collect();
+    let in_use = os_error(&std::io::Error::from_raw_os_error(libc::EADDRINUSE));
+    let mut datagram = false;
+    for _ in 0..5 {
+        let mut failed = false;
+        if !datagram {
+            match crate::h3::bind(config).and_then(|()| crate::stream_udp::bind(config)) {
+                Ok(()) => datagram = true,
+                Err(e) if e.ends_with(&in_use) => { busy(Some(&e)); failed = true }
+                Err(e) => return Err(e),
+            }
+        }
+        for (slot, &(addr, n)) in bound.iter_mut().zip(&plan).filter(|(slot, _)| slot.is_none()) {
+            match get(addr, n) {
+                Ok(l) => *slot = Some(l),
+                Err(e) => {
+                    let msg = format!("bind() to {addr} failed {}", os_error(&e));
+                    if e.raw_os_error() != Some(libc::EADDRINUSE) { return Err(msg) }
+                    busy(Some(&msg));
+                    failed = true;
+                }
+            }
+        }
+        if !failed { return Ok(bound.into_iter().zip(plan).filter_map(|(l, (addr, _))| l.map(|l| (l, addr))).collect()) }
+        busy(None);
+    }
+    Err("still could not bind()".to_string())
 }
 
 pub(crate) fn fold(addrs: &mut Vec<SocketAddr>, bound: impl Fn(&SocketAddr) -> bool) {
@@ -6208,9 +6233,28 @@ pub(crate) mod tests {
         let addr = open[0].0.local_addr().unwrap();
         let text = format!("http {{ server {{ listen {addr}; }} }}");
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
-        assert!(bind(&config, &[]).unwrap_err().starts_with(&format!("bind() to {addr} failed")));
+        let mut failed = Vec::new();
+        assert_eq!(bind(&config, &[], |e| failed.push(e.map(str::to_string))).unwrap_err(), "still could not bind()");
+        assert_eq!(failed.len(), 10);
+        assert!(failed[0].as_deref().unwrap().starts_with(&format!("bind() to {addr} failed")));
         let open = vec![(open.into_iter().next().unwrap().0, addr)];
-        assert_eq!(bind(&config, &open).unwrap()[0].0.local_addr().unwrap(), addr);
+        assert_eq!(bind(&config, &open, |_| {}).unwrap()[0].0.local_addr().unwrap(), addr);
+    }
+
+    #[test]
+    fn bind_retries_only_the_busy_sockets_and_reports_each() {
+        let mut held = Some([TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap()]);
+        let [a, b] = held.as_ref().unwrap().each_ref().map(|l| l.local_addr().unwrap());
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let text = format!("http {{ server {{ listen {a}; listen {free}; listen {b}; }} }}");
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let mut seen = Vec::new();
+        let bound = bind(&config, &[], |e| {
+            seen.push(e.map(|e| e.split(" failed").next().unwrap().to_string()));
+            if e.is_none() { held = None }
+        }).unwrap();
+        assert_eq!(seen, [Some(format!("bind() to {a}")), Some(format!("bind() to {b}")), None]);
+        assert_eq!(bound.iter().map(|l| l.1).collect::<Vec<_>>(), [a, free, b]);
     }
 
     #[test]
@@ -6232,14 +6276,14 @@ pub(crate) mod tests {
     fn a_reload_applies_the_listen_options_to_a_kept_socket() {
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let config = |options: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} http {{ server {{ listen {addr}{options}; }} }}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
-        let first = bind(&config(""), &[]).unwrap();
+        let first = bind(&config(""), &[], |_| {}).unwrap();
         let socket = socket2::SockRef::from(&first[0].0);
         assert!(!socket.keepalive().unwrap() && !deferred(&socket));
-        let second = bind(&config(" so_keepalive=on rcvbuf=16k sndbuf=32k deferred backlog=64"), &first).unwrap();
+        let second = bind(&config(" so_keepalive=on rcvbuf=16k sndbuf=32k deferred backlog=64"), &first, |_| {}).unwrap();
         let socket = socket2::SockRef::from(&second[0].0);
         assert!(socket.keepalive().unwrap() && deferred(&socket));
         assert_eq!((socket.recv_buffer_size().unwrap(), socket.send_buffer_size().unwrap()), (32768, 65536));
-        let third = bind(&config(" so_keepalive=off"), &second).unwrap();
+        let third = bind(&config(" so_keepalive=off"), &second, |_| {}).unwrap();
         let socket = socket2::SockRef::from(&third[0].0);
         assert!(!socket.keepalive().unwrap() && !deferred(&socket));
         let _client = TcpStream::connect(addr).unwrap();
@@ -6252,9 +6296,9 @@ pub(crate) mod tests {
         let bound = |conf: &str, option: &str| {
             let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} {option}; }} }}");
             let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
-            let listeners = bind(&config, &[]).unwrap();
+            let listeners = bind(&config, &[], |_| {}).unwrap();
             let reuse: Vec<bool> = listeners.iter().map(|l| socket2::SockRef::from(&l.0).reuse_port().unwrap()).collect();
-            assert_eq!(bind(&config, &listeners).unwrap().len(), listeners.len());
+            assert_eq!(bind(&config, &listeners, |_| {}).unwrap().len(), listeners.len());
             reuse
         };
         assert_eq!(bound("worker_processes 2;", "reuseport"), [true, true]);
@@ -6270,7 +6314,7 @@ pub(crate) mod tests {
         let text = format!("http {{ server {{ listen {}; listen {}; server_name one; }} server {{ listen {}; listen {} default_server; server_name two; }} }}", a.0, b.0, a.0, b.0);
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let open = vec![(a.1, a.0), (b.1, b.0)];
-        assert_eq!(bind(&config, &open).unwrap().iter().map(|l| l.1).collect::<Vec<_>>(), [a.0, b.0]);
+        assert_eq!(bind(&config, &open, |_| {}).unwrap().iter().map(|l| l.1).collect::<Vec<_>>(), [a.0, b.0]);
         assert_eq!((&*default_server(&config, a.0).name, &*default_server(&config, b.0).name), ("one", "two"));
         assert_eq!(&*server(&config, b.0, Some("other")).0.name, "two");
     }
