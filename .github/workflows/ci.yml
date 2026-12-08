@@ -29,16 +29,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Read main's commit under the merge
+      - name: Find the merge-base of the pull request head with main
         id: base
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
           echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ci/out"
-          git rev-parse HEAD^1 > "$RUNNER_TEMP/ci/out/base"
+          sha=$(CI_DIR="$RUNNER_TEMP/ci" harness/ci.sh merge_base)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "$sha" > "$RUNNER_TEMP/ci/out/base"
 
       - name: Start pulling the rust image
         run: |
@@ -46,13 +50,15 @@ jobs:
           nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
 
       - name: Take the pull request's extra tests
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
         run: |
           extra=harness/nginx-tests/extra
           list="$CI_DIR/out/pr-extra-tests"
           taken_dir="$RUNNER_TEMP/pr-extra-tests"
           mkdir -p "$CI_DIR/out" "$taken_dir"
           tree=$(git rev-parse HEAD)
-          git diff --name-status --no-renames -z HEAD^1 "$tree" -- "$extra/" |
+          git diff --name-status --no-renames -z "$BASE" "$tree" -- "$extra/" |
             while IFS= read -r -d '' state && IFS= read -r -d '' path; do
               [[ "$path" =~ ^harness/nginx-tests/extra/(pending/)?([A-Za-z0-9_.-]+\.t)$ ]] || continue
               sub=${BASH_REMATCH[1]}
@@ -102,7 +108,7 @@ jobs:
           key: ${{ steps.keys.outputs.build }}${{ steps.base.outputs.sha }}
           restore-keys: ${{ steps.keys.outputs.build }}
 
-      - name: Split the files by the seconds in the merge's tree
+      - name: Split the files by the seconds in the pull request's tree
         run: |
           cp harness/seconds.json "$CI_DIR/out/durations.json"
           python3 -I -c '
@@ -161,16 +167,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Read main's commit under the merge
+      - name: Find the merge-base of the pull request head with main
         id: base
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
           echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ci/out"
-          git rev-parse HEAD^1 > "$RUNNER_TEMP/ci/out/base"
+          sha=$(CI_DIR="$RUNNER_TEMP/ci" harness/ci.sh merge_base)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "$sha" > "$RUNNER_TEMP/ci/out/base"
 
       - name: Start pulling the rust image
         run: |
@@ -240,7 +250,7 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Require every shard and the unit tests
@@ -262,18 +272,16 @@ jobs:
           d="$RUNNER_TEMP/parts-download/ci-part-unit-$PR_NUMBER"
           [ -d "$d" ] && cp -r "$d" "$PARTS/unit" || problem="${problem:+$problem; }no status from the unit tests"
           bases=$(cat "$PARTS"/*/base 2>/dev/null | sort -u)
-          MAIN_SHA=$(git rev-parse HEAD^1) || MAIN_SHA=
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || problem="${problem:+$problem; }no commit of main under the merge"
-          [ "$(git rev-parse HEAD^2)" = "$PR_HEAD" ] || problem="${problem:+$problem; }the merge is not of the pull request's head $PR_HEAD"
-          if [ -z "$problem" ] && [ "$bases" != "$MAIN_SHA" ]; then
-            problem="the jobs judged against commits of main other than $MAIN_SHA; re-run ci"
+          if [ -z "$problem" ] && ! [[ "$bases" =~ ^[0-9a-f]{40}$ ]]; then
+            problem="the jobs found different merge-bases with main or none ($(echo $bases)); re-run ci"
           fi
+          BASE_SHA=$bases
           if [ -n "$problem" ]; then
             printf '## ci: fail\n\nCI did not finish: %s. See the workflow run.\n' "$problem" > "$CI_DIR/out/comment.md"
             echo "ci: $problem" >&2
             exit 1
           fi
-          echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+          echo "sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Aggregate the pull request's results

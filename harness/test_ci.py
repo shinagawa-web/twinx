@@ -113,7 +113,7 @@ class Verdict(unittest.TestCase):
                                   "- 1 of 1 judged files pass\n"
                                   f"- Pending (recorded, not judged): `{OPEN}`\n"
                                   f"- Failing: `{OPEN}`\n\n"
-                                  f"main `{'0' * 7}`, pull request head `{'1' * 7}`\n")
+                                  f"base `{'0' * 7}` (merge-base with main), pull request head `{'1' * 7}`\n")
         self.assertNotIn("|", comment)
 
     def test_subtest_nginx_fails_is_not_expected(self):
@@ -1089,14 +1089,13 @@ class Shards(unittest.TestCase):
         root = Path(run_tests.__file__).resolve().parent.parent / ".github" / "workflows"
         judge_yml = (root / "ci.yml").read_text()
         caches = (root / "ci-caches.yml").read_text()
-        split = judge_yml.split("Split the files by the seconds in the merge's tree", 1)[1].split("- name:", 1)[0]
+        split = judge_yml.split("Split the files by the seconds in the pull request's tree", 1)[1].split("- name:", 1)[0]
         self.assertIn("harness/seconds.json", split)
         self.assertIn("planned_seconds", split)
         self.assertNotIn("reference.json", split)
         self.assertNotIn("twinx-seconds", judge_yml)
         self.assertNotIn("needs: main", judge_yml)
         self.assertNotIn("needs.main", judge_yml)
-        self.assertIn('git rev-parse HEAD^2)" = "$PR_HEAD"', judge_yml.split("\n  ci:\n", 1)[1])
         self.assertNotIn("twinx-seconds", caches)
         self.assertNotIn("seconds", caches)
 
@@ -1387,6 +1386,38 @@ class TestStates(unittest.TestCase):
         self.assertEqual(len(files), len(set(files)))
         self.assertEqual(set(files), {n for n, s in self.states.items() if s in ("judged", "pending")})
         self.assertNotIn("proxy_h2_keepalive.t", files)
+
+    def test_ci_checks_out_the_pull_request_head_not_the_merge(self):
+        text = (run_tests.REPO / ".github/workflows/ci.yml").read_text()
+        for path in (".github/workflows/ci.yml", "harness/ci.sh"):
+            self.assertNotIn("HEAD^", (run_tests.REPO / path).read_text(), path)
+        checkouts = text.split("uses: actions/checkout@v7")[1:]
+        self.assertEqual(len(checkouts), 3)
+        for checkout in checkouts:
+            self.assertIn("ref: ${{ github.event.pull_request.head.sha }}", checkout.split("- ", 1)[0])
+        self.assertEqual(text.count("harness/ci.sh merge_base"), 2)
+
+    def test_merge_base_is_where_the_branch_left_main(self):
+        def git(repo, *args):
+            return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "cut")
+            cut = git(repo, "rev-parse", "HEAD")
+            git(repo, "checkout", "-q", "-b", "pr")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "pr")
+            git(repo, "checkout", "-q", "main")
+            git(repo, "commit", "-q", "--allow-empty", "-m", "later main")
+            git(repo, "update-ref", "refs/remotes/origin/main", "main")
+            git(repo, "checkout", "-q", "--detach", "pr")
+            body = re.search(r"^merge_base\(\) \{\n.*?^\}\n", (CI.parent / "ci.sh").read_text(), re.M | re.S).group(0)
+            run = subprocess.run(["bash", "-c", "set -euo pipefail\n" + body + "merge_base"], cwd=repo,
+                                 env=dict(os.environ, BASE_REF="main"), capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout, cut + "\n")
 
     def test_ci_keys_name_no_nginx_reference(self):
         out = subprocess.run(["bash", str(run_tests.HARNESS / "ci-keys.sh")], cwd=run_tests.REPO,
