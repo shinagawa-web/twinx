@@ -81,12 +81,13 @@ system('openssl req -x509 -new '
 $t->try_run('no quic_bpf')->plan(5);
 
 my $s = Test::Nginx::HTTP3->new();
-my $pid = data($s, $s->new_stream());
-like($pid, qr/^\d+$/, 'request before reload');
-
 $s->new_connection_id(1, 0, "connection_id_1", "reset_token_0001");
 my $frames = $s->read(all => [{ type => 'NCID' }]);
 my ($frame) = grep { $_->{type} eq 'NCID' } @$frames;
+($frame) = @{$s->{ncid}} unless $frame;
+
+my $pid = data($s, $s->new_stream());
+like($pid, qr/^\d+$/, 'request before reload');
 
 my $sid = $s->new_stream({ body_more => 1, headers => [
 	{ name => ':method', value => 'GET' },
