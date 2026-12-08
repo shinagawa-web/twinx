@@ -26,7 +26,7 @@ pub fn bind(config: &Config) -> Result<(), String> {
     let clones = |addr: SocketAddr| if listening(addr).reuseport && config.master_process { config.workers.max(1) } else { 1 };
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let get = |addr: SocketAddr, n: usize| sockets.iter().filter(|o| o.1 == addr).nth(n).map_or_else(|| udp(addr, listening(addr)), |o| configure(&o.0, listening(addr)).and_then(|()| o.0.try_clone()));
-    let bound = addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect::<Result<Vec<_>, _>>()?;
+    let bound = addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {} failed ({e})", crate::unix::show(&addr)))).collect::<Result<Vec<_>, _>>()?;
     *sockets = bound;
     Ok(())
 }
@@ -39,6 +39,14 @@ fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, So
 }
 
 fn udp(addr: SocketAddr, l: crate::conf::Listening) -> std::io::Result<UdpSocket> {
+    if let Some(path) = crate::unix::path(&addr) {
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::DGRAM, None)?;
+        socket.bind(&socket2::SockAddr::unix(&path)?)?;
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o666))?;
+        let socket: UdpSocket = socket.into();
+        configure(&socket, l)?;
+        return Ok(socket)
+    }
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
     socket.set_reuse_address(true)?;
     if l.reuseport { socket.set_reuse_port(true)?; }
@@ -80,17 +88,21 @@ fn want_pktinfo(socket: &tokio::net::UdpSocket, addr: SocketAddr) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn want_pktinfo(_: &tokio::net::UdpSocket, _: SocketAddr) -> bool { false }
 
-pub async fn recv(socket: &tokio::net::UdpSocket, buf: &mut [u8], pktinfo: bool) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+pub async fn recv(socket: &tokio::net::UdpSocket, buf: &mut [u8], raw: bool) -> std::io::Result<(usize, SocketAddr, Option<IpAddr>)> {
     #[cfg(target_os = "linux")]
-    if pktinfo {
+    if raw {
         use std::os::fd::AsRawFd;
         return socket.async_io(tokio::io::Interest::READABLE, || sys::recv(socket.as_raw_fd(), buf)).await
     }
-    let _ = pktinfo;
+    let _ = raw;
     socket.recv_from(buf).await.map(|(n, peer)| (n, peer, None))
 }
 
 pub async fn send(socket: &tokio::net::UdpSocket, data: &[u8], peer: SocketAddr, source: Option<IpAddr>) -> std::io::Result<usize> {
+    if crate::unix::is(&peer) {
+        let to = crate::unix::path(&peer).map(socket2::SockAddr::unix).transpose()?.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;
+        return socket.async_io(tokio::io::Interest::WRITABLE, || socket2::SockRef::from(socket).send_to(data, &to)).await
+    }
     #[cfg(target_os = "linux")]
     if let Some(source) = source {
         use std::os::fd::AsRawFd;
@@ -118,6 +130,15 @@ mod sys {
             }
             _ => None,
         }
+    }
+
+    fn unix(addr: &libc::sockaddr_storage, len: libc::socklen_t) -> SocketAddr {
+        use std::os::unix::ffi::OsStrExt;
+        let a = unsafe { &*std::ptr::from_ref(addr).cast::<libc::sockaddr_un>() };
+        let n = (len as usize).saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path)).min(a.sun_path.len());
+        let path: Vec<u8> = a.sun_path[..n].iter().map(|&c| c as u8).take_while(|&c| c != 0).collect();
+        if path.is_empty() { return crate::unix::PEER }
+        crate::unix::addr(std::path::Path::new(std::ffi::OsStr::from_bytes(&path)))
     }
 
     fn storage(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
@@ -156,7 +177,7 @@ mod sys {
         msg.msg_controllen = std::mem::size_of_val(&control) as _;
         let n = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
         if n < 0 { return Err(io::Error::last_os_error()) }
-        let peer = name(&from).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "recvmsg() gave no inet address"))?;
+        let peer = if msg.msg_namelen == 0 || libc::c_int::from(from.ss_family) == libc::AF_UNIX { unix(&from, msg.msg_namelen) } else { name(&from).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "recvmsg() gave no inet address"))? };
         let mut to = None;
         unsafe {
             let mut c = libc::CMSG_FIRSTHDR(&raw const msg);
@@ -221,13 +242,14 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
     let mut servers: Vec<_> = config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).collect();
     servers.sort_by_key(|s| !s.defaults.contains(&addr));
     let limit = servers.first().map_or(0, |s| s.requests);
-    let pktinfo = addr.ip().is_unspecified() && want_pktinfo(&socket, addr);
+    let raw = crate::unix::is(&addr) || (addr.ip().is_unspecified() && want_pktinfo(&socket, addr));
     loop {
-        let Ok((n, peer, to)) = recv(&socket, &mut buf, pktinfo).await else { tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue };
+        let Ok((n, peer, to)) = recv(&socket, &mut buf, raw).await else { tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue };
         let data = buf[..n].to_vec();
         let key = (peer, to);
+        let shared = peer != crate::unix::PEER;
         let mut held = sessions.borrow_mut();
-        let data = match held.get_mut(&key) {
+        let data = match held.get_mut(&key).filter(|_| shared) {
             Some((_, taken, to)) => match to.send(data) {
                 Ok(()) => {
                     *taken += 1;
@@ -241,7 +263,7 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
         drop(held);
         next += 1;
         let (to, more) = tokio::sync::mpsc::unbounded_channel();
-        if limit != 1 { sessions.borrow_mut().insert(key, (next, 1, to)); }
+        if limit != 1 && shared { sessions.borrow_mut().insert(key, (next, 1, to)); }
         let (id, held) = (next, sessions.clone());
         let detach = Box::new(move || { let mut held = held.borrow_mut(); if held.get(&key).is_some_and(|s| s.0 == id) { held.remove(&key); } });
         let source = key.1;
@@ -297,6 +319,31 @@ mod tests {
             assert_eq!((n, peer, to), (1, client.local_addr().unwrap(), Some("127.0.0.2".parse().unwrap())));
             send(&socket, b"ab", peer, to).await.unwrap();
             assert_eq!(client.recv(&mut buf).await.unwrap(), 2);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_unix_datagram_listen_answers_a_bound_client_by_its_path() {
+        crate::stream::block_on(async {
+            let dir = std::env::temp_dir().join(format!("twinx-unix-udp-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let addr = crate::unix::addr(&dir.join("s.sock"));
+            let socket = udp(addr, crate::conf::Listening::default()).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let socket = tokio::net::UdpSocket::from_std(socket).unwrap();
+            let client = std::os::unix::net::UnixDatagram::bind(dir.join("c.sock")).unwrap();
+            client.send_to(b"q", dir.join("s.sock")).unwrap();
+            let mut buf = [0u8; 8];
+            let (n, peer, to) = recv(&socket, &mut buf, true).await.unwrap();
+            assert_eq!((n, crate::unix::ip(&peer), to), (1, format!("unix:{}", dir.join("c.sock").display()), None));
+            send(&socket, b"ab", peer, to).await.unwrap();
+            assert_eq!(client.recv(&mut buf).unwrap(), 2);
+            let unbound = std::os::unix::net::UnixDatagram::unbound().unwrap();
+            unbound.send_to(b"z", dir.join("s.sock")).unwrap();
+            assert_eq!(recv(&socket, &mut buf, true).await.unwrap().1, crate::unix::PEER);
+            assert!(send(&socket, b"x", crate::unix::PEER, None).await.is_err());
+            std::fs::remove_dir_all(dir).unwrap();
         });
     }
 
