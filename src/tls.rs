@@ -1057,7 +1057,15 @@ fn name(name: &x509_parser::x509::X509Name, legacy: bool) -> String {
 }
 
 pub fn dhparam(file: &Path) -> Result<(), String> {
-    let text = std::fs::read(file).map_err(|_| format!("BIO_new_file(\"{}\") failed", file.display()))?;
+    let text = std::fs::read(file).map_err(|e| {
+        let f = file.display();
+        let ssl = match e.kind() {
+            std::io::ErrorKind::NotFound => format!("error:80000002:system library::No such file or directory:calling fopen({f}, r) error:10000080:BIO routines::no such file"),
+            std::io::ErrorKind::PermissionDenied => format!("error:8000000D:system library::Permission denied:calling fopen({f}, r) error:10080002:BIO routines::system lib"),
+            _ => return format!("BIO_new_file(\"{f}\") failed"),
+        };
+        format!("BIO_new_file(\"{f}\") failed (SSL: {ssl})")
+    })?;
     let text = String::from_utf8_lossy(&text);
     let read = |e: &str| format!("PEM_read_bio_DHparams(\"{}\") failed (SSL: {e})", file.display());
     let block = text.split("-----BEGIN ").skip(1).find_map(|b| {
@@ -2952,7 +2960,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(check("i", &pem("CERTIFICATE", &der(&[2048, 2]))).unwrap_err(), none);
         assert_eq!(check("j", "").unwrap_err(), none);
         assert!(check("k", &pem("DH PARAMETERS", &[0x30, 0])).unwrap_err().starts_with("PEM_read_bio_DHparams(\"F\") failed (SSL: "));
-        assert_eq!(dhparam(&dir.join("nosuch")).unwrap_err(), format!("BIO_new_file(\"{}\") failed", dir.join("nosuch").display()));
+        let f = dir.join("nosuch").display().to_string();
+        assert_eq!(dhparam(&dir.join("nosuch")).unwrap_err(), format!("BIO_new_file(\"{f}\") failed (SSL: error:80000002:system library::No such file or directory:calling fopen({f}, r) error:10000080:BIO routines::no such file)"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
