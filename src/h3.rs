@@ -503,6 +503,7 @@ impl quinn::crypto::Session for Tracked {
 }
 
 async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr, retry: bool) {
+    let _busy = Busy::new();
     loop {
         let incoming = tokio::select! {
             i = endpoint.accept() => i,
@@ -1343,6 +1344,36 @@ mod tests {
             user(conn.clone()).await;
             conn.close(0u32.into(), b"");
         });
+    }
+
+    #[test]
+    fn a_worker_shutting_down_waits_until_its_quic_connections_are_closed() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let _alone = crate::http::tests::alone();
+        let dir = std::env::temp_dir().join(format!("twinx-h3-drain-{}", std::process::id()));
+        let config = configured(&dir, "location / { return 200 ok; }");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        crate::stream::block_on(async {
+            let server = quinn::ServerConfig::with_crypto(Arc::new(Crypto { default: quic_of(tls, false), servers: Vec::new(), fallback: None, id_limit: 2 }));
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            crate::clock::spawn_local(accept(config, endpoint.clone(), "127.0.0.1:1".parse().unwrap(), false));
+            let mut ours = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            ours.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let conn = ours.connect(at, "localhost").unwrap().await.unwrap();
+            while endpoint.open_connections() == 0 { tokio::task::yield_now().await; }
+            crate::http::shut_down(Vec::new(), None).await;
+            assert_eq!(endpoint.open_connections(), 0);
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await.unwrap();
+            assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(ref c) if c.error_code == quinn::VarInt::from(NO_ERROR)), "{closed:?}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn hello(name: Option<&str>) -> Vec<u8> {

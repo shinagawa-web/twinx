@@ -5424,9 +5424,9 @@ pub(crate) mod tests {
         SERVING.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    struct Alone(#[expect(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+    pub(crate) struct Alone(#[expect(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
 
-    fn alone() -> Alone {
+    pub(crate) fn alone() -> Alone {
         Alone(SERVING.write().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
