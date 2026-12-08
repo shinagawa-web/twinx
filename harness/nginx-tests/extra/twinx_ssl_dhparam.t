@@ -45,7 +45,9 @@ my $refused = '"ssl_ciphers" allowing only DHE cipher suites is not implemented 
 
 my @cases = (
 	'missing file', 'ssl_dhparam nosuch.pem;',
-	'emerg BIO_new_file("D/nosuch.pem") failed',
+	'emerg BIO_new_file("D/nosuch.pem") failed (SSL: error:80000002:system library::'
+	. 'No such file or directory:calling fopen(D/nosuch.pem, r)'
+	. ' error:10000080:BIO routines::no such file)',
 	'a certificate', 'ssl_dhparam cert.pem;',
 	'emerg PEM_read_bio_DHparams("D/cert.pem") failed (SSL: error:0480006C:PEM routines::no start line:Expecting: DH PARAMETERS)',
 	'an empty file', 'ssl_dhparam empty.pem;',
