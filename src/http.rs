@@ -112,7 +112,8 @@ fn deferred(socket: &socket2::Socket) -> bool {
     use std::os::fd::AsRawFd;
     let mut value: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-    unsafe { libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, (&mut value as *mut libc::c_int).cast(), &mut len) } == 0 && value != 0
+    let got = unsafe { libc::getsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, (&mut value as *mut libc::c_int).cast(), &mut len) };
+    got == 0 && value != 0
 }
 
 fn sockopts(socket: &socket2::Socket, addr: SocketAddr, opts: crate::conf::SockOpts, deferred: bool) -> Vec<String> {
