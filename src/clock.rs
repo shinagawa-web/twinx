@@ -73,9 +73,26 @@ pub fn tick_msec() -> u64 {
 }
 
 pub fn tick_instant() -> Instant {
+    instant_at(tick_msec())
+}
+
+fn instant_at(tick_ms: u64) -> Instant {
     static BASE: OnceLock<(Instant, u64)> = OnceLock::new();
     let (at, ms) = *BASE.get_or_init(|| { let at = Instant::now(); (at, msec()) });
-    at + Duration::from_millis(tick_msec().saturating_sub(ms))
+    at + Duration::from_millis(tick_ms.saturating_sub(ms))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp { pub tick_ms: u64, pub sec: i64 }
+
+impl Stamp {
+    pub fn now() -> Stamp {
+        Stamp { tick_ms: tick_msec(), sec: seconds() }
+    }
+
+    pub fn instant(self) -> Instant {
+        instant_at(self.tick_ms)
+    }
 }
 
 pub fn since(at: Instant) -> Duration {
@@ -196,6 +213,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(tick_msec() >= mono + 19 && tick_msec() <= msec());
             assert!(now() >= wall && now() <= fresh());
+        });
+    }
+
+    #[test]
+    fn a_stamp_keeps_the_second_and_the_instant_of_its_tick() {
+        local(async {
+            let stamp = Stamp::now();
+            assert_eq!((stamp.sec, stamp.instant()), (seconds(), tick_instant()));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(stamp.instant() + Duration::from_millis(19) <= tick_instant() && stamp.sec <= seconds());
         });
     }
 
