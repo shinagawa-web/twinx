@@ -149,10 +149,6 @@ deps() {
   manifests . > "$DEPS_OUT/manifests"
 }
 
-reference() {
-  python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
-}
-
 merge_pr() {
   git config user.name "twinx-judge"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -222,18 +218,6 @@ pr() {
     return
   fi
 
-  local reference=restored
-  if [ "$first_shard" = no ]; then
-    :
-  elif [ ! -f "$OUT/reference.json" ]; then
-    reference=measured
-    start_job reference python3 "$HARNESS/run_tests.py" --nginx --out "$OUT/reference.json"
-  elif [ -n "${NGINX_TESTS_EXTRA:-}" ]; then
-    reference=extra
-    mv "$OUT/reference.json" "$OUT/reference-main.json"
-    start_job reference python3 "$HARNESS/run_tests.py" --nginx \
-      --over "$OUT/reference-main.json" --out "$OUT/reference.json"
-  fi
   start_pulls twinx
 
   local tree="$JUDGE_DIR/pr" binary="$JUDGE_DIR/pr-twinx" build=skipped test=skipped
@@ -249,17 +233,13 @@ pr() {
   fi
 
   await_job tests-image
-  if [ "$reference" != restored ]; then
-    await_job reference
-    echo "reference=$reference" >> "${GITHUB_OUTPUT:-/dev/null}"
-  fi
   [ "$build" != success ] || [ -n "${SHARD:-}" ] || start_unit_tests "$tree"
   if [ -n "${SHARD:-}" ]; then
     python3 "$HARNESS/run_tests.py" \
       --twinx "$binary" "${shard_args[@]}" --out "$OUT/results.json" || true
   else
     python3 "$HARNESS/run_tests.py" \
-      --twinx "$binary" --durations "$OUT/reference.json" --out "$OUT/results.json" || true
+      --twinx "$binary" --durations "$OUT/durations.json" --out "$OUT/results.json" || true
   fi
 
   if [ "$build" = success ] && [ -z "${SHARD:-}" ]; then
@@ -313,7 +293,7 @@ aggregate_exit() {
 aggregate_parts() {
   local docs build test judge_tests
   docs=$(sed -n 's/^docs_only=//p' "$PARTS/shard-1/pr-status")
-  for f in reference.json pr-extra-tests pr-states build-errors; do
+  for f in pr-extra-tests pr-states build-errors; do
     [ ! -f "$PARTS/shard-1/$f" ] || cp "$PARTS/shard-1/$f" "$OUT/$f"
   done
   if [ -n "$docs" ]; then
@@ -346,7 +326,6 @@ verdict() {
   [ ! -f "$OUT/pr-states" ] || extra+=(--pr-states "$OUT/pr-states")
   python3 "$HARNESS/judge.py" \
     --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" "${extra[@]}" \
-    --reference "$OUT/reference.json" \
     --results "$OUT/results.json" \
     --verdict "$OUT/verdict.json" --comment "$OUT/comment.md"
 }
