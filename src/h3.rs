@@ -77,17 +77,18 @@ pub fn bind(config: &Config) -> Result<(), String> {
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key).map_err(|_| "RAND_bytes() failed".to_string())?;
     *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key;
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let bound = open(config, &sockets)?;
+    let fresh = crate::bpf::grouped();
+    let bound = open(config, &sockets, &fresh)?;
     *sockets = bound;
     Ok(())
 }
 
-fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)]) -> Result<Vec<(UdpSocket, SocketAddr)>, String> {
+fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)], fresh: &[SocketAddr]) -> Result<Vec<(UdpSocket, SocketAddr)>, String> {
     let mut addrs = Vec::new();
     for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
     let reuseport = |addr: SocketAddr| config.servers.iter().any(|s| s.reuseport.contains(&(addr, true)));
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
-    let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr).nth(n).map_or_else(|| udp(addr, reuseport(addr)), |o| -> std::io::Result<UdpSocket> {
+    let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr && !fresh.contains(&addr)).nth(n).map_or_else(|| udp(addr, reuseport(addr)), |o| -> std::io::Result<UdpSocket> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         o.0.try_clone()
     });
@@ -1099,9 +1100,9 @@ mod tests {
         let bound = |conf: &str, option: &str| {
             let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} quic {option}; }} }}");
             let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
-            let sockets = open(&config, &[]).unwrap();
+            let sockets = open(&config, &[], &[]).unwrap();
             let reuse: Vec<bool> = sockets.iter().map(|s| socket2::SockRef::from(&s.0).reuse_port().unwrap()).collect();
-            assert_eq!(open(&config, &sockets).unwrap().len(), sockets.len());
+            assert_eq!(open(&config, &sockets, &[]).unwrap().len(), sockets.len());
             let served: Vec<usize> = (0..sockets.len()).map(|w| own(&sockets, w).len()).collect();
             assert_eq!(served, vec![1; sockets.len()]);
             reuse
@@ -1113,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn reload_keeps_the_same_sockets_for_bpf_grouped_addresses_as_nginx_does() {
+    fn reload_opens_fresh_sockets_for_bpf_grouped_addresses_and_keeps_the_others() {
         let grouped = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let plain = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let text = format!("worker_processes 2; quic_bpf on; events {{ }} http {{ server {{ listen {grouped} quic reuseport; listen {plain} quic; }} }}");
@@ -1123,10 +1124,15 @@ mod tests {
             assert_eq!(unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(s), &mut st) }, 0);
             st.st_ino
         };
-        let old = open(&config, &[]).unwrap();
-        let new = open(&config, &old).unwrap();
+        let old = open(&config, &[], &[]).unwrap();
+        let worker: Vec<UdpSocket> = old.iter().map(|s| s.0.try_clone().unwrap()).collect();
+        let new = open(&config, &old, &[grouped]).unwrap();
         assert_eq!(new.iter().map(|s| s.1).collect::<Vec<_>>(), [grouped, grouped, plain]);
-        assert_eq!(new.iter().map(|s| inode(&s.0)).collect::<Vec<_>>(), old.iter().map(|s| inode(&s.0)).collect::<Vec<_>>());
+        assert!(new[..2].iter().all(|n| old[..2].iter().all(|o| inode(&o.0) != inode(&n.0))));
+        assert_eq!(inode(&new[2].0), inode(&old[2].0));
+        drop(old);
+        assert!(worker.iter().all(|s| s.local_addr().is_ok()));
+        assert_eq!(worker[0].local_addr().unwrap(), new[0].0.local_addr().unwrap());
     }
 
     #[test]
