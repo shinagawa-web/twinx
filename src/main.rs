@@ -173,10 +173,53 @@ fn signal_set() -> sigset_t {
     }
 }
 
-fn wait_signal(set: &sigset_t) -> c_int {
-    let mut sig = 0;
-    unsafe { libc::sigwait(set, &mut sig) };
-    sig
+fn wait_signal(set: &sigset_t) -> (c_int, pid_t) {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let sig = unsafe { libc::sigwaitinfo(set, &mut info) };
+        if sig > 0 { return (sig, unsafe { info.si_pid() }) }
+    }
+}
+
+const CHANGEBIN_IGNORED: &str = "the changing binary signal is ignored: you should shutdown or terminate before either old or new binary's process";
+
+fn signal_name(sig: c_int) -> &'static str {
+    match sig {
+        SIGHUP => "SIGHUP",
+        SIGUSR1 => "SIGUSR1",
+        SIGWINCH => "SIGWINCH",
+        SIGTERM => "SIGTERM",
+        SIGQUIT => "SIGQUIT",
+        SIGUSR2 => "SIGUSR2",
+        libc::SIGALRM => "SIGALRM",
+        SIGINT => "SIGINT",
+        libc::SIGIO => "SIGIO",
+        SIGCHLD => "SIGCHLD",
+        _ => "",
+    }
+}
+
+fn master_action(sig: c_int, daemonized: bool, ignored: bool) -> &'static str {
+    match sig {
+        SIGQUIT => ", shutting down",
+        SIGTERM | SIGINT => ", exiting",
+        SIGWINCH if daemonized => ", stop accepting connections",
+        SIGHUP => ", reconfiguring",
+        SIGUSR1 => ", reopening logs",
+        SIGUSR2 if ignored => ", ignoring",
+        SIGUSR2 => ", changing binary",
+        _ => "",
+    }
+}
+
+fn signal_line(sig: c_int, from: pid_t, action: &str) -> String {
+    let from = if from != 0 { format!(" from {from}") } else { String::new() };
+    format!("signal {sig} ({}) received{from}{action}", signal_name(sig))
+}
+
+fn received(config: &conf::Config, (sig, from): (c_int, pid_t), daemonized: bool, ignored: bool) {
+    log(&config.notice_logs, "notice", &signal_line(sig, from, master_action(sig, daemonized, ignored)));
+    if ignored { log(&config.crit_logs, "crit", CHANGEBIN_IGNORED) }
 }
 
 #[derive(Default)]
@@ -185,14 +228,15 @@ struct Upgrade {
     noaccepting: bool,
 }
 
-fn wait_signal_until(set: &sigset_t, until: Option<Instant>) -> Option<c_int> {
+fn wait_signal_until(set: &sigset_t, until: Option<Instant>) -> Option<(c_int, pid_t)> {
     let Some(until) = until else { return Some(wait_signal(set)) };
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() { return None }
         let ts = libc::timespec { tv_sec: left.as_secs() as libc::time_t, tv_nsec: left.subsec_nanos() as libc::c_long };
-        let sig = unsafe { libc::sigtimedwait(set, std::ptr::null_mut(), &ts) };
-        if sig > 0 { return Some(sig) }
+        let sig = unsafe { libc::sigtimedwait(set, &mut info, &ts) };
+        if sig > 0 { return Some((sig, unsafe { info.si_pid() })) }
     }
 }
 
@@ -249,6 +293,7 @@ fn run(a: &Args) -> Result<(), String> {
         serve(&config, &listeners, &set, 0);
         remove_unix_sockets(&config, &listeners, &taken, parent);
         let _ = std::fs::remove_file(&pid);
+        log(&config.notice_logs, "notice", "exit");
         return Ok(())
     }
     let mut workers = spawn(&config, &listeners, &set)?;
@@ -257,12 +302,15 @@ fn run(a: &Args) -> Result<(), String> {
     let mut managing = manager_start(&config);
     let mut loading = loader_start(&config);
     let sig = loop {
-        let Some(sig) = wait_signal_until(&master, [managing, loading].into_iter().flatten().min()) else {
+        let Some(got) = wait_signal_until(&master, [managing, loading].into_iter().flatten().min()) else {
             let now = Instant::now();
             if loading.is_some_and(|t| t <= now) { loading = load_caches(&config).map(|d| Instant::now() + d) }
             if managing.is_some_and(|t| t <= now) { managing = Some(Instant::now() + manage(&config)) }
             continue
         };
+        let sig = got.0;
+        let ignored = sig == SIGUSR2 && (unsafe { libc::getppid() } == parent || up.new_binary > 0);
+        received(&config, got, daemonized, ignored);
         if sig == SIGCHLD { reap(&config, &listeners, &set, &mut workers, &mut old, &mut up); continue }
         if sig == SIGUSR1 {
             reopen(&config, config.user.as_ref().map(|u| u.uid));
@@ -270,7 +318,7 @@ fn run(a: &Args) -> Result<(), String> {
             continue
         }
         if sig == SIGUSR2 {
-            if unsafe { libc::getppid() } == parent || up.new_binary > 0 { continue }
+            if ignored { continue }
             log(&config.notice_logs, "notice", "changing binary");
             let fds: Vec<_> = listeners.iter().map(|l| std::os::fd::AsRawFd::as_raw_fd(&l.0)).chain(h3::sockets().into_iter().filter(|s| !bpf::grouped().contains(&s.1)).map(|s| s.0)).chain(stream_udp::fds()).collect();
             match upgrade::exec(&config, &fds) {
@@ -311,13 +359,15 @@ fn run(a: &Args) -> Result<(), String> {
         replaced.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
         old.extend(replaced.into_iter().map(|(w, _)| w));
     };
-    stop(&config, &workers.into_iter().map(|(w, _)| w).chain(old).collect::<Vec<_>>(), sig);
+    stop(&config, &workers.into_iter().map(|(w, _)| w).chain(old).collect::<Vec<_>>(), sig, daemonized);
     if up.new_binary > 0 {
         let _ = std::fs::remove_file(upgrade::oldbin(&pid));
+        log(&config.notice_logs, "notice", "exit");
         return Ok(())
     }
     remove_unix_sockets(&config, &listeners, &taken, parent);
     let _ = std::fs::remove_file(&pid);
+    log(&config.notice_logs, "notice", "exit");
     Ok(())
 }
 
@@ -343,7 +393,7 @@ fn spawn(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], se
     log(&config.notice_logs, "notice", "start worker processes");
     let mut started = Vec::new();
     for n in 0..config.workers {
-        let w = start(config, listeners, set, n).inspect_err(|_| stop(config, &started, SIGTERM))?;
+        let w = start(config, listeners, set, n).inspect_err(|_| stop(config, &started, SIGTERM, false))?;
         started.push(w);
     }
     Ok(started.into_iter().zip(0..).collect())
@@ -408,21 +458,22 @@ fn back_from_new_binary(config: &Arc<conf::Config>, listeners: &[(TcpListener, S
     }
 }
 
-fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int) {
+fn stop(config: &conf::Config, workers: &[pid_t], sig: c_int, daemonized: bool) {
     let send = |left: &[pid_t], sig| left.iter().for_each(|&w| unsafe { libc::kill(w, sig); });
     send(workers, sig);
     let mut waiting = signal_set();
     unsafe { libc::sigaddset(&mut waiting, SIGCHLD) };
     let mut left = workers.to_vec();
-    loop {
-        left.retain(|&w| {
-            let mut status = 0;
-            let done = unsafe { libc::waitpid(w, &mut status, libc::WNOHANG) };
-            if done == w { exited(config, "worker process", w, status) }
-            done == 0
-        });
-        if left.is_empty() { break }
-        match wait_signal(&waiting) {
+    while !left.is_empty() {
+        let got = wait_signal(&waiting);
+        received(config, got, daemonized, false);
+        match got.0 {
+            SIGCHLD => left.retain(|&w| {
+                let mut status = 0;
+                let done = unsafe { libc::waitpid(w, &mut status, libc::WNOHANG) };
+                if done == w { exited(config, "worker process", w, status) }
+                done == 0
+            }),
             s @ (SIGTERM | SIGINT) if sig == SIGQUIT => send(&left, s),
             _ => {}
         }
@@ -825,11 +876,42 @@ mod tests {
     }
 
     #[test]
+    fn formats_signal_lines_as_nginx() {
+        assert_eq!(signal_line(SIGHUP, 42, master_action(SIGHUP, false, false)), "signal 1 (SIGHUP) received from 42, reconfiguring");
+        assert_eq!(signal_line(SIGUSR1, 42, master_action(SIGUSR1, false, false)), "signal 10 (SIGUSR1) received from 42, reopening logs");
+        assert_eq!(signal_line(SIGQUIT, 0, master_action(SIGQUIT, false, false)), "signal 3 (SIGQUIT) received, shutting down");
+        assert_eq!(signal_line(SIGTERM, 7, master_action(SIGTERM, false, false)), "signal 15 (SIGTERM) received from 7, exiting");
+        assert_eq!(signal_line(SIGINT, 7, master_action(SIGINT, false, false)), "signal 2 (SIGINT) received from 7, exiting");
+        assert_eq!(signal_line(SIGUSR2, 7, master_action(SIGUSR2, false, false)), "signal 12 (SIGUSR2) received from 7, changing binary");
+        assert_eq!(signal_line(SIGUSR2, 7, master_action(SIGUSR2, false, true)), "signal 12 (SIGUSR2) received from 7, ignoring");
+        assert_eq!(signal_line(SIGWINCH, 7, master_action(SIGWINCH, true, false)), "signal 28 (SIGWINCH) received from 7, stop accepting connections");
+        assert_eq!(signal_line(SIGWINCH, 7, master_action(SIGWINCH, false, false)), "signal 28 (SIGWINCH) received from 7");
+        assert_eq!(signal_line(SIGCHLD, 99, master_action(SIGCHLD, false, false)), "signal 17 (SIGCHLD) received from 99");
+    }
+
+    #[test]
+    fn logs_the_ignored_changing_binary_signal_at_crit() {
+        let dir = std::env::temp_dir().join(format!("twinx-changebin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = config::parse("error_log a.log crit; error_log b.log notice; events { }", Path::new("t.conf")).unwrap();
+        let config = conf::build(&main, &dir).unwrap();
+        received(&config, (SIGUSR2, 5), false, true);
+        let pid = std::process::id();
+        let a = std::fs::read_to_string(dir.join("a.log")).unwrap();
+        assert!(a.ends_with(&format!(" [crit] {pid}#0: {CHANGEBIN_IGNORED}\n")), "{a}");
+        assert!(!a.contains("[notice]"));
+        let b = std::fs::read_to_string(dir.join("b.log")).unwrap();
+        assert!(b.contains(&format!(" [notice] {pid}#0: signal 12 (SIGUSR2) received from 5, ignoring\n")), "{b}");
+        assert!(b.contains("[crit]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn takes_blocked_signals() {
         let set = signal_set();
         assert!([SIGQUIT, SIGTERM, SIGINT].iter().all(|&s| unsafe { libc::sigismember(&set, s) } == 1));
         unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()); libc::raise(SIGINT) };
-        assert_eq!(wait_signal(&set), SIGINT);
+        assert_eq!(wait_signal(&set), (SIGINT, std::process::id() as pid_t));
     }
 
     #[test]
