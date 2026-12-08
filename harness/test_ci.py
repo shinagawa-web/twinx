@@ -1547,6 +1547,9 @@ class KeepTestdir(unittest.TestCase):
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["kept"])
         self.assertIn("TEST_NGINX_LEAVE=1", command)
         self.assertIn("TMPDIR=/testdir", command)
+        script = command[command.index("-c") + 1]
+        self.assertIn("else find /testdir -mindepth 1 -maxdepth 1 -exec chmod -R a+rwX {} +; fi", script)
+        self.assertNotIn("chmod -R a+rwX /testdir", script)
 
     def test_a_passing_file_or_an_expected_failure_keeps_nothing(self):
         expected = {"subtests": {"2": "not ok"}, "skip_all": None, "did_not_run": None, "exit": 1}
@@ -1602,7 +1605,9 @@ class KeepTestdir(unittest.TestCase):
         self.assertEqual(len(opened), 1)
         self.assertIn(mount, opened[0])
         self.assertIn("65534:65534", opened[0])
-        self.assertEqual(opened[0][-4:], ["chmod", "-R", "a+rwX", "/testdir"])
+        self.assertEqual(opened[0][opened[0].index("tag") + 1:],
+                         ["find", "/testdir", "-mindepth", "1", "-maxdepth", "1",
+                          "-exec", "chmod", "-R", "a+rwX", "{}", "+"])
 
     def test_a_dir_left_behind_is_opened_in_a_container_and_removed(self):
         runs = []

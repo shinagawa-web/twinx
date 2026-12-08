@@ -622,11 +622,14 @@ def keep_testdir(workdir, dest):
     return copied
 
 
+OPEN_TESTDIR = ["find", "/testdir", "-mindepth", "1", "-maxdepth", "1", "-exec", "chmod", "-R", "a+rwX", "{}", "+"]
+
+
 def open_testdir(tag, workdir):
     try:
         subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", "65534:65534",
                         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                        "-v", f"{workdir}:/testdir", tag, "chmod", "-R", "a+rwX", "/testdir"],
+                        "-v", f"{workdir}:/testdir", tag, *OPEN_TESTDIR],
                        capture_output=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
         pass
@@ -678,7 +681,7 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None):
         workdir = Path(tempfile.mkdtemp(prefix="twinx-testdir-", dir=testdir_root()))
         os.chmod(workdir, 0o777)
         command += ["-v", f"{workdir}:/testdir", "-e", "TMPDIR=/testdir", "-e", "TEST_NGINX_LEAVE=1"]
-        run = ["sh", "-c", '"$@"; s=$?; if [ $s -eq 0 ]; then rm -rf /testdir/*; else chmod -R a+rwX /testdir; fi; '
+        run = ["sh", "-c", '"$@"; s=$?; if [ $s -eq 0 ]; then rm -rf /testdir/*; else ' + " ".join(OPEN_TESTDIR) + '; fi; '
                'exit $s', "sh"] + run
     command += [tag] + run
     started = time.monotonic()
