@@ -103,6 +103,21 @@ another server is refused, and the client has to connect again without it. A
 token that decrypts but is expired, from another address or reused keeps
 upstream's handling.
 
+## Tests in ci
+
+ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
+here need dev-dependencies that are not in twinx's `Cargo.lock`, so they never
+run there (#1332). twinx's own tests drive two `quinn_proto::Endpoint`s in
+memory and cover the patches instead:
+
+- `a_migration_reports_the_old_address_until_the_new_path_is_validated` (change 3)
+- `a_stream_opened_by_the_migrating_packet_keeps_the_old_address_after_validation`
+  (change 3, #1329)
+- `an_undecryptable_token_is_refused_with_invalid_token` (change 4)
+
+A patch that adds a test here adds its twin under twinx's `src/` and names it
+in this list; `harness/test_ci.py` checks that every name listed exists.
+
 ## Re-applying on an upgrade
 
 1. Download the new version's `.crate` from

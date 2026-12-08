@@ -1512,4 +1512,130 @@ mod tests {
         let mut at = 5;
         assert_eq!((read_varint(&out, &mut at), read_varint(&out, &mut at)), (Some(0x21), Some(100)));
     }
+
+    struct Peer {
+        endpoint: quinn_proto::Endpoint,
+        conn: Option<(quinn_proto::ConnectionHandle, quinn_proto::Connection)>,
+        addr: SocketAddr,
+        inbound: Vec<(SocketAddr, Vec<u8>)>,
+    }
+
+    fn quic_peers(token: Option<Vec<u8>>) -> (Peer, Peer, std::time::Instant) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let server = quinn_proto::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+        let mut config = quinn_proto::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap()));
+        if let Some(token) = token {
+            let store = quinn_proto::TokenMemoryCache::default();
+            quinn_proto::TokenStore::insert(&store, "localhost", token.into());
+            config.token_store(Arc::new(store));
+        }
+        let endpoint = |server| quinn_proto::Endpoint::new(Arc::new(quinn_proto::EndpointConfig::default()), server, false, None);
+        let now = std::time::Instant::now();
+        let mut client = Peer { endpoint: endpoint(None), conn: None, addr: "127.0.0.1:4433".parse().unwrap(), inbound: Vec::new() };
+        let server = Peer { endpoint: endpoint(Some(Arc::new(server))), conn: None, addr: "127.0.0.1:443".parse().unwrap(), inbound: Vec::new() };
+        client.conn = Some(client.endpoint.connect(now, config, server.addr, "localhost").unwrap());
+        (client, server, now)
+    }
+
+    fn quic_receive(peer: &mut Peer, other: &mut Peer, now: std::time::Instant) -> bool {
+        let inbound = std::mem::take(&mut peer.inbound);
+        let got = !inbound.is_empty();
+        for (remote, data) in inbound {
+            let mut buf = Vec::new();
+            match peer.endpoint.handle(now, remote, None, None, data[..].into(), &mut buf) {
+                Some(quinn_proto::DatagramEvent::NewConnection(incoming)) => {
+                    if let Ok(conn) = peer.endpoint.accept(incoming, now, &mut buf, None) {
+                        peer.conn = Some(conn);
+                    }
+                }
+                Some(quinn_proto::DatagramEvent::ConnectionEvent(_, event)) => peer.conn.as_mut().unwrap().1.handle_event(event),
+                Some(quinn_proto::DatagramEvent::Response(transmit)) => other.inbound.push((peer.addr, buf[..transmit.size].to_vec())),
+                None => {}
+            }
+        }
+        got
+    }
+
+    fn quic_send(peer: &mut Peer, other: &mut Peer, now: std::time::Instant) -> bool {
+        let mut sent = false;
+        if let Some((ch, conn)) = peer.conn.as_mut() {
+            while let Some(event) = conn.poll_endpoint_events() {
+                if let Some(event) = peer.endpoint.handle_event(*ch, event) {
+                    conn.handle_event(event);
+                }
+            }
+            let mut buf = Vec::new();
+            while let Some(transmit) = conn.poll_transmit(now, 1, &mut buf) {
+                other.inbound.push((peer.addr, buf[..transmit.size].to_vec()));
+                buf.clear();
+                sent = true;
+            }
+        }
+        sent
+    }
+
+    fn quic_drive(client: &mut Peer, server: &mut Peer, now: std::time::Instant) {
+        for _ in 0..100 {
+            let moved = [quic_receive(client, server, now), quic_send(client, server, now), quic_receive(server, client, now), quic_send(server, client, now)];
+            if !moved.contains(&true) {
+                return;
+            }
+        }
+        panic!("the QUIC peers kept sending");
+    }
+
+    #[test]
+    fn a_migration_reports_the_old_address_until_the_new_path_is_validated() {
+        let (mut client, mut server, now) = quic_peers(None);
+        quic_drive(&mut client, &mut server, now);
+        let remote = |server: &Peer| server.conn.as_ref().unwrap().1.remote_address();
+        let old = client.addr;
+        assert_eq!(remote(&server), old);
+        client.addr = "127.0.0.1:4434".parse().unwrap();
+        client.conn.as_mut().unwrap().1.ping();
+        assert!(quic_send(&mut client, &mut server, now));
+        assert!(quic_receive(&mut server, &mut client, now));
+        assert_eq!(remote(&server), old);
+        quic_drive(&mut client, &mut server, now);
+        assert_eq!(remote(&server), client.addr);
+    }
+
+    #[test]
+    fn a_stream_opened_by_the_migrating_packet_keeps_the_old_address_after_validation() {
+        let (mut client, mut server, now) = quic_peers(None);
+        quic_drive(&mut client, &mut server, now);
+        let old = client.addr;
+        client.addr = "127.0.0.1:4434".parse().unwrap();
+        let open_and_accept = |client: &mut Peer, server: &mut Peer| {
+            let conn = &mut client.conn.as_mut().unwrap().1;
+            let id = conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+            conn.send_stream(id).write(b"hello").unwrap();
+            quic_drive(client, server, now);
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            assert_eq!(conn.streams().accept(quinn_proto::Dir::Bi), Some(id));
+            conn.remote_address()
+        };
+        assert_eq!(open_and_accept(&mut client, &mut server), old);
+        assert_eq!(open_and_accept(&mut client, &mut server), client.addr);
+    }
+
+    #[test]
+    fn an_undecryptable_token_is_refused_with_invalid_token() {
+        let (mut client, mut server, now) = quic_peers(Some(vec![0; 64]));
+        quic_drive(&mut client, &mut server, now);
+        let conn = &mut client.conn.as_mut().unwrap().1;
+        let lost = std::iter::from_fn(|| conn.poll()).find_map(|event| match event {
+            quinn_proto::Event::ConnectionLost { reason: quinn_proto::ConnectionError::ConnectionClosed(close) } => Some(close.error_code),
+            _ => None,
+        });
+        assert_eq!(lost, Some(quinn_proto::TransportErrorCode::INVALID_TOKEN));
+        assert_eq!(server.endpoint.open_connections(), 0);
+    }
 }
