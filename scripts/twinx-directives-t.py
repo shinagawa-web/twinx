@@ -539,13 +539,23 @@ $t->plan(scalar grep { $_ ne ($serving ? 'refused' : 'unknown') }
 	@cases[map { 4 * $_ + 2 } 0 .. @cases / 4 - 1]);
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
-my ($said, $wrote);
-my (%%passed, %%total, %%went);
+my (%passed, %total, %went);
 
+my @runs;
 while (my ($name, $conf, $verdict, $text) = splice @cases, 0, 4) {
+	next if $verdict eq ($serving ? 'refused' : 'unknown');
+	push @runs, { name => $name, conf => $conf, verdict => $verdict,
+		text => $text,
+		arg => $verdict eq 'twinx refuses' || $serving ? '' : $text };
+}
+
+check_all($t, \\@runs);
+
+for my $r (@runs) {
+	my ($name, $verdict, $text, $got, $said, $wrote)
+		= @$r{qw/ name verdict text got said wrote /};
 	if ($verdict eq 'twinx refuses') {
 		$total{$verdict}++;
-		my $got = check($t, $conf, '');
 		$got = 'refused by twinx' if $twinx && index($wrote, $text) >= 0;
 		if (is($got, $twinx ? 'refused by twinx' : 'accepted', $name)) {
 			$passed{$verdict}++;
@@ -555,9 +565,7 @@ while (my ($name, $conf, $verdict, $text) = splice @cases, 0, 4) {
 		next;
 	}
 	if ($serving) {
-		next if $verdict eq 'refused';
 		$total{$verdict}++;
-		my $got = check($t, $conf, '');
 		$got = $wrote =~ /not implemented by twinx/ ? 'not implemented'
 			: $wrote =~ /unknown directive/ ? 'unknown' : 'refused otherwise'
 			if $got eq 'refused';
@@ -571,9 +579,8 @@ while (my ($name, $conf, $verdict, $text) = splice @cases, 0, 4) {
 		}
 		next;
 	}
-	next if $verdict eq 'unknown';
 	$total{$verdict}++;
-	if (is(check($t, $conf, $text), $verdict, $name)) {
+	if (is($got, $verdict, $name)) {
 		$passed{$verdict}++;
 	} else {
 		note(($twinx ? "twinx: " : "nginx: ") . ($said // "read to the end"));
@@ -598,7 +605,7 @@ diag("twinx refuses: " . ($passed{'twinx refuses'} // 0) . " of "
 if ($twinx) {
 	$t->write_file_expand('nginx.conf', <<'END');
 
-%%%%TEST_GLOBALS%%%%
+%%TEST_GLOBALS%%
 
 daemon off;
 
@@ -606,7 +613,7 @@ events {
 }
 
 http {
-    %%%%TEST_GLOBALS_HTTP%%%%
+    %%TEST_GLOBALS_HTTP%%
 
     server {
         listen       127.0.0.1:8080;
@@ -618,58 +625,87 @@ END
 	eval { $t->run(); };
 }
 
-sub check {
-	my ($t, $conf, $text) = @_;
+sub check_all {
+	my ($t, $runs) = @_;
+	my @queue = 0 .. $#$runs;
+	my %running;
+
+	while (@queue || %running) {
+		while (@queue && keys %running < 4) {
+			my $n = shift @queue;
+			$running{start($t, $runs->[$n]{conf}, $n)} = [$n, time()];
+		}
+
+		my ($first) = sort { $a <=> $b } map { $_->[1] } values %running;
+		my $wait = $first + 10 - time();
+		my ($pid, $status);
+		eval {
+			local $SIG{ALRM} = sub { die "timed out\\n" };
+			alarm($wait > 0 ? $wait : 1);
+			$pid = waitpid(-1, 0);
+			$status = $?;
+			alarm(0);
+		};
+		alarm(0);
+
+		if (defined $pid && $running{$pid}) {
+			my ($n) = @{delete $running{$pid}};
+			finish($t, $runs->[$n], $n, $status);
+			next;
+		}
+
+		for my $late (grep { $running{$_}[1] + 10 <= time() } keys %running) {
+			my ($n) = @{delete $running{$late}};
+			kill 'KILL', $late;
+			waitpid($late, 0);
+			@{$runs->[$n]}{qw/ got wrote /} = ('timed out', '');
+		}
+	}
+}
+
+sub start {
+	my ($t, $conf, $n) = @_;
 	my $d = $t->testdir();
-	$said = undef;
-	$wrote = '';
 
 	my $globals = $t->test_globals();
 	$globals =~ s/^pid .*\\n//m if $conf =~ /^pid /;
 	my $http = $t->test_globals_http();
-	$http =~ s/^\\Q$1\\E .*\\n//mg if $conf =~ /%%%%TEST_GLOBALS_HTTP%%%% (\\w+) /;
-	$conf =~ s/%%%%TEST_GLOBALS_HTTP%%%%/$http/;
-	$t->write_file_expand('nginx.conf', "$globals\\n$conf\\n");
+	$http =~ s/^\\Q$1\\E .*\\n//mg if $conf =~ /%%TEST_GLOBALS_HTTP%% (\\w+) /;
+	$conf =~ s/%%TEST_GLOBALS_HTTP%%/$http/;
+	$t->write_file_expand("check-$n.conf", "$globals\\n$conf\\n");
 
 	my $pid = fork();
 	die "Unable to fork(): $!\\n" unless defined $pid;
 
 	if ($pid == 0) {
-		open STDOUT, '>', "$d/check.out";
-		open STDERR, '>', "$d/check.err";
+		open STDOUT, '>', "$d/check-$n.out";
+		open STDERR, '>', "$d/check-$n.err";
 		chdir $d;
-		exec($Test::Nginx::NGINX, 'check', "$d/nginx.conf") if $twinx && !$serving;
-		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'nginx.conf', '-e', 'error.log',
-			'-t', '-q')
+		exec($Test::Nginx::NGINX, 'check', "$d/check-$n.conf") if $twinx && !$serving;
+		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', "check-$n.conf",
+			'-e', 'error.log', '-t', '-q')
 			or POSIX::_exit(127);
 	}
 
-	my $status;
-	eval {
-		local $SIG{ALRM} = sub { die "timed out\\n" };
-		alarm(10);
-		$status = $? if waitpid($pid, 0) == $pid;
-		alarm(0);
-	};
-	alarm(0);
+	return $pid;
+}
 
-	unless (defined $status) {
-		kill 'KILL', $pid;
-		waitpid($pid, 0);
-		return 'timed out';
-	}
+sub finish {
+	my ($t, $r, $n, $status) = @_;
+	my $d = $t->testdir();
 
-	my $err = $t->read_file('check.err');
-	$wrote = $err . $t->read_file('check.out');
+	my $err = $t->read_file("check-$n.err");
+	$r->{wrote} = $err . $t->read_file("check-$n.out");
 	if ($status != 0) {
-		($said) = split /\\n/, $err;
+		my ($said) = split /\\n/, $err;
 		$said //= 'exit status ' . ($status >> 8);
 		$said =~ s/\\Q$d\\E/<testdir>/g;
+		$r->{said} = $said;
 	}
-	return 'accepted' if $status == 0;
-	return 'refused for another reason'
-		if !$twinx && $text ne '' && index($err, $text) < 0;
-	return 'refused';
+	$r->{got} = $status == 0 ? 'accepted'
+		: !$twinx && $r->{arg} ne '' && index($err, $r->{arg}) < 0
+			? 'refused for another reason'
+		: 'refused';
 }
 """
 
@@ -755,7 +791,7 @@ def main():
     files = "".join(f"$t->write_file({perl_string(n)}, {perl_string(c)});\n" for n, c in FILES.items())
     files += "".join(f"$t->write_file({perl_string(n)}, pack('H*', '{c.hex()}'));\n"
                      for n, c in geoip_files().items())
-    OUT.write_text(HEAD % (files,) + body + TAIL % ())
+    OUT.write_text(HEAD % (files,) + body + TAIL)
     reasons = {}
     for _, _, why in left:
         reasons[why] = reasons.get(why, 0) + 1
