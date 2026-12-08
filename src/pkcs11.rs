@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
-use cryptoki::error::{Error, RvError};
+use cryptoki::error::{Error, Rv, RvError};
 use cryptoki::mechanism::rsa::{PkcsMgfType, PkcsPssParams};
 use cryptoki::mechanism::{Mechanism, MechanismType};
 use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle};
@@ -145,6 +145,7 @@ pub struct Token {
     pin: Option<AuthPin>,
     pid: u32,
     session: Option<Session>,
+    failed: Option<RvError>,
 }
 
 impl Token {
@@ -163,6 +164,7 @@ impl Token {
             pin: pin.map(|p| AuthPin::from(p.to_string())),
             pid: 0,
             session: None,
+            failed: None,
         };
         token.session()?;
         Ok(token)
@@ -189,7 +191,12 @@ impl Token {
                 match session.login(UserType::User, self.pin.as_ref()) {
                     Ok(()) => {}
                     Err(e) if already(&e, RvError::UserAlreadyLoggedIn) => {}
-                    Err(e) => return Err(format!("PKCS#11 login failed: {e}")),
+                    Err(e) => {
+                        if let Error::Pkcs11(rv, _) = &e {
+                            self.failed = Some(*rv);
+                        }
+                        return Err(format!("PKCS#11 login failed: {e}"));
+                    }
                 }
             }
             self.session = Some(session);
@@ -547,6 +554,112 @@ pub struct EngineId {
 pub const ENGINE_SYNTAX: &str = "invalid syntax";
 pub const ENGINE_BY_ID: &str = "ENGINE_by_id() failed";
 pub const ENGINE_LOAD: &str = "ENGINE_load_private_key() failed";
+pub const ENGINE_INVALID_ID: &str = "error:40000064:pkcs11 engine::invalid id";
+pub const ENGINE_NOT_FOUND: &str = "error:40000065:pkcs11 engine::object not found";
+
+const CKR_REASONS: &[(u64, &str)] = &[
+    (0x1, "Cancel"),
+    (0x2, "Host memory error"),
+    (0x3, "Invalid slot ID"),
+    (0x5, "General Error"),
+    (0x6, "Function failed"),
+    (0x7, "Invalid arguments"),
+    (0x8, "No event"),
+    (0x9, "Need to create threads"),
+    (0xa, "Cannot lock"),
+    (0x10, "Attribute read only"),
+    (0x11, "Attribute sensitive"),
+    (0x12, "Attribute type invalid"),
+    (0x13, "Attribute value invalid"),
+    (0x20, "Data invalid"),
+    (0x21, "Data len range"),
+    (0x30, "Device error"),
+    (0x31, "Device memory"),
+    (0x32, "Device removed"),
+    (0x40, "Encrypted data invalid"),
+    (0x41, "Encrypted data len range"),
+    (0x50, "Function canceled"),
+    (0x51, "Function not parallel"),
+    (0x54, "Function not supported"),
+    (0x60, "Key handle invalid"),
+    (0x62, "Key size range"),
+    (0x63, "Key type inconsistent"),
+    (0x64, "Key not needed"),
+    (0x65, "Key changed"),
+    (0x66, "Key needed"),
+    (0x67, "Key indigestible"),
+    (0x68, "Key function not permitted"),
+    (0x69, "Key not wrappable"),
+    (0x6a, "Key unextractable"),
+    (0x70, "Mechanism invalid"),
+    (0x71, "Mechanism param invalid"),
+    (0x82, "Object handle invalid"),
+    (0x90, "Operation active"),
+    (0x91, "Operation not initialized"),
+    (0xa0, "PIN incorrect"),
+    (0xa1, "PIN invalid"),
+    (0xa2, "Invalid PIN length"),
+    (0xa3, "PIN expired"),
+    (0xa4, "PIN locked"),
+    (0xb0, "Session closed"),
+    (0xb1, "Session count"),
+    (0xb3, "Session handle invalid"),
+    (0xb4, "Session parallel not supported"),
+    (0xb5, "Session read only"),
+    (0xb6, "Session exists"),
+    (0xb7, "Read-only session exists"),
+    (0xb8, "Read/write SO session exists"),
+    (0xc0, "Signature invalid"),
+    (0xc1, "Signature len range"),
+    (0xd0, "Incomplete template"),
+    (0xd1, "Inconsistent template"),
+    (0xe0, "No PKCS#11 token present"),
+    (0xe1, "PKCS#11 token not recognized"),
+    (0xe2, "Token write protected"),
+    (0xf0, "Unwrapping key handle invalid"),
+    (0xf1, "Unwrapping key size range"),
+    (0xf2, "Unwrapping key type inconsistent"),
+    (0x100, "User already logged in"),
+    (0x101, "User not logged in"),
+    (0x102, "User pin not initialized"),
+    (0x103, "User type invalid"),
+    (0x104, "User another is already logged in"),
+    (0x105, "User too many types"),
+    (0x110, "Wrapped key invalid"),
+    (0x112, "Wrapped key len range"),
+    (0x113, "Wrapping key handle invalid"),
+    (0x114, "Wrapping key size range"),
+    (0x115, "Wrapping key type inconsistent"),
+    (0x120, "Random seed not supported"),
+    (0x121, "Random no rng"),
+    (0x130, "Domain params invalid"),
+    (0x150, "Buffer too small"),
+    (0x160, "Saved state invalid"),
+    (0x170, "Information sensitive"),
+    (0x180, "State unsaveable"),
+    (0x190, "Cryptoki not initialized"),
+    (0x191, "Cryptoki already initialized"),
+    (0x1a0, "Mutex bad"),
+    (0x1a1, "Mutex not locked"),
+    (0x80000000, "Vendor defined"),
+];
+
+const CKR_CODES: &[u64] = &[0x1, 0x2, 0x3, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0x10, 0x11, 0x12, 0x13, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x32, 0x40, 0x41, 0x42, 0x50, 0x51, 0x54, 0x60, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x70, 0x71, 0x82, 0x90, 0x91, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xb0, 0xb1, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xc0, 0xc1, 0xd0, 0xd1, 0xe0, 0xe1, 0xe2, 0xf0, 0xf1, 0xf2, 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x110, 0x112, 0x113, 0x114, 0x115, 0x120, 0x121, 0x130, 0x140, 0x150, 0x160, 0x170, 0x180, 0x190, 0x191, 0x1a0, 0x1a1, 0x1b0, 0x1b1, 0x1b5, 0x1b6, 0x1b7, 0x1b8, 0x1b9, 0x200, 0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207, 0x208, 0x209, 0x80000000];
+
+pub fn ckr_error(rv: RvError) -> String {
+    let listed = CKR_CODES.iter().copied().find(|&c| Rv::from(c as std::ffi::c_ulong) == Rv::Error(rv));
+    let code = listed.or(match rv {
+        RvError::VendorDefined(n) | RvError::UnknownErrorCode(n) => Some(n as u64),
+        _ => None,
+    });
+    let reason = code.unwrap_or(0) & 0x7f_ffff;
+    let text = CKR_REASONS.iter().find(|c| c.0 & 0x7f_ffff == reason).map_or_else(|| format!("reason({reason})"), |c| c.1.to_string());
+    format!("error:{:08X}:PKCS#11 module::{text}", 0x4180_0000 | reason)
+}
+
+pub fn engine_load_failed(first: &str) -> String {
+    format!("{ENGINE_LOAD} (SSL: {first} error:13000080:engine routines::failed loading private key)")
+}
 
 pub fn engine_by_id_failed(key: &str) -> String {
     let name = key.strip_prefix("engine:").unwrap_or(key).split_once(':').map_or("", |s| s.0);
@@ -768,9 +881,16 @@ pub fn engine_login_slots(tokens: &[TokenDesc], matched: &[usize]) -> (Vec<usize
 }
 
 impl Token {
-    fn find_engine_key(&mut self, id: &[u8], label: Option<&[u8]>) -> Option<PrivateKey> {
-        let session = self.session().ok()?;
-        let handles = session.find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)]).ok()?;
+    fn find_engine_key(&mut self, id: &[u8], label: Option<&[u8]>) -> Result<PrivateKey, Option<RvError>> {
+        let session = match self.session() {
+            Ok(s) => s,
+            Err(_) => return Err(self.failed.take()),
+        };
+        let handles = match session.find_objects(&[Attribute::Class(ObjectClass::PRIVATE_KEY)]) {
+            Ok(h) => h,
+            Err(Error::Pkcs11(rv, _)) => return Err(Some(rv)),
+            Err(_) => return Err(None),
+        };
         let want_id = (!id.is_empty()).then_some(id);
         let any = want_id.is_some() || label.is_some();
         let mut picked = None;
@@ -784,13 +904,13 @@ impl Token {
                 break;
             }
         }
-        let (handle, id, label) = picked?;
-        let public = public_parts(session, handle, &id, &label).ok()?;
-        Some(PrivateKey { handle, id, label, public })
+        let (handle, id, label) = picked.ok_or(None)?;
+        let public = public_parts(session, handle, &id, &label).map_err(|_| None)?;
+        Ok(PrivateKey { handle, id, label, public })
     }
 }
 
-fn engine_try(ctx: &Pkcs11, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &EngineId, pin: Option<&str>, login: bool) -> Option<Arc<dyn rustls::sign::SigningKey>> {
+fn engine_try(ctx: &Pkcs11, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &EngineId, pin: Option<&str>, login: bool, failed: &mut Option<RvError>) -> Option<Arc<dyn rustls::sign::SigningKey>> {
     for &i in slots {
         let (slot, desc) = &tokens[i];
         let mut token = Token {
@@ -800,30 +920,40 @@ fn engine_try(ctx: &Pkcs11, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &E
             pin: pin.map(|p| AuthPin::from(p.to_string())),
             pid: 0,
             session: None,
+            failed: None,
         };
-        let Some(key) = token.find_engine_key(&e.id, e.label.as_deref()) else { continue };
+        let key = match token.find_engine_key(&e.id, e.label.as_deref()) {
+            Ok(key) => key,
+            Err(rv) => {
+                if rv.is_some() {
+                    *failed = rv;
+                }
+                continue;
+            }
+        };
         let Ok(key) = Pkcs11Key::new(Arc::new(Mutex::new(token)), &key) else { continue };
         return Some(Arc::new(key));
     }
     None
 }
 
-pub fn engine_key(key: &str) -> Result<Arc<dyn rustls::sign::SigningKey>, &'static str> {
-    let (_, id) = engine_split(key)?;
-    let e = parse_engine_id(id).ok_or(ENGINE_LOAD)?;
+pub fn engine_key(key: &str) -> Result<Arc<dyn rustls::sign::SigningKey>, String> {
+    let (_, id) = engine_split(key).map_err(String::from)?;
+    let e = parse_engine_id(id).ok_or_else(|| engine_load_failed(ENGINE_INVALID_ID))?;
     let loaded = crate::openssl_conf::load();
     let conf = loaded.engine.clone().unwrap_or_default();
     let module = conf.module(loaded.module_env[0].clone());
     let pin = e.pin.as_ref().filter(|p| p.first().is_some_and(|c| *c != 0)).map(|p| String::from_utf8_lossy(p).into_owned()).or(conf.pin.clone());
-    let ctx = open_module(Path::new(&module)).map_err(|_| ENGINE_LOAD)?;
-    let tokens = list_tokens(&ctx).map_err(|_| ENGINE_LOAD)?;
+    let ctx = open_module(Path::new(&module)).map_err(|_| ENGINE_LOAD.to_string())?;
+    let tokens = list_tokens(&ctx).map_err(|_| ENGINE_LOAD.to_string())?;
     let descs: Vec<TokenDesc> = tokens.iter().map(|(_, d)| d.clone()).collect();
     let matched = engine_slots(&descs, &e);
-    if let Some(key) = engine_try(&ctx, &tokens, &matched, &e, None, false) {
+    let mut failed = None;
+    if let Some(key) = engine_try(&ctx, &tokens, &matched, &e, None, false, &mut failed) {
         return Ok(key);
     }
     let (slots, login) = engine_login_slots(&descs, &matched);
-    engine_try(&ctx, &tokens, &slots, &e, pin.as_deref(), login).ok_or(ENGINE_LOAD)
+    engine_try(&ctx, &tokens, &slots, &e, pin.as_deref(), login, &mut failed).ok_or_else(|| engine_load_failed(&failed.map_or_else(|| ENGINE_NOT_FOUND.to_string(), ckr_error)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1203,9 +1333,9 @@ mod tests {
         assert_eq!(engine_split("engine:"), Err(ENGINE_SYNTAX));
         assert_eq!(engine_split("engine:dynamic:01"), Err(ENGINE_BY_ID));
         assert_eq!(engine_split("engine::01"), Err(ENGINE_BY_ID));
-        assert_eq!(engine_key("engine:pkcs11").err(), Some(ENGINE_SYNTAX));
-        assert_eq!(engine_key("engine:nosuch:01").err(), Some(ENGINE_BY_ID));
-        assert_eq!(engine_key("engine:pkcs11:slot_x").err(), Some(ENGINE_LOAD));
+        assert_eq!(engine_key("engine:pkcs11").err().as_deref(), Some(ENGINE_SYNTAX));
+        assert_eq!(engine_key("engine:nosuch:01").err().as_deref(), Some(ENGINE_BY_ID));
+        assert_eq!(engine_key("engine:pkcs11:slot_x").err(), Some(engine_load_failed(ENGINE_INVALID_ID)));
     }
 
     #[test]
@@ -1213,6 +1343,15 @@ mod tests {
         assert_eq!(ENGINE_SYNTAX, "invalid syntax");
         assert_eq!(ENGINE_BY_ID, "ENGINE_by_id() failed");
         assert_eq!(ENGINE_LOAD, "ENGINE_load_private_key() failed");
+        let failed = |e: &str| format!("ENGINE_load_private_key() failed (SSL: {e} error:13000080:engine routines::failed loading private key)");
+        assert_eq!(engine_load_failed(ENGINE_NOT_FOUND), failed("error:40000065:pkcs11 engine::object not found"));
+        assert_eq!(engine_load_failed(ENGINE_INVALID_ID), failed("error:40000064:pkcs11 engine::invalid id"));
+        assert_eq!(engine_load_failed(&ckr_error(RvError::PinIncorrect)), failed("error:418000A0:PKCS#11 module::PIN incorrect"));
+        assert_eq!(ckr_error(RvError::PinLocked), "error:418000A4:PKCS#11 module::PIN locked");
+        assert_eq!(ckr_error(RvError::TokenNotPresent), "error:418000E0:PKCS#11 module::No PKCS#11 token present");
+        assert_eq!(ckr_error(RvError::GeneralError), "error:41800005:PKCS#11 module::General Error");
+        assert_eq!(ckr_error(RvError::UserPinNotInitialized), "error:41800102:PKCS#11 module::User pin not initialized");
+        assert_eq!(ckr_error(RvError::CurveNotSupported), "error:41800140:PKCS#11 module::reason(320)");
     }
 
     fn eid(slot: Option<i32>, id: &[u8], label: Option<&str>) -> Option<EngineId> {
