@@ -522,8 +522,8 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
         let parsed = origin.as_ref().and_then(|o| o.refuse).map_or(parsed, Err);
         if let Some(line_read) = timed_out {
             r.shared.timedout.store(true, Ordering::Relaxed);
-            let action = if line_read { "headers" } else { "line" };
-            log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client request {action}"), "");
+            let action = if line_read { "request headers" } else if pipelined { "pipelined request line" } else { "request line" };
+            log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client {action}"), "");
         }
         let (server, captures) = server(config, listen, r.host.as_deref());
         name_captures(&mut r, captures);
@@ -8034,6 +8034,25 @@ pub(crate) mod tests {
         let text = logged(&errors);
         assert!(text.contains(" [info] ") && text.ends_with("#0: client timed out (110: Connection timed out) while waiting for request, client: 127.0.0.1, server: 127.0.0.1:80\n"), "{text}");
         assert_eq!(text.lines().count(), 1, "{text}");
+    }
+
+    #[test]
+    fn header_timeouts_on_pipelined_request_lines_say_pipelined() {
+        let _busy = serving_on();
+        for (sent, action) in [(&b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /x"[..], "pipelined request line"), (&b"GET /x"[..], "request line")] {
+            let errors = log_path("pipelined");
+            block_on(async {
+                let (mut client, task) = served_by(&format!("client_header_timeout 200ms; error_log {} info; server {{ location / {{ return 200; }} }}", errors.display())).await;
+                client.write_all(sent).await.unwrap();
+                let mut answer = Vec::new();
+                let _ = within(Some(Duration::from_secs(2)), client.read_to_end(&mut answer)).await;
+                drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            });
+            let text = logged(&errors);
+            assert!(text.contains(&format!("#0: client timed out (110: Connection timed out) while reading client {action}, client: 127.0.0.1, ")), "{text}");
+            assert_eq!(text.matches("client timed out").count(), 1, "{text}");
+        }
     }
 
     #[test]
