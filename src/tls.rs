@@ -1136,6 +1136,13 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr) -> Opti
     Some((kernel(stream, tls.ktls, most)?, session))
 }
 
+pub fn to_kernel(stream: Stream, on: bool) -> Option<Stream> {
+    match stream {
+        Stream::Server(s, most) if on => kernel(*s, true, most),
+        other => Some(other),
+    }
+}
+
 fn kernel(stream: tokio_rustls::server::TlsStream<TcpStream>, on: bool, most: Option<usize>) -> Option<Stream> {
     use std::os::fd::AsRawFd;
     let conn = stream.get_ref().1;
@@ -1385,10 +1392,14 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
             return None
         };
         let mut id = Vec::new();
-        let stream = tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream_with(config, |conn| {
-            id = session_id(conn);
-            conn.set_resumption_data(&id);
-        }).await.ok()?;
+        let stream = if config.enable_secret_extraction {
+            Box::pin(record_exact(accepted, tcp, config, &mut id)).await?
+        } else {
+            tokio_rustls::StartHandshake::from_parts(accepted, tcp).into_stream_with(config, |conn| {
+                id = session_id(conn);
+                conn.set_resumption_data(&id);
+            }).await.ok()?
+        };
         Some((Stream::Server(Box::new(stream), None), chosen, id.iter().map(|b| format!("{b:02x}")).collect()))
     };
     tokio::time::timeout(timeout, handshake).await.ok().flatten()
