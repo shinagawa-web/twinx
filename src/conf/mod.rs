@@ -395,6 +395,11 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
         "types_hash_max_size` / `proxy_headers_hash_bucket_size` / `proxy_headers_hash_max_size` / `variables_hash_bucket_size` / `variables_hash_max_size` / `map_hash_bucket_size",
         "only size the hashes nginx finds MIME types, hidden proxy headers, variables and map keys in; the same are found. A maximum size too small only makes nginx warn. nginx refuses to start with a size of 0 or a map key longer than the bucket, and twinx refuses them as nginx does, for the sizes set in the http and stream blocks.",
     ),
+    (
+        "differs",
+        "proxy_ssl_ciphers` / `grpc_ssl_ciphers` / `uwsgi_ssl_ciphers",
+        "in http, and `proxy_ssl_ciphers` in stream, twinx connects to the upstream with the suites rustls has: for TLS 1.2 only ECDHE suites with AES-GCM or ChaCha20-Poly1305, over the X25519, P-256 and P-384 groups. RSA key exchange, CBC, CCM, ARIA, CAMELLIA and DHE suites and the X448 and P-521 groups are not available, so an upstream that accepts only those with TLS 1.2 is reached by nginx but not by twinx.",
+    ),
 ];
 
 const REPEATED: &[&str] = &[

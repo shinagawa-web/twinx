@@ -15,7 +15,7 @@ date). Pull requests do not regenerate it, since every directive pull
 request then edited the same file and they conflicted (#1092); it is
 regenerated apart from them from time to time, so it may lag behind src/.
 
-The no-op and validated options are the rows of the `<AREA>_NOTES` table next
+The no-op, validated and differing options are the rows of the `<AREA>_NOTES` table next
 to each area's `<AREA>_DIRECTIVES` table: (kind, option, reason), so a
 directive pull request writes its own entry in its own area and edits no list
 here (#1092).
@@ -102,8 +102,8 @@ def tables():
 
 
 def marked():
-    """(option, reason) of each no-op and each validated option of the `<AREA>_NOTES` tables, by kind."""
-    out = {"no-op": [], "validated": []}
+    """(option, reason) of each no-op, validated and differing option of the `<AREA>_NOTES` tables, by kind."""
+    out = {"no-op": [], "validated": [], "differs": []}
     for file in sorted(os.listdir(CONF_DIR)):
         if file.endswith(".rs"):
             for notes in NOTES.findall(open(os.path.join(CONF_DIR, file)).read()):
@@ -178,6 +178,10 @@ def main():
             " or an operator sees could change with them. They are not no-ops, which change nothing a"
             " client sees although twinx could carry them out.", ""]
     out += [f"- `{option}`: {reason}" for option, reason in marks["validated"]]
+    out += ["", "## Accepted, with a difference from nginx", "",
+            "twinx carries out these directives, but some clients or upstreams that nginx 1.30.6 reaches"
+            " with them cannot be reached by twinx, for the reason given.", ""]
+    out += [f"- `{option}`: {reason}" for option, reason in marks["differs"]]
     for m in some:
         acc, rest = modules[m]
         out += ["", f"## {m}", "",
