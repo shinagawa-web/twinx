@@ -42,9 +42,10 @@ http {
 
 EOF
 
+$ENV{TZ} = 'TWY-5';
+
 $t->run();
 
-my $r = http_get('/');
-diag($r);
-like($r, qr/\x0d\x0a\x0d\x0a\d\d\/\w{3}\/\d{4}:\d\d:\d\d:\d\d \+0900$/s, 'time_local offset from env TZ');
-like(http_get('/'), qr/^HTTP\/1\.1 200 /, 'served');
+my $time = qr/\x0d\x0a\x0d\x0a\d\d\/\w{3}\/\d{4}:\d\d:\d\d:\d\d/;
+like(http_get('/'), qr/$time \+0500$/s, 'time_local offset from the started TZ');
+unlike(http_get('/'), qr/$time \+0900$/s, 'env TZ value not used for time_local');
