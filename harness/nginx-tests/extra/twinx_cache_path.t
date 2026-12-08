@@ -94,7 +94,7 @@ is(state('/gone/a?z=temp'), 'MISS 1', 'use_temp_path=off, temp path gone');
 is(state('/gone/a?z=temp'), 'HIT 1', 'use_temp_path=off, temp path gone, cached');
 is(get('/gone/b?z=on'), '', 'use_temp_path=on, temp path gone, no answer');
 unlike(get('/gone/b?z=on'), qr/X-C: HIT/, 'use_temp_path=on, temp path gone, not cached');
-like(logged('gone.log'), qr{^/gone/b 200$}m, 'use_temp_path=on, temp path gone, upstream status logged');
+like(logged($t, 'gone.log'), qr{^/gone/b 200$}m, 'use_temp_path=on, temp path gone, upstream status logged');
 
 is(state('/flat/a'), 'MISS 1', 'file');
 is(state('/flat/a'), 'HIT 1', 'file cached');
@@ -180,7 +180,7 @@ sub state {
 }
 
 sub logged {
-	my ($name) = @_;
+	my ($t, $name) = @_;
 	my $d = $t->testdir();
 	for (1 .. 50) {
 		last if -s "$d/$name";

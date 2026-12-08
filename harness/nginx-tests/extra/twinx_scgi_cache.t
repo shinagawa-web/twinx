@@ -147,10 +147,10 @@ isnt(($n =~ /(\d+)/)[0], $e, 'expired new answer');
 
 rmdir $t->testdir() . '/gone';
 is(http_get('/gone/1') // '', '', 'use_temp_path=on, temp path gone, no answer');
-like(logged('gone.log'), qr{^/gone/1 200$}m, 'use_temp_path=on, temp path gone, upstream status logged');
+like(logged($t, 'gone.log'), qr{^/gone/1 200$}m, 'use_temp_path=on, temp path gone, upstream status logged');
 
 sub logged {
-	my ($name) = @_;
+	my ($t, $name) = @_;
 	my $d = $t->testdir();
 	for (1 .. 50) {
 		last if -s "$d/$name";
