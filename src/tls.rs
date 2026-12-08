@@ -27,7 +27,6 @@ const HANDSHAKE: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 enum Key {
     Der(PrivateKeyDer<'static>),
-    #[cfg_attr(not(test), allow(dead_code))]
     Signing(Arc<dyn rustls::sign::SigningKey>),
 }
 
@@ -83,8 +82,14 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     if let Some(spec) = key.to_str().filter(|k| k.starts_with("engine:")) {
         return crate::pkcs11::engine_key(spec).map(|k| (Key::Signing(k), false)).map_err(|e| engine_error(spec, e));
     }
+    let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?;
+    if let Some(spec) = key.to_str().filter(|k| k.starts_with("store:pkcs11:")) {
+        let password = passwords.as_deref().map(|p| p.lines().next().unwrap_or_default());
+        let (signing, asked) = crate::pkcs11::store_key(spec, &crate::openssl_conf::load(), password)?;
+        return Ok((Key::Signing(Arc::new(signing)), asked));
+    }
+    let passwords = passwords.unwrap_or_default();
     let text = String::from_utf8(read(&stored(key), kept).unwrap_or_default()).unwrap_or_default();
-    let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?.unwrap_or_default();
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
     let decrypt = |doc: &pkcs8::der::Document| passwords.lines().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };

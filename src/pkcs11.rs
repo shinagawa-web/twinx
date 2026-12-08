@@ -174,6 +174,13 @@ impl Token {
             if let Some(stale) = self.session.take() {
                 std::mem::forget(stale);
             }
+            if self.pid != 0 {
+                match self.ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
+                    Ok(()) => {}
+                    Err(e) if already(&e, RvError::CryptokiAlreadyInitialized) => {}
+                    Err(e) => return Err(format!("cannot initialize PKCS#11 module: {e}")),
+                }
+            }
             self.pid = pid;
         }
         if self.session.is_none() {
@@ -440,27 +447,47 @@ pub fn sign_input(scheme: SignatureScheme, message: &[u8]) -> Option<(Mechanism<
 
 pub struct Pkcs11Key {
     token: Arc<Mutex<Token>>,
-    handle: ObjectHandle,
+    found: Arc<Found>,
     kind: KeyKind,
     spki: Vec<u8>,
 }
 
 impl Pkcs11Key {
     pub fn new(token: Arc<Mutex<Token>>, key: &PrivateKey) -> Result<Pkcs11Key, String> {
-        Ok(Pkcs11Key { token, handle: key.handle, kind: key_kind(&key.public)?, spki: spki(&key.public)? })
+        let found = Found { id: key.id.clone(), label: key.label.clone(), handle: Mutex::new((std::process::id(), key.handle)) };
+        Ok(Pkcs11Key { token, found: Arc::new(found), kind: key_kind(&key.public)?, spki: spki(&key.public)? })
+    }
+}
+
+#[derive(Debug)]
+struct Found {
+    id: Vec<u8>,
+    label: Vec<u8>,
+    handle: Mutex<(u32, ObjectHandle)>,
+}
+
+impl Found {
+    fn handle(&self, token: &mut Token) -> Result<ObjectHandle, String> {
+        let mut handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = std::process::id();
+        if handle.0 != pid {
+            let key = token.find_private_key(Some(&self.id), Some(&self.label))?;
+            *handle = (pid, key.handle);
+        }
+        Ok(handle.1)
     }
 }
 
 impl std::fmt::Debug for Pkcs11Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pkcs11Key").field("handle", &self.handle).field("kind", &self.kind).finish_non_exhaustive()
+        f.debug_struct("Pkcs11Key").field("found", &self.found).field("kind", &self.kind).finish_non_exhaustive()
     }
 }
 
 impl rustls::sign::SigningKey for Pkcs11Key {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
         let scheme = choose_scheme(self.kind, offered)?;
-        Some(Box::new(Pkcs11Signer { token: self.token.clone(), handle: self.handle, scheme }))
+        Some(Box::new(Pkcs11Signer { token: self.token.clone(), found: self.found.clone(), scheme }))
     }
 
     fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
@@ -477,13 +504,13 @@ impl rustls::sign::SigningKey for Pkcs11Key {
 
 struct Pkcs11Signer {
     token: Arc<Mutex<Token>>,
-    handle: ObjectHandle,
+    found: Arc<Found>,
     scheme: SignatureScheme,
 }
 
 impl std::fmt::Debug for Pkcs11Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pkcs11Signer").field("handle", &self.handle).field("scheme", &self.scheme).finish_non_exhaustive()
+        f.debug_struct("Pkcs11Signer").field("found", &self.found).field("scheme", &self.scheme).finish_non_exhaustive()
     }
 }
 
@@ -491,8 +518,9 @@ impl rustls::sign::Signer for Pkcs11Signer {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         let (mechanism, input) = sign_input(self.scheme, message).ok_or_else(|| rustls::Error::General("unsupported signature scheme".to_string()))?;
         let mut token = self.token.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = self.found.handle(&mut token).map_err(rustls::Error::General)?;
         let session = token.session().map_err(rustls::Error::General)?;
-        let signature = session.sign(&mechanism, self.handle, &input).map_err(|e| rustls::Error::General(format!("PKCS#11 sign failed: {e}")))?;
+        let signature = session.sign(&mechanism, handle, &input).map_err(|e| rustls::Error::General(format!("PKCS#11 sign failed: {e}")))?;
         match self.scheme {
             SignatureScheme::ECDSA_NISTP256_SHA256 | SignatureScheme::ECDSA_NISTP384_SHA384 => {
                 rs_to_der(&signature).ok_or_else(|| rustls::Error::General("invalid PKCS#11 ECDSA signature".to_string()))

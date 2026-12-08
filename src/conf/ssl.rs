@@ -300,6 +300,10 @@ pub(super) fn small_ssl_buffer(l: &Level) -> Result<(), String> {
     Ok(())
 }
 
+fn unprefixed_key(key: &str) -> bool {
+    ["store:", "engine:"].iter().any(|s| key.starts_with(s))
+}
+
 impl Builder<'_> {
     pub(super) fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
         let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
@@ -308,7 +312,7 @@ impl Builder<'_> {
         match d.name.as_str() {
             "ssl_certificate" | "ssl_certificate_key" => {
                 let key = d.name == "ssl_certificate_key";
-                certs[usize::from(key)].get_or_insert_default().push(if key && d.args[0].starts_with("store:") { PathBuf::from(&d.args[0]) } else { self.path(&d.args[0]) });
+                certs[usize::from(key)].get_or_insert_default().push(if key && unprefixed_key(&d.args[0]) { PathBuf::from(&d.args[0]) } else { self.path(&d.args[0]) });
             }
             "ssl_certificate_compression" => level.ssl_certificate_compression = flag(d).map_err(at)?,
             "ssl_ciphers" => level.ssl_ciphers = Some((d.args[0].clone(), d.at.clone())),
@@ -350,5 +354,19 @@ impl Builder<'_> {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_keys_are_not_joined_with_the_prefix() {
+        assert!(unprefixed_key("engine:pkcs11:id_00"));
+        assert!(unprefixed_key("store:pkcs11:token=NginxZero;object=nx_key_0"));
+        assert!(unprefixed_key("store:file:/d/a.key"));
+        assert!(!unprefixed_key("localhost.key"));
+        assert!(!unprefixed_key("keys/engine:a.key"));
     }
 }
