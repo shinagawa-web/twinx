@@ -2,6 +2,9 @@ mod auth;
 mod autoindex;
 mod charset;
 mod body;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod bpf;
 mod cache;
 mod clock;
 mod coding;

@@ -1,0 +1,244 @@
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Insn {
+    code: u8,
+    regs: u8,
+    off: i16,
+    imm: i32,
+}
+
+const fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> Insn {
+    Insn { code, regs: (dst & 0x0f) | (src << 4), off, imm }
+}
+
+impl Insn {
+    fn src(&self) -> u8 {
+        self.regs >> 4
+    }
+
+    fn dst(&self) -> u8 {
+        self.regs & 0x0f
+    }
+}
+
+const BPF_MAP_CREATE: libc::c_long = 0;
+const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+const BPF_PROG_LOAD: libc::c_long = 5;
+const BPF_MAP_TYPE_SOCKHASH: u32 = 18;
+const BPF_PROG_TYPE_SK_REUSEPORT: u32 = 21;
+const BPF_ANY: u64 = 0;
+const BPF_PSEUDO_MAP_FD: u8 = 1;
+const LICENSE: &[u8] = b"BSD\0";
+
+pub(crate) const SOCKMAP: &str = "ngx_quic_sockmap";
+
+pub(crate) const RELOCS: &[(&str, usize)] = &[(SOCKMAP, 59)];
+
+pub(crate) const PROGRAM: [Insn; 65] = [
+    insn(0x79, 2, 1, 0, 0),
+    insn(0x79, 3, 1, 8, 0),
+    insn(0xbf, 6, 2, 0, 0),
+    insn(0x7, 6, 0, 0, 8),
+    insn(0x2d, 6, 3, 58, 0),
+    insn(0xbf, 4, 2, 0, 0),
+    insn(0x7, 4, 0, 0, 9),
+    insn(0x2d, 4, 3, 55, 0),
+    insn(0xb7, 4, 0, 0, 8),
+    insn(0xb7, 5, 0, 0, 20),
+    insn(0xb7, 0, 0, 0, 9),
+    insn(0x71, 6, 6, 0, 0),
+    insn(0x67, 6, 0, 0, 56),
+    insn(0xc7, 6, 0, 0, 56),
+    insn(0x65, 6, 0, 11, -1),
+    insn(0xbf, 5, 2, 0, 0),
+    insn(0x7, 5, 0, 0, 13),
+    insn(0x2d, 5, 3, 45, 0),
+    insn(0xbf, 4, 2, 0, 0),
+    insn(0x7, 4, 0, 0, 14),
+    insn(0x2d, 4, 3, 42, 0),
+    insn(0xb7, 4, 0, 0, 13),
+    insn(0xb7, 0, 0, 0, 14),
+    insn(0x71, 5, 5, 0, 0),
+    insn(0xb7, 6, 0, 0, 8),
+    insn(0x2d, 6, 5, 37, 0),
+    insn(0xbf, 6, 2, 0, 0),
+    insn(0xf, 6, 0, 0, 0),
+    insn(0xf, 6, 5, 0, 0),
+    insn(0x2d, 6, 3, 33, 0),
+    insn(0xf, 2, 4, 0, 0),
+    insn(0xbf, 4, 2, 0, 0),
+    insn(0x7, 4, 0, 0, 9),
+    insn(0x2d, 4, 3, 29, 0),
+    insn(0x71, 4, 2, 1, 0),
+    insn(0x67, 4, 0, 0, 56),
+    insn(0x71, 3, 2, 2, 0),
+    insn(0x67, 3, 0, 0, 48),
+    insn(0x4f, 3, 4, 0, 0),
+    insn(0x71, 4, 2, 3, 0),
+    insn(0x67, 4, 0, 0, 40),
+    insn(0x4f, 3, 4, 0, 0),
+    insn(0x71, 4, 2, 4, 0),
+    insn(0x67, 4, 0, 0, 32),
+    insn(0x4f, 3, 4, 0, 0),
+    insn(0x71, 4, 2, 5, 0),
+    insn(0x67, 4, 0, 0, 24),
+    insn(0x4f, 3, 4, 0, 0),
+    insn(0x71, 4, 2, 6, 0),
+    insn(0x67, 4, 0, 0, 16),
+    insn(0x4f, 3, 4, 0, 0),
+    insn(0x71, 4, 2, 7, 0),
+    insn(0x67, 4, 0, 0, 8),
+    insn(0x4f, 3, 4, 0, 0),
+    insn(0x71, 2, 2, 8, 0),
+    insn(0x4f, 3, 2, 0, 0),
+    insn(0x7b, 10, 3, -8, 0),
+    insn(0xbf, 3, 10, 0, 0),
+    insn(0x7, 3, 0, 0, -8),
+    insn(0x18, 2, 0, 0, 0),
+    insn(0x0, 0, 0, 0, 0),
+    insn(0xb7, 4, 0, 0, 0),
+    insn(0x85, 0, 0, 0, 82),
+    insn(0xb7, 0, 0, 0, 1),
+    insn(0x95, 0, 0, 0, 0),
+];
+
+#[repr(C)]
+#[derive(Default)]
+struct MapCreate {
+    map_type: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    map_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MapElem {
+    map_fd: u32,
+    pad: u32,
+    key: u64,
+    value: u64,
+    flags: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProgLoad {
+    prog_type: u32,
+    insn_cnt: u32,
+    insns: u64,
+    license: u64,
+    log_level: u32,
+    log_size: u32,
+    log_buf: u64,
+}
+
+fn bpf<T>(cmd: libc::c_long, attr: &mut T) -> std::io::Result<libc::c_long> {
+    let rc = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr as *mut T, std::mem::size_of::<T>() as libc::c_uint) };
+    if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(rc) }
+}
+
+fn failed(msg: &str, err: &std::io::Error) -> String {
+    format!("{msg} {}", crate::http::os_error(err))
+}
+
+pub(crate) fn link(symbol: &str, fd: RawFd) -> [Insn; 65] {
+    let mut ins = PROGRAM;
+    for &(name, offset) in RELOCS {
+        if name == symbol {
+            ins[offset].regs = (ins[offset].regs & 0x0f) | (BPF_PSEUDO_MAP_FD << 4);
+            ins[offset].imm = fd;
+        }
+    }
+    ins
+}
+
+pub(crate) fn map_create(max_entries: u32) -> Result<OwnedFd, String> {
+    let mut attr = MapCreate { map_type: BPF_MAP_TYPE_SOCKHASH, key_size: 8, value_size: 8, max_entries, map_flags: 0 };
+    let fd = bpf(BPF_MAP_CREATE, &mut attr).map_err(|e| failed("failed to create BPF map", &e))?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+pub(crate) fn map_update(map: &OwnedFd, cookie: u64, sock: RawFd) -> Result<(), String> {
+    let value = sock as u64;
+    let mut attr = MapElem { map_fd: map.as_raw_fd() as u32, key: &cookie as *const u64 as u64, value: &value as *const u64 as u64, flags: BPF_ANY, ..MapElem::default() };
+    bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(drop).map_err(|e| failed(&format!("quic bpf failed to update socket map key={cookie:x}"), &e))
+}
+
+pub(crate) fn load_program(map: &OwnedFd) -> Result<OwnedFd, String> {
+    let ins = link(SOCKMAP, map.as_raw_fd());
+    let mut attr = ProgLoad { prog_type: BPF_PROG_TYPE_SK_REUSEPORT, insn_cnt: ins.len() as u32, insns: ins.as_ptr() as u64, license: LICENSE.as_ptr() as u64, ..ProgLoad::default() };
+    let fd = bpf(BPF_PROG_LOAD, &mut attr).map_err(|e| failed("failed to load BPF program", &e))?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+pub(crate) fn attach(sock: RawFd, prog: &OwnedFd) -> Result<(), String> {
+    let fd: libc::c_int = prog.as_raw_fd();
+    let rc = unsafe { libc::setsockopt(sock, libc::SOL_SOCKET, libc::SO_ATTACH_REUSEPORT_EBPF, &fd as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+    if rc == -1 { return Err(failed("quic bpf setsockopt(SO_ATTACH_REUSEPORT_EBPF) failed", &std::io::Error::last_os_error())) }
+    Ok(())
+}
+
+pub(crate) fn cookie(sock: RawFd) -> Result<u64, String> {
+    let mut cookie: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    let rc = unsafe { libc::getsockopt(sock, libc::SOL_SOCKET, libc::SO_COOKIE, &mut cookie as *mut u64 as *mut libc::c_void, &mut len) };
+    if rc == -1 { return Err(failed("quic bpf getsockopt(SO_COOKIE) failed", &std::io::Error::last_os_error())) }
+    Ok(cookie)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(ins: &[Insn]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in ins {
+            out.extend([i.code, i.regs]);
+            out.extend(i.off.to_le_bytes());
+            out.extend(i.imm.to_le_bytes());
+        }
+        out
+    }
+
+    fn fnv(data: &[u8]) -> u64 {
+        data.iter().fold(0xcbf29ce484222325, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    }
+
+    #[test]
+    fn program_is_nginx_reuseport_helper() {
+        assert_eq!(std::mem::size_of::<Insn>(), 8);
+        assert_eq!(PROGRAM.len(), 65);
+        assert_eq!(RELOCS, &[("ngx_quic_sockmap", 59)]);
+        assert_eq!(fnv(&bytes(&PROGRAM)), 0x4283c60795e9a279);
+        assert_eq!(bytes(&PROGRAM[56..57]), [0x7b, 0x3a, 0xf8, 0xff, 0, 0, 0, 0]);
+        assert_eq!(bytes(&PROGRAM[62..63]), [0x85, 0, 0, 0, 0x52, 0, 0, 0]);
+        assert_eq!(PROGRAM[59], insn(0x18, 2, 0, 0, 0));
+        assert_eq!(PROGRAM[64], insn(0x95, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn link_rewrites_only_the_map_load() {
+        let ins = link(SOCKMAP, 42);
+        for (i, (a, b)) in PROGRAM.iter().zip(ins.iter()).enumerate() {
+            if i == 59 { continue }
+            assert_eq!(a, b, "instruction {i}");
+        }
+        assert_eq!(ins[59].code, 0x18);
+        assert_eq!(ins[59].dst(), 2);
+        assert_eq!(ins[59].src(), BPF_PSEUDO_MAP_FD);
+        assert_eq!(ins[59].imm, 42);
+        assert_eq!(ins[59].off, 0);
+        assert_eq!(link("other", 42), PROGRAM);
+    }
+
+    #[test]
+    fn cookie_of_fresh_udp_socket_is_set() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert_ne!(cookie(sock.as_raw_fd()).unwrap(), 0);
+        assert_eq!(cookie(-1).unwrap_err(), "quic bpf getsockopt(SO_COOKIE) failed (9: Bad file descriptor)");
+    }
+}
