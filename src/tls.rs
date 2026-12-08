@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -325,39 +325,67 @@ impl rustls::server::StoresServerSessions for Kept {
 #[derive(Debug)]
 struct Builtin {
     max: usize,
-    kept: Mutex<(std::collections::HashMap<Vec<u8>, Vec<u8>>, std::collections::VecDeque<Vec<u8>>)>,
+    timeout: Duration,
+    kept: Mutex<(std::collections::HashMap<Vec<u8>, (Vec<u8>, Instant)>, std::collections::VecDeque<Vec<u8>>, usize)>,
 }
 
 impl Builtin {
-    fn new(max: usize) -> Builtin {
-        Builtin { max: if max == 0 { usize::MAX } else { max }, kept: Mutex::default() }
+    fn new(max: usize, timeout: Duration) -> Builtin {
+        Builtin { max: if max == 0 { usize::MAX } else { max }, timeout, kept: Mutex::default() }
     }
-}
 
-impl rustls::server::StoresServerSessions for Builtin {
-    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+    fn expired(&self, at: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(at) > self.timeout
+    }
+
+    fn put_at(&self, key: Vec<u8>, value: Vec<u8>, now: Instant) -> bool {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let (map, oldest) = &mut *kept;
-        if map.insert(key.clone(), value).is_none() {
+        let (map, oldest, puts) = &mut *kept;
+        if map.insert(key.clone(), (value, now)).is_none() {
             oldest.push_back(key);
             while map.len() > self.max {
                 let Some(old) = oldest.pop_front() else { break };
                 map.remove(&old);
             }
         }
+        *puts += 1;
+        if puts.is_multiple_of(255) {
+            map.retain(|_, (_, at)| !self.expired(*at, now));
+            oldest.retain(|k| map.contains_key(k));
+        }
         true
     }
 
+    fn get_at(&self, key: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let (map, oldest, _) = &mut *kept;
+        let (value, at) = map.get(key)?;
+        if !self.expired(*at, now) { return Some(value.clone()); }
+        map.remove(key);
+        oldest.retain(|k| k.as_slice() != key);
+        None
+    }
+
+    fn take_at(&self, key: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let (map, oldest, _) = &mut *kept;
+        let (value, at) = map.remove(key)?;
+        oldest.retain(|k| k.as_slice() != key);
+        (!self.expired(at, now)).then_some(value)
+    }
+}
+
+impl rustls::server::StoresServerSessions for Builtin {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.put_at(key, value, Instant::now())
+    }
+
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.kept.lock().unwrap_or_else(|e| e.into_inner()).0.get(key).cloned()
+        self.get_at(key, Instant::now())
     }
 
     fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-        let (map, oldest) = &mut *kept;
-        let value = map.remove(key)?;
-        oldest.retain(|k| k.as_slice() != key);
-        Some(value)
+        self.take_at(key, Instant::now())
     }
 
     fn can_cache(&self) -> bool {
@@ -832,7 +860,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let stored = sessions.cache || sessions.early_data;
     config.session_storage = match sessions.zone {
         Some(zone) => Arc::new(Shared(zone, sessions.timeout, context)),
-        None if stored => Arc::new(Kept(Arc::new(Builtin::new(if sessions.cache { sessions.builtin } else { BUILTIN })))),
+        None if stored => Arc::new(Kept(Arc::new(Builtin::new(if sessions.cache { sessions.builtin } else { BUILTIN }, Duration::from_secs(sessions.timeout))))),
         None => Arc::new(rustls::server::NoServerSessionStorage {}),
     };
     let file = options.ticket_keys.iter().map(|f| TicketKey::load(f)).collect::<Result<Vec<_>, _>>()?;
@@ -1821,19 +1849,42 @@ zj0EAwIDSQAwRgIhAKrH2gSMjnYnNwAuqh5X34wyu2L1YI9k8XkzT+cGx1t6AiEA
     #[test]
     fn builtin_cache_holds_its_size() {
         use rustls::server::StoresServerSessions;
-        let one = Builtin::new(1);
+        let one = Builtin::new(1, Duration::from_secs(300));
         assert!(one.put(b"a".to_vec(), b"1".to_vec()) && one.put(b"b".to_vec(), b"2".to_vec()));
         assert!(one.get(b"a").is_none());
         assert_eq!(one.get(b"b").as_deref(), Some(&b"2"[..]));
-        let two = Builtin::new(2);
+        let two = Builtin::new(2, Duration::from_secs(300));
         for k in [&b"a"[..], b"b", b"a", b"c"] { two.put(k.to_vec(), k.to_vec()); }
         assert!(two.get(b"a").is_none() && two.get(b"b").is_some() && two.get(b"c").is_some());
         assert_eq!(two.take(b"b").as_deref(), Some(&b"b"[..]));
         two.put(b"d".to_vec(), Vec::new());
         assert!(two.get(b"c").is_some() && two.get(b"d").is_some());
-        let unlimited = Builtin::new(0);
+        let unlimited = Builtin::new(0, Duration::from_secs(300));
         for i in 0..100u8 { unlimited.put(vec![i], Vec::new()); }
         assert!(unlimited.get(&[0]).is_some());
+    }
+
+    #[test]
+    fn builtin_cache_drops_expired_sessions() {
+        let cache = Builtin::new(0, Duration::from_secs(1));
+        let start = Instant::now();
+        let later = start + Duration::from_millis(1500);
+        cache.put_at(b"old".to_vec(), b"1".to_vec(), start);
+        cache.put_at(b"new".to_vec(), b"2".to_vec(), start + Duration::from_millis(1000));
+        assert_eq!(cache.get_at(b"old", start + Duration::from_secs(1)).as_deref(), Some(&b"1"[..]));
+        assert_eq!(cache.get_at(b"new", later).as_deref(), Some(&b"2"[..]));
+        cache.put_at(b"gone".to_vec(), b"3".to_vec(), start);
+        assert!(cache.take_at(b"gone", later).is_none());
+        for i in 0..251u8 { cache.put_at(vec![i], Vec::new(), later); }
+        assert!(cache.kept.lock().unwrap().0.contains_key(&b"old"[..]));
+        cache.put_at(vec![251], Vec::new(), later);
+        let kept = cache.kept.lock().unwrap();
+        assert!(!kept.0.contains_key(&b"old"[..]) && kept.0.contains_key(&b"new"[..]));
+        assert_eq!((kept.0.len(), kept.1.len()), (253, 253));
+        drop(kept);
+        cache.put_at(b"stale".to_vec(), Vec::new(), start);
+        assert!(cache.get_at(b"stale", later).is_none());
+        assert!(!cache.kept.lock().unwrap().0.contains_key(&b"stale"[..]));
     }
 
     #[test]
