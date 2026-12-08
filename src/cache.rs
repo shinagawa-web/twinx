@@ -408,9 +408,9 @@ impl Zone {
         Duration::from_secs(wait)
     }
 
-    fn touched(&self, key: &str) -> bool {
+    fn touched(&self, key: &str) {
         let now = crate::clock::seconds();
-        self.with(key, |t, i| { t.push(i); let before = std::mem::replace(&mut t.slots[i].accessed, now); before == 0 || now - before <= self.inactive })
+        self.with(key, |t, i| { t.push(i); t.slots[i].accessed = now })
     }
 
     fn file(&self, dir: &std::path::Path, key: &str) -> std::path::PathBuf {
@@ -425,12 +425,7 @@ impl Zone {
     }
 
     fn kept<'a>(&self, entries: &'a mut HashMap<String, Entry>, key: &str) -> Option<&'a Entry> {
-        if !self.touched(key) {
-            entries.remove(key);
-            self.with(key, |t, i| { t.slots[i].exists = false; t.set_blocks(i, 0) });
-            if let Some(dir) = &self.dir { let _ = std::fs::remove_file(self.file(dir, key)); }
-            return None;
-        }
+        self.touched(key);
         let Some(dir) = &self.dir else { return entries.get(key) };
         let md5 = digest(key);
         if !self.keys.locked(|t| !t.head.warm || t.find(&md5).is_some_and(|i| t.slots[i].exists)) { entries.remove(key); return None }
@@ -907,15 +902,22 @@ mod tests {
     }
 
     #[test]
-    fn removed_when_inactive() {
-        let z = Zone::default();
-        let now = crate::clock::seconds();
-        z.put(("k", "k"), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), (now + 3600, 0, 0), (Vec::new(), &[]), None);
-        z.with("k", |t, i| t.slots[i].accessed -= 600);
-        assert!(z.get("k").is_some());
+    fn inactive_removed_by_manager_only() {
+        let (z, dir) = zone("lookup", 1 << 20, (u64::MAX, 0), Manager::default());
+        assert_eq!(z.manage(), Duration::from_secs(10));
+        store(&z, "k");
         z.with("k", |t, i| t.slots[i].accessed -= 601);
-        assert!(z.get("k").is_none());
-        assert!(z.stale("k").is_none());
+        assert!(z.get("k").is_some());
+        assert_eq!(z.manage(), Duration::from_secs(10));
+        assert_eq!(files(&dir), 1);
+        z.with("k", |t, i| t.slots[i].accessed -= 601);
+        assert!(z.stale("k").is_some());
+        assert_eq!(files(&dir), 1);
+        z.with("k", |t, i| t.slots[i].accessed -= 601);
+        assert_eq!(z.manage(), Duration::from_secs(10));
+        assert_eq!(files(&dir), 0);
+        assert!(z.get("k").is_none() && z.stale("k").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn capacity_as_nginx_slabs() {
