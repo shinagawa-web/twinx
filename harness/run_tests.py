@@ -607,6 +607,7 @@ def kept(result, record):
 
 
 def keep_testdir(workdir, dest):
+    copied = 0
     for top, dirs, files in os.walk(workdir):
         rel = Path(top).relative_to(workdir)
         for d in dirs:
@@ -617,6 +618,35 @@ def keep_testdir(workdir, dest):
             if stat.S_ISREG(os.lstat(path).st_mode):
                 (dest / rel).mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, dest / rel / f)
+                copied += 1
+    return copied
+
+
+def open_testdir(tag, workdir):
+    try:
+        subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", "65534:65534",
+                        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                        "-v", f"{workdir}:/testdir", tag, "chmod", "-R", "a+rwX", "/testdir"],
+                       capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def settle_testdir(tag, workdir, result, keep, timed_out):
+    dest, record = keep
+    if timed_out:
+        open_testdir(tag, workdir)
+    try:
+        if any(workdir.iterdir()) and kept(result, record):
+            if keep_testdir(workdir, dest / result["file"]):
+                result["testdir_kept"] = True
+    except OSError as error:
+        result["testdir_error"] = str(error)
+        shutil.rmtree(dest / result["file"], ignore_errors=True)
+    shutil.rmtree(workdir, ignore_errors=True)
+    if workdir.exists():
+        open_testdir(tag, workdir)
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def testdir_root():
@@ -678,11 +708,7 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None):
         result["checks"] = read_checks(checks_dir)
         shutil.rmtree(checks_dir, ignore_errors=True)
     if keep is not None:
-        dest, record = keep
-        if any(workdir.iterdir()) and kept(result, record):
-            keep_testdir(workdir, dest / name)
-            result["testdir_kept"] = True
-        shutil.rmtree(workdir, ignore_errors=True)
+        settle_testdir(tag, workdir, result, keep, status is None)
     return result
 
 
