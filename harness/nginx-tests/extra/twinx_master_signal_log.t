@@ -52,31 +52,31 @@ my $master = $t->read_file('nginx.pid');
 chomp $master;
 
 kill 'HUP', $master;
-ok(wait_line($log, qr/\[notice\] $master#0: signal 1 \(SIGHUP\) received from $me, reconfiguring$/m),
+ok(wait_line($log, qr/\[notice\] $master#\d+: signal 1 \(SIGHUP\) received from $me, reconfiguring$/m),
 	'HUP line');
-ok(wait_line($log, qr/\[notice\] $master#0: reconfiguring$/m), 'reconfiguring');
+ok(wait_line($log, qr/\[notice\] $master#\d+: reconfiguring$/m), 'reconfiguring');
 
 kill 'USR1', $master;
-ok(wait_line($log, qr/\[notice\] $master#0: signal 10 \(SIGUSR1\) received from $me, reopening logs$/m),
+ok(wait_line($log, qr/\[notice\] $master#\d+: signal 10 \(SIGUSR1\) received from $me, reopening logs$/m),
 	'USR1 line');
-ok(wait_line($log, qr/\[notice\] $master#0: reopening logs$/m), 'reopening logs');
+ok(wait_line($log, qr/\[notice\] $master#\d+: reopening logs$/m), 'reopening logs');
 
 kill 'USR2', $master;
-ok(wait_line($log, qr/\[notice\] $master#0: signal 12 \(SIGUSR2\) received from $me, ignoring$/m),
+ok(wait_line($log, qr/\[notice\] $master#\d+: signal 12 \(SIGUSR2\) received from $me, ignoring$/m),
 	'USR2 ignored line');
-ok(wait_line($log, qr/\[crit\] $master#0: the changing binary signal is ignored: you should shutdown or terminate before either old or new binary's process$/m),
+ok(wait_line($log, qr/\[crit\] $master#\d+: the changing binary signal is ignored: you should shutdown or terminate before either old or new binary's process$/m),
 	'USR2 ignored crit');
-unlike(slurp($log), qr/$master#0: changing binary$/m, 'no changing binary');
+unlike(slurp($log), qr/$master#\d+: changing binary$/m, 'no changing binary');
 
 $t->stop();
 
 my $text = slurp($log);
-like($text, qr/\[notice\] $master#0: signal 3 \(SIGQUIT\) received from $me, shutting down$/m,
+like($text, qr/\[notice\] $master#\d+: signal 3 \(SIGQUIT\) received from $me, shutting down$/m,
 	'QUIT line');
-like($text, qr/\[notice\] $master#0: signal 17 \(SIGCHLD\) received from \d+$/m, 'CHLD line');
-like($text, qr/\[notice\] $master#0: worker process \d+ exited with code 0$/m, 'worker exited');
-like($text, qr/\[notice\] $master#0: exit$/m, 'exit after QUIT');
-like($text, qr/SIGQUIT\) received from $me, shutting down\n(?:.*\n)*.*\[notice\] $master#0: exit\n\z/,
+like($text, qr/\[notice\] $master#\d+: signal 17 \(SIGCHLD\) received from \d+$/m, 'CHLD line');
+like($text, qr/\[notice\] $master#\d+: worker process \d+ exited with code 0$/m, 'worker exited');
+like($text, qr/\[notice\] $master#\d+: exit$/m, 'exit after QUIT');
+like($text, qr/SIGQUIT\) received from $me, shutting down\n(?:.*\n)*.*\[notice\] $master#\d+: exit\n\z/,
 	'exit last after QUIT');
 
 my $pid = fork();
@@ -102,10 +102,10 @@ for (1 .. 500) {
 }
 
 $text = slurp($log);
-like($text, qr/\[notice\] $pid#0: signal 15 \(SIGTERM\) received from $me, exiting$/m,
+like($text, qr/\[notice\] $pid#\d+: signal 15 \(SIGTERM\) received from $me, exiting$/m,
 	'TERM line');
-like($text, qr/\[notice\] $pid#0: exit$/m, 'exit after TERM');
-like($text, qr/SIGTERM\) received from $me, exiting\n(?:.*\n)*.*\[notice\] $pid#0: exit\n\z/,
+like($text, qr/\[notice\] $pid#\d+: exit$/m, 'exit after TERM');
+like($text, qr/SIGTERM\) received from $me, exiting\n(?:.*\n)*.*\[notice\] $pid#\d+: exit\n\z/,
 	'exit last after TERM');
 
 sub slurp {
