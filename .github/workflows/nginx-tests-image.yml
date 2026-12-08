@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - harness/nginx-tests/**
+      - '!harness/nginx-tests/extra/**'
       - harness/run_tests.py
       - .github/workflows/nginx-tests-image.yml
   workflow_dispatch:

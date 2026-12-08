@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from pathlib import Path
 HARNESS = Path(__file__).resolve().parent
 REPO = Path(os.environ.get("TWINX_REPO") or HARNESS.parent).resolve()
 TESTS_DIR = HARNESS / "nginx-tests"
+EXTRA_DIR = TESTS_DIR / "extra"
 
 RUST_IMAGE = "rust@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37"
 
@@ -57,20 +59,11 @@ def extra_files():
 def base_image(target):
     digest = hashlib.sha256()
     for path in sorted(p for p in TESTS_DIR.rglob("*") if p.is_file()):
-        digest.update(str(path.relative_to(TESTS_DIR)).encode() + b"\0" + path.read_bytes())
+        relative = path.relative_to(TESTS_DIR)
+        if relative.parts[0] == "extra":
+            continue
+        digest.update(str(relative).encode() + b"\0" + path.read_bytes())
     return f"twinx-nginx-tests:{digest.hexdigest()[:12]}-{target}"
-
-
-def image(target):
-    base = base_image(target)
-    files = extra_files()
-    if not files:
-        return base
-    digest = hashlib.sha256()
-    for path in files:
-        digest.update(path.name.encode() + b"\0" + path.read_bytes())
-    tests, built_for = base.split(":")[1].rsplit("-", 1)
-    return f"twinx-nginx-tests:{tests}-extra-{digest.hexdigest()[:12]}-{built_for}"
 
 
 def image_arch(tag):
@@ -78,17 +71,26 @@ def image_arch(tag):
     return out.stdout.strip() if out.returncode == 0 else None
 
 
-def build_image(target):
-    tag, files = image(target), extra_files()
-    if not files:
-        return build_base_image(target)
-    base = build_base_image(target)
-    directory = Path(os.environ["NGINX_TESTS_EXTRA"])
-    sources = " ".join(p.relative_to(directory).as_posix() for p in files)
-    dockerfile = f"FROM {base}\nCOPY {sources} /nginx-tests/\n"
-    subprocess.run(["docker", "build", "-q", "--network", "none", "-t", tag, "-f", "-", str(directory)],
-                   input=dockerfile.encode(), check=True, stdout=subprocess.DEVNULL)
-    return tag
+def regular_file(path):
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def extra_sources(extra_dir=EXTRA_DIR):
+    found = {}
+    linked = any(d.is_symlink() for d in (extra_dir.parent, extra_dir))
+    for directory in [] if linked else [extra_dir, extra_dir / "pending"]:
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.t")):
+            if EXTRA_NAME.fullmatch(path.name) and regular_file(path):
+                found[path.name] = Path(os.path.abspath(path))
+    for path in extra_files():
+        if EXTRA_NAME.fullmatch(path.name) and regular_file(path):
+            found[path.name] = Path(os.path.abspath(path))
+    return found
 
 
 def build_base_image(target):
@@ -100,11 +102,13 @@ def build_base_image(target):
     if subprocess.run(["docker", "pull", "-q", "--platform", f"linux/{arch}", published], capture_output=True).returncode == 0:
         if image_arch(published) == arch:
             subprocess.run(["docker", "tag", published, tag], check=True)
+            print(f"harness: pulled {published}", file=sys.stderr)
             return tag
         subprocess.run(["docker", "rmi", "-f", published], capture_output=True)
     subprocess.run(["docker", "rmi", "-f", tag], capture_output=True)
     subprocess.run(["docker", "build", "-q", "--target", target, "-t", tag, str(TESTS_DIR)],
                    check=True, stdout=subprocess.DEVNULL)
+    print(f"harness: built {tag}, {published} was not published", file=sys.stderr)
     return tag
 
 
@@ -575,7 +579,7 @@ def read_checks(directory):
     return checks
 
 
-def run_file(tag, name, binary, check_configs=False):
+def run_file(tag, name, binary, check_configs=False, source=None):
     container = f"twinx-test-{uuid.uuid4().hex[:12]}"
     command = [
         "docker", "run", "--rm", "--name", container, "--network", "none",
@@ -583,6 +587,8 @@ def run_file(tag, name, binary, check_configs=False):
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "512", "--memory", "2g", "-e", "HOME=/tmp", "-w", "/nginx-tests",
     ]
+    if source is not None:
+        command += ["-v", f"{source}:/nginx-tests/{name}:ro"]
     if binary is None:
         command += ["-e", f"TEST_NGINX_BINARY={NGINX_BINARY}"]
     elif check_configs:
@@ -679,7 +685,8 @@ def main():
     binary = None
     if args.twinx:
         binary = Path(args.twinx).resolve()
-    tag = image("nginx") if args.over and not files else build_image("nginx" if binary is None else "twinx")
+    tag = base_image("nginx") if args.over and not files else build_base_image("nginx" if binary is None else "twinx")
+    sources = extra_sources()
     started = time.monotonic()
     if binary is not None and not binary.is_file():
         results = [{"file": f, "planned": None, "skip_all": None, "tests": {}, "exit": None,
@@ -689,7 +696,7 @@ def main():
         results = [None] * len(files)
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             for i, result in zip(order, pool.map(
-                    lambda i: run_file(tag, files[i], binary, args.check_configs), order)):
+                    lambda i: run_file(tag, files[i], binary, args.check_configs, sources.get(files[i])), order)):
                 results[i] = result
 
     reference = json.loads(Path(args.reference).read_text())["files"] if args.reference else None

@@ -445,65 +445,60 @@ class ExtraImage(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.extra = Path(self.tmp.name)
+        self.extra = Path(self.tmp.name) / "taken"
+        self.checkout = Path(self.tmp.name) / "nginx-tests" / "extra"
+        self.extra.mkdir()
+        (self.checkout / "pending").mkdir(parents=True)
+        (self.checkout / "out").mkdir()
 
     def with_extra(self, directory):
         return mock.patch.dict(os.environ, {"NGINX_TESTS_EXTRA": str(directory)})
 
-    def test_without_files_the_tag_is_mains(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
+    def test_extra_files_do_not_name_the_image(self):
+        tests = self.checkout.parent
+        (tests / "Dockerfile").write_text("FROM one")
+        with mock.patch.object(run_tests, "TESTS_DIR", tests):
+            base = run_tests.base_image("nginx")
+            (self.checkout / "twinx_a.t").write_text("a")
+            (self.checkout / "pending" / "twinx_b.t").write_text("b")
+            self.assertEqual(run_tests.base_image("nginx"), base)
+            (tests / "Dockerfile").write_text("FROM two")
+            self.assertNotEqual(run_tests.base_image("nginx"), base)
+        self.assertRegex(base, r"^twinx-nginx-tests:[0-9a-f]{12}-nginx$")
+
+    def test_the_checkouts_files_are_mounted_and_the_pull_requests_win(self):
+        (self.checkout / "twinx_a.t").write_text("a")
+        (self.checkout / "pending" / "twinx_b.t").write_text("b")
+        (self.checkout / "out" / "twinx_c.t").write_text("c")
+        (self.checkout / "notes.txt").write_text("not a test")
+        (self.extra / "twinx_a.t").write_text("changed")
+        with self.with_extra(self.extra):
+            sources = run_tests.extra_sources(self.checkout)
+        self.assertEqual(sources, {"twinx_a.t": self.extra / "twinx_a.t",
+                                   "twinx_b.t": self.checkout / "pending" / "twinx_b.t"})
+
+    def test_links_are_not_mounted(self):
+        (self.checkout / "twinx_a.t").symlink_to("/etc/passwd")
+        (self.checkout / "twinx_b.t").write_text("b")
+        linked = Path(self.tmp.name) / "linked"
+        linked.symlink_to(self.checkout)
+        with mock.patch.dict(os.environ, {}):
             os.environ.pop("NGINX_TESTS_EXTRA", None)
-            base = run_tests.image("nginx")
-        self.assertEqual(base, run_tests.base_image("nginx"))
-        with self.with_extra(self.extra):
-            self.assertEqual(run_tests.image("nginx"), base)
+            self.assertEqual(run_tests.extra_sources(self.checkout), {"twinx_b.t": self.checkout / "twinx_b.t"})
+            self.assertEqual(run_tests.extra_sources(linked), {})
 
-    def test_files_name_a_tag_of_their_own(self):
-        base = run_tests.base_image("nginx")
-        (self.extra / "twinx_a.t").write_text("one")
-        (self.extra / "notes.txt").write_text("not a test")
-        with self.with_extra(self.extra):
-            first = run_tests.image("nginx")
-            twinx = run_tests.image("twinx")
-            (self.extra / "twinx_a.t").write_text("two")
-            second = run_tests.image("nginx")
-            (self.extra / "notes.txt").write_text("still not a test")
-            self.assertEqual(run_tests.image("nginx"), second)
-        tests = base.split(":")[1].rsplit("-", 1)[0]
-        self.assertRegex(first, rf"^twinx-nginx-tests:{tests}-extra-[0-9a-f]{{12}}-nginx$")
-        self.assertTrue(twinx.endswith("-twinx"))
-        self.assertEqual(first.rsplit("-", 1)[0], twinx.rsplit("-", 1)[0])
-        self.assertNotEqual(first, second)
-
-    def test_build_lays_the_files_over_the_base_image(self):
-        (self.extra / "twinx_b.t").write_text("b")
-        (self.extra / "twinx_a.t").write_text("a")
+    def test_the_file_is_mounted_read_only_with_every_limit_kept(self):
         runs = []
-        with self.with_extra(self.extra), \
-                mock.patch.object(run_tests, "build_base_image", return_value="base:tag") as base, \
-                mock.patch.object(run_tests.subprocess, "run", side_effect=lambda *a, **k: runs.append((a, k))):
-            tag = run_tests.build_image("twinx")
-            self.assertEqual(tag, run_tests.image("twinx"))
-        base.assert_called_once_with("twinx")
-        (command,), options = runs[0]
-        self.assertEqual(command, ["docker", "build", "-q", "--network", "none", "-t", tag, "-f", "-", str(self.extra)])
-        self.assertEqual(options["input"], b"FROM base:tag\nCOPY twinx_a.t twinx_b.t /nginx-tests/\n")
-
-    def test_pending_files_are_copied_flat_and_out_files_not_at_all(self):
-        (self.extra / "pending").mkdir()
-        (self.extra / "out").mkdir()
-        (self.extra / "twinx_b.t").write_text("b")
-        (self.extra / "pending" / "twinx_a.t").write_text("a")
-        (self.extra / "out" / "twinx_c.t").write_text("c")
-        runs = []
-        with self.with_extra(self.extra), \
-                mock.patch.object(run_tests, "build_base_image", return_value="base:tag"), \
-                mock.patch.object(run_tests.subprocess, "run", side_effect=lambda *a, **k: runs.append((a, k))):
-            self.assertEqual([p.name for p in run_tests.extra_files()], ["twinx_a.t", "twinx_b.t"])
-            run_tests.build_image("nginx")
-        (command,), options = runs[0]
-        self.assertEqual(command[-1], str(self.extra))
-        self.assertEqual(options["input"], b"FROM base:tag\nCOPY pending/twinx_a.t twinx_b.t /nginx-tests/\n")
+        done = mock.Mock(stdout="1..1\nok 1\n", stderr="", returncode=0)
+        with mock.patch.object(run_tests.subprocess, "run", side_effect=lambda *a, **k: runs.append(a) or done):
+            run_tests.run_file("tag", "twinx_a.t", None, source=Path("/src/twinx_a.t"))
+            run_tests.run_file("tag", "access.t", Path("/bin/twinx"))
+        mounted, plain = runs[0][0], runs[1][0]
+        self.assertIn("/src/twinx_a.t:/nginx-tests/twinx_a.t:ro", mounted)
+        self.assertFalse(any(a.startswith("/src/") for a in plain))
+        for command in (mounted, plain):
+            for flag in ["--network", "none", "--read-only", "--cap-drop", "ALL", "no-new-privileges"]:
+                self.assertIn(flag, command)
 
     def test_a_name_in_extra_and_in_pending_is_refused(self):
         (self.extra / "pending").mkdir()
@@ -512,11 +507,11 @@ class ExtraImage(unittest.TestCase):
         with self.with_extra(self.extra), self.assertRaises(ValueError):
             run_tests.extra_files()
 
-    def test_the_image_copies_extra_and_pending_flat(self):
+    def test_the_image_has_no_extra_files(self):
         dockerfile = (run_tests.TESTS_DIR / "Dockerfile").read_text()
-        self.assertNotIn("COPY extra/*.t", dockerfile)
-        self.assertIn("COPY extra/ /tmp/extra/", dockerfile)
-        self.assertIn("-regex '/tmp/extra/\\(pending/\\)?[^/]*\\.t'", dockerfile)
+        self.assertNotIn("extra", dockerfile)
+        workflow = (run_tests.REPO / ".github" / "workflows" / "nginx-tests-image.yml").read_text()
+        self.assertIn("- '!harness/nginx-tests/extra/**'", workflow)
 
 
 class ReferenceOverMain(unittest.TestCase):
