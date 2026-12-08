@@ -575,7 +575,8 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
     let (requests, time) = (level.keepalive_requests, level.keepalive_time);
     loop {
         let accepted = tokio::select! {
-            s = conn.accept_bi(), if !crate::http::shutting() => s,
+            biased;
+            s = conn.accept_bi() => s,
             () = crate::http::SHUTDOWN.notified(), if !crate::http::shutting() => continue,
             () = std::future::ready(()), if crate::http::shutting() => break,
         };
