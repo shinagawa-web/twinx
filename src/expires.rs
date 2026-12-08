@@ -1,4 +1,4 @@
-use chrono::{Local, Timelike};
+use chrono::Timelike;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Expires {
@@ -107,7 +107,7 @@ pub fn headers(e: Expires, last_modified: Option<i64>) -> Option<(String, String
 }
 
 fn next_day_start(secs: i64) -> i64 {
-    let now = Local::now();
+    let now = crate::clock::local();
     let today = now.timestamp() - now.num_seconds_from_midnight() as i64;
     if today + secs > now.timestamp() { today } else { today + 86_400 }
 }

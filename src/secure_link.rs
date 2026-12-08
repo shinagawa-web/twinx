@@ -26,7 +26,7 @@ impl SecureLink {
         if hash.len() > 24 { return None }
         let hash = decode_base64url(hash).filter(|h| h.len() == 16)?;
         if hash[..] != Md5::digest(crate::vars::bytes(&md5.render(r, s)))[..] { return None }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let now = crate::clock::seconds();
         Some(if expires != 0 && expires < now { b"0".to_vec() } else { b"1".to_vec() })
     }
 }

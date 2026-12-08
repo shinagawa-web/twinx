@@ -30,18 +30,23 @@ fn fresh() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
-pub fn now() -> Duration {
+fn kept() -> Duration {
     match RESOLUTION.load(Ordering::Relaxed) {
         0 => fresh(),
         _ => Duration::from_millis(KEPT.load(Ordering::Relaxed)),
     }
 }
 
+pub fn now() -> Duration {
+    TICK.get().map_or_else(kept, |t| Duration::from_millis(t.wall_ms))
+}
+
 pub fn seconds() -> i64 {
-    match RESOLUTION.load(Ordering::Relaxed) {
-        0 => read(libc::CLOCK_REALTIME_COARSE).as_secs() as i64,
-        _ => now().as_secs() as i64,
-    }
+    now().as_secs() as i64
+}
+
+pub fn local() -> chrono::DateTime<chrono::Local> {
+    chrono::DateTime::from_timestamp_millis(now().as_millis() as i64).map_or_else(chrono::Local::now, |t| t.with_timezone(&chrono::Local))
 }
 
 pub fn msec() -> u64 {
@@ -60,12 +65,7 @@ struct Tick { wall_ms: u64, mono_ms: u64 }
 thread_local! { static TICK: Cell<Option<Tick>> = const { Cell::new(None) } }
 
 pub fn refresh() {
-    TICK.set(Some(Tick { wall_ms: now().as_millis() as u64, mono_ms: msec() }));
-}
-
-#[allow(dead_code)]
-pub fn tick_now() -> Duration {
-    TICK.get().map_or_else(now, |t| Duration::from_millis(t.wall_ms))
+    TICK.set(Some(Tick { wall_ms: kept().as_millis() as u64, mono_ms: msec() }));
 }
 
 pub fn tick_msec() -> u64 {
@@ -178,9 +178,9 @@ mod tests {
     #[test]
     fn two_reads_in_one_poll_are_equal_after_a_busy_wait() {
         local(async {
-            let (wall, mono) = (tick_now(), tick_msec());
+            let (wall, mono) = (now(), tick_msec());
             busy(20);
-            assert_eq!((tick_now(), tick_msec()), (wall, mono));
+            assert_eq!((now(), tick_msec()), (wall, mono));
             assert!(fresh() >= wall + Duration::from_millis(20) && msec() >= mono + 20);
         });
     }
@@ -188,10 +188,10 @@ mod tests {
     #[test]
     fn a_read_after_an_awaited_sleep_has_moved() {
         local(async {
-            let (wall, mono) = (tick_now(), tick_msec());
+            let (wall, mono) = (now(), tick_msec());
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(tick_msec() >= mono + 19 && tick_msec() <= msec());
-            assert!(tick_now() >= wall && tick_now() <= fresh());
+            assert!(now() >= wall && now() <= fresh());
         });
     }
 
@@ -200,7 +200,7 @@ mod tests {
         std::thread::spawn(|| {
             let (before, before_mono) = (fresh(), msec());
             busy(20);
-            let (wall, mono) = (tick_now(), tick_msec());
+            let (wall, mono) = (now(), tick_msec());
             assert!(mono >= before_mono + 20 && mono <= msec());
             assert!(wall + Duration::from_secs(1) >= before && wall <= fresh());
         }).join().unwrap();
