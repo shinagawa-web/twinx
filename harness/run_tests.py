@@ -216,6 +216,50 @@ def states(harness=HARNESS):
                      extra_entries(Path(harness) / "nginx-tests" / "extra"))
 
 
+NOT_PASSING = HARNESS / "nginx-not-passing"
+NOT_PASSING_KEYS = {"subtests", "skip_all", "did_not_run"}
+NOT_PASSING_STATES = {"not ok", "skip"}
+SUBTEST_KEY = re.compile(r"\d+(?: .*)?")
+
+
+def read_not_passing(path):
+    path = Path(path)
+    name = path.name.removesuffix(".json")
+    where = f"{path.parent.name}/{path.name}"
+    if path.name == name or not EXTRA_NAME.fullmatch(name):
+        raise ValueError(f"{where}: not <test file>.json")
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"{where}: not a regular file")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"{where}: not a non-empty object")
+    unknown = sorted(set(data) - NOT_PASSING_KEYS)
+    if unknown:
+        raise ValueError(f"{where}: unknown keys {', '.join(unknown)}")
+    subtests = data.get("subtests", {})
+    if not isinstance(subtests, dict) or ("subtests" in data and not subtests):
+        raise ValueError(f"{where}: subtests is not a non-empty object")
+    for key, state in subtests.items():
+        if not SUBTEST_KEY.fullmatch(key) or state not in NOT_PASSING_STATES:
+            raise ValueError(f"{where}: not a subtest nginx does not pass: {key!r}: {state!r}")
+    for key in ("skip_all", "did_not_run"):
+        if key in data and (not isinstance(data[key], str) or not data[key].strip()):
+            raise ValueError(f"{where}: {key} is not a non-empty string")
+    return name, {"subtests": dict(subtests), "skip_all": data.get("skip_all"), "did_not_run": data.get("did_not_run")}
+
+
+def nginx_records(directory=NOT_PASSING):
+    directory = Path(directory)
+    if not directory.is_dir():
+        return {}
+    return dict(read_not_passing(path) for path in sorted(directory.iterdir()))
+
+
+def nginx_not_passing(names, directory=NOT_PASSING):
+    records = nginx_records(directory)
+    return {name: records.get(name, {"subtests": {}, "skip_all": None, "did_not_run": None}) for name in names}
+
+
 EXTRA_PREFIX = "harness/nginx-tests/extra/"
 REGULAR_MODES = {"100644", "100755"}
 

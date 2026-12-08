@@ -1,0 +1,3 @@
+{
+  "skip_all": "softhsm2-util not found"
+}
