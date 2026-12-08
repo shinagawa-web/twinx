@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1508,18 +1509,27 @@ class NginxNotPassing(unittest.TestCase):
 class KeepTestdir(unittest.TestCase):
     PLAIN = {"subtests": {}, "skip_all": None, "did_not_run": None}
 
-    def run_kept(self, status, stdout, dest, record=PLAIN, leave=True):
-        runs = []
+    def run_kept(self, status, stdout, dest, record=PLAIN, leave=True, outer_timeout=False, runs=None):
+        runs = [] if runs is None else runs
 
         def docker(command, **kwargs):
             runs.append(command)
-            if command[:2] == ["docker", "run"] and leave:
+            if command[:2] == ["docker", "run"] and "--name" in command:
                 mount = next(a for a in command if a.endswith(":/testdir"))
                 testdir = Path(mount.removesuffix(":/testdir")) / "nginx-test-abc"
-                testdir.mkdir()
-                (testdir / "error.log").write_text("exited on signal 9")
-                (testdir / "nginx.conf").write_text("events {}")
-                os.symlink("/etc/passwd", testdir / "link")
+                if leave:
+                    testdir.mkdir()
+                    (testdir / "error.log").write_text("exited on signal 9")
+                    (testdir / "nginx.conf").write_text("events {}")
+                    os.symlink("/etc/passwd", testdir / "link")
+                if outer_timeout:
+                    os.chmod(testdir, 0)
+                    raise subprocess.TimeoutExpired(command, 330, output=stdout, stderr="")
+            if command[:2] == ["docker", "run"] and "chmod" in command:
+                mount = next(a for a in command if a.endswith(":/testdir"))
+                for top, dirs, _ in os.walk(mount.removesuffix(":/testdir")):
+                    for d in dirs:
+                        os.chmod(os.path.join(top, d), 0o777)
             return mock.Mock(stdout=stdout, stderr="", returncode=status)
 
         with mock.patch.object(run_tests.subprocess, "run", side_effect=docker), \
@@ -1554,6 +1564,63 @@ class KeepTestdir(unittest.TestCase):
             self.assertNotIn("testdir_kept", result)
             self.assertEqual(list(Path(tmp).iterdir()), [])
         self.assertIn("rm -rf /testdir/*", " ".join(command))
+
+    def test_a_copy_error_is_recorded_and_changes_nothing_else(self):
+        stdout = "1..6\nok 1\nok 2\nok 3\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            plain, _ = self.run_kept(2, stdout, tmp)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(run_tests.shutil, "copyfile", side_effect=OSError(28, "No space left on device")):
+                result, _ = self.run_kept(2, stdout, tmp)
+            self.assertIn("No space left on device", result["testdir_error"])
+            self.assertNotIn("testdir_kept", result)
+            self.assertEqual(list(Path(tmp).iterdir()), [Path(tmp) / "kept"])
+            self.assertEqual(list((Path(tmp) / "kept").iterdir()), [])
+        changed = {k: v for k, v in result.items() if k != "testdir_error"}
+        self.assertEqual({k: v for k, v in changed.items() if k != "seconds"},
+                         {k: v for k, v in plain.items() if k not in ("seconds", "testdir_kept")})
+
+    def test_a_dir_with_no_regular_file_is_not_marked_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(run_tests, "keep_testdir", return_value=0):
+                result, _ = self.run_kept(2, "1..6\nok 1\n", tmp)
+            self.assertNotIn("testdir_kept", result)
+            self.assertNotIn("testdir_error", result)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_an_outer_timeout_opens_the_dir_in_a_container_and_removes_it(self):
+        runs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            result, command = self.run_kept(None, "1..6\nok 1\n", tmp, outer_timeout=True, runs=runs)
+            self.assertTrue(result["timed_out"])
+            self.assertTrue(result["testdir_kept"])
+            kept = Path(tmp) / "kept" / "access.t" / "nginx-test-abc"
+            self.assertEqual(sorted(p.name for p in kept.iterdir()), ["error.log", "nginx.conf"])
+            self.assertEqual(list(Path(tmp).iterdir()), [Path(tmp) / "kept"])
+        mount = next(a for a in command if a.endswith(":/testdir"))
+        opened = [r for r in runs if r[:2] == ["docker", "run"] and "chmod" in r]
+        self.assertEqual(len(opened), 1)
+        self.assertIn(mount, opened[0])
+        self.assertIn("65534:65534", opened[0])
+        self.assertEqual(opened[0][-4:], ["chmod", "-R", "a+rwX", "/testdir"])
+
+    def test_a_dir_left_behind_is_opened_in_a_container_and_removed(self):
+        runs = []
+        real = shutil.rmtree
+        calls = []
+
+        def stubborn(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) == 1:
+                return None
+            return real(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(run_tests.shutil, "rmtree", side_effect=stubborn):
+                result, _ = self.run_kept(0, "1..2\nok 1\nok 2\n", tmp, runs=runs)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+        self.assertNotIn("testdir_kept", result)
+        self.assertEqual(len([r for r in runs if "chmod" in r]), 1)
 
     def test_without_keep_the_test_dir_stays_in_the_tmpfs(self):
         runs = []
