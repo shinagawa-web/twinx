@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tokio::io::AsyncReadExt;
 
@@ -38,7 +39,7 @@ fn lookup(mut tlvs: &[u8], kind: u8) -> Option<&[u8]> {
     None
 }
 
-static CONNECTIONS: Mutex<BTreeMap<u64, Arc<Proxied>>> = Mutex::new(BTreeMap::new());
+static CONNECTIONS: Mutex<BTreeMap<u64, (Arc<Proxied>, Instant)>> = Mutex::new(BTreeMap::new());
 
 pub struct Kept(u64);
 
@@ -48,13 +49,17 @@ impl Drop for Kept {
     }
 }
 
-pub fn keep(number: u64, proxied: Proxied) -> Kept {
-    CONNECTIONS.lock().unwrap().insert(number, Arc::new(proxied));
+pub fn keep(number: u64, proxied: Proxied, accepted: Instant) -> Kept {
+    CONNECTIONS.lock().unwrap().insert(number, (Arc::new(proxied), accepted));
     Kept(number)
 }
 
 pub fn of(number: u64) -> Option<Arc<Proxied>> {
-    CONNECTIONS.lock().unwrap().get(&number).cloned()
+    CONNECTIONS.lock().unwrap().get(&number).map(|p| p.0.clone())
+}
+
+pub fn accepted(number: u64) -> Option<Instant> {
+    CONNECTIONS.lock().unwrap().get(&number).map(|p| p.1)
 }
 
 pub async fn read(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Proxied, String> {
