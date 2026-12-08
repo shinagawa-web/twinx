@@ -318,6 +318,39 @@ def run_files(harness=HARNESS):
     return files + [f for f in pr_states_files() if f not in files]
 
 
+def extra_run_files(harness=HARNESS):
+    return [name for name in running(states(harness)) if name.startswith("twinx_")]
+
+
+def nginx_summary(out):
+    rows, passing = [], 0
+    for name in sorted(out["files"]):
+        result = out["files"][name]
+        if result.get("skip_all"):
+            rows.append(f"| {name} | 0 / 0 | skipped whole: {result['skip_all']} |")
+            continue
+        found = {int(key.split()[0]): state for key, state in (result.get("tests") or {}).items()}
+        total = result.get("planned") or len(found)
+        numbers = sorted(set(range(1, total + 1)) | set(found))
+        failing = [f"{n} (skip)" if found.get(n) == "skip" else str(n) for n in numbers if found.get(n) != "ok"]
+        ok = sum(1 for n in numbers if found.get(n) == "ok")
+        if total and not failing and result.get("exit") == 0:
+            passing += 1
+            continue
+        if not total:
+            failing.append("no subtest ran")
+        if result.get("exit") is None:
+            failing.append("timed out")
+        if not failing:
+            failing.append(f"exit {result.get('exit')}")
+        rows.append(f"| {name} | {ok} / {total} | {', '.join(failing)} |")
+    lines = [f"## Extra tests on nginx\n\n{passing} of {len(out['files'])} files pass every subtest on nginx."]
+    if rows:
+        lines.append("\nFiles whose subtests nginx does not all pass:\n\n| file | ok / total | not ok |\n|---|---|---|")
+        lines.extend(rows)
+    return "\n".join(lines) + "\n"
+
+
 def extra_rerun(harness=HARNESS):
     names = {p.name for p in extra_files()}
     return [f for f in run_files(harness) if f in names]

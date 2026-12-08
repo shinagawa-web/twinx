@@ -1212,6 +1212,29 @@ class TestStates(unittest.TestCase):
                 f.write("\n")
             self.assertNotEqual(reference(), first)
 
+    def test_extra_run_files_are_the_extra_judged_and_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.write(tmp, 'judged = ["a.t"]\npending = ["b.t"]\n',
+                       [("twinx_a.t", ""), ("pending/twinx_b.t", ""), ("out/twinx_c.t", ""),
+                        ("out/twinx_c.reason", "why\n")])
+            self.assertEqual(run_tests.extra_run_files(tmp), ["twinx_a.t", "twinx_b.t"])
+
+    def test_nginx_summary_lists_the_files_nginx_does_not_all_pass(self):
+        out = {"files": {
+            "twinx_pass.t": {"planned": 2, "skip_all": None, "tests": {"1 a": "ok", "2 b": "ok"}, "exit": 0},
+            "twinx_fail.t": {"planned": 4, "skip_all": None, "exit": 0,
+                             "tests": {"1 a": "ok", "2 b": "not ok", "3 c": "skip"}},
+            "twinx_whole.t": {"planned": 0, "skip_all": "no FCGI", "tests": {}, "exit": 0},
+            "twinx_hung.t": {"planned": None, "skip_all": None, "tests": {}, "exit": None},
+        }}
+        text = run_tests.nginx_summary(out)
+        self.assertIn("1 of 4 files pass every subtest on nginx.", text)
+        self.assertIn("| twinx_fail.t | 1 / 4 | 2, 3 (skip), 4 |", text)
+        self.assertIn("| twinx_whole.t | 0 / 0 | skipped whole: no FCGI |", text)
+        self.assertIn("| twinx_hung.t | 0 / 0 | no subtest ran, timed out |", text)
+        self.assertNotIn("twinx_pass.t", text)
+
     def test_unknown_keys_are_refused(self):
         for toml in ('judged = []\npendng = ["a.t"]\n', 'judged = []\n[outs]\n"a.t" = "why"\n'):
             with self.subTest(toml=toml), tempfile.TemporaryDirectory() as tmp:
