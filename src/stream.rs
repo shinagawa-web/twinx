@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 #[derive(Debug)]
 pub enum Stream {
     Tcp(TcpStream),
-    Server(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    Server(Box<tokio_rustls::server::TlsStream<TcpStream>>, Option<usize>),
     Client(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Pipe(Pipe),
 }
@@ -42,13 +42,13 @@ impl Pipe {
 
 impl Stream {
     pub fn tcp(&self) -> Option<&TcpStream> {
-        match self { Stream::Tcp(s) => Some(s), Stream::Server(s) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Pipe(_) => None }
+        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Pipe(_) => None }
     }
 
     pub fn drained(&mut self) -> bool {
         let state = match self {
             Stream::Tcp(_) | Stream::Pipe(_) => return true,
-            Stream::Server(s) => s.get_mut().1.process_new_packets(),
+            Stream::Server(s, _) => s.get_mut().1.process_new_packets(),
             Stream::Client(s) => s.get_mut().1.process_new_packets(),
         };
         state.is_ok_and(|s| s.plaintext_bytes_to_read() == 0 && !s.peer_has_closed())
@@ -59,6 +59,10 @@ impl Stream {
         !self.drained() || self.tcp().is_some_and(|tcp| matches!(tcp.try_io(tokio::io::Interest::READABLE, || peek(tcp)), Ok(1..)))
     }
 
+    fn most(&self) -> usize {
+        match self { Stream::Server(_, Some(most)) => *most, _ => usize::MAX }
+    }
+
     pub fn close(&self) {
         if let Some(tcp) = self.tcp() { let _ = socket2::SockRef::from(tcp).shutdown(std::net::Shutdown::Both); }
     }
@@ -66,15 +70,15 @@ impl Stream {
 
 macro_rules! each {
     ($self:ident, $s:ident => $e:expr) => {
-        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s) => $e, Stream::Client($s) => $e, Stream::Pipe(Pipe { end: $s, .. }) => $e }
+        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Pipe(Pipe { end: $s, .. }) => $e }
     };
 }
 
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf) };
-        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) => false, Stream::Server(s) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
+        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf) };
+        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }
         match read {
             Poll::Ready(Err(e)) if matches!(this, Stream::Client(_)) && e.kind() == std::io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
@@ -85,15 +89,17 @@ impl AsyncRead for Stream {
 
 impl AsyncWrite for Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let buf = &buf[..buf.len().min(self.most())];
         each!(self, s => Pin::new(s).poll_write(cx, buf))
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<std::io::Result<usize>> {
+        if self.most() < usize::MAX { return self.poll_write(cx, bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b)) }
         each!(self, s => Pin::new(s).poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
-        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s) => s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Pipe(s) => s.end.is_write_vectored() }
+        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Pipe(s) => s.end.is_write_vectored() }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {

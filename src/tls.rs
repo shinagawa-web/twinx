@@ -1120,12 +1120,12 @@ pub async fn accept(tcp: TcpStream, config: &Config, listen: SocketAddr) -> Opti
     let addrs = (tcp.peer_addr().ok()?, tcp.local_addr().ok()?);
     let taken = async { (tokio::time::timeout(HANDSHAKE, handshake(tcp, config, listen, addrs)).await.ok().flatten(), SIGNED.with(std::cell::Cell::get)) };
     let (taken, [server, client]) = SIGNED.scope(std::cell::Cell::new([None; 2]), taken).await;
-    let (stream, tls, mut session) = taken?;
+    let (stream, tls, mut session, most) = taken?;
     (session.sigalg, session.client_sigalg) = (sigalg(server), sigalg(client));
     let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
     session.verify = chain_verified(chain.clone(), tls).await?;
     (session.subject, session.cert) = (chain.first().and_then(|c| subject(c)), chain.first().cloned());
-    Some((Stream::Server(Box::new(stream)), session))
+    Some((Stream::Server(Box::new(stream), most), session))
 }
 
 async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls) -> Option<String> {
@@ -1139,7 +1139,7 @@ async fn chain_verified(chain: Vec<CertificateDer<'static>>, tls: &ServerTls) ->
 }
 
 pub async fn client_verify(stream: &crate::stream::Stream, tls: &ServerTls) -> String {
-    let crate::stream::Stream::Server(s) = stream else { return "NONE".to_string() };
+    let crate::stream::Stream::Server(s, _) = stream else { return "NONE".to_string() };
     let chain = s.get_ref().1.peer_certificates().map(<[_]>::to_vec).unwrap_or_default();
     chain_verified(chain, tls).await.unwrap_or_else(|| "FAILED:certificate status request failed".to_string())
 }
@@ -1160,7 +1160,7 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     let verify = verified(&chain, (&tls.trusted, tls.crls.as_deref(), tls.depth), None);
     let reused = conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
     let session = Session { protocol, cipher, verify, subject: chain.first().and_then(|c| subject(c)), cert: chain.first().cloned(), reused, ..Session::default() };
-    Some((Stream::Server(Box::new(stream)), session))
+    Some((Stream::Server(Box::new(stream), None), session))
 }
 
 fn session_id(conn: &rustls::ServerConnection) -> Vec<u8> {
@@ -1350,12 +1350,12 @@ pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: i
             id = session_id(conn);
             conn.set_resumption_data(&id);
         }).await.ok()?;
-        Some((Stream::Server(Box::new(stream)), chosen, id.iter().map(|b| format!("{b:02x}")).collect()))
+        Some((Stream::Server(Box::new(stream), None), chosen, id.iter().map(|b| format!("{b:02x}")).collect()))
     };
     tokio::time::timeout(timeout, handshake).await.ok().flatten()
 }
 
-async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAddr, addrs: (SocketAddr, SocketAddr)) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, &'a ServerTls, Session)> {
+async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAddr, addrs: (SocketAddr, SocketAddr)) -> Option<(tokio_rustls::server::TlsStream<TcpStream>, &'a ServerTls, Session, Option<usize>)> {
     let (mut acceptor, mut buf) = (rustls::server::Acceptor::default(), Vec::new());
     let mut came = Vec::new();
     let accepted = loop {
@@ -1405,7 +1405,8 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     let mut stream = stream;
     let mut early_data = Vec::new();
     if let Some(mut early) = stream.get_mut().1.early_data() { std::io::Read::read_to_end(&mut early, &mut early_data).ok()?; }
-    Some((stream, tls, Session { protocol, server_name: sent.unwrap_or(name), resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }))
+    let most = server.level.ssl_buffer_size.as_ref().map(|b| b.0).filter(|b| *b < MIN_BUFFER).map(|b| b as usize);
+    Some((stream, tls, Session { protocol, server_name: sent.unwrap_or(name), resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }, most))
 }
 
 #[derive(Debug)]
@@ -2352,7 +2353,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let tls = client((false, true, [true, true]), Some((&c, &dir.join("k.pem"), None)), None).unwrap();
             let mut client = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("localhost")), Duration::from_secs(5), &tls).await.unwrap();
             let (mut server, session) = accepted.await.unwrap();
-            assert!(matches!(server, Stream::Server(_)) && matches!(client, Stream::Client(_)));
+            assert!(matches!(server, Stream::Server(..)) && matches!(client, Stream::Client(_)));
             assert_eq!((session.id.len(), session.cipher.as_str(), session.cert.as_ref()), (64, "TLS_AES_256_GCM_SHA384", Some(&der(CERT))));
             assert!(session.ciphers.starts_with("TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:"), "{}", session.ciphers);
             let session = Session { id: String::new(), cipher: String::new(), ciphers: String::new(), cert: None, ..session };
@@ -2368,6 +2369,29 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert_eq!(client.read(&mut buf).await.unwrap(), 0);
             drop(client);
             assert_eq!(crate::stream::read_into(&mut server, &mut Vec::new(), None).await, 0);
+        });
+    }
+
+    #[test]
+    fn writes_at_most_ssl_buffer_size_bytes_per_record() {
+        use tokio::io::AsyncReadExt;
+        let dir = dir();
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let text = format!("events {{ }} http {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_buffer_size 1; }} }}");
+            let config = Arc::new(crate::conf::build(&crate::config::parse(&text, Path::new("t")).unwrap(), &dir).unwrap());
+            let accepted = tokio::task::spawn_local(async move { accept(l.accept().await.unwrap().0, &config, addr).await.unwrap().0 });
+            let tls = client((false, true, [true, true]), None, None).unwrap();
+            let mut client = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("localhost")), Duration::from_secs(5), &tls).await.unwrap();
+            let mut server = accepted.await.unwrap();
+            assert!(matches!(server, Stream::Server(_, Some(1))));
+            assert!(!tokio::io::AsyncWrite::is_write_vectored(&server));
+            assert_eq!(server.write(b"pong").await.unwrap(), 1);
+            assert_eq!(server.write_vectored(&[std::io::IoSlice::new(b""), std::io::IoSlice::new(b"ong")]).await.unwrap(), 1);
+            assert!(crate::stream::write_all(&mut server, b"ng", None).await);
+            let mut buf = [0u8; 4];
+            client.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"pong");
         });
     }
 

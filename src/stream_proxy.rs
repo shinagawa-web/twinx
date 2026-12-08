@@ -948,7 +948,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
             Some((stream, (chosen, captures), id)) => {
                 *session.ssl_session_id.borrow_mut() = Some(id);
                 if !captures.is_empty() { *session.captures.borrow_mut() = captures }
-                if let crate::stream::Stream::Server(s) = &stream {
+                if let crate::stream::Stream::Server(s, _) = &stream {
                     session.ssl_reused.set(s.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed));
                     *session.ssl_server_name.borrow_mut() = s.get_ref().1.server_name().map(str::to_string);
                     *session.ssl_protocol.borrow_mut() = s.get_ref().1.protocol_version().map(|v| format!("{v:?}").replace('_', "."));
@@ -958,7 +958,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                 let owner = if chosen.tls.is_some() { &chosen } else { &servers[0] };
                 if let Some(tls) = owner.tls.as_ref() {
                     let verify = crate::tls::client_verify(&stream, tls).await;
-                    let cert = match &stream { crate::stream::Stream::Server(s) => s.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.clone().into_owned()), _ => None };
+                    let cert = match &stream { crate::stream::Stream::Server(s, _) => s.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.clone().into_owned()), _ => None };
                     let ssl = crate::tls::Session { verify, subject: cert.as_deref().and_then(crate::tls::subject), cert, ..crate::tls::Session::default() };
                     *session.ssl_client.borrow_mut() = Some(ssl.clone());
                     if crate::http::cert_error(owner.verify, Some(&ssl)).is_err() {

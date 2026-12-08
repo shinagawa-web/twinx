@@ -292,8 +292,8 @@ pub(super) fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
 }
 
 pub(super) fn small_ssl_buffer(l: &Level) -> Result<(), String> {
-    let Some((size, at)) = l.ssl_buffer_size.as_ref().filter(|b| b.0 < crate::tls::MIN_BUFFER) else { return Ok(()) };
-    let what = format!("\"ssl_buffer_size\" below {} bytes ({size}) is not implemented by twinx", crate::tls::MIN_BUFFER);
+    let Some((_, at)) = l.ssl_buffer_size.as_ref().filter(|b| b.0 == 0) else { return Ok(()) };
+    let what = "\"ssl_buffer_size\" 0 is not implemented by twinx".to_string();
     if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
     Ok(())
 }
