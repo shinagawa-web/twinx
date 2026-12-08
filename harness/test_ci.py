@@ -1393,11 +1393,15 @@ class TestStates(unittest.TestCase):
             self.assertEqual(run_tests.states(tmp), {"a.t": "pending", "b.t": "judged"})
             self.write(tmp, 'root = "a.t"\npending = ["a.t"]\n', [])
             self.assertRaises(ValueError, run_tests.states, tmp)
-            self.write(tmp, 'root = ["twinx_a.t"]\n', [])
+            self.write(tmp, 'root = ["twinx_a.t"]\n', [("twinx_a.t", "")])
+            self.assertEqual(run_tests.root_files(tmp), {"twinx_a.t"})
+            self.assertEqual(run_tests.states(tmp), {"twinx_a.t": "judged"})
+            self.write(tmp, 'root = ["a/b.t"]\n', [])
             self.assertRaises(ValueError, run_tests.states, tmp)
-        self.assertEqual(run_tests.root_files(), {"h3_bpf.t", "h3_bpf_upgrade.t"})
+        self.assertEqual(run_tests.root_files(), {"h3_bpf.t", "h3_bpf_upgrade.t", "twinx_h3_bpf_migration.t"})
         self.assertEqual({n: self.states[n] for n in run_tests.root_files()},
-                         {"h3_bpf.t": "pending", "h3_bpf_upgrade.t": "pending"})
+                         {"h3_bpf.t": "pending", "h3_bpf_upgrade.t": "pending",
+                          "twinx_h3_bpf_migration.t": "judged"})
 
     def test_extra_directory_is_the_state(self):
         with tempfile.TemporaryDirectory() as tmp:
