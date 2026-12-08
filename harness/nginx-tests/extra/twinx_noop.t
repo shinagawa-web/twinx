@@ -46,7 +46,6 @@ my @listens = (
 	'listen so_keepalive=', 'so_keepalive=30m::10', 8084,
 	'listen fastopen=', 'fastopen=10', 8086,
 	'listen multipath', 'multipath', 8087,
-	'listen bind', 'bind', 8088,
 );
 
 my @tls = (
