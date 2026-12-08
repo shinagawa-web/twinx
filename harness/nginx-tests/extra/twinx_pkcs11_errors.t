@@ -19,7 +19,7 @@ eval { require IO::Socket::SSL; };
 plan(skip_all => 'IO::Socket::SSL not installed') if $@;
 
 my $t = Test::Nginx->new()
-	->has(qw/stream stream_ssl stream_return stream_map openssl:3/)
+	->has(qw/stream stream_ssl stream_return stream_map http http_ssl rewrite map openssl:3/)
 	->has_daemon('openssl')->has_daemon('softhsm2-util');
 
 $t->write_file_expand('nginx.conf', <<'EOF');
@@ -54,6 +54,34 @@ stream {
         ssl_certificate_key $k;
         ssl_password_file pin.txt;
         return "stream ok";
+    }
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    map $server_port $hk {
+        %%PORT_8081%%  "engine:nosuch:id";
+        %%PORT_8082%%  "store:nosuch:x";
+        %%PORT_8084%%  "store:pkcs11:token=NoSuch;object=nx_key_0;pin-value=1234";
+        %%PORT_8085%%  "store:pkcs11:token=NginxZero;object=nosuch;pin-value=1234";
+        default        "store:pkcs11:token=NginxZero;object=nx_key_0";
+    }
+
+    server {
+        listen       127.0.0.1:8080 ssl;
+        listen       127.0.0.1:8081 ssl;
+        listen       127.0.0.1:8082 ssl;
+        listen       127.0.0.1:8084 ssl;
+        listen       127.0.0.1:8085 ssl;
+        server_name  localhost;
+        ssl_certificate localhost.crt;
+        ssl_certificate_key $hk;
+        ssl_password_file pin.txt;
+
+        location / {
+            return 200 "http ok";
+        }
     }
 }
 
@@ -190,7 +218,7 @@ for (my $i = 0; $i < @static; $i += 4) {
 	push @lines, [checked($t, $conf, $key, $pass), $key, $text];
 }
 
-$t->run()->plan(@lines + 9);
+$t->run()->plan(@lines + 18);
 
 ###############################################################################
 
@@ -200,7 +228,7 @@ for (@lines) {
 	if (ref $text) {
 		like($line, qr/^\Q$head\E$text$/, "refused: $key");
 	} elsif ($text eq $load) {
-		like($line, qr/^\Q$head$load\E(?: \(SSL: .*\))?$/, "refused: $key");
+		like($line, qr/^\Q$head$load\E(?: \(SSL: .*\))?$/, "refused: $line");
 	} else {
 		is($line, $head . $text, "refused: $key");
 	}
@@ -209,6 +237,11 @@ for (@lines) {
 is(tls_line(8090), 'stream ok', 'variable key on a token');
 for my $port (8091, 8092, 8094, 8095) {
 	is(tls_line($port), undef, "variable key fails on $port");
+}
+
+is(http_line(8080), "HTTP/1.1 200 OK\r\n", 'http variable key on a token');
+for my $port (8081, 8082, 8084, 8085) {
+	is(http_line($port), undef, "http variable key fails on $port");
 }
 
 $t->stop();
@@ -225,6 +258,16 @@ for my $port (sort keys %runtime) {
 	my $server = '127.0.0.1:' . port($port);
 	like($log, qr/ \[error\] \d+#\d+: \*\d+ \Qcannot load certificate key "$key": \E$text\Q while SSL handshaking, client: 127.0.0.1, server: $server\E$/m,
 		"variable key error logged: $key");
+}
+my %http = (
+	8081 => 8091, 8082 => 8092, 8084 => 8094, 8085 => 8095,
+);
+for my $port (sort keys %http) {
+	my ($key, $text) = @{$runtime{$http{$port}}};
+	my $server = '127.0.0.1:' . port($port);
+	my ($seen) = $log =~ /^(.*\Q"$key"\E.*\Q$server\E)$/m;
+	like($log, qr/ \[error\] \d+#\d+: \*\d+ \Qcannot load certificate key "$key": \E$text\Q while SSL handshaking, client: 127.0.0.1, server: $server\E$/m,
+		"http variable key error logged: " . ($seen // "none for $key"));
 }
 
 ###############################################################################
@@ -283,6 +326,26 @@ sub tls_line {
 			PeerAddr => '127.0.0.1:' . port($port),
 			SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_NONE(),
 		) or die "$IO::Socket::SSL::SSL_ERROR\n";
+		$line = $s->getline();
+		alarm(0);
+	};
+	alarm(0);
+
+	return $line;
+}
+
+sub http_line {
+	my ($port) = @_;
+	my $line;
+
+	eval {
+		local $SIG{ALRM} = sub { die "timeout\n" };
+		alarm(8);
+		my $s = IO::Socket::SSL->new(
+			PeerAddr => '127.0.0.1:' . port($port),
+			SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_NONE(),
+		) or die "$IO::Socket::SSL::SSL_ERROR\n";
+		$s->print("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n");
 		$line = $s->getline();
 		alarm(0);
 	};

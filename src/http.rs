@@ -416,7 +416,7 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         } else { None };
         let _proxied = proxied;
         let Some(plain) = (if tls { Box::pin(crate::tls::plain(&stream)).await } else { Some(true) }) else { return };
-        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), Vec::new(), None)) };
+        let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr, peer)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), Vec::new(), None)) };
         let Some((stream, early, ssl)) = accepted else { return };
         connection(&config, stream, (addr, local, peer, ssl), fresh, None, early).await
     }
@@ -3969,7 +3969,7 @@ pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severi
     logs.for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
-fn log_connection(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &str, (peer, number): (SocketAddr, u64), listen: SocketAddr) {
+pub(crate) fn log_connection(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &str, (peer, number): (SocketAddr, u64), listen: SocketAddr) {
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
     let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
     if logs.peek().is_none() { return }

@@ -85,7 +85,7 @@ pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
     (
         "differs",
         "ssl_certificate_key",
-        "a token key that cannot be loaded is refused at startup, or for a key with variables fails the handshake with an `[error]` line, with nginx's text. For `engine:pkcs11:` keys nginx adds after `ENGINE_load_private_key() failed` the error queue of libp11, such as `(SSL: error:40000065:pkcs11 engine::object not found error:13000080:engine routines::failed loading private key)`, whose first code is a library number OpenSSL hands out when the engine loads; twinx has no libp11 and stops before it. In http a key with variables that cannot be loaded fails the handshake as in nginx, without the error line (`harness/nginx-tests/extra/twinx_pkcs11_errors.t`).",
+        "a token key that cannot be loaded is refused at startup, or for a key with variables fails the handshake with an `[error]` line, with nginx's text. For `engine:pkcs11:` keys nginx adds after `ENGINE_load_private_key() failed` the error queue of libp11, such as `(SSL: error:40000065:pkcs11 engine::object not found error:13000080:engine routines::failed loading private key)`, whose first code is a library number OpenSSL hands out when the engine loads; twinx has no libp11 and stops before it. (`harness/nginx-tests/extra/twinx_pkcs11_errors.t`).",
     ),
     (
         "differs",
