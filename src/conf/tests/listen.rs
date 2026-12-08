@@ -18,7 +18,7 @@ fn listen_backlog() {
 #[test]
 fn listen_sockopts() {
     let c = build_text("events {} http { server { listen 127.0.0.1:8080 so_keepalive=30s:10s:3 deferred; listen 127.0.0.1:8081 fastopen=16 so_keepalive=off; listen 127.0.0.1:8082 so_keepalive=on; listen 127.0.0.1:8083; } }").unwrap();
-    let opts = |keepalive, deferred, fastopen| SockOpts { keepalive, deferred, fastopen };
+    let opts = |keepalive, deferred, fastopen| SockOpts { keepalive, deferred, fastopen, multipath: false };
     assert_eq!(c.servers[0].sockopts, vec![
         ("127.0.0.1:8080".parse().unwrap(), opts(Some((true, [30, 10, 3])), true, None)),
         ("127.0.0.1:8081".parse().unwrap(), opts(Some((false, [0; 3])), false, Some(16))),
@@ -33,7 +33,7 @@ fn listen_sockopts() {
 #[test]
 fn listen_so_keepalive_twice() {
     let c = build_text("events {} http { server { listen 127.0.0.1:8080 so_keepalive=30s so_keepalive=on; listen 127.0.0.1:8081 so_keepalive=30s:10s:3 so_keepalive=::5; } }").unwrap();
-    let opts = |keepalive| SockOpts { keepalive: Some(keepalive), deferred: false, fastopen: None };
+    let opts = |keepalive| SockOpts { keepalive: Some(keepalive), deferred: false, fastopen: None, multipath: false };
     assert_eq!(c.servers[0].sockopts, vec![
         ("127.0.0.1:8080".parse().unwrap(), opts((true, [30, 0, 0]))),
         ("127.0.0.1:8081".parse().unwrap(), opts((true, [30, 10, 5]))),
