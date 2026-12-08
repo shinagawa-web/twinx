@@ -326,6 +326,16 @@ const MOD_DIRECTIVES: &[Spec] = &[
 #[allow(dead_code)]
 const MOD_NOTES: &[(&str, &str, &str)] = &[
     (
+        "validated",
+        "pcre_jit",
+        "only makes PCRE compile nginx's regular expressions to machine code, so they match faster; the same requests match, and the reference nginx's PCRE2 has JIT, so it gives no warning. twinx's regular expressions are not PCRE. twinx checks the value as nginx does.",
+    ),
+    (
+        "validated",
+        "debug_connection",
+        "only turns on debug logging for the clients it names in an nginx built with `--with-debug`; the reference nginx is built without it, so nginx only warns that the directive is ignored, whatever the value, and logs no debug lines. twinx gives the same warning.",
+    ),
+    (
         "no-op",
         "multi_accept",
         "only decides whether a worker accepts all new connections at once or one at a time; the answers are the same. twinx checks the value as nginx does.",
