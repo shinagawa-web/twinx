@@ -167,11 +167,12 @@ def main():
         "|---|---|---|",
     ]
     out += [f"| `{m}` | {len(modules[m][0])} | {len(modules[m][1])} |" for m in some]
-    out += ["", "## Accepted but not carried out (no-op)", "",
-            "twinx accepts these options and does nothing with them, because what they change is not"
-            " seen by a client. Each has a case in `harness/nginx-tests/extra/twinx_noop.t` showing that"
-            " nginx 1.30.6 and twinx give the same response with it set.", ""]
-    out += [f"- `{option}`: {reason}" for option, reason in marks["no-op"]]
+    if marks["no-op"]:
+        out += ["", "## Accepted but not carried out (no-op)", "",
+                "twinx accepts these options and does nothing with them, because what they change is not"
+                " seen by a client. Each has a case in `harness/nginx-tests/extra/twinx_noop.t` showing that"
+                " nginx 1.30.6 and twinx give the same response with it set.", ""]
+        out += [f"- `{option}`: {reason}" for option, reason in marks["no-op"]]
     out += ["", "## Validated: checked, no effect in twinx", "",
             "twinx reads these directives and checks their values exactly as nginx 1.30.6 does, refusing"
             " what nginx refuses, but they have no effect in twinx, for the reason given: nothing a client"
