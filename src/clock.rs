@@ -80,10 +80,21 @@ pub fn tick_instant() -> Instant {
 
 #[allow(clippy::disallowed_methods)]
 pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Future + 'static, F::Output: 'static {
-    tokio::task::spawn_local(async move {
-        let mut fut = std::pin::pin!(fut);
-        std::future::poll_fn(|cx| { refresh(); fut.as_mut().poll(cx) }).await
-    })
+    tokio::task::spawn_local(Ticking::new(fut))
+}
+
+pub struct Ticking<F>(std::pin::Pin<Box<F>>);
+
+impl<F: Future> Ticking<F> {
+    pub fn new(fut: F) -> Self { Ticking(Box::pin(fut)) }
+}
+
+impl<F: Future> Future for Ticking<F> {
+    type Output = F::Output;
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<F::Output> {
+        refresh();
+        self.0.as_mut().poll(cx)
+    }
 }
 
 pub fn date(give: impl FnOnce(&str)) {
@@ -140,7 +151,7 @@ mod tests {
     #[test]
     fn every_local_task_is_spawned_through_the_wrapper() {
         let raw = concat!("tokio::task::", "spawn_local");
-        let wrapper = format!("    {raw}(async move {{");
+        let wrapper = format!("    {raw}(Ticking::new(fut))");
         let mut found = Vec::new();
         let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(dir) = dirs.pop() {
