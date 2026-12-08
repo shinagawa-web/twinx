@@ -690,7 +690,15 @@ const OTHER_CIPHER_NAMES: &[&str] = &[
     "AES128-CCM8", "AES256-CCM8", "ECDHE-ECDSA-AES128-CCM8", "ECDHE-ECDSA-AES256-CCM8", "DHE-RSA-AES128-CCM8", "DHE-RSA-AES256-CCM8",
 ];
 
+fn tls13_suites() -> impl Iterator<Item = rustls::SupportedCipherSuite> {
+    rustls::crypto::ring::DEFAULT_CIPHER_SUITES.iter().filter(|s| s.tls13().is_some()).copied()
+}
+
 pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
+    tls12_ciphers(list)?.map(|tls12| tls13_suites().chain(tls12).collect())
+}
+
+fn tls12_ciphers(list: &str) -> Result<Result<Vec<rustls::SupportedCipherSuite>, String>, String> {
     let refuse = || format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
     let mut order: Vec<(usize, bool)> = (0..CIPHER_NAMES.len()).map(|i| (i, false)).collect();
     let named = |part: &str| CIPHERS.iter().any(|c| c.1 == part && c.0 >> 8 != 0x13 && !part.ends_with("_SCSV")) || OTHER_CIPHER_NAMES.contains(&part);
@@ -735,17 +743,18 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
     let all = rustls::crypto::ring::DEFAULT_CIPHER_SUITES;
     let suite = |i: usize| all.iter().find(|s| s.suite() == CIPHER_NAMES[i].0).copied();
     let tls12: Vec<_> = order.iter().filter(|e| e.1).filter_map(|e| suite(e.0)).collect();
-    if tls12.is_empty() && known && only_dhe == Some(true) { return Err(DHE_ONLY.to_string()) }
-    if tls12.is_empty() { return Err(if known { refuse() } else { format!("SSL_CTX_set_cipher_list(\"{list}\") failed") }) }
-    Ok(all.iter().filter(|s| s.tls13().is_some()).copied().chain(tls12).collect())
+    if tls12.is_empty() && !known { return Err(format!("SSL_CTX_set_cipher_list(\"{list}\") failed")) }
+    if tls12.is_empty() { return Ok(Err(if only_dhe == Some(true) { DHE_ONLY.to_string() } else { refuse() })) }
+    Ok(Ok(tls12))
 }
 
 pub const DHE_ONLY: &str = "\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx";
 
 pub fn server_ciphers(list: &str, protocols: [bool; 2]) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
-    match ciphers(list) {
-        Err(e) if e == DHE_ONLY && protocols[1] => Ok(rustls::crypto::ring::DEFAULT_CIPHER_SUITES.iter().filter(|s| s.tls13().is_some()).copied().collect()),
-        suites => suites,
+    match tls12_ciphers(list)? {
+        Ok(tls12) => Ok(tls13_suites().chain(tls12).collect()),
+        Err(_) if protocols[1] => Ok(tls13_suites().collect()),
+        Err(e) => Err(e),
     }
 }
 
@@ -2043,10 +2052,16 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert!(server_ciphers(list, [true, true]).unwrap().iter().all(|s| s.tls13().is_some()), "{list}");
         }
         assert_eq!(tls12("DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256").unwrap(), "RSA-AES128-GCM-SHA256");
-        assert_eq!(server_ciphers("DHE:RSA", [true, true]).unwrap_err(), "\"ssl_ciphers\" value \"DHE:RSA\" is not implemented by twinx");
         let refused = |list: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
-        for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL", "AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA", "AES128-SHA:CAMELLIA128-SHA", "ECDHE-RSA-AES128-SHA256+aRSA", "DHE-RSA-AES128-GCM-SHA256:AES128-SHA"] {
+        for list in ["DHE:RSA", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL", "AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA", "AES128-SHA:CAMELLIA128-SHA", "ECDHE-RSA-AES128-SHA256+aRSA", "DHE-RSA-AES128-GCM-SHA256:AES128-SHA", "ARIA128-GCM-SHA256", "ECDHE-ECDSA-AES128-CCM8"] {
             assert_eq!(tls12(list).unwrap_err(), refused(list));
+            assert_eq!(server_ciphers(list, [true, false]).unwrap_err(), refused(list));
+            let tls13 = server_ciphers(list, [true, true]).unwrap();
+            assert!(!tls13.is_empty() && tls13.iter().all(|s| s.tls13().is_some()), "{list}");
+        }
+        for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128"] {
+            assert_eq!(tls12(list).unwrap_err(), refused(list));
+            assert_eq!(server_ciphers(list, [true, true]).unwrap_err(), refused(list));
         }
         assert_eq!(tls12("EECDH+AESGCM:EECDH+CHACHA20:EECDH").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("AES128:AES256").unwrap(), "ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384");
@@ -2056,8 +2071,9 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(tls12("AES128+aRSA:ECDHE-ECDSA-AES256-GCM-SHA384").unwrap(), "RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384");
         assert_eq!(tls12("ECDH:!AES").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("FIPS").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
-        for list in ["RC4", "AEAD", "NOSUCH-CIPHER", "TLS_EMPTY_RENEGOTIATION_INFO_SCSV"] {
+        for list in ["RC4", "AEAD", "NOSUCH-CIPHER", "TLS_EMPTY_RENEGOTIATION_INFO_SCSV", "AES128-GCM-SHA257"] {
             assert_eq!(tls12(list).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
+            assert_eq!(server_ciphers(list, [true, true]).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
         }
         assert_eq!(tls12("1").unwrap_err(), "SSL_CTX_set_cipher_list(\"1\") failed");
         assert_eq!(tls12("@STRENGTH").unwrap_err(), "SSL_CTX_set_cipher_list(\"@STRENGTH\") failed");

@@ -258,6 +258,18 @@ fn ssl_ciphers_of_only_dhe_suites_are_refused_without_tls13() {
 }
 
 #[test]
+fn ssl_ciphers_rustls_lacks_are_refused_without_tls13() {
+    let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
+    let refused = |list: &str, at: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx in t.conf:{at}");
+    for list in ["AES128-SHA:CAMELLIA128-SHA", "DHE-RSA-AES128-GCM-SHA256:AES128-SHA"] {
+        assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nserver {{ {tls}\nssl_ciphers {list}; }} }}")).unwrap_err(), refused(list, "3"));
+        for text in [format!("http {{ ssl_ciphers {list}; server {{ {tls} }} }}"), format!("http {{ ssl_protocols TLSv1.2 TLSv1.3; ssl_ciphers {list}; server {{ {tls} }} }}")] {
+            assert!(build_text(&text).is_ok(), "{text}");
+        }
+    }
+}
+
+#[test]
 fn ssl_session_ticket_keys_with_early_data_are_refused() {
     let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
     let refused = |at: &str| format!("\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx in t.conf:{at}");
