@@ -46,6 +46,8 @@ mod pkcs11;
 #[allow(dead_code)]
 mod nginx_variables;
 mod ocsp;
+#[allow(dead_code)]
+mod openssl_conf;
 mod resolver;
 mod shm;
 mod spool;
