@@ -10,6 +10,15 @@ pub(super) const SSI_DIRECTIVES: &[Spec] = &[
     ("ssi_ignore_recycled_buffers", HSL, 1, 1, false),
 ];
 
+#[allow(dead_code)]
+pub(super) const SSI_NOTES: &[(&str, &str, &str)] = &[
+    (
+        "validated",
+        "ssi_min_file_chunk",
+        "only decides whether nginx sends a part of a file between SSI commands from the file, as with sendfile, or from memory; the bytes are the same, and no answer changes. twinx checks the size as nginx does.",
+    ),
+];
+
 macro_rules! ssi_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub ssi: bool,
     pub ssi_types: Vec<String>,
