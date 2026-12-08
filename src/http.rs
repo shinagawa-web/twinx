@@ -926,6 +926,7 @@ pub(crate) struct Response {
     http09: bool,
     status_line: Option<Box<Box<[u8]>>>,
     pool_missing: Option<String>,
+    logged: Option<u16>,
 }
 
 impl Response {
@@ -2341,8 +2342,15 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let now = crate::clock::seconds();
     let valid = crate::cache::said(&headers, &level.fastcgi_ignore_headers, now).and_then(|(until, updating)| until.or_else(|| crate::cache::validity(&level.fastcgi_cache_valid, status).map(|t| now.saturating_add(t.as_secs() as i64))).map(|u| (u, updating)));
     if let (Some(z), Some((until, updating)), None) = (stored, valid, &cut) {
-        let temp = if z.use_temp { z.temp_open((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice())) } else { Ok(None) };
-        if let Some(msg) = temp.map_or_else(Some, |temp| z.put((key, key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (until, updating, crate::cache::stale_if_error(&headers, &level.fastcgi_ignore_headers)), (Vec::new(), &r.headers), temp)) {
+        let temp = match z.use_temp.then(|| z.temp_open((level.fastcgi_temp_path.as_path(), level.fastcgi_temp_levels.as_slice()))) {
+            Some(Err(msg)) => {
+                log_at(level, r, "crit", &msg, "");
+                return Response { upstream_addr, fastcgi: true, logged: Some(status), ..special(444) };
+            }
+            Some(Ok(t)) => t,
+            None => None,
+        };
+        if let Some(msg) = z.put((key, key), (status, ctype.clone(), kept.clone(), body.clone()), (Some(body.len()), None, headers.clone()), (until, updating, crate::cache::stale_if_error(&headers, &level.fastcgi_ignore_headers)), (Vec::new(), &r.headers), temp) {
             log_at(level, r, "crit", &msg, "");
         }
     }
@@ -2787,7 +2795,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     if written && level.post_action.is_some() { Box::pin(post_action(server, r, level, Some(stream))).await; }
     if !level.access_log.is_empty() {
-        let status = if resp.http09 { 9 } else { resp.status };
+        let status = if resp.http09 { 9 } else { resp.logged.unwrap_or(resp.status) };
         let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
         let sent = Sent { status, bytes, body, complete: written && !cut && !silent, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
@@ -4345,7 +4353,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let temp = match zone.use_temp.then(|| buffering(level, &resp).3).filter(|_| !unsatisfiable).map(|t| zone.temp_open((t.0.as_path(), t.1.as_slice()))) {
             Some(Err(msg)) => {
                 log_at(level, r, "crit", &msg, "");
-                return Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), ..special(444) };
+                return Response { upstream_addr: resp.upstream_addr.take(), upstream_status: resp.upstream_status.take(), upstream_time: resp.upstream_time.take(), upstream_bytes: resp.upstream_bytes.take(), logged: Some(resp.status), ..special(444) };
             }
             Some(Ok(t)) => t,
             None => None,

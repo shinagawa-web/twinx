@@ -16,7 +16,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http uwsgi cache/)->plan(40)
+my $t = Test::Nginx->new()->has(qw/http uwsgi cache/)->plan(42)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -28,6 +28,8 @@ events {
 
 http {
     %%TEST_GLOBALS_HTTP%%
+
+    log_format status '$uri $status';
 
     uwsgi_cache_path %%TESTDIR%%/cache levels=1:2 keys_zone=one:1m;
     uwsgi_cache_path %%TESTDIR%%/cache2 keys_zone=two:1m;
@@ -100,6 +102,12 @@ http {
         location /methods/ {
             uwsgi_pass 127.0.0.1:8081;
             uwsgi_cache_methods POST;
+        }
+
+        location /gone/ {
+            uwsgi_pass 127.0.0.1:8081;
+            uwsgi_temp_path %%TESTDIR%%/gone 1 2;
+            access_log %%TESTDIR%%/gone.log status;
         }
 
         location /minuses/ {
@@ -179,6 +187,20 @@ is(get('/minuses/1'), '200 HIT ' . ($n + 1), 'min_uses third');
 select undef, undef, undef, 2.5;
 
 like(get('/validshort/1'), qr/^200 EXPIRED (?!$s$)\d+$/, 'valid 1s expired');
+
+rmdir $t->testdir() . '/gone';
+is(http_get('/gone/1') // '', '', 'use_temp_path=on, temp path gone, no answer');
+like(logged($t, 'gone.log'), qr{^/gone/1 200$}m, 'use_temp_path=on, temp path gone, upstream status logged');
+
+sub logged {
+	my ($t, $name) = @_;
+	my $d = $t->testdir();
+	for (1 .. 50) {
+		last if -s "$d/$name";
+		select undef, undef, undef, 0.1;
+	}
+	return $t->read_file($name);
+}
 
 sub num {
 	my ($r, $re, $name) = @_;

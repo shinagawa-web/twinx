@@ -15,7 +15,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http fastcgi cache/)->plan(24)
+my $t = Test::Nginx->new()->has(qw/http fastcgi cache/)->plan(26)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -27,6 +27,8 @@ events {
 
 http {
     %%TEST_GLOBALS_HTTP%%
+
+    log_format status '$uri $status';
 
     fastcgi_cache_path %%TESTDIR%%/cache keys_zone=one:1m;
 
@@ -70,6 +72,12 @@ http {
             fastcgi_pass 127.0.0.1:8081;
             fastcgi_cache_valid 200 1s;
             fastcgi_cache_revalidate on;
+        }
+
+        location /gone/ {
+            fastcgi_pass 127.0.0.1:8081;
+            fastcgi_temp_path %%TESTDIR%%/gone 1 2;
+            access_log %%TESTDIR%%/gone.log status;
         }
 
         location /expire/ {
@@ -138,6 +146,20 @@ like(http_get('/revalidate/1'), qr/ 200 .*ETag: "e1"/s, 'revalidated etag');
 $n = get('/expire/1');
 like($n, qr/^EXPIRED \d+$/, 'expired');
 isnt(($n =~ /(\d+)/)[0], $e, 'expired new answer');
+
+rmdir $t->testdir() . '/gone';
+is(http_get('/gone/1') // '', '', 'use_temp_path=on, temp path gone, no answer');
+like(logged($t, 'gone.log'), qr{^/gone/1 200$}m, 'use_temp_path=on, temp path gone, upstream status logged');
+
+sub logged {
+	my ($t, $name) = @_;
+	my $d = $t->testdir();
+	for (1 .. 50) {
+		last if -s "$d/$name";
+		select undef, undef, undef, 0.1;
+	}
+	return $t->read_file($name);
+}
 
 sub get {
 	my ($uri, $method) = @_;
