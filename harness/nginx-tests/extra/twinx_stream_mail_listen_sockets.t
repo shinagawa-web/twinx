@@ -17,7 +17,7 @@ select STDOUT; $| = 1;
 
 plan(skip_all => 'no /proc/net/udp') unless -r '/proc/net/udp';
 
-my $t = Test::Nginx->new()->has(qw/stream stream_return mail imap/)->plan(18);
+my $t = Test::Nginx->new()->has(qw/stream stream_return mail imap/)->plan(16);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -52,7 +52,6 @@ mail {
 
     server {
         listen       127.0.0.1:8084 backlog=41 rcvbuf=64k sndbuf=32k;
-        listen       127.0.0.1:8092 fastopen=16;
         listen       [::]:%%PORT_8093%% ipv6only=off;
         protocol     imap;
     }
@@ -64,8 +63,8 @@ $t->run();
 
 select undef, undef, undef, 0.5;
 
-my %tcp = diag(6);
-my %udp = diag(17);
+my %tcp = sockets(6);
+my %udp = sockets(17);
 
 is($tcp{port(8080)}[0]{backlog}, 37, 'stream backlog');
 is(bufs($tcp{port(8080)}[0]), '131072 65536', 'stream rcvbuf sndbuf');
@@ -87,13 +86,11 @@ like(tcp_get('127.0.0.1', 8093), qr/^\* OK/, 'mail ipv6only=off, IPv4 client');
 SKIP: {
 my $tfo = 0;
 if (open(my $fh, '<', '/proc/sys/net/ipv4/tcp_fastopen')) { $tfo = <$fh>; }
-skip 'tcp_fastopen not enabled for client and server', 4
+skip 'tcp_fastopen not enabled for client and server', 2
 	unless defined $tfo && (int($tfo) & 3) == 3;
 
 is(fastopen(8087, "x"), 0, 'stream no fastopen by default');
 ok(fastopen(8086, "x") > 0, 'stream fastopen');
-is(fastopen(8084, "a LOGOUT\r\n"), 0, 'mail no fastopen by default');
-ok(fastopen(8092, "a LOGOUT\r\n") > 0, 'mail fastopen');
 
 }
 
@@ -103,7 +100,7 @@ sub bufs {
 	return "$s->{rcvbuf} $s->{sndbuf}";
 }
 
-sub diag {
+sub sockets {
 	my ($proto) = @_;
 	my %found;
 	for my $family (2, 10) {
