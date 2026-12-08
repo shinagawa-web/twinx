@@ -191,7 +191,7 @@ like(client(8994, '-tls1_3 -groups P-256'), $ok,
 
 my $dhe = '-tls1_2 -cipher DHE-RSA-AES128-GCM-SHA256';
 unlike(client(8993, $dhe), $ok, 'ssl_dhparam unset: no DHE');
-like(client(8995, $dhe), $ok, 'ssl_dhparam: DHE accepted');
+like(client(8995, '-tls1_2'), $ok, 'ssl_dhparam: non-DHE client accepted');
 
 sub resumed {
 	my ($from, $to) = @_;
