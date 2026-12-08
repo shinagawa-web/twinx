@@ -22,7 +22,7 @@ jobs:
       matrix:
         kind: [build, unit]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -32,7 +32,7 @@ jobs:
 
       - name: Look for main's build
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/deps
           key: ${{ steps.keys.outputs[matrix.kind] }}${{ github.sha }}
@@ -48,7 +48,7 @@ jobs:
 
       - name: Save main's build
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/deps
           key: ${{ steps.keys.outputs[matrix.kind] }}${{ github.sha }}
@@ -59,7 +59,7 @@ jobs:
     env:
       TWINX_REPO: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -69,7 +69,7 @@ jobs:
 
       - name: Look for nginx's results
         id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/judge/out/reference.json
           key: ${{ steps.keys.outputs.reference }}
@@ -87,7 +87,7 @@ jobs:
 
       - name: Save nginx's results
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/judge/out/reference.json
           key: ${{ steps.keys.outputs.reference }}
