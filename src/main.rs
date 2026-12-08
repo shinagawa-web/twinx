@@ -212,6 +212,19 @@ fn master_action(sig: c_int, daemonized: bool, ignored: bool) -> &'static str {
     }
 }
 
+fn worker_action(sig: c_int, daemonized: bool) -> &'static str {
+    match sig {
+        SIGWINCH if daemonized => ", shutting down",
+        SIGQUIT => ", shutting down",
+        SIGTERM | SIGINT => ", exiting",
+        SIGUSR1 => ", reopening logs",
+        SIGHUP | SIGUSR2 | libc::SIGIO => ", ignoring",
+        _ => "",
+    }
+}
+
+static DAEMONIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn signal_line(sig: c_int, from: pid_t, action: &str) -> String {
     let from = if from != 0 { format!(" from {from}") } else { String::new() };
     format!("signal {sig} ({}) received{from}{action}", signal_name(sig))
@@ -284,13 +297,14 @@ fn run(a: &Args) -> Result<(), String> {
     unsafe { for s in [SIGCHLD, SIGUSR2, SIGWINCH] { libc::sigaddset(&mut master, s); } libc::sigprocmask(libc::SIG_BLOCK, &master, std::ptr::null_mut()) };
     let mut parent = unsafe { libc::getppid() };
     let daemonized = inheriting || config.daemon;
+    DAEMONIZED.store(daemonized, std::sync::atomic::Ordering::Relaxed);
     if config.daemon && !inheriting { parent = std::process::id() as pid_t; daemon()? }
     let pid = config.pid.clone();
     std::fs::write(&pid, format!("{}\n", std::process::id())).map_err(|e| format!("open() \"{}\" failed ({e})", pid.display()))?;
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
-        serve(&config, &listeners, &set, 0);
+        serve(&config, &listeners, &set, 0, true);
         remove_unix_sockets(&config, &listeners, &taken, parent);
         let _ = std::fs::remove_file(&pid);
         log(&config.notice_logs, "notice", "exit");
@@ -514,7 +528,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         std::process::exit(2)
     }
     let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
-    serve(config, &listeners, set, n);
+    serve(config, &listeners, set, n, false);
     std::process::exit(0)
 }
 
@@ -540,7 +554,7 @@ fn set_environment(config: &conf::Config) {
     }
 }
 
-fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, worker: usize) {
+fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, worker: usize, single: bool) {
     crate::clock::keep_for(config.timer_resolution);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap_or_else(|e| fail(&e.to_string(), None));
     tokio::task::LocalSet::new().block_on(&runtime, async {
@@ -548,21 +562,21 @@ fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], se
         let signals = signal_fd(set).unwrap_or_else(|e| fail(&format!("signalfd() failed ({e})"), None));
         let mut sig = SIGHUP;
         while sig == SIGHUP || sig == SIGUSR1 {
-            sig = next_signal(&signals).await;
+            sig = heard(config, &signals, single).await;
             if sig == SIGUSR1 { reopen(config, None) }
         }
         if sig == SIGQUIT {
             log(&config.notice_logs, "notice", "gracefully shutting down");
-            quit(config, &signals, http::shut_down(accepting, config.shutdown_timeout)).await
+            quit(config, &signals, single, http::shut_down(accepting, config.shutdown_timeout)).await
         }
     });
     crate::log::flush_all();
 }
 
-async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, shutting: impl Future<Output = ()>) {
+async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, single: bool, shutting: impl Future<Output = ()>) {
     let terminate = async {
         loop {
-            match next_signal(signals).await {
+            match heard(config, signals, single).await {
                 SIGTERM | SIGINT => break,
                 SIGUSR1 => reopen(config, None),
                 _ => {}
@@ -622,13 +636,24 @@ fn signal_fd(set: &sigset_t) -> std::io::Result<tokio::io::unix::AsyncFd<std::os
     unsafe { tokio::io::unix::AsyncFd::register_with_interest(std::os::fd::OwnedFd::from_raw_fd(fd), tokio::io::Interest::READABLE) }.map_err(|e| e.into_parts().1)
 }
 
-async fn next_signal(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> c_int {
+async fn heard(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, single: bool) -> c_int {
+    let (sig, from) = next_signal(signals).await;
+    let daemonized = DAEMONIZED.load(std::sync::atomic::Ordering::Relaxed);
+    if single {
+        log(&config.notice_logs, "notice", &signal_line(sig, from, master_action(sig, daemonized, false)));
+    } else if from != unsafe { libc::getppid() } {
+        log(&config.notice_logs, "notice", &signal_line(sig, from, worker_action(sig, daemonized)));
+    }
+    sig
+}
+
+async fn next_signal(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) -> (c_int, pid_t) {
     use std::os::fd::AsRawFd;
     loop {
-        let Ok(mut ready) = fd.readable().await else { return SIGTERM };
+        let Ok(mut ready) = fd.readable().await else { return (SIGTERM, 0) };
         let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         let n = unsafe { libc::read(fd.as_raw_fd(), (&mut info as *mut libc::signalfd_siginfo).cast(), size_of::<libc::signalfd_siginfo>()) };
-        if n == size_of::<libc::signalfd_siginfo>() as isize { return info.ssi_signo as c_int }
+        if n == size_of::<libc::signalfd_siginfo>() as isize { return (info.ssi_signo as c_int, info.ssi_pid as pid_t) }
         ready.clear_ready();
     }
 }
@@ -890,6 +915,41 @@ mod tests {
     }
 
     #[test]
+    fn formats_worker_signal_lines_as_nginx() {
+        assert_eq!(signal_line(SIGQUIT, 42, worker_action(SIGQUIT, false)), "signal 3 (SIGQUIT) received from 42, shutting down");
+        assert_eq!(signal_line(SIGTERM, 42, worker_action(SIGTERM, false)), "signal 15 (SIGTERM) received from 42, exiting");
+        assert_eq!(signal_line(SIGINT, 0, worker_action(SIGINT, false)), "signal 2 (SIGINT) received, exiting");
+        assert_eq!(signal_line(SIGUSR1, 42, worker_action(SIGUSR1, false)), "signal 10 (SIGUSR1) received from 42, reopening logs");
+        assert_eq!(signal_line(SIGHUP, 42, worker_action(SIGHUP, false)), "signal 1 (SIGHUP) received from 42, ignoring");
+        assert_eq!(signal_line(SIGUSR2, 42, worker_action(SIGUSR2, false)), "signal 12 (SIGUSR2) received from 42, ignoring");
+        assert_eq!(signal_line(libc::SIGIO, 42, worker_action(libc::SIGIO, false)), "signal 29 (SIGIO) received from 42, ignoring");
+        assert_eq!(signal_line(SIGWINCH, 42, worker_action(SIGWINCH, true)), "signal 28 (SIGWINCH) received from 42, shutting down");
+        assert_eq!(signal_line(SIGWINCH, 42, worker_action(SIGWINCH, false)), "signal 28 (SIGWINCH) received from 42");
+        assert_eq!(signal_line(SIGCHLD, 42, worker_action(SIGCHLD, false)), "signal 17 (SIGCHLD) received from 42");
+    }
+
+    #[test]
+    fn logs_signals_heard_by_a_worker_or_a_single_process() {
+        let dir = std::env::temp_dir().join(format!("twinx-heard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = conf::build(&config::parse("error_log a.log notice; events { }", Path::new("t.conf")).unwrap(), &dir).unwrap();
+        let mut set = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigemptyset(&mut set); libc::sigaddset(&mut set, SIGHUP); libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+        stream::block_on(async {
+            let fd = signal_fd(&set).unwrap();
+            unsafe { libc::raise(SIGHUP) };
+            assert_eq!(heard(&config, &fd, false).await, SIGHUP);
+            unsafe { libc::raise(SIGHUP) };
+            assert_eq!(heard(&config, &fd, true).await, SIGHUP);
+        });
+        let pid = std::process::id();
+        let a = std::fs::read_to_string(dir.join("a.log")).unwrap();
+        assert!(a.contains(&format!(" [notice] {pid}#0: signal 1 (SIGHUP) received from {pid}, ignoring\n")), "{a}");
+        assert!(a.contains(&format!(" [notice] {pid}#0: signal 1 (SIGHUP) received from {pid}, reconfiguring\n")), "{a}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn logs_the_ignored_changing_binary_signal_at_crit() {
         let dir = std::env::temp_dir().join(format!("twinx-changebin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -921,10 +981,10 @@ mod tests {
         stream::block_on(async {
             let fd = signal_fd(&set).unwrap();
             unsafe { libc::raise(SIGHUP) };
-            assert_eq!(next_signal(&fd).await, SIGHUP);
+            assert_eq!(next_signal(&fd).await.0, SIGHUP);
             assert!(tokio::time::timeout(std::time::Duration::from_millis(50), next_signal(&fd)).await.is_err());
             unsafe { libc::raise(SIGQUIT) };
-            assert_eq!(next_signal(&fd).await, SIGQUIT);
+            assert_eq!(next_signal(&fd).await.0, SIGQUIT);
         });
     }
 
@@ -938,14 +998,14 @@ mod tests {
             let fd = signal_fd(&set).unwrap();
             let busy = std::future::pending::<()>;
             unsafe { libc::raise(SIGTERM); libc::raise(SIGQUIT) };
-            assert_eq!(next_signal(&fd).await, SIGQUIT);
-            assert!(tokio::time::timeout(limit, quit(&config, &fd, busy())).await.is_ok());
+            assert_eq!(next_signal(&fd).await.0, SIGQUIT);
+            assert!(tokio::time::timeout(limit, quit(&config, &fd, false, busy())).await.is_ok());
             unsafe { libc::raise(SIGQUIT) };
-            assert_eq!(next_signal(&fd).await, SIGQUIT);
+            assert_eq!(next_signal(&fd).await.0, SIGQUIT);
             let later = async { tokio::time::sleep(std::time::Duration::from_millis(50)).await; unsafe { libc::raise(SIGTERM) }; std::future::pending::<()>().await };
-            let quitting = async { tokio::select! { () = quit(&config, &fd, busy()) => {}, () = later => {} } };
+            let quitting = async { tokio::select! { () = quit(&config, &fd, false, busy()) => {}, () = later => {} } };
             assert!(tokio::time::timeout(limit, quitting).await.is_ok());
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), quit(&config, &fd, busy())).await.is_err());
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), quit(&config, &fd, false, busy())).await.is_err());
         });
     }
 }
