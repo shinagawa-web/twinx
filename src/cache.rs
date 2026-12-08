@@ -125,7 +125,7 @@ pub struct Zone {
     limits: (u64, u64),
     manager: Manager,
     loader: Manager,
-    pending: Mutex<Option<Vec<std::path::PathBuf>>>,
+    pending: Mutex<Option<Vec<std::fs::ReadDir>>>,
     pub use_temp: bool,
     entries: Mutex<HashMap<String, Entry>>,
     keys: Keys,
@@ -310,12 +310,12 @@ impl Zone {
         let dir = self.dir.as_ref()?;
         if self.keys.locked(|t| t.head.warm) { return None }
         let mut pending = self.pending.lock().unwrap();
-        let files = pending.get_or_insert_with(|| { let mut files = Vec::new(); walk(dir, &mut files); files.reverse(); files });
+        let dirs = pending.get_or_insert_with(|| std::fs::read_dir(dir).into_iter().collect());
         let (start, mut n) = (Instant::now(), 0);
-        while let Some(file) = files.pop() {
+        while let Some(file) = next_file(dirs) {
             self.add_file(&file);
             n += 1;
-            if !files.is_empty() && (n >= self.loader.files || start.elapsed() >= self.loader.threshold) { return Some(self.loader.sleep) }
+            if n >= self.loader.files || start.elapsed() >= self.loader.threshold { return Some(self.loader.sleep) }
         }
         *pending = None;
         self.keys.locked(|t| t.head.warm = true);
@@ -600,16 +600,18 @@ fn loaded_key(file: &std::path::Path) -> Option<Option<[u8; 16]>> {
     Some(Some(md5))
 }
 
-fn walk(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+fn next_file(dirs: &mut Vec<std::fs::ReadDir>) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
+    while let Some(entries) = dirs.last_mut() {
+        let Some(e) = entries.next() else { dirs.pop(); continue };
+        let Ok(e) = e else { continue };
         let Ok(kind) = e.file_type() else { continue };
         let path = e.path();
         if kind.is_dir() {
-            if !path.as_os_str().as_bytes().ends_with(b"/temp") { walk(&path, files) }
-        } else if kind.is_file() { files.push(path) } else { let _ = std::fs::remove_file(path); }
+            if !path.as_os_str().as_bytes().ends_with(b"/temp") && let Ok(d) = std::fs::read_dir(&path) { dirs.push(d) }
+        } else if kind.is_file() { return Some(path) } else { let _ = std::fs::remove_file(path); }
     }
+    None
 }
 
 #[allow(clippy::unnecessary_cast)]
@@ -987,6 +989,7 @@ mod tests {
         assert!(again.get("a").is_some());
         assert_eq!(again.load(), Some(Duration::from_secs(5)));
         assert_eq!(again.load(), Some(Duration::from_secs(5)));
+        assert_eq!(again.load(), Some(Duration::from_secs(5)));
         assert_eq!(again.load(), None);
         assert!(!dir.join("junk").exists() && !z.file(&dir, "d").with_extension("tmp").exists() && crashed.exists());
         assert_eq!(again.keys.locked(|t| (t.head.count, t.head.warm, t.head.size > 0)), (3, true, true));
@@ -1044,6 +1047,29 @@ mod tests {
         assert!(temp.join("0000000001").exists() && nginx_temp.exists());
         assert!(!dir.join("ab").join("junk").exists());
         assert_eq!(z.keys.locked(|t| t.head.count), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_walks_the_tree_as_it_goes() {
+        let (_z, dir) = zone("pace", 1 << 20, (u64::MAX, 0), Manager::default());
+        let md5 = |d: u8, i: u8| { let mut m = [0u8; 16]; m[14] = d; m[15] = i; m };
+        let path = |sub: &str, m: &[u8; 16]| dir.join(sub).join(m.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        for (d, sub) in [(1, "x"), (2, "y")] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            for i in 0..3 { std::fs::write(path(sub, &md5(d, i)), b"12345678").unwrap() }
+        }
+        let loader = Manager { files: 2, sleep: Duration::from_secs(5), threshold: Duration::from_secs(10) };
+        let paced = Zone::at(dir.clone(), &[], ("pace2", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), loader, false)).unwrap();
+        assert_eq!(paced.load(), Some(Duration::from_secs(5)));
+        assert_eq!(paced.keys.locked(|t| t.head.count), 2);
+        let first = if paced.keys.locked(|t| t.find(&md5(1, 0)).is_some() || t.find(&md5(1, 1)).is_some()) { 1 } else { 2 };
+        let (rest, sub) = if first == 1 { (2, "y") } else { (1, "x") };
+        std::fs::write(path(sub, &md5(rest, 9)), b"12345678").unwrap();
+        let mut runs = 1;
+        while paced.load().is_some() { runs += 1; assert!(runs < 10) }
+        assert_eq!(paced.keys.locked(|t| (t.head.count, t.head.warm)), (7, true));
+        assert!(paced.keys.locked(|t| t.find(&md5(rest, 9)).is_some()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
