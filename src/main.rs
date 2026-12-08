@@ -551,7 +551,17 @@ fn switch_user(config: &conf::Config, u: &conf::User) {
     };
     if unsafe { libc::setgid(u.gid) } == -1 { failed(format!("setgid({})", u.gid)); std::process::exit(2) }
     if unsafe { libc::initgroups(u.name.as_ptr(), u.gid) } == -1 { failed(format!("initgroups({}, {})", u.name.to_string_lossy(), u.gid)) }
+    let keep = config.transparent && u.uid != 0;
+    if keep && unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) } == -1 { failed("prctl(PR_SET_KEEPCAPS, 1)".into()); std::process::exit(2) }
     if unsafe { libc::setuid(u.uid) } == -1 { failed(format!("setuid({})", u.uid)); std::process::exit(2) }
+    let (header, data) = net_raw_only();
+    if keep && unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), data.as_ptr()) } == -1 { failed("capset()".into()); std::process::exit(2) }
+}
+
+fn net_raw_only() -> ([u32; 2], [u32; 3]) {
+    const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
+    const CAP_NET_RAW: u32 = 13;
+    ([LINUX_CAPABILITY_VERSION_1, 0], [1 << CAP_NET_RAW, 1 << CAP_NET_RAW, 0])
 }
 
 fn signal_fd(set: &sigset_t) -> std::io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
@@ -711,6 +721,11 @@ fn report(level: &str, msg: &str, log: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transparent_worker_keeps_only_net_raw() {
+        assert_eq!(net_raw_only(), ([0x1998_0330, 0], [0x2000, 0x2000, 0]));
+    }
 
     #[test]
     fn a_worker_goes_on_once_the_master_closes_the_gate() {
