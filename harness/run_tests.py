@@ -29,6 +29,8 @@ REGISTRY = "ghcr.io/shinagawa-web"
 NGINX_BINARY = "/usr/sbin/nginx"
 TWINX_BINARY = "/usr/local/bin/twinx"
 CHECK_WRAPPER = HARNESS / "check-configs.sh"
+SECONDS_FILE = HARNESS / "seconds.json"
+DEFAULT_SECONDS = 5.0
 CHECK_BINARY = "/usr/local/bin/twinx-check-configs"
 TIMEOUT = 300
 
@@ -475,6 +477,11 @@ def shard_files(files, count, seconds):
         load[part] += seconds[name]
     position = {name: i for i, name in enumerate(files)}
     return [sorted(part, key=position.get) for part in parts]
+
+
+def planned_seconds(files, path=SECONDS_FILE):
+    known = read_seconds(path)
+    return {name: known.get(name, DEFAULT_SECONDS) for name in files}
 
 
 def plan_split(files, count, seconds):

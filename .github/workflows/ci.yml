@@ -10,54 +10,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  main:
-    name: main's commit
-    if: github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    outputs:
-      sha: ${{ steps.main.outputs.sha }}
-      split: ${{ steps.split.outputs.split }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-
-      - name: Read main's commit under the merge
-        id: main
-        env:
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          sha=$(git rev-parse HEAD^1)
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "ci: no commit of main under the merge ($sha)" >&2; exit 1; }
-          [ "$(git rev-parse HEAD^2)" = "$PR_HEAD" ] ||
-            { echo "ci: the merge is not of the pull request's head $PR_HEAD" >&2; exit 1; }
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
-      - name: Restore twinx's seconds from main's merges
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/twinx-seconds.json
-          key: twinx-seconds-${{ steps.main.outputs.sha }}
-          restore-keys: twinx-seconds-
-
-      - name: Split the files once for every shard
-        id: split
-        run: |
-          split=$(python3 -I -c '
-          import json, sys
-          sys.path.insert(0, sys.argv[1])
-          import run_tests
-          print(json.dumps(run_tests.plan_split(run_tests.run_files(), 4, run_tests.read_seconds(sys.argv[2]))))' \
-            "$PWD/harness" "$RUNNER_TEMP/twinx-seconds.json")
-          echo "split=$split" >> "$GITHUB_OUTPUT"
-
   shard:
     name: nginx-tests ${{ matrix.shard }}/4
-    needs: main
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -148,19 +102,16 @@ jobs:
           key: ${{ steps.keys.outputs.build }}${{ steps.base.outputs.sha }}
           restore-keys: ${{ steps.keys.outputs.build }}
 
-      - name: Restore twinx's seconds from main's merges
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/twinx-seconds.json
-          key: twinx-seconds-${{ steps.base.outputs.sha }}
-          restore-keys: twinx-seconds-
-
-      - name: Keep main's seconds for the order and the handed split
-        env:
-          SPLIT: ${{ needs.main.outputs.split }}
+      - name: Split the files by the seconds in the merge's tree
         run: |
-          [ ! -f "$RUNNER_TEMP/twinx-seconds.json" ] || cp "$RUNNER_TEMP/twinx-seconds.json" "$CI_DIR/out/durations.json"
-          printf '%s\n' "$SPLIT" > "$CI_DIR/out/split.json"
+          cp harness/seconds.json "$CI_DIR/out/durations.json"
+          python3 -I -c '
+          import json, sys
+          sys.path.insert(0, sys.argv[1])
+          import run_tests
+          files = run_tests.run_files()
+          print(json.dumps(run_tests.plan_split(files, 4, run_tests.planned_seconds(files))))' \
+            "$PWD/harness" > "$CI_DIR/out/split.json"
 
       - name: Measure the pull request
         id: measure
@@ -189,7 +140,6 @@ jobs:
 
   unit:
     name: unit tests
-    needs: main
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -252,7 +202,7 @@ jobs:
 
   ci:
     name: ci
-    needs: [main, shard, unit]
+    needs: [shard, unit]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -279,10 +229,14 @@ jobs:
           path: ${{ runner.temp }}/parts-download
         continue-on-error: true
 
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
       - name: Require every shard and the unit tests
         id: base
         env:
-          MAIN_SHA: ${{ needs.main.outputs.sha }}
           SHARD_RESULT: ${{ needs.shard.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
         run: |
@@ -299,7 +253,9 @@ jobs:
           d="$RUNNER_TEMP/parts-download/ci-part-unit-$PR_NUMBER"
           [ -d "$d" ] && cp -r "$d" "$PARTS/unit" || problem="${problem:+$problem; }no status from the unit tests"
           bases=$(cat "$PARTS"/*/base 2>/dev/null | sort -u)
-          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || problem="${problem:+$problem; }no commit of main from the main job"
+          MAIN_SHA=$(git rev-parse HEAD^1) || MAIN_SHA=
+          [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || problem="${problem:+$problem; }no commit of main under the merge"
+          [ "$(git rev-parse HEAD^2)" = "$PR_HEAD" ] || problem="${problem:+$problem; }the merge is not of the pull request's head $PR_HEAD"
           if [ -z "$problem" ] && [ "$bases" != "$MAIN_SHA" ]; then
             problem="the jobs judged against commits of main other than $MAIN_SHA; re-run ci"
           fi
@@ -310,11 +266,6 @@ jobs:
           fi
           echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
         shell: bash
-
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
 
       - name: Aggregate the pull request's results
         env:

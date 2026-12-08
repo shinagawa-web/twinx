@@ -987,14 +987,35 @@ class Shards(unittest.TestCase):
         unplanned = [sum(actual[f] for f in part) for part in run_tests.shard_files(self.FILES + ["new.t"], 4, {})]
         self.assertGreater(max(unplanned) - min(unplanned), 30.0)
 
+    def test_planned_seconds_give_untimed_files_a_fixed_estimate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "seconds.json"
+            path.write_text(json.dumps(run_tests.record_seconds({}, {"a.t": 30.0, "gone.t": 9.0})))
+            planned = run_tests.planned_seconds(["a.t", "new.t"], path)
+            self.assertEqual(planned, {"a.t": 30.0, "new.t": run_tests.DEFAULT_SECONDS})
+            self.assertEqual(run_tests.planned_seconds(["a.t"], Path(tmp) / "missing.json"),
+                             {"a.t": run_tests.DEFAULT_SECONDS})
+
+    def test_the_tree_plans_every_file_it_runs(self):
+        files = run_tests.run_files()
+        timed = run_tests.read_seconds(run_tests.SECONDS_FILE)
+        self.assertTrue(timed)
+        plan = run_tests.plan_split(files, 4, run_tests.planned_seconds(files))
+        self.assertEqual(sorted(plan["files"]), sorted(files))
+        self.assertEqual(plan, run_tests.plan_split(list(files), 4, run_tests.planned_seconds(list(files))))
+
     def test_workflows_split_and_order_by_twinx_seconds_not_nginx(self):
         root = Path(run_tests.__file__).resolve().parent.parent / ".github" / "workflows"
         judge_yml = (root / "ci.yml").read_text()
         caches = (root / "ci-caches.yml").read_text()
-        split = judge_yml.split("Split the files once for every shard", 1)[1].split("shard:", 1)[0]
-        self.assertIn("twinx-seconds.json", split)
+        split = judge_yml.split("Split the files by the seconds in the merge's tree", 1)[1].split("- name:", 1)[0]
+        self.assertIn("harness/seconds.json", split)
+        self.assertIn("planned_seconds", split)
         self.assertNotIn("reference.json", split)
-        self.assertEqual(judge_yml.count("restore-keys: twinx-seconds-"), 2)
+        self.assertNotIn("twinx-seconds", judge_yml)
+        self.assertNotIn("needs: main", judge_yml)
+        self.assertNotIn("needs.main", judge_yml)
+        self.assertIn('git rev-parse HEAD^2)" = "$PR_HEAD"', judge_yml.split("\n  ci:\n", 1)[1])
         self.assertIn("restore-keys: twinx-seconds-", caches)
         self.assertIn("key: twinx-seconds-${{ github.sha }}", caches)
 

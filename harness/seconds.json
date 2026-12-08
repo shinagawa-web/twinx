@@ -1,0 +1,1900 @@
+{
+  "files": {
+    "access.t": {
+      "seconds": 1.7
+    },
+    "access_log.t": {
+      "seconds": 1.4
+    },
+    "access_log_variables.t": {
+      "seconds": 1.0
+    },
+    "addition.t": {
+      "seconds": 0.9
+    },
+    "addition_buffered.t": {
+      "seconds": 1.2
+    },
+    "auth_basic.t": {
+      "seconds": 1.2
+    },
+    "auth_delay.t": {
+      "seconds": 2.4
+    },
+    "auth_request.t": {
+      "seconds": 1.2
+    },
+    "auth_request_satisfy.t": {
+      "seconds": 0.6
+    },
+    "auth_request_set.t": {
+      "seconds": 0.7
+    },
+    "autoindex.t": {
+      "seconds": 0.4
+    },
+    "autoindex_format.t": {
+      "seconds": 0.6
+    },
+    "autoindex_win32.t": {
+      "seconds": 0.3
+    },
+    "binary_upgrade.t": {
+      "seconds": 1.1
+    },
+    "body.t": {
+      "seconds": 1.2
+    },
+    "body_chunked.t": {
+      "seconds": 0.5
+    },
+    "charset.t": {
+      "seconds": 0.6
+    },
+    "charset_gzip_static.t": {
+      "seconds": 1.1
+    },
+    "client_body_early_read.t": {
+      "seconds": 0.6
+    },
+    "config_dump.t": {
+      "seconds": 1.1
+    },
+    "dav.t": {
+      "seconds": 1.1
+    },
+    "dav_chunked.t": {
+      "seconds": 0.6
+    },
+    "dav_utf8.t": {
+      "seconds": 0.6
+    },
+    "empty_gif.t": {
+      "seconds": 1.4
+    },
+    "error_log.t": {
+      "seconds": 0.7
+    },
+    "fastcgi.t": {
+      "seconds": 1.2
+    },
+    "fastcgi_body.t": {
+      "seconds": 0.7
+    },
+    "fastcgi_body2.t": {
+      "seconds": 2.6
+    },
+    "fastcgi_buffering.t": {
+      "seconds": 0.7
+    },
+    "fastcgi_cache.t": {
+      "seconds": 1.5
+    },
+    "fastcgi_extra_data.t": {
+      "seconds": 1.4
+    },
+    "fastcgi_header_params.t": {
+      "seconds": 1.2
+    },
+    "fastcgi_keepalive.t": {
+      "seconds": 5.3
+    },
+    "fastcgi_merge_params.t": {
+      "seconds": 0.7
+    },
+    "fastcgi_merge_params2.t": {
+      "seconds": 1.0
+    },
+    "fastcgi_request_buffering.t": {
+      "seconds": 2.1
+    },
+    "fastcgi_request_buffering_chunked.t": {
+      "seconds": 3.0
+    },
+    "fastcgi_split.t": {
+      "seconds": 1.3
+    },
+    "fastcgi_unix.t": {
+      "seconds": 1.5
+    },
+    "fastcgi_variables.t": {
+      "seconds": 0.7
+    },
+    "geo.t": {
+      "seconds": 0.9
+    },
+    "geo_binary.t": {
+      "seconds": 1.7
+    },
+    "geo_include.t": {
+      "seconds": 1.0
+    },
+    "geo_ipv6.t": {
+      "seconds": 0.6
+    },
+    "geo_unix.t": {
+      "seconds": 0.5
+    },
+    "geo_volatile.t": {
+      "seconds": 0.6
+    },
+    "grpc.t": {
+      "seconds": 15.0
+    },
+    "grpc_early_hints.t": {
+      "seconds": 1.2
+    },
+    "grpc_next_upstream.t": {
+      "seconds": 0.7
+    },
+    "grpc_pass.t": {
+      "seconds": 1.4
+    },
+    "grpc_request_buffering.t": {
+      "seconds": 0.8
+    },
+    "grpc_ssl.t": {
+      "seconds": 0.9
+    },
+    "grpc_trailers.t": {
+      "seconds": 0.7
+    },
+    "gunzip.t": {
+      "seconds": 1.2
+    },
+    "gunzip_memcached.t": {
+      "seconds": 1.5
+    },
+    "gunzip_ssi.t": {
+      "seconds": 0.7
+    },
+    "gunzip_static.t": {
+      "seconds": 0.7
+    },
+    "gzip.t": {
+      "seconds": 1.2
+    },
+    "h2.t": {
+      "seconds": 18.0
+    },
+    "h2_absolute_redirect.t": {
+      "seconds": 1.9
+    },
+    "h2_auth_request.t": {
+      "seconds": 0.6
+    },
+    "h2_error_page.t": {
+      "seconds": 1.8
+    },
+    "h2_fastcgi_request_buffering.t": {
+      "seconds": 2.0
+    },
+    "h2_headers.t": {
+      "seconds": 6.1
+    },
+    "h2_host.t": {
+      "seconds": 2.9
+    },
+    "h2_http2.t": {
+      "seconds": 1.4
+    },
+    "h2_keepalive.t": {
+      "seconds": 3.1
+    },
+    "h2_limit_conn.t": {
+      "seconds": 0.9
+    },
+    "h2_limit_req.t": {
+      "seconds": 6.0
+    },
+    "h2_max_headers.t": {
+      "seconds": 1.2
+    },
+    "h2_priority.t": {
+      "seconds": 1.7
+    },
+    "h2_priority_update.t": {
+      "seconds": 0.5
+    },
+    "h2_proxy_cache.t": {
+      "seconds": 2.3
+    },
+    "h2_proxy_max_temp_file_size.t": {
+      "seconds": 1.8
+    },
+    "h2_proxy_protocol.t": {
+      "seconds": 1.2
+    },
+    "h2_proxy_request_buffering.t": {
+      "seconds": 2.3
+    },
+    "h2_proxy_request_buffering_redirect.t": {
+      "seconds": 1.5
+    },
+    "h2_proxy_request_buffering_ssl.t": {
+      "seconds": 2.3
+    },
+    "h2_proxy_ssl.t": {
+      "seconds": 0.8
+    },
+    "h2_request_body.t": {
+      "seconds": 3.9
+    },
+    "h2_request_body_extra.t": {
+      "seconds": 3.9
+    },
+    "h2_request_body_preread.t": {
+      "seconds": 8.4
+    },
+    "h2_server_tokens.t": {
+      "seconds": 1.2
+    },
+    "h2_ssl.t": {
+      "seconds": 1.3
+    },
+    "h2_ssl_proxy_cache.t": {
+      "seconds": 1.8
+    },
+    "h2_ssl_proxy_protocol.t": {
+      "seconds": 0.7
+    },
+    "h2_ssl_variables.t": {
+      "seconds": 1.2
+    },
+    "h2_ssl_verify_client.t": {
+      "seconds": 1.7
+    },
+    "h2_trailers.t": {
+      "seconds": 1.2
+    },
+    "h2_variables.t": {
+      "seconds": 1.4
+    },
+    "h3_absolute_redirect.t": {
+      "seconds": 2.0
+    },
+    "h3_congestion_ack.t": {
+      "seconds": 3.7
+    },
+    "h3_headers.t": {
+      "seconds": 2.3
+    },
+    "h3_keepalive.t": {
+      "seconds": 5.2
+    },
+    "h3_limit_conn.t": {
+      "seconds": 2.4
+    },
+    "h3_limit_req.t": {
+      "seconds": 4.0
+    },
+    "h3_max_headers.t": {
+      "seconds": 0.8
+    },
+    "h3_proxy.t": {
+      "seconds": 1.3
+    },
+    "h3_proxy_max_temp_file_size.t": {
+      "seconds": 7.2
+    },
+    "h3_request_body.t": {
+      "seconds": 2.3
+    },
+    "h3_request_body_extra.t": {
+      "seconds": 1.8
+    },
+    "h3_reusable.t": {
+      "seconds": 0.7
+    },
+    "h3_server_name.t": {
+      "seconds": 0.7
+    },
+    "h3_server_tokens.t": {
+      "seconds": 1.7
+    },
+    "h3_ssl_early_data.t": {
+      "seconds": 1.5
+    },
+    "h3_ssl_reject_handshake.t": {
+      "seconds": 0.8
+    },
+    "h3_ssl_session_reuse.t": {
+      "seconds": 1.1
+    },
+    "h3_ssl_sni.t": {
+      "seconds": 1.9
+    },
+    "h3_trailers.t": {
+      "seconds": 0.5
+    },
+    "headers.t": {
+      "seconds": 0.5
+    },
+    "http_absolute_redirect.t": {
+      "seconds": 0.5
+    },
+    "http_disable_symlinks.t": {
+      "seconds": 1.4
+    },
+    "http_error_page.t": {
+      "seconds": 1.2
+    },
+    "http_expect_100_continue.t": {
+      "seconds": 0.9
+    },
+    "http_header_buffers.t": {
+      "seconds": 1.0
+    },
+    "http_headers_multi.t": {
+      "seconds": 1.2
+    },
+    "http_host.t": {
+      "seconds": 0.9
+    },
+    "http_include.t": {
+      "seconds": 1.2
+    },
+    "http_keepalive.t": {
+      "seconds": 3.7
+    },
+    "http_keepalive_shutdown.t": {
+      "seconds": 1.7
+    },
+    "http_listen.t": {
+      "seconds": 0.7
+    },
+    "http_listen_wildcard.t": {
+      "seconds": 0.7
+    },
+    "http_location.t": {
+      "seconds": 1.5
+    },
+    "http_location_auto.t": {
+      "seconds": 0.6
+    },
+    "http_location_predicate.t": {
+      "seconds": 0.5
+    },
+    "http_location_predicate_extra.t": {
+      "seconds": 0.3
+    },
+    "http_location_win32.t": {
+      "seconds": 0.9
+    },
+    "http_max_headers.t": {
+      "seconds": 1.0
+    },
+    "http_method.t": {
+      "seconds": 0.7
+    },
+    "http_request_port.t": {
+      "seconds": 0.6
+    },
+    "http_resolver.t": {
+      "seconds": 23.3
+    },
+    "http_resolver_aaaa.t": {
+      "seconds": 1.0
+    },
+    "http_resolver_cleanup.t": {
+      "seconds": 1.5
+    },
+    "http_resolver_cname.t": {
+      "seconds": 19.6
+    },
+    "http_resolver_ipv4.t": {
+      "seconds": 0.6
+    },
+    "http_server_name.t": {
+      "seconds": 0.7
+    },
+    "http_try_files.t": {
+      "seconds": 1.2
+    },
+    "http_uri.t": {
+      "seconds": 0.6
+    },
+    "http_variables.t": {
+      "seconds": 1.2
+    },
+    "ignore_invalid_headers.t": {
+      "seconds": 1.3
+    },
+    "index.t": {
+      "seconds": 1.0
+    },
+    "limit_conn.t": {
+      "seconds": 1.5
+    },
+    "limit_conn_complex.t": {
+      "seconds": 1.9
+    },
+    "limit_conn_dry_run.t": {
+      "seconds": 0.6
+    },
+    "limit_rate.t": {
+      "seconds": 6.4
+    },
+    "limit_req.t": {
+      "seconds": 1.7
+    },
+    "limit_req2.t": {
+      "seconds": 1.2
+    },
+    "limit_req_delay.t": {
+      "seconds": 2.6
+    },
+    "limit_req_dry_run.t": {
+      "seconds": 0.7
+    },
+    "mail_capability.t": {
+      "seconds": 1.5
+    },
+    "mail_error_log.t": {
+      "seconds": 1.0
+    },
+    "mail_imap.t": {
+      "seconds": 2.7
+    },
+    "mail_imap_ssl.t": {
+      "seconds": 1.2
+    },
+    "mail_max_errors.t": {
+      "seconds": 0.7
+    },
+    "mail_pop3.t": {
+      "seconds": 2.7
+    },
+    "mail_proxy_protocol.t": {
+      "seconds": 0.6
+    },
+    "mail_proxy_smtp_auth.t": {
+      "seconds": 0.7
+    },
+    "mail_resolver.t": {
+      "seconds": 1.4
+    },
+    "mail_smtp.t": {
+      "seconds": 2.9
+    },
+    "mail_smtp_greeting_delay.t": {
+      "seconds": 0.6
+    },
+    "mail_smtp_xclient.t": {
+      "seconds": 0.7
+    },
+    "mail_ssl.t": {
+      "seconds": 2.3
+    },
+    "mail_ssl_conf_command.t": {
+      "seconds": 0.7
+    },
+    "mail_ssl_session_reuse.t": {
+      "seconds": 1.1
+    },
+    "map.t": {
+      "seconds": 1.3
+    },
+    "map_complex.t": {
+      "seconds": 1.2
+    },
+    "map_volatile.t": {
+      "seconds": 0.9
+    },
+    "memcached.t": {
+      "seconds": 1.8
+    },
+    "memcached_fake.t": {
+      "seconds": 1.4
+    },
+    "memcached_fake_extra.t": {
+      "seconds": 1.4
+    },
+    "memcached_keepalive.t": {
+      "seconds": 2.4
+    },
+    "memcached_keepalive_stale.t": {
+      "seconds": 1.6
+    },
+    "merge_slashes.t": {
+      "seconds": 1.1
+    },
+    "mirror.t": {
+      "seconds": 1.2
+    },
+    "mirror_proxy.t": {
+      "seconds": 1.1
+    },
+    "mp4.t": {
+      "seconds": 2.0
+    },
+    "mp4_ssi.t": {
+      "seconds": 3.4
+    },
+    "mp4_start_key_frame.t": {
+      "seconds": 3.0
+    },
+    "msie_refresh.t": {
+      "seconds": 1.1
+    },
+    "not_modified.t": {
+      "seconds": 0.6
+    },
+    "not_modified_finalize.t": {
+      "seconds": 0.6
+    },
+    "not_modified_proxy.t": {
+      "seconds": 0.4
+    },
+    "post_action.t": {
+      "seconds": 0.6
+    },
+    "proxy.t": {
+      "seconds": 8.7
+    },
+    "proxy_available.t": {
+      "seconds": 3.0
+    },
+    "proxy_bind.t": {
+      "seconds": 0.6
+    },
+    "proxy_bind_transparent.t": {
+      "seconds": 1.2
+    },
+    "proxy_bind_transparent_capability.t": {
+      "seconds": 0.2
+    },
+    "proxy_cache.t": {
+      "seconds": 5.5
+    },
+    "proxy_cache_bypass.t": {
+      "seconds": 0.6
+    },
+    "proxy_cache_chunked.t": {
+      "seconds": 1.7
+    },
+    "proxy_cache_control.t": {
+      "seconds": 0.5
+    },
+    "proxy_cache_convert_head.t": {
+      "seconds": 1.3
+    },
+    "proxy_cache_error.t": {
+      "seconds": 1.3
+    },
+    "proxy_cache_lock.t": {
+      "seconds": 10.5
+    },
+    "proxy_cache_lock_age.t": {
+      "seconds": 1.3
+    },
+    "proxy_cache_lock_ssi.t": {
+      "seconds": 3.6
+    },
+    "proxy_cache_manager.t": {
+      "seconds": 16.6
+    },
+    "proxy_cache_max_range_offset.t": {
+      "seconds": 0.6
+    },
+    "proxy_cache_min_free.t": {
+      "seconds": 0.7
+    },
+    "proxy_cache_path.t": {
+      "seconds": 0.5
+    },
+    "proxy_cache_range.t": {
+      "seconds": 1.8
+    },
+    "proxy_cache_revalidate.t": {
+      "seconds": 7.9
+    },
+    "proxy_cache_use_stale.t": {
+      "seconds": 11.8
+    },
+    "proxy_cache_valid.t": {
+      "seconds": 2.6
+    },
+    "proxy_cache_variables.t": {
+      "seconds": 1.1
+    },
+    "proxy_cache_vary.t": {
+      "seconds": 33.9
+    },
+    "proxy_chunked.t": {
+      "seconds": 1.0
+    },
+    "proxy_chunked_extra.t": {
+      "seconds": 1.9
+    },
+    "proxy_connection_headers.t": {
+      "seconds": 1.5
+    },
+    "proxy_cookie.t": {
+      "seconds": 0.6
+    },
+    "proxy_cookie_flags.t": {
+      "seconds": 1.2
+    },
+    "proxy_duplicate_headers.t": {
+      "seconds": 1.2
+    },
+    "proxy_early_hints.t": {
+      "seconds": 1.1
+    },
+    "proxy_extra_data.t": {
+      "seconds": 1.0
+    },
+    "proxy_force_ranges.t": {
+      "seconds": 0.6
+    },
+    "proxy_h2.t": {
+      "seconds": 9.2
+    },
+    "proxy_h2_body.t": {
+      "seconds": 3.2
+    },
+    "proxy_h2_body_discard.t": {
+      "seconds": 1.1
+    },
+    "proxy_h2_cache.t": {
+      "seconds": 5.6
+    },
+    "proxy_h2_early_hints.t": {
+      "seconds": 0.9
+    },
+    "proxy_h2_headers.t": {
+      "seconds": 1.8
+    },
+    "proxy_h2_method.t": {
+      "seconds": 0.7
+    },
+    "proxy_h2_next_upstream.t": {
+      "seconds": 0.6
+    },
+    "proxy_h2_pass_request.t": {
+      "seconds": 0.7
+    },
+    "proxy_h2_request_buffering.t": {
+      "seconds": 1.4
+    },
+    "proxy_h2_set_body.t": {
+      "seconds": 1.1
+    },
+    "proxy_h2_ssl.t": {
+      "seconds": 1.2
+    },
+    "proxy_h2_trailers.t": {
+      "seconds": 1.2
+    },
+    "proxy_if.t": {
+      "seconds": 1.5
+    },
+    "proxy_implicit.t": {
+      "seconds": 0.6
+    },
+    "proxy_intercept_errors.t": {
+      "seconds": 0.6
+    },
+    "proxy_keepalive.t": {
+      "seconds": 1.8
+    },
+    "proxy_limit_rate.t": {
+      "seconds": 5.8
+    },
+    "proxy_limit_rate2.t": {
+      "seconds": 2.4
+    },
+    "proxy_max_temp_file_size.t": {
+      "seconds": 1.6
+    },
+    "proxy_merge_headers.t": {
+      "seconds": 0.8
+    },
+    "proxy_method.t": {
+      "seconds": 0.9
+    },
+    "proxy_next_upstream.t": {
+      "seconds": 0.5
+    },
+    "proxy_next_upstream_tries.t": {
+      "seconds": 15.9
+    },
+    "proxy_noclose.t": {
+      "seconds": 2.7
+    },
+    "proxy_non_idempotent.t": {
+      "seconds": 0.7
+    },
+    "proxy_pass_request.t": {
+      "seconds": 1.3
+    },
+    "proxy_protocol.t": {
+      "seconds": 0.6
+    },
+    "proxy_protocol2.t": {
+      "seconds": 1.1
+    },
+    "proxy_protocol2_tlv.t": {
+      "seconds": 0.5
+    },
+    "proxy_protocol_ipv6.t": {
+      "seconds": 1.3
+    },
+    "proxy_protocol_unix.t": {
+      "seconds": 1.2
+    },
+    "proxy_redirect.t": {
+      "seconds": 0.7
+    },
+    "proxy_request_buffering.t": {
+      "seconds": 0.6
+    },
+    "proxy_request_buffering_chunked.t": {
+      "seconds": 0.5
+    },
+    "proxy_request_buffering_keepalive.t": {
+      "seconds": 0.5
+    },
+    "proxy_request_buffering_ssl.t": {
+      "seconds": 0.6
+    },
+    "proxy_set_body.t": {
+      "seconds": 0.6
+    },
+    "proxy_ssi_body.t": {
+      "seconds": 1.1
+    },
+    "proxy_ssl.t": {
+      "seconds": 5.7
+    },
+    "proxy_ssl_certificate.t": {
+      "seconds": 1.8
+    },
+    "proxy_ssl_certificate_cache.t": {
+      "seconds": 4.0
+    },
+    "proxy_ssl_certificate_empty.t": {
+      "seconds": 1.4
+    },
+    "proxy_ssl_certificate_vars.t": {
+      "seconds": 1.8
+    },
+    "proxy_ssl_conf_command.t": {
+      "seconds": 0.6
+    },
+    "proxy_ssl_crl.t": {
+      "seconds": 1.9
+    },
+    "proxy_ssl_keepalive.t": {
+      "seconds": 0.8
+    },
+    "proxy_ssl_name.t": {
+      "seconds": 0.7
+    },
+    "proxy_ssl_verify.t": {
+      "seconds": 0.8
+    },
+    "proxy_ssl_verify_ip.t": {
+      "seconds": 0.8
+    },
+    "proxy_store.t": {
+      "seconds": 2.5
+    },
+    "proxy_trailers.t": {
+      "seconds": 1.4
+    },
+    "proxy_unfinished.t": {
+      "seconds": 1.7
+    },
+    "proxy_unix.t": {
+      "seconds": 1.5
+    },
+    "proxy_upgrade.t": {
+      "seconds": 2.6
+    },
+    "proxy_upstream_cookie.t": {
+      "seconds": 1.0
+    },
+    "proxy_variables.t": {
+      "seconds": 1.3
+    },
+    "proxy_websocket.t": {
+      "seconds": 0.8
+    },
+    "proxy_xar.t": {
+      "seconds": 1.0
+    },
+    "quic_ciphers.t": {
+      "seconds": 0.9
+    },
+    "quic_final_size.t": {
+      "seconds": 10.6
+    },
+    "quic_key_update.t": {
+      "seconds": 1.3
+    },
+    "quic_migration.t": {
+      "seconds": 1.0
+    },
+    "quic_retry.t": {
+      "seconds": 0.8
+    },
+    "random_index.t": {
+      "seconds": 0.6
+    },
+    "range.t": {
+      "seconds": 0.6
+    },
+    "range_charset.t": {
+      "seconds": 0.6
+    },
+    "range_clearing.t": {
+      "seconds": 1.0
+    },
+    "range_flv.t": {
+      "seconds": 0.6
+    },
+    "range_if_range.t": {
+      "seconds": 0.5
+    },
+    "range_mp4.t": {
+      "seconds": 1.4
+    },
+    "realip.t": {
+      "seconds": 1.2
+    },
+    "realip_hostname.t": {
+      "seconds": 1.1
+    },
+    "realip_remote_addr.t": {
+      "seconds": 0.6
+    },
+    "realip_remote_port.t": {
+      "seconds": 1.4
+    },
+    "referer.t": {
+      "seconds": 1.2
+    },
+    "request_id.t": {
+      "seconds": 0.8
+    },
+    "rewrite.t": {
+      "seconds": 0.7
+    },
+    "rewrite_if.t": {
+      "seconds": 0.6
+    },
+    "rewrite_set.t": {
+      "seconds": 1.1
+    },
+    "rewrite_unescape.t": {
+      "seconds": 0.6
+    },
+    "scgi.t": {
+      "seconds": 1.2
+    },
+    "scgi_body.t": {
+      "seconds": 1.3
+    },
+    "scgi_cache.t": {
+      "seconds": 0.8
+    },
+    "scgi_extra_data.t": {
+      "seconds": 1.0
+    },
+    "scgi_gzip.t": {
+      "seconds": 1.5
+    },
+    "scgi_merge_params.t": {
+      "seconds": 0.7
+    },
+    "scgi_request_buffering.t": {
+      "seconds": 1.1
+    },
+    "secure_link.t": {
+      "seconds": 1.0
+    },
+    "server_tokens.t": {
+      "seconds": 0.6
+    },
+    "slice.t": {
+      "seconds": 0.5
+    },
+    "split_clients.t": {
+      "seconds": 0.6
+    },
+    "ssi.t": {
+      "seconds": 1.4
+    },
+    "ssi_delayed.t": {
+      "seconds": 1.9
+    },
+    "ssi_if.t": {
+      "seconds": 0.7
+    },
+    "ssi_include_big.t": {
+      "seconds": 0.5
+    },
+    "ssi_waited.t": {
+      "seconds": 0.6
+    },
+    "ssl.t": {
+      "seconds": 2.8
+    },
+    "ssl_cache.t": {
+      "seconds": 1.2
+    },
+    "ssl_cache_reload.t": {
+      "seconds": 2.1
+    },
+    "ssl_certificate.t": {
+      "seconds": 1.1
+    },
+    "ssl_certificate_aux.t": {
+      "seconds": 0.8
+    },
+    "ssl_certificate_cache.t": {
+      "seconds": 3.8
+    },
+    "ssl_certificate_chain.t": {
+      "seconds": 1.8
+    },
+    "ssl_certificate_compression.t": {
+      "seconds": 2.0
+    },
+    "ssl_certificates.t": {
+      "seconds": 0.7
+    },
+    "ssl_client_escaped_cert.t": {
+      "seconds": 1.6
+    },
+    "ssl_conf_command.t": {
+      "seconds": 1.0
+    },
+    "ssl_crl.t": {
+      "seconds": 2.2
+    },
+    "ssl_curve.t": {
+      "seconds": 0.7
+    },
+    "ssl_engine_keys.t": {
+      "seconds": 0.2
+    },
+    "ssl_ktls.t": {
+      "seconds": 0.9
+    },
+    "ssl_ocsp.t": {
+      "seconds": 1.4
+    },
+    "ssl_password_file.t": {
+      "seconds": 1.0
+    },
+    "ssl_proxy_protocol.t": {
+      "seconds": 0.9
+    },
+    "ssl_proxy_upgrade.t": {
+      "seconds": 2.8
+    },
+    "ssl_reject_handshake.t": {
+      "seconds": 1.2
+    },
+    "ssl_session_reuse.t": {
+      "seconds": 2.1
+    },
+    "ssl_session_ticket_key.t": {
+      "seconds": 3.5
+    },
+    "ssl_sigalg.t": {
+      "seconds": 1.6
+    },
+    "ssl_sigalgs.t": {
+      "seconds": 1.3
+    },
+    "ssl_sni.t": {
+      "seconds": 1.7
+    },
+    "ssl_sni_protocols.t": {
+      "seconds": 1.8
+    },
+    "ssl_sni_reneg.t": {
+      "seconds": 1.2
+    },
+    "ssl_sni_sessions.t": {
+      "seconds": 0.9
+    },
+    "ssl_stapling.t": {
+      "seconds": 2.0
+    },
+    "ssl_store_keys.t": {
+      "seconds": 1.8
+    },
+    "ssl_verify_client.t": {
+      "seconds": 1.2
+    },
+    "ssl_verify_client_trusted.t": {
+      "seconds": 0.7
+    },
+    "ssl_verify_depth.t": {
+      "seconds": 1.4
+    },
+    "stream_access.t": {
+      "seconds": 0.8
+    },
+    "stream_access_log.t": {
+      "seconds": 2.3
+    },
+    "stream_access_log_escape.t": {
+      "seconds": 1.2
+    },
+    "stream_access_log_none.t": {
+      "seconds": 0.6
+    },
+    "stream_error_log.t": {
+      "seconds": 1.6
+    },
+    "stream_geo.t": {
+      "seconds": 1.1
+    },
+    "stream_geo_binary.t": {
+      "seconds": 1.9
+    },
+    "stream_geo_include.t": {
+      "seconds": 1.2
+    },
+    "stream_geo_ipv6.t": {
+      "seconds": 0.7
+    },
+    "stream_geo_unix.t": {
+      "seconds": 0.7
+    },
+    "stream_limit_conn.t": {
+      "seconds": 1.5
+    },
+    "stream_limit_conn_complex.t": {
+      "seconds": 0.9
+    },
+    "stream_limit_conn_dry_run.t": {
+      "seconds": 1.3
+    },
+    "stream_limit_rate.t": {
+      "seconds": 11.1
+    },
+    "stream_limit_rate2.t": {
+      "seconds": 11.2
+    },
+    "stream_map.t": {
+      "seconds": 0.6
+    },
+    "stream_pass.t": {
+      "seconds": 0.7
+    },
+    "stream_proxy.t": {
+      "seconds": 3.6
+    },
+    "stream_proxy_bind.t": {
+      "seconds": 0.6
+    },
+    "stream_proxy_complex.t": {
+      "seconds": 0.9
+    },
+    "stream_proxy_half_close.t": {
+      "seconds": 1.3
+    },
+    "stream_proxy_next_upstream.t": {
+      "seconds": 1.4
+    },
+    "stream_proxy_protocol.t": {
+      "seconds": 0.8
+    },
+    "stream_proxy_protocol2_tlv.t": {
+      "seconds": 1.2
+    },
+    "stream_proxy_protocol_ipv6.t": {
+      "seconds": 0.8
+    },
+    "stream_proxy_protocol_ssl.t": {
+      "seconds": 1.0
+    },
+    "stream_proxy_ssl.t": {
+      "seconds": 3.5
+    },
+    "stream_proxy_ssl_alpn.t": {
+      "seconds": 1.1
+    },
+    "stream_proxy_ssl_certificate.t": {
+      "seconds": 1.1
+    },
+    "stream_proxy_ssl_certificate_cache.t": {
+      "seconds": 4.7
+    },
+    "stream_proxy_ssl_certificate_vars.t": {
+      "seconds": 0.7
+    },
+    "stream_proxy_ssl_conf_command.t": {
+      "seconds": 1.2
+    },
+    "stream_proxy_ssl_name.t": {
+      "seconds": 0.7
+    },
+    "stream_proxy_ssl_name_complex.t": {
+      "seconds": 1.1
+    },
+    "stream_proxy_ssl_verify.t": {
+      "seconds": 0.5
+    },
+    "stream_realip.t": {
+      "seconds": 1.3
+    },
+    "stream_realip_hostname.t": {
+      "seconds": 0.6
+    },
+    "stream_resolver.t": {
+      "seconds": 0.6
+    },
+    "stream_server_name.t": {
+      "seconds": 1.8
+    },
+    "stream_set.t": {
+      "seconds": 1.0
+    },
+    "stream_split_clients.t": {
+      "seconds": 1.1
+    },
+    "stream_ssl.t": {
+      "seconds": 1.8
+    },
+    "stream_ssl_alpn.t": {
+      "seconds": 0.9
+    },
+    "stream_ssl_certificate.t": {
+      "seconds": 2.0
+    },
+    "stream_ssl_certificate_cache.t": {
+      "seconds": 4.2
+    },
+    "stream_ssl_conf_command.t": {
+      "seconds": 0.9
+    },
+    "stream_ssl_ocsp.t": {
+      "seconds": 1.4
+    },
+    "stream_ssl_preread.t": {
+      "seconds": 1.1
+    },
+    "stream_ssl_preread_alpn.t": {
+      "seconds": 0.8
+    },
+    "stream_ssl_preread_protocol.t": {
+      "seconds": 0.9
+    },
+    "stream_ssl_realip.t": {
+      "seconds": 0.7
+    },
+    "stream_ssl_reject_handshake.t": {
+      "seconds": 1.5
+    },
+    "stream_ssl_session_reuse.t": {
+      "seconds": 1.8
+    },
+    "stream_ssl_sni_protocols.t": {
+      "seconds": 0.8
+    },
+    "stream_ssl_stapling.t": {
+      "seconds": 2.3
+    },
+    "stream_ssl_variables.t": {
+      "seconds": 1.5
+    },
+    "stream_ssl_verify_client.t": {
+      "seconds": 1.0
+    },
+    "stream_status_variable.t": {
+      "seconds": 0.9
+    },
+    "stream_tcp_nodelay.t": {
+      "seconds": 0.8
+    },
+    "stream_udp_limit_conn.t": {
+      "seconds": 1.8
+    },
+    "stream_udp_limit_rate.t": {
+      "seconds": 4.6
+    },
+    "stream_udp_proxy.t": {
+      "seconds": 1.7
+    },
+    "stream_udp_proxy_requests.t": {
+      "seconds": 2.1
+    },
+    "stream_udp_stream.t": {
+      "seconds": 1.5
+    },
+    "stream_udp_upstream.t": {
+      "seconds": 1.4
+    },
+    "stream_udp_upstream_hash.t": {
+      "seconds": 1.7
+    },
+    "stream_udp_upstream_least_conn.t": {
+      "seconds": 0.9
+    },
+    "stream_udp_wildcard.t": {
+      "seconds": 1.0
+    },
+    "stream_unix.t": {
+      "seconds": 0.7
+    },
+    "stream_upstream.t": {
+      "seconds": 2.9
+    },
+    "stream_upstream_hash.t": {
+      "seconds": 1.3
+    },
+    "stream_upstream_least_conn.t": {
+      "seconds": 1.6
+    },
+    "stream_upstream_least_time.t": {
+      "seconds": 0.9
+    },
+    "stream_upstream_max_conns.t": {
+      "seconds": 1.9
+    },
+    "stream_upstream_random.t": {
+      "seconds": 18.7
+    },
+    "stream_upstream_resolve.t": {
+      "seconds": 9.5
+    },
+    "stream_upstream_resolve_reload.t": {
+      "seconds": 4.3
+    },
+    "stream_upstream_resolver.t": {
+      "seconds": 1.5
+    },
+    "stream_upstream_service.t": {
+      "seconds": 18.5
+    },
+    "stream_upstream_service_reload.t": {
+      "seconds": 4.3
+    },
+    "stream_upstream_zone.t": {
+      "seconds": 1.0
+    },
+    "stream_upstream_zone_ssl.t": {
+      "seconds": 0.4
+    },
+    "stream_variables.t": {
+      "seconds": 0.6
+    },
+    "stub_status.t": {
+      "seconds": 1.0
+    },
+    "sub_filter.t": {
+      "seconds": 0.7
+    },
+    "sub_filter_buffering.t": {
+      "seconds": 0.9
+    },
+    "sub_filter_merge.t": {
+      "seconds": 0.7
+    },
+    "sub_filter_multi.t": {
+      "seconds": 45.0
+    },
+    "sub_filter_multi2.t": {
+      "seconds": 0.7
+    },
+    "sub_filter_slice.t": {
+      "seconds": 1.2
+    },
+    "subrequest_output_buffer_size.t": {
+      "seconds": 0.6
+    },
+    "syslog.t": {
+      "seconds": 3.3
+    },
+    "trailers.t": {
+      "seconds": 1.0
+    },
+    "twinx_access_log_buffer.t": {
+      "seconds": 3.5
+    },
+    "twinx_aio_pool_missing.t": {
+      "seconds": 1.2
+    },
+    "twinx_alias_nested.t": {
+      "seconds": 0.5
+    },
+    "twinx_alias_regex.t": {
+      "seconds": 1.3
+    },
+    "twinx_alias_rewrite.t": {
+      "seconds": 0.9
+    },
+    "twinx_answers_left.t": {
+      "seconds": 1.3
+    },
+    "twinx_body.t": {
+      "seconds": 1.7
+    },
+    "twinx_body_buffer.t": {
+      "seconds": 1.0
+    },
+    "twinx_body_chunked.t": {
+      "seconds": 0.6
+    },
+    "twinx_body_size_units.t": {
+      "seconds": 0.6
+    },
+    "twinx_browser_autoindex_mp4.t": {
+      "seconds": 0.7
+    },
+    "twinx_cache_answers.t": {
+      "seconds": 1.1
+    },
+    "twinx_cache_buffering.t": {
+      "seconds": 2.1
+    },
+    "twinx_cache_control.t": {
+      "seconds": 5.9
+    },
+    "twinx_cache_fields.t": {
+      "seconds": 0.9
+    },
+    "twinx_cache_h2.t": {
+      "seconds": 14.6
+    },
+    "twinx_cache_hit.t": {
+      "seconds": 2.9
+    },
+    "twinx_cache_inactive.t": {
+      "seconds": 12.8
+    },
+    "twinx_cache_key.t": {
+      "seconds": 2.8
+    },
+    "twinx_cache_loader.t": {
+      "seconds": 0.8
+    },
+    "twinx_cache_max_size.t": {
+      "seconds": 12.8
+    },
+    "twinx_cache_methods_conditions.t": {
+      "seconds": 3.0
+    },
+    "twinx_cache_path.t": {
+      "seconds": 2.0
+    },
+    "twinx_cache_shared.t": {
+      "seconds": 2.8
+    },
+    "twinx_cache_stale.t": {
+      "seconds": 13.5
+    },
+    "twinx_cache_updating.t": {
+      "seconds": 16.3
+    },
+    "twinx_cache_vary.t": {
+      "seconds": 3.2
+    },
+    "twinx_cache_workers.t": {
+      "seconds": 6.4
+    },
+    "twinx_chunk_lines.t": {
+      "seconds": 0.5
+    },
+    "twinx_client_timeouts.t": {
+      "seconds": 3.4
+    },
+    "twinx_command_line.t": {
+      "seconds": 1.2
+    },
+    "twinx_conditions.t": {
+      "seconds": 0.6
+    },
+    "twinx_conditions_answers.t": {
+      "seconds": 1.2
+    },
+    "twinx_conf_refused.t": {
+      "seconds": 2.5
+    },
+    "twinx_conf_refused_left.t": {
+      "seconds": 2.1
+    },
+    "twinx_connection_counter.t": {
+      "seconds": 1.2
+    },
+    "twinx_core_answers.t": {
+      "seconds": 4.9
+    },
+    "twinx_core_files.t": {
+      "seconds": 1.5
+    },
+    "twinx_daemon.t": {
+      "seconds": 1.1
+    },
+    "twinx_default_root.t": {
+      "seconds": 0.7
+    },
+    "twinx_directio.t": {
+      "seconds": 0.9
+    },
+    "twinx_directives.t": {
+      "seconds": 13.2
+    },
+    "twinx_events.t": {
+      "seconds": 3.0
+    },
+    "twinx_explain.t": {
+      "seconds": 1.5
+    },
+    "twinx_fastcgi_buffering.t": {
+      "seconds": 13.8
+    },
+    "twinx_fastcgi_cache.t": {
+      "seconds": 3.0
+    },
+    "twinx_fastcgi_cache_stale.t": {
+      "seconds": 17.5
+    },
+    "twinx_fastcgi_conn.t": {
+      "seconds": 2.4
+    },
+    "twinx_fastcgi_connect_timeout.t": {
+      "seconds": 4.5
+    },
+    "twinx_fastcgi_headers.t": {
+      "seconds": 1.3
+    },
+    "twinx_fastcgi_ignore_client_abort.t": {
+      "seconds": 6.2
+    },
+    "twinx_geoip.t": {
+      "seconds": 1.1
+    },
+    "twinx_grpc_options.t": {
+      "seconds": 0.9
+    },
+    "twinx_grpc_ssl.t": {
+      "seconds": 0.7
+    },
+    "twinx_gunzip_static.t": {
+      "seconds": 0.6
+    },
+    "twinx_gzip_no_buffer.t": {
+      "seconds": 4.5
+    },
+    "twinx_gzip_options.t": {
+      "seconds": 0.6
+    },
+    "twinx_gzip_postpone.t": {
+      "seconds": 4.5
+    },
+    "twinx_h2.t": {
+      "seconds": 2.3
+    },
+    "twinx_h2_headers.t": {
+      "seconds": 2.3
+    },
+    "twinx_h2_options.t": {
+      "seconds": 4.3
+    },
+    "twinx_h2_refused_streams.t": {
+      "seconds": 24.1
+    },
+    "twinx_h2_streams.t": {
+      "seconds": 18.9
+    },
+    "twinx_h2_upstream_body.t": {
+      "seconds": 2.7
+    },
+    "twinx_h3_options.t": {
+      "seconds": 0.8
+    },
+    "twinx_header_buffers.t": {
+      "seconds": 1.1
+    },
+    "twinx_header_inherit.t": {
+      "seconds": 1.3
+    },
+    "twinx_include.t": {
+      "seconds": 0.7
+    },
+    "twinx_internal.t": {
+      "seconds": 0.8
+    },
+    "twinx_keepalive_options.t": {
+      "seconds": 4.5
+    },
+    "twinx_limit_req_gone.t": {
+      "seconds": 1.5
+    },
+    "twinx_listen_ipv6only.t": {
+      "seconds": 1.1
+    },
+    "twinx_listen_options.t": {
+      "seconds": 1.3
+    },
+    "twinx_listen_reuseport.t": {
+      "seconds": 0.6
+    },
+    "twinx_location_captures.t": {
+      "seconds": 1.0
+    },
+    "twinx_locations.t": {
+      "seconds": 1.0
+    },
+    "twinx_log_not_found.t": {
+      "seconds": 0.7
+    },
+    "twinx_log_subrequest.t": {
+      "seconds": 0.6
+    },
+    "twinx_mail_options.t": {
+      "seconds": 7.9
+    },
+    "twinx_main_context.t": {
+      "seconds": 0.8
+    },
+    "twinx_memcached_options.t": {
+      "seconds": 10.5
+    },
+    "twinx_noop.t": {
+      "seconds": 1.4
+    },
+    "twinx_postpone_output.t": {
+      "seconds": 8.8
+    },
+    "twinx_proxy_answer.t": {
+      "seconds": 1.5
+    },
+    "twinx_proxy_early_answer.t": {
+      "seconds": 5.4
+    },
+    "twinx_proxy_h2_frames.t": {
+      "seconds": 2.1
+    },
+    "twinx_proxy_h2_request.t": {
+      "seconds": 2.0
+    },
+    "twinx_proxy_pass_request.t": {
+      "seconds": 20.4
+    },
+    "twinx_proxy_send_timeout.t": {
+      "seconds": 6.2
+    },
+    "twinx_proxy_ssl_hash.t": {
+      "seconds": 1.5
+    },
+    "twinx_proxy_ssl_plain_upstream.t": {
+      "seconds": 2.0
+    },
+    "twinx_proxy_status.t": {
+      "seconds": 1.2
+    },
+    "twinx_proxy_targets.t": {
+      "seconds": 1.4
+    },
+    "twinx_proxy_xar.t": {
+      "seconds": 0.9
+    },
+    "twinx_proxy_xar_escape.t": {
+      "seconds": 0.9
+    },
+    "twinx_quit_term.t": {
+      "seconds": 0.9
+    },
+    "twinx_range_values.t": {
+      "seconds": 1.8
+    },
+    "twinx_ranges.t": {
+      "seconds": 1.2
+    },
+    "twinx_ranges_malformed.t": {
+      "seconds": 0.6
+    },
+    "twinx_reopen.t": {
+      "seconds": 1.0
+    },
+    "twinx_request_fields.t": {
+      "seconds": 0.5
+    },
+    "twinx_reset_timedout.t": {
+      "seconds": 9.4
+    },
+    "twinx_return_codes.t": {
+      "seconds": 1.1
+    },
+    "twinx_return_url.t": {
+      "seconds": 0.6
+    },
+    "twinx_rewrite_escape.t": {
+      "seconds": 1.2
+    },
+    "twinx_rewrite_order.t": {
+      "seconds": 1.0
+    },
+    "twinx_rewrite_regex.t": {
+      "seconds": 1.8
+    },
+    "twinx_scgi_buffering.t": {
+      "seconds": 16.0
+    },
+    "twinx_scgi_cache.t": {
+      "seconds": 3.6
+    },
+    "twinx_scgi_cache_stale.t": {
+      "seconds": 17.4
+    },
+    "twinx_scgi_conn.t": {
+      "seconds": 8.1
+    },
+    "twinx_scgi_headers.t": {
+      "seconds": 4.1
+    },
+    "twinx_setups.t": {
+      "seconds": 3.4
+    },
+    "twinx_ssi_options.t": {
+      "seconds": 4.6
+    },
+    "twinx_ssl.t": {
+      "seconds": 1.1
+    },
+    "twinx_ssl_buffer_size.t": {
+      "seconds": 2.0
+    },
+    "twinx_ssl_ciphers.t": {
+      "seconds": 0.8
+    },
+    "twinx_ssl_client.t": {
+      "seconds": 2.6
+    },
+    "twinx_ssl_client_sigalg.t": {
+      "seconds": 2.0
+    },
+    "twinx_ssl_config.t": {
+      "seconds": 1.0
+    },
+    "twinx_ssl_ocsp_workers.t": {
+      "seconds": 1.2
+    },
+    "twinx_ssl_session.t": {
+      "seconds": 1.2
+    },
+    "twinx_ssl_session_shared.t": {
+      "seconds": 0.8
+    },
+    "twinx_ssl_session_workers.t": {
+      "seconds": 1.6
+    },
+    "twinx_ssl_sigalgs.t": {
+      "seconds": 2.0
+    },
+    "twinx_ssl_variables.t": {
+      "seconds": 1.1
+    },
+    "twinx_ssl_verify_client_sessions.t": {
+      "seconds": 1.7
+    },
+    "twinx_stream_options.t": {
+      "seconds": 9.1
+    },
+    "twinx_trap_fastcgi.t": {
+      "seconds": 1.2
+    },
+    "twinx_trap_headers.t": {
+      "seconds": 1.4
+    },
+    "twinx_trap_if.t": {
+      "seconds": 0.3
+    },
+    "twinx_trap_location_order.t": {
+      "seconds": 1.4
+    },
+    "twinx_trap_proxy_slash.t": {
+      "seconds": 0.7
+    },
+    "twinx_tuning.t": {
+      "seconds": 3.4
+    },
+    "twinx_types.t": {
+      "seconds": 1.2
+    },
+    "twinx_uninitialized_variable_warn.t": {
+      "seconds": 0.6
+    },
+    "twinx_upstream_cut_off.t": {
+      "seconds": 10.8
+    },
+    "twinx_upstream_response.t": {
+      "seconds": 0.5
+    },
+    "twinx_uri.t": {
+      "seconds": 0.6
+    },
+    "twinx_user.t": {
+      "seconds": 0.6
+    },
+    "twinx_uwsgi_buffering.t": {
+      "seconds": 17.9
+    },
+    "twinx_uwsgi_cache.t": {
+      "seconds": 3.2
+    },
+    "twinx_uwsgi_cache_stale.t": {
+      "seconds": 17.8
+    },
+    "twinx_uwsgi_conn.t": {
+      "seconds": 7.3
+    },
+    "twinx_uwsgi_headers.t": {
+      "seconds": 4.7
+    },
+    "twinx_uwsgi_store_ssl.t": {
+      "seconds": 2.0
+    },
+    "twinx_variable_names.t": {
+      "seconds": 3.2
+    },
+    "twinx_variable_strings.t": {
+      "seconds": 1.1
+    },
+    "twinx_variables.t": {
+      "seconds": 3.2
+    },
+    "twinx_variables_left.t": {
+      "seconds": 1.7
+    },
+    "twinx_worker_connections.t": {
+      "seconds": 2.6
+    },
+    "twinx_worker_cpu_affinity.t": {
+      "seconds": 0.8
+    },
+    "twinx_worker_processes.t": {
+      "seconds": 0.7
+    },
+    "twinx_worker_restart.t": {
+      "seconds": 1.2
+    },
+    "upstream.t": {
+      "seconds": 6.7
+    },
+    "upstream_hash.t": {
+      "seconds": 1.0
+    },
+    "upstream_hash_memcached.t": {
+      "seconds": 3.2
+    },
+    "upstream_ip_hash.t": {
+      "seconds": 0.6
+    },
+    "upstream_ip_hash_ipv6.t": {
+      "seconds": 1.2
+    },
+    "upstream_keepalive.t": {
+      "seconds": 3.0
+    },
+    "upstream_least_conn.t": {
+      "seconds": 1.2
+    },
+    "upstream_max_conns.t": {
+      "seconds": 1.5
+    },
+    "upstream_max_conns_sticky.t": {
+      "seconds": 0.7
+    },
+    "upstream_random.t": {
+      "seconds": 19.2
+    },
+    "upstream_resolve.t": {
+      "seconds": 10.3
+    },
+    "upstream_resolve_reload.t": {
+      "seconds": 4.4
+    },
+    "upstream_resolver.t": {
+      "seconds": 1.2
+    },
+    "upstream_service.t": {
+      "seconds": 19.8
+    },
+    "upstream_service_reload.t": {
+      "seconds": 4.4
+    },
+    "upstream_sticky.t": {
+      "seconds": 1.7
+    },
+    "upstream_sticky_drain.t": {
+      "seconds": 1.1
+    },
+    "upstream_sticky_learn.t": {
+      "seconds": 7.8
+    },
+    "upstream_sticky_learn_header.t": {
+      "seconds": 4.5
+    },
+    "upstream_sticky_next.t": {
+      "seconds": 1.4
+    },
+    "upstream_sticky_resolve.t": {
+      "seconds": 0.9
+    },
+    "upstream_sticky_route.t": {
+      "seconds": 1.6
+    },
+    "upstream_zone.t": {
+      "seconds": 1.2
+    },
+    "upstream_zone_ssl.t": {
+      "seconds": 0.5
+    },
+    "userid.t": {
+      "seconds": 1.4
+    },
+    "userid_flags.t": {
+      "seconds": 0.6
+    },
+    "uwsgi.t": {
+      "seconds": 1.2
+    },
+    "uwsgi_body.t": {
+      "seconds": 1.2
+    },
+    "uwsgi_ssl.t": {
+      "seconds": 1.2
+    },
+    "uwsgi_ssl_certificate.t": {
+      "seconds": 1.0
+    },
+    "uwsgi_ssl_certificate_vars.t": {
+      "seconds": 0.8
+    },
+    "uwsgi_ssl_verify.t": {
+      "seconds": 1.1
+    },
+    "worker_channel.t": {
+      "seconds": 2.0
+    },
+    "worker_shutdown_timeout.t": {
+      "seconds": 0.9
+    },
+    "worker_shutdown_timeout_h2.t": {
+      "seconds": 0.8
+    },
+    "worker_shutdown_timeout_mail.t": {
+      "seconds": 1.4
+    },
+    "worker_shutdown_timeout_proxy_upgrade.t": {
+      "seconds": 0.7
+    },
+    "worker_shutdown_timeout_stream.t": {
+      "seconds": 0.7
+    },
+    "working_directory.t": {
+      "seconds": 9.1
+    }
+  }
+}
