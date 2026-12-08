@@ -17,7 +17,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl socket_ssl/)
-	->has_daemon('openssl')->plan(9);
+	->has_daemon('openssl')->plan(12);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -64,6 +64,15 @@ http {
 
         ssl_buffer_size 1k;
     }
+
+    server {
+        listen       127.0.0.1:8446 ssl;
+        server_name  localhost;
+
+        ssl_certificate localhost.crt;
+        ssl_certificate_key localhost.key;
+        ssl_buffer_size 256;
+    }
 }
 
 EOF
@@ -90,12 +99,14 @@ $t->run_daemon(\&relay_daemon, port(8081), port(8443), "$d/small.bin");
 $t->run_daemon(\&relay_daemon, port(8082), port(8444), "$d/default.bin");
 $t->run_daemon(\&relay_daemon, port(8083), port(8445), "$d/sni.bin");
 $t->run_daemon(\&relay_daemon, port(8084), port(8445), "$d/nosni.bin");
+$t->run_daemon(\&relay_daemon, port(8085), port(8446), "$d/tiny.bin");
 $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8082));
 $t->waitforsocket('127.0.0.1:' . port(8083));
 $t->waitforsocket('127.0.0.1:' . port(8084));
+$t->waitforsocket('127.0.0.1:' . port(8085));
 
 my $overhead = 64;
 
@@ -126,6 +137,16 @@ my @nosni = records("$d/nosni.bin");
 cmp_ok(max(@nosni), '>', 1024 + $overhead, 'larger records without sni')
 	or diag("records: @nosni");
 
+like(get(8085), qr/200 OK.*x{8192}$/s, 'response 256');
+
+my @handshake = records("$d/tiny.bin", 22);
+cmp_ok(max(@handshake), '>', 256, 'handshake record larger than 256')
+	or diag("records: @handshake");
+
+my @tiny = records("$d/tiny.bin");
+cmp_ok(max(@tiny), '<=', 256 + $overhead, 'data records of at most 256')
+	or diag("records: @tiny");
+
 sub get {
 	my ($port, $name) = @_;
 	my $s = IO::Socket::SSL->new(
@@ -139,7 +160,8 @@ sub get {
 }
 
 sub records {
-	my ($file) = @_;
+	my ($file, $want) = @_;
+	$want //= 23;
 	open my $fh, '<', $file or return ();
 	binmode $fh;
 	local $/;
@@ -149,7 +171,7 @@ sub records {
 	my @lengths;
 	while (length($data) >= 5) {
 		my ($type, $version, $length) = unpack('Cnn', $data);
-		push @lengths, $length if $type == 23;
+		push @lengths, $length if $type == $want;
 		substr($data, 0, 5 + $length) = '';
 	}
 	return @lengths;
