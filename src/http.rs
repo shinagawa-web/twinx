@@ -5364,12 +5364,12 @@ pub(crate) mod tests {
 
     #[test]
     fn listens_with_the_backlog() {
-        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true, [None; 2], false, Default::default()).unwrap();
+        let l = listen("127.0.0.1:0".parse().unwrap(), 511, true, [None; 2], false, Default::default(), &[]).unwrap();
         let addr = l.local_addr().unwrap();
         let _client = TcpStream::connect(addr).unwrap();
         assert_eq!(l.accept().unwrap().1.ip(), addr.ip());
-        assert!(listen(addr, 511, true, [None; 2], false, Default::default()).is_err());
-        let sized = socket2::Socket::from(listen("127.0.0.1:0".parse().unwrap(), 511, true, [Some(16384), Some(32768)], false, Default::default()).unwrap());
+        assert!(listen(addr, 511, true, [None; 2], false, Default::default(), &[]).is_err());
+        let sized = socket2::Socket::from(listen("127.0.0.1:0".parse().unwrap(), 511, true, [Some(16384), Some(32768)], false, Default::default(), &[]).unwrap());
         assert_eq!((sized.recv_buffer_size().unwrap(), sized.send_buffer_size().unwrap()), (32768, 65536));
     }
 
