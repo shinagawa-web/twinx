@@ -76,7 +76,7 @@ mail {
         protocol   imap;
         ssl_verify_client       on;
         ssl_client_certificate  root.crt;
-        ssl_verify_depth        2;
+        ssl_verify_depth        0;
     }
 
     server {
@@ -172,7 +172,7 @@ run_openssl("genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 "
 	. "-out $d/dh.pem");
 run_openssl("rand -out $d/ticket.key 80");
 
-$t->run()->plan(19);
+$t->run()->plan(20);
 
 sub client {
 	my ($port, $opts) = @_;
@@ -211,10 +211,11 @@ my $rev = "-cert $d/rev.crt -key $d/rev.key";
 my $deep = "-cert $d/deep.crt -key $d/deep.key -cert_chain $d/int.crt";
 
 like(client(8999, $good), $ok, 'ssl_verify_depth default: direct client');
-unlike(client(8999, $deep), $ok,
-	'ssl_verify_depth default: client behind an intermediate refused');
-like(client(8989, $deep), $ok,
-	'ssl_verify_depth 2: client behind an intermediate accepted');
+like(client(8999, $deep), $ok,
+	'ssl_verify_depth default: client behind an intermediate accepted');
+unlike(client(8989, $deep), $ok,
+	'ssl_verify_depth 0: client behind an intermediate refused');
+like(client(8989, $good), $ok, 'ssl_verify_depth 0: direct client accepted');
 unlike(client(8999, ''), $ok, 'ssl_verify_client on: no certificate refused');
 
 like(client(8999, $rev), $ok, 'no ssl_crl: revoked client accepted');
