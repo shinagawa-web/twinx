@@ -74,6 +74,7 @@ $t->stop();
 
 for my $opt ('bind', 'backlog=64') {
 	my $log = refused($t->testdir(), $opt);
+	diag(substr($log, 0, 400));
 	like($log, qr/bind\(\) to 0\.0\.0\.0:8081 failed \(98: Address already in use\)/,
 		"$opt beside wildcard: wildcard bind fails");
 	unlike($log, qr/bind\(\) to 127\.0\.0\.1:8081 failed/,
