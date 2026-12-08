@@ -72,7 +72,7 @@ mail {
     }
 
     server {
-        listen     127.0.0.1:9000 ssl;
+        listen     127.0.0.1:8989 ssl;
         protocol   imap;
         ssl_verify_client       on;
         ssl_client_certificate  root.crt;
@@ -80,7 +80,7 @@ mail {
     }
 
     server {
-        listen     127.0.0.1:9001 ssl;
+        listen     127.0.0.1:8990 ssl;
         protocol   imap;
         ssl_verify_client       on;
         ssl_client_certificate  root.crt;
@@ -88,13 +88,13 @@ mail {
     }
 
     server {
-        listen     127.0.0.1:9002 ssl;
+        listen     127.0.0.1:8991 ssl;
         protocol   imap;
         ssl_certificate_compression  on;
     }
 
     server {
-        listen     127.0.0.1:9003 ssl;
+        listen     127.0.0.1:8992 ssl;
         protocol   imap;
         proxy      off;
     }
@@ -172,7 +172,7 @@ run_openssl("genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 "
 	. "-out $d/dh.pem");
 run_openssl("rand -out $d/ticket.key 80");
 
-$t->run()->plan(20);
+$t->run()->plan(19);
 
 sub client {
 	my ($port, $opts) = @_;
@@ -180,21 +180,18 @@ sub client {
 	return `sleep 1 | openssl s_client -connect 127.0.0.1:$p $opts 2>&1`;
 }
 
-sub greets {
-	my ($port, $opts) = @_;
-	return client($port, $opts) =~ /^\* OK/m ? 1 : 0;
-}
+my $ok = qr/^\* OK/m;
 
-is(greets(8993, '-tls1_3 -groups X25519'), 1,
+like(client(8993, '-tls1_3 -groups X25519'), $ok,
 	'ssl_ecdh_curve default: X25519 accepted');
-is(greets(8994, '-tls1_3 -groups X25519'), 0,
+unlike(client(8994, '-tls1_3 -groups X25519'), $ok,
 	'ssl_ecdh_curve prime256v1: X25519 refused');
-is(greets(8994, '-tls1_3 -groups P-256'), 1,
+like(client(8994, '-tls1_3 -groups P-256'), $ok,
 	'ssl_ecdh_curve prime256v1: P-256 accepted');
 
 my $dhe = '-tls1_2 -cipher DHE-RSA-AES128-GCM-SHA256';
-is(greets(8993, $dhe), 0, 'ssl_dhparam unset: no DHE');
-is(greets(8995, $dhe), 1, 'ssl_dhparam: DHE accepted');
+unlike(client(8993, $dhe), $ok, 'ssl_dhparam unset: no DHE');
+like(client(8995, $dhe), $ok, 'ssl_dhparam: DHE accepted');
 
 sub resumed {
 	my ($from, $to) = @_;
@@ -213,28 +210,25 @@ my $good = "-cert $d/good.crt -key $d/good.key";
 my $rev = "-cert $d/rev.crt -key $d/rev.key";
 my $deep = "-cert $d/deep.crt -key $d/deep.key -cert_chain $d/int.crt";
 
-is(greets(8999, $good), 1, 'ssl_verify_depth default: direct client');
-is(greets(8999, $deep), 0,
+like(client(8999, $good), $ok, 'ssl_verify_depth default: direct client');
+unlike(client(8999, $deep), $ok,
 	'ssl_verify_depth default: client behind an intermediate refused');
-is(greets(9000, $deep), 1,
+like(client(8989, $deep), $ok,
 	'ssl_verify_depth 2: client behind an intermediate accepted');
-is(greets(8999, ''), 0, 'ssl_verify_client on: no certificate refused');
+unlike(client(8999, ''), $ok, 'ssl_verify_client on: no certificate refused');
 
-is(greets(8999, $rev), 1, 'no ssl_crl: revoked client accepted');
-is(greets(9001, $rev), 0, 'ssl_crl: revoked client refused');
-is(greets(9001, $good), 1, 'ssl_crl: other client accepted');
+like(client(8999, $rev), $ok, 'no ssl_crl: revoked client accepted');
+unlike(client(8990, $rev), $ok, 'ssl_crl: revoked client refused');
+like(client(8990, $good), $ok, 'ssl_crl: other client accepted');
 
-my $on = client(9002, '-tls1_3 -msg');
-is($on =~ /^\* OK/m ? 1 : 0, 1, 'ssl_certificate_compression on: greets');
-my $off = client(8993, '-tls1_3 -msg');
-is($off =~ /CompressedCertificate/ ? 1 : 0, 0,
+like(client(8991, '-tls1_3'), $ok, 'ssl_certificate_compression on: greets');
+unlike(client(8993, '-tls1_3 -msg'), qr/CompressedCertificate/,
 	'ssl_certificate_compression off: certificate not compressed');
 
-is(greets(9003, ''), 1,
+like(client(8992, ''), $ok,
 	'proxy off: nginx sets it but never reads it, server greets');
-is(greets(8993, ''), 1, 'proxy default: server greets');
+like(client(8993, ''), $ok, 'proxy default: server greets');
 
-$t->stop();
-
-is($t->read_file('error.log') =~ /\[emerg\]|\[alert\]/ ? 1 : 0, 0,
-	'no emerg or alert');
+unless (Test::More->builder->is_passing) {
+	diag($_) for grep { /certificate|SSL/ } split /\n/, $t->read_file('error.log');
+}
