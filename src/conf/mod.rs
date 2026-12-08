@@ -352,11 +352,6 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
     ),
     (
         "no-op",
-        "listen ... multipath",
-        "only opens the socket as Multipath TCP; a plain TCP socket gives the same answers.",
-    ),
-    (
-        "no-op",
         "listen ... bind",
         "only gives an address a socket of its own beside a wildcard listen on the port; twinx always does, and the server chosen is the same.",
     ),
@@ -622,6 +617,7 @@ pub struct SockOpts {
     pub keepalive: Option<(bool, [u32; 3])>,
     pub deferred: bool,
     pub fastopen: Option<i32>,
+    pub multipath: bool,
 }
 
 const LISTEN_WORDS: &[&str] = &["default_server", "default", "ssl", "http2", "quic", "proxy_protocol", "deferred", "bind", "reuseport", "multipath"];
@@ -2151,6 +2147,7 @@ impl Builder<'_> {
                             "fastopen" => value.parse::<i64>().ok().filter(|_| atoi(value)).map(|n| opts.fastopen = Some(n as i32)).is_some(),
                             "so_keepalive" => so_keepalive(value, opts.keepalive).map(|k| opts.keepalive = Some(k)).is_some(),
                             "deferred" => { opts.deferred = true; true }
+                            "multipath" => { opts.multipath = true; true }
                             _ => true,
                         };
                         if ok { continue }

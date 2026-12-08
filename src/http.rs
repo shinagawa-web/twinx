@@ -70,7 +70,7 @@ pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::R
 
 fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Option<usize>; 2], reuseport: bool, opts: crate::conf::SockOpts, alerts: &[Arc<crate::log::Log>]) -> std::io::Result<TcpListener> {
     if let Some(path) = crate::unix::path(&addr) { return crate::unix::bind(&path, backlog) }
-    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, None)?;
+    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::STREAM, opts.multipath.then_some(socket2::Protocol::from(libc::IPPROTO_MPTCP)))?;
     socket.set_reuse_address(true)?;
     if reuseport { socket.set_reuse_port(true)?; }
     if let Some(n) = rcvbuf { socket.set_recv_buffer_size(n)?; }
