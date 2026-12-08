@@ -293,6 +293,10 @@ fn run(a: &Args) -> Result<(), String> {
             c.lock_file = config.lock_file.clone();
             Arc::new(c)
         }).and_then(|c| Ok((c.clone(), http::bind(&c, &listeners)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
+        if let Err((level, msg)) = bpf::build(&new, &h3::sockets()) {
+            log(if level == "emerg" { &new.emerg_logs } else { &new.alert_logs }, level, &msg);
+            log(&new.emerg_logs, "emerg", bpf::RELOAD_FAILED);
+        }
         let replaced = std::mem::replace(&mut workers, spawn(&new, &open, &set)?);
         (config, listeners) = (new, open);
         (managing, loading) = (manager_start(&config), loader_start(&config));

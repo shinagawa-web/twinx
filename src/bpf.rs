@@ -197,16 +197,27 @@ pub(crate) fn socket_cookie(sock: RawFd) -> std::io::Result<u64> {
     Ok(cookie)
 }
 
-pub(crate) fn plan(config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)]) -> Vec<(SocketAddr, Vec<RawFd>)> {
-    let mut groups: Vec<(SocketAddr, Vec<RawFd>)> = Vec::new();
-    if !config.quic_bpf { return groups }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Source {
+    Old,
+    New,
+}
+
+pub(crate) fn plan(config: &crate::conf::Config, old: &[SocketAddr], sockets: &[(RawFd, SocketAddr)]) -> Vec<(SocketAddr, Source, Vec<RawFd>)> {
+    let mut groups: Vec<(SocketAddr, Source, Vec<RawFd>)> = Vec::new();
     for &(fd, addr) in sockets.iter().filter(|s| config.servers.iter().any(|v| v.reuseport.contains(&(s.1, true)))) {
         match groups.iter_mut().find(|g| g.0 == addr) {
-            Some(g) => g.1.push(fd),
-            None => groups.push((addr, vec![fd])),
+            Some(g) => g.2.push(fd),
+            None if old.contains(&addr) => groups.push((addr, Source::Old, vec![fd])),
+            None if config.quic_bpf => groups.push((addr, Source::New, vec![fd])),
+            None => {}
         }
     }
     groups
+}
+
+pub(crate) fn grouped() -> Vec<SocketAddr> {
+    GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|g| g.0).collect()
 }
 
 pub(crate) fn map_size(config: &crate::conf::Config) -> u32 {
@@ -225,18 +236,36 @@ fn group(sock: RawFd, size: u32) -> Result<OwnedFd, (&'static str, String)> {
     Ok(map)
 }
 
-pub(crate) fn build(config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)]) -> Result<(), (&'static str, String)> {
-    let mut groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (addr, fds) in plan(config, sockets) {
-        let map = group(fds[0], map_size(config))?;
+fn reuse(map: &OwnedFd) -> Result<OwnedFd, (&'static str, String)> {
+    let fd = unsafe { libc::dup(map.as_raw_fd()) };
+    if fd == -1 { return Err(("emerg", failed("quic bpf failed to duplicate bpf map descriptor", &std::io::Error::last_os_error()))) }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn update(old: &[(SocketAddr, OwnedFd)], config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)], groups: &mut Vec<(SocketAddr, OwnedFd)>) -> Result<(), (&'static str, String)> {
+    let addrs: Vec<SocketAddr> = old.iter().map(|g| g.0).collect();
+    for (addr, source, fds) in plan(config, &addrs, sockets) {
+        let map = match old.iter().find(|g| g.0 == addr).filter(|_| source == Source::Old) {
+            Some(g) => reuse(&g.1)?,
+            None => group(fds[0], map_size(config))?,
+        };
+        groups.push((addr, map));
+        let map = &groups[groups.len() - 1].1;
         for fd in fds {
             let key = cookie(fd).map_err(|e| ("emerg", e))?;
-            map_update(&map, key, fd).map_err(|e| ("emerg", e))?;
+            map_update(map, key, fd).map_err(|e| ("emerg", e))?;
         }
-        groups.push((addr, map));
     }
     Ok(())
 }
+
+pub(crate) fn build(config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)]) -> Result<(), (&'static str, String)> {
+    let mut groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let old = std::mem::take(&mut *groups);
+    update(&old, config, sockets, &mut groups)
+}
+
+pub(crate) const RELOAD_FAILED: &str = "ngx_quic_bpf_module failed to initialize properly, ignored.please check limits and note that nginx state now can be inconsistent and restart may be required";
 
 #[cfg(test)]
 mod tests {
@@ -255,13 +284,13 @@ mod tests {
         let sockets = [(3, a), (4, a), (5, b), (6, a)];
         let on = config(&format!("worker_processes 3; quic_bpf on; {http}"));
         assert!(on.quic_bpf);
-        assert_eq!(plan(&on, &sockets), [(a, vec![3, 4, 6])]);
+        assert_eq!(plan(&on, &[], &sockets), [(a, Source::New, vec![3, 4, 6])]);
         assert_eq!(map_size(&on), 12);
         assert_eq!(map_size(&config(&format!("quic_bpf on; {http}"))), 4);
         let off = config(&format!("worker_processes 3; quic_bpf off; {http}"));
         assert!(!off.quic_bpf);
-        assert!(plan(&off, &sockets).is_empty());
-        assert!(plan(&config(&format!("worker_processes 3; {http}")), &sockets).is_empty());
+        assert!(plan(&off, &[], &sockets).is_empty());
+        assert!(plan(&config(&format!("worker_processes 3; {http}")), &[], &sockets).is_empty());
         assert!(build(&off, &sockets).is_ok());
     }
 
@@ -273,6 +302,45 @@ mod tests {
         let on = config(&format!("quic_bpf on; events {{ }} http {{ server {{ listen {addr} quic reuseport; }} }}"));
         assert_eq!(build(&on, &[(sock.as_raw_fd(), addr)]), Err(("alert", "failed to create BPF map (1: Operation not permitted)".to_string())));
         assert!(GROUPS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reload_reuses_the_old_group_of_an_address_even_with_quic_bpf_off() {
+        let a: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:8444".parse().unwrap();
+        let gone: SocketAddr = "127.0.0.1:8446".parse().unwrap();
+        let http = format!("events {{ }} http {{ server {{ listen {a} quic reuseport; listen {b} quic reuseport; }} }}");
+        let sockets = [(7, a), (8, a), (9, b), (10, b)];
+        let on = config(&format!("worker_processes 2; quic_bpf on; {http}"));
+        let off = config(&format!("worker_processes 2; quic_bpf off; {http}"));
+        let unset = config(&format!("worker_processes 2; {http}"));
+        assert_eq!(plan(&on, &[a, gone], &sockets), [(a, Source::Old, vec![7, 8]), (b, Source::New, vec![9, 10])]);
+        assert_eq!(plan(&off, &[a, gone], &sockets), [(a, Source::Old, vec![7, 8])]);
+        assert_eq!(plan(&unset, &[b], &sockets), [(b, Source::Old, vec![9, 10])]);
+        assert!(plan(&off, &[gone], &sockets).is_empty());
+    }
+
+    #[test]
+    fn reload_adds_the_new_sockets_to_a_duplicate_of_the_old_map() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        let off = config(&format!("quic_bpf off; events {{ }} http {{ server {{ listen {addr} quic reuseport; }} }}"));
+        let fake = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let fake_fd = fake.as_raw_fd();
+        let old = vec![(addr, fake)];
+        let mut groups = Vec::new();
+        let key = cookie(sock.as_raw_fd()).unwrap();
+        let (level, msg) = update(&old, &off, &[(sock.as_raw_fd(), addr)], &mut groups).unwrap_err();
+        assert_eq!(level, "emerg");
+        assert!(msg.starts_with(&format!("quic bpf failed to update socket map key={key:x} (")), "{msg}");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, addr);
+        assert_ne!(groups[0].1.as_raw_fd(), fake_fd);
+        assert_eq!(unsafe { libc::fcntl(groups[0].1.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        let mut none = Vec::new();
+        assert!(update(&[], &off, &[(sock.as_raw_fd(), addr)], &mut none).is_ok());
+        assert!(none.is_empty());
+        assert_eq!(RELOAD_FAILED.matches("ignored.please").count(), 1);
     }
 
     fn bytes(ins: &[Insn]) -> Vec<u8> {
