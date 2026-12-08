@@ -84,9 +84,11 @@ pub(super) fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
 }
 
-pub(super) fn log_buffer(file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>) -> Option<Arc<crate::log::Buffer>> {
-    let file = file.as_ref().filter(|f| f.syslog.is_none())?;
-    buffer.map(|(size, flush)| Arc::new(crate::log::Buffer::new(file.clone(), size, flush)))
+pub(super) fn log_buffer(file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>) -> Result<Option<Arc<crate::log::Buffer>>, String> {
+    let Some((size, flush)) = buffer else { return Ok(None) };
+    let file = file.as_ref().ok_or("buffered logs cannot have variables in name")?;
+    if file.syslog.is_some() { return Err("logs to syslog cannot be buffered".into()); }
+    Ok(Some(Arc::new(crate::log::Buffer::new(file.clone(), size, flush))))
 }
 
 pub(super) fn log_escape(e: &str) -> Result<Escape, String> {

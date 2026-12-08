@@ -2372,7 +2372,7 @@ impl Builder<'_> {
         } else {
             crate::stream_proxy::Target::Path(path)
         };
-        let buffer = log_buffer(&target_file(&target), buffer);
+        let buffer = log_buffer(&target_file(&target), buffer).map_err(Err)?;
         Ok(Some(Arc::new(crate::stream_proxy::AccessLog { target, format, condition, gzip, buffer })))
     }
 
@@ -2393,7 +2393,7 @@ impl Builder<'_> {
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
         let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(syslog(params, true)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
         let file = match &target { Target::File(f) => Some(f.clone()), Target::Path(_) => None };
-        let buffer = log_buffer(&file, buffer);
+        let buffer = log_buffer(&file, buffer)?;
         Ok(Some(Arc::new(AccessLog { target, format, condition, gzip, buffer })))
     }
 
