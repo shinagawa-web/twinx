@@ -1200,7 +1200,7 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     if too_old(&first[..n]).is_some() { refuse_old(&mut tcp, &first[..n]).await; return None }
     let stream = if tls.ktls {
         let exact = async {
-            let accepted = client_hello(&mut tcp).await?;
+            let accepted = read_hello(&mut tcp).await?;
             let mut id = Vec::new();
             Box::pin(record_exact(accepted, tcp, tls.config.clone(), &mut id)).await
         };
@@ -1381,7 +1381,7 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
 
 const UNRECOGNIZED_NAME: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70];
 
-async fn client_hello(tcp: &mut TcpStream) -> Option<rustls::server::Accepted> {
+async fn read_hello(tcp: &mut TcpStream) -> Option<rustls::server::Accepted> {
     let (mut acceptor, mut buf, mut came) = (rustls::server::Acceptor::default(), Vec::new(), Vec::new());
     loop {
         buf.clear();
@@ -1399,7 +1399,7 @@ async fn client_hello(tcp: &mut TcpStream) -> Option<rustls::server::Accepted> {
 
 pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
     let handshake = async {
-        let accepted = client_hello(&mut tcp).await?;
+        let accepted = read_hello(&mut tcp).await?;
         let Some((config, chosen)) = choose(accepted.client_hello().server_name())? else {
             let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
             return None
