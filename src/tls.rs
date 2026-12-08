@@ -682,10 +682,19 @@ const CIPHER_ALIASES: &[(&str, u8)] = &[
     ("PSK", 0), ("kPSK", 0), ("aPSK", 0), ("kRSAPSK", 0), ("kECDHEPSK", 0), ("kDHEPSK", 0), ("SRP", 0), ("kSRP", 0), ("aSRP", 0),
 ];
 
+const OTHER_CIPHER_NAMES: &[&str] = &[
+    "CAMELLIA128-SHA", "CAMELLIA256-SHA", "CAMELLIA128-SHA256", "CAMELLIA256-SHA256",
+    "ECDHE-ECDSA-CAMELLIA128-SHA256", "ECDHE-ECDSA-CAMELLIA256-SHA384", "ECDHE-RSA-CAMELLIA128-SHA256", "ECDHE-RSA-CAMELLIA256-SHA384",
+    "ARIA128-GCM-SHA256", "ARIA256-GCM-SHA384", "ECDHE-ECDSA-ARIA128-GCM-SHA256", "ECDHE-ECDSA-ARIA256-GCM-SHA384",
+    "ECDHE-ARIA128-GCM-SHA256", "ECDHE-ARIA256-GCM-SHA384", "DHE-RSA-ARIA128-GCM-SHA256", "DHE-RSA-ARIA256-GCM-SHA384",
+    "AES128-CCM8", "AES256-CCM8", "ECDHE-ECDSA-AES128-CCM8", "ECDHE-ECDSA-AES256-CCM8", "DHE-RSA-AES128-CCM8", "DHE-RSA-AES256-CCM8",
+];
+
 pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
     let refuse = || format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
     let mut order: Vec<(usize, bool)> = (0..CIPHER_NAMES.len()).map(|i| (i, false)).collect();
-    let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || CIPHERS.iter().any(|c| c.1 == part && part.starts_with("DHE-"));
+    let named = |part: &str| CIPHERS.iter().any(|c| c.1 == part && c.0 >> 8 != 0x13 && !part.ends_with("_SCSV")) || OTHER_CIPHER_NAMES.contains(&part);
+    let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || (named(part) && part.starts_with("DHE-"));
     let mut only_dhe: Option<bool> = None;
     let (rest, mut known) = match list.strip_prefix("DEFAULT") {
         Some(rest) => { order.iter_mut().for_each(|e| e.1 = true); (rest.strip_prefix(':').unwrap_or(rest), true) }
@@ -700,7 +709,7 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
         } else {
             body.split('+').map(|part| match CIPHER_NAMES.iter().position(|n| n.1 == part) {
                 Some(i) => Some(1u8 << i),
-                None if dhe(part) && part.contains('-') => Some(0),
+                None if named(part) => Some(0),
                 None => CIPHER_ALIASES.iter().find(|a| a.0 == part).map(|a| a.1),
             }).try_fold(0x3fu8, |set, part| Some(set & part?))
         };
@@ -2036,7 +2045,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(tls12("DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256").unwrap(), "RSA-AES128-GCM-SHA256");
         assert_eq!(server_ciphers("DHE:RSA", [true, true]).unwrap_err(), "\"ssl_ciphers\" value \"DHE:RSA\" is not implemented by twinx");
         let refused = |list: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
-        for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL"] {
+        for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL", "AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA", "AES128-SHA:CAMELLIA128-SHA", "ECDHE-RSA-AES128-SHA256+aRSA", "DHE-RSA-AES128-GCM-SHA256:AES128-SHA"] {
             assert_eq!(tls12(list).unwrap_err(), refused(list));
         }
         assert_eq!(tls12("EECDH+AESGCM:EECDH+CHACHA20:EECDH").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
@@ -2047,7 +2056,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(tls12("AES128+aRSA:ECDHE-ECDSA-AES256-GCM-SHA384").unwrap(), "RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384");
         assert_eq!(tls12("ECDH:!AES").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("FIPS").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
-        for list in ["RC4", "AEAD"] {
+        for list in ["RC4", "AEAD", "NOSUCH-CIPHER", "TLS_EMPTY_RENEGOTIATION_INFO_SCSV"] {
             assert_eq!(tls12(list).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
         }
         assert_eq!(tls12("1").unwrap_err(), "SSL_CTX_set_cipher_list(\"1\") failed");
