@@ -80,6 +80,31 @@ def number(key):
     return key.split()[0]
 
 
+MAX_STDERR_LINES = 3
+
+
+def unexplained_exit(run):
+    if "exit" not in run or run["exit"] == 0:
+        return False
+    status = run["exit"]
+    tests = run.get("tests") or {}
+    planned = run.get("planned")
+    counted = sum(1 for state in tests.values() if state == "not ok")
+    if isinstance(planned, int):
+        counted += max(planned - len(tests), 0)
+    return not (isinstance(status, int) and 0 < status <= min(counted, 254))
+
+
+def exit_failure(run, record):
+    if not unexplained_exit(run) or ("exit" in record and run["exit"] == record["exit"]):
+        return None
+    if run["exit"] is None:
+        return "timed out on twinx after its subtests"
+    lines = [line.strip() for line in (run.get("stderr") or "").splitlines() if line.strip()]
+    tail = " | ".join(lines[-MAX_STDERR_LINES:])[-MAX_BUILD_ERROR_WIDTH:] or "no output on stderr"
+    return f"exit {run['exit']} on twinx after its subtests: {tail}"
+
+
 def failures(run, record):
     if record["skip_all"] or record["did_not_run"]:
         return None
@@ -96,6 +121,8 @@ def failures(run, record):
     planned = run.get("planned")
     if isinstance(planned, int):
         failing |= {str(n) for n in range(1, planned + 1)} - seen - excepted
+    if not failing and (found := exit_failure(run, record)):
+        return found
     return sorted(failing, key=lambda n: int(n) if n.isdigit() else 0)
 
 

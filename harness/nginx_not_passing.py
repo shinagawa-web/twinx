@@ -20,6 +20,9 @@ def record(result):
     why = ci.did_not_run(result)
     if why:
         found["did_not_run"] = why
+    elif result.get("tests") and not result.get("skip_all") and isinstance(result.get("exit"), int) \
+            and ci.unexplained_exit(result):
+        found["exit"] = result["exit"]
     return found
 
 

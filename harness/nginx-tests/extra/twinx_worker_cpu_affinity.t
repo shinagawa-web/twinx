@@ -25,10 +25,10 @@ my $m0 = mask($c0);
 my $m1 = mask($c1);
 my $m01 = mask($c0, $c1);
 
-conf("$m0 $m1");
+conf($t, "$m0 $m1");
 $t->run();
 
-my @w = workers(2);
+my @w = workers($t, 2);
 is(scalar @w, 2, 'masks, two workers');
 is(join(' ', map { join(',', allowed($_)) } @w), "$c0 $c1",
 	'masks, each worker bound to the CPU of its mask');
@@ -41,10 +41,10 @@ like($log, qr/\[notice\] \d+#\d+: sched_setaffinity\(\): using cpu #$c1$/m,
 
 $t->stop();
 
-conf("auto $m01");
+conf($t, "auto $m01");
 $t->run();
 
-@w = workers(2);
+@w = workers($t, 2);
 is(scalar @w, 2, 'auto, two workers');
 is(join(' ', map { join(',', allowed($_)) } @w), "$c0 $c1",
 	'auto, worker n bound to the n-th CPU of the mask');
@@ -52,7 +52,7 @@ is(join(' ', map { join(',', allowed($_)) } @w), "$c0 $c1",
 $t->stop();
 
 sub conf {
-	my ($masks) = @_;
+	my ($t, $masks) = @_;
 
 	$t->write_file_expand('nginx.conf', <<"END");
 
@@ -96,7 +96,7 @@ sub allowed {
 }
 
 sub workers {
-	my ($n) = @_;
+	my ($t, $n) = @_;
 	my $master = $t->read_file('nginx.pid');
 	chomp $master;
 
