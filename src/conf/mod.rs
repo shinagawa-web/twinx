@@ -381,14 +381,14 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
         "only gives an address a socket of its own beside a wildcard listen on the port; twinx always does, and the server chosen is the same.",
     ),
     (
-        "no-op",
+        "validated",
         "server_names_hash_bucket_size` / `server_names_hash_max_size",
-        "only size the hash nginx finds a server name in; servers are found by the same names. nginx refuses to start when the names do not fit (two or more servers on one address, a name longer than the bucket), and twinx refuses them as nginx does.",
+        "only size the hash nginx finds a server name in; servers are found by the same names. twinx checks the numbers as nginx does, rounds the bucket size up to the cache line, refuses to start when the names do not fit (two or more servers on one address, a size of 0, a name longer than the bucket) and warns `could not build optimal server_names_hash` when the maximum size is too small, as nginx does.",
     ),
     (
-        "no-op",
+        "validated",
         "types_hash_max_size` / `proxy_headers_hash_bucket_size` / `proxy_headers_hash_max_size` / `variables_hash_bucket_size` / `variables_hash_max_size` / `map_hash_bucket_size",
-        "only size the hashes nginx finds MIME types, hidden proxy headers, variables and map keys in; the same are found. A maximum size too small only makes nginx warn. nginx refuses to start with a size of 0 or a map key longer than the bucket, and twinx refuses them as nginx does, for the sizes set in the http and stream blocks.",
+        "only size the hashes nginx finds MIME types, hidden proxy headers, variables and map keys in; the same are found. twinx checks the numbers as nginx does, rounds the bucket sizes up to the cache line, refuses to start with a size of 0, a bucket size too large, or a type, header, variable or map key longer than the bucket, and warns `could not build optimal ...` when types, proxy headers or map keys do not fit the maximum size, in nginx's order and for the sizes set in the http, server, location and stream blocks, as nginx does. nginx's own variables are not known to twinx, so twinx does not give nginx's warning when they do not fit a small `variables_hash_max_size`.",
     ),
     (
         "differs",
