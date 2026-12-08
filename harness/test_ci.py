@@ -1697,7 +1697,7 @@ class VendoredPatchTests(unittest.TestCase):
         patch = (repo / "vendor/quinn-proto/PATCH.md").read_text()
         section = patch.split("## Tests in ci", 1)[1].split("\n## ", 1)[0]
         names = re.findall(r"^- `([a-z0-9_]+)`", section, re.M)
-        self.assertGreaterEqual(len(names), 2)
+        self.assertGreaterEqual(len(names), 3)
         source = "".join(p.read_text() for p in (repo / "src").rglob("*.rs"))
         for name in names:
             with self.subTest(name=name):

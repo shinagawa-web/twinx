@@ -1608,6 +1608,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_opened_by_the_migrating_packet_keeps_the_old_address_after_validation() {
+        let (mut client, mut server, now) = quic_peers(None);
+        quic_drive(&mut client, &mut server, now);
+        let old = client.addr;
+        client.addr = "127.0.0.1:4434".parse().unwrap();
+        let open_and_accept = |client: &mut Peer, server: &mut Peer| {
+            let conn = &mut client.conn.as_mut().unwrap().1;
+            let id = conn.streams().open(quinn_proto::Dir::Bi).unwrap();
+            conn.send_stream(id).write(b"hello").unwrap();
+            quic_drive(client, server, now);
+            let conn = &mut server.conn.as_mut().unwrap().1;
+            assert_eq!(conn.streams().accept(quinn_proto::Dir::Bi), Some(id));
+            conn.remote_address()
+        };
+        assert_eq!(open_and_accept(&mut client, &mut server), old);
+        assert_eq!(open_and_accept(&mut client, &mut server), client.addr);
+    }
+
+    #[test]
     fn an_undecryptable_token_is_refused_with_invalid_token() {
         let (mut client, mut server, now) = quic_peers(Some(vec![0; 64]));
         quic_drive(&mut client, &mut server, now);
