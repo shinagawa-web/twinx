@@ -646,6 +646,10 @@ impl Staple {
 
 pub const MIN_BUFFER: u64 = 27;
 
+fn fragment(size: Option<u64>) -> Option<usize> {
+    size.filter(|s| *s < 16384).map(|s| s.max(MIN_BUFFER) as usize + 5)
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub verify: bool,
@@ -883,9 +887,9 @@ impl ServerTls {
     }
 
     pub fn with_buffer(mut self, size: Option<u64>) -> ServerTls {
-        let Some(size) = size.filter(|s| *s < 16384) else { return self };
+        let Some(fragment) = fragment(size) else { return self };
         let mut config = (*self.config).clone();
-        config.max_fragment_size = Some(size.max(MIN_BUFFER) as usize + 5);
+        config.max_fragment_size = Some(fragment);
         self.config = Arc::new(config);
         self
     }
@@ -1376,6 +1380,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     let ciphers = hello.cipher_suites().iter().map(|c| cipher(u16::from(*c))).collect::<Vec<_>>().join(":");
     let curves = hello.named_groups().unwrap_or_default().iter().map(|g| curve(u16::from(*g))).collect::<Vec<_>>().join(":");
     let mut for_connection = (*tls.for_connection(addrs, &name)?).clone();
+    if server.tls.is_none() { for_connection.max_fragment_size = fragment(server.level.ssl_buffer_size.as_ref().map(|b| b.0)); }
     let h2 = crate::http::http2(config, listen, server).then_some(&b"h2"[..]);
     let was = Arc::new(Mutex::new(None));
     let current = hello.server_name().map(str::to_string);

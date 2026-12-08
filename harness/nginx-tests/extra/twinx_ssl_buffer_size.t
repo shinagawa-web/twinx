@@ -17,7 +17,7 @@ select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl socket_ssl/)
-	->has_daemon('openssl')->plan(5);
+	->has_daemon('openssl')->plan(9);
 
 $t->write_file_expand('nginx.conf', <<'EOF');
 
@@ -31,20 +31,38 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
-    ssl_certificate localhost.crt;
-    ssl_certificate_key localhost.key;
     ssl_protocols TLSv1.2;
 
     server {
         listen       127.0.0.1:8443 ssl;
         server_name  localhost;
 
+        ssl_certificate localhost.crt;
+        ssl_certificate_key localhost.key;
         ssl_buffer_size 1k;
     }
 
     server {
         listen       127.0.0.1:8444 ssl;
         server_name  localhost;
+
+        ssl_certificate localhost.crt;
+        ssl_certificate_key localhost.key;
+    }
+
+    server {
+        listen       127.0.0.1:8445 ssl;
+        server_name  localhost;
+
+        ssl_certificate localhost.crt;
+        ssl_certificate_key localhost.key;
+    }
+
+    server {
+        listen       127.0.0.1:8445 ssl;
+        server_name  sni;
+
+        ssl_buffer_size 1k;
     }
 }
 
@@ -70,10 +88,14 @@ $t->write_file('f.html', 'x' x 8192);
 
 $t->run_daemon(\&relay_daemon, port(8081), port(8443), "$d/small.bin");
 $t->run_daemon(\&relay_daemon, port(8082), port(8444), "$d/default.bin");
+$t->run_daemon(\&relay_daemon, port(8083), port(8445), "$d/sni.bin");
+$t->run_daemon(\&relay_daemon, port(8084), port(8445), "$d/nosni.bin");
 $t->run();
 
 $t->waitforsocket('127.0.0.1:' . port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8082));
+$t->waitforsocket('127.0.0.1:' . port(8083));
+$t->waitforsocket('127.0.0.1:' . port(8084));
 
 my $overhead = 64;
 
@@ -91,10 +113,24 @@ my @default = records("$d/default.bin");
 cmp_ok(max(@default), '>', 1024 + $overhead, 'larger records by default')
 	or diag("records: @default");
 
+like(get(8083, 'sni'), qr/200 OK.*x{8192}$/s, 'response sni');
+
+my @sni = records("$d/sni.bin");
+cmp_ok(max(@sni), '<=', 1024 + $overhead,
+	'records of the sni server without a certificate')
+	or diag("records: @sni");
+
+like(get(8084), qr/200 OK.*x{8192}$/s, 'response no sni');
+
+my @nosni = records("$d/nosni.bin");
+cmp_ok(max(@nosni), '>', 1024 + $overhead, 'larger records without sni')
+	or diag("records: @nosni");
+
 sub get {
-	my ($port) = @_;
+	my ($port, $name) = @_;
 	my $s = IO::Socket::SSL->new(
 		PeerAddr => '127.0.0.1:' . port($port),
+		$name ? (SSL_hostname => $name) : (),
 		SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_NONE(),
 		SSL_version => 'TLSv1_2',
 		SSL_cipher_list => 'ECDHE-RSA-AES128-GCM-SHA256',
