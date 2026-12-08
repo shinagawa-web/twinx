@@ -460,7 +460,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             };
             let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
             let pipe = matches!(stream, Stream::Pipe(_));
-            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { connected } else { started }).checked_add(default.level.client_header_timeout)).flatten();
+            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { connected } else { started }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
             let got = if let Some(n) = early { n } else {
                 let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
                 place.iter().for_each(|p| Seat::waiting(p, true));
@@ -5080,6 +5080,11 @@ pub fn default_server(config: &Config, listen: SocketAddr) -> &Server {
     on().find(|s| s.defaults.contains(&listen)).or_else(|| on().next()).unwrap_or(&config.servers[0])
 }
 
+fn header_timeout(config: &Config, listen: SocketAddr, ssl: Option<&crate::tls::Session>, default: &Server, requests: u64) -> Duration {
+    let sni = ssl.map(|s| s.server_name.trim_end_matches('.').to_ascii_lowercase()).filter(|n| !n.is_empty() && requests > 1);
+    sni.map_or(default, |n| server(config, listen, Some(&n)).0).level.client_header_timeout
+}
+
 fn valid_host(h: &str) -> Option<String> {
     let (host, port) = if h.starts_with('[') { h.split_at(h.find(']')? + 1) } else { h.split_at(h.find(':').unwrap_or(h.len())) };
     let port = if port.is_empty() { "" } else { port.strip_prefix(':')? };
@@ -8041,6 +8046,28 @@ pub(crate) mod tests {
         let text = logged(&errors);
         assert!(text.contains(" [info] ") && text.ends_with("#0: client timed out (110: Connection timed out) while waiting for request, client: 127.0.0.1, server: 127.0.0.1:80\n"), "{text}");
         assert_eq!(text.lines().count(), 1, "{text}");
+    }
+
+    #[test]
+    fn later_request_heads_are_timed_by_the_server_sni_chose() {
+        let _busy = serving_on();
+        for (default, sni, keepalive) in [("200ms", "10s", false), ("10s", "200ms", true)] {
+            block_on(async {
+                let text = format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443; client_header_timeout {default}; location / {{ return 200; }} }} server {{ listen 127.0.0.1:8443; server_name sni; client_header_timeout {sni}; location / {{ return 200; }} }} }}");
+                let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+                let (stream, mut client) = pair().await;
+                let (addr, ssl) = ("127.0.0.1:8443".parse().unwrap(), Arc::new(crate::tls::Session { server_name: "sni".into(), ..Default::default() }));
+                let task = tokio::task::spawn_local(async move { connection(&config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new()).await });
+                if keepalive { client.write_all(b"GET / HTTP/1.1\r\nHost: sni\r\n\r\n").await.unwrap(); }
+                client.write_all(b"GET /x").await.unwrap();
+                let mut answer = Vec::new();
+                let closed = within(Some(Duration::from_secs(3)), client.read_to_end(&mut answer)).await.is_some();
+                drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+                assert!(closed, "{default} {sni}");
+                assert_eq!(String::from_utf8_lossy(&answer).matches("HTTP/1.1 200").count(), usize::from(keepalive), "{default} {sni}");
+            });
+        }
     }
 
     #[test]
