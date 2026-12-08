@@ -929,7 +929,7 @@ impl Response {
 const PIECE: u64 = 32768;
 
 #[derive(Debug)]
-struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
+struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, pool_missing: Option<String> }
 
 impl FileBody {
     fn read(&self, at: u64, buf: &mut [u8], asked: (&Request, &Level)) -> bool {
@@ -2588,6 +2588,10 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let r = last.as_deref().unwrap_or(base);
     if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(crate::browser::msie) { refresh(&mut resp); }
     not_modified(r, level, &mut resp);
+    if let Some(name) = resp.file.as_mut().and_then(|f| f.pool_missing.take()) {
+        error_log(level, r, &format!("thread pool \"{name}\" not found"));
+        *resp = special(444);
+    }
     let absolute = level.absolute_redirect && !resp.relative;
     if let Some(h) = resp.headers.iter_mut().find(|h| h.0.eq_ignore_ascii_case("location") && h.1.starts_with('/')).filter(|_| absolute) {
         let host = if level.server_name_in_redirect { r.server_name.to_string() } else { r.host.clone().unwrap_or_else(|| local.ip().to_string()) };
@@ -3685,7 +3689,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 }));
+    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0, pool_missing: None }));
     Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
@@ -3716,7 +3720,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let start = if args(r).is_empty() { None } else { Template::parse("$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
     let start = start.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..size).contains(s));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None, directio: 0 })), size);
+    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None, directio: 0, pool_missing: None })), size);
     if let Some(start) = start {
         let rest = file.take().map(|f| f.file)?;
         body = FLV_HEADER.to_vec();
@@ -3872,13 +3876,6 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     if meta.is_dir() && !r.uri.ends_with('/') { return redirect(301, format!("{}/{}", escape_uri(&r.uri), args(r))); }
     if !meta.is_file() { return special(404); }
     if r.method == "POST" { return special(405); }
-    if let Some((pool, pools)) = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0) {
-        let name = pool.render(r, &Sent::default());
-        if !pools.iter().any(|p| *p == name) {
-            error_log(level, r, &format!("thread pool \"{name}\" not found"));
-            return special(444);
-        }
-    }
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let modified = expires::http_date(mtime as i64);
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());
@@ -3896,7 +3893,8 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); 0 }
         None => 0,
     };
-    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
+    let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
+    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio, pool_missing }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
 }
 

@@ -13,7 +13,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(8);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(9);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -46,8 +46,16 @@ $t->write_file('var/index.html', 'index');
 
 $t->run();
 
-like(http_get('/var/index.html?pool=pool1'),
-	qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0aindex$/s, 'pool found');
+my $found = http_get('/var/index.html?pool=pool1');
+like($found, qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0aindex$/s, 'pool found');
+my ($modified) = $found =~ /^Last-Modified: (.*)\x0d$/m;
+
+like(http(<<EOR), qr/^HTTP\/1\.1 304 /, 'pool missing, not modified, 304');
+GET /var/index.html?pool=nosuch HTTP/1.0
+Host: localhost
+If-Modified-Since: $modified
+
+EOR
 
 for my $case ([ '?pool=nosuch', 'nosuch' ], [ '', '' ]) {
 	my ($query, $name) = @$case;
