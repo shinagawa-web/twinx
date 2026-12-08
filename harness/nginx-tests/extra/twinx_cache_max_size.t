@@ -56,11 +56,16 @@ is(state('/b'), 'MISS 1', 'b stored');
 is(state('/a'), 'HIT 1', 'a used again');
 is(state('/c'), 'MISS 1', 'c stored');
 
-select undef, undef, undef, 0.5 while time() - $started < 12;
+select undef, undef, undef, 0.2 while stored() > 2 && time() - $started < 20;
 
 is(state('/c'), 'HIT 1', 'c kept');
 is(state('/a'), 'HIT 1', 'a kept');
 is(state('/b'), 'MISS 2', 'b removed');
+
+sub stored {
+	opendir my $dh, $t->testdir() . '/cache' or return 0;
+	return scalar grep { !/^\./ } readdir $dh;
+}
 
 sub state {
 	my ($uri) = @_;

@@ -58,7 +58,7 @@ is(state('/used'), 'MISS 1', 'first request, used');
 my @used = map { select undef, undef, undef, 1; state('/used') } 1 .. 3;
 is("@used[1, 2]", 'HIT 1 HIT 1', 'used, kept past inactive');
 
-select undef, undef, undef, 0.5 while time() - $started < 12;
+select undef, undef, undef, 0.5 while time() - $started < 5;
 
 is(state('/unused'), 'MISS 2', 'inactive, removed');
 is(state('/unused'), 'HIT 2', 'stored again');
