@@ -68,14 +68,17 @@ pub struct AccessLog {
     pub format: Arc<Format>,
     pub condition: Option<Template>,
     pub gzip: Option<u32>,
-    pub buffer: Option<Arc<Buffer>>,
+    pub buffer: Option<Slot>,
 }
+
+pub type Slot = Arc<std::sync::OnceLock<Arc<Buffer>>>;
 
 #[derive(Debug)]
 pub struct Buffer {
     file: Arc<Log>,
-    size: usize,
-    flush: Option<Duration>,
+    pub size: usize,
+    pub flush: Option<Duration>,
+    pub gzip: Option<u32>,
     held: Mutex<(Vec<u8>, Option<Instant>)>,
     known: std::sync::atomic::AtomicBool,
 }
@@ -84,8 +87,8 @@ static BUFFERS: Mutex<Vec<std::sync::Weak<Buffer>>> = Mutex::new(Vec::new());
 static TIMER: std::sync::Once = std::sync::Once::new();
 
 impl Buffer {
-    pub fn new(file: Arc<Log>, size: usize, flush: Option<Duration>) -> Buffer {
-        Buffer { file, size, flush, held: Mutex::new((Vec::new(), None)), known: false.into() }
+    pub fn new(file: Arc<Log>, size: usize, flush: Option<Duration>, gzip: Option<u32>) -> Buffer {
+        Buffer { file, size, flush, gzip, held: Mutex::new((Vec::new(), None)), known: false.into() }
     }
 
     pub fn write(self: &Arc<Self>, line: &[u8]) {
@@ -138,11 +141,12 @@ impl AccessLog {
         if skip { return; }
         let mut line = self.format.line.log_line(r, s, self.format.escape);
         line.push(b'\n');
-        if let Some(level) = self.gzip {
+        let buffer = self.buffer.as_ref().and_then(|b| b.get());
+        if let Some(level) = buffer.map_or(self.gzip, |b| b.gzip) {
             let mut gz = GzEncoder::new(Vec::new(), Compression::new(level));
             line = gz.write_all(&line).and_then(|_| gz.finish()).unwrap_or_default();
         }
-        match (&self.target, &self.buffer) {
+        match (&self.target, buffer) {
             (Target::File(_), Some(buffer)) => buffer.write(&line),
             (Target::File(file), None) => drop(file.write_all(&line)),
             (Target::Path(_), _) if !level.alias.as_deref().unwrap_or(&level.root).is_dir() => {}
