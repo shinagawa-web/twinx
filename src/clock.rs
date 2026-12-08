@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,6 +54,32 @@ pub fn coarse() -> Instant {
     *base + read(libc::CLOCK_MONOTONIC_COARSE).saturating_sub(*read_at)
 }
 
+#[derive(Clone, Copy)]
+struct Tick { wall_ms: u64, mono_ms: u64 }
+
+thread_local! { static TICK: Cell<Option<Tick>> = const { Cell::new(None) } }
+
+pub fn refresh() {
+    TICK.set(Some(Tick { wall_ms: now().as_millis() as u64, mono_ms: msec() }));
+}
+
+#[allow(dead_code)]
+pub fn tick_now() -> Duration {
+    TICK.get().map_or_else(now, |t| Duration::from_millis(t.wall_ms))
+}
+
+#[allow(dead_code)]
+pub fn tick_msec() -> u64 {
+    TICK.get().map_or_else(msec, |t| t.mono_ms)
+}
+
+pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Future + 'static, F::Output: 'static {
+    tokio::task::spawn_local(async move {
+        let mut fut = std::pin::pin!(fut);
+        std::future::poll_fn(|cx| { refresh(); fut.as_mut().poll(cx) }).await
+    })
+}
+
 pub fn date(give: impl FnOnce(&str)) {
     thread_local! { static DATE: RefCell<(i64, String)> = const { RefCell::new((i64::MIN, String::new())) } }
     let now = seconds();
@@ -98,5 +124,46 @@ mod tests {
         keep_for(Duration::ZERO);
         assert_eq!(kept, same);
         assert!(moved > kept && moved <= fresh());
+    }
+
+    fn local(test: impl Future<Output = ()> + 'static) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(refresh).build().unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async { spawn_local(test).await.unwrap() });
+    }
+
+    fn busy(ms: u64) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) { std::hint::spin_loop() }
+    }
+
+    #[test]
+    fn two_reads_in_one_poll_are_equal_after_a_busy_wait() {
+        local(async {
+            let (wall, mono) = (tick_now(), tick_msec());
+            busy(20);
+            assert_eq!((tick_now(), tick_msec()), (wall, mono));
+            assert!(fresh() >= wall + Duration::from_millis(20) && msec() >= mono + 20);
+        });
+    }
+
+    #[test]
+    fn a_read_after_an_awaited_sleep_has_moved() {
+        local(async {
+            let (wall, mono) = (tick_now(), tick_msec());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(tick_msec() >= mono + 19 && tick_msec() <= msec());
+            assert!(tick_now() >= wall && tick_now() <= fresh());
+        });
+    }
+
+    #[test]
+    fn a_plain_thread_reads_the_real_clock() {
+        std::thread::spawn(|| {
+            let (before, before_mono) = (fresh(), msec());
+            busy(20);
+            let (wall, mono) = (tick_now(), tick_msec());
+            assert!(mono >= before_mono + 20 && mono <= msec());
+            assert!(wall + Duration::from_secs(1) >= before && wall <= fresh());
+        }).join().unwrap();
     }
 }

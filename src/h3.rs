@@ -98,7 +98,7 @@ pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
     sockets.into_iter().filter_map(|(socket, addr)| {
         let endpoint = endpoint(config, socket, addr)?;
         let retry = crate::http::default_server(config, addr).level.quic_retry;
-        Some(tokio::task::spawn_local(accept(config.clone(), endpoint, addr, retry)))
+        Some(crate::clock::spawn_local(accept(config.clone(), endpoint, addr, retry)))
     }).collect()
 }
 
@@ -439,7 +439,7 @@ async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr
         let Some(incoming) = admitted(incoming, retry) else { continue };
         crate::shm::count(crate::shm::Stat::Accepted);
         crate::shm::count(crate::shm::Stat::Handled);
-        tokio::task::spawn_local(connection(config.clone(), incoming, addr, Busy::new()));
+        crate::clock::spawn_local(connection(config.clone(), incoming, addr, Busy::new()));
     }
 }
 
@@ -508,7 +508,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         let last = closing(index, requests, connected.elapsed(), time);
         active.count.set(active.count.get() + 1);
         let (config, addrs, session, active) = (config.clone(), session_for(&addrs, conn.remote_address()), session.clone(), active.clone());
-        tokio::task::spawn_local(async move {
+        crate::clock::spawn_local(async move {
             request(config, (send, recv), addrs, &session, (connected, number)).await;
             active.count.set(active.count.get() - 1);
             active.done.notify_one();
@@ -525,7 +525,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
 async fn hq(config: Arc<Config>, conn: Connection, addrs: crate::h2::Addrs) {
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         let (config, addrs) = (config.clone(), (addrs.0, addrs.1, (conn.remote_address(), addrs.2.1), addrs.3.clone()));
-        tokio::task::spawn_local(async move {
+        crate::clock::spawn_local(async move {
             let (ours, theirs) = tokio::io::duplex(1 << 16);
             let (mut from, mut to) = tokio::io::split(ours);
             let serving = crate::http::connection(&config, crate::stream::Stream::Pipe(theirs.into()), addrs, Busy::new(), None, Vec::new());

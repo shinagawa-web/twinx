@@ -729,7 +729,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
             let (taken, sent) = watch::channel(0);
             s.taken = Some(taken);
             let tell = move |part| { let _ = tx.send((sid, number, Told::Answer(part))); };
-            tokio::task::spawn_local(exchange(config, (request, header_block), taker, addrs, origin, tell, sent));
+            crate::clock::spawn_local(exchange(config, (request, header_block), taker, addrs, origin, tell, sent));
         }
         c.send_data();
         let started = c.block.as_ref().map(|b| b.0).or_else(|| buf.get(..9).filter(|h| preface && h[3] == HEADERS).map(|h| u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff));
