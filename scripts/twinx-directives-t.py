@@ -627,7 +627,6 @@ END
 
 sub check_all {
 	my ($t, $runs) = @_;
-	my $d = $t->testdir();
 	my @queue = 0 .. $#$runs;
 	my %running;
 
