@@ -132,11 +132,8 @@ for my $n ((grep { !$blocking{$_} } @held), @blocking) {
 select undef, undef, undef, 2;
 
 my (%answer, %took);
-for my $n (0 .. $#rows) {
-	if (defined $rows[$n][4]) {
-		$answer{$n} = http_end($socket{$n});
-		next;
-	}
+$answer{$_} = http_end($socket{$_}) for sort { $a <=> $b } @held;
+for my $n (grep { !defined $rows[$_][4] } 0 .. $#rows) {
 	my $start = time();
 	$answer{$n} = http_get("/$n/?$rows[$n][2]");
 	$took{$n} = time() - $start;
