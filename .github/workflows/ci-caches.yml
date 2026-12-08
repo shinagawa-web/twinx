@@ -1,4 +1,4 @@
-name: judge-caches
+name: ci-caches
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: judge-caches
+  group: ci-caches
   cancel-in-progress: true
 
 permissions:
@@ -28,7 +28,7 @@ jobs:
 
       - name: Name the caches
         id: keys
-        run: harness/judge-keys.sh >> "$GITHUB_OUTPUT"
+        run: harness/ci-keys.sh >> "$GITHUB_OUTPUT"
 
       - name: Look for main's build
         id: cache
@@ -44,7 +44,7 @@ jobs:
           DEPS_TESTS: ${{ matrix.kind == 'unit' && '1' || '' }}
         run: |
           cp -r harness "$RUNNER_TEMP/harness"
-          JUDGE_DIR="$RUNNER_TEMP/judge" DEPS_OUT="$RUNNER_TEMP/deps" "$RUNNER_TEMP/harness/judge.sh" deps
+          CI_DIR="$RUNNER_TEMP/ci" DEPS_OUT="$RUNNER_TEMP/deps" "$RUNNER_TEMP/harness/ci.sh" deps
 
       - name: Save main's build
         if: steps.cache.outputs.cache-hit != 'true'
@@ -72,7 +72,7 @@ jobs:
           key: twinx-seconds-${{ github.sha }}
           restore-keys: twinx-seconds-
 
-      - name: Take twinx's seconds from the merged pull request's judge
+      - name: Take twinx's seconds from the merged pull request's ci run
         id: record
         env:
           GH_TOKEN: ${{ github.token }}
@@ -83,17 +83,17 @@ jobs:
             --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0] | "\(.number) \(.head.sha)"' || true)
           read -r number head <<< "$pr" || true
           if ! [[ "${number:-}" =~ ^[0-9]+$ && "${head:-}" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "judge-caches: no pull request merged as $SHA; the older seconds stay"
+            echo "ci-caches: no pull request merged as $SHA; the older seconds stay"
             exit 0
           fi
-          run=$(gh api "repos/$REPO/actions/workflows/judge.yml/runs?head_sha=$head&event=pull_request_target&status=success" \
+          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request_target&status=success" \
             --jq '.workflow_runs[0].id // empty' || true)
-          [[ "$run" =~ ^[0-9]+$ ]] || { echo "judge-caches: no passing judge run of #$number; the older seconds stay"; exit 0; }
+          [[ "$run" =~ ^[0-9]+$ ]] || { echo "ci-caches: no passing ci run of #$number; the older seconds stay"; exit 0; }
           artifact=$(gh api "repos/$REPO/actions/runs/$run/artifacts" \
-            --jq "[.artifacts[] | select((.name | test(\"^judge-$number-[0-9]+\$\")) and (.expired | not))] | sort_by(.created_at) | last | .id // empty" || true)
-          [[ "$artifact" =~ ^[0-9]+$ ]] || { echo "judge-caches: no judge results for #$number; the older seconds stay"; exit 0; }
-          gh api "repos/$REPO/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/judge-results.zip" ||
-            { echo "judge-caches: cannot download the judge results of #$number; the older seconds stay"; exit 0; }
+            --jq "[.artifacts[] | select((.name | test(\"^ci-$number-[0-9]+\$\")) and (.expired | not))] | sort_by(.created_at) | last | .id // empty" || true)
+          [[ "$artifact" =~ ^[0-9]+$ ]] || { echo "ci-caches: no ci results for #$number; the older seconds stay"; exit 0; }
+          gh api "repos/$REPO/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/ci-results.zip" ||
+            { echo "ci-caches: cannot download the ci results of #$number; the older seconds stay"; exit 0; }
           python3 -I -c '
           import json, sys
           from pathlib import Path
@@ -104,9 +104,9 @@ jobs:
               sys.exit(0)
           older = run_tests.read_seconds(sys.argv[3])
           Path(sys.argv[3]).write_text(json.dumps(run_tests.record_seconds(older, fresh), indent=2))
-          print(f"judge-caches: {len(fresh)} files measured, {len(older)} known before")
+          print(f"ci-caches: {len(fresh)} files measured, {len(older)} known before")
           print("saved=true", file=open(sys.argv[4], "a"))' \
-            "$PWD/harness" "$RUNNER_TEMP/judge-results.zip" "$RUNNER_TEMP/twinx-seconds.json" "$GITHUB_OUTPUT"
+            "$PWD/harness" "$RUNNER_TEMP/ci-results.zip" "$RUNNER_TEMP/twinx-seconds.json" "$GITHUB_OUTPUT"
 
       - name: Save twinx's seconds
         if: steps.record.outputs.saved == 'true'

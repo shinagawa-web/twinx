@@ -166,7 +166,7 @@ def pr_extra_lines(verdict):
 
 
 def markdown(verdict):
-    lines = [f"## judge: {'pass' if verdict['passed'] else 'fail'}", ""]
+    lines = [f"## ci: {'pass' if verdict['passed'] else 'fail'}", ""]
     if verdict["problems"]:
         lines += ["Problems:", ""] + [f"- {code(p)}" for p in verdict["problems"]] + [""]
     if verdict.get("build_errors"):
@@ -197,16 +197,16 @@ def markdown(verdict):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Decide whether a pull request into main passes the judge.")
+    parser = argparse.ArgumentParser(description="Decide whether a pull request into main passes ci.")
     parser.add_argument("--branch", required=True)
     parser.add_argument("--base", required=True, help="the main commit the pull request is judged against")
     parser.add_argument("--head", required=True, help="the pull request head commit")
     parser.add_argument("--build", required=True, choices=["success", "failure", "skipped"])
     parser.add_argument("--test", required=True, choices=["success", "failure", "skipped"])
-    parser.add_argument("--judge-tests", default="skipped", choices=["success", "failure", "skipped"],
-                        help="the pull request's harness/test_judge.py, run in a container by judge.sh unit")
+    parser.add_argument("--ci-tests", default="skipped", choices=["success", "failure", "skipped"],
+                        help="the pull request's harness/test_judge.py, run in a container by ci.sh unit")
     parser.add_argument("--build-errors",
-                        help="the compiler's error lines judge.sh saved when the build failed")
+                        help="the compiler's error lines ci.sh saved when the build failed")
     parser.add_argument("--harness", default=str(Path(__file__).resolve().parent),
                         help="main's harness, whose tests.toml and extra/ give main's states "
                              "and whose nginx-not-passing/ gives the subtests nginx does not pass")
@@ -214,7 +214,7 @@ def main():
                         help="the pull request changes only paths same_as_main.py lets through: not built or measured")
     parser.add_argument("--results", help="run_tests.py results for twinx built from the merged tree")
     parser.add_argument("--pr-extra-tests",
-                        help="the pull request's extra/*.t judge.yml took or kept main's copy of, as <state>\\t<name> lines")
+                        help="the pull request's extra/*.t ci.yml took or kept main's copy of, as <state>\\t<name> lines")
     parser.add_argument("--pr-states",
                         help="the pull request's states, read as data (run_tests.pr_states' JSON)")
     parser.add_argument("--verdict", required=True, help="where to write the verdict JSON")
@@ -227,7 +227,7 @@ def main():
         problems.append("cargo build failed")
     if args.test == "failure":
         problems.append("cargo test failed")
-    if args.judge_tests == "failure":
+    if args.ci_tests == "failure":
         problems.append("harness/test_judge.py failed")
     extra_tests = pr_extra_tests(args.pr_extra_tests)
     if args.docs_only:

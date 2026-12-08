@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-import judge
+import ci
 import run_tests
 
 
@@ -17,7 +17,7 @@ def record(result):
         found["subtests"] = subtests
     if result.get("skip_all"):
         found["skip_all"] = result["skip_all"]
-    why = judge.did_not_run(result)
+    why = ci.did_not_run(result)
     if why:
         found["did_not_run"] = why
     return found
@@ -43,7 +43,7 @@ def write(found, directory):
 def main():
     parser = argparse.ArgumentParser(
         description="Write harness/nginx-not-passing/: per test file run, the subtests nginx does not pass, "
-                    "from run_tests.py --nginx results (reference.json of a judge run). "
+                    "from run_tests.py --nginx results (reference.json of a ci run). "
                     "Rebuild it only when nginx or nginx-tests is upgraded.")
     parser.add_argument("reference", help="run_tests.py --nginx --out results")
     parser.add_argument("--out", default=str(run_tests.NOT_PASSING), help="the directory to write")

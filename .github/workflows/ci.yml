@@ -1,4 +1,4 @@
-name: judge
+name: ci
 
 on:
   pull_request_target:
@@ -6,7 +6,7 @@ on:
     branches: [main]
 
 concurrency:
-  group: judge-${{ github.event.pull_request.number }}
+  group: ci-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -27,7 +27,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(gh api "repos/${{ github.repository }}/commits/main" --jq .sha)
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "judge: no commit for main ($sha)" >&2; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "ci: no commit for main ($sha)" >&2; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
@@ -82,9 +82,9 @@ jobs:
         run: |
           cp -r harness "$RUNNER_TEMP/harness"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "JUDGE_DIR=$RUNNER_TEMP/judge" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/judge/out"
-          git rev-parse HEAD > "$RUNNER_TEMP/judge/out/base"
+          echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ci/out"
+          git rev-parse HEAD > "$RUNNER_TEMP/ci/out/base"
 
       - name: Start pulling the rust image
         run: |
@@ -94,9 +94,9 @@ jobs:
       - name: Take the pull request's extra tests
         run: |
           extra=harness/nginx-tests/extra
-          list="$JUDGE_DIR/out/pr-extra-tests"
+          list="$CI_DIR/out/pr-extra-tests"
           taken_dir="$RUNNER_TEMP/pr-extra-tests"
-          mkdir -p "$JUDGE_DIR/out" "$taken_dir"
+          mkdir -p "$CI_DIR/out" "$taken_dir"
           git fetch -q origin "pull/$PR_NUMBER/head" && [ "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD" ] || exit 0
           merged=$(git merge-tree --write-tree HEAD "$PR_HEAD") || exit 0
           tree=${merged%%$'\n'*}
@@ -120,7 +120,7 @@ jobs:
               printf '%s\t%s\n' "$taken" "$name" >> "$list"
             done
           [ ! -f "$list" ] || cat "$list"
-          states="$JUDGE_DIR/out/pr-states"
+          states="$CI_DIR/out/pr-states"
           python3 -I -c '
           import json, sys
           sys.path.insert(0, sys.argv[1])
@@ -140,7 +140,7 @@ jobs:
       - name: Name main's build
         id: keys
         shell: bash
-        run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
+        run: '"$RUNNER_TEMP/harness/ci-keys.sh" >> "$GITHUB_OUTPUT"'
 
       - name: Restore main's build
         id: deps-cache
@@ -161,8 +161,8 @@ jobs:
         env:
           SPLIT: ${{ needs.main.outputs.split }}
         run: |
-          [ ! -f "$RUNNER_TEMP/twinx-seconds.json" ] || cp "$RUNNER_TEMP/twinx-seconds.json" "$JUDGE_DIR/out/durations.json"
-          printf '%s\n' "$SPLIT" > "$JUDGE_DIR/out/split.json"
+          [ ! -f "$RUNNER_TEMP/twinx-seconds.json" ] || cp "$RUNNER_TEMP/twinx-seconds.json" "$CI_DIR/out/durations.json"
+          printf '%s\n' "$SPLIT" > "$CI_DIR/out/split.json"
 
       - name: Measure the pull request
         id: measure
@@ -171,22 +171,22 @@ jobs:
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
           SHARD: ${{ matrix.shard }}/4
           VERDICT_STEP: 'true'
-        run: '"$RUNNER_TEMP/harness/judge.sh" pr'
+        run: '"$RUNNER_TEMP/harness/ci.sh" pr'
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: judge-part-shard-${{ matrix.shard }}-${{ github.event.pull_request.number }}
+          name: ci-part-shard-${{ matrix.shard }}-${{ github.event.pull_request.number }}
           overwrite: true
           path: |
-            ${{ runner.temp }}/judge/out/base
-            ${{ runner.temp }}/judge/out/comment.md
-            ${{ runner.temp }}/judge/out/verdict.json
-            ${{ runner.temp }}/judge/out/pr-status
-            ${{ runner.temp }}/judge/out/results.json
-            ${{ runner.temp }}/judge/out/pr-extra-tests
-            ${{ runner.temp }}/judge/out/pr-states
-            ${{ runner.temp }}/judge/out/build-errors
+            ${{ runner.temp }}/ci/out/base
+            ${{ runner.temp }}/ci/out/comment.md
+            ${{ runner.temp }}/ci/out/verdict.json
+            ${{ runner.temp }}/ci/out/pr-status
+            ${{ runner.temp }}/ci/out/results.json
+            ${{ runner.temp }}/ci/out/pr-extra-tests
+            ${{ runner.temp }}/ci/out/pr-states
+            ${{ runner.temp }}/ci/out/build-errors
           if-no-files-found: ignore
 
   unit:
@@ -214,9 +214,9 @@ jobs:
         run: |
           cp -r harness "$RUNNER_TEMP/harness"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "JUDGE_DIR=$RUNNER_TEMP/judge" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/judge/out"
-          git rev-parse HEAD > "$RUNNER_TEMP/judge/out/base"
+          echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ci/out"
+          git rev-parse HEAD > "$RUNNER_TEMP/ci/out/base"
 
       - name: Start pulling the rust image
         run: |
@@ -226,7 +226,7 @@ jobs:
       - name: Name main's build
         id: keys
         shell: bash
-        run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
+        run: '"$RUNNER_TEMP/harness/ci-keys.sh" >> "$GITHUB_OUTPUT"'
 
       - name: Restore main's build with its unit tests
         id: deps-cache
@@ -240,22 +240,22 @@ jobs:
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
-        run: '"$RUNNER_TEMP/harness/judge.sh" unit'
+        run: '"$RUNNER_TEMP/harness/ci.sh" unit'
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: judge-part-unit-${{ github.event.pull_request.number }}
+          name: ci-part-unit-${{ github.event.pull_request.number }}
           overwrite: true
           path: |
-            ${{ runner.temp }}/judge/out/base
-            ${{ runner.temp }}/judge/out/comment.md
-            ${{ runner.temp }}/judge/out/verdict.json
-            ${{ runner.temp }}/judge/out/unit-status
+            ${{ runner.temp }}/ci/out/base
+            ${{ runner.temp }}/ci/out/comment.md
+            ${{ runner.temp }}/ci/out/verdict.json
+            ${{ runner.temp }}/ci/out/unit-status
           if-no-files-found: ignore
 
-  judge:
-    name: judge
+  ci:
+    name: ci
     needs: [main, shard, unit]
     if: always()
     runs-on: ubuntu-24.04
@@ -271,15 +271,15 @@ jobs:
       - name: Refuse pull requests from forks
         if: github.event.pull_request.head.repo.full_name != github.repository
         run: |
-          mkdir -p "$RUNNER_TEMP/judge/out"
-          echo "JUDGE_DIR=$RUNNER_TEMP/judge" >> "$GITHUB_ENV"
-          printf '## judge: fail\n\nPull requests from forks are not judged. Push the branch to this repository and open the pull request from there.\n' > "$RUNNER_TEMP/judge/out/comment.md"
-          echo "judge: pull requests from forks are not judged; push the branch to this repository" >&2
+          mkdir -p "$RUNNER_TEMP/ci/out"
+          echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
+          printf '## ci: fail\n\nPull requests from forks are not judged. Push the branch to this repository and open the pull request from there.\n' > "$RUNNER_TEMP/ci/out/comment.md"
+          echo "ci: pull requests from forks are not judged; push the branch to this repository" >&2
           exit 1
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: judge-part-*-${{ github.event.pull_request.number }}
+          pattern: ci-part-*-${{ github.event.pull_request.number }}
           path: ${{ runner.temp }}/parts-download
         continue-on-error: true
 
@@ -290,33 +290,33 @@ jobs:
           SHARD_RESULT: ${{ needs.shard.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
         run: |
-          JUDGE_DIR=$RUNNER_TEMP/judge PARTS=$RUNNER_TEMP/parts
-          printf 'JUDGE_DIR=%s\nPARTS=%s\n' "$JUDGE_DIR" "$PARTS" >> "$GITHUB_ENV"
-          mkdir -p "$PARTS" "$JUDGE_DIR/out"
+          CI_DIR=$RUNNER_TEMP/ci PARTS=$RUNNER_TEMP/parts
+          printf 'CI_DIR=%s\nPARTS=%s\n' "$CI_DIR" "$PARTS" >> "$GITHUB_ENV"
+          mkdir -p "$PARTS" "$CI_DIR/out"
           problem=
           [ "$SHARD_RESULT" = success ] || problem="the nginx-tests shards did not finish ($SHARD_RESULT)"
           [ "$UNIT_RESULT" = success ] || problem="${problem:+$problem; }the unit-test job did not finish ($UNIT_RESULT)"
           for i in 1 2 3 4; do
-            d="$RUNNER_TEMP/parts-download/judge-part-shard-$i-$PR_NUMBER"
+            d="$RUNNER_TEMP/parts-download/ci-part-shard-$i-$PR_NUMBER"
             [ -d "$d" ] && cp -r "$d" "$PARTS/shard-$i" || problem="${problem:+$problem; }no results from shard $i"
           done
-          d="$RUNNER_TEMP/parts-download/judge-part-unit-$PR_NUMBER"
+          d="$RUNNER_TEMP/parts-download/ci-part-unit-$PR_NUMBER"
           [ -d "$d" ] && cp -r "$d" "$PARTS/unit" || problem="${problem:+$problem; }no status from the unit tests"
           bases=$(cat "$PARTS"/*/base 2>/dev/null | sort -u)
           [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]] || problem="${problem:+$problem; }no commit of main from the main job"
           if [ -z "$problem" ] && [ "$bases" != "$MAIN_SHA" ]; then
-            problem="the jobs judged against commits of main other than $MAIN_SHA; re-run the judge"
+            problem="the jobs judged against commits of main other than $MAIN_SHA; re-run ci"
           fi
           for v in "$PARTS"/*/verdict.json; do
             [ -f "$v" ] && grep -q 'does not merge cleanly' "$v" && [ -f "${v%/*}/comment.md" ] || continue
-            cp "${v%/*}/comment.md" "$JUDGE_DIR/out/comment.md"
-            cp "$v" "$JUDGE_DIR/out/verdict.json"
-            echo "judge: the pull request does not merge cleanly into main" >&2
+            cp "${v%/*}/comment.md" "$CI_DIR/out/comment.md"
+            cp "$v" "$CI_DIR/out/verdict.json"
+            echo "ci: the pull request does not merge cleanly into main" >&2
             exit 1
           done
           if [ -n "$problem" ]; then
-            printf '## judge: fail\n\nThe judge did not finish: %s. See the workflow run.\n' "$problem" > "$JUDGE_DIR/out/comment.md"
-            echo "judge: $problem" >&2
+            printf '## ci: fail\n\nCI did not finish: %s. See the workflow run.\n' "$problem" > "$CI_DIR/out/comment.md"
+            echo "ci: $problem" >&2
             exit 1
           fi
           echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
@@ -333,16 +333,16 @@ jobs:
           BASE: ${{ steps.base.outputs.sha }}
         run: |
           git merge-base --is-ancestor "$BASE" origin/main ||
-            { echo "judge: $BASE is not a commit of main" >&2; exit 1; }
+            { echo "ci: $BASE is not a commit of main" >&2; exit 1; }
           git fetch -q origin "pull/$PR_NUMBER/head"
           git cat-file -e "$PR_HEAD^{commit}" ||
-            { echo "judge: no commit $PR_HEAD of the pull request" >&2; exit 1; }
+            { echo "ci: no commit $PR_HEAD of the pull request" >&2; exit 1; }
           cp -r harness "$RUNNER_TEMP/harness"
 
-      - name: Judge the pull request
+      - name: Aggregate the pull request's results
         env:
           BASE: ${{ steps.base.outputs.sha }}
-        run: '"$RUNNER_TEMP/harness/judge.sh" aggregate'
+        run: '"$RUNNER_TEMP/harness/ci.sh" aggregate'
 
       - name: Require a verdict that passes
         run: |
@@ -351,38 +351,38 @@ jobs:
           try:
               passed = json.load(open(sys.argv[1])).get("passed") is True
           except (OSError, ValueError, AttributeError) as e:
-              sys.exit(f"judge: no verdict ({e})")
-          sys.exit(0 if passed else "judge: the verdict does not pass")' "$JUDGE_DIR/out/verdict.json"
+              sys.exit(f"ci: no verdict ({e})")
+          sys.exit(0 if passed else "ci: the verdict does not pass")' "$CI_DIR/out/verdict.json"
 
       - name: Summary
         if: always()
-        run: '[ -f "$JUDGE_DIR/out/comment.md" ] && cat "$JUDGE_DIR/out/comment.md" >> "$GITHUB_STEP_SUMMARY" || true'
+        run: '[ -f "$CI_DIR/out/comment.md" ] && cat "$CI_DIR/out/comment.md" >> "$GITHUB_STEP_SUMMARY" || true'
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: judge-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          name: ci-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/judge/out/results.json
-            ${{ runner.temp }}/judge/out/verdict.json
-            ${{ runner.temp }}/judge/out/comment.md
+            ${{ runner.temp }}/ci/out/results.json
+            ${{ runner.temp }}/ci/out/verdict.json
+            ${{ runner.temp }}/ci/out/comment.md
           if-no-files-found: ignore
 
   comment:
-    needs: judge
-    if: ${{ !cancelled() && needs.judge.result != 'skipped' }}
+    needs: ci
+    if: ${{ !cancelled() && needs.ci.result != 'skipped' }}
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: judge-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          name: ci-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
         continue-on-error: true
       - name: Comment the verdict on the pull request
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          [ -f comment.md ] || printf '## judge: fail\n\nThe judge did not finish; see the workflow run.\n' > comment.md
+          [ -f comment.md ] || printf '## ci: fail\n\nCI did not finish; see the workflow run.\n' > comment.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file comment.md

@@ -1,6 +1,6 @@
 # Performance measurements
 
-`perf/` measures twinx releases and pull requests against nginx under the same load, to show the scenarios where twinx spends more than nginx. Recorded only: it is not part of the judge, the twinx loop does not act on it, and a human reads it and opens issues. It was a repository of its own, shinagawa-web/twinx-perf, until it moved here at its commit 2b16a57.
+`perf/` measures twinx releases and pull requests against nginx under the same load, to show the scenarios where twinx spends more than nginx. Recorded only: it is not part of CI, the twinx loop does not act on it, and a human reads it and opens issues. It was a repository of its own, shinagawa-web/twinx-perf, until it moved here at its commit 2b16a57.
 
 ```
 perf/run.sh v0.4.0              # measure a tag against nginx, and keep nginx's measurements
