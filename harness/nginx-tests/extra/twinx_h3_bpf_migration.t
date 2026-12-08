@@ -116,6 +116,12 @@ $s->path_response($frame->{data}) if $frame;
 $s->h3_body('', $sid, {});
 is(data($s, $sid), $pid, 'same worker after reload and port change');
 
+for (1 .. 100) {
+	my @e = $t->read_file('error.log') =~ /worker process \d+ exited with code/g;
+	last if @e >= 2;
+	select undef, undef, undef, 0.1;
+}
+
 my $n = Test::Nginx::HTTP3->new();
 my $new = $n && data($n, $n->new_stream());
 like($new, qr/^\d+$/, 'new connection after reload');
