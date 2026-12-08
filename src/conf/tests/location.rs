@@ -211,8 +211,8 @@ fn hash_errors_in_nginx_order() {
     let two = "server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8080; }";
     assert_eq!(build_text(&format!("http {{ server_names_hash_max_size 0; types_hash_max_size 0; {two} }}")).unwrap_err(), "could not build types_hash, you should increase types_hash_max_size: 0");
     assert_eq!(build_text("http { map_hash_max_size 0; types_hash_max_size 0; map $uri $m { a 1; } server { } }").unwrap_err(), "could not build map_hash, you should increase map_hash_max_size: 0");
-    assert_eq!(build_text("http { proxy_headers_hash_max_size 0; referer_hash_max_size 0; server { valid_referers a.com; } }").unwrap_err(), "could not build referer_hash, you should increase referer_hash_max_size: 0");
-    assert_eq!(build_text("http { types_hash_max_size 0; referer_hash_max_size 0; server { types_hash_max_size 1024; valid_referers a.com; } server { } }").unwrap_err(), "could not build types_hash, you should increase types_hash_max_size: 0");
+    assert_eq!(build_text("http { proxy_headers_hash_max_size 0; server { referer_hash_max_size 0; valid_referers a.com; } }").unwrap_err(), "could not build referer_hash, you should increase referer_hash_max_size: 0");
+    assert_eq!(build_text("http { types_hash_max_size 0; server { types_hash_max_size 1024; referer_hash_max_size 0; valid_referers a.com; } server { } }").unwrap_err(), "could not build types_hash, you should increase types_hash_max_size: 0");
     assert_eq!(build_text("http { variables_hash_max_size 0; proxy_headers_hash_max_size 0; server { } }").unwrap_err(), "could not build proxy_headers_hash, you should increase proxy_headers_hash_max_size: 0");
     assert_eq!(build_text(&format!("http {{ server_names_hash_max_size 0; variables_hash_max_size 0; {two} }}")).unwrap_err(), "could not build variables_hash, you should increase variables_hash_max_size: 0");
 }
