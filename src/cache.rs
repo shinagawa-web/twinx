@@ -160,6 +160,7 @@ struct Head {
     newest: usize,
     oldest: usize,
     warm: bool,
+    reach: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -229,7 +230,14 @@ struct Table<'a> {
 impl Table<'_> {
     fn window(&self, md5: &[u8; 16]) -> impl Iterator<Item = usize> + use<> {
         let (n, home) = (self.slots.len(), u64::from_le_bytes(md5[..8].try_into().unwrap()) as usize);
-        (0..n.min(64)).map(move |i| (home % n + i) % n)
+        (0..n.min(self.head.reach.max(64))).map(move |i| (home % n + i) % n)
+    }
+
+    fn free(&mut self, md5: &[u8; 16]) -> Option<usize> {
+        let (n, home) = (self.slots.len(), u64::from_le_bytes(md5[..8].try_into().unwrap()) as usize);
+        let d = (0..n).find(|&d| !self.slots[(home % n + d) % n].taken)?;
+        self.head.reach = self.head.reach.max(d + 1);
+        Some((home % n + d) % n)
     }
 
     fn find(&self, md5: &[u8; 16]) -> Option<usize> {
@@ -322,7 +330,7 @@ impl Zone {
             let now = crate::clock::seconds();
             if let Some(i) = t.find(&md5) { t.slots[i].accessed = now; t.push(i); return true }
             if t.head.count >= t.capacity { t.head.watermark = t.head.count - t.head.count / 8; return false }
-            let Some(i) = t.window(&md5).find(|&i| !t.slots[i].taken) else { return false };
+            let Some(i) = t.free(&md5) else { return false };
             t.slots[i] = Slot { taken: true, md5, accessed: now, exists: true, ..Slot::default() };
             t.head.count += 1;
             t.link(i);
@@ -1036,6 +1044,20 @@ mod tests {
         assert!(temp.join("0000000001").exists() && nginx_temp.exists());
         assert!(!dir.join("ab").join("junk").exists());
         assert_eq!(z.keys.locked(|t| t.head.count), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loader_adds_a_file_past_a_full_window() {
+        let (z, dir) = zone("fullwindow", 1 << 20, (u64::MAX, 0), Manager::default());
+        std::fs::create_dir_all(&dir).unwrap();
+        let md5 = |i: u8| { let mut m = [0u8; 16]; m[15] = i; m };
+        let path = |m: &[u8; 16]| dir.join(m.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        for i in 0..=64 { std::fs::write(path(&md5(i)), b"12345678").unwrap() }
+        assert_eq!(z.load(), None);
+        assert_eq!(z.keys.locked(|t| t.head.count), 65);
+        assert!(z.keys.locked(|t| t.find(&md5(64)).is_some()));
+        assert!((0..=64).all(|i| path(&md5(i)).is_file()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
