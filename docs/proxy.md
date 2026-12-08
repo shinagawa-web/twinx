@@ -14,6 +14,35 @@ It has:
 - gzip
 - Static files
 
+## PKCS#11 keys
+
+`ssl_certificate_key` takes a key on a PKCS#11 token as nginx does, in http, stream and mail, and so do `proxy_ssl_certificate_key` and the other upstream `*_ssl_certificate_key` directives:
+
+- `engine:pkcs11:<id>`, where the id is a slot and key id (`0:01`, `id_01`, `label_name`) or a `pkcs11:` URI, as libp11's engine reads it
+- `store:pkcs11:<uri>`, a `pkcs11:` URI, as pkcs11-provider reads it
+
+twinx does not load OpenSSL engines or providers. It reads the pkcs11 engine and provider sections of openssl.cnf, opens the PKCS#11 module itself with cryptoki, finds the key on the token, and signs with it there; the key does not leave the token.
+
+It reads openssl.cnf from `OPENSSL_CONF`, or `/usr/lib/ssl/openssl.cnf` without it, once per process. Of it, it reads:
+
+- for `engine:`, the engine section whose `engine_id` is `pkcs11`: `MODULE_PATH`, `PIN` and `init`
+- for `store:`, the provider section whose `identity` is `pkcs11`: `activate`, `pkcs11-module-path` and `pkcs11-module-token-pin` (a PIN, or `file:` and a path)
+
+Other entries are skipped; `dynamic_path` names the engine's shared object, which twinx does not load.
+
+The module is found in this order:
+
+- `engine:`: `MODULE_PATH`, then the `PKCS11_MODULE_PATH` environment variable
+- `store:`: the `PKCS11_PROVIDER_MODULE` environment variable, then `pkcs11-module-path`
+
+Without either, twinx uses p11-kit's proxy module (`p11-kit-proxy.so`), as Debian's libp11 and pkcs11-provider do.
+
+The PIN comes from `pin-value` or `pin-source` in the URI (`pin-source` takes `file:`, a path, or `env:` and a variable name), then from openssl.cnf (`PIN`, `pkcs11-module-token-pin`). For `store:` keys without either, it is the first line of `ssl_password_file`, as nginx passes it to the provider. A `store:` key needs the pkcs11 provider section with `activate = 1`; without it, twinx fails as nginx does, with `OSSL_STORE_open() failed`.
+
+Errors are nginx's: `cannot load certificate key "...": ENGINE_load_private_key() failed` or `OSSL_STORE_load() failed`. `harness/nginx-tests/extra/twinx_pkcs11_keys.t` checks `store:` keys on a SoftHSM token in http, stream, mail and `proxy_ssl_certificate_key`.
+
+No `differs` note is recorded for PKCS#11 keys.
+
 ## What it does not have yet
 
 Of a reverse proxy, it does not have yet:
