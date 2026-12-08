@@ -203,7 +203,6 @@ sub http_daemon {
 			$client->sysread(my $buf, 4096) or last;
 			$r .= $buf;
 			last if $r =~ /^GET \/(rate|small).*\x0d\x0a\x0d\x0a/s;
-			last if $r =~ /\x0d\x0a\x0d\x0a(.*)$/s && complete($r, length $1);
 		}
 
 		($method, $uri) = ($1, $2) if $r =~ /^(\S+) (\S+)/;
@@ -237,11 +236,4 @@ sub http_daemon {
 
 		close $client;
 	}
-}
-
-sub complete {
-	my ($r, $got) = @_;
-	my ($head, $body) = split /\x0d\x0a\x0d\x0a/, $r, 2;
-	return $body =~ /(^|\x0d\x0a)0\x0d\x0a\x0d\x0a$/ if $head =~ /^Transfer-Encoding: chunked/mi;
-	return $head =~ /^Content-Length: (\d+)/mi ? $got >= $1 && $got > 0 : $got == 0 && $head !~ /^Content-Length/mi;
 }
