@@ -68,7 +68,7 @@ pub fn exec(config: &crate::conf::Config, fds: &[RawFd]) -> Result<pid_t, String
     let args: Vec<CString> = std::env::args_os().filter_map(|a| CString::new(a.into_vec()).ok()).collect();
     let Some(path) = args.first().cloned() else { return Err("no binary to execute".into()) };
     let value: String = fds.iter().map(|fd| format!("{fd};")).collect();
-    let env: Vec<CString> = config.environment(std::env::vars_os()).into_iter().filter(|(k, _)| k != VAR).chain([(VAR.into(), value.into())])
+    let env: Vec<CString> = config.environment(std::env::vars_os()).into_iter().filter(|(k, _)| k != VAR && k != crate::bpf::MAPS).chain([(VAR.into(), value.into()), (crate::bpf::MAPS.into(), crate::bpf::export().into())])
         .filter_map(|(k, v): (OsString, OsString)| CString::new([k.into_vec(), b"=".to_vec(), v.into_vec()].concat()).ok()).collect();
     let argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
     let envp: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).chain([std::ptr::null()]).collect();

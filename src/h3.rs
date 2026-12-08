@@ -68,10 +68,6 @@ pub fn inherit(list: &[(UdpSocket, SocketAddr)]) {
     sockets.extend(list.iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))));
 }
 
-pub fn fds() -> Vec<std::os::fd::RawFd> {
-    SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| std::os::fd::AsRawFd::as_raw_fd(&s.0)).collect()
-}
-
 pub fn sockets() -> Vec<(std::os::fd::RawFd, SocketAddr)> {
     SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| (std::os::fd::AsRawFd::as_raw_fd(&s.0), s.1)).collect()
 }
