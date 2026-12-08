@@ -451,12 +451,7 @@ impl Zone {
 
     fn save_through(&self, key: &str, e: &Entry, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<(), String> {
         let Some(dir) = &self.dir else { return Ok(()) };
-        if !temp_dir.is_dir() {
-            let at = crate::spool::temp_path(temp_dir, levels);
-            let first = at.strip_prefix(temp_dir).ok().and_then(|p| p.components().next()).map_or_else(|| at.clone(), |c| temp_dir.join(c));
-            let call = if levels.is_empty() { "open()" } else { "mkdir()" };
-            return Err(crate::spool::failed(call, &first, &std::io::Error::from_raw_os_error(2)));
-        }
+        temp_dir_there(temp_dir, levels)?;
         let (mut f, temp) = crate::spool::open_new(temp_dir, levels)?;
         let file = self.file(dir, key);
         let moved = std::io::Write::write_all(&mut f, &encode(key, e)).and_then(|()| { drop(f); owner_dirs(file.parent().unwrap_or(dir)) })
@@ -496,6 +491,12 @@ impl Zone {
         (e.until, e.updating) = (until, updating);
         if let Some((names, request)) = vary { e.variant = variant(&names, request); e.vary = names; }
         self.save(key, e);
+    }
+
+    pub fn temp_ready(&self, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<(), String> {
+        if self.dir.is_none() { return Ok(()) }
+        temp_dir_there(temp_dir, levels)?;
+        crate::spool::open_new(temp_dir, levels).map(|(_, temp)| { let _ = std::fs::remove_file(&temp); })
     }
 
     pub fn put(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, Vec<(String, String)>), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<(&std::path::Path, &[usize])>) -> Option<String> {
@@ -539,6 +540,14 @@ impl Zone {
             tokio::time::sleep(aged.min(deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(500))).await;
         }
     }
+}
+
+fn temp_dir_there(temp_dir: &std::path::Path, levels: &[usize]) -> Result<(), String> {
+    if temp_dir.is_dir() { return Ok(()) }
+    let at = crate::spool::temp_path(temp_dir, levels);
+    let first = at.strip_prefix(temp_dir).ok().and_then(|p| p.components().next()).map_or_else(|| at.clone(), |c| temp_dir.join(c));
+    let call = if levels.is_empty() { "open()" } else { "mkdir()" };
+    Err(crate::spool::failed(call, &first, &std::io::Error::from_raw_os_error(2)))
 }
 
 fn numbered(file: &std::path::Path, add: u64) -> std::path::PathBuf {

@@ -16,7 +16,7 @@ select STDOUT; $| = 1;
 use Digest::MD5 qw/ md5_hex /;
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(32);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(33);
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
@@ -89,7 +89,7 @@ ok(-f "$d/temp/" . substr($m, -1) . '/' . substr($m, -3, 2) . "/$m",
 rmdir "$d/gone" or die "rmdir: $!";
 is(state('/gone/a?z=temp'), 'MISS 1', 'use_temp_path=off, temp path gone');
 is(state('/gone/a?z=temp'), 'HIT 1', 'use_temp_path=off, temp path gone, cached');
-get('/gone/b?z=on');
+is(get('/gone/b?z=on'), '', 'use_temp_path=on, temp path gone, no answer');
 unlike(get('/gone/b?z=on'), qr/X-C: HIT/, 'use_temp_path=on, temp path gone, not cached');
 
 is(state('/flat/a'), 'MISS 1', 'file');
