@@ -405,6 +405,8 @@ pub struct ServerTls {
     depth: usize,
     named: Option<Named>,
     ocsp: Option<crate::ocsp::Ocsp>,
+    #[allow(dead_code)]
+    pub(crate) ktls: bool,
 }
 
 pub const BUILTIN: usize = 20480;
@@ -660,6 +662,7 @@ pub struct Options {
     pub stapling: Option<Stapling>,
     pub client_ca: Option<PathBuf>,
     pub tls13: Option<Vec<rustls::SupportedCipherSuite>>,
+    pub ktls: bool,
 }
 
 const CIPHER_NAMES: &[(rustls::CipherSuite, &str)] = &[
@@ -682,10 +685,27 @@ const CIPHER_ALIASES: &[(&str, u8)] = &[
     ("PSK", 0), ("kPSK", 0), ("aPSK", 0), ("kRSAPSK", 0), ("kECDHEPSK", 0), ("kDHEPSK", 0), ("SRP", 0), ("kSRP", 0), ("aSRP", 0),
 ];
 
+const OTHER_CIPHER_NAMES: &[&str] = &[
+    "CAMELLIA128-SHA", "CAMELLIA256-SHA", "CAMELLIA128-SHA256", "CAMELLIA256-SHA256",
+    "ECDHE-ECDSA-CAMELLIA128-SHA256", "ECDHE-ECDSA-CAMELLIA256-SHA384", "ECDHE-RSA-CAMELLIA128-SHA256", "ECDHE-RSA-CAMELLIA256-SHA384",
+    "ARIA128-GCM-SHA256", "ARIA256-GCM-SHA384", "ECDHE-ECDSA-ARIA128-GCM-SHA256", "ECDHE-ECDSA-ARIA256-GCM-SHA384",
+    "ECDHE-ARIA128-GCM-SHA256", "ECDHE-ARIA256-GCM-SHA384", "DHE-RSA-ARIA128-GCM-SHA256", "DHE-RSA-ARIA256-GCM-SHA384",
+    "AES128-CCM8", "AES256-CCM8", "ECDHE-ECDSA-AES128-CCM8", "ECDHE-ECDSA-AES256-CCM8", "DHE-RSA-AES128-CCM8", "DHE-RSA-AES256-CCM8",
+];
+
+fn tls13_suites() -> impl Iterator<Item = rustls::SupportedCipherSuite> {
+    rustls::crypto::ring::DEFAULT_CIPHER_SUITES.iter().filter(|s| s.tls13().is_some()).copied()
+}
+
 pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
+    tls12_ciphers(list)?.map(|tls12| tls13_suites().chain(tls12).collect())
+}
+
+fn tls12_ciphers(list: &str) -> Result<Result<Vec<rustls::SupportedCipherSuite>, String>, String> {
     let refuse = || format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
     let mut order: Vec<(usize, bool)> = (0..CIPHER_NAMES.len()).map(|i| (i, false)).collect();
-    let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || CIPHERS.iter().any(|c| c.1 == part && part.starts_with("DHE-"));
+    let named = |part: &str| CIPHERS.iter().any(|c| c.1 == part && c.0 >> 8 != 0x13 && !part.ends_with("_SCSV")) || OTHER_CIPHER_NAMES.contains(&part);
+    let dhe = |part: &str| ["DH", "DHE", "EDH", "kDHE", "kEDH"].contains(&part) || (named(part) && part.starts_with("DHE-"));
     let mut only_dhe: Option<bool> = None;
     let (rest, mut known) = match list.strip_prefix("DEFAULT") {
         Some(rest) => { order.iter_mut().for_each(|e| e.1 = true); (rest.strip_prefix(':').unwrap_or(rest), true) }
@@ -700,7 +720,7 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
         } else {
             body.split('+').map(|part| match CIPHER_NAMES.iter().position(|n| n.1 == part) {
                 Some(i) => Some(1u8 << i),
-                None if dhe(part) && part.contains('-') => Some(0),
+                None if named(part) => Some(0),
                 None => CIPHER_ALIASES.iter().find(|a| a.0 == part).map(|a| a.1),
             }).try_fold(0x3fu8, |set, part| Some(set & part?))
         };
@@ -726,17 +746,18 @@ pub fn ciphers(list: &str) -> Result<Vec<rustls::SupportedCipherSuite>, String> 
     let all = rustls::crypto::ring::DEFAULT_CIPHER_SUITES;
     let suite = |i: usize| all.iter().find(|s| s.suite() == CIPHER_NAMES[i].0).copied();
     let tls12: Vec<_> = order.iter().filter(|e| e.1).filter_map(|e| suite(e.0)).collect();
-    if tls12.is_empty() && known && only_dhe == Some(true) { return Err(DHE_ONLY.to_string()) }
-    if tls12.is_empty() { return Err(if known { refuse() } else { format!("SSL_CTX_set_cipher_list(\"{list}\") failed") }) }
-    Ok(all.iter().filter(|s| s.tls13().is_some()).copied().chain(tls12).collect())
+    if tls12.is_empty() && !known { return Err(format!("SSL_CTX_set_cipher_list(\"{list}\") failed")) }
+    if tls12.is_empty() { return Ok(Err(if only_dhe == Some(true) { DHE_ONLY.to_string() } else { refuse() })) }
+    Ok(Ok(tls12))
 }
 
 pub const DHE_ONLY: &str = "\"ssl_ciphers\" allowing only DHE cipher suites is not implemented by twinx";
 
 pub fn server_ciphers(list: &str, protocols: [bool; 2]) -> Result<Vec<rustls::SupportedCipherSuite>, String> {
-    match ciphers(list) {
-        Err(e) if e == DHE_ONLY && protocols[1] => Ok(rustls::crypto::ring::DEFAULT_CIPHER_SUITES.iter().filter(|s| s.tls13().is_some()).copied().collect()),
-        suites => suites,
+    match tls12_ciphers(list)? {
+        Ok(tls12) => Ok(tls13_suites().chain(tls12).collect()),
+        Err(_) if protocols[1] => Ok(tls13_suites().collect()),
+        Err(e) => Err(e),
     }
 }
 
@@ -865,7 +886,8 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let keys = Rotated::new(sessions.zone.map(|z| (z, sessions.timeout)), file)?;
     if sessions.tickets && !sessions.early_data { config.ticketer = Arc::new(Timed(keys, sessions.timeout, context)); }
     if sessions.early_data { config.max_early_data_size = 16384; }
-    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp })
+    config.enable_secret_extraction = options.ktls;
+    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls })
 }
 
 impl ServerTls {
@@ -1589,6 +1611,42 @@ pub async fn connect(tcp: TcpStream, (peer, name): (IpAddr, Option<&str>), timeo
     }
 }
 
+const MAX_RECORD: usize = 16384 + 2048;
+
+#[allow(dead_code)]
+pub async fn read_record<S: tokio::io::AsyncRead + Unpin>(io: &mut S, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+    let start = buf.len();
+    buf.resize(start + 5, 0);
+    io.read_exact(&mut buf[start..]).await?;
+    let len = usize::from(u16::from_be_bytes([buf[start + 3], buf[start + 4]]));
+    if len > MAX_RECORD { return Err(std::io::ErrorKind::InvalidData.into()) }
+    buf.resize(start + 5 + len, 0);
+    io.read_exact(&mut buf[start + 5..]).await?;
+    Ok(5 + len)
+}
+
+async fn flush_tls<S: tokio::io::AsyncWrite + Unpin>(io: &mut S, conn: &mut rustls::ServerConnection) -> Option<()> {
+    let mut out = Vec::new();
+    while conn.wants_write() { conn.write_tls(&mut out).ok()?; }
+    if !out.is_empty() { io.write_all(&out).await.ok()?; }
+    Some(())
+}
+
+#[allow(dead_code)]
+pub async fn handshake_records<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: &mut S, conn: &mut rustls::ServerConnection) -> Option<()> {
+    let mut record = Vec::new();
+    loop {
+        flush_tls(io, conn).await?;
+        if !conn.is_handshaking() { return Some(()) }
+        record.clear();
+        read_record(io, &mut record).await.ok()?;
+        let mut data = &record[..];
+        while !data.is_empty() { if conn.read_tls(&mut data).ok()? == 0 { return None } }
+        if conn.process_new_packets().is_err() { let _ = flush_tls(io, conn).await; return None }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2034,10 +2092,16 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             assert!(server_ciphers(list, [true, true]).unwrap().iter().all(|s| s.tls13().is_some()), "{list}");
         }
         assert_eq!(tls12("DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256").unwrap(), "RSA-AES128-GCM-SHA256");
-        assert_eq!(server_ciphers("DHE:RSA", [true, true]).unwrap_err(), "\"ssl_ciphers\" value \"DHE:RSA\" is not implemented by twinx");
         let refused = |list: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx");
-        for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL"] {
+        for list in ["DHE:RSA", "HIGH:!ECDH", "HIGH:!ECDHE", "aNULL", "AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA", "AES128-SHA:CAMELLIA128-SHA", "ECDHE-RSA-AES128-SHA256+aRSA", "DHE-RSA-AES128-GCM-SHA256:AES128-SHA", "ARIA128-GCM-SHA256", "ECDHE-ECDSA-AES128-CCM8"] {
             assert_eq!(tls12(list).unwrap_err(), refused(list));
+            assert_eq!(server_ciphers(list, [true, false]).unwrap_err(), refused(list));
+            let tls13 = server_ciphers(list, [true, true]).unwrap();
+            assert!(!tls13.is_empty() && tls13.iter().all(|s| s.tls13().is_some()), "{list}");
+        }
+        for list in ["HIGH:@SECLEVEL=0", "HIGH:DEFAULT", "SUITEB128"] {
+            assert_eq!(tls12(list).unwrap_err(), refused(list));
+            assert_eq!(server_ciphers(list, [true, true]).unwrap_err(), refused(list));
         }
         assert_eq!(tls12("EECDH+AESGCM:EECDH+CHACHA20:EECDH").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("AES128:AES256").unwrap(), "ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384");
@@ -2047,8 +2111,9 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(tls12("AES128+aRSA:ECDHE-ECDSA-AES256-GCM-SHA384").unwrap(), "RSA-AES128-GCM-SHA256:ECDSA-AES256-GCM-SHA384");
         assert_eq!(tls12("ECDH:!AES").unwrap(), "ECDSA-CHACHA20-POLY1305:RSA-CHACHA20-POLY1305");
         assert_eq!(tls12("FIPS").unwrap(), "ECDSA-AES256-GCM-SHA384:RSA-AES256-GCM-SHA384:ECDSA-AES128-GCM-SHA256:RSA-AES128-GCM-SHA256");
-        for list in ["RC4", "AEAD"] {
+        for list in ["RC4", "AEAD", "NOSUCH-CIPHER", "TLS_EMPTY_RENEGOTIATION_INFO_SCSV", "AES128-GCM-SHA257"] {
             assert_eq!(tls12(list).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
+            assert_eq!(server_ciphers(list, [true, true]).unwrap_err(), format!("SSL_CTX_set_cipher_list(\"{list}\") failed"));
         }
         assert_eq!(tls12("1").unwrap_err(), "SSL_CTX_set_cipher_list(\"1\") failed");
         assert_eq!(tls12("@STRENGTH").unwrap_err(), "SSL_CTX_set_cipher_list(\"@STRENGTH\") failed");
@@ -2073,7 +2138,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = dir();
         let names = [(&*dir.join("$ssl_server_name"), &*dir.join("k.pem"))];
         let files = (&names[..], None);
-        let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
+        let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
         let tls = server(files, Some(Some(Arc::new(CertCache::new(4, 60, 10)))), &[], options.clone()).unwrap();
         let addrs = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap());
         assert!(tls.for_connection(addrs, "c.pem").is_some());
@@ -2431,7 +2496,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = dir();
         crate::stream::block_on(async {
             let (c, k) = (dir.join("c.pem"), dir.join("k.pem"));
-            let options = Options { verify: true, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
+            let options = Options { verify: true, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
             let tls = Arc::new(server((&[(&c, &k)], None), None, &[&c], options).unwrap());
             for signed in [true, false] {
                 let (l, addr) = listener().await;
@@ -2675,5 +2740,70 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(check("k", &pem("DH PARAMETERS", &[0x30, 0])).unwrap_err().starts_with("PEM_read_bio_DHparams(\"F\") failed (SSL: "));
         assert_eq!(dhparam(&dir.join("nosuch")).unwrap_err(), format!("BIO_new_file(\"{}\") failed", dir.join("nosuch").display()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn options_ktls_turns_on_secret_extraction_in_http_stream_and_mail_servers() {
+        let dir = dir();
+        let tls = "ssl_certificate c.pem; ssl_certificate_key k.pem;";
+        for (option, on) in [(Some("KTLS"), true), (Some("-KTLS"), false), (Some("SessionTicket,ktls"), true), (None, false)] {
+            let command = option.map_or_else(String::new, |o| format!("ssl_conf_command Options {o};"));
+            let build = |text: String| crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), Path::new("t")).unwrap(), &dir).unwrap();
+            let http = build(format!("http {{ server {{ listen 127.0.0.1:8443 ssl; {tls} {command} }} }}"));
+            let stream = build(format!("stream {{ server {{ listen 127.0.0.1:9443 ssl; {tls} {command} return x; }} }}"));
+            let mail = build(format!("mail {{ auth_http 127.0.0.1:1; server {{ listen 127.0.0.1:9993 ssl; protocol imap; {tls} {command} }} }}"));
+            let servers = [http.servers[0].tls.as_ref().unwrap(), stream.stream[0].tls.as_deref().unwrap(), mail.mail[0].tls.as_deref().unwrap()];
+            for server in servers {
+                assert_eq!((server.ktls, server.config.enable_secret_extraction), (on, on), "{option:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_read_stops_at_the_record_boundary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut server = l.accept().await.unwrap().0;
+            client.write_all(&[0x16, 3, 3, 0, 3, b'a', b'b', b'c', b'a', b'p', b'p']).await.unwrap();
+            let mut record = vec![9];
+            assert_eq!(read_record(&mut server, &mut record).await.unwrap(), 8);
+            assert_eq!(record, [9, 0x16, 3, 3, 0, 3, b'a', b'b', b'c']);
+            let mut rest = [0u8; 3];
+            server.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, b"app");
+            client.write_all(&[0x17, 3, 3, 0xff, 0xff]).await.unwrap();
+            assert_eq!(read_record(&mut server, &mut Vec::new()).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        });
+    }
+
+    #[test]
+    fn a_record_exact_handshake_leaves_application_data_in_the_socket() {
+        use tokio::io::AsyncWriteExt;
+        let dir = dir();
+        crate::stream::block_on(async {
+            for protocols in ["TLSv1.2", "TLSv1.3"] {
+                let (l, addr) = listener().await;
+                let text = format!("stream {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols {protocols}; ssl_conf_command Options KTLS; return x; }} }}");
+                let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), Path::new("t")).unwrap(), &dir).unwrap();
+                let server = config.stream[0].tls.as_ref().unwrap().config.clone();
+                let accepted = crate::clock::spawn_local(async move {
+                    let mut tcp = l.accept().await.unwrap().0;
+                    let mut conn = rustls::ServerConnection::new(server).unwrap();
+                    handshake_records(&mut tcp, &mut conn).await.unwrap();
+                    let mut plain = [0u8; 16];
+                    let buffered = std::io::Read::read(&mut conn.reader(), &mut plain).is_ok();
+                    let mut record = Vec::new();
+                    read_record(&mut tcp, &mut record).await.unwrap();
+                    (buffered, record[0], conn.dangerous_extract_secrets().is_ok())
+                });
+                let mut stream = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client((true, false, [true, true]), None, None).unwrap()).await.unwrap();
+                stream.write_all(b"hello").await.unwrap();
+                stream.flush().await.unwrap();
+                assert_eq!(accepted.await.unwrap(), (false, 0x17, true), "{protocols}");
+                drop(stream);
+            }
+        });
     }
 }

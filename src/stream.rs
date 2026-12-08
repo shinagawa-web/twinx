@@ -13,6 +13,8 @@ pub enum Stream {
     Server(Box<tokio_rustls::server::TlsStream<TcpStream>>, Option<usize>),
     Client(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Pipe(Pipe),
+    #[allow(dead_code)]
+    Ktls(Box<crate::ktls::Ktls>),
 }
 
 #[derive(Debug)]
@@ -42,12 +44,13 @@ impl Pipe {
 
 impl Stream {
     pub fn tcp(&self) -> Option<&TcpStream> {
-        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Pipe(_) => None }
+        match self { Stream::Tcp(s) => Some(s), Stream::Server(s, _) => Some(s.get_ref().0), Stream::Client(s) => Some(s.get_ref().0), Stream::Ktls(s) => Some(s.tcp()), Stream::Pipe(_) => None }
     }
 
     pub fn drained(&mut self) -> bool {
         let state = match self {
             Stream::Tcp(_) | Stream::Pipe(_) => return true,
+            Stream::Ktls(s) => return s.drained(),
             Stream::Server(s, _) => s.get_mut().1.process_new_packets(),
             Stream::Client(s) => s.get_mut().1.process_new_packets(),
         };
@@ -70,15 +73,15 @@ impl Stream {
 
 macro_rules! each {
     ($self:ident, $s:ident => $e:expr) => {
-        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Pipe(Pipe { end: $s, .. }) => $e }
+        match $self.get_mut() { Stream::Tcp($s) => $e, Stream::Server($s, _) => $e, Stream::Client($s) => $e, Stream::Ktls($s) => $e, Stream::Pipe(Pipe { end: $s, .. }) => $e }
     };
 }
 
 impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf) };
-        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
+        let read = match this { Stream::Tcp(s) => Pin::new(s).poll_read(cx, buf), Stream::Server(s, _) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Client(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Ktls(s) => Pin::new(&mut **s).poll_read(cx, buf), Stream::Pipe(s) => s.poll_read(cx, buf) };
+        let wants = match this { Stream::Tcp(_) | Stream::Pipe(_) | Stream::Ktls(_) => false, Stream::Server(s, _) => s.get_ref().1.wants_write(), Stream::Client(s) => s.get_ref().1.wants_write() };
         if wants { let _ = Pin::new(&mut *this).poll_flush(cx); }
         match read {
             Poll::Ready(Err(e)) if matches!(this, Stream::Client(_)) && e.kind() == std::io::ErrorKind::UnexpectedEof => Poll::Ready(Ok(())),
@@ -99,7 +102,7 @@ impl AsyncWrite for Stream {
     }
 
     fn is_write_vectored(&self) -> bool {
-        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Pipe(s) => s.end.is_write_vectored() }
+        match self { Stream::Tcp(s) => s.is_write_vectored(), Stream::Server(s, most) => most.is_none() && s.is_write_vectored(), Stream::Client(s) => s.is_write_vectored(), Stream::Ktls(s) => s.is_write_vectored(), Stream::Pipe(s) => s.end.is_write_vectored() }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<std::io::Result<()>> {
@@ -226,7 +229,7 @@ pub trait Flush {
 }
 
 impl Flush for Stream {
-    fn needs_flush(&self) -> bool { !matches!(self, Stream::Tcp(_)) }
+    fn needs_flush(&self) -> bool { !matches!(self, Stream::Tcp(_) | Stream::Ktls(_)) }
 }
 
 impl Flush for Writing<'_, '_> {
@@ -421,6 +424,30 @@ mod tests {
             s.close();
             let mut buf = [0u8; 16];
             assert_eq!(other.read(&mut buf).await.unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn a_kernel_tls_stream_reads_early_plaintext_first_and_shuts_down_with_close_notify() {
+        block_on(async {
+            let (s, mut other) = pair().await;
+            let mut s = Stream::Ktls(Box::new(crate::ktls::Ktls::new(s, b"early ".to_vec())));
+            assert!(s.tcp().is_some() && !s.drained() && s.waiting() && !s.needs_flush() && s.is_write_vectored());
+            let mut buf = Vec::new();
+            assert_eq!(read_into(&mut s, &mut buf, None).await, 6);
+            assert!(s.drained());
+            other.write_all(b"data").await.unwrap();
+            assert_eq!(read_into(&mut s, &mut buf, None).await, 4);
+            assert_eq!(buf, b"early data");
+            assert!(write_vectored(&mut s, &mut [IoSlice::new(b"ab"), IoSlice::new(b""), IoSlice::new(b"cd")], None).await);
+            assert!(write_all(&mut s, b"e", Some(Duration::from_secs(1))).await);
+            s.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            other.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"abcde\x01\x00");
+            drop(other);
+            buf.clear();
+            assert_eq!(read_into(&mut s, &mut buf, Some(Duration::from_secs(1))).await, 0);
         });
     }
 }

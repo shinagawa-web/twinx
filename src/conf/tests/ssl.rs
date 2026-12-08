@@ -258,6 +258,18 @@ fn ssl_ciphers_of_only_dhe_suites_are_refused_without_tls13() {
 }
 
 #[test]
+fn ssl_ciphers_rustls_lacks_are_refused_without_tls13() {
+    let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
+    let refused = |list: &str, at: &str| format!("\"ssl_ciphers\" value \"{list}\" is not implemented by twinx in t.conf:{at}");
+    for list in ["AES128-SHA:CAMELLIA128-SHA", "DHE-RSA-AES128-GCM-SHA256:AES128-SHA"] {
+        assert_eq!(build_text(&format!("http {{ ssl_protocols TLSv1.2;\nserver {{ {tls}\nssl_ciphers {list}; }} }}")).unwrap_err(), refused(list, "3"));
+        for text in [format!("http {{ ssl_ciphers {list}; server {{ {tls} }} }}"), format!("http {{ ssl_protocols TLSv1.2 TLSv1.3; ssl_ciphers {list}; server {{ {tls} }} }}")] {
+            assert!(build_text(&text).is_ok(), "{text}");
+        }
+    }
+}
+
+#[test]
 fn ssl_session_ticket_keys_with_early_data_are_refused() {
     let tls = "listen 127.0.0.1:8443 ssl; ssl_reject_handshake on;";
     let refused = |at: &str| format!("\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx in t.conf:{at}");
@@ -274,16 +286,20 @@ fn ssl_conf_commands() {
     for text in ["http { ssl_conf_command 1 1; }", "http { server { listen 127.0.0.1:8080; ssl_conf_command 1 1; } }"] { assert!(build_text(text).is_ok(), "{text}") }
     let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command 1 1; } }";
     assert!(build_text(text).unwrap_err().starts_with("SSL_CONF_cmd(\"1\", \"1\") failed"));
-    let mut options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: true, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
+    let mut options = crate::tls::Options { verify: false, sessions: crate::tls::Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: true, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
     let commands = |c: &[(&str, &str)]| c.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
     let run = |c: &[(&str, &str)], options: &mut crate::tls::Options| server_conf_commands("ssl_conf_command", &commands(c), options);
     let files = run(&[("Options", "-SessionTicket, -ServerPreference"), ("Certificate", "/c.crt"), ("PrivateKey", "/c.key")], &mut options).unwrap();
     assert!(!options.sessions.tickets && !options.prefer);
     assert_eq!(files, [vec![PathBuf::from("/c.crt")], vec![PathBuf::from("/c.key")]]);
     run(&[("Options", "SessionTicket,ServerPreference,KTLS")], &mut options).unwrap();
-    assert!(options.sessions.tickets && options.prefer);
+    assert!(options.sessions.tickets && options.prefer && options.ktls);
     run(&[("options", "-sessionticket, ktls,-Ktls,-Compression")], &mut options).unwrap();
-    assert!(!options.sessions.tickets);
+    assert!(!options.sessions.tickets && !options.ktls);
+    run(&[("Options", "+KTLS")], &mut options).unwrap();
+    assert!(options.ktls);
+    run(&[("Options", "SessionTicket")], &mut options).unwrap();
+    assert!(options.ktls);
     let refused = |what: &str| format!("{what} in \"ssl_conf_command\" is not implemented by twinx");
     for (name, value) in [("Options", "KTLS,"), ("Options", "Nothing"), ("Protocol", "TLSv1.4"), ("MinProtocol", "tlsv1.2"), ("Groups", "nothing"), ("Ciphersuites", "TLS_NOTHING"), ("CipherString", "NOTHING"), ("Nothing", "1")] {
         assert_eq!(run(&[(name, value)], &mut options).unwrap_err(), format!("SSL_CONF_cmd(\"{name}\", \"{value}\") failed"));

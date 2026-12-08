@@ -1,0 +1,561 @@
+use std::io::{self, IoSlice};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, RawFd};
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
+
+use rustls::{CipherSuite, ConnectionTrafficSecrets, ExtractedSecrets, ProtocolVersion};
+use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
+use tokio::net::TcpStream;
+
+const TLS_1_2_VERSION: u16 = 0x0303;
+const TLS_1_3_VERSION: u16 = 0x0304;
+const TLS_CIPHER_AES_GCM_128: u16 = 51;
+const TLS_CIPHER_AES_GCM_256: u16 = 52;
+const TLS_CIPHER_CHACHA20_POLY1305: u16 = 54;
+const NONCE_LEN: usize = 12;
+
+#[cfg(target_os = "linux")]
+const TCP_ULP: libc::c_int = 31;
+const SOL_TLS: libc::c_int = 282;
+const TLS_SET_RECORD_TYPE: libc::c_int = 1;
+const TLS_GET_RECORD_TYPE: libc::c_int = 2;
+const ALERT: u8 = 21;
+const HANDSHAKE: u8 = 22;
+const APPLICATION_DATA: u8 = 23;
+const CLOSE_NOTIFY: [u8; 2] = [1, 0];
+#[cfg(target_os = "linux")]
+const TLS_TX: libc::c_int = 1;
+#[cfg(target_os = "linux")]
+const TLS_RX: libc::c_int = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cipher {
+    Aes128Gcm,
+    Aes256Gcm,
+    Chacha20Poly1305,
+}
+
+impl Cipher {
+    fn kind(self) -> u16 {
+        match self {
+            Cipher::Aes128Gcm => TLS_CIPHER_AES_GCM_128,
+            Cipher::Aes256Gcm => TLS_CIPHER_AES_GCM_256,
+            Cipher::Chacha20Poly1305 => TLS_CIPHER_CHACHA20_POLY1305,
+        }
+    }
+
+    fn key_len(self) -> usize {
+        match self {
+            Cipher::Aes128Gcm => 16,
+            Cipher::Aes256Gcm | Cipher::Chacha20Poly1305 => 32,
+        }
+    }
+
+    fn salt_len(self) -> usize {
+        match self {
+            Cipher::Aes128Gcm | Cipher::Aes256Gcm => 4,
+            Cipher::Chacha20Poly1305 => 0,
+        }
+    }
+}
+
+pub fn cipher(suite: CipherSuite) -> Option<Cipher> {
+    match suite {
+        CipherSuite::TLS13_AES_128_GCM_SHA256
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => Some(Cipher::Aes128Gcm),
+        CipherSuite::TLS13_AES_256_GCM_SHA384
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => Some(Cipher::Aes256Gcm),
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        | CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => {
+            Some(Cipher::Chacha20Poly1305)
+        }
+        _ => None,
+    }
+}
+
+pub fn tls_version(version: ProtocolVersion) -> Option<u16> {
+    match version {
+        ProtocolVersion::TLSv1_2 => Some(TLS_1_2_VERSION),
+        ProtocolVersion::TLSv1_3 => Some(TLS_1_3_VERSION),
+        _ => None,
+    }
+}
+
+pub fn supported(version: ProtocolVersion, suite: CipherSuite) -> bool {
+    tls_version(version).is_some() && cipher(suite).is_some()
+}
+
+pub fn crypto_info(version: u16, cipher: Cipher, key: &[u8], iv: &[u8], seq: u64) -> Option<Vec<u8>> {
+    if key.len() != cipher.key_len() || iv.len() != NONCE_LEN {
+        return None;
+    }
+    let (salt, iv) = iv.split_at(cipher.salt_len());
+    let mut out = Vec::with_capacity(4 + iv.len() + key.len() + salt.len() + 8);
+    out.extend_from_slice(&version.to_ne_bytes());
+    out.extend_from_slice(&cipher.kind().to_ne_bytes());
+    out.extend_from_slice(iv);
+    out.extend_from_slice(key);
+    out.extend_from_slice(salt);
+    out.extend_from_slice(&seq.to_be_bytes());
+    Some(out)
+}
+
+pub fn secret_info(version: u16, secret: &(u64, ConnectionTrafficSecrets)) -> Option<Vec<u8>> {
+    let (seq, secrets) = secret;
+    match secrets {
+        ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+            crypto_info(version, Cipher::Aes128Gcm, key.as_ref(), iv.as_ref(), *seq)
+        }
+        ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+            crypto_info(version, Cipher::Aes256Gcm, key.as_ref(), iv.as_ref(), *seq)
+        }
+        ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+            crypto_info(version, Cipher::Chacha20Poly1305, key.as_ref(), iv.as_ref(), *seq)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn setsockopt(fd: RawFd, level: libc::c_int, name: libc::c_int, value: &[u8]) -> io::Result<()> {
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            value.as_ptr() as *const libc::c_void,
+            value.len() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn ulp(fd: RawFd) -> io::Result<()> {
+    setsockopt(fd, libc::IPPROTO_TCP, TCP_ULP, b"tls")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn ulp(_fd: RawFd) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+fn unsupported() -> io::Error {
+    io::Error::from(io::ErrorKind::Unsupported)
+}
+
+pub fn start(fd: RawFd, version: ProtocolVersion, secrets: &ExtractedSecrets) -> io::Result<()> {
+    let version = tls_version(version).ok_or_else(unsupported)?;
+    let tx = secret_info(version, &secrets.tx).ok_or_else(unsupported)?;
+    let rx = secret_info(version, &secrets.rx).ok_or_else(unsupported)?;
+    set_crypto(fd, &tx, &rx)
+}
+
+#[cfg(target_os = "linux")]
+fn set_crypto(fd: RawFd, tx: &[u8], rx: &[u8]) -> io::Result<()> {
+    setsockopt(fd, SOL_TLS, TLS_TX, tx)?;
+    setsockopt(fd, SOL_TLS, TLS_RX, rx)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_crypto(_fd: RawFd, _tx: &[u8], _rx: &[u8]) -> io::Result<()> {
+    Err(unsupported())
+}
+
+#[repr(C, align(8))]
+struct Control([u8; 64]);
+
+fn message(iov: &mut libc::iovec, control: &mut Control) -> libc::msghdr {
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = std::mem::size_of::<Control>() as _;
+    msg
+}
+
+fn put_record_type(msg: &mut libc::msghdr, name: libc::c_int, kind: u8) {
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(msg);
+        (*cmsg).cmsg_level = SOL_TLS;
+        (*cmsg).cmsg_type = name;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(1) as _;
+        *libc::CMSG_DATA(cmsg) = kind;
+        msg.msg_controllen = (*cmsg).cmsg_len as _;
+    }
+}
+
+fn record_type(msg: &libc::msghdr) -> Option<u8> {
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(msg);
+        if cmsg.is_null() || (*cmsg).cmsg_level != SOL_TLS || (*cmsg).cmsg_type != TLS_GET_RECORD_TYPE {
+            return None;
+        }
+        if ((*cmsg).cmsg_len as usize) < libc::CMSG_LEN(1) as usize {
+            return None;
+        }
+        Some(*libc::CMSG_DATA(cmsg))
+    }
+}
+
+fn recv(fd: RawFd, buf: &mut [MaybeUninit<u8>]) -> io::Result<(usize, Option<u8>)> {
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
+    let mut control = Control([0; 64]);
+    let mut msg = message(&mut iov, &mut control);
+    let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((n as usize, record_type(&msg)))
+}
+
+fn send_record(fd: RawFd, kind: u8, data: &[u8]) -> io::Result<usize> {
+    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
+    let mut control = Control([0; 64]);
+    let mut msg = message(&mut iov, &mut control);
+    put_record_type(&mut msg, TLS_SET_RECORD_TYPE, kind);
+    let n = unsafe { libc::sendmsg(fd, &msg, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Record {
+    Data,
+    Closed,
+}
+
+fn record(kind: Option<u8>, payload: &[u8]) -> io::Result<Record> {
+    match (kind.unwrap_or(APPLICATION_DATA), payload) {
+        (APPLICATION_DATA, _) => Ok(Record::Data),
+        (ALERT, [_, 0, ..]) => Ok(Record::Closed),
+        (ALERT, [_, alert, ..]) => {
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, format!("SSL alert number {alert}")))
+        }
+        (HANDSHAKE, _) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "handshake record after the switch to kernel TLS",
+        )),
+        (kind, _) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected TLS record type {kind}"))),
+    }
+}
+
+#[derive(Debug)]
+pub struct Ktls {
+    tcp: TcpStream,
+    early: Vec<u8>,
+    closed: bool,
+    notified: bool,
+}
+
+impl Ktls {
+    pub fn new(tcp: TcpStream, early: Vec<u8>) -> Ktls {
+        Ktls { tcp, early, closed: false, notified: false }
+    }
+
+    pub fn tcp(&self) -> &TcpStream {
+        &self.tcp
+    }
+
+    pub fn drained(&self) -> bool {
+        self.early.is_empty() && !self.closed
+    }
+}
+
+impl AsyncRead for Ktls {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.early.is_empty() {
+            let n = this.early.len().min(buf.remaining());
+            buf.put_slice(&this.early[..n]);
+            this.early.drain(..n);
+            return Poll::Ready(Ok(()));
+        }
+        if this.closed || buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let fd = this.tcp.as_raw_fd();
+        loop {
+            ready!(this.tcp.poll_read_ready(cx))?;
+            let unfilled = unsafe { buf.unfilled_mut() };
+            let (n, kind) = match this.tcp.try_io(Interest::READABLE, || recv(fd, &mut *unfilled)) {
+                Ok(got) => got,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            let payload = unsafe { std::slice::from_raw_parts(unfilled.as_ptr() as *const u8, n) };
+            return match record(kind, payload) {
+                Ok(Record::Data) => {
+                    unsafe { buf.assume_init(n) };
+                    buf.advance(n);
+                    Poll::Ready(Ok(()))
+                }
+                Ok(Record::Closed) => {
+                    this.closed = true;
+                    Poll::Ready(Ok(()))
+                }
+                Err(e) => Poll::Ready(Err(e)),
+            };
+        }
+    }
+}
+
+impl AsyncWrite for Ktls {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().tcp).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().tcp).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let fd = this.tcp.as_raw_fd();
+        while !this.notified {
+            ready!(this.tcp.poll_write_ready(cx))?;
+            match this.tcp.try_io(Interest::WRITABLE, || send_record(fd, ALERT, &CLOSE_NOTIFY)) {
+                Ok(_) => this.notified = true,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        Pin::new(&mut this.tcp).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::crypto::cipher::{AeadKey, Iv};
+
+    #[repr(C)]
+    struct TlsCryptoInfo {
+        version: u16,
+        cipher_type: u16,
+    }
+
+    #[repr(C)]
+    struct AesGcm128 {
+        info: TlsCryptoInfo,
+        iv: [u8; 8],
+        key: [u8; 16],
+        salt: [u8; 4],
+        rec_seq: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct AesGcm256 {
+        info: TlsCryptoInfo,
+        iv: [u8; 8],
+        key: [u8; 32],
+        salt: [u8; 4],
+        rec_seq: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct Chacha20Poly1305 {
+        info: TlsCryptoInfo,
+        iv: [u8; 12],
+        key: [u8; 32],
+        salt: [u8; 0],
+        rec_seq: [u8; 8],
+    }
+
+    fn bytes<T>(value: &T) -> Vec<u8> {
+        let ptr = value as *const T as *const u8;
+        unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<T>()) }.to_vec()
+    }
+
+    fn fill<const N: usize>(start: u8) -> [u8; N] {
+        let mut out = [0u8; N];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = start.wrapping_add(i as u8);
+        }
+        out
+    }
+
+    fn split_iv(iv: &[u8; 12]) -> ([u8; 4], [u8; 8]) {
+        let mut salt = [0u8; 4];
+        let mut rest = [0u8; 8];
+        salt.copy_from_slice(&iv[..4]);
+        rest.copy_from_slice(&iv[4..]);
+        (salt, rest)
+    }
+
+    #[test]
+    fn aes_gcm_128_matches_kernel_layout_both_versions() {
+        let key: [u8; 16] = fill(0x10);
+        let iv: [u8; 12] = fill(0xa0);
+        let seq = 0x0102_0304_0506_0708u64;
+        let (salt, explicit) = split_iv(&iv);
+        for version in [TLS_1_2_VERSION, TLS_1_3_VERSION] {
+            let expected = AesGcm128 {
+                info: TlsCryptoInfo { version, cipher_type: 51 },
+                iv: explicit,
+                key,
+                salt,
+                rec_seq: [1, 2, 3, 4, 5, 6, 7, 8],
+            };
+            let got = crypto_info(version, Cipher::Aes128Gcm, &key, &iv, seq).unwrap();
+            assert_eq!(got.len(), 40);
+            assert_eq!(got.len(), std::mem::size_of::<AesGcm128>());
+            assert_eq!(got, bytes(&expected));
+            assert_eq!(&got[4..12], &iv[4..]);
+            assert_eq!(&got[28..32], &iv[..4]);
+        }
+    }
+
+    #[test]
+    fn aes_gcm_256_matches_kernel_layout_both_versions() {
+        let key: [u8; 32] = fill(0x40);
+        let iv: [u8; 12] = fill(0xc0);
+        let (salt, explicit) = split_iv(&iv);
+        for version in [TLS_1_2_VERSION, TLS_1_3_VERSION] {
+            let expected = AesGcm256 {
+                info: TlsCryptoInfo { version, cipher_type: 52 },
+                iv: explicit,
+                key,
+                salt,
+                rec_seq: [0, 0, 0, 0, 0, 0, 0, 7],
+            };
+            let got = crypto_info(version, Cipher::Aes256Gcm, &key, &iv, 7).unwrap();
+            assert_eq!(got.len(), 56);
+            assert_eq!(got.len(), std::mem::size_of::<AesGcm256>());
+            assert_eq!(got, bytes(&expected));
+        }
+    }
+
+    #[test]
+    fn chacha20_poly1305_matches_kernel_layout_both_versions() {
+        let key: [u8; 32] = fill(0x70);
+        let iv: [u8; 12] = fill(0xe0);
+        for version in [TLS_1_2_VERSION, TLS_1_3_VERSION] {
+            let expected = Chacha20Poly1305 {
+                info: TlsCryptoInfo { version, cipher_type: 54 },
+                iv,
+                key,
+                salt: [],
+                rec_seq: [0xff; 8],
+            };
+            let got = crypto_info(version, Cipher::Chacha20Poly1305, &key, &iv, u64::MAX).unwrap();
+            assert_eq!(got.len(), 56);
+            assert_eq!(got.len(), std::mem::size_of::<Chacha20Poly1305>());
+            assert_eq!(got, bytes(&expected));
+        }
+    }
+
+    #[test]
+    fn wrong_lengths_are_rejected() {
+        assert!(crypto_info(TLS_1_3_VERSION, Cipher::Aes128Gcm, &[0; 32], &[0; 12], 0).is_none());
+        assert!(crypto_info(TLS_1_3_VERSION, Cipher::Aes256Gcm, &[0; 16], &[0; 12], 0).is_none());
+        assert!(crypto_info(TLS_1_3_VERSION, Cipher::Chacha20Poly1305, &[0; 32], &[0; 8], 0).is_none());
+    }
+
+    #[test]
+    fn extracted_secrets_become_crypto_info() {
+        let key: [u8; 32] = fill(0x01);
+        let iv: [u8; 12] = fill(0x81);
+        let aes = (
+            3u64,
+            ConnectionTrafficSecrets::Aes256Gcm { key: AeadKey::from(key), iv: Iv::new(iv) },
+        );
+        assert_eq!(
+            secret_info(TLS_1_3_VERSION, &aes).unwrap(),
+            crypto_info(TLS_1_3_VERSION, Cipher::Aes256Gcm, &key, &iv, 3).unwrap()
+        );
+        let chacha = (
+            9u64,
+            ConnectionTrafficSecrets::Chacha20Poly1305 { key: AeadKey::from(key), iv: Iv::new(iv) },
+        );
+        assert_eq!(
+            secret_info(TLS_1_2_VERSION, &chacha).unwrap(),
+            crypto_info(TLS_1_2_VERSION, Cipher::Chacha20Poly1305, &key, &iv, 9).unwrap()
+        );
+    }
+
+    #[test]
+    fn suites_and_versions() {
+        assert_eq!(cipher(CipherSuite::TLS13_AES_128_GCM_SHA256), Some(Cipher::Aes128Gcm));
+        assert_eq!(
+            cipher(CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384),
+            Some(Cipher::Aes256Gcm)
+        );
+        assert_eq!(
+            cipher(CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256),
+            Some(Cipher::Chacha20Poly1305)
+        );
+        assert_eq!(cipher(CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA), None);
+        assert!(supported(ProtocolVersion::TLSv1_3, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256));
+        assert!(!supported(ProtocolVersion::TLSv1_1, CipherSuite::TLS13_AES_128_GCM_SHA256));
+        assert_eq!(tls_version(ProtocolVersion::TLSv1_2), Some(0x0303));
+        assert_eq!(tls_version(ProtocolVersion::TLSv1_3), Some(0x0304));
+    }
+
+    #[test]
+    fn the_record_type_control_message_matches_the_kernel_layout() {
+        let mut data = [0u8; 2];
+        let mut iov = libc::iovec { iov_base: data.as_mut_ptr() as *mut libc::c_void, iov_len: 2 };
+        let mut control = Control([0; 64]);
+        let mut msg = message(&mut iov, &mut control);
+        put_record_type(&mut msg, TLS_SET_RECORD_TYPE, ALERT);
+        assert_eq!(msg.msg_controllen as usize, unsafe { libc::CMSG_LEN(1) } as usize);
+        let header = std::mem::size_of::<libc::cmsghdr>();
+        assert!(unsafe { libc::CMSG_SPACE(1) } as usize <= std::mem::size_of::<Control>());
+        let cmsg: &libc::cmsghdr = unsafe { &*(control.0.as_ptr() as *const libc::cmsghdr) };
+        assert_eq!((cmsg.cmsg_level, cmsg.cmsg_type), (282, 1));
+        assert_eq!(cmsg.cmsg_len as usize, header + 1);
+        assert_eq!(control.0[header], 21);
+    }
+
+    #[test]
+    fn the_record_type_is_read_from_the_control_message() {
+        let mut iov = libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 };
+        let mut control = Control([0; 64]);
+        let mut msg = message(&mut iov, &mut control);
+        put_record_type(&mut msg, TLS_GET_RECORD_TYPE, HANDSHAKE);
+        assert_eq!(record_type(&msg), Some(22));
+        let mut msg = message(&mut iov, &mut control);
+        put_record_type(&mut msg, TLS_SET_RECORD_TYPE, HANDSHAKE);
+        assert_eq!(record_type(&msg), None);
+        msg.msg_controllen = 0;
+        assert_eq!(record_type(&msg), None);
+    }
+
+    #[test]
+    fn records_are_data_eof_or_errors() {
+        assert_eq!(record(None, b"GET").unwrap(), Record::Data);
+        assert_eq!(record(Some(23), b"").unwrap(), Record::Data);
+        assert_eq!(record(Some(21), &CLOSE_NOTIFY).unwrap(), Record::Closed);
+        assert_eq!(record(Some(21), &[2, 0]).unwrap(), Record::Closed);
+        let alert = record(Some(21), &[2, 48]).unwrap_err();
+        assert_eq!(alert.to_string(), "SSL alert number 48");
+        assert!(record(Some(21), &[2]).is_err());
+        assert!(record(Some(22), &[24, 0, 0, 1, 0]).is_err());
+        assert!(record(Some(20), &[1]).is_err());
+    }
+
+    #[test]
+    fn close_notify_is_a_warning_alert_with_description_zero() {
+        assert_eq!(CLOSE_NOTIFY, [1, 0]);
+        assert_eq!(ALERT, 21);
+    }
+}

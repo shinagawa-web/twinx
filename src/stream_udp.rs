@@ -9,7 +9,6 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::conf::Config;
 
 static SOCKETS: Mutex<Vec<(UdpSocket, SocketAddr)>> = Mutex::new(Vec::new());
-static HELD: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
 
 pub fn inherit(list: &[(UdpSocket, SocketAddr)]) {
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -32,16 +31,11 @@ pub fn bind(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-pub fn own(worker: usize) {
-    let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let addrs: Vec<SocketAddr> = sockets.iter().map(|s| s.1).collect();
-    let mut held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (mine, others) = std::mem::take(&mut *sockets).into_iter().enumerate().partition::<Vec<_>, _>(|(i, (_, addr))| {
-        let clones: Vec<usize> = addrs.iter().enumerate().filter(|o| o.1 == addr).map(|o| o.0).collect();
+fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, SocketAddr)> {
+    sockets.iter().enumerate().filter(|(i, (_, addr))| {
+        let clones: Vec<usize> = sockets.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
         clones.len() == 1 || clones.get(worker % clones.len()) == Some(i)
-    });
-    *sockets = mine.into_iter().map(|o| o.1).collect();
-    held.extend(others.into_iter().map(|o| o.1.0));
+    }).filter_map(|(_, (s, a))| Some((s.try_clone().ok()?, *a))).collect()
 }
 
 fn udp(addr: SocketAddr, l: crate::conf::Listening) -> std::io::Result<UdpSocket> {
@@ -63,8 +57,8 @@ fn configure(socket: &UdpSocket, l: crate::conf::Listening) -> std::io::Result<(
     Ok(())
 }
 
-pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
-    let sockets: Vec<_> = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))).collect();
+pub fn serve(config: &Arc<Config>, worker: usize) -> Vec<tokio::task::JoinHandle<()>> {
+    let sockets = own(&SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), worker);
     sockets.into_iter().filter_map(|(socket, addr)| {
         socket.set_nonblocking(true).ok()?;
         let socket = tokio::net::UdpSocket::from_std(socket).ok()?;

@@ -76,30 +76,47 @@ pub fn bind(config: &Config) -> Result<(), String> {
     let mut key = [0; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key).map_err(|_| "RAND_bytes() failed".to_string())?;
     *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = key;
-    let mut addrs = Vec::new();
-    for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let get = |addr: SocketAddr| sockets.iter().find(|o| o.1 == addr).map_or_else(|| udp(addr), |o| o.0.try_clone());
-    let bound = addrs.into_iter().map(|addr| get(addr).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect::<Result<Vec<_>, _>>()?;
+    let bound = open(config, &sockets)?;
     *sockets = bound;
     Ok(())
 }
 
-fn udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)]) -> Result<Vec<(UdpSocket, SocketAddr)>, String> {
+    let mut addrs = Vec::new();
+    for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    let reuseport = |addr: SocketAddr| config.servers.iter().any(|s| s.reuseport.contains(&(addr, true)));
+    let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
+    let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr).nth(n).map_or_else(|| udp(addr, reuseport(addr)), |o| -> std::io::Result<UdpSocket> {
+        if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
+        o.0.try_clone()
+    });
+    addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
+}
+
+fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, SocketAddr)> {
+    sockets.iter().enumerate().filter(|(i, (_, addr))| {
+        let clones: Vec<usize> = sockets.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
+        clones.len() == 1 || clones.get(worker % clones.len()) == Some(i)
+    }).filter_map(|(_, (s, a))| Some((s.try_clone().ok()?, *a))).collect()
+}
+
+fn udp(addr: SocketAddr, reuseport: bool) -> std::io::Result<UdpSocket> {
     let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
     socket.set_reuse_address(true)?;
+    if reuseport { socket.set_reuse_port(true)?; }
     if addr.is_ipv6() { socket.set_only_v6(true)?; }
     socket.bind(&addr.into())?;
     Ok(socket.into())
 }
 
-pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
-    let sockets: Vec<_> = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))).collect();
-    sockets.into_iter().filter_map(|(socket, addr)| {
-        let endpoint = endpoint(config, socket, addr)?;
+pub fn serve(config: &Arc<Config>, worker: usize) {
+    let sockets = own(&SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), worker);
+    for (socket, addr) in sockets {
+        let Some(endpoint) = endpoint(config, socket, addr) else { continue };
         let retry = crate::http::default_server(config, addr).level.quic_retry;
-        Some(crate::clock::spawn_local(accept(config.clone(), endpoint, addr, retry)))
-    }).collect()
+        crate::clock::spawn_local(accept(config.clone(), endpoint, addr, retry));
+    }
 }
 
 fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option<quinn::Endpoint> {
@@ -124,8 +141,58 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let (reset, token) = host_keys(level.quic_host_key.as_deref().unwrap_or(&random));
     server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token()).token_key(token);
     socket.set_nonblocking(true).ok()?;
+    let ids = ServerIds { fd: std::os::fd::AsRawFd::as_raw_fd(&socket), logs: level.error_log.clone() };
     let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
-    quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::new(reset), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+    let mut ends = quinn::EndpointConfig::new(reset);
+    ends.cid_generator(move || Box::new(ids.clone()));
+    quinn::Endpoint::new_with_abstract_socket(ends, Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+}
+
+const SERVER_CID_LEN: usize = 20;
+
+#[derive(Clone)]
+struct ServerIds {
+    fd: std::os::fd::RawFd,
+    logs: Vec<(Arc<crate::log::Log>, usize)>,
+}
+
+impl ServerIds {
+    fn error(&self, msg: &str) {
+        let least = crate::conf::LEVELS.iter().position(|l| *l == "error");
+        let line = format!("{} [error] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+        self.logs.iter().filter(|l| least >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn socket_key(fd: std::os::fd::RawFd) -> Option<Result<u64, String>> {
+    Some(crate::bpf::socket_cookie(fd).map_err(|e| format!("quic getsockopt(SO_COOKIE) failed {}", crate::http::os_error(&e))))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn socket_key(_: std::os::fd::RawFd) -> Option<Result<u64, String>> {
+    None
+}
+
+impl quinn_proto::ConnectionIdGenerator for ServerIds {
+    fn generate_cid(&mut self) -> quinn_proto::ConnectionId {
+        let mut id = [0; SERVER_CID_LEN];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id);
+        match socket_key(self.fd) {
+            Some(Ok(key)) => id[..8].copy_from_slice(&key.to_be_bytes()),
+            Some(Err(msg)) => { self.error(&msg); self.error("quic bpf failed to generate socket key") }
+            None => {}
+        }
+        quinn_proto::ConnectionId::new(&id)
+    }
+
+    fn cid_len(&self) -> usize {
+        SERVER_CID_LEN
+    }
+
+    fn cid_lifetime(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 fn segmenting(socket: Arc<dyn quinn::AsyncUdpSocket>, gso: bool) -> Arc<dyn quinn::AsyncUdpSocket> {
@@ -435,17 +502,27 @@ impl quinn::crypto::Session for Tracked {
 }
 
 async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr, retry: bool) {
-    while let Some(incoming) = endpoint.accept().await {
-        let Some(incoming) = admitted(incoming, retry) else { continue };
+    loop {
+        let incoming = tokio::select! {
+            i = endpoint.accept() => i,
+            () = crate::http::SHUTDOWN.notified(), if !crate::http::shutting() => continue,
+            () = endpoint.wait_idle(), if crate::http::shutting() => None,
+        };
+        let Some(incoming) = incoming else { break };
+        let Some(incoming) = admitted(incoming, retry, crate::http::shutting()) else { continue };
         crate::shm::count(crate::shm::Stat::Accepted);
         crate::shm::count(crate::shm::Stat::Handled);
         crate::clock::spawn_local(connection(config.clone(), incoming, addr, Busy::new()));
     }
 }
 
-fn admitted(incoming: quinn::Incoming, retry: bool) -> Option<quinn::Incoming> {
-    if retry && !incoming.remote_address_validated() {
+fn admitted(incoming: quinn::Incoming, retry: bool, exiting: bool) -> Option<quinn::Incoming> {
+    if retry && (exiting || !incoming.remote_address_validated()) {
         _ = incoming.retry();
+        return None;
+    }
+    if exiting {
+        incoming.ignore();
         return None;
     }
     Some(incoming)
@@ -1002,6 +1079,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_ids_are_20_bytes_and_start_with_the_socket_cookie() {
+        use quinn_proto::ConnectionIdGenerator;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ids = ServerIds { fd: std::os::fd::AsRawFd::as_raw_fd(&socket), logs: Vec::new() };
+        let (a, b) = (ids.generate_cid(), ids.generate_cid());
+        assert_eq!((a.len(), b.len(), ids.cid_len()), (20, 20, 20));
+        assert_ne!(a, b);
+        #[cfg(target_os = "linux")]
+        {
+            let cookie = crate::bpf::socket_cookie(std::os::fd::AsRawFd::as_raw_fd(&socket)).unwrap().to_be_bytes();
+            assert_eq!((&a[..8], &b[..8]), (&cookie[..], &cookie[..]));
+        }
+    }
+
+    #[test]
+    fn binds_a_quic_socket_for_each_worker_with_reuseport() {
+        let addr = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let bound = |conf: &str, option: &str| {
+            let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} quic {option}; }} }}");
+            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let sockets = open(&config, &[]).unwrap();
+            let reuse: Vec<bool> = sockets.iter().map(|s| socket2::SockRef::from(&s.0).reuse_port().unwrap()).collect();
+            assert_eq!(open(&config, &sockets).unwrap().len(), sockets.len());
+            let served: Vec<usize> = (0..sockets.len()).map(|w| own(&sockets, w).len()).collect();
+            assert_eq!(served, vec![1; sockets.len()]);
+            reuse
+        };
+        assert_eq!(bound("worker_processes 2;", "reuseport"), [true, true]);
+        assert_eq!(bound("worker_processes 1;", "reuseport"), [true]);
+        assert_eq!(bound("worker_processes 2; master_process off;", "reuseport"), [true]);
+        assert_eq!(bound("worker_processes 2;", ""), [false]);
+    }
+
+    #[test]
+    fn each_worker_serves_its_own_reuseport_socket_and_every_shared_one() {
+        let one: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let two: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let socket = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sockets = vec![(socket(), one), (socket(), one), (socket(), one), (socket(), two)];
+        let local = |s: &UdpSocket| s.local_addr().unwrap();
+        for worker in 0..3 {
+            let mine = own(&sockets, worker);
+            assert_eq!(mine.iter().map(|s| s.1).collect::<Vec<_>>(), [one, two]);
+            assert_eq!(local(&mine[0].0), local(&sockets[worker].0));
+            assert_eq!(local(&mine[1].0), local(&sockets[3].0));
+        }
+    }
+
+    #[test]
     fn the_same_host_key_gives_the_same_reset_and_token_keys() {
         use quinn_proto::crypto::{HandshakeTokenKey, HmacKey};
         let (reset, token) = host_keys(b"host key one");
@@ -1047,7 +1173,7 @@ mod tests {
             crate::clock::spawn_local(async move {
                 while let Some(incoming) = serving.accept().await {
                     noted.borrow_mut().push(incoming.remote_address_validated());
-                    if let Some(incoming) = admitted(incoming, true) {
+                    if let Some(incoming) = admitted(incoming, true, false) {
                         crate::clock::spawn_local(async move { if let Ok(conn) = incoming.await { conn.closed().await; } });
                     }
                 }
@@ -1061,6 +1187,49 @@ mod tests {
             second.close(0u32.into(), b"");
         });
         assert_eq!(*seen.borrow(), [false, true, true]);
+    }
+
+    #[test]
+    fn after_shutdown_starts_an_open_connection_still_answers_and_a_new_initial_gets_no_connection() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let exiting = Rc::new(Cell::new(false));
+        crate::stream::block_on(async {
+            let server = quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            let (serving, shutting) = (endpoint.clone(), exiting.clone());
+            crate::clock::spawn_local(async move {
+                while let Some(incoming) = serving.accept().await {
+                    let Some(incoming) = admitted(incoming, false, shutting.get()) else { continue };
+                    crate::clock::spawn_local(async move {
+                        let Ok(conn) = incoming.await else { return };
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            let data = recv.read_to_end(64).await.unwrap();
+                            send.write_all(&data).await.unwrap();
+                            send.finish().unwrap();
+                        }
+                    });
+                }
+            });
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let open = endpoint.connect(at, "localhost").unwrap().await.unwrap();
+            exiting.set(true);
+            let (mut send, mut recv) = open.open_bi().await.unwrap();
+            send.write_all(b"GET /").await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(64).await.unwrap(), b"GET /");
+            let fresh = tokio::time::timeout(std::time::Duration::from_millis(500), endpoint.connect(at, "localhost").unwrap()).await;
+            assert!(fresh.is_err());
+            open.close(0u32.into(), b"");
+        });
     }
 
     #[test]
@@ -1103,7 +1272,7 @@ mod tests {
     fn quic_gso_off_sends_one_datagram_a_call() {
         crate::stream::block_on(async {
             let wrapped = || {
-                let socket = udp("127.0.0.1:0".parse().unwrap()).unwrap();
+                let socket = udp("127.0.0.1:0".parse().unwrap(), false).unwrap();
                 socket.set_nonblocking(true).unwrap();
                 quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).unwrap()
             };

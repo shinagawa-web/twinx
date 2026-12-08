@@ -2,6 +2,9 @@ mod auth;
 mod autoindex;
 mod charset;
 mod body;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod bpf;
 mod cache;
 mod clock;
 mod coding;
@@ -28,6 +31,8 @@ mod config;
 mod h2;
 mod h3;
 mod http;
+#[allow(dead_code)]
+mod ktls;
 mod log;
 mod lua_directives;
 mod mail;
@@ -229,7 +234,7 @@ fn run(a: &Args) -> Result<(), String> {
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
-        serve(&config, &listeners, &set);
+        serve(&config, &listeners, &set, 0);
         remove_unix_sockets(&config, &listeners, &taken, parent);
         let _ = std::fs::remove_file(&pid);
         return Ok(())
@@ -442,8 +447,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         std::process::exit(2)
     }
     let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
-    stream_udp::own(n);
-    serve(config, &listeners, set);
+    serve(config, &listeners, set, n);
     std::process::exit(0)
 }
 
@@ -469,11 +473,11 @@ fn set_environment(config: &conf::Config) {
     }
 }
 
-fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t) {
+fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, worker: usize) {
     crate::clock::keep_for(config.timer_resolution);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap_or_else(|e| fail(&e.to_string(), None));
     tokio::task::LocalSet::new().block_on(&runtime, async {
-        let accepting = http::accept(config.clone(), listeners).unwrap_or_else(|e| fail(&e, None));
+        let accepting = http::accept(config.clone(), listeners, worker).unwrap_or_else(|e| fail(&e, None));
         let signals = signal_fd(set).unwrap_or_else(|e| fail(&format!("signalfd() failed ({e})"), None));
         let mut sig = SIGHUP;
         while sig == SIGHUP || sig == SIGUSR1 {
