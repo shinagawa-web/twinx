@@ -53,45 +53,6 @@ jobs:
           path: ${{ runner.temp }}/deps
           key: ${{ steps.keys.outputs[matrix.kind] }}${{ github.sha }}
 
-  reference:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      TWINX_REPO: ${{ github.workspace }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Name the caches
-        id: keys
-        run: harness/judge-keys.sh >> "$GITHUB_OUTPUT"
-
-      - name: Look for nginx's results
-        id: cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/judge/out/reference.json
-          key: ${{ steps.keys.outputs.reference }}
-          lookup-only: true
-
-      - name: Load the kernel's TLS module
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: sudo modprobe tls && test -r /proc/net/tls_stat
-
-      - name: Run nginx-tests against nginx
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          cp -r harness "$RUNNER_TEMP/harness"
-          JUDGE_DIR="$RUNNER_TEMP/judge" "$RUNNER_TEMP/harness/judge.sh" reference
-
-      - name: Save nginx's results
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ runner.temp }}/judge/out/reference.json
-          key: ${{ steps.keys.outputs.reference }}
-
   seconds:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

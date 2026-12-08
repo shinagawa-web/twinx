@@ -29,11 +29,6 @@ def load(path):
     return json.loads(Path(path).read_text())["files"]
 
 
-def passing(results, name):
-    file = (results or {}).get(name)
-    return {n for n, s in file["tests"].items() if s == "ok"} if file else set()
-
-
 def did_not_run(file):
     if not file or file.get("skip_all") or file.get("tests") or file.get("exit") == 0:
         return None
@@ -81,30 +76,43 @@ def code(text):
     return f"{mark}{pad}{text}{pad}{mark}"
 
 
-def counts(names, reference, results, expected):
+def number(key):
+    return key.split()[0]
+
+
+def failures(run, record):
+    if record["skip_all"] or record["did_not_run"]:
+        return None
+    if not run:
+        return "not in twinx's results"
+    if run.get("skip_all"):
+        return f"skipped whole on twinx: {run['skip_all']}"
+    tests = run.get("tests") or {}
+    if not tests:
+        return f"did not run on twinx: {did_not_run(run) or 'no subtests'}"
+    excepted = {number(k) for k in record["subtests"]}
+    failing = {number(k) for k, state in tests.items() if state != "ok"} - excepted
+    seen = {number(k) for k in tests}
+    planned = run.get("planned")
+    if isinstance(planned, int):
+        failing |= {str(n) for n in range(1, planned + 1)} - seen - excepted
+    return sorted(failing, key=lambda n: int(n) if n.isdigit() else 0)
+
+
+def counts(names, records, results):
     c = {"files": 0, "files_passing": 0, "subtests": 0, "subtests_passing": 0,
-         "skipped_on_nginx": 0, "files_skipped_whole": 0, "nginx_fails": 0, "skipped_on_twinx": 0}
+         "excepted_subtests": 0, "files_skipped_on_nginx": 0}
     for name in names:
-        ref = reference.get(name)
-        if ref is None:
+        record = records[name]
+        if record["skip_all"] or record["did_not_run"]:
+            c["files_skipped_on_nginx"] += 1
             continue
-        run = results.get(name) or {}
-        ran = run.get("tests", {})
-        if ref.get("skip_all"):
-            c["files_skipped_whole"] += 1
-        for key, state in ref.get("tests", {}).items():
-            if state == "skip":
-                c["skipped_on_nginx"] += 1
-            elif state != "ok":
-                c["nginx_fails"] += 1
-                if run.get("skip_all") or ran.get(key) == "skip":
-                    c["skipped_on_twinx"] += 1
-        if name in expected:
-            got = expected[name] & passing(results, name)
-            c["files"] += 1
-            c["files_passing"] += got == expected[name]
-            c["subtests"] += len(expected[name])
-            c["subtests_passing"] += len(got)
+        tests = (results.get(name) or {}).get("tests") or {}
+        c["files"] += 1
+        c["files_passing"] += not failures(results.get(name), record)
+        c["subtests"] += len(tests)
+        c["subtests_passing"] += sum(1 for state in tests.values() if state == "ok")
+        c["excepted_subtests"] += len(record["subtests"])
     return c
 
 
@@ -152,7 +160,7 @@ def pr_extra_lines(verdict):
     found = verdict.get("pr_extra_tests")
     if not found:
         return []
-    return ["- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on twinx: "
+    return ["- Extra tests from this pull request (`harness/nginx-tests/extra`), run on twinx: "
             + "; ".join(f"{PR_EXTRA_STATES[state]} " + ", ".join(map(code, names))
                         for state, names in found.items())]
 
@@ -184,10 +192,6 @@ def markdown(verdict):
     else:
         lines.append("- Failing: " + (", ".join(capped(map(code, verdict["failing"]), MAX_FILES))
                                       or "none"))
-    if verdict.get("did_not_run"):
-        lines.append("- Files that did not run on nginx, so nothing of them is compared: "
-                     + "; ".join(capped((f"{code(n)} ({code(why)})" for n, why in verdict["did_not_run"].items()),
-                                        MAX_FILES)))
     lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
 
@@ -203,9 +207,9 @@ def main():
                         help="the pull request's harness/test_judge.py, run in a container by judge.sh unit")
     parser.add_argument("--build-errors",
                         help="the compiler's error lines judge.sh saved when the build failed")
-    parser.add_argument("--reference", required=True, help="run_tests.py results for nginx")
     parser.add_argument("--harness", default=str(Path(__file__).resolve().parent),
-                        help="main's harness, whose tests.toml and extra/ give main's states")
+                        help="main's harness, whose tests.toml and extra/ give main's states "
+                             "and whose nginx-not-passing/ gives the subtests nginx does not pass")
     parser.add_argument("--docs-only", action="store_true",
                         help="the pull request changes only paths same_as_main.py lets through: not built or measured")
     parser.add_argument("--results", help="run_tests.py results for twinx built from the merged tree")
@@ -236,17 +240,11 @@ def main():
         print(json.dumps(verdict, indent=2))
         return 0 if not problems else 1
 
-    reference = load(args.reference)
-    if reference is None:
-        problems.append("nginx-tests did not run against nginx")
-        reference = {}
     results = load(args.results)
     if results is None:
         problems.append("nginx-tests did not run")
         results = {}
 
-    expected = {name: passing(reference, name) for name in reference}
-    expected = {name: tests for name, tests in expected.items() if tests}
     main_states, main_problem = run_tests.main_states(args.harness)
     pr, problem = pr_states(args.pr_states)
     if main_problem:
@@ -262,63 +260,44 @@ def main():
     judged = {n for n, s in main_states.items() if s == "judged"} | {n for n, s in pr.items() if s == "judged"}
     pending = ({n for n, s in main_states.items() if s == "pending"}
                | {n for n, s in pr.items() if s == "pending"}) - judged
-    if reference:
-        problems += capped((f"{name}: judged, but nginx-tests did not run it "
-                            "(an upstream file goes from out to pending first, and to judged once main runs it)" for name in sorted(judged)
-                            if name not in reference), MAX_FILES)
-    lost_completed = {}
-    for name, tests in sorted(expected.items()):
-        if name not in judged:
-            continue
-        lost = sorted(tests - passing(results, name), key=lambda k: int(k.split()[0]))
-        if lost:
-            lost_completed[name] = [k.split()[0] for k in lost]
-    if lost_completed and not build_failed:
+    try:
+        records = run_tests.nginx_not_passing(sorted(judged | pending),
+                                              Path(args.harness) / "nginx-not-passing")
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        problems.append("main's record of what nginx does not pass is invalid: "
+                        + "".join(map(visible, str(error)))[:MAX_BUILD_ERROR_WIDTH])
+        records = run_tests.nginx_not_passing(sorted(judged | pending), Path(args.harness) / "absent")
+    failed = {name: found for name in sorted(judged | pending)
+              if (found := failures(results.get(name), records[name]))}
+    lost = {name: found for name, found in failed.items() if name in judged}
+    if lost and not build_failed:
         problems.append("subtests of judged files fail: " + "; ".join(capped(
-            (f"{name} ({', '.join(capped(numbers, MAX_SUBTESTS))})" for name, numbers in lost_completed.items()),
-            MAX_FILES)))
-    not_run = {name: why for name in sorted(reference) if (why := did_not_run(reference[name]))}
-    problems += capped((f"{name} did not run on nginx: {why}" for name, why in not_run.items() if name in judged),
-                       MAX_FILES)
-
-    def file_passes(run, name):
-        return expected[name] <= passing(run, name)
-
-    passing_after = [n for n in expected if file_passes(results, n)]
+            (f"{name} ({found if isinstance(found, str) else ', '.join(capped(found, MAX_SUBTESTS))})"
+             for name, found in lost.items()), MAX_FILES)))
 
     verdict = {
         "branch": args.branch,
         "base": args.base,
         "head": args.head,
         "judged": sorted(judged),
-        "judged_passing": sum(1 for n in judged if n in reference and n not in not_run and n not in lost_completed),
+        "judged_passing": sum(1 for n in judged if n not in lost),
         "pending": sorted(pending),
         "passed": not problems,
         "problems": problems,
-        "files": len(expected),
-        "files_passing_after": len(passing_after),
-        "subtests": sum(len(t) for t in expected.values()),
-        "subtests_passing_after": sum(len(t & passing(results, n)) for n, t in expected.items()),
-        "failing": sorted(set(expected) - set(passing_after)),
+        "failing": sorted(failed),
     }
     if build_failed:
         verdict["build_failed"] = True
         if errors := build_errors(args.build_errors):
             verdict["build_errors"] = errors
-    if lost_completed:
-        verdict["lost_subtests"] = lost_completed
+    if lost:
+        verdict["lost_subtests"] = lost
     if extra_tests:
         verdict["pr_extra_tests"] = extra_tests
     if main_problem and not problem:
         verdict["main_states_invalid"] = main_problem
-    if not_run:
-        verdict["did_not_run"] = not_run
-    verdict["states"] = [{"state": "judged", **counts(sorted(judged), reference, results, expected)},
-                         {"state": "pending", **counts(sorted(pending), reference, results, expected)}]
-    others = set(reference) - judged - pending
-    if others:
-        verdict["states"].append({"state": "other", **counts(sorted(others), reference, results, expected)})
-    verdict["total"] = counts(reference, reference, results, expected)
+    verdict["states"] = [{"state": "judged", **counts(sorted(judged), records, results)},
+                         {"state": "pending", **counts(sorted(pending), records, results)}]
     Path(args.verdict).write_text(json.dumps(verdict, indent=2))
     Path(args.comment).write_text(markdown(verdict))
     print(json.dumps(verdict, indent=2))

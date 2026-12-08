@@ -44,22 +44,23 @@ def write_harness(path, states, extra=()):
             (place / name).with_suffix(".reason").write_text("why")
 
 
-def judge(test, pr, nginx=None, extra=(), branch="human", pr_states=None, main_extra=()):
-    nginx = nginx or {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}},
-                                OPEN: {"tests": {"1 - map": "ok"}}}}
+def judge(test, pr, records=None, extra=(), branch="human", pr_states=None, main_extra=()):
     if pr_states is None:
         pr_states = {"states": {**MAIN_STATES, **{n: s for n, s in main_extra}}, "files": []}
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         (tmp / "harness").mkdir()
         write_harness(tmp / "harness", MAIN_STATES, main_extra)
-        for name, data in (("nginx", nginx), ("pr", pr), ("pr-states", pr_states)):
+        (tmp / "harness" / "nginx-not-passing").mkdir()
+        for name, record in (records or {}).items():
+            (tmp / "harness" / "nginx-not-passing" / f"{name}.json").write_text(json.dumps(record))
+        for name, data in (("pr", pr), ("pr-states", pr_states)):
             (tmp / f"{name}.json").write_text(json.dumps(data))
         run = subprocess.run(
             [sys.executable, str(JUDGE), "--branch", branch, "--base", "0" * 40, "--head", "1" * 40,
              "--build", "success", "--test", "success", "--harness", str(tmp / "harness"),
              "--pr-states", str(tmp / "pr-states.json"),
-             "--reference", str(tmp / "nginx.json"), "--results", str(tmp / "pr.json"),
+             "--results", str(tmp / "pr.json"),
              "--verdict", str(tmp / "verdict.json"), "--comment", str(tmp / "comment.md"), *extra],
             capture_output=True, text=True,
         )
@@ -69,8 +70,8 @@ def judge(test, pr, nginx=None, extra=(), branch="human", pr_states=None, main_e
 
 
 class Judge(unittest.TestCase):
-    def judge(self, pr, nginx=None, extra=(), branch="human"):
-        return judge(self, pr, nginx, extra, branch)
+    def judge(self, pr, records=None, extra=(), branch="human"):
+        return judge(self, pr, records, extra, branch)
 
     def test_the_branch_name_sets_no_role(self):
         for branch in ("claude/fix-get", "claude/other", "feature"):
@@ -91,7 +92,7 @@ class Judge(unittest.TestCase):
 
     def test_judged_file_missing_fails(self):
         verdict, _ = self.judge({"files": {}})
-        self.assertEqual(verdict["problems"], [f"subtests of judged files fail: {DONE} (1, 2)"])
+        self.assertEqual(verdict["problems"], [f"subtests of judged files fail: {DONE} (not in twinx's results)"])
 
     def test_pending_file_may_fail(self):
         pr = results({"1 - get": "ok", "2 - head": "ok"})
@@ -115,20 +116,19 @@ class Judge(unittest.TestCase):
         self.assertNotIn("|", comment)
 
     def test_subtest_nginx_fails_is_not_expected(self):
-        nginx = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "not ok"}}}}
-        verdict, _ = self.judge(results({"1 - get": "ok", "2 - head": "not ok"}), nginx)
+        records = {DONE: {"subtests": {"2 - head": "not ok"}}}
+        verdict, _ = self.judge(results({"1 - get": "ok", "2 - head": "not ok"}), records)
         self.assertTrue(verdict["passed"])
 
-    def test_without_nginx_results_fails(self):
+    def test_without_twinx_results_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = subprocess.run(
                 [sys.executable, str(JUDGE), "--branch", "human", "--base", "0" * 40, "--head", "1" * 40,
                  "--build", "success", "--test", "success",
-                 "--reference", str(Path(tmp) / "absent.json"),
                  "--verdict", str(Path(tmp) / "v.json"), "--comment", str(Path(tmp) / "c.md")],
                 capture_output=True, text=True)
             self.assertEqual(run.returncode, 1)
-            self.assertIn("nginx-tests did not run against nginx",
+            self.assertIn("nginx-tests did not run",
                           json.loads((Path(tmp) / "v.json").read_text())["problems"])
 
     def test_failed_judge_tests_fail_the_verdict(self):
@@ -161,7 +161,7 @@ class Judge(unittest.TestCase):
         self.assertEqual(verdict["pr_extra_tests"], {
             "changed": ["twinx_a.t", "twinx_b.t"], "added": ["twinx_new.t"],
             "deleted": ["twinx_gone.t"], "ignored": ["twinx_link.t"]})
-        self.assertIn("- Extra tests from this pull request (`harness/nginx-tests/extra`), run on nginx and on "
+        self.assertIn("- Extra tests from this pull request (`harness/nginx-tests/extra`), run on "
                       "twinx: changed `twinx_a.t`, `twinx_b.t`; added (run where the pull request places them: extra/ judged, extra/pending/ pending) "
                       "`twinx_new.t`; deleted (main's copy runs) `twinx_gone.t`; "
                       "not a regular file (main's copy runs) `twinx_link.t`\n", comment)
@@ -198,7 +198,7 @@ class BuildFailureAndCaps(unittest.TestCase):
         self.assertIn("error[E0308]: mismatched types\n  --> src/config.rs:12:5\nerror: line 0\n", comment)
         self.assertEqual(len(verdict["build_errors"]), 20)
         self.assertNotIn("error: line 18", comment)
-        self.assertEqual(verdict["lost_subtests"], {DONE: ["1", "2"]})
+        self.assertEqual(verdict["lost_subtests"], {DONE: "not in twinx's results"})
         self.assertEqual(verdict["failing"], [DONE, OPEN])
 
     def test_failed_build_without_saved_errors_is_one_line(self):
@@ -246,20 +246,19 @@ class BuildFailureAndCaps(unittest.TestCase):
         self.assertIn("\n```\nerror: plain\n```\n", comment)
 
     def test_subtests_of_a_file_are_capped(self):
-        nginx = {"files": {DONE: {"tests": {f"{i} - t": "ok" for i in range(1, 26)}}}}
-        verdict, _ = judge(self, results({}), nginx)
+        verdict, _ = judge(self, results({f"{i} - t": "not ok" for i in range(1, 26)}))
         self.assertEqual(verdict["problems"], [
             f"subtests of judged files fail: {DONE} (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, … and 15 more)"])
         self.assertEqual(len(verdict["lost_subtests"][DONE]), 25)
 
     def test_files_are_capped(self):
         names = [f"f{i:02}.t" for i in range(25)]
-        nginx = {"files": {**{n: {"tests": {"1 - t": "ok"}} for n in names}, DONE: {"skip_all": "x", "tests": {}}}}
+        records = {DONE: {"skip_all": "x"}, OPEN: {"skip_all": "x"}}
         states = {"states": {**MAIN_STATES, **{n: "judged" for n in names}}, "files": []}
-        verdict, comment = judge(self, {"files": {}}, nginx, pr_states=states)
+        verdict, comment = judge(self, {"files": {}}, records, pr_states=states)
         [problem] = verdict["problems"]
         self.assertTrue(problem.endswith("; … and 5 more"), problem)
-        self.assertEqual(problem.count("(1)"), 20)
+        self.assertEqual(problem.count("(not in twinx's results)"), 20)
         self.assertIn(", … and 5 more", comment.split("- Failing: ")[1].splitlines()[0])
         self.assertEqual(len(verdict["failing"]), 25)
 
@@ -346,100 +345,82 @@ class BuildErrorsAwk(unittest.TestCase):
             self.assertEqual(self.run_build_errors(Path(tmp) / "missing.log"), "")
 
 
-class Counts(unittest.TestCase):
-    NGINX = {"files": {
-        DONE: {"tests": {"1 - get": "ok", "2 - head": "ok", "3": "skip", "4 - todo": "not ok", "5 - post": "not ok"}},
-        "body.t": {"planned": 0, "skip_all": "no body", "tests": {}},
-        "index.t": {"tests": {"1 - index": "ok", "2 - auto": "ok", "3 - todo": "not ok", "4": "skip"}},
-        OPEN: {"tests": {"1 - map": "ok", "2 - map": "not ok"}},
-    }}
-
-    def judge(self, pr_tests):
-        pr = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok", "3": "skip",
-                                         "4 - todo": "skip", "5 - post": "not ok"}},
-                        "body.t": {"skip_all": "no body", "tests": {}},
-                        "index.t": {"tests": pr_tests},
-                        OPEN: {"skip_all": "no map", "tests": {}}}}
-        return judge(self, pr, self.NGINX)
-
-    def test_counts_per_state_and_total(self):
-        verdict, comment = self.judge({"1 - index": "ok", "2 - auto": "skip", "3 - todo": "skip", "4": "skip"})
-        self.assertTrue(verdict["passed"])
-        self.assertEqual(verdict["failing"], ["index.t", OPEN])
-        self.assertEqual(verdict["states"], [
-            {"state": "judged", "files": 1, "files_passing": 1, "subtests": 2, "subtests_passing": 2,
-             "skipped_on_nginx": 1, "files_skipped_whole": 0, "nginx_fails": 2, "skipped_on_twinx": 1},
-            {"state": "pending", "files": 1, "files_passing": 0, "subtests": 1, "subtests_passing": 0,
-             "skipped_on_nginx": 0, "files_skipped_whole": 0, "nginx_fails": 1, "skipped_on_twinx": 1},
-            {"state": "other", "files": 1, "files_passing": 0, "subtests": 2, "subtests_passing": 1,
-             "skipped_on_nginx": 1, "files_skipped_whole": 1, "nginx_fails": 1, "skipped_on_twinx": 1},
-        ])
-        self.assertEqual(verdict["total"], {"files": 3, "files_passing": 1, "subtests": 5, "subtests_passing": 3,
-                                            "skipped_on_nginx": 2, "files_skipped_whole": 1, "nginx_fails": 4,
-                                            "skipped_on_twinx": 3})
-        self.assertNotIn("| State |", comment)
-
-    def test_counts_do_not_change_the_verdict(self):
-        nginx = results({"1 - get": "ok", "2 - head": "ok"})
-        pr = results({"1 - get": "ok", "2 - head": "skip"})
-        verdict, _ = judge(self, pr, nginx)
-        self.assertFalse(verdict["passed"])
-        self.assertEqual(verdict["problems"], [f"subtests of judged files fail: {DONE} (2)"])
-        self.assertEqual(verdict["total"]["skipped_on_twinx"], 0)
-        verdict, _ = self.judge({"1 - index": "ok", "2 - auto": "ok", "3 - todo": "not ok", "4": "skip"})
-        self.assertTrue(verdict["passed"])
-        self.assertEqual(verdict["problems"], [])
-
-
-class DidNotRun(unittest.TestCase):
+class Record(unittest.TestCase):
+    PASS = {"1 - get": "ok", "2 - head": "ok"}
     DEAD = {"planned": None, "skip_all": None, "tests": {}, "exit": 255,
-            "stderr": '\nBareword "CRLF" not allowed while "strict subs" in use at x.t line 9.\n'
-                      "Execution of x.t aborted due to compilation errors.\n"}
-    WHY = 'Bareword "CRLF" not allowed while "strict subs" in use at x.t line 9.'
+            "stderr": '\nBareword "CRLF" not allowed while "strict subs" in use at x.t line 9.\n'}
 
-    def with_done(self, name, file):
-        return {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}}, name: file}}
-
-    def test_pending_file_that_did_not_run_is_named(self):
-        verdict, comment = judge(self, self.with_done(OPEN, self.DEAD), self.with_done(OPEN, self.DEAD))
+    def test_pass(self):
+        verdict, comment = judge(self, results(self.PASS))
         self.assertTrue(verdict["passed"])
-        self.assertEqual(verdict["did_not_run"], {OPEN: self.WHY})
-        self.assertEqual(verdict["files"], 1)
-        self.assertIn(f"- Files that did not run on nginx, so nothing of them is compared: `{OPEN}` (`{self.WHY}`)",
-                      comment)
+        self.assertIn("- 1 of 1 judged files pass", comment)
 
-    def test_judged_file_that_did_not_run_fails(self):
-        nginx = {"files": {DONE: self.DEAD}}
-        verdict, comment = judge(self, {"files": {DONE: self.DEAD}}, nginx)
+    def test_failing_subtest_not_recorded_fails(self):
+        verdict, _ = judge(self, results({"1 - get": "not ok", "2 - head": "ok"}),
+                           {DONE: {"subtests": {"2 - head": "not ok"}}})
         self.assertFalse(verdict["passed"])
-        self.assertEqual(verdict["problems"], [f"{DONE} did not run on nginx: {self.WHY}"])
-        self.assertIn("## judge: fail", comment)
+        self.assertEqual(verdict["lost_subtests"], {DONE: ["1"]})
 
-    def test_timeout_and_silent_death(self):
-        nginx = {"files": {DONE: {"tests": {}, "exit": None, "stderr": ""},
-                           OPEN: {"planned": None, "tests": {}, "exit": 2, "stderr": ""}}}
-        verdict, _ = judge(self, nginx, nginx)
-        self.assertEqual(verdict["problems"], [f"{DONE} did not run on nginx: timed out or never finished"])
-        self.assertEqual(verdict["did_not_run"][OPEN], "exit 2, no output on stderr")
+    def test_failing_recorded_subtest_passes(self):
+        for state in ("not ok", "skip"):
+            verdict, _ = judge(self, results({"1 - get": "ok", "2 - head": state}),
+                               {DONE: {"subtests": {"2 - head": "not ok"}}})
+            self.assertTrue(verdict["passed"], state)
 
-    def test_skip_all_and_clean_runs_are_not_named(self):
-        nginx = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}, "exit": 0},
-                           "body.t": {"planned": 0, "skip_all": "no body", "tests": {}, "exit": 0},
-                           OPEN: {"planned": 0, "skip_all": "no map", "tests": {}, "exit": 0}}}
-        verdict, comment = judge(self, nginx, nginx)
+    def test_recorded_subtests_match_by_number(self):
+        run = {"files": {DONE: {"planned": 3, "tests": {"1 - get": "ok", "2 - head": "skip"}}}}
+        verdict, _ = judge(self, run, {DONE: {"subtests": {"2": "skip", "3": "skip"}}})
         self.assertTrue(verdict["passed"])
-        self.assertNotIn("did_not_run", verdict)
-        self.assertNotIn("did not run", comment)
+        verdict, _ = judge(self, run, {DONE: {"subtests": {"3": "skip"}}})
+        self.assertEqual(verdict["lost_subtests"], {DONE: ["2"]})
 
-    def test_file_that_runs_on_nginx_and_dies_on_twinx_fails(self):
-        verdict, comment = judge(self, {"files": {DONE: self.DEAD}}, None)
+    def test_skipped_on_twinx_fails_unless_recorded(self):
+        verdict, _ = judge(self, results({"1 - get": "ok", "2 - head": "skip"}))
         self.assertFalse(verdict["passed"])
-        self.assertEqual(verdict["problems"], [f"subtests of judged files fail: {DONE} (1, 2)"])
-        self.assertNotIn("did_not_run", verdict)
-        verdict, _ = judge(self, self.with_done(OPEN, self.DEAD), None)
+        verdict, _ = judge(self, {"files": {DONE: {"planned": 0, "skip_all": "no", "tests": {}}}})
+        self.assertEqual(verdict["lost_subtests"], {DONE: "skipped whole on twinx: no"})
+
+    def test_skip_all_recorded_file_is_not_required_to_run(self):
+        for run in ({"files": {}}, {"files": {DONE: self.DEAD}}, results({"1 - get": "not ok"})):
+            verdict, comment = judge(self, run, {DONE: {"skip_all": "no body"}})
+            self.assertTrue(verdict["passed"], run)
+            self.assertIn("- 1 of 1 judged files pass", comment)
+        verdict, _ = judge(self, {"files": {}}, {DONE: {"did_not_run": "exit 2"}})
         self.assertTrue(verdict["passed"])
-        self.assertIn(OPEN, verdict["failing"])
-        self.assertEqual(verdict["files_passing_after"], 1)
+
+    def test_missing_planned_subtests_fail_unless_recorded(self):
+        run = {"files": {DONE: {"planned": 3, "tests": self.PASS}}}
+        verdict, _ = judge(self, run)
+        self.assertEqual(verdict["lost_subtests"], {DONE: ["3"]})
+        verdict, _ = judge(self, run, {DONE: {"subtests": {"3 - post": "not ok"}}})
+        self.assertTrue(verdict["passed"])
+
+    def test_file_that_dies_on_twinx_fails(self):
+        verdict, _ = judge(self, {"files": {DONE: self.DEAD}})
+        self.assertFalse(verdict["passed"])
+        self.assertEqual(verdict["problems"], [
+            f'subtests of judged files fail: {DONE} (did not run on twinx: Bareword "CRLF" not allowed while '
+            '"strict subs" in use at x.t line 9.)'])
+        pr = results(self.PASS)
+        pr["files"][OPEN] = self.DEAD
+        verdict, _ = judge(self, pr)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["failing"], [OPEN])
+
+    def test_counts_per_state(self):
+        pr = results({"1 - get": "ok", "2 - head": "not ok"})
+        pr["files"][OPEN] = {"tests": {"1 - map": "ok"}}
+        verdict, _ = judge(self, pr, {DONE: {"subtests": {"2 - head": "not ok"}}, OPEN: {"skip_all": "x"}})
+        self.assertEqual(verdict["states"], [
+            {"state": "judged", "files": 1, "files_passing": 1, "subtests": 2, "subtests_passing": 1,
+             "excepted_subtests": 1, "files_skipped_on_nginx": 0},
+            {"state": "pending", "files": 0, "files_passing": 0, "subtests": 0, "subtests_passing": 0,
+             "excepted_subtests": 0, "files_skipped_on_nginx": 1}])
+
+    def test_malformed_record_fails(self):
+        verdict, _ = judge(self, results(self.PASS), {DONE: {"subtests": {"x": "ok"}}})
+        self.assertFalse(verdict["passed"])
+        self.assertTrue(verdict["problems"][0].startswith("main's record of what nginx does not pass is invalid"))
 
 
 class ParseTap(unittest.TestCase):
@@ -809,17 +790,16 @@ class JudgeByState(unittest.TestCase):
         self.assertEqual(verdict["problems"], ["tests.toml or extra/ of this pull request: bad"])
 
     def test_new_judged_extra_file_must_pass(self):
-        nginx = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}}, "twinx_new.t": {"tests": {"1 - new": "ok"}}}}
-        pr = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}}, "twinx_new.t": {"tests": {"1 - new": "not ok"}}}}
+        pr = {"files": {DONE: {"tests": {"1 - get": "ok", "2 - head": "ok"}},
+                        "twinx_new.t": {"tests": {"1 - new": "ok", "2 - new": "not ok"}}}}
         states = {"states": {**MAIN_STATES, "twinx_new.t": "judged"}, "files": ["twinx_new.t"]}
-        verdict, _ = judge(self, pr, nginx, pr_states=states)
+        verdict, _ = judge(self, pr, pr_states=states)
         self.assertFalse(verdict["passed"])
-        self.assertEqual(verdict["problems"], ["subtests of judged files fail: twinx_new.t (1)"])
-        verdict, _ = judge(self, pr, nginx, pr_states={"states": {**MAIN_STATES, "twinx_new.t": "pending"}})
+        self.assertEqual(verdict["problems"], ["subtests of judged files fail: twinx_new.t (2)"])
+        verdict, _ = judge(self, pr, pr_states={"states": {**MAIN_STATES, "twinx_new.t": "pending"}})
         self.assertTrue(verdict["passed"])
-        verdict, _ = judge(self, self.PASS, None, pr_states=states)
-        self.assertIn("twinx_new.t: judged, but nginx-tests did not run it (an upstream file goes from out "
-                      "to pending first, and to judged once main runs it)", verdict["problems"])
+        verdict, _ = judge(self, self.PASS, pr_states=states)
+        self.assertEqual(verdict["problems"], ["subtests of judged files fail: twinx_new.t (not in twinx's results)"])
 
     def test_the_1096_list_is_capped(self):
         names = [f"f{i:02}.t" for i in range(25)]
@@ -828,11 +808,11 @@ class JudgeByState(unittest.TestCase):
             main = {**MAIN_STATES, **{n: "judged" for n in names}}
             harness = Path(tmp)
             write_harness(harness, main)
-            for name, data in (("nginx", nginx), ("pr", nginx), ("pr-states", {"states": MAIN_STATES})):
+            for name, data in (("pr", nginx), ("pr-states", {"states": MAIN_STATES})):
                 (harness / f"{name}.json").write_text(json.dumps(data))
             subprocess.run([sys.executable, str(JUDGE), "--branch", "b", "--base", "0" * 40, "--head", "1" * 40,
                             "--build", "success", "--test", "success", "--harness", str(harness),
-                            "--pr-states", str(harness / "pr-states.json"), "--reference", str(harness / "nginx.json"),
+                            "--pr-states", str(harness / "pr-states.json"),
                             "--results", str(harness / "pr.json"), "--verdict", str(harness / "v.json"),
                             "--comment", str(harness / "c.md")], capture_output=True)
             problems = json.loads((harness / "v.json").read_text())["problems"]
@@ -1268,24 +1248,14 @@ class TestStates(unittest.TestCase):
         self.assertEqual(set(files), {n for n, s in self.states.items() if s in ("judged", "pending")})
         self.assertNotIn("proxy_h2_keepalive.t", files)
 
-    def test_the_reference_key_hashes_tests_toml(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            harness = Path(tmp) / "harness"
-            harness.mkdir()
-            for name in ("judge-keys.sh", "judge.sh", "run_tests.py", "tests.toml"):
-                (harness / name).write_bytes((run_tests.HARNESS / name).read_bytes())
-            (harness / "nginx-tests").symlink_to(run_tests.TESTS_DIR)
-
-            def reference():
-                out = subprocess.run(["bash", str(harness / "judge-keys.sh")], cwd=run_tests.REPO,
-                                     capture_output=True, text=True, check=True).stdout
-                return dict(line.split("=", 1) for line in out.splitlines())["reference"]
-
-            first = reference()
-            self.assertEqual(reference(), first)
-            with (harness / "tests.toml").open("a") as f:
-                f.write("\n")
-            self.assertNotEqual(reference(), first)
+    def test_judge_keys_name_no_nginx_reference(self):
+        out = subprocess.run(["bash", str(run_tests.HARNESS / "judge-keys.sh")], cwd=run_tests.REPO,
+                             capture_output=True, text=True, check=True).stdout
+        self.assertEqual(sorted(line.split("=", 1)[0] for line in out.splitlines()), ["build", "unit"])
+        for path in (".github/workflows/judge.yml", ".github/workflows/judge-caches.yml", "harness/judge.sh"):
+            text = (run_tests.REPO / path).read_text()
+            self.assertNotIn("reference", text, path)
+            self.assertNotIn("--nginx", text, path)
 
     def test_extra_run_files_are_the_extra_judged_and_pending(self):
         with tempfile.TemporaryDirectory() as tmp:
