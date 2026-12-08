@@ -1,4 +1,7 @@
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+static GROUPS: std::sync::Mutex<Vec<(SocketAddr, OwnedFd)>> = std::sync::Mutex::new(Vec::new());
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -194,9 +197,83 @@ pub(crate) fn socket_cookie(sock: RawFd) -> std::io::Result<u64> {
     Ok(cookie)
 }
 
+pub(crate) fn plan(config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)]) -> Vec<(SocketAddr, Vec<RawFd>)> {
+    let mut groups: Vec<(SocketAddr, Vec<RawFd>)> = Vec::new();
+    if !config.quic_bpf { return groups }
+    for &(fd, addr) in sockets.iter().filter(|s| config.servers.iter().any(|v| v.reuseport.contains(&(s.1, true)))) {
+        match groups.iter_mut().find(|g| g.0 == addr) {
+            Some(g) => g.1.push(fd),
+            None => groups.push((addr, vec![fd])),
+        }
+    }
+    groups
+}
+
+pub(crate) fn map_size(config: &crate::conf::Config) -> u32 {
+    (config.workers * 4) as u32
+}
+
+fn group(sock: RawFd, size: u32) -> Result<OwnedFd, (&'static str, String)> {
+    let map = map_create(size).map_err(|e| ("alert", e))?;
+    let flags = unsafe { libc::fcntl(map.as_raw_fd(), libc::F_GETFD) };
+    if flags == -1 { return Err(("emerg", failed("quic bpf getfd failed", &std::io::Error::last_os_error()))) }
+    if unsafe { libc::fcntl(map.as_raw_fd(), libc::F_SETFD, flags & !libc::FD_CLOEXEC) } == -1 {
+        return Err(("emerg", failed("quic bpf setfd failed", &std::io::Error::last_os_error())))
+    }
+    let prog = load_program(&map).map_err(|e| ("alert", e))?;
+    attach(sock, &prog).map_err(|e| ("emerg", e))?;
+    Ok(map)
+}
+
+pub(crate) fn build(config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)]) -> Result<(), (&'static str, String)> {
+    let mut groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (addr, fds) in plan(config, sockets) {
+        let map = group(fds[0], map_size(config))?;
+        for fd in fds {
+            let key = cookie(fd).map_err(|e| ("emerg", e))?;
+            map_update(&map, key, fd).map_err(|e| ("emerg", e))?;
+        }
+        groups.push((addr, map));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn config(text: &str) -> crate::conf::Config {
+        crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap()
+    }
+
+    #[test]
+    fn groups_every_quic_reuseport_address_with_quic_bpf_on() {
+        let a: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:8444".parse().unwrap();
+        let c: SocketAddr = "127.0.0.1:8445".parse().unwrap();
+        let http = format!("events {{ }} http {{ server {{ listen {a} quic reuseport; listen {b} quic; listen {c} reuseport; }} }}");
+        let sockets = [(3, a), (4, a), (5, b), (6, a)];
+        let on = config(&format!("worker_processes 3; quic_bpf on; {http}"));
+        assert!(on.quic_bpf);
+        assert_eq!(plan(&on, &sockets), [(a, vec![3, 4, 6])]);
+        assert_eq!(map_size(&on), 12);
+        assert_eq!(map_size(&config(&format!("quic_bpf on; {http}"))), 4);
+        let off = config(&format!("worker_processes 3; quic_bpf off; {http}"));
+        assert!(!off.quic_bpf);
+        assert!(plan(&off, &sockets).is_empty());
+        assert!(plan(&config(&format!("worker_processes 3; {http}")), &sockets).is_empty());
+        assert!(build(&off, &sockets).is_ok());
+    }
+
+    #[test]
+    fn build_is_refused_without_bpf_privileges() {
+        if unsafe { libc::geteuid() } == 0 { return }
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        let on = config(&format!("quic_bpf on; events {{ }} http {{ server {{ listen {addr} quic reuseport; }} }}"));
+        assert_eq!(build(&on, &[(sock.as_raw_fd(), addr)]), Err(("alert", "failed to create BPF map (1: Operation not permitted)".to_string())));
+        assert!(GROUPS.lock().unwrap().is_empty());
+    }
 
     fn bytes(ins: &[Insn]) -> Vec<u8> {
         let mut out = Vec::new();
