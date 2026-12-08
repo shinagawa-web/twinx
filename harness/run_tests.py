@@ -5,6 +5,7 @@ import concurrent.futures
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ import tempfile
 import time
 import tomllib
 import uuid
+import zipfile
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
@@ -414,13 +416,40 @@ def longest_first(files, path):
     return sorted(range(len(files)), key=lambda i: (files[i] in seconds, -seconds.get(files[i], 0)))
 
 
+def seconds_of(data):
+    known = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(known, dict):
+        return {}
+    return {name: float(r["seconds"]) for name, r in known.items()
+            if re.fullmatch(r"[A-Za-z0-9_.-]+\.t", name) and isinstance(r, dict)
+            and isinstance(r.get("seconds"), (int, float)) and not isinstance(r["seconds"], bool)
+            and math.isfinite(r["seconds"]) and r["seconds"] > 0}
+
+
 def read_seconds(path):
     try:
-        known = json.loads(Path(path).read_text())["files"] if path else {}
-        return {name: float(r["seconds"]) for name, r in known.items()
-                if isinstance(r, dict) and isinstance(r.get("seconds"), (int, float))}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return seconds_of(json.loads(Path(path).read_text())) if path else {}
+    except (OSError, ValueError):
         return {}
+
+
+def judged_seconds(archive):
+    try:
+        with zipfile.ZipFile(archive) as packed:
+            if any(packed.getinfo(n).file_size > 64 << 20 for n in ("verdict.json", "results.json")):
+                return {}
+            verdict = json.loads(packed.read("verdict.json"))
+            if not isinstance(verdict, dict) or verdict.get("passed") is not True:
+                return {}
+            return seconds_of(json.loads(packed.read("results.json")))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return {}
+
+
+def record_seconds(older, fresh):
+    seconds = dict(older)
+    seconds.update(fresh)
+    return {"files": {name: {"seconds": round(s, 1)} for name, s in sorted(seconds.items())}}
 
 
 def parse_shard(text):

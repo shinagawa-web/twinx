@@ -35,16 +35,12 @@ jobs:
           ref: ${{ steps.main.outputs.sha }}
           persist-credentials: false
 
-      - name: Name nginx's results
-        id: keys
-        shell: bash
-        run: 'harness/judge-keys.sh >> "$GITHUB_OUTPUT"'
-
-      - name: Restore nginx's results
+      - name: Restore twinx's seconds from main's merges
         uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.temp }}/judge/out/reference.json
-          key: ${{ steps.keys.outputs.reference }}
+          path: ${{ runner.temp }}/twinx-seconds.json
+          key: twinx-seconds-${{ steps.main.outputs.sha }}
+          restore-keys: twinx-seconds-
 
       - name: Split the files once for every shard
         id: split
@@ -54,7 +50,7 @@ jobs:
           sys.path.insert(0, sys.argv[1])
           import run_tests
           print(json.dumps(run_tests.plan_split(run_tests.run_files(), 4, run_tests.read_seconds(sys.argv[2]))))' \
-            "$PWD/harness" "$RUNNER_TEMP/judge/out/reference.json")
+            "$PWD/harness" "$RUNNER_TEMP/twinx-seconds.json")
           echo "split=$split" >> "$GITHUB_OUTPUT"
 
   shard:
@@ -161,11 +157,18 @@ jobs:
           path: ${{ runner.temp }}/judge/out/reference.json
           key: ${{ steps.keys.outputs.reference }}
 
+      - name: Restore twinx's seconds from main's merges
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/twinx-seconds.json
+          key: twinx-seconds-${{ steps.base.outputs.sha }}
+          restore-keys: twinx-seconds-
+
       - name: Keep main's seconds for the order and the handed split
         env:
           SPLIT: ${{ needs.main.outputs.split }}
         run: |
-          [ ! -f "$JUDGE_DIR/out/reference.json" ] || cp "$JUDGE_DIR/out/reference.json" "$JUDGE_DIR/out/durations.json"
+          [ ! -f "$RUNNER_TEMP/twinx-seconds.json" ] || cp "$RUNNER_TEMP/twinx-seconds.json" "$JUDGE_DIR/out/durations.json"
           printf '%s\n' "$SPLIT" > "$JUDGE_DIR/out/split.json"
 
       - name: Measure the pull request
