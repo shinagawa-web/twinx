@@ -172,6 +172,136 @@ fn set_crypto(_fd: RawFd, _tx: &[u8], _rx: &[u8]) -> io::Result<()> {
     Err(unsupported())
 }
 
+#[cfg(target_os = "linux")]
+fn rekey(fd: RawFd, tx: bool, info: &[u8]) -> io::Result<()> {
+    setsockopt(fd, SOL_TLS, if tx { TLS_TX } else { TLS_RX }, info)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rekey(_fd: RawFd, _tx: bool, _info: &[u8]) -> io::Result<()> {
+    Err(unsupported())
+}
+
+struct Len(usize);
+
+impl ring::hkdf::KeyType for Len {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+fn expand_label(secret: &[u8], label: &[u8], len: usize) -> Option<Vec<u8>> {
+    let alg = if secret.len() == 48 { ring::hkdf::HKDF_SHA384 } else { ring::hkdf::HKDF_SHA256 };
+    let prk = ring::hkdf::Prk::new_less_safe(alg, secret);
+    let size = u16::try_from(len).ok()?.to_be_bytes();
+    let named = [u8::try_from(6 + label.len()).ok()?];
+    let info: [&[u8]; 5] = [&size, &named, b"tls13 ", label, &[0]];
+    let mut out = vec![0; len];
+    prk.expand(&info, Len(len)).and_then(|okm| okm.fill(&mut out)).ok()?;
+    Some(out)
+}
+
+fn traffic_info(cipher: Cipher, secret: &[u8]) -> Option<Vec<u8>> {
+    let key = expand_label(secret, b"key", cipher.key_len())?;
+    let iv = expand_label(secret, b"iv", NONCE_LEN)?;
+    crypto_info(TLS_1_3_VERSION, cipher, &key, &iv, 0)
+}
+
+pub struct Traffic {
+    cipher: Cipher,
+    tx: Vec<u8>,
+    rx: Vec<u8>,
+}
+
+struct Logged {
+    random: Vec<u8>,
+    iv: Option<Vec<u8>>,
+    client: Option<Vec<u8>>,
+    server: Option<Vec<u8>>,
+}
+
+const LOGGED_MOST: usize = 256;
+
+thread_local! {
+    static LOGGED: std::cell::RefCell<std::collections::VecDeque<Logged>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[derive(Debug)]
+pub struct TrafficLog;
+
+impl rustls::KeyLog for TrafficLog {
+    fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+        let client = match label {
+            "CLIENT_TRAFFIC_SECRET_0" => true,
+            "SERVER_TRAFFIC_SECRET_0" => false,
+            _ => return,
+        };
+        LOGGED.with_borrow_mut(|logged| {
+            let at = match logged.iter().position(|e| e.random == client_random) {
+                Some(at) => at,
+                None => {
+                    if logged.len() >= LOGGED_MOST {
+                        logged.pop_front();
+                    }
+                    logged.push_back(Logged { random: client_random.to_vec(), iv: None, client: None, server: None });
+                    logged.len() - 1
+                }
+            };
+            let entry = &mut logged[at];
+            if client {
+                entry.client = Some(secret.to_vec());
+            } else {
+                entry.iv = expand_label(secret, b"iv", NONCE_LEN);
+                entry.server = Some(secret.to_vec());
+            }
+        });
+    }
+
+    fn will_log(&self, label: &str) -> bool {
+        matches!(label, "CLIENT_TRAFFIC_SECRET_0" | "SERVER_TRAFFIC_SECRET_0")
+    }
+}
+
+pub fn traffic(version: ProtocolVersion, secrets: &ExtractedSecrets) -> Option<Traffic> {
+    if version != ProtocolVersion::TLSv1_3 {
+        return None;
+    }
+    let (cipher, iv) = match &secrets.tx.1 {
+        ConnectionTrafficSecrets::Aes128Gcm { iv, .. } => (Cipher::Aes128Gcm, iv),
+        ConnectionTrafficSecrets::Aes256Gcm { iv, .. } => (Cipher::Aes256Gcm, iv),
+        ConnectionTrafficSecrets::Chacha20Poly1305 { iv, .. } => (Cipher::Chacha20Poly1305, iv),
+        _ => return None,
+    };
+    LOGGED.with_borrow_mut(|logged| {
+        let at = logged.iter().position(|e| e.iv.as_deref() == Some(iv.as_ref()))?;
+        let entry = logged.remove(at)?;
+        Some(Traffic { cipher, tx: entry.server?, rx: entry.client? })
+    })
+}
+
+enum Keys {
+    Client(KernelConnection<ClientConnectionData>),
+    Server(Traffic),
+}
+
+impl Keys {
+    fn update(&mut self, tx: bool) -> io::Result<Vec<u8>> {
+        let info = match self {
+            Keys::Client(kernel) => {
+                let secret = if tx { kernel.update_tx_secret() } else { kernel.update_rx_secret() };
+                secret_info(TLS_1_3_VERSION, &secret.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?)
+            }
+            Keys::Server(traffic) => {
+                let cipher = traffic.cipher;
+                let secret = if tx { &mut traffic.tx } else { &mut traffic.rx };
+                *secret = expand_label(secret, b"traffic upd", secret.len()).ok_or_else(unsupported)?;
+                traffic_info(cipher, secret)
+            }
+        };
+        info.ok_or_else(unsupported)
+    }
+}
+
 #[repr(C, align(8))]
 struct Control([u8; 64]);
 
@@ -253,20 +383,11 @@ fn record(kind: Option<u8>, payload: &[u8]) -> io::Result<Record> {
 }
 
 const NEW_SESSION_TICKET: u8 = 4;
+const KEY_UPDATE: u8 = 24;
+const KEY_UPDATED: [u8; 5] = [KEY_UPDATE, 0, 0, 1, 0];
 
-fn post_handshake(kernel: &mut KernelConnection<ClientConnectionData>, pending: &mut Vec<u8>) -> io::Result<()> {
-    while let [kind, a, b, c, ..] = pending[..] {
-        let end = 4 + ((usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c));
-        if pending.len() < end {
-            break;
-        }
-        if kind != NEW_SESSION_TICKET {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "handshake record after the switch to kernel TLS"));
-        }
-        kernel.handle_new_session_ticket(&pending[4..end]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        pending.drain(..end);
-    }
-    Ok(())
+fn after_switch() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "handshake record after the switch to kernel TLS")
 }
 
 pub struct Ktls {
@@ -274,23 +395,68 @@ pub struct Ktls {
     early: Vec<u8>,
     closed: bool,
     notified: bool,
-    kernel: Option<Box<KernelConnection<ClientConnectionData>>>,
+    answer: bool,
+    keys: Option<Box<Keys>>,
     pending: Vec<u8>,
 }
 
 impl std::fmt::Debug for Ktls {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.debug_struct("Ktls").field("tcp", &self.tcp).field("closed", &self.closed).field("kernel", &self.kernel.is_some()).finish()
+        f.debug_struct("Ktls").field("tcp", &self.tcp).field("closed", &self.closed).field("keys", &self.keys.is_some()).finish()
     }
 }
 
 impl Ktls {
     pub fn new(tcp: TcpStream, early: Vec<u8>) -> Ktls {
-        Ktls { tcp, early, closed: false, notified: false, kernel: None, pending: Vec::new() }
+        Ktls { tcp, early, closed: false, notified: false, answer: false, keys: None, pending: Vec::new() }
     }
 
     pub fn client(tcp: TcpStream, early: Vec<u8>, kernel: KernelConnection<ClientConnectionData>) -> Ktls {
-        Ktls { kernel: Some(Box::new(kernel)), ..Ktls::new(tcp, early) }
+        Ktls { keys: Some(Box::new(Keys::Client(kernel))), ..Ktls::new(tcp, early) }
+    }
+
+    pub fn server(tcp: TcpStream, early: Vec<u8>, traffic: Option<Traffic>) -> Ktls {
+        Ktls { keys: traffic.map(|t| Box::new(Keys::Server(t))), ..Ktls::new(tcp, early) }
+    }
+
+    fn post_handshake(&mut self, fd: RawFd) -> io::Result<()> {
+        let keys = self.keys.as_deref_mut().ok_or_else(after_switch)?;
+        while let [kind, a, b, c, ..] = self.pending[..] {
+            let end = 4 + ((usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c));
+            if self.pending.len() < end {
+                break;
+            }
+            match (kind, &self.pending[4..end], &mut *keys) {
+                (NEW_SESSION_TICKET, body, Keys::Client(kernel)) => {
+                    kernel.handle_new_session_ticket(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                }
+                (KEY_UPDATE, [request @ (0 | 1)], keys) => {
+                    let requested = *request == 1;
+                    rekey(fd, false, &keys.update(false)?)?;
+                    self.answer |= requested;
+                }
+                _ => return Err(after_switch()),
+            }
+            self.pending.drain(..end);
+        }
+        Ok(())
+    }
+
+    fn poll_answer(&mut self, cx: &mut Context) -> Poll<io::Result<()>> {
+        let fd = self.tcp.as_raw_fd();
+        while self.answer {
+            ready!(self.tcp.poll_write_ready(cx))?;
+            match self.tcp.try_io(Interest::WRITABLE, || send_record(fd, HANDSHAKE, &KEY_UPDATED)) {
+                Ok(_) => {
+                    self.answer = false;
+                    let info = self.keys.as_deref_mut().ok_or_else(unsupported)?.update(true)?;
+                    rekey(fd, true, &info)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 
     pub fn tcp(&self) -> &TcpStream {
@@ -324,9 +490,10 @@ impl AsyncRead for Ktls {
                 Err(e) => return Poll::Ready(Err(e)),
             };
             let payload = unsafe { std::slice::from_raw_parts(unfilled.as_ptr() as *const u8, n) };
-            if let (Some(kernel), Some(HANDSHAKE)) = (this.kernel.as_deref_mut(), kind) {
+            if this.keys.is_some() && kind == Some(HANDSHAKE) {
                 this.pending.extend_from_slice(payload);
-                if let Err(e) = post_handshake(kernel, &mut this.pending) {
+                this.post_handshake(fd)?;
+                if let Poll::Ready(Err(e)) = this.poll_answer(cx) {
                     return Poll::Ready(Err(e));
                 }
                 continue;
@@ -349,11 +516,15 @@ impl AsyncRead for Ktls {
 
 impl AsyncWrite for Ktls {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().tcp).poll_write(cx, buf)
+        let this = self.get_mut();
+        ready!(this.poll_answer(cx))?;
+        Pin::new(&mut this.tcp).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context, bufs: &[IoSlice]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().tcp).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        ready!(this.poll_answer(cx))?;
+        Pin::new(&mut this.tcp).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -366,6 +537,7 @@ impl AsyncWrite for Ktls {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        ready!(this.poll_answer(cx))?;
         let fd = this.tcp.as_raw_fd();
         while !this.notified {
             ready!(this.tcp.poll_write_ready(cx))?;
