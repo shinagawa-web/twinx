@@ -55,7 +55,6 @@ my @listens = (
 	'listen reuseport', 'reuseport', 8082,
 	'listen deferred', 'deferred', 8083,
 	'listen so_keepalive=', 'so_keepalive=30m::10', 8084,
-	'listen rcvbuf= sndbuf=', 'rcvbuf=8k sndbuf=8k', 8085,
 	'listen fastopen=', 'fastopen=10', 8086,
 	'listen multipath', 'multipath', 8087,
 	'listen bind', 'bind', 8088,

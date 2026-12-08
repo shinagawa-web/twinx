@@ -377,11 +377,6 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
     ),
     (
         "no-op",
-        "listen ... rcvbuf=` / `sndbuf=",
-        "only size the socket's kernel buffers; the answers are the same. twinx checks the values as nginx does.",
-    ),
-    (
-        "no-op",
         "listen ... bind",
         "only gives an address a socket of its own beside a wildcard listen on the port; twinx always does, and the server chosen is the same.",
     ),
