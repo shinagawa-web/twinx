@@ -220,6 +220,10 @@ fn run(a: &Args) -> Result<(), String> {
     }
     if let Some(i) = &inherited { h3::inherit(&i.datagram); stream_udp::inherit(&i.datagram) }
     let mut listeners = http::bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream))?;
+    bpf::build(&config, &h3::sockets()).map_err(|(level, msg)| {
+        report(level, &msg, Some(&a.prefix.join(&a.error_log)));
+        "ngx_quic_bpf_module failed to initialize, check limits".to_string()
+    })?;
     let inheriting = inherited.is_some();
     let taken = inherited.as_ref().map_or_else(Vec::new, upgrade::Inherited::unix);
     drop(inherited);
