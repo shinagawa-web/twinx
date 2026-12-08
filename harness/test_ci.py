@@ -560,6 +560,8 @@ class ExtraImage(unittest.TestCase):
         for command in (mounted, plain):
             for flag in ["--network", "none", "--read-only", "--cap-drop", "ALL", "no-new-privileges"]:
                 self.assertIn(flag, command)
+            self.assertIn("net.ipv4.tcp_fastopen=3", command)
+            self.assertEqual(command[command.index("net.ipv4.tcp_fastopen=3") - 1], "--sysctl")
 
     def run_timed(self, status, seconds):
         done = mock.Mock(stdout="1..2\nok 1\n", stderr="", returncode=status)
