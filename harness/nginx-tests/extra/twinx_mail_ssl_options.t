@@ -210,7 +210,8 @@ my $good = "-cert $d/good.crt -key $d/good.key";
 my $rev = "-cert $d/rev.crt -key $d/rev.key";
 my $deep = "-cert $d/deep.crt -key $d/deep.key -cert_chain $d/int.crt";
 
-like(client(8999, $good), $ok, 'ssl_verify_depth default: direct client');
+my $dbg = client(8999, $good);
+like($dbg, $ok, 'ssl_verify_depth default: direct client ' . join('|', grep { /verif|error|alert|\* /i } split /\n/, $dbg) . ' LOG ' . join('|', grep { /certificate|SSL/ } split /\n/, $t->read_file('error.log')));
 unlike(client(8999, $deep), $ok,
 	'ssl_verify_depth default: client behind an intermediate refused');
 like(client(8989, $deep), $ok,
