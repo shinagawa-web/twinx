@@ -264,4 +264,13 @@ fn hash_init_as_nginx() {
     assert_eq!(build_text(&format!("stream {{ map $remote_addr $m {{ {} 1; }} map_hash_bucket_size 128; }}", "k".repeat(50))).unwrap_err(), "could not build map_hash, you should increase map_hash_bucket_size: 64");
     assert_eq!(build_text("stream { map $remote_addr $m { a 1; } map_hash_bucket_size 128; }").unwrap_err(), "\"map_hash_bucket_size\" directive is duplicate in t.conf:1");
     assert_eq!(build_text("stream { variables_hash_max_size +1; }").unwrap_err(), "\"variables_hash_max_size\" directive invalid number in t.conf:1");
+    let optimal = |max: u64, bucket: u64| format!("could not build optimal variables_hash, you should increase either variables_hash_max_size: {max} or variables_hash_bucket_size: {bucket}; ignoring variables_hash_bucket_size");
+    assert_eq!(build_text("http { variables_hash_max_size 740; }").unwrap().warnings, [optimal(740, 64)]);
+    assert!(build_text("http { variables_hash_max_size 741; }").unwrap().warnings.is_empty());
+    assert_eq!(build_text("stream { variables_hash_max_size 249; }").unwrap().warnings, [optimal(249, 64)]);
+    assert!(build_text("stream { variables_hash_max_size 250; }").unwrap().warnings.is_empty());
+    let sets: String = (1..=300).map(|i| format!("set $v{i:03}{} 1; ", "v".repeat(196))).collect();
+    let e = build_text(&format!("http {{ variables_hash_bucket_size 256; variables_hash_max_size 1; server {{ {sets}}} }}")).unwrap_err();
+    assert_eq!(e, "could not build variables_hash, you should increase variables_hash_max_size: 1");
+    assert_eq!(refused_warnings(), [optimal(1, 256)]);
 }
