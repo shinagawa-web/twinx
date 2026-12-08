@@ -791,7 +791,7 @@ def main():
     files = "".join(f"$t->write_file({perl_string(n)}, {perl_string(c)});\n" for n, c in FILES.items())
     files += "".join(f"$t->write_file({perl_string(n)}, pack('H*', '{c.hex()}'));\n"
                      for n, c in geoip_files().items())
-    OUT.write_text(HEAD % (files,) + body + TAIL % ())
+    OUT.write_text(HEAD % (files,) + body + TAIL)
     reasons = {}
     for _, _, why in left:
         reasons[why] = reasons.get(why, 0) + 1
