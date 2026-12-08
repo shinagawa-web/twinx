@@ -144,7 +144,7 @@ fn excess(limit: &Limit, key: &[u8], now: u64) -> u64 {
 }
 
 pub fn verdict<'a>(limits: &'a [Limit], r: &Request) -> Option<Verdict<'a>> {
-    let now = crate::clock::msec();
+    let now = crate::clock::tick_msec();
     let mut found = Vec::new();
     for limit in limits {
         let key = crate::vars::bytes(&limit.zone.key.render(r, &Sent::default()));

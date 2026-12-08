@@ -420,7 +420,7 @@ pub(crate) struct Origin {
 pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
     let mut fresh = Some(fresh);
     let mut buf = early;
-    let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((Instant::now(), 0), |o| (o.connected, o.number - 1)), None);
+    let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((crate::clock::tick_instant(), 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
     let (mut piped, mut nodelay, mut spare) = (false, false, None);
     let mut timer = None;
@@ -1217,7 +1217,7 @@ fn held_up(level: &Level, resp: &Response) -> Option<(Duration, usize)> {
 }
 
 fn note(resp: &mut Response, rest: &Rest, read: usize) {
-    if let Some(t) = resp.upstream_time.as_mut().and_then(|t| t.last_mut()) { t[2] = Some(rest.started.elapsed().as_millis()); }
+    if let Some(t) = resp.upstream_time.as_mut().and_then(|t| t.last_mut()) { t[2] = Some(crate::clock::since(rest.started).as_millis()); }
     if let Some(b) = resp.upstream_bytes.as_mut().and_then(|b| b.last_mut()) { (b[0], b[1]) = (read as u64, (rest.end + read) as u64); }
 }
 
@@ -2330,7 +2330,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         crate::clock::spawn_local(fastcgi_stdout(conn, buf, mine, level.fastcgi_read_timeout.saturating_add(Duration::from_secs(1)), (home, stderr), (failed.clone(), buffered)));
         let sizes = fastcgi_sizes(level, buffered);
         out.append(&mut body);
-        let rest = Rest { conn: Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: Instant::now(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None };
+        let rest = Rest { conn: Conn::new(Stream::Pipe(Pipe { end: theirs, reader: None, failed: Some(failed) }), Instant::now()), answer: out, end: at, length, chunked: false, rate: if buffered { rate } else { 0 }, started: crate::clock::tick_instant(), wait: Some(level.fastcgi_read_timeout), keep: false, home: None, held: None, trailers: None, slot: None, sizes, coder: None, to: Some(("fastcgi", addr, String::new())), store: None };
         return Response { status, ctype: ctype.map(Into::into), headers: kept, upstream: headers, rest: Some(Box::new(rest)), unbuffered: !buffered, upstream_addr, fastcgi: true, ..Response::default() };
     }
     let short = length.filter(|n| *n > body.len());
@@ -3262,7 +3262,7 @@ struct Pace { rate: i64, after: i64, start: i64, sent: usize, until: Option<Inst
 
 impl Pace {
     fn new(rate: u64, after: u64, started: Instant) -> Pace {
-        let start = if rate == 0 { 0 } else { (now() - started.elapsed()).as_secs() as i64 };
+        let start = if rate == 0 { 0 } else { (now() - crate::clock::since(started)).as_secs() as i64 };
         Pace { rate: rate as i64, after: after as i64, start, sent: 0, until: None }
     }
 
@@ -3352,7 +3352,7 @@ async fn send_now<const N: usize>(stream: &mut Stream, parts: &[&[u8]; N], pace:
 
 fn keeps_alive(r: &Request, level: &Level) -> bool {
     let (post, safari) = (r.method == "POST" && level.keepalive_disable_msie6, level.keepalive_disable_safari);
-    let limits = !level.keepalive_timeout.is_zero() && r.requests < level.keepalive_requests && crate::clock::coarse().saturating_duration_since(r.connected) <= level.keepalive_time;
+    let limits = !level.keepalive_timeout.is_zero() && r.requests < level.keepalive_requests && crate::clock::since(r.connected) <= level.keepalive_time;
     limits && (!post && !safari || { let is = browser(header(r, "user-agent").unwrap_or_default()); !(post && is.0) && !(safari && is.1) })
 }
 
@@ -4215,7 +4215,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let cached = taken.is_some();
         let socket = bind.filter(|_| taken.is_none()).and_then(|b| if let Addr::Inet(a) = &addr { Some(bound(a, b)) } else { None });
         if socket.as_ref().is_some_and(Option::is_none) { return special(500); }
-        let (start, mut time, mut counted) = (Instant::now(), [None; 3], [0; 3]);
+        let (start, mut time, mut counted) = (crate::clock::tick_instant(), [None; 3], [0; 3]);
         let handshake = p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_)));
         let names = level.proxy_ssl.certificate_vars.as_ref().filter(|_| handshake).map(|(c, k, prefix)| (c.render(r, &Sent::default()), k.render(r, &Sent::default()), prefix));
         let tls = match (names.filter(|(c, ..)| !c.is_empty()), level.proxy_ssl.tls.as_ref().filter(|_| handshake)) {
@@ -4225,7 +4225,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             },
             (_, tls) => tls.cloned(),
         };
-        let connecting = Instant::now();
+        let connecting = crate::clock::tick_instant();
         let conn = match taken {
             Some(conn) => Ok(conn),
             None => {
@@ -4246,7 +4246,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let begun = conn.is_ok();
         let mut fetched = match conn {
             Ok(conn) => {
-                time[0] = Some(connecting.elapsed().as_millis());
+                time[0] = Some(crate::clock::since(connecting).as_millis());
                 fetch(conn, connecting, (&req, file.as_ref().map(|(n, f)| (f, *n, chunked))), level, client.as_deref_mut(), (&mut time, &mut counted), &rate, unread.as_mut().filter(|_| pass_body), level.max_body, (upgrade, hints, !cacheable && !level.proxy_ignore_client_abort)).await
             }
             Err(e) => Err(e),
@@ -4278,7 +4278,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         if counted[0] > 0 && r.method != "HEAD" && answer.as_ref().is_some_and(|a| a.rest.is_none() && (ignored("x-accel-redirect") || !a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")))) {
             log_at(level, r, "warn", &format!("{MORE} while {}", if level.proxy_buffering { "reading upstream" } else { READING_HEAD }), &url(&addr, &uri));
         }
-        time[2] = Some(start.elapsed().as_millis());
+        time[2] = Some(crate::clock::since(start).as_millis());
         times.push(time);
         bytes.push(counted);
         if !(cached && closed && failure == "error") { tries -= 1; }
@@ -4664,7 +4664,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
             bytes[1] = answer.len() as u64;
         };
         let Some(end) = end else {
-            time[1] = Some(start.elapsed().as_millis());
+            time[1] = Some(crate::clock::since(start).as_millis());
             let rest = Rest { conn, answer, end: 0, length: None, chunked: false, rate: 0, started: start, wait, keep: false, home: None, held: None, trailers: None, slot: None, sizes: Err(level.proxy_buffer_size), coder: None, to: None, store: None };
             return Ok((Response { status: 200, proxied: true, http09: true, unbuffered: true, rest: Some(Box::new(rest)), ..Response::default() }, None));
         };
@@ -4682,7 +4682,7 @@ async fn fetch(mut conn: Conn, start: Instant, (req, file): (&[u8], Option<(&std
         }
         answer.drain(..end);
     };
-    time[1] = Some(start.elapsed().as_millis());
+    time[1] = Some(crate::clock::since(start).as_millis());
     let version = head.split(['\r', '\n', ' ']).next().unwrap_or_default();
     let mut resp = Response { status, proxied: true, status_line: (!level.proxy_h2 && status_code(&answer).is_some()).then(|| Box::new(status_line(&answer))), ..Response::default() };
     const HOP: &[&str] = &["connection", "keep-alive", "transfer-encoding", "content-length"];
@@ -6512,6 +6512,28 @@ pub(crate) mod tests {
         let mut sent = Response { headers: resp.headers, ctype: resp.ctype, ..Response::default() };
         location_headers(&request("GET / HTTP/1.1\n\n").1, &passing, &mut sent);
         assert_eq!((sent.headers, sent.ctype), (vec![("Server".to_string(), "x".to_string())], None));
+    }
+
+    #[test]
+    fn upstream_times_in_one_poll_are_equal_after_a_busy_wait() {
+        let _busy = serving_on();
+        let level = Level { proxy_buffer_size: 4096, proxy_read_timeout: Duration::from_secs(1), ..Level::default() };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
+        let (time, took, fetched) = tokio::task::LocalSet::new().block_on(&runtime, async move {
+            crate::clock::spawn_local(async move {
+                let (ours, mut theirs) = tokio::io::duplex(65536);
+                tokio::io::AsyncWriteExt::write_all(&mut theirs, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+                let (start, real) = (crate::clock::tick_instant(), Instant::now());
+                while real.elapsed() < Duration::from_millis(30) { std::hint::spin_loop() }
+                let (mut time, mut bytes) = ([None; 3], [0; 3]);
+                time[0] = Some(crate::clock::since(start).as_millis());
+                let fetched = fetch(Conn::new(Stream::Pipe(ours.into()), start), start, (b"GET / HTTP/1.0\r\n\r\n", None), &level, None, (&mut time, &mut bytes), &|_| 0, None, 0, (false, false, true)).await.is_ok();
+                time[2] = Some(crate::clock::since(start).as_millis());
+                (time, real.elapsed(), fetched)
+            }).await.unwrap()
+        });
+        assert!(fetched && took >= Duration::from_millis(30));
+        assert_eq!(time, [Some(0); 3]);
     }
 
     #[test]
