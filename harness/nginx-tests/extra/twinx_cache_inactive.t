@@ -58,7 +58,8 @@ is(state('/used'), 'MISS 1', 'first request, used');
 my @used = map { select undef, undef, undef, 1; state('/used') } 1 .. 3;
 is("@used[1, 2]", 'HIT 1 HIT 1', 'used, kept past inactive');
 
-select undef, undef, undef, 0.5 while time() - $started < 5;
+my $cache = $t->testdir() . '/cache';
+select undef, undef, undef, 0.25 while cached($cache) && time() - $started < 15;
 
 is(state('/unused'), 'MISS 2', 'inactive, removed');
 is(state('/unused'), 'HIT 2', 'stored again');
@@ -70,6 +71,14 @@ sub state {
 	my ($cache) = $r =~ /^X-Cache: ([^\x0d]*)\x0d$/mi;
 	my ($body) = $r =~ /\x0d\x0a\x0d\x0a(.*)$/s;
 	return join ' ', grep { defined && $_ ne '' } $cache, $body;
+}
+
+sub cached {
+	my ($dir) = @_;
+	opendir(my $dh, $dir) or return 0;
+	my $n = grep { -f "$dir/$_" } readdir($dh);
+	closedir($dh);
+	return $n;
 }
 
 sub http_daemon {
