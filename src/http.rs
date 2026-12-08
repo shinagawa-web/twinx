@@ -1034,7 +1034,7 @@ fn load(r: &Request, level: &Level, resp: &mut Response) {
 }
 
 async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(stream: &mut Stream, mut file: Box<FileBody>, resp: &Response, (mut head, chunked): (&[u8], bool), mut pace: Pace, asked: (&Request, &Level), ending: E) -> (bool, (usize, usize), Vec<(String, String)>) {
-    let direct = asked.1.sendfile && file.coder.is_none() && file.directio == 0 && matches!(stream, Stream::Tcp(_));
+    let direct = asked.1.sendfile && file.coder.is_none() && file.directio == 0 && sends_files(stream);
     let (mut buf, mut size, mut tail, mut passed, mut trailers) = (vec![0; if direct { 0 } else { file.len.min(PIECE) as usize }], Vec::new(), Vec::new(), 0, Vec::new());
     let (time, mut ending) = (send_timeout(asked.1), Some(ending));
     let written = async {
@@ -1079,7 +1079,7 @@ async fn send_file<E: FnOnce(&Response, &mut Vec<u8>) -> Vec<(String, String)>>(
 }
 
 async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 2], &[u8]), file: &FileBody, pace: &mut Pace, (r, level): (&Request, &Level)) -> bool {
-    let Stream::Tcp(tcp) = stream else { return false };
+    let (tcp, ssl) = match stream { Stream::Tcp(tcp) => (tcp, ""), Stream::Ktls(k) => (k.tcp(), "SSL_"), _ => return false };
     let lead = before[0].len() + before[1].len();
     let (end, total) = (lead + file.len as usize, lead + file.len as usize + after.len());
     let chunk = if level.sendfile_max_chunk == 0 { usize::MAX } else { level.sendfile_max_chunk as usize };
@@ -1110,13 +1110,15 @@ async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 2], &[u8]), fil
             match failed {
                 None if at < total => tokio::task::yield_now().await,
                 None => {}
+                Some(e) if e.raw_os_error() == Some(libc::EBUSY) && !ssl.is_empty() => tokio::task::yield_now().await,
                 Some(e) if e.kind() == std::io::ErrorKind::WouldBlock => if !matches!(within(send_timeout(level), tcp.writable()).await, Some(Ok(()))) { return false },
                 Some(e) => {
                     let path = file.path.display();
-                    match e.raw_os_error() {
-                        None => log_at(level, r, "alert", &format!("sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64), ""),
-                        Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EHOSTDOWN) => {}
-                        Some(_) => log_at(level, r, "alert", &format!("sendfile() failed {} while sending response to client", os_error(&e)), ""),
+                    match (e.raw_os_error(), ssl) {
+                        (None, _) => log_at(level, r, "alert", &format!("{ssl}sendfile() reported that \"{path}\" was truncated at {} while sending response to client", file.start + at.saturating_sub(lead) as u64), ""),
+                        (Some(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN | libc::ETIMEDOUT | libc::EHOSTUNREACH | libc::ENETUNREACH | libc::ENETDOWN | libc::EHOSTDOWN), "") => {}
+                        (Some(_), "") => log_at(level, r, "alert", &format!("sendfile() failed {} while sending response to client", os_error(&e)), ""),
+                        (Some(n), _) => log_at(level, r, ssl_sendfile_severity(n), &format!("SSL_sendfile() failed {} while sending response to client", os_error(&e)), ""),
                     }
                     return false
                 }
@@ -1130,6 +1132,17 @@ async fn send_direct(stream: &Stream, (before, after): (&[&[u8]; 2], &[u8]), fil
     if level.tcp_nopush { let _ = socket.set_tcp_cork(false); }
     if level.tcp_nodelay { set_nodelay(tcp, r); }
     sent
+}
+
+fn sends_files(stream: &Stream) -> bool {
+    matches!(stream, Stream::Tcp(_) | Stream::Ktls(_))
+}
+
+fn ssl_sendfile_severity(errno: i32) -> &'static str {
+    match errno {
+        libc::ECONNRESET | libc::ECONNABORTED | libc::EPIPE | libc::ENOTCONN | libc::ETIMEDOUT | libc::ECONNREFUSED | libc::ENETDOWN | libc::ENETUNREACH | libc::EHOSTDOWN | libc::EHOSTUNREACH => "info",
+        _ => "crit",
+    }
 }
 
 fn set_nodelay(tcp: &TcpStream, r: &Request) {
@@ -2749,7 +2762,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let mut headed = false;
     if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
         error_log(level, r, &format!("thread pool \"{name}\" not found"));
-        headed = level.sendfile && matches!(stream, Stream::Tcp(_)) && resp.file.as_ref().is_some_and(|f| f.coder.is_none() && f.directio == 0);
+        headed = level.sendfile && sends_files(stream) && resp.file.as_ref().is_some_and(|f| f.coder.is_none() && f.directio == 0);
         if !headed { *resp = special(444); }
     }
     if ranged != 416 && resp.status == 416 {
@@ -2758,7 +2771,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
             if !value.is_empty() { resp.headers.push((name.clone(), value)); }
         }
     }
-    let once = if level.sendfile && matches!(stream, Stream::Tcp(_)) { PIECE / 2 } else { PIECE };
+    let once = if level.sendfile && sends_files(stream) { PIECE / 2 } else { PIECE };
     let coded = resp.file.as_ref().is_some_and(|f| f.coder.is_some());
     if r.method != "HEAD" && resp.len() as u64 <= once && !coded && !headed { load(r, level, &mut resp); }
     let status = resp.status;
@@ -11150,6 +11163,35 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         length(100);
         load(&r, &config.servers[0].level, &mut resp);
         assert!(resp.body.is_empty() && resp.cut.unwrap().malformed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_over_kernel_tls_go_through_sendfile_and_say_ssl_sendfile() {
+        let _busy = serving_on();
+        let (dir, data) = (files("ktls-sendfile"), letters(200_000));
+        let path = dir.join("f");
+        for (n, to) in [(200_000, 200_000), (200_000, 70_000)] {
+            std::fs::write(&path, &data[..n]).unwrap();
+            let (mut config, r, resp) = unread(&dir, "GET /f HTTP/1.0\n\n");
+            config.servers[0].level.sendfile = true;
+            std::fs::File::options().write(true).open(&path).unwrap().set_len(to).unwrap();
+            block_on(async {
+                let (s, mut client) = pair().await;
+                let Stream::Tcp(tcp) = s else { unreachable!() };
+                let mut s = Stream::Ktls(Box::new(crate::ktls::Ktls::new(tcp, Vec::new())));
+                let file = resp.file.unwrap();
+                assert!(sends_files(&s) && file.coder.is_none() && file.directio == 0);
+                let sent = send_file(&mut s, file, &Response::default(), (b"head", false), Pace::new(0, 0, seconds()), (&r, &config.servers[0].level), |_, _| Vec::new()).await;
+                drop(s);
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).await.unwrap();
+                assert!((sent.0, sent.1) == (to == n as u64, (4 + to as usize, to as usize)) && got[..4] == *b"head" && got[4..] == data[..to as usize], "{n} {to} {}", got.len());
+            });
+        }
+        let log = std::fs::read_to_string(dir.join("errors")).unwrap();
+        assert!(log.contains(&format!(" [alert] {}#0: SSL_sendfile() reported that \"{}\" was truncated at 70000 while sending response to client", std::process::id(), path.display())), "{log}");
+        assert!(!log.contains(" pread() ") && [ssl_sendfile_severity(libc::EPIPE), ssl_sendfile_severity(libc::EIO)] == ["info", "crit"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
