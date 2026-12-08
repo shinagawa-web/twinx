@@ -429,8 +429,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     }
     loop {
         let pipelined = !buf.is_empty();
-        let mut started = if pipelined { Instant::now() } else { connected };
-        let mut started_ms = crate::clock::tick_msec();
+        let mut started = if pipelined { crate::clock::tick_instant() } else { connected };
         piped |= pipelined;
         requests += 1;
         let mut phase = Phase::default();
@@ -483,7 +482,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 }
                 return;
             }
-            if first { (started, started_ms) = (Instant::now(), crate::clock::tick_msec()); }
+            if first { started = crate::clock::tick_instant(); }
         };
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(b"PRI * HTTP/2.0\r\n") && !matches!(stream, Stream::Pipe(_)) {
             while buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && stream.read_buf(&mut buf).await.unwrap_or(0) > 0 {}
@@ -502,7 +501,6 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             peer: peer.0,
             local,
             started,
-            started_ms,
             pipelined,
             connected,
             requests,
@@ -5048,7 +5046,7 @@ pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(
     let default = default_server(config, listen);
     let mut r = Request {
         method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
-        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local: listen, started: Instant::now(), started_ms: crate::clock::tick_msec(),
+        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local: listen, started: Instant::now(),
         pipelined: false, connected: Instant::now(), requests: 1, length: head.len(), body: Vec::new(), body_file: None,
         upstream_addr: None, upstream_status: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     };
@@ -6278,7 +6276,6 @@ pub(crate) mod tests {
             peer: "127.0.0.1:1".parse().unwrap(),
             local: "127.0.0.1:8080".parse().unwrap(),
             started: Instant::now(),
-            started_ms: crate::clock::tick_msec(),
             pipelined: false,
             connected: Instant::now(),
             requests: 1,

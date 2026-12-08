@@ -72,6 +72,12 @@ pub fn tick_msec() -> u64 {
     TICK.get().map_or_else(msec, |t| t.mono_ms)
 }
 
+pub fn tick_instant() -> Instant {
+    static BASE: OnceLock<(Instant, u64)> = OnceLock::new();
+    let (at, ms) = *BASE.get_or_init(|| { let at = Instant::now(); (at, msec()) });
+    at + Duration::from_millis(tick_msec().saturating_sub(ms))
+}
+
 pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Future + 'static, F::Output: 'static {
     tokio::task::spawn_local(async move {
         let mut fut = std::pin::pin!(fut);
