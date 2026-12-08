@@ -563,6 +563,23 @@ class ExtraImage(unittest.TestCase):
             self.assertIn("net.ipv4.tcp_fastopen=3", command)
             self.assertEqual(command[command.index("net.ipv4.tcp_fastopen=3") - 1], "--sysctl")
 
+    def test_root_files_run_as_root_with_bpf_and_every_other_limit_kept(self):
+        runs = []
+        done = mock.Mock(stdout="1..1\nok 1\n", stderr="", returncode=0)
+        with mock.patch.object(run_tests.subprocess, "run", side_effect=lambda *a, **k: runs.append(a) or done):
+            run_tests.run_file("tag", "h3_bpf.t", None, root=True)
+            run_tests.run_file("tag", "h3_bpf.t", Path("/bin/twinx"), root=True)
+            run_tests.run_file("tag", "access.t", Path("/bin/twinx"))
+        for command in (runs[0][0], runs[1][0]):
+            self.assertEqual(command[command.index("--user") + 1], "0:0")
+            self.assertNotIn("65534:65534", command)
+            self.assertEqual([command[i + 1] for i, a in enumerate(command) if a == "--cap-add"], ["BPF", "NET_ADMIN"])
+            for flag in ["--network", "none", "--read-only", "--cap-drop", "ALL", "no-new-privileges"]:
+                self.assertIn(flag, command)
+        plain = runs[2][0]
+        self.assertEqual(plain[plain.index("--user") + 1], "65534:65534")
+        self.assertNotIn("--cap-add", plain)
+
     def run_timed(self, status, seconds):
         done = mock.Mock(stdout="1..2\nok 1\n", stderr="", returncode=status)
         with mock.patch.object(run_tests.subprocess, "run", return_value=done), \
@@ -1357,7 +1374,8 @@ class TestStates(unittest.TestCase):
         judged = {n for n, s in self.states.items() if s == "judged"}
         extra = {p.name for p in (run_tests.TESTS_DIR / "extra").glob("*.t")}
         self.assertEqual(judged, set(self.data["judged"]) | extra)
-        self.assertEqual(self.data["pending"], [])
+        self.assertEqual({n for n, s in self.states.items() if s == "pending" and not n.startswith("twinx_")},
+                         set(self.data["pending"]))
 
     def write(self, tmp, toml, files=()):
         (tmp / "tests.toml").write_text(toml)
@@ -1365,6 +1383,20 @@ class TestStates(unittest.TestCase):
             path = tmp / "nginx-tests" / "extra" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
+
+    def test_root_files_come_from_tests_toml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.write(tmp, 'root = ["a.t"]\njudged = ["b.t"]\npending = ["a.t"]\n', [])
+            self.assertEqual(run_tests.root_files(tmp), {"a.t"})
+            self.assertEqual(run_tests.states(tmp), {"a.t": "pending", "b.t": "judged"})
+            self.write(tmp, 'root = "a.t"\npending = ["a.t"]\n', [])
+            self.assertRaises(ValueError, run_tests.states, tmp)
+            self.write(tmp, 'root = ["twinx_a.t"]\n', [])
+            self.assertRaises(ValueError, run_tests.states, tmp)
+        self.assertEqual(run_tests.root_files(), {"h3_bpf.t", "h3_bpf_upgrade.t"})
+        self.assertEqual({n: self.states[n] for n in run_tests.root_files()},
+                         {"h3_bpf.t": "pending", "h3_bpf_upgrade.t": "pending"})
 
     def test_extra_directory_is_the_state(self):
         with tempfile.TemporaryDirectory() as tmp:

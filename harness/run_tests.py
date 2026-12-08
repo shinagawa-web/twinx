@@ -121,7 +121,7 @@ EXTRA_NAME = re.compile(r"[A-Za-z0-9_.-]+\.t")
 def place_states(data, extra):
     if not isinstance(data, dict):
         raise ValueError("tests.toml is not a table")
-    unknown = sorted(repr(k) for k in set(data) - {"judged", "pending", "out"})
+    unknown = sorted(repr(k) for k in set(data) - {"judged", "pending", "out", "root"})
     if unknown:
         raise ValueError(f"tests.toml: unknown keys {', '.join(unknown)}")
     found = {}
@@ -146,6 +146,11 @@ def place_states(data, extra):
             raise ValueError(f"tests.toml: {state} is not a list")
         for name in names:
             place(upstream(name), state)
+    root = data.get("root", [])
+    if not isinstance(root, list):
+        raise ValueError("tests.toml: root is not a list")
+    for name in root:
+        upstream(name)
     out = data.get("out", {})
     if not isinstance(out, dict):
         raise ValueError("tests.toml: out is not a table")
@@ -220,6 +225,15 @@ def file_entry(path):
 
 def states_of(tests_toml, entries):
     return place_states(read_tests_toml(*tests_toml), extra_states(entries))
+
+
+def root_files(harness=HARNESS):
+    try:
+        data = read_tests_toml(*file_entry(Path(harness) / "tests.toml"))
+    except (OSError, ValueError):
+        return set()
+    names = data.get("root", [])
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
 
 
 def states(harness=HARNESS):
@@ -665,12 +679,16 @@ def testdir_root():
     return shm if shm.is_dir() and os.access(shm, os.W_OK) else None
 
 
-def run_file(tag, name, binary, check_configs=False, source=None, keep=None):
+UNPRIVILEGED = ["--user", "65534:65534", "--cap-drop", "ALL"]
+ROOT = ["--user", "0:0", "--cap-drop", "ALL", "--cap-add", "BPF", "--cap-add", "NET_ADMIN"]
+
+
+def run_file(tag, name, binary, check_configs=False, source=None, keep=None, root=False):
     container = f"twinx-test-{uuid.uuid4().hex[:12]}"
     command = [
         "docker", "run", "--rm", "--name", container, "--network", "none", "--sysctl", "net.ipv4.tcp_fastopen=3",
-        "--user", "65534:65534", "--read-only", "--tmpfs", "/tmp:rw,exec,size=512m",
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        *(ROOT if root else UNPRIVILEGED), "--read-only", "--tmpfs", "/tmp:rw,exec,size=512m",
+        "--security-opt", "no-new-privileges",
         "--pids-limit", "512", "--memory", "2g", "-e", "HOME=/tmp", "-w", "/nginx-tests",
     ]
     if source is not None:
@@ -801,6 +819,7 @@ def main():
         binary = Path(args.twinx).resolve()
     tag = base_image("nginx") if args.over and not files else build_base_image("nginx" if binary is None else "twinx")
     sources = extra_sources()
+    roots = root_files()
     started = time.monotonic()
     if binary is not None and not binary.is_file():
         results = [{"file": f, "planned": None, "skip_all": None, "tests": {}, "exit": None,
@@ -812,7 +831,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
             for i, result in zip(order, pool.map(
                     lambda i: run_file(tag, files[i], binary, args.check_configs, sources.get(files[i]),
-                                       keeps.get(files[i])), order)):
+                                       keeps.get(files[i]), files[i] in roots), order)):
                 results[i] = result
 
     reference = json.loads(Path(args.reference).read_text())["files"] if args.reference else None
