@@ -156,7 +156,7 @@ fn load(a: &Args) -> Result<conf::Config, String> {
     let mut main = config::parse_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")))?;
     main.extend(config::parse(&text, &file)?);
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file)?); }
-    let config = conf::build(&main, &a.prefix)?;
+    let config = conf::build(&main, &a.prefix).inspect_err(|_| conf::refused_warnings().iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))))?;
     config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
     let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
     warnings.for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));

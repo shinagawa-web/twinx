@@ -529,6 +529,7 @@ impl Level {
 
 thread_local! {
     static SKIPPED: std::cell::RefCell<HashMap<usize, Vec<Skipped>>> = std::cell::RefCell::new(HashMap::new());
+    static REFUSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 macro_rules! level {
@@ -825,12 +826,28 @@ fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
 }
 
 fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
+    REFUSED.with_borrow_mut(Vec::clear);
     let skipped;
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
+    match fill(main, prefix, &mut b, &mut config) {
+        Ok(()) => Ok(config),
+        Err(e) => {
+            config.warnings.append(&mut b.obsolete);
+            REFUSED.with_borrow_mut(|w| *w = std::mem::take(&mut config.warnings));
+            Err(e)
+        }
+    }
+}
+
+pub fn refused_warnings() -> Vec<String> {
+    REFUSED.take()
+}
+
+fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Config) -> Result<(), String> {
     let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
     crate::tls::new_configuration(inheritable);
     for d in main.iter().filter(|d| d.name == "error_log") {
@@ -948,12 +965,12 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
     udp.dedup();
     listening.extend(udp);
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
-    config.temp_paths = b.temp_paths.into_iter().map(|t| t.0).collect();
-    config.logs = b.logs.into_iter().collect();
+    config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().map(|t| t.0).collect();
+    config.logs = std::mem::take(&mut b.logs).into_iter().collect();
     if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
-    Ok(config)
+    Ok(())
 }
 
 const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
@@ -2158,7 +2175,10 @@ impl Builder<'_> {
                     }
                     let quic = d.args[1..].iter().any(|a| a == "quic");
                     let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
-                    if let Some(a) = d.args[1..].iter().find(|a| !LISTEN_WORDS.contains(&a.as_str()) && !valued(a)) { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
+                    let bad = d.args[1..].iter().position(|a| !LISTEN_WORDS.contains(&a.as_str()) && !valued(a));
+                    let http2 = d.args[1..].iter().take(bad.map_or(usize::MAX, |i| i + 1)).filter(|a| *a == "http2").count();
+                    self.obsolete.extend(std::iter::repeat_n(format!("the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in {}", d.at), http2));
+                    if let Some(i) = bad { return Err(format!("invalid parameter \"{}\" in {}", d.args[1 + i], d.at)); }
                     if let Some(a) = d.args[1..].iter().find(|a| a.starts_with("accept_filter=")) {
                         self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", d.at));
                     }
