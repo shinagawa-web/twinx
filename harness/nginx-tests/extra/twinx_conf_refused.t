@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http http_ssl proxy cache rewrite/)
+my $t = Test::Nginx->new()->has(qw/http http_ssl http_v2 http_v3 proxy cache rewrite/)
 	->has_daemon('openssl');
 
 my @http = (
@@ -341,6 +341,22 @@ my @texts = (
 		=> '{ events { } stream { map_hash_max_size 1;'
 		. ' map $remote_addr $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; } } }',
 	'warn could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size',
+	'listen quic with fastopen' => 'server { listen 127.0.0.1:8080 quic fastopen=5; }',
+	'emerg "fastopen" parameter is incompatible with "quic"',
+	'listen quic with backlog' => 'server { listen 127.0.0.1:8080 quic backlog=511; }',
+	'emerg "backlog" parameter is incompatible with "quic"',
+	'listen quic with deferred' => 'server { listen 127.0.0.1:8080 quic deferred; }',
+	'emerg "deferred" parameter is incompatible with "quic"',
+	'listen quic with multipath' => 'server { listen 127.0.0.1:8080 quic multipath; }',
+	'emerg "multipath" parameter is incompatible with "quic"',
+	'listen quic with ssl' => 'server { listen 127.0.0.1:8080 quic ssl; }',
+	'emerg "ssl" parameter is incompatible with "quic"',
+	'listen quic with http2' => 'server { listen 127.0.0.1:8080 quic http2; }',
+	'emerg "http2" parameter is incompatible with "quic"',
+	'listen quic with so_keepalive' => 'server { listen 127.0.0.1:8080 quic so_keepalive=off; }',
+	'emerg "so_keepalive" parameter is incompatible with "quic"',
+	'listen quic with proxy_protocol' => 'server { listen 127.0.0.1:8080 quic proxy_protocol; }',
+	'emerg "proxy_protocol" parameter is incompatible with "quic"',
 );
 
 $t->plan(@http / 2 + @server / 2 + @texts / 3 + 4);

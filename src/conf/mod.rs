@@ -2164,6 +2164,11 @@ impl Builder<'_> {
                             _ => return Err(format!("invalid parameter \"ipv6only={a}\" in {}", d.at)),
                         };
                     }
+                    if quic {
+                        let has = |w: &str| d.args[1..].iter().any(|a| a == w || a.split_once('=').is_some_and(|(n, _)| n == w));
+                        let given = [("fastopen", opts.fastopen.is_some()), ("backlog", has("backlog")), ("deferred", opts.deferred), ("multipath", has("multipath")), ("ssl", has("ssl")), ("http2", has("http2")), ("so_keepalive", opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
+                        if let Some((name, _)) = given.iter().find(|(_, on)| *on) { return Err(format!("\"{name}\" parameter is incompatible with \"quic\" in {}", d.at)); }
+                    }
                     if !ipv6only { s.ipv6only_off.extend(&addrs); }
                     s.listen.extend(addrs);
                 }
