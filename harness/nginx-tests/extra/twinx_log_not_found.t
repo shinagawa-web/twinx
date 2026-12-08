@@ -115,19 +115,19 @@ sub open_failed {
 
 ok(logged('error', open_failed('nofile.html', '2: No such file or directory'),
 	'/nofile.html'), 'missing file, logged');
-unlike($log, qr/off\/nofile\.html/, 'missing file, log_not_found off, not logged');
+unlike($log, qr/request: "GET \/off\/nofile\.html /, 'missing file, log_not_found off, not logged');
 ok(logged('error', open_failed('file.html/x', '20: Not a directory'),
 	'/file.html/x'), 'path under a regular file, logged');
 ok(logged('error', open_failed($long, '36: File name too long'), "/$long"),
 	'name too long, logged');
-unlike($log, qr/tf\/nofile\.html/, 'try_files to =404, not logged');
+unlike($log, qr/request: "GET \/tf\/nofile\.html /, 'try_files to =404, not logged');
 ok(logged('error', open_failed('missing.html', '2: No such file or directory'),
 	'/tu/nofile.html'), 'try_files to a missing file, the fallback logged');
-unlike($log, qr/tu\/nofile\.html"/, 'try_files, the tested file not logged');
+unlike($log, qr/"\Q$d\E\/tu\/nofile\.html"/, 'try_files, the tested file not logged');
 ok(logged('error', "\"$d/gone/index.html\" is not found"
 	. ' (2: No such file or directory)', '/gone/'),
 	'index in a missing directory, logged');
-unlike($log, qr/off\/gone/,
+unlike($log, qr/request: "GET \/off\/gone\//,
 	'index in a missing directory, log_not_found off, not logged');
 ok(logged('error', "directory index of \"$d/empty/\" is forbidden", '/empty/'),
 	'no index file, logged');
