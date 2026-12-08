@@ -468,12 +468,14 @@ judged = [
   "working_directory.t",
 ]
 pending = [
+  "proxy_bind_transparent.t",
   "ssl_engine_keys.t",
   "ssl_provider_keys.t",
 ]
 root = [
   "h3_bpf.t",
   "h3_bpf_upgrade.t",
+  "proxy_bind_transparent.t",
   "proxy_bind_transparent_capability.t",
 ]
 
@@ -502,7 +504,6 @@ root = [
 "perl_gzip.t" = "no perl module"
 "perl_sleep.t" = "no perl module"
 "perl_ssi.t" = "no perl module"
-"proxy_bind_transparent.t" = "its nginx.conf has user root wheel, and the image has no wheel group: nginx stops with getgrnam(\"wheel\") failed (run 48027173690)"
 "proxy_cache_vary.t" = "runs as extra/twinx_upstream_proxy_cache_vary.t with a shorter expires and the sleeps that wait it out (#1241)"
 "proxy_h2_keepalive.t" = "the miss is in the test daemon (DATA+END_STREAM and GOAWAY written apart); nginx has the same window (#983, #865)"
 "ssl_certificate_perl.t" = "no perl module"
