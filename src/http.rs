@@ -271,7 +271,7 @@ pub async fn handed(config: Arc<Config>, client: Stream, addr: SocketAddr, (loca
         Stream::Tcp(tcp) => serving(config, tcp, tls, (addr, local, (peer, number)), Busy::new()).await,
         stream => {
             let _active = Counted::new(Stat::Active);
-            connection(&config, stream, (addr, local, (peer, number), None), Busy::new(), None, Vec::new()).await
+            connection(&config, stream, (addr, local, (peer, number), None), Busy::new(), None, Vec::new(), Instant::now()).await
         }
     }
 }
@@ -336,6 +336,7 @@ fn refused(config: &Config, addr: SocketAddr, n: usize) {
 
 fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer): (SocketAddr, SocketAddr, (SocketAddr, u64)), fresh: Busy) -> impl Future<Output = ()> {
     async move {
+        let begun = Instant::now();
         let _active = Counted::new(Stat::Active);
         let mut stream = stream;
         let proxied = if config.servers.iter().any(|s| s.proxy_protocol.contains(&addr)) {
@@ -349,7 +350,7 @@ fn serving(config: Arc<Config>, stream: TcpStream, tls: bool, (addr, local, peer
         let Some(plain) = (if tls { Box::pin(crate::tls::plain(&stream)).await } else { Some(true) }) else { return };
         let accepted = if !plain { Box::pin(crate::tls::accept(stream, &config, addr)).await.map(|(s, mut ssl)| (s, std::mem::take(&mut ssl.early_data), Some(Arc::new(ssl)))) } else { Some((Stream::Tcp(stream), Vec::new(), None)) };
         let Some((stream, early, ssl)) = accepted else { return };
-        connection(&config, stream, (addr, local, peer, ssl), fresh, None, early).await
+        connection(&config, stream, (addr, local, peer, ssl), fresh, None, early, begun).await
     }
 }
 
@@ -416,10 +417,10 @@ pub(crate) struct Origin {
     pub refuse: Option<u16>,
 }
 
-pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>) {
+pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen, local, peer, ssl): crate::h2::Addrs, fresh: Busy, mut origin: Option<Box<Origin>>, early: Vec<u8>, accepted: Instant) {
     let mut fresh = Some(fresh);
     let mut buf = early;
-    let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((Instant::now(), 0), |o| (o.connected, o.number - 1)), None);
+    let ((connected, mut requests), mut idle) = (origin.as_ref().map_or((accepted, 0), |o| (o.connected, o.number - 1)), None);
     let mut min_idle = Duration::ZERO;
     let (mut piped, mut nodelay, mut spare) = (false, false, None);
     let mut timer = None;
@@ -8049,6 +8050,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn proxy_protocol_headers_and_first_request_heads_share_one_header_timeout() {
+        let _busy = serving_on();
+        block_on(async {
+            let begun = Instant::now();
+            let (mut client, task) = served_by("client_header_timeout 1s; server { listen 127.0.0.1:80 proxy_protocol; location / { return 200; } }").await;
+            for (after, piece) in [(0, &b"PROXY TCP4 "[..]), (700, &b"192.0.2.1 192.0.2.2 1 2\r\n"[..]), (100, &b"GET / HTTP/1.1\r\n"[..]), (100, &b"Host: a\r\n"[..])] {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                client.write_all(piece).await.unwrap();
+            }
+            let mut answer = Vec::new();
+            let closed = within(Some(Duration::from_secs(3)), client.read_to_end(&mut answer)).await.is_some();
+            let took = begun.elapsed();
+            drop(client);
+            within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            assert!(closed && !String::from_utf8_lossy(&answer).contains(" 200 "), "{}", String::from_utf8_lossy(&answer));
+            assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(1500), "{took:?}");
+        });
+    }
+
+    #[test]
     fn later_request_heads_are_timed_by_the_server_sni_chose() {
         let _busy = serving_on();
         for (default, sni, keepalive) in [("200ms", "10s", false), ("10s", "200ms", true)] {
@@ -8057,7 +8078,7 @@ pub(crate) mod tests {
                 let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
                 let (stream, mut client) = pair().await;
                 let (addr, ssl) = ("127.0.0.1:8443".parse().unwrap(), Arc::new(crate::tls::Session { server_name: "sni".into(), ..Default::default() }));
-                let task = tokio::task::spawn_local(async move { connection(&config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new()).await });
+                let task = tokio::task::spawn_local(async move { connection(&config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new(), Instant::now()).await });
                 if keepalive { client.write_all(b"GET / HTTP/1.1\r\nHost: sni\r\n\r\n").await.unwrap(); }
                 client.write_all(b"GET /x").await.unwrap();
                 let mut answer = Vec::new();

@@ -528,7 +528,7 @@ async fn hq(config: Arc<Config>, conn: Connection, addrs: crate::h2::Addrs) {
         crate::clock::spawn_local(async move {
             let (ours, theirs) = tokio::io::duplex(1 << 16);
             let (mut from, mut to) = tokio::io::split(ours);
-            let serving = crate::http::connection(&config, crate::stream::Stream::Pipe(theirs.into()), addrs, Busy::new(), None, Vec::new());
+            let serving = crate::http::connection(&config, crate::stream::Stream::Pipe(theirs.into()), addrs, Busy::new(), None, Vec::new(), Instant::now());
             let answering = async {
                 let _ = tokio::io::copy(&mut from, &mut send).await;
                 let _ = send.finish();
