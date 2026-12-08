@@ -376,9 +376,9 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
         "only chooses nginx's connection processing method; twinx has its own, and the answers are the same. twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`, `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`.",
     ),
     (
-        "no-op",
+        "differs",
         "listen ... bind",
-        "only gives an address a socket of its own beside a wildcard listen on the port; twinx always does, and the server chosen is the same.",
+        "in http, twinx opens one socket on the wildcard address of a port and finds the server by the local address of the connection, as nginx does, unless the address has `bind` or an option that implies it. In stream and mail, twinx still gives every address a socket of its own beside a wildcard listen on the port, so `ss -ltn` lists one more socket and an address that is not on the host fails to bind where nginx starts.",
     ),
     (
         "validated",
@@ -638,6 +638,7 @@ pub struct Server {
     pub http2: Vec<SocketAddr>,
     pub proxy_protocol: Vec<SocketAddr>,
     pub sockets: Vec<(SocketAddr, bool)>,
+    pub binds: Vec<SocketAddr>,
     pub named: bool,
     pub at: String,
 }
@@ -2163,7 +2164,7 @@ impl Builder<'_> {
     }
 
     fn server(&mut self, block: &[Directive], parent: &Level, at: &str) -> Result<Server, String> {
-        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), named: false, at: String::new() };
+        let mut s = Server { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: None, defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new() };
         self.level(block, SRV, &mut s.level)?;
         let mut listens = Vec::new();
         for d in block {
@@ -2192,6 +2193,7 @@ impl Builder<'_> {
                         if default && given.0 { return Err(format!("a duplicate default server for {a} in {}", d.at)); }
                         *given = (given.0 || default, given.1 || options);
                     }
+                    if options && !quic { s.binds.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "ssl") { s.ssl.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "http2") { s.http2.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend(&addrs); }

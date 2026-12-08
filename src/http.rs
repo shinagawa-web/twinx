@@ -41,6 +41,10 @@ const REASONS: &[(u16, &str)] = &[
 pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
     let mut addrs: Vec<SocketAddr> = Vec::new();
     for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    let bound = |a: &SocketAddr| config.servers.iter().any(|s| s.binds.contains(a));
+    let wild = |a: &SocketAddr| a.ip().is_unspecified() && !crate::unix::is(a);
+    let folded: Vec<SocketAddr> = addrs.iter().filter(|a| !wild(a) && !crate::unix::is(a) && !bound(a)).filter(|a| addrs.iter().any(|w| wild(w) && w.port() == a.port() && w.is_ipv4() == a.is_ipv4())).copied().collect();
+    addrs.retain(|a| !folded.contains(a));
     for addr in config.mail.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     crate::h3::bind(config)?;
@@ -291,6 +295,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
             }
             let (config, fresh) = (config.clone(), Busy::new());
             let local = if addr.ip().is_unspecified() { stream.local_addr().unwrap_or(addr) } else { addr };
+            let (addr, tls) = if local != addr && config.servers.iter().any(|s| s.listen.contains(&local)) { (local, config.servers.iter().any(|s| s.ssl.contains(&local))) } else { (addr, tls) };
             crate::clock::spawn_local(SEAT.scope(seat, Box::pin(serving(config, stream, tls, (addr, local, (peer, number())), fresh))));
         }
     })]).collect())
