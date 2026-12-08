@@ -86,7 +86,7 @@ sub lines {
 	my ($name, $want) = @_;
 	my $text = '';
 	for (1 .. 50) {
-		$text = $t->read_file($name) if -f "$d/$name";
+		if (open my $fh, '<', "$d/$name") { local $/; $text = <$fh> // ''; }
 		my $n = () = $text =~ /\n/g;
 		last if $n >= $want;
 		select undef, undef, undef, 0.1;
