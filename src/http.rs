@@ -45,6 +45,9 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)]) -> Result<Vec<(
     let wild = |a: &SocketAddr| a.ip().is_unspecified() && !crate::unix::is(a);
     let folded: Vec<SocketAddr> = addrs.iter().filter(|a| !wild(a) && !crate::unix::is(a) && !bound(a)).filter(|a| addrs.iter().any(|w| wild(w) && w.port() == a.port() && w.is_ipv4() == a.is_ipv4())).copied().collect();
     addrs.retain(|a| !folded.contains(a));
+    let port = |a: &SocketAddr| (a.port(), a.is_ipv4(), crate::unix::is(a));
+    let ports: Vec<_> = addrs.iter().map(port).collect();
+    addrs.sort_by_key(|a| (ports.iter().position(|p| *p == port(a)), wild(a)));
     for addr in config.mail.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
     crate::h3::bind(config)?;
