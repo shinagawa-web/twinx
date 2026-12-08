@@ -80,10 +80,21 @@ fn access_log_parameters_and_cache() {
         ("access_log l_$host.log combined gzip;", "buffered logs cannot have variables in name"),
         ("access_log syslog:server=127.0.0.1 combined buffer=4k;", "logs to syslog cannot be buffered"),
         ("access_log syslog:server=127.0.0.1 combined gzip;", "logs to syslog cannot be buffered"),
+        ("access_log a.log combined buffer=4k; access_log a.log combined buffer=8k;", "access_log \"a.log\" already defined with conflicting parameters"),
+        ("access_log a.log combined buffer=4k; access_log a.log combined gzip buffer=4k;", "access_log \"a.log\" already defined with conflicting parameters"),
         ("open_log_file_cache inactive=1s;", "\"open_log_file_cache\" must have \"max\" parameter"),
         ("open_log_file_cache max=x;", "invalid \"open_log_file_cache\" parameter \"max=x\""),
         ("open_log_file_cache max;", "invalid \"open_log_file_cache\" parameter \"max\""),
     ] {
         assert_eq!(build_text(&format!("http {{ {text} }}")).unwrap_err(), format!("{e} in t.conf:1"));
     }
+}
+
+#[test]
+fn access_logs_to_one_file_share_one_buffer() {
+    let c = build_text("http { server { access_log a.log; access_log a.log combined buffer=4k; access_log a.log combined buffer=4k; access_log b.log; } }").unwrap();
+    let logs = &c.servers[0].level.access_log;
+    let buffer = |i: usize| logs[i].buffer.as_ref().and_then(|b| b.get()).cloned();
+    assert!(buffer(0).is_some_and(|b| Arc::ptr_eq(&b, &buffer(1).unwrap()) && Arc::ptr_eq(&b, &buffer(2).unwrap())));
+    assert!(buffer(3).is_none());
 }

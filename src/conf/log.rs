@@ -84,11 +84,19 @@ pub(super) fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
 }
 
-pub(super) fn log_buffer(file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>) -> Result<Option<Arc<crate::log::Buffer>>, String> {
-    let Some((size, flush)) = buffer else { return Ok(None) };
-    let file = file.as_ref().ok_or("buffered logs cannot have variables in name")?;
-    if file.syslog.is_some() { return Err("logs to syslog cannot be buffered".into()); }
-    Ok(Some(Arc::new(crate::log::Buffer::new(file.clone(), size, flush))))
+pub(super) fn log_buffer(slots: &mut HashMap<usize, crate::log::Slot>, name: &str, file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>, gzip: Option<u32>) -> Result<Option<crate::log::Slot>, String> {
+    let file = match (file, buffer) {
+        (None, None) => return Ok(None),
+        (None, Some(_)) => return Err("buffered logs cannot have variables in name".into()),
+        (Some(f), Some(_)) if f.syslog.is_some() => return Err("logs to syslog cannot be buffered".into()),
+        (Some(f), None) if f.syslog.is_some() => return Ok(None),
+        (Some(f), _) => f,
+    };
+    let slot = slots.entry(Arc::as_ptr(file) as usize).or_default().clone();
+    let Some((size, flush)) = buffer else { return Ok(Some(slot)) };
+    let made = slot.get_or_init(|| Arc::new(crate::log::Buffer::new(file.clone(), size, flush, gzip)));
+    if (made.size, made.flush, made.gzip) != (size, flush, gzip) { return Err(format!("access_log \"{name}\" already defined with conflicting parameters")); }
+    Ok(Some(slot))
 }
 
 pub(super) fn log_escape(e: &str) -> Result<Escape, String> {

@@ -385,6 +385,13 @@ my @texts = (
 		=> '{ events { } stream { log_format f $remote_addr;'
 		. ' access_log syslog:server=127.0.0.1 f gzip; } }',
 	'emerg logs to syslog cannot be buffered',
+	'access_log buffers of one file that differ'
+		=> 'access_log a.log combined buffer=4k; access_log a.log combined buffer=8k;',
+	'emerg access_log "a.log" already defined with conflicting parameters',
+	'stream access_log gzip of one file that differs'
+		=> '{ events { } stream { log_format f $remote_addr;'
+		. ' access_log a.log f buffer=4k; access_log a.log f gzip buffer=4k; } }',
+	'emerg access_log "a.log" already defined with conflicting parameters',
 );
 
 $t->plan(@http / 2 + @server / 2 + @texts / 3 + 4);
