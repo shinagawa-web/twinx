@@ -577,8 +577,8 @@ fn check(list: &[String]) -> i32 {
         config.ignored.iter().chain(&config.warnings).for_each(|w| println!("warning: {w}"));
         config.conflicts.iter().for_each(|(at, w)| println!("warning: {w} in {at}"));
     }
-    let unknown = notes.iter().any(|n| n.what.starts_with("unknown directive \""));
-    read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| i32::from(unknown))
+    let refused = notes.iter().any(|n| n.what.starts_with("unknown directive \"") || n.what.ends_with("\" is Lua (lua-nginx-module), which twinx does not run"));
+    read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| i32::from(refused))
 }
 
 fn explain(list: &[String]) -> i32 {
@@ -763,6 +763,9 @@ mod tests {
         assert_eq!(status, 1);
         let (status, notes, file) = checked("module.conf", "server {\nlisten 127.0.0.1:8080;\nmore_set_headers \"X: y\";\n}\n");
         assert_eq!(notes, [format!("{file}:3: unknown directive \"more_set_headers\", perhaps from a third-party module")]);
+        assert_eq!(status, 1);
+        let (status, notes, file) = checked("lua.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\ncontent_by_lua_block { ngx.say(\"hi\") }\n}\n}\n");
+        assert_eq!(notes, [format!("{file}:4: \"content_by_lua_block\" is Lua (lua-nginx-module), which twinx does not run")]);
         assert_eq!(status, 1);
         let (status, notes, _) = checked("clean.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://127.0.0.1:8081;\n}\n}\n");
         assert_eq!(notes, Vec::<String>::new());
