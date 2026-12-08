@@ -781,6 +781,190 @@ pub fn engine_key(key: &str) -> Result<Arc<dyn rustls::sign::SigningKey>, &'stat
     engine_try(&ctx, &tokens, &slots, &e, pin.as_deref(), login).ok_or(ENGINE_LOAD)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UriClass {
+    Data,
+    Cert,
+    Public,
+    Private,
+    SecretKey,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Uri {
+    pub token: TokenMatch,
+    pub id: Option<Vec<u8>>,
+    pub object: Option<Vec<u8>>,
+    pub class: Option<UriClass>,
+    pub pin: Option<String>,
+}
+
+fn p11_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@?/".contains(&c)
+}
+
+fn decode(value: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        if value[i] == b'%' {
+            let hex = std::str::from_utf8(value.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok().filter(|_| hex.bytes().all(|b| b.is_ascii_hexdigit()))?);
+            i += 3;
+        } else if p11_char(value[i]) {
+            out.push(value[i]);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn utf8(value: &[u8]) -> Option<String> {
+    let bytes = decode(value)?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn ulong(value: &[u8]) -> Option<u64> {
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
+}
+
+fn version(value: &[u8]) -> Option<()> {
+    if value.is_empty() || value.len() > 7 {
+        return None;
+    }
+    let mut parts = value.splitn(2, |&b| b == b'.');
+    let major = ulong(parts.next()?)?;
+    let minor = parts.next().map_or(Some(0), ulong)?;
+    (major <= 255 && minor <= 255).then_some(())
+}
+
+fn class(value: &[u8]) -> Option<UriClass> {
+    match utf8(value)?.as_str() {
+        "data" => Some(UriClass::Data),
+        "cert" => Some(UriClass::Cert),
+        "public" => Some(UriClass::Public),
+        "private" => Some(UriClass::Private),
+        "secret-key" => Some(UriClass::SecretKey),
+        _ => None,
+    }
+}
+
+pub fn pin_file(path: &Path) -> Option<String> {
+    let text = std::fs::read(path).ok().filter(|t| !t.is_empty() && t.len() <= MAX_PIN + 1)?;
+    let end = text.iter().rposition(|&b| b != b'\n' && b != b'\r').map_or(0, |i| i + 1);
+    let pin = &text[..end];
+    let pin = &pin[..pin.iter().position(|&b| b == 0).unwrap_or(pin.len())];
+    (end <= MAX_PIN).then(|| String::from_utf8(pin.to_vec()).ok()).flatten()
+}
+
+const MAX_PIN: usize = 256;
+
+fn store_pin_source(value: &[u8], env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let source = String::from_utf8(decode(value)?).ok()?;
+    if let Some(path) = source.strip_prefix("file:") {
+        pin_file(Path::new(path))
+    } else if let Some(name) = source.strip_prefix("env:") {
+        env(name).filter(|p| p.len() <= MAX_PIN)
+    } else if source.starts_with('|') {
+        None
+    } else {
+        pin_file(Path::new(&source))
+    }
+}
+
+pub fn parse_uri(uri: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<Uri> {
+    let rest = uri.get(..7).filter(|s| s.eq_ignore_ascii_case("pkcs11:")).map(|_| &uri.as_bytes()[7..])?;
+    decode(rest)?;
+    let mut u = Uri::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for part in rest.split(|b| b";?&".contains(b)) {
+        let Some(eq) = part.iter().position(|&b| b == b'=') else { continue };
+        let (name, value) = (std::str::from_utf8(&part[..eq]).ok(), &part[eq + 1..]);
+        let slot = match name {
+            Some("pin-value" | "pin-source") => "pin",
+            Some("type" | "object-type") => "type",
+            Some(
+                n @ ("library-description" | "library-manufacturer" | "library-version" | "token" | "manufacturer" | "model" | "serial"
+                | "slot-description" | "slot-id" | "slot-manufacturer" | "id" | "object"),
+            ) => n,
+            _ => continue,
+        };
+        if seen.contains(&slot) {
+            return None;
+        }
+        seen.push(slot);
+        match name? {
+            "library-description" | "library-manufacturer" | "slot-description" | "slot-manufacturer" => drop(utf8(value)?),
+            "library-version" => version(value)?,
+            "token" => u.token.label = Some(utf8(value)?),
+            "manufacturer" => u.token.manufacturer = Some(utf8(value)?),
+            "model" => u.token.model = Some(utf8(value)?),
+            "serial" => u.token.serial = Some(utf8(value)?),
+            "slot-id" => u.token.slot = Some(ulong(value)?),
+            "id" => u.id = Some(decode(value)?),
+            "object" => u.object = Some(utf8(value)?.into_bytes()),
+            "pin-value" => u.pin = Some(utf8(value)?),
+            "pin-source" => u.pin = Some(store_pin_source(value, env)?),
+            _ => u.class = Some(class(value)?),
+        }
+    }
+    Some(u)
+}
+
+pub fn store_slots(tokens: &[TokenDesc], m: &TokenMatch) -> Vec<usize> {
+    (0..tokens.len()).filter(|&i| m.slot.is_none_or(|s| s == tokens[i].slot) && m.token_fields_match(&tokens[i])).collect()
+}
+
+pub fn conf_pin(conf: &crate::openssl_conf::Provider) -> Option<String> {
+    match conf.token_pin.as_ref()? {
+        crate::openssl_conf::TokenPin::Value(pin) => Some(pin.clone()),
+        crate::openssl_conf::TokenPin::File(path) => pin_file(path),
+    }
+}
+
+pub fn store_pin(uri: Option<String>, conf: Option<String>, password: Option<&str>) -> (Option<String>, bool) {
+    match uri.or(conf) {
+        Some(pin) => (Some(pin), false),
+        None => (password.map(str::to_string), password.is_some()),
+    }
+}
+
+pub fn store_module(conf: &crate::openssl_conf::Provider, env: Option<String>) -> PathBuf {
+    PathBuf::from(env.filter(|e| !e.is_empty()).or_else(|| conf.module_path.clone()).unwrap_or_else(|| crate::openssl_conf::DEBIAN_P11_KIT_PROXY.to_string()))
+}
+
+pub fn store_key(key: &str, conf: &crate::openssl_conf::OpensslConf, password: Option<&str>) -> Result<(Pkcs11Key, bool), String> {
+    let fail = |what: &str| format!("cannot load certificate key \"{key}\": {what}");
+    let env = |name: &str| std::env::var(name).ok();
+    let provider = conf.provider.as_ref().filter(|p| p.activate);
+    let uri = key.strip_prefix("store:").and_then(|u| parse_uri(u, &env));
+    let (Some(provider), Some(uri)) = (provider, uri) else { return Err(fail("OSSL_STORE_open() failed")) };
+    if uri.class.is_some_and(|c| c != UriClass::Private) {
+        return Err(fail("OSSL_STORE_load() failed"));
+    }
+    let (pin, asked) = store_pin(uri.pin.clone(), conf_pin(provider), password);
+    let module = store_module(provider, env("PKCS11_PROVIDER_MODULE"));
+    let tokens = open_module(&module).and_then(|ctx| list_tokens(&ctx)).map_err(|_| fail("OSSL_STORE_load() failed"))?;
+    let descs: Vec<TokenDesc> = tokens.into_iter().map(|(_, d)| d).collect();
+    for i in store_slots(&descs, &uri.token) {
+        let only = TokenMatch { slot: Some(descs[i].slot), ..TokenMatch::default() };
+        let Ok(mut token) = Token::open(&module, &only, pin.as_deref()) else { continue };
+        let Ok(found) = token.find_private_key(uri.id.as_deref(), uri.object.as_deref()) else { continue };
+        if let Ok(signing) = Pkcs11Key::new(Arc::new(Mutex::new(token)), &found) {
+            return Ok((signing, asked));
+        }
+    }
+    Err(fail("OSSL_STORE_load() failed"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1066,5 +1250,97 @@ mod tests {
         assert_eq!(engine_login_slots(&tokens, &[1]), (vec![1], true));
         assert_eq!(engine_login_slots(&tokens, &[1, 2]), (vec![1], true));
         assert_eq!(engine_login_slots(&tokens, &[0, 1, 2]), (vec![2], false));
+    }
+
+    #[test]
+    fn store_uri_of_ssl_provider_keys_t() {
+        let none = |_: &str| None;
+        let u = parse_uri("pkcs11:token=NginxZero;object=nx_key_0", &none).unwrap();
+        assert_eq!(u.token, TokenMatch { label: Some("NginxZero".to_string()), ..TokenMatch::default() });
+        assert_eq!(u.object.as_deref(), Some(&b"nx_key_0"[..]));
+        assert_eq!((u.id, u.class, u.pin), (None, None, None));
+        assert!(parse_uri("PKCS11:token=NginxZero", &none).is_some());
+        assert!(parse_uri("file:/a.key", &none).is_none());
+    }
+
+    #[test]
+    fn store_uri_percent_encoding_id_type_and_pin() {
+        let none = |_: &str| None;
+        let u = parse_uri("pkcs11:id=%00%ff%2F;type=private;object=a%20b?pin-value=12%3b4", &none).unwrap();
+        assert_eq!(u.id.as_deref(), Some(&[0u8, 0xff, b'/'][..]));
+        assert_eq!(u.class, Some(UriClass::Private));
+        assert_eq!(u.object.as_deref(), Some(&b"a b"[..]));
+        assert_eq!(u.pin.as_deref(), Some("12;4"));
+        assert_eq!(parse_uri("pkcs11:object-type=cert", &none).unwrap().class, Some(UriClass::Cert));
+        assert_eq!(parse_uri("pkcs11:slot-id=7;serial=X;model=M;manufacturer=Q", &none).unwrap().token, TokenMatch { slot: Some(7), label: None, manufacturer: Some("Q".to_string()), model: Some("M".to_string()), serial: Some("X".to_string()) });
+        for bad in ["pkcs11:object=%00", "pkcs11:id=%0", "pkcs11:id=%zz", "pkcs11:object=a b", "pkcs11:type=key", "pkcs11:slot-id=x", "pkcs11:slot-id=", "pkcs11:object=a;object=b", "pkcs11:type=cert;object-type=cert", "pkcs11:pin-value=1?pin-source=/p", "pkcs11:library-version=1.256", "pkcs11:library-version=1."] {
+            assert!(parse_uri(bad, &none).is_none(), "{bad}");
+        }
+        assert!(parse_uri("pkcs11:library-version=3.1;library-manufacturer=OpenSC;slot-description=s;slot-manufacturer=m;library-description=d", &none).is_some());
+    }
+
+    #[test]
+    fn store_uri_ignores_unknown_attributes() {
+        let none = |_: &str| None;
+        let u = parse_uri("pkcs11:vendor-x=1;object=k;foo;tokens=z?module-path=/m&pin-valu=3", &none).unwrap();
+        assert_eq!(u, Uri { object: Some(b"k".to_vec()), ..Uri::default() });
+    }
+
+    #[test]
+    fn store_uri_pin_source() {
+        let dir = std::env::temp_dir().join(format!("twinx-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pin"), "1234\r\n").unwrap();
+        std::fs::write(dir.join("long"), "1".repeat(258)).unwrap();
+        let env = |name: &str| (name == "P").then(|| "5678".to_string());
+        let pin = |source: String| parse_uri(&format!("pkcs11:object=k?pin-source={source}"), &env).map(|u| u.pin);
+        let path = dir.join("pin").display().to_string();
+        assert_eq!(pin(format!("file:{path}")), Some(Some("1234".to_string())));
+        assert_eq!(pin(path), Some(Some("1234".to_string())));
+        assert_eq!(pin("env:P".to_string()), Some(Some("5678".to_string())));
+        assert_eq!(pin("env:Q".to_string()), None);
+        assert_eq!(pin("%7Ccat".to_string()), None);
+        assert_eq!(pin(format!("file:{}", dir.join("long").display())), None);
+        assert_eq!(pin(format!("file:{}", dir.join("none").display())), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn store_pin_order() {
+        let s = |p: &str| Some(p.to_string());
+        assert_eq!(store_pin(s("uri"), s("conf"), Some("file")), (s("uri"), false));
+        assert_eq!(store_pin(None, s("conf"), Some("file")), (s("conf"), false));
+        assert_eq!(store_pin(None, None, Some("file")), (s("file"), true));
+        assert_eq!(store_pin(None, None, None), (None, false));
+        let conf = crate::openssl_conf::Provider { token_pin: Some(crate::openssl_conf::TokenPin::Value("9".to_string())), ..Default::default() };
+        assert_eq!(conf_pin(&conf), s("9"));
+    }
+
+    #[test]
+    fn store_slots_need_every_given_field() {
+        let tokens = [tok(1, "NginxZero", true, true, true), tok(2, "Other", true, true, true)];
+        assert_eq!(store_slots(&tokens, &TokenMatch::default()), vec![0, 1]);
+        assert_eq!(store_slots(&tokens, &TokenMatch { label: Some("Other".to_string()), ..TokenMatch::default() }), vec![1]);
+        assert_eq!(store_slots(&tokens, &TokenMatch { slot: Some(1), label: Some("Other".to_string()), ..TokenMatch::default() }), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn store_module_env_before_conf() {
+        let conf = crate::openssl_conf::Provider { module_path: Some("/c.so".to_string()), ..Default::default() };
+        assert_eq!(store_module(&conf, Some("/e.so".to_string())), PathBuf::from("/e.so"));
+        assert_eq!(store_module(&conf, Some(String::new())), PathBuf::from("/c.so"));
+        assert_eq!(store_module(&crate::openssl_conf::Provider::default(), None), PathBuf::from(crate::openssl_conf::DEBIAN_P11_KIT_PROXY));
+    }
+
+    #[test]
+    fn store_key_errors_as_nginx_words_them() {
+        let err = |key: &str, conf: &crate::openssl_conf::OpensslConf| store_key(key, conf, None).err().unwrap();
+        let off = crate::openssl_conf::OpensslConf::default();
+        assert_eq!(err("store:pkcs11:object=k", &off), "cannot load certificate key \"store:pkcs11:object=k\": OSSL_STORE_open() failed");
+        let on = crate::openssl_conf::OpensslConf { provider: Some(crate::openssl_conf::Provider { activate: true, module_path: Some("/nonexistent/p11.so".to_string()), ..Default::default() }), ..Default::default() };
+        assert_eq!(err("store:http:x", &on), "cannot load certificate key \"store:http:x\": OSSL_STORE_open() failed");
+        assert_eq!(err("store:pkcs11:object=a b", &on), "cannot load certificate key \"store:pkcs11:object=a b\": OSSL_STORE_open() failed");
+        assert_eq!(err("store:pkcs11:type=cert", &on), "cannot load certificate key \"store:pkcs11:type=cert\": OSSL_STORE_load() failed");
+        assert_eq!(err("store:pkcs11:object=k", &on), "cannot load certificate key \"store:pkcs11:object=k\": OSSL_STORE_load() failed");
     }
 }
