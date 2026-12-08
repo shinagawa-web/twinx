@@ -265,6 +265,62 @@ pub(crate) fn build(config: &crate::conf::Config, sockets: &[(RawFd, SocketAddr)
     update(&old, config, sockets, &mut groups)
 }
 
+pub(crate) const MAPS: &str = "NGINX_BPF_MAPS";
+
+fn address(addr: &SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(a) => a.to_string(),
+        SocketAddr::V6(a) => format!("[{}]:{}", a.ip(), a.port()),
+    }
+}
+
+fn line(maps: &[(RawFd, SocketAddr)]) -> String {
+    maps.iter().map(|(fd, addr)| format!("{fd}#{};", address(addr))).collect()
+}
+
+pub(crate) fn export() -> String {
+    let groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    line(&groups.iter().map(|g| (g.1.as_raw_fd(), g.0)).collect::<Vec<_>>())
+}
+
+fn parse_address(text: &str) -> Option<SocketAddr> {
+    text.parse().ok().or_else(|| text.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(text).parse().ok().map(|ip| SocketAddr::new(ip, 0)))
+}
+
+pub(crate) fn parse(value: &str) -> Result<Vec<(RawFd, SocketAddr)>, (String, Option<RawFd>)> {
+    let mut maps = Vec::new();
+    let mut fd = None;
+    let mut start = 0;
+    for (i, c) in value.char_indices() {
+        let part = &value[start..i];
+        match (c, fd) {
+            ('#', None) => {
+                let n = part.bytes().all(|c| c.is_ascii_digit()).then(|| part.parse::<RawFd>().ok()).flatten();
+                fd = Some(n.ok_or_else(|| ("quic bpf failed to parse inherited map fd".to_string(), None))?);
+            }
+            (';', Some(n)) => {
+                maps.push((n, parse_address(part).ok_or_else(|| (format!("quic bpf failed to parse inherited address '{part}'"), Some(n)))?));
+                fd = None;
+            }
+            ('#', Some(_)) | (';', None) => return Err(("quic bpf failed to parse inherited env".to_string(), None)),
+            _ => continue,
+        }
+        start = i + 1;
+    }
+    Ok(maps)
+}
+
+pub(crate) fn import(inheriting: bool) -> Result<(), (&'static str, String)> {
+    let Some(value) = std::env::var_os(MAPS).filter(|_| inheriting) else { return Ok(()) };
+    let maps = parse(&value.to_string_lossy()).map_err(|(msg, fd)| {
+        if let Some(fd) = fd { unsafe { libc::close(fd); } }
+        ("emerg", msg)
+    })?;
+    let mut groups = GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    groups.extend(maps.into_iter().map(|(fd, addr)| (addr, unsafe { OwnedFd::from_raw_fd(fd) })));
+    Ok(())
+}
+
 pub(crate) const RELOAD_FAILED: &str = "ngx_quic_bpf_module failed to initialize properly, ignored.please check limits and note that nginx state now can be inconsistent and restart may be required";
 
 #[cfg(test)]
@@ -273,6 +329,40 @@ mod tests {
 
     fn config(text: &str) -> crate::conf::Config {
         crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap()
+    }
+
+    #[test]
+    fn maps_are_exported_in_nginx_format_and_read_back() {
+        let a: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let b: SocketAddr = "[::1]:8444".parse().unwrap();
+        let maps = [(7, a), (12, b)];
+        assert_eq!(line(&maps), "7#127.0.0.1:8443;12#[::1]:8444;");
+        assert_eq!(line(&[]), "");
+        assert_eq!(parse(&line(&maps)), Ok(maps.to_vec()));
+        assert_eq!(parse(""), Ok(vec![]));
+        assert_eq!(parse("7#127.0.0.1:8443;12"), Ok(vec![(7, a)]));
+        assert_eq!(parse("7#127.0.0.1;"), Ok(vec![(7, "127.0.0.1:0".parse().unwrap())]));
+    }
+
+    #[test]
+    fn inherited_maps_are_refused_as_nginx_does() {
+        let env = || -> Result<Vec<(RawFd, SocketAddr)>, (String, Option<RawFd>)> { Err(("quic bpf failed to parse inherited env".to_string(), None)) };
+        assert_eq!(parse("7;"), env());
+        assert_eq!(parse("7#8#127.0.0.1:8443;"), env());
+        assert_eq!(parse("7#127.0.0.1:8443;;"), env());
+        let fd = || -> Result<Vec<(RawFd, SocketAddr)>, (String, Option<RawFd>)> { Err(("quic bpf failed to parse inherited map fd".to_string(), None)) };
+        assert_eq!(parse("x#127.0.0.1:8443;"), fd());
+        assert_eq!(parse("-7#127.0.0.1:8443;"), fd());
+        assert_eq!(parse("#127.0.0.1:8443;"), fd());
+        assert_eq!(parse("7#localhost:8443;"), Err(("quic bpf failed to parse inherited address 'localhost:8443'".to_string(), Some(7))));
+    }
+
+    #[test]
+    fn a_reused_map_stays_open_across_exec() {
+        let map = OwnedFd::from(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        assert!(unsafe { libc::fcntl(map.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC != 0);
+        let kept = reuse(&map).unwrap();
+        assert_eq!(unsafe { libc::fcntl(kept.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
     }
 
     #[test]
