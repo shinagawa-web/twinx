@@ -599,6 +599,10 @@ class ExtraImage(unittest.TestCase):
         workflow = (run_tests.REPO / ".github" / "workflows" / "nginx-tests-image.yml").read_text()
         self.assertIn("- '!harness/nginx-tests/extra/**'", workflow)
 
+    def test_extra_runs_cancel_only_runs_on_the_same_ref(self):
+        workflow = (run_tests.REPO / ".github" / "workflows" / "nginx-extra.yml").read_text()
+        self.assertIn("concurrency:\n  group: nginx-extra-${{ github.ref }}\n  cancel-in-progress: true\n", workflow)
+
 
 class ReferenceOverMain(unittest.TestCase):
     def setUp(self):
