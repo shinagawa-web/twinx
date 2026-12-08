@@ -699,12 +699,16 @@ fn check(list: &[String]) -> i32 {
         if *wrapped { println!("read as what an http block holds: it has no http or events block") }
     }
     notes.iter().for_each(|n| println!("{n}"));
-    if let Ok((_, _, config)) = &read {
-        config.ignored.iter().chain(&config.warnings).for_each(|w| println!("warning: {w}"));
-        config.conflicts.iter().for_each(|(at, w)| println!("warning: {w} in {at}"));
-    }
+    warnings(&read).iter().for_each(|w| println!("{w}"));
     let refused = notes.iter().any(|n| n.what.starts_with("unknown directive \"") || n.what.ends_with("\" is Lua (lua-nginx-module), which twinx does not run"));
     read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| i32::from(refused))
+}
+
+fn warnings(read: &Result<(usize, bool, conf::Config), String>) -> Vec<String> {
+    match read {
+        Ok((_, _, config)) => config.ignored.iter().chain(&config.warnings).map(|w| format!("warning: {w}")).chain(config.conflicts.iter().map(|(at, w)| format!("warning: {w} in {at}"))).collect(),
+        Err(_) => conf::refused_warnings().iter().map(|w| format!("warning: {w}")).collect(),
+    }
 }
 
 fn explain(list: &[String]) -> i32 {
@@ -901,6 +905,30 @@ mod tests {
         let (status, notes, _) = checked("clean.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://127.0.0.1:8081;\n}\n}\n");
         assert_eq!(notes, Vec::<String>::new());
         assert_eq!(status, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_prints_the_warnings_before_a_refusal() {
+        let dir = std::env::temp_dir().join(format!("twinx-check-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let checked = |name: &str, text: &str| {
+            let file = dir.join(name);
+            std::fs::write(&file, text).unwrap();
+            let (read, _) = config::analysis(|| analyze(&file));
+            (warnings(&read), read.err(), file.display().to_string())
+        };
+        let deprecated = "warning: the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in";
+        let (lines, err, file) = checked("loads.conf", "server {\nlisten 127.0.0.1:8080 http2;\n}\n");
+        assert_eq!(lines, [format!("{deprecated} {file}:2")]);
+        assert_eq!(err, None);
+        let (lines, err, file) = checked("refused.conf", "server {\nlisten 127.0.0.1:8080 http2;\n}\nserver {\nlisten 127.0.0.1:8081 quic ssl;\n}\nserver {\nlisten 127.0.0.1:8082 http2;\n}\n");
+        assert_eq!(lines, [format!("{deprecated} {file}:2")]);
+        assert_eq!(err, Some(format!("\"listen\" directive \"ssl\" parameter is incompatible with \"quic\" in {file}:5")));
+        let (lines, err, file) = checked("first.conf", "server {\nlisten 127.0.0.1:8081 quic ssl;\n}\nserver {\nlisten 127.0.0.1:8080 http2;\n}\n");
+        assert_eq!(lines, Vec::<String>::new());
+        assert_eq!(err, Some(format!("\"listen\" directive \"ssl\" parameter is incompatible with \"quic\" in {file}:2")));
+        assert_eq!(check(&[file]), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
