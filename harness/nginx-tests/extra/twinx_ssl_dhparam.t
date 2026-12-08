@@ -75,7 +75,7 @@ for my $module ('http', 'stream', 'mail') {
 	for (my $i = 0; $i < @cases; $i += 3) {
 		my ($name, $conf, $want) = @cases[$i .. $i + 2];
 		(my $block = $blocks{$module}) =~ s/CONF/$conf/;
-		my $got = said($t, $block); is($got, $want, "$module ssl_dhparam, $name: $got");
+		is(said($t, $block), $want, "$module ssl_dhparam, $name");
 	}
 }
 

@@ -88,9 +88,9 @@ pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
         "twinx has only TLS 1.2 and TLS 1.3. nginx's OpenSSL keeps the older protocols off at its default security level, so a TLS 1.0 client gets no answer from either.",
     ),
     (
-        "no-op",
+        "validated",
         "ssl_dhparam",
-        "nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx refuses: a missing or unreadable file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3 suites alone.",
+        "in http, stream and mail, nginx uses the DH parameters only for DHE suites, which rustls has not; with ECDHE the answers are the same. In a server that does TLS, twinx refuses what nginx refuses, with nginx's errors: a missing or unreadable file, a file of no DH parameters, and parameters below the 2048 bits OpenSSL's default security level asks for. A server whose `ssl_ciphers` allows only DHE suites with TLS 1.3 off would be left with none, so twinx refuses it as not implemented; with TLS 1.3 on it offers the TLS 1.3 suites alone (`harness/nginx-tests/extra/twinx_ssl_dhparam.t`).",
     ),
     (
         "differs",
