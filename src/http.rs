@@ -2706,9 +2706,11 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     let ranged = resp.status;
     range(r, level, &mut resp);
+    let mut headed = false;
     if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
         error_log(level, r, &format!("thread pool \"{name}\" not found"));
-        *resp = special(444);
+        headed = level.sendfile && matches!(stream, Stream::Tcp(_)) && resp.file.as_ref().is_some_and(|f| f.coder.is_none() && f.directio == 0);
+        if !headed { *resp = special(444); }
     }
     if ranged != 416 && resp.status == 416 {
         for (name, value, ..) in level.add_header.iter().filter(|h| h.2) {
@@ -2718,7 +2720,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     let once = if level.sendfile && matches!(stream, Stream::Tcp(_)) { PIECE / 2 } else { PIECE };
     let coded = resp.file.as_ref().is_some_and(|f| f.coder.is_some());
-    if r.method != "HEAD" && resp.len() as u64 <= once && !coded { load(r, level, &mut resp); }
+    if r.method != "HEAD" && resp.len() as u64 <= once && !coded && !headed { load(r, level, &mut resp); }
     let status = resp.status;
     let silent = [408, 444, 499].contains(&status);
     let mut cut = resp.cut.is_some() && r.method != "HEAD" && !silent && ![204, 304].contains(&status);
@@ -2778,7 +2780,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         (written, (bytes, data), trailers) = Box::pin(pass(stream, rest, &mut resp, (&out, chunked), pace, (level, r), ending)).await;
         (body, cut) = (bytes.saturating_sub(head_len), resp.cut.is_some());
         if let Some(failed) = resp.cut.as_ref().and_then(|c| c.failed.as_ref()) { error_log(level, r, failed); }
-    } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent) {
+    } else if let Some(file) = resp.file.take().filter(|_| r.method != "HEAD" && !silent && !headed) {
         (written, (bytes, data), trailers) = Box::pin(send_file(stream, file, &resp, (&out, chunked), pace, (r, level), ending)).await;
         body = bytes.saturating_sub(head_len);
     } else {
@@ -2798,13 +2800,13 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     if !level.access_log.is_empty() {
         let status = if resp.http09 { 9 } else { resp.logged.unwrap_or(resp.status) };
         let connection = (!multiplexed(&r.line)).then_some(if resp.status == 101 { "upgrade" } else if keepalive { "keep-alive" } else { "close" });
-        let sent = Sent { status, bytes, body, complete: written && !cut && !silent, connection, ..so_far(*resp, trailers) };
+        let sent = Sent { status, bytes, body, complete: written && !cut && !silent && !headed, connection, ..so_far(*resp, trailers) };
         level.access_log.iter().for_each(|log| log.write(level, r, &sent));
     }
     if status == 444 || !written && !cut { r.shared.timedout.store(true, Ordering::Relaxed); }
     r.shared.reset_timedout.store(level.reset_timedout_connection, Ordering::Relaxed);
     recycle(out);
-    (written && keepalive && !silent && !cut).then_some(level.keepalive_timeout)
+    (written && keepalive && !silent && !cut && !headed).then_some(level.keepalive_timeout)
 }
 
 fn decimal(space: &mut [u8; 20], mut n: u64) -> &str {

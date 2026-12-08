@@ -110,7 +110,7 @@ pub(super) const HTTP_NOTES: &[(&str, &str, &str)] = &[
     (
         "validated",
         "aio",
-        "only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and whose pool is looked up at run time: when a static file is read and no pool has the name worked out, twinx logs `thread pool \"<name>\" not found` at error and closes the connection without an answer, as nginx does.",
+        "only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and whose pool is looked up at run time: when a static file is read and no pool has the name worked out, twinx logs `thread pool \"<name>\" not found` at error and closes the connection without an answer, or with `sendfile on` after the response header and before the body, as nginx does.",
     ),
     (
         "validated",
