@@ -463,7 +463,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     }
     loop {
         let pipelined = !buf.is_empty();
-        let mut started = if pipelined { crate::clock::tick_instant() } else { connected };
+        let mut started = crate::clock::Stamp::now();
         piped |= pipelined;
         requests += 1;
         let mut phase = Phase::default();
@@ -494,7 +494,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             };
             let wait = wait.map(|w| w.saturating_sub(held.unwrap_or_default()));
             let pipe = matches!(stream, Stream::Pipe(_));
-            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, connected) } else { started }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
+            let head_by = (!pipe && !(first && requests > 1)).then(|| (if requests == 1 { head_from(config, listen, peer.1, connected) } else { started.instant() }).checked_add(header_timeout(config, listen, ssl.as_deref(), default, requests))).flatten();
             let got = if let Some(n) = early { n } else {
                 let place = SEAT.try_with(|s| s.0.clone()).ok().filter(|_| first && !matches!(stream, Stream::Pipe(_)));
                 place.iter().for_each(|p| Seat::waiting(p, true));
@@ -516,7 +516,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 }
                 return;
             }
-            if first { started = crate::clock::tick_instant(); }
+            if first { started = crate::clock::Stamp::now(); }
         };
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(b"PRI * HTTP/2.0\r\n") && !matches!(stream, Stream::Pipe(_)) {
             while buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && stream.read_buf(&mut buf).await.unwrap_or(0) > 0 {}
@@ -2813,7 +2813,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let pace = {
         let size = |t: &Template| if t.0.is_empty() { 0 } else { crate::conf::size(&t.value(r, &Sent::default())).unwrap_or(0) };
         let rate = if resp.unbuffered { 0 } else { r.shared.limit_rate.get().unwrap_or_else(|| size(&level.limit_rate)) };
-        Pace::new(rate, size(&level.limit_rate_after), r.started)
+        Pace::new(rate, size(&level.limit_rate_after), r.started.sec)
     };
     let (written, mut bytes, mut body, trailers, data);
     if let Some(rest) = resp.rest.take() {
@@ -3303,8 +3303,8 @@ fn in_chunk(chunked: bool, length: usize, before: &mut Vec<u8>, after: &mut Vec<
 struct Pace { rate: i64, after: i64, start: i64, sent: usize, until: Option<Instant> }
 
 impl Pace {
-    fn new(rate: u64, after: u64, started: Instant) -> Pace {
-        let start = if rate == 0 { 0 } else { (now() - crate::clock::since(started)).as_secs() as i64 };
+    fn new(rate: u64, after: u64, start: i64) -> Pace {
+        let start = if rate == 0 { 0 } else { start };
         Pace { rate: rate as i64, after: after as i64, start, sent: 0, until: None }
     }
 
@@ -5097,7 +5097,7 @@ pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(
     let default = default_server(config, listen);
     let mut r = Request {
         method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
-        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local: listen, started: Instant::now(),
+        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local: listen, started: crate::clock::Stamp::now(),
         pipelined: false, connected: Instant::now(), requests: 1, length: head.len(), body: Vec::new(), body_file: None,
         upstream_addr: None, upstream_status: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     };
@@ -6352,7 +6352,7 @@ pub(crate) mod tests {
             server_name: "localhost".into(),
             peer: "127.0.0.1:1".parse().unwrap(),
             local: "127.0.0.1:8080".parse().unwrap(),
-            started: Instant::now(),
+            started: crate::clock::Stamp::now(),
             pipelined: false,
             connected: Instant::now(),
             requests: 1,
@@ -7801,6 +7801,23 @@ pub(crate) mod tests {
         let (addr, _count) = plays(&after_head(&length, &[&data, &data], 100), false);
         let got = block_on(arrivals(&passing(addr, "proxy_buffering off; limit_rate 100; proxy_limit_rate 100;"), HTTP11));
         assert!(got.len() == 2 && got[0].0 < 90 && got[1].0 < 600, "{:?}", got.iter().map(|g| g.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_request_read_just_after_a_second_turns_is_paced_from_that_second() {
+        let _busy = serving_on();
+        let length = LENGTH.replace("30000", "3000");
+        let data = "x".repeat(1500);
+        let (addr, _count) = plays(&after_head(&length, &[&data, &data], 100), false);
+        let got = block_on(async {
+            let served = served_by(&passing(addr, "limit_rate 2000;")).await;
+            let ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis();
+            while ms() < 900 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            while ms() >= 900 { tokio::time::sleep(Duration::from_millis(1)).await; }
+            arrivals_on(served, HTTP11).await
+        });
+        assert_eq!(got.iter().map(|g| g.1.as_str()).collect::<String>(), head("Content-Length: 3000\r\n", "close") + &data + &data);
+        assert!(got.len() > 1 && (600..2000).contains(&got.last().unwrap().0), "{:?}", got.iter().map(|g| g.0).collect::<Vec<_>>());
     }
 
     #[test]
@@ -9633,12 +9650,12 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn sends_at_the_rate() {
         block_on(async {
             let (mut s, mut client) = pair().await;
-            let started = Instant::now();
-            let pace = |rate, after| Pace::new(rate, after, started);
+            let (started, second) = (Instant::now(), seconds());
+            let pace = |rate, after| Pace::new(rate, after, second);
             assert!(send(&mut s, &[&[b'x'; 1000], &[b'y'; 2000], &[]], &mut pace(0, 0), None).await);
             assert!(send(&mut s, &[&[b'z'; 700], &[b'w'; 1800]], &mut pace(1000, 1000), None).await);
             assert!((1000..1900).contains(&started.elapsed().as_millis()));
-            let (started, mut pace) = (Instant::now(), Pace::new(1000, 1000, Instant::now()));
+            let (started, mut pace) = (Instant::now(), Pace::new(1000, 1000, seconds()));
             for part in [&[b'z'; 900][..], &[b'w'; 100], &[b'w'; 1000], &[b'w'; 500]] {
                 let before = started.elapsed();
                 assert!(send(&mut s, &[part], &mut pace, None).await);

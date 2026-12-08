@@ -124,7 +124,7 @@ pub struct Request {
     pub server_name: std::sync::Arc<str>,
     pub peer: SocketAddr,
     pub local: SocketAddr,
-    pub started: Instant,
+    pub started: crate::clock::Stamp,
     pub pipelined: bool,
     pub connected: Instant,
     pub requests: u64,
@@ -144,7 +144,7 @@ impl Request {
         let now = Instant::now();
         Request {
             method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
-            server_name: "".into(), peer, local, started: now, pipelined: false, connected: now, requests: 0, length: 0,
+            server_name: "".into(), peer, local, started: crate::clock::Stamp::now(), pipelined: false, connected: now, requests: 0, length: 0,
             body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None, upstream: Vec::new(), captures: Vec::new(),
             shared: Default::default(), ssl,
         }
@@ -483,7 +483,7 @@ impl Var {
             Var::RequestMethod => r.method.clone(),
             Var::Status => format!("{:03}", if s.status == 0 { r.shared.err_status.load(std::sync::atomic::Ordering::Relaxed) } else { s.status }),
             Var::RequestLength => r.length.to_string(),
-            Var::RequestTime => seconds(crate::clock::tick_instant().saturating_duration_since(r.started)),
+            Var::RequestTime => seconds(crate::clock::tick_instant().saturating_duration_since(r.started.instant())),
             Var::BytesSent => s.bytes.to_string(),
             Var::BodyBytesSent => s.body.to_string(),
             Var::Pipe => (if r.pipelined { "p" } else { "." }).to_string(),
@@ -808,7 +808,7 @@ pub(crate) mod tests {
         let (now, later) = tokio::task::LocalSet::new().block_on(&runtime, async {
             crate::clock::spawn_local(async {
                 let t = Template::parse("$request_time").unwrap();
-                let r = Request { started: crate::clock::tick_instant(), ..request() };
+                let r = Request { started: crate::clock::Stamp::now(), ..request() };
                 let start = Instant::now();
                 while start.elapsed() < std::time::Duration::from_millis(30) { std::hint::spin_loop() }
                 let now = t.render(&r, &Sent::default());
@@ -841,7 +841,7 @@ pub(crate) mod tests {
     #[test]
     fn request_time_is_zero_when_the_start_is_ahead() {
         let t = Template::parse("$request_time").unwrap();
-        assert_eq!(t.render(&Request { started: crate::clock::tick_instant() + std::time::Duration::from_secs(5), ..request() }, &Sent::default()), "0.000");
+        assert_eq!(t.render(&Request { started: { let s = crate::clock::Stamp::now(); crate::clock::Stamp { tick_ms: s.tick_ms + 5000, ..s } }, ..request() }, &Sent::default()), "0.000");
     }
 
     #[test]
@@ -874,7 +874,7 @@ pub(crate) mod tests {
             server_name: "localhost".into(),
             peer: "127.0.0.1:1234".parse().unwrap(),
             local: "127.0.0.1:8080".parse().unwrap(),
-            started: Instant::now(),
+            started: crate::clock::Stamp::now(),
             pipelined: true,
             connected: Instant::now(),
             requests: 2,
