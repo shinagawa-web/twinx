@@ -3872,6 +3872,13 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     if meta.is_dir() && !r.uri.ends_with('/') { return redirect(301, format!("{}/{}", escape_uri(&r.uri), args(r))); }
     if !meta.is_file() { return special(404); }
     if r.method == "POST" { return special(405); }
+    if let Some((pool, pools)) = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0) {
+        let name = pool.render(r, &Sent::default());
+        if !pools.iter().any(|p| *p == name) {
+            error_log(level, r, &format!("thread pool \"{name}\" not found"));
+            return special(444);
+        }
+    }
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let modified = expires::http_date(mtime as i64);
     let ctype = content_type(level, path.extension().and_then(|e| e.to_str()).unwrap_or_default());

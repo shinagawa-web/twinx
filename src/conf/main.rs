@@ -59,6 +59,10 @@ pub(super) fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
         if !threads { return Err(format!("\"thread_pool\" must have \"threads\" parameter in {}", d.at)) }
         names.push(d.args[0].clone());
     }
+    fn default_used(ds: &[Directive]) -> bool {
+        ds.iter().any(|d| (d.name == "aio" && d.args.first().is_some_and(|a| a == "threads" || a == "threads=default")) || d.block.as_deref().is_some_and(default_used))
+    }
+    if !names.iter().any(|n| n == "default") && default_used(main) { names.push("default".to_string()); }
     Ok(names)
 }
 
