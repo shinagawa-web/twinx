@@ -354,6 +354,18 @@ my @texts = (
 	'stream variable name too long for variables_hash_bucket_size'
 		=> '{ events { } stream { map $remote_addr $' . ('v' x 47) . ' { default 1; } } }',
 	'emerg could not build variables_hash, you should increase variables_hash_bucket_size: 64',
+	'variables of the reference build that fit no variables_hash_max_size'
+		=> '{ events { } http { variables_hash_max_size 740; } stream { variables_hash_max_size 0; } }',
+	'warn could not build optimal variables_hash, you should increase either variables_hash_max_size: 740 or variables_hash_bucket_size: 64; ignoring variables_hash_bucket_size',
+	'variables of the reference build that fit variables_hash_max_size'
+		=> '{ events { } http { variables_hash_max_size 741; } stream { variables_hash_max_size 0; } }',
+	'emerg could not build variables_hash, you should increase variables_hash_max_size: 0',
+	'stream variables of the reference build that fit no variables_hash_max_size'
+		=> '{ events { } stream { variables_hash_max_size 249; } http { variables_hash_max_size 0; } }',
+	'warn could not build optimal variables_hash, you should increase either variables_hash_max_size: 249 or variables_hash_bucket_size: 64; ignoring variables_hash_bucket_size',
+	'stream variables of the reference build that fit variables_hash_max_size'
+		=> '{ events { } stream { variables_hash_max_size 250; } http { variables_hash_max_size 0; } }',
+	'emerg could not build variables_hash, you should increase variables_hash_max_size: 0',
 	'stream variables_hash_max_size 0'
 		=> '{ events { } stream { variables_hash_max_size 0; } }',
 	'emerg could not build variables_hash, you should increase variables_hash_max_size: 0',
@@ -486,6 +498,11 @@ my @logs = (
 	'no warning from a line after a refusal'
 		=> "server { listen 127.0.0.1:8081 quic ssl; }\nserver { listen 127.0.0.1:8080 http2; }",
 	'emerg "listen" directive "ssl" parameter is incompatible with "quic"',
+	'set variables that overflow one variables_hash bucket'
+		=> 'variables_hash_bucket_size 256; variables_hash_max_size 1; server { '
+		. join(' ', map { sprintf('set $v%03d', $_) . ('v' x 196) . ' 1;' } 1 .. 300) . ' }',
+	'warn could not build optimal variables_hash, you should increase either variables_hash_max_size: 1 or variables_hash_bucket_size: 256; ignoring variables_hash_bucket_size'
+		. "\n" . 'emerg could not build variables_hash, you should increase variables_hash_max_size: 1',
 );
 
 $t->plan(@http / 2 + @server / 2 + @texts / 3 + @logs / 3 + 4);
