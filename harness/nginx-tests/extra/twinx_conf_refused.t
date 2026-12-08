@@ -337,6 +337,14 @@ my @texts = (
 	'stream map_hash_max_size 0'
 		=> '{ events { } stream { map_hash_max_size 0; map $remote_addr $m { a 1; } } }',
 	'emerg could not build map_hash, you should increase map_hash_max_size: 0',
+	'map hash error before a later invalid number'
+		=> 'map $uri $m { /' . ('a' x 100) . ' 1; }'
+		. ' server { location / { referer_hash_bucket_size 1k; } }',
+	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
+	'stream map hash error before a later invalid number'
+		=> '{ events { } stream { map $remote_addr $m { ' . ('k' x 47) . ' 1; }'
+		. ' variables_hash_max_size x; } }',
+	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
 	'stream map keys that fit no map_hash_max_size'
 		=> '{ events { } stream { map_hash_max_size 1;'
 		. ' map $remote_addr $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; } } }',

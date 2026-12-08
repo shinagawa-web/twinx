@@ -49,7 +49,7 @@ pub(crate) use location::server_name;
 #[cfg(test)]
 use location::{error_page, try_files};
 mod hash;
-use hash::{block_server_names, hash_init, hash_numbers, level_hashes, map_hashes, server_names_hash, variables_hash, wildcard_init};
+use hash::{block_server_names, hash_init, level_hashes, numbers_and_maps, server_names_hash, variables_hash, wildcard_init};
 #[cfg(test)]
 use hash::cacheline;
 mod analysis;
@@ -867,12 +867,13 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
-                hash_numbers(block)?;
+                let map_warnings = numbers_and_maps(block)?;
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
                 let sockets: Vec<Vec<(SocketAddr, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
                 config.warnings.extend(server_names_hash(block, &names, &sockets)?);
                 variables_hash(block)?;
                 config.warnings.extend(level_hashes(block)?);
+                config.warnings.extend(map_warnings);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
                 if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
@@ -886,8 +887,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.stream = b.stream(block)?;
-                hash_numbers(block)?;
-                config.warnings.extend(map_hashes(block)?);
+                config.warnings.extend(numbers_and_maps(block)?);
                 variables_hash(block)?;
                 let names: Vec<Vec<String>> = config.stream.iter()
                     .map(|s| if s.names.is_empty() && s.name_regexes.is_empty() { vec![String::new()] } else { s.names.clone() }).collect();
