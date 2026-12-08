@@ -632,7 +632,7 @@ pub struct Server {
     pub backlogs: Vec<(SocketAddr, i32)>,
     pub buffers: Vec<(SocketAddr, [Option<usize>; 2])>,
     pub ipv6only_off: Vec<SocketAddr>,
-    pub reuseport: Vec<SocketAddr>,
+    pub reuseport: Vec<(SocketAddr, bool)>,
     pub sockopts: Vec<(SocketAddr, SockOpts)>,
     pub http2: Vec<SocketAddr>,
     pub proxy_protocol: Vec<SocketAddr>,
@@ -2176,7 +2176,7 @@ impl Builder<'_> {
                     if d.args[1..].iter().any(|a| a == "ssl") { s.ssl.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "http2") { s.http2.extend(&addrs); }
                     if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend(&addrs); }
-                    if !quic && d.args[1..].iter().any(|a| a == "reuseport") { s.reuseport.extend(&addrs); }
+                    if d.args[1..].iter().any(|a| a == "reuseport") { s.reuseport.extend(addrs.iter().map(|a| (*a, quic))); }
                     if default { s.defaults.extend(&addrs); s.defaults_at.extend(addrs.iter().map(|a| (*a, d.at.clone()))); }
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("backlog=")) {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
