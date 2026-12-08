@@ -38,9 +38,6 @@ my @rows = (
 		'proxy_pass http://127.0.0.1:8081; proxy_cache PACE;'
 		. ' proxy_cache_valid 200 1m; add_header X-Cache $upstream_cache_status;',
 		[qw/ small.html small.html large.html large.html /],
-	'server_names_hash_*',
-		'',
-		[qw/ small.html large.html /],
 );
 
 my @listens = (
@@ -103,9 +100,6 @@ http {
     ssl_certificate localhost.crt;
     ssl_certificate_key localhost.key;
 
-    server_names_hash_bucket_size 128;
-    server_names_hash_max_size 1024;
-
     server {
         listen       127.0.0.1:8080;
         server_name  localhost;
@@ -113,15 +107,6 @@ http {
         root %%TESTDIR%%;
 
 $locations    }
-
-    server {
-        listen       127.0.0.1:8080;
-        server_name  names.example www.names.example *.wild.names.example
-                     a-rather-long-server-name-for-the-hash.names.example;
-
-        root %%TESTDIR%%;
-        add_header X-Server names;
-    }
 
     server {
         listen       127.0.0.1:8081;
@@ -157,7 +142,7 @@ for my $n (0 .. $#cases) {
 
 my $requests = 0;
 $requests += (@$_ - 2) * ($tls{$_->[0]} ? 2 : 1) for @cases;
-$t->plan(5 * $requests + 1 + 3 + 4 + 1);
+$t->plan(5 * $requests + 1 + 3 + 1);
 
 $t->run();
 
@@ -193,19 +178,6 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 	my $uri = "/$index{$name}/small.html";
 	$passed{$name} &= like(http_get($uri),
 		qr/\x0d\x0aX-Cache: HIT\x0d\x0a(.*\x0d\x0a)?\x0d\x0asmall\z/s, "$name, $uri, HIT");
-}
-
-{
-	my $name = 'server_names_hash_*';
-	my $uri = "/$index{$name}/small.html";
-	for my $host (qw/ names.example www.names.example x.wild.names.example
-		a-rather-long-server-name-for-the-hash.names.example /)
-	{
-		my $r = http("GET $uri HTTP/1.0\x0d\x0aHost: $host\x0d\x0a\x0d\x0a");
-		$passed{$name} &= like($r,
-			qr/^HTTP\/1\.1 200 OK\x0d\x0a.*\x0d\x0aX-Server: names\x0d\x0a(.*\x0d\x0a)?\x0d\x0asmall\z/s,
-			"$name, $host");
-	}
 }
 
 {

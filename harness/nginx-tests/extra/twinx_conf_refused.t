@@ -360,6 +360,14 @@ my @texts = (
 	'stream variables_hash_bucket_size too large'
 		=> '{ events { } stream { variables_hash_bucket_size 65536; } }',
 	'emerg could not build variables_hash, too large variables_hash_bucket_size: 65536',
+	'types_hash_bucket_size too large' => 'types_hash_bucket_size 65536; server { }',
+	'emerg could not build types_hash, too large types_hash_bucket_size: 65536',
+	'proxy_headers_hash_bucket_size too large' => 'proxy_headers_hash_bucket_size 65536; server { }',
+	'emerg could not build proxy_headers_hash, too large proxy_headers_hash_bucket_size: 65536',
+	'map_hash_bucket_size too large' => 'map_hash_bucket_size 65536; map $uri $m { /a 1; }',
+	'emerg could not build map_hash, too large map_hash_bucket_size: 65536',
+	'variables_hash_bucket_size too large' => 'variables_hash_bucket_size 65536;',
+	'emerg could not build variables_hash, too large variables_hash_bucket_size: 65536',
 	'stream map key too long for map_hash_bucket_size'
 		=> '{ events { } stream { map $remote_addr $m { ' . ('k' x 47) . ' 1; } } }',
 	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
