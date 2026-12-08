@@ -95,15 +95,22 @@ impl Buffer {
         if !self.known.swap(true, std::sync::atomic::Ordering::Relaxed) { self.register() }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if held.0.len() + line.len() > self.size { self.out(&mut held) }
-        if line.len() > self.size { drop(self.file.write_all(line)); return }
+        if line.len() > self.size { drop(self.file.write_all(&self.pack(line))); return }
         if held.0.is_empty() { held.1 = self.flush.map(|f| Instant::now() + f) }
         held.0.extend_from_slice(line);
     }
 
     fn out(&self, held: &mut (Vec<u8>, Option<Instant>)) {
-        if !held.0.is_empty() { drop(self.file.write_all(&held.0)) }
+        if !held.0.is_empty() { drop(self.file.write_all(&self.pack(&held.0))) }
         held.0.clear();
         held.1 = None;
+    }
+
+    fn pack<'a>(&self, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        match self.gzip {
+            Some(level) => gzip(data, level).into(),
+            None => data.into(),
+        }
     }
 
     fn register(self: &Arc<Self>) {
@@ -131,6 +138,11 @@ fn each(f: impl Fn(&Buffer)) {
     all.iter().for_each(|b| f(b));
 }
 
+pub fn gzip(data: &[u8], level: u32) -> Vec<u8> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::new(level));
+    gz.write_all(data).and_then(|()| gz.finish()).unwrap_or_default()
+}
+
 pub fn flush_all() {
     each(|b| b.out(&mut b.held.lock().unwrap_or_else(|e| e.into_inner())));
 }
@@ -142,10 +154,7 @@ impl AccessLog {
         let mut line = self.format.line.log_line(r, s, self.format.escape);
         line.push(b'\n');
         let buffer = self.buffer.as_ref().and_then(|b| b.get());
-        if let Some(level) = buffer.map_or(self.gzip, |b| b.gzip) {
-            let mut gz = GzEncoder::new(Vec::new(), Compression::new(level));
-            line = gz.write_all(&line).and_then(|_| gz.finish()).unwrap_or_default();
-        }
+        if let (None, Some(level)) = (buffer, self.gzip) { line = gzip(&line, level) }
         match (&self.target, buffer) {
             (Target::File(_), Some(buffer)) => buffer.write(&line),
             (Target::File(file), None) => drop(file.write_all(&line)),
@@ -244,5 +253,35 @@ mod tests {
         cache.write(&dir.join("missing/d"), b"y\n");
         assert_eq!(cache.entries.lock().unwrap().len(), 2);
         assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"x\nx\n");
+    }
+
+    #[test]
+    fn gzip_buffer_writes_one_member_per_flush_and_counts_plain_bytes() {
+        let path = std::env::temp_dir().join(format!("twinx-log-gzip-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let buffer = Arc::new(Buffer::new(Arc::new(Log::file(open(&path).unwrap())), 64, None, Some(1)));
+        let short = [vec![b'a'; 29], b"\n".to_vec()].concat();
+        let long = [vec![b'b'; 99], b"\n".to_vec()].concat();
+        let mut plain = Vec::new();
+        for line in [&short, &short, &short, &long, &short] {
+            buffer.write(line);
+            plain.extend_from_slice(line);
+        }
+        assert!(!std::fs::read(&path).unwrap().is_empty());
+        buffer.out(&mut buffer.held.lock().unwrap());
+        buffer.out(&mut buffer.held.lock().unwrap());
+        let data = std::fs::read(&path).unwrap();
+        let (mut rest, mut members, mut out) = (&data[..], Vec::new(), Vec::new());
+        while !rest.is_empty() {
+            let mut member = Vec::new();
+            let mut d = flate2::bufread::GzDecoder::new(rest);
+            std::io::Read::read_to_end(&mut d, &mut member).unwrap();
+            rest = d.into_inner();
+            out.extend_from_slice(&member);
+            members.push(member);
+        }
+        assert_eq!(members.iter().map(Vec::as_slice).collect::<Vec<_>>(), vec![&short.repeat(2)[..], &short[..], &long[..], &short[..]]);
+        assert_eq!(out, plain);
+        std::fs::remove_file(&path).unwrap();
     }
 }
