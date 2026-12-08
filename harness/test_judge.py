@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -942,6 +943,73 @@ class Shards(unittest.TestCase):
         self.assertEqual(sorted(f for part in parts for f in part), sorted(files))
         with self.assertRaisesRegex(ValueError, "not 4"):
             run_tests.handed_shard(files, 1, 4, plan)
+
+    def test_no_seconds_anywhere_splits_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in (None, "", f"{tmp}/missing.json"):
+                self.assertEqual(run_tests.read_seconds(path), {})
+            Path(tmp, "broken.json").write_text("{")
+            self.assertEqual(run_tests.read_seconds(f"{tmp}/broken.json"), {})
+            plan = run_tests.plan_split(self.FILES, 4, run_tests.read_seconds(f"{tmp}/missing.json"))
+        self.assertEqual(plan, run_tests.plan_split(self.FILES, 4, {}))
+        self.assertEqual(sorted(plan["files"]), sorted(self.FILES))
+
+    def test_seconds_keep_only_test_files_with_real_seconds(self):
+        data = {"files": {"a.t": {"seconds": 3}, "b.t": {"seconds": 0}, "c.t": {"seconds": True},
+                          "d.t": {"seconds": float("nan")}, "../e.t": {"seconds": 1.0},
+                          "f.t": {"seconds": "1"}, "g.t": {}, "h.t": 2.0}}
+        self.assertEqual(run_tests.seconds_of(data), {"a.t": 3.0})
+        for bad in (None, [], {"files": []}, {}):
+            self.assertEqual(run_tests.seconds_of(bad), {})
+
+    def archive(self, tmp, verdict, results):
+        path = Path(tmp, "judge.zip")
+        with zipfile.ZipFile(path, "w") as packed:
+            if verdict is not None:
+                packed.writestr("verdict.json", json.dumps(verdict))
+            if results is not None:
+                packed.writestr("results.json", json.dumps(results))
+        return path
+
+    def test_judged_seconds_only_from_a_passing_verdict(self):
+        results = {"summary": {}, "files": {"a.t": {"seconds": 12.5}, "b.t": {"seconds": 0}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(run_tests.judged_seconds(self.archive(tmp, {"passed": True}, results)), {"a.t": 12.5})
+            for verdict, found in (({"passed": False}, results), ({"passed": "true"}, results),
+                                   (None, results), ({"passed": True}, None)):
+                self.assertEqual(run_tests.judged_seconds(self.archive(tmp, verdict, found)), {})
+            Path(tmp, "junk.zip").write_text("not a zip")
+            self.assertEqual(run_tests.judged_seconds(Path(tmp, "junk.zip")), {})
+            self.assertEqual(run_tests.judged_seconds(Path(tmp, "missing.zip")), {})
+
+    def test_record_keeps_older_seconds_for_files_not_measured_again(self):
+        record = run_tests.record_seconds({"a.t": 10.0, "b.t": 40.0}, {"b.t": 50.04, "c.t": 5.0})
+        self.assertEqual(record, {"files": {"a.t": {"seconds": 10.0}, "b.t": {"seconds": 50.0},
+                                            "c.t": {"seconds": 5.0}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "twinx-seconds.json")
+            path.write_text(json.dumps(record))
+            self.assertEqual(run_tests.read_seconds(path), {"a.t": 10.0, "b.t": 50.0, "c.t": 5.0})
+
+    def test_an_older_record_balances_files_it_does_not_know(self):
+        seconds = {f: 5.0 * (i + 1) for i, f in enumerate(self.FILES)}
+        actual = dict(seconds, **{"new.t": 50.0})
+        parts = run_tests.shard_files(self.FILES + ["new.t"], 4, seconds)
+        loads = [sum(actual[f] for f in part) for part in parts]
+        self.assertLessEqual(max(loads) - min(loads), 30.0)
+        unplanned = [sum(actual[f] for f in part) for part in run_tests.shard_files(self.FILES + ["new.t"], 4, {})]
+        self.assertGreater(max(unplanned) - min(unplanned), 30.0)
+
+    def test_workflows_split_and_order_by_twinx_seconds_not_nginx(self):
+        root = Path(run_tests.__file__).resolve().parent.parent / ".github" / "workflows"
+        judge_yml = (root / "judge.yml").read_text()
+        caches = (root / "judge-caches.yml").read_text()
+        split = judge_yml.split("Split the files once for every shard", 1)[1].split("shard:", 1)[0]
+        self.assertIn("twinx-seconds.json", split)
+        self.assertNotIn("reference.json", split)
+        self.assertEqual(judge_yml.count("restore-keys: twinx-seconds-"), 2)
+        self.assertIn("restore-keys: twinx-seconds-", caches)
+        self.assertIn("key: twinx-seconds-${{ github.sha }}", caches)
 
     def test_shard_needs_a_handed_split(self):
         script = str(Path(run_tests.__file__))

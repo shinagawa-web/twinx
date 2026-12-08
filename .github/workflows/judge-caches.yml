@@ -91,3 +91,65 @@ jobs:
         with:
           path: ${{ runner.temp }}/judge/out/reference.json
           key: ${{ steps.keys.outputs.reference }}
+
+  seconds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore twinx's seconds from earlier merges
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/twinx-seconds.json
+          key: twinx-seconds-${{ github.sha }}
+          restore-keys: twinx-seconds-
+
+      - name: Take twinx's seconds from the merged pull request's judge
+        id: record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          pr=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0] | "\(.number) \(.head.sha)"' || true)
+          read -r number head <<< "$pr" || true
+          if ! [[ "${number:-}" =~ ^[0-9]+$ && "${head:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "judge-caches: no pull request merged as $SHA; the older seconds stay"
+            exit 0
+          fi
+          run=$(gh api "repos/$REPO/actions/workflows/judge.yml/runs?head_sha=$head&event=pull_request_target&status=success" \
+            --jq '.workflow_runs[0].id // empty' || true)
+          [[ "$run" =~ ^[0-9]+$ ]] || { echo "judge-caches: no passing judge run of #$number; the older seconds stay"; exit 0; }
+          artifact=$(gh api "repos/$REPO/actions/runs/$run/artifacts" \
+            --jq "[.artifacts[] | select((.name | test(\"^judge-$number-[0-9]+\$\")) and (.expired | not))] | sort_by(.created_at) | last | .id // empty" || true)
+          [[ "$artifact" =~ ^[0-9]+$ ]] || { echo "judge-caches: no judge results for #$number; the older seconds stay"; exit 0; }
+          gh api "repos/$REPO/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/judge-results.zip" ||
+            { echo "judge-caches: cannot download the judge results of #$number; the older seconds stay"; exit 0; }
+          python3 -I -c '
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, sys.argv[1])
+          import run_tests
+          fresh = run_tests.judged_seconds(sys.argv[2])
+          if not fresh:
+              sys.exit(0)
+          older = run_tests.read_seconds(sys.argv[3])
+          Path(sys.argv[3]).write_text(json.dumps(run_tests.record_seconds(older, fresh), indent=2))
+          print(f"judge-caches: {len(fresh)} files measured, {len(older)} known before")
+          print("saved=true", file=open(sys.argv[4], "a"))' \
+            "$PWD/harness" "$RUNNER_TEMP/judge-results.zip" "$RUNNER_TEMP/twinx-seconds.json" "$GITHUB_OUTPUT"
+
+      - name: Save twinx's seconds
+        if: steps.record.outputs.saved == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/twinx-seconds.json
+          key: twinx-seconds-${{ github.sha }}
