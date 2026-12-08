@@ -8054,8 +8054,8 @@ pub(crate) mod tests {
         let _busy = serving_on();
         block_on(async {
             let begun = Instant::now();
-            let (mut client, task) = served_by("client_header_timeout 1s; server { listen 127.0.0.1:80 proxy_protocol; location / { return 200; } }").await;
-            for (after, piece) in [(0, &b"PROXY TCP4 "[..]), (700, &b"192.0.2.1 192.0.2.2 1 2\r\n"[..]), (100, &b"GET / HTTP/1.1\r\n"[..]), (100, &b"Host: a\r\n"[..])] {
+            let (mut client, task) = served_by("client_header_timeout 2s; server { listen 127.0.0.1:80 proxy_protocol; location / { return 200; } }").await;
+            for (after, piece) in [(0, &b"PROXY TCP4 "[..]), (1400, &b"192.0.2.1 192.0.2.2 1 2\r\n"[..]), (100, &b"GET / HTTP/1.1\r\n"[..]), (100, &b"Host: a\r\n"[..])] {
                 tokio::time::sleep(Duration::from_millis(after)).await;
                 client.write_all(piece).await.unwrap();
             }
@@ -8065,7 +8065,7 @@ pub(crate) mod tests {
             drop(client);
             within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
             assert!(closed && !String::from_utf8_lossy(&answer).contains(" 200 "), "{}", String::from_utf8_lossy(&answer));
-            assert!(took >= Duration::from_millis(900) && took < Duration::from_millis(1500), "{took:?}");
+            assert!(took >= Duration::from_millis(1800) && took < Duration::from_millis(3000), "{took:?}");
         });
     }
 
