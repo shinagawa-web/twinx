@@ -86,7 +86,7 @@ jobs:
             echo "ci-caches: no pull request merged as $SHA; the older seconds stay"
             exit 0
           fi
-          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request_target&status=success" \
+          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success" \
             --jq '.workflow_runs[0].id // empty' || true)
           [[ "$run" =~ ^[0-9]+$ ]] || { echo "ci-caches: no passing ci run of #$number; the older seconds stay"; exit 0; }
           artifact=$(gh api "repos/$REPO/actions/runs/$run/artifacts" \

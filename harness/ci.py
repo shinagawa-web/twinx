@@ -204,7 +204,7 @@ def main():
     parser.add_argument("--build", required=True, choices=["success", "failure", "skipped"])
     parser.add_argument("--test", required=True, choices=["success", "failure", "skipped"])
     parser.add_argument("--ci-tests", default="skipped", choices=["success", "failure", "skipped"],
-                        help="the pull request's harness/test_judge.py, run in a container by ci.sh unit")
+                        help="the pull request's harness/test_ci.py, run in a container by ci.sh unit")
     parser.add_argument("--build-errors",
                         help="the compiler's error lines ci.sh saved when the build failed")
     parser.add_argument("--harness", default=str(Path(__file__).resolve().parent),
@@ -228,7 +228,7 @@ def main():
     if args.test == "failure":
         problems.append("cargo test failed")
     if args.ci_tests == "failure":
-        problems.append("harness/test_judge.py failed")
+        problems.append("harness/test_ci.py failed")
     extra_tests = pr_extra_tests(args.pr_extra_tests)
     if args.docs_only:
         verdict = {"branch": args.branch, "base": args.base, "head": args.head,

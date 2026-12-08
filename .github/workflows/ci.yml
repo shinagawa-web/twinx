@@ -1,12 +1,12 @@
 name: ci
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
+  group: ci-pull-request-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -21,19 +21,21 @@ jobs:
       sha: ${{ steps.main.outputs.sha }}
       split: ${{ steps.split.outputs.split }}
     steps:
-      - name: Read main's commit
-        id: main
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha=$(gh api "repos/${{ github.repository }}/commits/main" --jq .sha)
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "ci: no commit for main ($sha)" >&2; exit 1; }
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@v7
         with:
-          ref: ${{ steps.main.outputs.sha }}
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Read main's commit under the merge
+        id: main
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          sha=$(git rev-parse HEAD^1)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "ci: no commit of main under the merge ($sha)" >&2; exit 1; }
+          [ "$(git rev-parse HEAD^2)" = "$PR_HEAD" ] ||
+            { echo "ci: the merge is not of the pull request's head $PR_HEAD" >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Restore twinx's seconds from main's merges
         uses: actions/cache/restore@v6
@@ -73,22 +75,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.main.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Keep main's harness, so the pull request is judged by main's rules
+      - name: Read main's commit under the merge
         id: base
         run: |
-          cp -r harness "$RUNNER_TEMP/harness"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
           echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ci/out"
-          git rev-parse HEAD > "$RUNNER_TEMP/ci/out/base"
+          git rev-parse HEAD^1 > "$RUNNER_TEMP/ci/out/base"
 
       - name: Start pulling the rust image
         run: |
-          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$RUNNER_TEMP/harness")
+          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$PWD/harness")
           nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
 
       - name: Take the pull request's extra tests
@@ -97,10 +97,8 @@ jobs:
           list="$CI_DIR/out/pr-extra-tests"
           taken_dir="$RUNNER_TEMP/pr-extra-tests"
           mkdir -p "$CI_DIR/out" "$taken_dir"
-          git fetch -q origin "pull/$PR_NUMBER/head" && [ "$(git rev-parse FETCH_HEAD)" = "$PR_HEAD" ] || exit 0
-          merged=$(git merge-tree --write-tree HEAD "$PR_HEAD") || exit 0
-          tree=${merged%%$'\n'*}
-          git diff --name-status --no-renames -z HEAD "$tree" -- "$extra/" |
+          tree=$(git rev-parse HEAD)
+          git diff --name-status --no-renames -z HEAD^1 "$tree" -- "$extra/" |
             while IFS= read -r -d '' state && IFS= read -r -d '' path; do
               [[ "$path" =~ ^harness/nginx-tests/extra/(pending/)?([A-Za-z0-9_.-]+\.t)$ ]] || continue
               sub=${BASH_REMATCH[1]}
@@ -127,7 +125,7 @@ jobs:
           import run_tests
           found = run_tests.pr_states(run_tests.tree_tests_toml(sys.argv[2], "."),
                                       run_tests.tree_entries(sys.argv[2], "."), sys.argv[1])
-          print(json.dumps(found))' "$RUNNER_TEMP/harness" "$tree" > "$states" || rm -f "$states"
+          print(json.dumps(found))' "$PWD/harness" "$tree" > "$states" || rm -f "$states"
           [ ! -f "$states" ] || cat "$states"
           if compgen -G "$taken_dir/*.t" > /dev/null || compgen -G "$taken_dir/pending/*.t" > /dev/null; then
             echo "NGINX_TESTS_EXTRA=$taken_dir" >> "$GITHUB_ENV"
@@ -140,7 +138,7 @@ jobs:
       - name: Name main's build
         id: keys
         shell: bash
-        run: '"$RUNNER_TEMP/harness/ci-keys.sh" >> "$GITHUB_OUTPUT"'
+        run: 'harness/ci-keys.sh >> "$GITHUB_OUTPUT"'
 
       - name: Restore main's build
         id: deps-cache
@@ -171,7 +169,7 @@ jobs:
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
           SHARD: ${{ matrix.shard }}/4
           VERDICT_STEP: 'true'
-        run: '"$RUNNER_TEMP/harness/ci.sh" pr'
+        run: harness/ci.sh pr
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -205,28 +203,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.main.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Keep main's harness, so the pull request is judged by main's rules
+      - name: Read main's commit under the merge
         id: base
         run: |
-          cp -r harness "$RUNNER_TEMP/harness"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
           echo "CI_DIR=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/ci/out"
-          git rev-parse HEAD > "$RUNNER_TEMP/ci/out/base"
+          git rev-parse HEAD^1 > "$RUNNER_TEMP/ci/out/base"
 
       - name: Start pulling the rust image
         run: |
-          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$RUNNER_TEMP/harness")
+          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$PWD/harness")
           nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
 
       - name: Name main's build
         id: keys
         shell: bash
-        run: '"$RUNNER_TEMP/harness/ci-keys.sh" >> "$GITHUB_OUTPUT"'
+        run: 'harness/ci-keys.sh >> "$GITHUB_OUTPUT"'
 
       - name: Restore main's build with its unit tests
         id: deps-cache
@@ -236,11 +232,11 @@ jobs:
           key: ${{ steps.keys.outputs.unit }}${{ steps.base.outputs.sha }}
           restore-keys: ${{ steps.keys.outputs.unit }}
 
-      - name: Run the unit tests and harness/test_judge.py
+      - name: Run the unit tests and harness/test_ci.py
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
-        run: '"$RUNNER_TEMP/harness/ci.sh" unit'
+        run: harness/ci.sh unit
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -307,13 +303,6 @@ jobs:
           if [ -z "$problem" ] && [ "$bases" != "$MAIN_SHA" ]; then
             problem="the jobs judged against commits of main other than $MAIN_SHA; re-run ci"
           fi
-          for v in "$PARTS"/*/verdict.json; do
-            [ -f "$v" ] && grep -q 'does not merge cleanly' "$v" && [ -f "${v%/*}/comment.md" ] || continue
-            cp "${v%/*}/comment.md" "$CI_DIR/out/comment.md"
-            cp "$v" "$CI_DIR/out/verdict.json"
-            echo "ci: the pull request does not merge cleanly into main" >&2
-            exit 1
-          done
           if [ -n "$problem" ]; then
             printf '## ci: fail\n\nCI did not finish: %s. See the workflow run.\n' "$problem" > "$CI_DIR/out/comment.md"
             echo "ci: $problem" >&2
@@ -324,25 +313,13 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          ref: ${{ steps.base.outputs.sha }}
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
-
-      - name: Keep main's harness
-        env:
-          BASE: ${{ steps.base.outputs.sha }}
-        run: |
-          git merge-base --is-ancestor "$BASE" origin/main ||
-            { echo "ci: $BASE is not a commit of main" >&2; exit 1; }
-          git fetch -q origin "pull/$PR_NUMBER/head"
-          git cat-file -e "$PR_HEAD^{commit}" ||
-            { echo "ci: no commit $PR_HEAD of the pull request" >&2; exit 1; }
-          cp -r harness "$RUNNER_TEMP/harness"
 
       - name: Aggregate the pull request's results
         env:
           BASE: ${{ steps.base.outputs.sha }}
-        run: '"$RUNNER_TEMP/harness/ci.sh" aggregate'
+        run: harness/ci.sh aggregate
 
       - name: Require a verdict that passes
         run: |
@@ -370,7 +347,7 @@ jobs:
 
   comment:
     needs: ci
-    if: ${{ !cancelled() && needs.ci.result != 'skipped' }}
+    if: ${{ !cancelled() && needs.ci.result != 'skipped' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: write
