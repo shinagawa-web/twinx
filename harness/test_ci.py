@@ -136,8 +136,8 @@ class Verdict(unittest.TestCase):
             verdict, comment = self.run_ci(results({"1 - get": "ok", "2 - head": "ok"}),
                                           extra=["--ci-tests", "failure", *extra])
             self.assertFalse(verdict["passed"])
-            self.assertEqual(verdict["problems"], ["harness/test_judge.py failed"])
-            self.assertIn("- `harness/test_judge.py failed`", comment)
+            self.assertEqual(verdict["problems"], ["harness/test_ci.py failed"])
+            self.assertIn("- `harness/test_ci.py failed`", comment)
         for state in ("success", "skipped"):
             verdict, _ = self.run_ci(results({"1 - get": "ok", "2 - head": "ok"}), extra=["--ci-tests", state])
             self.assertTrue(verdict["passed"])
@@ -1116,40 +1116,29 @@ class BuildCopyTest(unittest.TestCase):
                              env={**os.environ, "CALLS": str(calls), "CI_TESTS_IMAGE": "image"})
         return run.returncode, run.stderr, calls.read_text().split() if calls.exists() else []
 
-    def test_a_missing_test_judge_fails_without_docker(self):
+    def test_a_missing_test_ci_fails_without_docker(self):
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp) / "pr"
             (tree / "harness").mkdir(parents=True)
+            (tree / "harness/test_judge.py").write_text("")
             status, err, calls = self.run_ci_tests(tree)
             self.assertEqual((status, calls), (1, []))
-            self.assertIn("neither harness/test_ci.py nor harness/test_judge.py", err)
-            (tree / "harness/test_judge.py").write_text("")
+            self.assertIn("has no harness/test_ci.py", err)
+            (tree / "harness/test_ci.py").write_text("")
             status, _, calls = self.run_ci_tests(tree)
-            self.assertEqual((status, calls), (0, ["pull", "run", "harness/test_judge.py"]))
+            self.assertEqual((status, calls), (0, ["pull", "run", "harness/test_ci.py"]))
 
-    def test_test_ci_is_run_before_test_judge(self):
-        for names, ran in ((["test_ci.py"], "harness/test_ci.py"),
-                           (["test_ci.py", "test_judge.py"], "harness/test_ci.py"),
-                           (["test_judge.py"], "harness/test_judge.py")):
-            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
-                tree = Path(tmp) / "pr"
-                (tree / "harness").mkdir(parents=True)
-                for name in names:
-                    (tree / "harness" / name).write_text("")
-                status, _, calls = self.run_ci_tests(tree)
-                self.assertEqual((status, calls), (0, ["pull", "run", ran]))
-
-    def unit_status(self, docs_only, test_judge):
+    def unit_status(self, docs_only, test_ci):
         with tempfile.TemporaryDirectory() as tmp:
             ci_dir = Path(tmp)
             (ci_dir / "out").mkdir()
             (ci_dir / "pr/harness").mkdir(parents=True)
-            if test_judge:
-                (ci_dir / "pr/harness/test_judge.py").write_text("")
+            if test_ci:
+                (ci_dir / "pr/harness/test_ci.py").write_text("")
             script = "\n".join([
                 "set -euo pipefail", 'OUT="$CI_DIR/out"',
                 self.function("unit"), self.function("ci_tests"),
-                "merge_pr() { :; }", "copy_tree() { :; }", "fetch() { :; }", "unit_tests() { :; }",
+                "copy_tree() { :; }", "fetch() { :; }", "unit_tests() { :; }",
                 "docker() { :; }", f"same_as_main() {{ {'true' if docs_only else 'false'}; }}", "unit"])
             subprocess.run(["bash", "-c", script], check=True, capture_output=True,
                            env={**os.environ, "CI_DIR": str(ci_dir), "IMAGE": "i", "CI_TESTS_IMAGE": "j"})
@@ -1165,12 +1154,12 @@ class BuildCopyTest(unittest.TestCase):
             ci_dir = Path(tmp)
             (ci_dir / "out").mkdir()
             (ci_dir / "pr/harness").mkdir(parents=True)
-            (ci_dir / "pr/harness/test_judge.py").write_text("")
+            (ci_dir / "pr/harness/test_ci.py").write_text("")
             (ci_dir / "pr/Cargo.toml").write_text("")
             script = "\n".join([
                 "set -euo pipefail", 'OUT="$CI_DIR/out"',
                 self.function("unit"), self.function("ci_tests"),
-                "merge_pr() { :; }", "copy_tree() { :; }", "fetch() { :; }", "same_as_main() { false; }",
+                "copy_tree() { :; }", "fetch() { :; }", "same_as_main() { false; }",
                 'unit_tests() { touch "$CI_DIR/unit-started"; false; }',
                 'docker() { [ "$1" != run ] && return 0; for _ in $(seq 50); do '
                 '[ -f "$CI_DIR/unit-started" ] && { echo ci-tests-ran; return 0; }; sleep 0.1; done; return 1; }',
@@ -1281,7 +1270,7 @@ class TestStates(unittest.TestCase):
         self.assertEqual(set(files), {n for n, s in self.states.items() if s in ("judged", "pending")})
         self.assertNotIn("proxy_h2_keepalive.t", files)
 
-    def test_judge_keys_name_no_nginx_reference(self):
+    def test_ci_keys_name_no_nginx_reference(self):
         out = subprocess.run(["bash", str(run_tests.HARNESS / "ci-keys.sh")], cwd=run_tests.REPO,
                              capture_output=True, text=True, check=True).stdout
         self.assertEqual(sorted(line.split("=", 1)[0] for line in out.splitlines()), ["build", "unit"])

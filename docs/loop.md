@@ -18,7 +18,7 @@ A file fails when a subtest that passes on nginx does not pass on twinx; the las
 
 ## Pull requests
 
-Every change reaches main through a pull request that the `ci` check passes; main's ruleset refuses a direct push.
+Every change reaches main through a pull request that the `ci` check passes; main's ruleset (`main requires ci`) refuses a direct push. The check runs on `pull_request` with the workflow and harness of GitHub's merge commit of the pull request and main, so a pull request that changes CI is judged by its own change; branches must be pushed to this repository, as a pull request from a fork fails.
 
 - Name the branch as you like; its name does not change how CI runs it.
 - Open the pull request against main with squash auto-merge turned on, so it merges as soon as CI passes.

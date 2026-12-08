@@ -46,12 +46,9 @@ cargo_in() {
 
 ci_tests() {
   local tree=$1
-  local tests
-  for tests in harness/test_ci.py harness/test_judge.py ""; do
-    [ -z "$tests" ] || [ ! -f "$tree/$tests" ] || break
-  done
-  if [ -z "$tests" ]; then
-    echo "ci: the pull request has neither harness/test_ci.py nor harness/test_judge.py" >&2
+  local tests=harness/test_ci.py
+  if [ ! -f "$tree/$tests" ]; then
+    echo "ci: the pull request has no $tests" >&2
     return 1
   fi
   docker pull -q "$CI_TESTS_IMAGE" >/dev/null || return 1
@@ -126,12 +123,6 @@ manifests() {
   done)
 }
 
-fail_merge() {
-  printf '## ci: fail\n\nThe pull request does not merge cleanly into main. Update the branch.\n' > "$OUT/comment.md"
-  echo '{"passed": false, "problems": ["does not merge cleanly into main"]}' > "$OUT/verdict.json"
-  exit 1
-}
-
 same_as_main() {
   local status=0
   python3 "$HARNESS/same_as_main.py" --base "$BASE" || status=$?
@@ -151,20 +142,6 @@ deps() {
   mv "$CI_DIR/cargo/registry" "$DEPS_OUT/cargo/"
   git rev-parse HEAD > "$DEPS_OUT/built-from"
   manifests . > "$DEPS_OUT/manifests"
-}
-
-merge_pr() {
-  git config user.name "twinx-ci"
-  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-  if [ -n "${PR_REF:-}" ]; then
-    git rev-parse -q --verify "$PR_REF" >/dev/null || fail_merge
-    head=$(git rev-parse "$PR_REF")
-  else
-    git fetch -q origin "pull/$PR_NUMBER/head" || fail_merge
-    head=$(git rev-parse FETCH_HEAD)
-  fi
-  [ "$head" = "$PR_HEAD" ] || fail_merge
-  git merge -q --no-ff --no-commit "$head" || fail_merge
 }
 
 copy_tree() {
@@ -205,7 +182,6 @@ for name in sys.stdin.buffer.read().split(b"\0"):
 }
 
 pr() {
-  merge_pr
   local shard_args=() first_shard=yes
   if [ -n "${SHARD:-}" ]; then
     shard_args=(--shard "$SHARD" --split "$OUT/split.json" --durations "$OUT/durations.json")
@@ -256,7 +232,6 @@ pr() {
 }
 
 unit() {
-  merge_pr
   if same_as_main; then
     printf 'test=skipped\nci_tests=skipped\n' > "$OUT/unit-status"
     return
