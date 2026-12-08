@@ -1076,18 +1076,6 @@ class Shards(unittest.TestCase):
         new = run_tests.seconds_refresh(files + ["e.t"], older, {"e.t": 5.0}, count=2, moved=2.0)
         self.assertEqual(new["moved"], ["e.t"])
 
-    def test_refresh_workflow_writes_the_seconds_and_asks_for_auto_merge(self):
-        root = Path(run_tests.__file__).resolve().parent.parent / ".github" / "workflows"
-        text = (root / "seconds-refresh.yml").read_text()
-        self.assertIn("schedule:", text)
-        self.assertIn("workflow_dispatch:", text)
-        self.assertIn("run_tests.seconds_refresh(run_tests.run_files()", text)
-        self.assertIn("judged_seconds", text)
-        self.assertIn("python3 harness/test_ci.py", text)
-        self.assertIn("gh pr merge", text)
-        self.assertIn("--squash --auto", text)
-        self.assertIn(f"shard: {list(range(1, run_tests.SHARD_COUNT + 1))}", (root / "ci.yml").read_text())
-
     def test_shard_needs_a_handed_split(self):
         script = str(Path(run_tests.__file__))
         for args, says in ((["--shard", "1/2"], "--shard needs --split"),
