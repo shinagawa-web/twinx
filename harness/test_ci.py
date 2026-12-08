@@ -991,10 +991,14 @@ class Shards(unittest.TestCase):
         root = Path(run_tests.__file__).resolve().parent.parent / ".github" / "workflows"
         judge_yml = (root / "ci.yml").read_text()
         caches = (root / "ci-caches.yml").read_text()
-        split = judge_yml.split("Split the files once for every shard", 1)[1].split("shard:", 1)[0]
+        split = judge_yml.split("Split the files from main's seconds", 1)[1].split("- name:", 1)[0]
         self.assertIn("twinx-seconds.json", split)
+        self.assertIn("plan_split", split)
         self.assertNotIn("reference.json", split)
-        self.assertEqual(judge_yml.count("restore-keys: twinx-seconds-"), 2)
+        self.assertEqual(judge_yml.count("restore-keys: twinx-seconds-"), 1)
+        self.assertNotIn("needs: main", judge_yml)
+        self.assertNotIn("needs.main", judge_yml)
+        self.assertIn('git rev-parse HEAD^2)" = "$PR_HEAD"', judge_yml.split("\n  ci:\n", 1)[1])
         self.assertIn("restore-keys: twinx-seconds-", caches)
         self.assertIn("key: twinx-seconds-${{ github.sha }}", caches)
 
@@ -1013,9 +1017,9 @@ class Shards(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_tests.parse_shard(bad)
 
-    def part(self, shard, files, split=("a.t", "b.t")):
+    def part(self, shard, files, split=("a.t", "b.t"), plan="p"):
         return {"summary": {"target": "twinx", "image": "i", "shard": shard,
-                            "seconds": 10, "finished_at": "t", "split": list(split)},
+                            "seconds": 10, "finished_at": "t", "split": list(split), "plan": plan},
                 "files": {f: {"file": f, "tests": {"1 - x": "ok"}} for f in files}}
 
     def test_merge_puts_parts_together(self):
@@ -1048,6 +1052,19 @@ class Shards(unittest.TestCase):
         del part["summary"]["split"]
         with self.assertRaisesRegex(ValueError, "which files"):
             run_tests.merge_shards([part])
+
+    def test_merge_fails_when_the_shards_ran_different_splits(self):
+        for parts in ([self.part("1/2", ["a.t"]), self.part("2/2", ["b.t"], plan="q")],
+                      [self.part("1/2", ["a.t"], plan=None), self.part("2/2", ["b.t"], plan=None)]):
+            with self.assertRaisesRegex(ValueError, "different splits"):
+                run_tests.merge_shards(parts)
+
+    def test_split_digest_follows_the_plan_not_its_key_order(self):
+        plan = run_tests.plan_split(self.FILES, 4, {f: float(i + 1) for i, f in enumerate(self.FILES)})
+        shuffled = {"files": dict(reversed(list(plan["files"].items()))), "count": 4}
+        self.assertEqual(run_tests.split_digest(plan), run_tests.split_digest(shuffled))
+        moved = dict(plan, files=dict(plan["files"], **{self.FILES[0]: plan["files"][self.FILES[0]] % 4 + 1}))
+        self.assertNotEqual(run_tests.split_digest(plan), run_tests.split_digest(moved))
 
 
 class BuildCopyTest(unittest.TestCase):
