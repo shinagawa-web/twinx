@@ -914,6 +914,7 @@ pub(crate) struct Response {
     unbuffered: bool,
     http09: bool,
     status_line: Option<Box<Box<[u8]>>>,
+    pool_missing: Option<String>,
 }
 
 impl Response {
@@ -929,7 +930,7 @@ impl Response {
 const PIECE: u64 = 32768;
 
 #[derive(Debug)]
-struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize, pool_missing: Option<String> }
+struct FileBody { file: std::fs::File, path: PathBuf, start: u64, len: u64, coder: Option<Box<Coder>>, directio: usize }
 
 impl FileBody {
     fn read(&self, at: u64, buf: &mut [u8], asked: (&Request, &Level)) -> bool {
@@ -2588,10 +2589,6 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     let r = last.as_deref().unwrap_or(base);
     if level.msie_refresh && resp.generated && [301, 302].contains(&resp.status) && header(r, "user-agent").is_some_and(crate::browser::msie) { refresh(&mut resp); }
     not_modified(r, level, &mut resp);
-    if let Some(name) = resp.file.as_mut().and_then(|f| f.pool_missing.take()) {
-        error_log(level, r, &format!("thread pool \"{name}\" not found"));
-        *resp = special(444);
-    }
     let absolute = level.absolute_redirect && !resp.relative;
     if let Some(h) = resp.headers.iter_mut().find(|h| h.0.eq_ignore_ascii_case("location") && h.1.starts_with('/')).filter(|_| absolute) {
         let host = if level.server_name_in_redirect { r.server_name.to_string() } else { r.host.clone().unwrap_or_else(|| local.ip().to_string()) };
@@ -2681,6 +2678,10 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     let ranged = resp.status;
     range(r, level, &mut resp);
+    if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
+        error_log(level, r, &format!("thread pool \"{name}\" not found"));
+        *resp = special(444);
+    }
     if ranged != 416 && resp.status == 416 {
         for (name, value, ..) in level.add_header.iter().filter(|h| h.2) {
             let value = value.render(r, &at_head(&resp));
@@ -3689,7 +3690,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let mut headers = vec![("Last-Modified".to_string(), expires::http_date(mtime as i64))];
     if level.etag { headers.push(("ETag".to_string(), format!("\"{mtime:x}-{len:x}\""))) }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
-    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0, pool_missing: None }));
+    let file = whole.then(|| Box::new(FileBody { file, path, start: 0, len, coder: None, directio: 0 }));
     Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, single_range: start.is_some(), ..Response::default() })
 }
 
@@ -3720,7 +3721,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let start = if args(r).is_empty() { None } else { Template::parse("$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
     let start = start.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..size).contains(s));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None, directio: 0, pool_missing: None })), size);
+    let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None, directio: 0 })), size);
     if let Some(start) = start {
         let rest = file.take().map(|f| f.file)?;
         body = FLV_HEADER.to_vec();
@@ -3894,8 +3895,8 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         None => 0,
     };
     let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
-    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio, pool_missing }));
-    Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
+    let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
+    Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, pool_missing, ..Response::default() }
 }
 
 fn directio_set(file: &std::fs::File, on: bool) -> std::io::Result<()> {

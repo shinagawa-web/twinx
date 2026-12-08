@@ -13,7 +13,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(9);
+my $t = Test::Nginx->new()->has(qw/http/)->plan(10);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -54,6 +54,13 @@ like(http(<<EOR), qr/^HTTP\/1\.1 304 /, 'pool missing, not modified, 304');
 GET /var/index.html?pool=nosuch HTTP/1.0
 Host: localhost
 If-Modified-Since: $modified
+
+EOR
+
+like(http(<<EOR), qr/^HTTP\/1\.1 416 /, 'pool missing, range not satisfiable, 416');
+GET /var/index.html?pool=nosuch HTTP/1.0
+Host: localhost
+Range: bytes=1000-
 
 EOR
 
