@@ -987,15 +987,32 @@ class Shards(unittest.TestCase):
         unplanned = [sum(actual[f] for f in part) for part in run_tests.shard_files(self.FILES + ["new.t"], 4, {})]
         self.assertGreater(max(unplanned) - min(unplanned), 30.0)
 
+    def test_planned_seconds_give_untimed_files_a_fixed_estimate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "seconds.json"
+            path.write_text(json.dumps(run_tests.record_seconds({}, {"a.t": 30.0, "gone.t": 9.0})))
+            planned = run_tests.planned_seconds(["a.t", "new.t"], path)
+            self.assertEqual(planned, {"a.t": 30.0, "new.t": run_tests.DEFAULT_SECONDS})
+            self.assertEqual(run_tests.planned_seconds(["a.t"], Path(tmp) / "missing.json"),
+                             {"a.t": run_tests.DEFAULT_SECONDS})
+
+    def test_the_tree_plans_every_file_it_runs(self):
+        files = run_tests.run_files()
+        timed = run_tests.read_seconds(run_tests.SECONDS_FILE)
+        self.assertTrue(timed)
+        plan = run_tests.plan_split(files, 4, run_tests.planned_seconds(files))
+        self.assertEqual(sorted(plan["files"]), sorted(files))
+        self.assertEqual(plan, run_tests.plan_split(list(files), 4, run_tests.planned_seconds(list(files))))
+
     def test_workflows_split_and_order_by_twinx_seconds_not_nginx(self):
         root = Path(run_tests.__file__).resolve().parent.parent / ".github" / "workflows"
         judge_yml = (root / "ci.yml").read_text()
         caches = (root / "ci-caches.yml").read_text()
-        split = judge_yml.split("Split the files from main's seconds", 1)[1].split("- name:", 1)[0]
-        self.assertIn("twinx-seconds.json", split)
-        self.assertIn("plan_split", split)
+        split = judge_yml.split("Split the files by the seconds in the merge's tree", 1)[1].split("- name:", 1)[0]
+        self.assertIn("harness/seconds.json", split)
+        self.assertIn("planned_seconds", split)
         self.assertNotIn("reference.json", split)
-        self.assertEqual(judge_yml.count("restore-keys: twinx-seconds-"), 1)
+        self.assertNotIn("twinx-seconds", judge_yml)
         self.assertNotIn("needs: main", judge_yml)
         self.assertNotIn("needs.main", judge_yml)
         self.assertIn('git rev-parse HEAD^2)" = "$PR_HEAD"', judge_yml.split("\n  ci:\n", 1)[1])
@@ -1017,9 +1034,9 @@ class Shards(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_tests.parse_shard(bad)
 
-    def part(self, shard, files, split=("a.t", "b.t"), plan="p"):
+    def part(self, shard, files, split=("a.t", "b.t")):
         return {"summary": {"target": "twinx", "image": "i", "shard": shard,
-                            "seconds": 10, "finished_at": "t", "split": list(split), "plan": plan},
+                            "seconds": 10, "finished_at": "t", "split": list(split)},
                 "files": {f: {"file": f, "tests": {"1 - x": "ok"}} for f in files}}
 
     def test_merge_puts_parts_together(self):
@@ -1052,19 +1069,6 @@ class Shards(unittest.TestCase):
         del part["summary"]["split"]
         with self.assertRaisesRegex(ValueError, "which files"):
             run_tests.merge_shards([part])
-
-    def test_merge_fails_when_the_shards_ran_different_splits(self):
-        for parts in ([self.part("1/2", ["a.t"]), self.part("2/2", ["b.t"], plan="q")],
-                      [self.part("1/2", ["a.t"], plan=None), self.part("2/2", ["b.t"], plan=None)]):
-            with self.assertRaisesRegex(ValueError, "different splits"):
-                run_tests.merge_shards(parts)
-
-    def test_split_digest_follows_the_plan_not_its_key_order(self):
-        plan = run_tests.plan_split(self.FILES, 4, {f: float(i + 1) for i, f in enumerate(self.FILES)})
-        shuffled = {"files": dict(reversed(list(plan["files"].items()))), "count": 4}
-        self.assertEqual(run_tests.split_digest(plan), run_tests.split_digest(shuffled))
-        moved = dict(plan, files=dict(plan["files"], **{self.FILES[0]: plan["files"][self.FILES[0]] % 4 + 1}))
-        self.assertNotEqual(run_tests.split_digest(plan), run_tests.split_digest(moved))
 
 
 class BuildCopyTest(unittest.TestCase):

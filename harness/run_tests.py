@@ -29,6 +29,8 @@ REGISTRY = "ghcr.io/shinagawa-web"
 NGINX_BINARY = "/usr/sbin/nginx"
 TWINX_BINARY = "/usr/local/bin/twinx"
 CHECK_WRAPPER = HARNESS / "check-configs.sh"
+SECONDS_FILE = HARNESS / "seconds.json"
+DEFAULT_SECONDS = 5.0
 CHECK_BINARY = "/usr/local/bin/twinx-check-configs"
 TIMEOUT = 300
 
@@ -477,13 +479,14 @@ def shard_files(files, count, seconds):
     return [sorted(part, key=position.get) for part in parts]
 
 
+def planned_seconds(files, path=SECONDS_FILE):
+    known = read_seconds(path)
+    return {name: known.get(name, DEFAULT_SECONDS) for name in files}
+
+
 def plan_split(files, count, seconds):
     parts = shard_files(files, count, seconds)
     return {"count": count, "files": {name: i + 1 for i, part in enumerate(parts) for name in part}}
-
-
-def split_digest(plan):
-    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
 
 
 def read_split(path):
@@ -528,9 +531,6 @@ def merge_shards(parts):
     split = shards[1]["part"]["summary"].get("split")
     if not isinstance(split, list):
         raise ValueError("a shard does not say which files were split")
-    plans = {s["part"]["summary"].get("plan") for s in shards.values()}
-    if len(plans) != 1 or not isinstance(next(iter(plans)), str):
-        raise ValueError("the shards ran different splits of the files, or did not say which; re-run ci")
     if set(files) != set(split):
         missing, extra = sorted(set(split) - set(files)), sorted(set(files) - set(split))
         raise ValueError(f"the shards do not cover the files split: missing {missing}, not split {extra}")
@@ -714,7 +714,6 @@ def main():
     if shard:
         summary["shard"] = f"{shard[0]}/{shard[1]}"
         summary["split"] = split
-        summary["plan"] = split_digest(plan)
     out = {"summary": summary, "files": {r["file"]: r for r in results}}
     if args.over:
         out = merge_results(json.loads(Path(args.over).read_text()), out, [p.name for p in extra_files()])

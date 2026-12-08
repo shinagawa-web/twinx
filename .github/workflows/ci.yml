@@ -102,22 +102,16 @@ jobs:
           key: ${{ steps.keys.outputs.build }}${{ steps.base.outputs.sha }}
           restore-keys: ${{ steps.keys.outputs.build }}
 
-      - name: Restore twinx's seconds from main's merges
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/twinx-seconds.json
-          key: twinx-seconds-${{ steps.base.outputs.sha }}
-          restore-keys: twinx-seconds-
-
-      - name: Split the files from main's seconds, the same in every shard
+      - name: Split the files by the seconds in the merge's tree
         run: |
-          [ ! -f "$RUNNER_TEMP/twinx-seconds.json" ] || cp "$RUNNER_TEMP/twinx-seconds.json" "$CI_DIR/out/durations.json"
+          cp harness/seconds.json "$CI_DIR/out/durations.json"
           python3 -I -c '
           import json, sys
           sys.path.insert(0, sys.argv[1])
           import run_tests
-          print(json.dumps(run_tests.plan_split(run_tests.run_files(), 4, run_tests.read_seconds(sys.argv[2]))))' \
-            "$PWD/harness" "$RUNNER_TEMP/twinx-seconds.json" > "$CI_DIR/out/split.json"
+          files = run_tests.run_files()
+          print(json.dumps(run_tests.plan_split(files, 4, run_tests.planned_seconds(files))))' \
+            "$PWD/harness" > "$CI_DIR/out/split.json"
 
       - name: Measure the pull request
         id: measure
