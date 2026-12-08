@@ -85,7 +85,7 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?;
     if let Some(spec) = key.to_str().filter(|k| k.starts_with("store:pkcs11:")) {
         let password = passwords.as_deref().map(|p| p.lines().next().unwrap_or_default());
-        let (signing, asked) = crate::pkcs11::store_key(spec, &crate::openssl_conf::load(), password)?;
+        let (signing, asked) = crate::pkcs11::store_key(spec, crate::openssl_conf::load(), password)?;
         return Ok((Key::Signing(Arc::new(signing)), asked));
     }
     let passwords = passwords.unwrap_or_default();

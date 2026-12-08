@@ -795,7 +795,7 @@ fn engine_try(ctx: &Pkcs11, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &E
 pub fn engine_key(key: &str) -> Result<Arc<dyn rustls::sign::SigningKey>, &'static str> {
     let (_, id) = engine_split(key)?;
     let e = parse_engine_id(id).ok_or(ENGINE_LOAD)?;
-    let conf = crate::openssl_conf::load().engine.unwrap_or_default();
+    let conf = crate::openssl_conf::load().engine.clone().unwrap_or_default();
     let module = conf.module(std::env::var("PKCS11_MODULE_PATH").ok());
     let pin = e.pin.as_ref().filter(|p| p.first().is_some_and(|c| *c != 0)).map(|p| String::from_utf8_lossy(p).into_owned()).or(conf.pin.clone());
     let ctx = open_module(Path::new(&module)).map_err(|_| ENGINE_LOAD)?;

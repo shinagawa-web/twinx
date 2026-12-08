@@ -23,7 +23,7 @@ pub struct OpensslConf {
     pub provider: Option<Provider>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Engine {
     pub module_path: Option<String>,
     pub pin: Option<String>,
@@ -59,8 +59,9 @@ pub fn conf_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(DEBIAN_CONF))
 }
 
-pub fn load() -> OpensslConf {
-    load_from(&conf_path())
+pub fn load() -> &'static OpensslConf {
+    static LOADED: std::sync::OnceLock<OpensslConf> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| load_from(&conf_path()))
 }
 
 pub fn load_from(path: &Path) -> OpensslConf {

@@ -544,6 +544,7 @@ fn set_affinity(config: &conf::Config, cpus: &[usize]) {
 }
 
 fn set_environment(config: &conf::Config) {
+    crate::openssl_conf::load();
     let started = std::env::var_os("TZ");
     let mut env = config.environment(std::env::vars_os());
     env.retain(|(k, _)| k != "TZ");
