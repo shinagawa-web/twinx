@@ -909,6 +909,7 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     if sessions.tickets && !sessions.early_data { config.ticketer = Arc::new(Timed(keys, sessions.timeout, context)); }
     if sessions.early_data { config.max_early_data_size = 16384; }
     config.enable_secret_extraction = options.ktls;
+    if options.ktls { config.key_log = Arc::new(crate::ktls::TrafficLog); }
     Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls })
 }
 
@@ -1177,7 +1178,8 @@ fn kernel(stream: tokio_rustls::server::TlsStream<TcpStream>, on: bool, most: Op
     let _ = std::io::Read::read_to_end(&mut conn.reader(), &mut early);
     let secrets = conn.dangerous_extract_secrets().ok()?;
     crate::ktls::start(tcp.as_raw_fd(), version, &secrets).ok()?;
-    Some(Stream::Ktls(Box::new(crate::ktls::Ktls::new(tcp, early))))
+    let traffic = crate::ktls::traffic(version, &secrets);
+    Some(Stream::Ktls(Box::new(crate::ktls::Ktls::server(tcp, early, traffic))))
 }
 
 async fn record_exact(accepted: rustls::server::Accepted, mut tcp: TcpStream, config: Arc<ServerConfig>, id: &mut Vec<u8>) -> Option<tokio_rustls::server::TlsStream<TcpStream>> {
