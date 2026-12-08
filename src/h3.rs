@@ -110,13 +110,13 @@ fn udp(addr: SocketAddr, reuseport: bool) -> std::io::Result<UdpSocket> {
     Ok(socket.into())
 }
 
-pub fn serve(config: &Arc<Config>, worker: usize) -> Vec<tokio::task::JoinHandle<()>> {
+pub fn serve(config: &Arc<Config>, worker: usize) {
     let sockets = own(&SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), worker);
-    sockets.into_iter().filter_map(|(socket, addr)| {
-        let endpoint = endpoint(config, socket, addr)?;
+    for (socket, addr) in sockets {
+        let Some(endpoint) = endpoint(config, socket, addr) else { continue };
         let retry = crate::http::default_server(config, addr).level.quic_retry;
-        Some(crate::clock::spawn_local(accept(config.clone(), endpoint, addr, retry)))
-    }).collect()
+        crate::clock::spawn_local(accept(config.clone(), endpoint, addr, retry));
+    }
 }
 
 fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option<quinn::Endpoint> {
@@ -452,17 +452,27 @@ impl quinn::crypto::Session for Tracked {
 }
 
 async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr, retry: bool) {
-    while let Some(incoming) = endpoint.accept().await {
-        let Some(incoming) = admitted(incoming, retry) else { continue };
+    loop {
+        let incoming = tokio::select! {
+            i = endpoint.accept() => i,
+            () = crate::http::SHUTDOWN.notified(), if !crate::http::shutting() => continue,
+            () = endpoint.wait_idle(), if crate::http::shutting() => None,
+        };
+        let Some(incoming) = incoming else { break };
+        let Some(incoming) = admitted(incoming, retry, crate::http::shutting()) else { continue };
         crate::shm::count(crate::shm::Stat::Accepted);
         crate::shm::count(crate::shm::Stat::Handled);
         crate::clock::spawn_local(connection(config.clone(), incoming, addr, Busy::new()));
     }
 }
 
-fn admitted(incoming: quinn::Incoming, retry: bool) -> Option<quinn::Incoming> {
-    if retry && !incoming.remote_address_validated() {
+fn admitted(incoming: quinn::Incoming, retry: bool, exiting: bool) -> Option<quinn::Incoming> {
+    if retry && (exiting || !incoming.remote_address_validated()) {
         _ = incoming.retry();
+        return None;
+    }
+    if exiting {
+        incoming.ignore();
         return None;
     }
     Some(incoming)
@@ -1098,7 +1108,7 @@ mod tests {
             crate::clock::spawn_local(async move {
                 while let Some(incoming) = serving.accept().await {
                     noted.borrow_mut().push(incoming.remote_address_validated());
-                    if let Some(incoming) = admitted(incoming, true) {
+                    if let Some(incoming) = admitted(incoming, true, false) {
                         crate::clock::spawn_local(async move { if let Ok(conn) = incoming.await { conn.closed().await; } });
                     }
                 }
@@ -1112,6 +1122,49 @@ mod tests {
             second.close(0u32.into(), b"");
         });
         assert_eq!(*seen.borrow(), [false, true, true]);
+    }
+
+    #[test]
+    fn after_shutdown_starts_an_open_connection_still_answers_and_a_new_initial_gets_no_connection() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivateKeyDer::from_pem_slice(crate::http::tests::KEY.as_bytes()).unwrap();
+        let chain = vec![CertificateDer::from_pem_slice(crate::http::tests::CERT.as_bytes()).unwrap()];
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut client = (*crate::tls::client((false, false, [false, true]), None, None).unwrap()).clone();
+        client.alpn_protocols = vec![b"h3".to_vec()];
+        let exiting = Rc::new(Cell::new(false));
+        crate::stream::block_on(async {
+            let server = quinn::ServerConfig::with_crypto(Arc::new(quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap()));
+            let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = endpoint.local_addr().unwrap();
+            let (serving, shutting) = (endpoint.clone(), exiting.clone());
+            crate::clock::spawn_local(async move {
+                while let Some(incoming) = serving.accept().await {
+                    let Some(incoming) = admitted(incoming, false, shutting.get()) else { continue };
+                    crate::clock::spawn_local(async move {
+                        let Ok(conn) = incoming.await else { return };
+                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                            let data = recv.read_to_end(64).await.unwrap();
+                            send.write_all(&data).await.unwrap();
+                            send.finish().unwrap();
+                        }
+                    });
+                }
+            });
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(client)).unwrap())));
+            let open = endpoint.connect(at, "localhost").unwrap().await.unwrap();
+            exiting.set(true);
+            let (mut send, mut recv) = open.open_bi().await.unwrap();
+            send.write_all(b"GET /").await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(64).await.unwrap(), b"GET /");
+            let fresh = tokio::time::timeout(std::time::Duration::from_millis(500), endpoint.connect(at, "localhost").unwrap()).await;
+            assert!(fresh.is_err());
+            open.close(0u32.into(), b"");
+        });
     }
 
     #[test]
