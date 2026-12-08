@@ -492,7 +492,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
             crate::clock::spawn_local(unidirectional(uni_session.clone(), uni));
         }
     });
-    let (connected, active) = (Instant::now(), Rc::new(Active { count: Cell::new(0), done: Notify::new() }));
+    let (connected, active) = (crate::clock::tick_instant(), Rc::new(Active { count: Cell::new(0), done: Notify::new() }));
     let (mut number, mut next) = (0, 0);
     let (requests, time) = (level.keepalive_requests, level.keepalive_time);
     loop {
@@ -505,7 +505,7 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         number += 1;
         let index = u64::from(recv.id()) >> 2;
         next = next.max(index + 1);
-        let last = closing(index, requests, connected.elapsed(), time);
+        let last = closing(index, requests, crate::clock::since(connected), time);
         active.count.set(active.count.get() + 1);
         let (config, addrs, session, active) = (config.clone(), session_for(&addrs, conn.remote_address()), session.clone(), active.clone());
         crate::clock::spawn_local(async move {
