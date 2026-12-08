@@ -98,14 +98,14 @@ pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
 #[allow(dead_code)]
 pub(super) const HTTP_NOTES: &[(&str, &str, &str)] = &[
     (
-        "no-op",
+        "validated",
         "connection_pool_size",
-        "only sizes a connection's memory pool; the response is the same.",
+        "only sizes the memory pool nginx gives each connection; no answer changes. twinx checks the size as nginx does: no less than 112 and a multiple of 16, and no greater than the `large_client_header_buffers` size of each server.",
     ),
     (
-        "no-op",
+        "validated",
         "client_body_in_single_buffer",
-        "only decides how nginx holds a request body in memory; `$request_body` and the answers are the same.",
+        "only makes nginx copy the part of a body read with the header into the buffer of the rest; a body goes to a temporary file at the same size either way, so `$request_body` and the answers are the same. twinx checks the value as nginx does.",
     ),
     (
         "validated",
@@ -133,9 +133,9 @@ pub(super) const HTTP_NOTES: &[(&str, &str, &str)] = &[
         "only sizes the memory pool nginx gives each request; no answer changes. twinx checks the size as nginx does: no less than 112 and a multiple of 16.",
     ),
     (
-        "no-op",
+        "validated",
         "output_buffers",
-        "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the response is the same.",
+        "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the response is the same. twinx checks the number and size as nginx does.",
     ),
 ];
 
@@ -147,6 +147,7 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub max_headers: usize = 1000,
     pub header_buffer: usize = 1 << 10,
     pub large_header_buffers: (usize, usize) = (4, 8 << 10),
+    pub connection_pool: usize = 512,
     pub ignore_invalid_headers: bool = true,
     pub underscores_in_headers: bool,
     pub merge_slashes: bool = true,
@@ -251,7 +252,7 @@ impl Builder<'_> {
                 match d.name.as_str() {
                     "large_client_header_buffers" => level.large_header_buffers = (d.args[0].parse().unwrap_or(0), bytes),
                     "client_header_buffer_size" => level.header_buffer = bytes,
-                    _ => {}
+                    _ => level.connection_pool = bytes,
                 }
             }
             "max_headers" => level.max_headers = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
