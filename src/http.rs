@@ -429,7 +429,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
     }
     loop {
         let pipelined = !buf.is_empty();
-        let mut started = if pipelined { Instant::now() } else { connected };
+        let mut started = if pipelined { crate::clock::tick_instant() } else { connected };
         piped |= pipelined;
         requests += 1;
         let mut phase = Phase::default();
@@ -482,7 +482,7 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                 }
                 return;
             }
-            if first { started = Instant::now(); }
+            if first { started = crate::clock::tick_instant(); }
         };
         if requests == 1 && ssl.is_none() && !to_https && http2(config, listen, default) && buf.starts_with(b"PRI * HTTP/2.0\r\n") && !matches!(stream, Stream::Pipe(_)) {
             while buf.len() < crate::h2::PREFACE.len() && crate::h2::PREFACE.starts_with(&buf) && stream.read_buf(&mut buf).await.unwrap_or(0) > 0 {}
@@ -5876,7 +5876,7 @@ pub(crate) mod tests {
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
         let (Stream::Tcp(stream), client) = pair().await else { unreachable!() };
         let addr = "127.0.0.1:80".parse().unwrap();
-        (client, tokio::task::spawn_local(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy::new())))
+        (client, crate::clock::spawn_local(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy::new())))
     }
 
     #[test]

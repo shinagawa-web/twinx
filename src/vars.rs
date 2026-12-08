@@ -483,7 +483,7 @@ impl Var {
             Var::RequestMethod => r.method.clone(),
             Var::Status => format!("{:03}", if s.status == 0 { r.shared.err_status.load(std::sync::atomic::Ordering::Relaxed) } else { s.status }),
             Var::RequestLength => r.length.to_string(),
-            Var::RequestTime => seconds(r.started.elapsed()),
+            Var::RequestTime => seconds(crate::clock::tick_instant().saturating_duration_since(r.started)),
             Var::BytesSent => s.bytes.to_string(),
             Var::BodyBytesSent => s.body.to_string(),
             Var::Pipe => (if r.pipelined { "p" } else { "." }).to_string(),
@@ -800,6 +800,30 @@ pub(crate) mod tests {
     fn request_time_counts_whole_milliseconds_only() {
         let at = |us: u64| seconds(std::time::Duration::from_micros(us));
         assert_eq!([at(0), at(500), at(999), at(1000), at(1999), at(61_234_567)], ["0.000", "0.000", "0.000", "0.001", "0.001", "61.234"]);
+    }
+
+    #[test]
+    fn request_time_in_one_poll_is_zero_after_a_busy_wait() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap();
+        let (now, later) = tokio::task::LocalSet::new().block_on(&runtime, async {
+            crate::clock::spawn_local(async {
+                let t = Template::parse("$request_time").unwrap();
+                let r = Request { started: crate::clock::tick_instant(), ..request() };
+                let start = Instant::now();
+                while start.elapsed() < std::time::Duration::from_millis(30) { std::hint::spin_loop() }
+                let now = t.render(&r, &Sent::default());
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                (now, t.render(&r, &Sent::default()))
+            }).await.unwrap()
+        });
+        assert_eq!(now, "0.000");
+        assert!(later.as_str() >= "0.029" && later.as_str() < "1.000", "{later}");
+    }
+
+    #[test]
+    fn request_time_is_zero_when_the_start_is_ahead() {
+        let t = Template::parse("$request_time").unwrap();
+        assert_eq!(t.render(&Request { started: crate::clock::tick_instant() + std::time::Duration::from_secs(5), ..request() }, &Sent::default()), "0.000");
     }
 
     pub(crate) fn request() -> Request {

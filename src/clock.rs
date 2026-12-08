@@ -68,9 +68,14 @@ pub fn tick_now() -> Duration {
     TICK.get().map_or_else(now, |t| Duration::from_millis(t.wall_ms))
 }
 
-#[allow(dead_code)]
 pub fn tick_msec() -> u64 {
     TICK.get().map_or_else(msec, |t| t.mono_ms)
+}
+
+pub fn tick_instant() -> Instant {
+    static BASE: OnceLock<(Instant, u64)> = OnceLock::new();
+    let (at, ms) = *BASE.get_or_init(|| { let at = Instant::now(); (at, msec()) });
+    at + Duration::from_millis(tick_msec().saturating_sub(ms))
 }
 
 pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Future + 'static, F::Output: 'static {
