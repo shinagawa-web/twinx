@@ -75,10 +75,12 @@ all($s);
 is(status(Test::Nginx::HTTP2->new()), '200', 'other connection');
 
 end_held($s);
-is(all($s), 'HEADERS 502 end open', 'open stream after 129 refused');
+is(all($s, { sid => 1, fin => 1 }), 'HEADERS 502 end open',
+	'open stream after 129 refused');
 
-$s->new_stream();
-is(all($s), 'HEADERS 200 end open', 'new stream after that');
+my $sid = $s->new_stream();
+is(all($s, { sid => $sid, fin => 1 }), 'HEADERS 200 end open',
+	'new stream after that');
 
 $s->new_stream({ method => 'POST', path => '/held', body_more => 1 });
 send_refused($s, 1);
@@ -93,7 +95,8 @@ is(status(Test::Nginx::HTTP2->new()), '200', 'other connection after GOAWAY');
 $s = held();
 send_refused($s, 1);
 end_held($s);
-is(all($s), 'RST_STREAM 7 x1 HEADERS 502 end open', 'open stream answered');
+is(all($s, { sid => 1, fin => 1 }), 'RST_STREAM 7 x1 HEADERS 502 end open',
+	'open stream answered');
 
 sub held {
 	my $s = Test::Nginx::HTTP2->new();
@@ -143,34 +146,37 @@ sub refused {
 }
 
 sub all {
-	my ($s) = @_;
+	my ($s, @wait) = @_;
 	my @got;
 	my $resets = 0;
 
-	while (1) {
-		my $frames = $s->read(wait => 1);
-		my $frame = shift @$frames or last;
-		my $type = $frame->{type};
+	$s->h2_ping('SEE-THIS');
+	my $frames = $s->read(all => [{ type => 'PING' }, @wait], wait => 3);
 
-		for ($frame, @$frames) {
-			$type = $_->{type};
-
-			if ($type eq 'RST_STREAM' && $_->{code} == 7) {
-				$resets++;
-				next;
-			}
-
-			push @got, "RST_STREAM 7 x$resets" if $resets;
-			$resets = 0;
-
-			push @got, "HEADERS $_->{headers}{':status'}"
-				if $type eq 'HEADERS';
-			push @got, "RST_STREAM $_->{code}" if $type eq 'RST_STREAM';
-			push @got, "GOAWAY $_->{code} $_->{last_sid}"
-				if $type eq 'GOAWAY';
-			push @got, 'end' if $type =~ /^(?:HEADERS|DATA)$/
-				&& $_->{flags} & 1;
+	if (grep { $_->{type} eq 'GOAWAY' } @$frames) {
+		while (my @more = @{$s->read(wait => 3)}) {
+			push @$frames, @more;
 		}
+	}
+
+	for (@$frames) {
+		my $type = $_->{type};
+
+		if ($type eq 'RST_STREAM' && $_->{code} == 7) {
+			$resets++;
+			next;
+		}
+
+		push @got, "RST_STREAM 7 x$resets" if $resets;
+		$resets = 0;
+
+		push @got, "HEADERS $_->{headers}{':status'}"
+			if $type eq 'HEADERS';
+		push @got, "RST_STREAM $_->{code}" if $type eq 'RST_STREAM';
+		push @got, "GOAWAY $_->{code} $_->{last_sid}"
+			if $type eq 'GOAWAY';
+		push @got, 'end' if $type =~ /^(?:HEADERS|DATA)$/
+			&& $_->{flags} & 1;
 	}
 
 	push @got, "RST_STREAM 7 x$resets" if $resets;

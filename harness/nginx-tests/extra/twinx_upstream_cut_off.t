@@ -12,7 +12,7 @@ use Time::HiRes qw/ sleep /;
 BEGIN { use FindBin; chdir($FindBin::Bin); }
 
 use lib 'lib';
-use Test::Nginx;
+use Test::Nginx qw/ :DEFAULT http_end /;
 
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
@@ -93,14 +93,16 @@ $t->run_daemon(\&daemon, port($_->[2]), $_->[0], $_->[1]) for @servers;
 $t->plan(scalar @cases)->run();
 $t->waitforsocket('127.0.0.1:' . port($_->[2])) for @servers;
 
-for my $c (@cases) {
-	my ($uri, undef, $cut) = @$c;
-	my $r = http(<<EOF);
-GET $uri HTTP/1.1
+my @started = map { http(<<EOF, start => 1) } @cases;
+GET $_->[0] HTTP/1.1
 Host: localhost
 Connection: close
 
 EOF
+
+for my $i (0 .. $#cases) {
+	my ($uri, undef, $cut) = @{$cases[$i]};
+	my $r = http_end($started[$i]);
 
 	my $chunked = $r =~ /^HTTP\/1.1 200 .*Transfer-Encoding: chunked\x0d\x0a/s;
 	my $ended = $r =~ /\x0d\x0a7\x0d\x0apartial\x0d\x0a0\x0d\x0a\x0d\x0a\z/;
