@@ -477,6 +477,9 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
                     timed_out = Some(buf.contains(&b'\n'));
                     break (buf.len(), Some(408), 0);
                 }
+                if buf.is_empty() && head_by.is_some_and(|d| Instant::now() >= d) {
+                    log_connection(&default.level.error_log, "info", "client timed out (110: Connection timed out) while waiting for request", peer, listen);
+                }
                 return;
             }
             if first { started = Instant::now(); }
@@ -3861,6 +3864,16 @@ pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severi
     let upstream = if upstream.is_empty() { String::new() } else { format!(", upstream: \"{upstream}\"") };
     let number = if r.shared.number > 0 { format!("*{} ", r.shared.number) } else { String::new() };
     let line = format!("{time} [{severity}] {}#0: {number}{msg}, client: {}, server: {}, request: \"{}\"{upstream}{host}\n", std::process::id(), r.peer.ip(), r.server_name, r.line);
+    logs.for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
+}
+
+fn log_connection(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &str, (peer, number): (SocketAddr, u64), listen: SocketAddr) {
+    let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
+    let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
+    if logs.peek().is_none() { return }
+    let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
+    let number = if number > 0 { format!("*{number} ") } else { String::new() };
+    let line = format!("{time} [{severity}] {}#0: {number}{msg}, client: {}, server: {}\n", std::process::id(), crate::unix::ip(&peer), crate::unix::show(&listen));
     logs.for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
@@ -8003,6 +8016,20 @@ pub(crate) mod tests {
             if want[0].contains("no live") { assert!(text.contains(", upstream: \"http://u/x/\", host: "), "{text}"); }
             assert_eq!(messages(&errors), want, "{servers}");
         });
+    }
+
+    #[test]
+    fn clients_that_send_nothing_until_the_header_timeout_are_logged() {
+        let _busy = serving_on();
+        let errors = log_path("waiting");
+        block_on(async {
+            let (client, task) = served_by(&format!("client_header_timeout 200ms; error_log {} info; server {{ location / {{ return 200; }} }}", errors.display())).await;
+            within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
+            drop(client);
+        });
+        let text = logged(&errors);
+        assert!(text.contains(" [info] ") && text.ends_with("#0: client timed out (110: Connection timed out) while waiting for request, client: 127.0.0.1, server: 127.0.0.1:80\n"), "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     #[test]
