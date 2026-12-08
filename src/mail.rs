@@ -249,7 +249,7 @@ impl Session<'_> {
 const BUFFER: usize = 4096;
 
 fn info(server: &Server, text: &str) {
-    let line = format!("{} [info] {}#0: {text}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+    let line = format!("{} [info] {}#0: {text}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
     server.error_log.iter().filter(|l| l.1 <= 1).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
@@ -427,7 +427,7 @@ fn cram_md5(word: &[u8]) -> Option<Credentials> {
 fn salt(server: &Server) -> String {
     let mut random = [0u8; 4];
     let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
-    format!("<{}.{}@{}>", u32::from_le_bytes(random) >> 1, chrono::Utc::now().timestamp(), server.name)
+    format!("<{}.{}@{}>", u32::from_le_bytes(random) >> 1, crate::clock::seconds(), server.name)
 }
 
 fn greeting(server: &Server, salt: &str) -> Vec<u8> {

@@ -623,7 +623,7 @@ fn seconds(d: Duration) -> String {
 impl Session<'_> {
     fn error(&self, logs: &[(Arc<crate::log::Log>, usize)], level: usize, text: &str, context: bool) {
         if !logs.iter().any(|l| l.1 <= level) { return }
-        let mut line = format!("{} [{}] {}#0: *{} {text}", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), crate::conf::LEVELS[level], std::process::id(), self.number);
+        let mut line = format!("{} [{}] {}#0: *{} {text}", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), crate::conf::LEVELS[level], std::process::id(), self.number);
         if context {
             line += &format!(", {}client: {}, server: {}", if self.udp { "udp " } else { "" }, crate::unix::ip(&self.remote), crate::unix::show(&self.listen));
             if let Some(name) = &*self.upstream_name.borrow() {
@@ -1388,7 +1388,7 @@ struct Pace {
 }
 
 fn wall_seconds() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    crate::clock::seconds() as u64
 }
 
 impl Pace {

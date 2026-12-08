@@ -78,7 +78,7 @@ fn listen(addr: SocketAddr, backlog: i32, ipv6only: bool, [rcvbuf, sndbuf]: [Opt
     socket.bind(&addr.into())?;
     socket.listen(backlog)?;
     for msg in sockopts(&socket, addr, opts) {
-        let line = format!("{} [alert] {}#0: {msg}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+        let line = format!("{} [alert] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
         alerts.iter().for_each(|l| { let _ = l.write_all(line.as_bytes()); });
     }
     Ok(socket.into())
@@ -172,7 +172,7 @@ tokio::task_local! {
 pub(crate) fn seat() -> Result<Seat, usize> {
     PLACES.with_borrow_mut(|p| {
         if p.free <= p.total / 16 && !p.waiting.is_empty() {
-            let now = chrono::Local::now();
+            let now = crate::clock::local();
             if p.warned != now.timestamp() {
                 p.warned = now.timestamp();
                 let line = format!("{} [warn] {}#0: {} worker_connections are not enough, reusing connections\n", now.format("%Y/%m/%d %H:%M:%S"), std::process::id(), p.total);
@@ -322,14 +322,14 @@ fn watch(epoll: &std::os::fd::OwnedFd, listener: &TcpListener, i: usize, op: i32
 }
 
 fn broken(config: &Config, addr: SocketAddr, (peer, number): (SocketAddr, u64), line: &str) {
-    let line = format!("{} [error] {}#0: *{number} broken header: \"{line}\" while reading PROXY protocol, client: {}, server: {addr}\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id(), peer.ip());
+    let line = format!("{} [error] {}#0: *{number} broken header: \"{line}\" while reading PROXY protocol, client: {}, server: {addr}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id(), peer.ip());
     let error = crate::conf::LEVELS.iter().position(|l| *l == "error");
     default_server(config, addr).level.error_log.iter().filter(|l| error >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
 
 fn refused(config: &Config, addr: SocketAddr, n: usize) {
     let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
-    let line = format!("{} [alert] {}#0: {n} worker_connections are not enough\n", chrono::Local::now().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+    let line = format!("{} [alert] {}#0: {n} worker_connections are not enough\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
     let alert = crate::conf::LEVELS.iter().position(|l| *l == "alert");
     server.level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
@@ -3807,7 +3807,7 @@ fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     if !crate::autoindex::valid_callback(&callback) { log_at(level, r, "info", &format!("client sent invalid callback name: \"{callback}\""), ""); return special(400); }
     let ctype = match level.autoindex_format { Format::Html => "text/html", Format::Xml => "text/xml; charset=utf-8", Format::Jsonp if !callback.is_empty() => "application/javascript", _ => "application/json" };
     let utf8 = destination(level, r, ctype).is_some_and(|c| c.eq_ignore_ascii_case("utf-8"));
-    let offset = if level.autoindex_localtime { i64::from(chrono::Local::now().offset().local_minus_utc()) } else { 0 };
+    let offset = if level.autoindex_localtime { i64::from(crate::clock::local().offset().local_minus_utc()) } else { 0 };
     let html = crate::autoindex::Html { utf8, exact_size: level.autoindex_exact_size, offset };
     let listed = crate::autoindex::list(dir, &crate::vars::bytes(&r.uri), level.autoindex_format, html, &callback).map_err(|e| { log_at(level, r, "error", &format!("opendir() \"{}\" failed {}", dir.display(), os_error(&e)), ""); special(if e.kind() == std::io::ErrorKind::PermissionDenied { 403 } else { 404 }) });
     listed.map(|body| Response { status: 200, ctype: Some(ctype.into()), body, unknown_length: true, generated: true, ..Response::default() }).unwrap_or_else(|e| e)
@@ -3871,7 +3871,7 @@ pub(crate) fn log_to(logs: &[(Arc<crate::log::Log>, usize)], r: &Request, severi
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
     let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
     if logs.peek().is_none() { return }
-    let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
+    let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let host = header(r, "host").map(|h| format!(", host: \"{h}\"")).unwrap_or_default();
     let upstream = if upstream.is_empty() { String::new() } else { format!(", upstream: \"{upstream}\"") };
     let number = if r.shared.number > 0 { format!("*{} ", r.shared.number) } else { String::new() };
@@ -3883,7 +3883,7 @@ fn log_connection(logs: &[(Arc<crate::log::Log>, usize)], severity: &str, msg: &
     let least = crate::conf::LEVELS.iter().position(|l| *l == severity);
     let mut logs = logs.iter().filter(|l| least >= Some(l.1)).peekable();
     if logs.peek().is_none() { return }
-    let time = chrono::Local::now().format("%Y/%m/%d %H:%M:%S");
+    let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let number = if number > 0 { format!("*{number} ") } else { String::new() };
     let line = format!("{time} [{severity}] {}#0: {number}{msg}, client: {}, server: {}\n", std::process::id(), crate::unix::ip(&peer), crate::unix::show(&listen));
     logs.for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
@@ -3993,7 +3993,7 @@ fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
     if let Some(e) = sent("expires") {
         if !p("expired") { return false; }
         let Some(expires) = expires::http_time(e) else { return false };
-        let date = match sent("date") { Some(d) => match expires::http_time(d) { Some(d) => d, None => return false }, None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) };
+        let date = match sent("date") { Some(d) => match expires::http_time(d) { Some(d) => d, None => return false }, None => crate::clock::seconds() };
         return expires < date && !disabled();
     }
     let controls = resp.map(|resp| resp.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("cache-control")).collect::<Vec<_>>()).unwrap_or_default();
