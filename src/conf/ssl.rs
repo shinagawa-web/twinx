@@ -83,9 +83,9 @@ pub(super) const SSL_DIRECTIVES: &[Spec] = &[
 #[allow(dead_code)]
 pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
     (
-        "no-op",
+        "differs",
         "ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1",
-        "twinx has only TLS 1.2 and TLS 1.3. nginx's OpenSSL keeps the older protocols off at its default security level, so a TLS 1.0 client gets no answer from either.",
+        "twinx has only TLS 1.2 and TLS 1.3. Both accept these values; nginx's OpenSSL has no SSLv2 or SSLv3 and keeps TLS 1.0 and 1.1 off at its default security level, so a TLS 1.0 or 1.1 client gets a handshake failure from either. nginx serves such a client when `ssl_ciphers` or `ssl_conf_command CipherString` lowers the level with `@SECLEVEL=0`; twinx refuses that list as not implemented (`harness/nginx-tests/extra/twinx_ssl_protocols_legacy.t`).",
     ),
     (
         "no-op",

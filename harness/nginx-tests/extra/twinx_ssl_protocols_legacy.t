@@ -16,7 +16,7 @@ select STDOUT; $| = 1;
 use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http http_ssl socket_ssl/)
-	->has_daemon('openssl')->plan(14);
+	->has_daemon('openssl')->plan(11);
 
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
 my $d = $t->testdir();
@@ -54,8 +54,6 @@ events {
 http {
     %%TEST_GLOBALS_HTTP%%
 
-    error_log  %%TESTDIR%%/info.log info;
-
     ssl_certificate      cert.pem;
     ssl_certificate_key  cert.key;
 
@@ -85,12 +83,8 @@ is(get(8443, 'TLSv1_2'), "connect failed", 'TLSv1.2 client, legacy only');
 
 $t->stop();
 
-my @lines = grep { /SSL|handshak/ } split /\n/, $t->read_file('info.log');
-diag("log: $_") for @lines;
-ok(1, 'log read');
-
 SKIP: {
-	skip 'refused by twinx', 3 if $twinx;
+	skip 'refused by twinx', 2 if $twinx;
 	$t->write_file_expand('nginx.conf', <<"EOF");
 %%TEST_GLOBALS%%
 
@@ -116,10 +110,8 @@ EOF
 	$t->run();
 	my $r10 = get(8445, 'TLSv1');
 	my $r11 = get(8445, 'TLSv1_1');
-	diag("seclevel 0: TLSv1 [$r10] TLSv1.1 [$r11]");
 	like($r10, qr/protocol:TLSv1$/, 'security level 0, TLSv1 client served');
 	like($r11, qr/protocol:TLSv1\.1$/, 'security level 0, TLSv1.1 client served');
-	ok(1, 'done');
 	$t->stop();
 }
 
@@ -131,10 +123,7 @@ sub get {
 		SSL_version => $version,
 		SSL_cipher_list => 'DEFAULT:@SECLEVEL=0',
 	);
-	unless ($s) {
-		diag("port $port $version: $IO::Socket::SSL::SSL_ERROR");
-		return "connect failed";
-	}
+	return "connect failed" unless $s;
 	return http_get('/', socket => $s);
 }
 
@@ -179,7 +168,6 @@ EOF
 	unlink "$d/nginx.pid";
 
 	my $err = $t->read_file('test.err');
-	diag("-t $protocols / $list: $err");
 	return 'ok' if $err =~ /test is successful/;
 	return $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/m ? "$1 $2" : $err;
 }

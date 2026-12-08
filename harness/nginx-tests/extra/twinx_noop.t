@@ -52,8 +52,6 @@ my @listens = (
 my @tls = (
 	'ssl_conf_command Options KTLS',
 		'ssl_conf_command Options KTLS; sendfile on;', 8443,
-	'ssl_protocols SSLv2 SSLv3 TLSv1 TLSv1.1',
-		'ssl_protocols SSLv2 SSLv3 TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;', 8445,
 );
 
 my ($locations, $servers, @cases, %index, %tls) = ('', '');
@@ -142,7 +140,7 @@ for my $n (0 .. $#cases) {
 
 my $requests = 0;
 $requests += (@$_ - 2) * ($tls{$_->[0]} ? 2 : 1) for @cases;
-$t->plan(5 * $requests + 1 + 3 + 1);
+$t->plan(5 * $requests + 3 + 1);
 
 $t->run();
 
@@ -178,15 +176,6 @@ for my $name ('proxy_cache_path use_temp_path=off', 'proxy_cache_path use_temp_p
 	my $uri = "/$index{$name}/small.html";
 	$passed{$name} &= like(http_get($uri),
 		qr/\x0d\x0aX-Cache: HIT\x0d\x0a(.*\x0d\x0a)?\x0d\x0asmall\z/s, "$name, $uri, HIT");
-}
-
-{
-	my $name = 'ssl_protocols SSLv2 SSLv3 TLSv1 TLSv1.1';
-	my $s = IO::Socket::SSL->new(PeerAddr => '127.0.0.1:' . port(8445),
-		SSL_verify_mode => IO::Socket::SSL::SSL_VERIFY_NONE(),
-		SSL_version => 'TLSv1', SSL_cipher_list => 'DEFAULT:@SECLEVEL=0');
-	my $r = $s ? http_get("/$index{$name}/small.html", socket => $s) : '';
-	$passed{$name} &= is($r, '', "$name, TLSv1");
 }
 
 $t->stop();
