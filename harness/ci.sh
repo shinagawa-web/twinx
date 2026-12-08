@@ -5,8 +5,7 @@ export NGINX_TESTS_JOBS=12
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
 CI_TESTS_IMAGE=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
-TWINX_PROFILE=fast
-TWINX_UNIT_CONFIG=profile.fast.package.twinx.opt-level=1
+TWINX_PROFILE=ci
 TWINX_UNIT_THREADS=8
 OUT="$CI_DIR/out"
 mkdir -p "$OUT" "$CI_DIR/cargo"
@@ -58,7 +57,7 @@ ci_tests() {
 }
 
 unit_tests() {
-  cargo_in "$1" none test --profile "$TWINX_PROFILE" --offline --config "$TWINX_UNIT_CONFIG" \
+  cargo_in "$1" none test --profile "$TWINX_PROFILE" --offline \
     -- --test-threads="$TWINX_UNIT_THREADS"
 }
 
@@ -136,7 +135,7 @@ deps() {
   git archive HEAD | tar -x -C "$tree"
   build "$tree" "$CI_DIR/main-twinx"
   if [ -n "${DEPS_TESTS:-}" ]; then
-    cargo_in "$tree" none test --profile "$TWINX_PROFILE" --offline --config "$TWINX_UNIT_CONFIG" --no-run
+    cargo_in "$tree" none test --profile "$TWINX_PROFILE" --offline --no-run
   fi
   mv "$tree/target" "$DEPS_OUT/target"
   mv "$CI_DIR/cargo/registry" "$DEPS_OUT/cargo/"
