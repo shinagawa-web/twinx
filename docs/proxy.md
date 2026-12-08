@@ -39,7 +39,13 @@ Without either, twinx uses p11-kit's proxy module (`p11-kit-proxy.so`), as Debia
 
 The PIN comes from `pin-value` or `pin-source` in the URI (`pin-source` takes `file:`, a path, or `env:` and a variable name), then from openssl.cnf (`PIN`, `pkcs11-module-token-pin`). For `store:` keys without either, it is the first line of `ssl_password_file`, as nginx passes it to the provider. A `store:` key needs the pkcs11 provider section with `activate = 1`; without it, twinx fails as nginx does, with `OSSL_STORE_open() failed`.
 
-Errors are nginx's: `cannot load certificate key "...": ENGINE_load_private_key() failed` or `OSSL_STORE_load() failed`. `harness/nginx-tests/extra/twinx_pkcs11_keys.t` checks `store:` keys on a SoftHSM token in http, stream, mail and `proxy_ssl_certificate_key`.
+Errors are nginx's. A key that cannot be loaded at start stops twinx with `cannot load certificate key "...": ENGINE_load_private_key() failed` and libp11's error queue as nginx prints it (such as `error:40000065:pkcs11 engine::object not found` and `error:13000080:engine routines::failed loading private key`), or with `OSSL_STORE_load() failed`. A key with variables that cannot be loaded for a connection writes nginx's line to the server's error log, in http and stream: `cannot load certificate key "...": ... while SSL handshaking, client: ..., server: ...`.
+
+Tests:
+
+- `ssl_engine_keys.t` and `ssl_provider_keys.t` of nginx-tests (judged) check `engine:` and `store:` keys on a SoftHSM token
+- `extra/twinx_pkcs11_keys.t` checks `store:` keys in http, stream, mail and `proxy_ssl_certificate_key`
+- `extra/twinx_pkcs11_errors.t` checks the error lines, at start and for a connection
 
 No `differs` note is recorded for PKCS#11 keys.
 

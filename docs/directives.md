@@ -106,13 +106,6 @@ Of the 628 directive names nginx has, twinx accepts 599 and does not accept 29. 
 | `ngx_stream_upstream_zone_module` | 1 | 0 |
 | `ngx_thread_pool_module` | 1 | 0 |
 
-## Accepted but not carried out (no-op)
-
-twinx accepts these options and does nothing with them, because what they change is not seen by a client. Each has a case in `harness/nginx-tests/extra/twinx_noop.t` showing that nginx 1.30.6 and twinx give the same response with it set.
-
-- `listen ... bind`: only gives an address a socket of its own beside a wildcard listen on the port; twinx always does, and the server chosen is the same.
-- `ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1`: twinx has only TLS 1.2 and TLS 1.3. nginx's OpenSSL keeps the older protocols off at its default security level, so a TLS 1.0 client gets no answer from either.
-
 ## Validated: checked, no effect in twinx
 
 twinx reads these directives and checks their values exactly as nginx 1.30.6 does, refusing what nginx refuses, but they have no effect in twinx, for the reason given: nothing a client or an operator sees could change with them. They are not no-ops, which change nothing a client sees although twinx could carry them out.
@@ -131,6 +124,7 @@ twinx reads these directives and checks their values exactly as nginx 1.30.6 doe
 - `http2_pool_size`: only sizes the memory pool nginx gives an HTTP/2 connection while it reads and sends frames; no answer changes. twinx checks the size as nginx does: no less than 112 and a multiple of 16.
 - `http2_recv_buffer_size`: only sizes the buffer each nginx worker reads HTTP/2 frames into; a smaller one only makes nginx read in more steps, and the answers are the same. twinx checks the size as nginx does: more than 16 bytes, in the http block only.
 - `http2_streams_index_size`: only sizes the hash nginx finds a connection's streams in; every stream is found whatever the size, and the answers are the same. twinx checks the value as nginx does: a power of two.
+- `listen ... bind`: in http, stream (tcp and udp apart) and mail, twinx opens one socket on the wildcard address of a port and finds the server by the local address of the connection, as nginx does, unless the address has `bind` or an option that implies it; bind()ed addresses are opened before the wildcard, so the same `Address already in use` stops the start.
 - `multi_accept`: only decides whether a worker accepts all new connections at once or one at a time; the answers are the same. twinx checks the value as nginx does.
 - `open_file_cache_events`: only lets nginx watch the files of `open_file_cache` with kqueue vnode events; on Linux epoll has none, so nginx never uses it, and no answer changes. twinx checks the value as nginx does.
 - `output_buffers`: only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the response is the same. twinx checks the number and size as nginx does.
@@ -151,6 +145,7 @@ twinx carries out these directives, but some clients or upstreams that nginx 1.3
 
 - `proxy_ssl_ciphers` / `grpc_ssl_ciphers` / `uwsgi_ssl_ciphers`: in http, and `proxy_ssl_ciphers` in stream, twinx connects to the upstream with the suites rustls has: for TLS 1.2 only ECDHE suites with AES-GCM or ChaCha20-Poly1305, over the X25519, P-256 and P-384 groups. RSA key exchange, CBC, CCM, ARIA, CAMELLIA and DHE suites and the X448 and P-521 groups are not available, so an upstream that accepts only those with TLS 1.2 is reached by nginx but not by twinx.
 - `ssl_ciphers`: in http, stream and mail, rustls offers for TLS 1.2 only ECDHE suites with AES-GCM or ChaCha20-Poly1305, over the X25519, P-256 and P-384 groups; RSA key exchange, CBC, CCM, ARIA, CAMELLIA and DHE suites and the X448 and P-521 groups are not available, so twinx offers only the suites of the list it has. A TLS 1.2 client that offers only the others, such as IE 11 on Windows 7 or 8.1 with an RSA certificate or Safari 6 to 8, connects to nginx but not to twinx (`harness/nginx-tests/extra/twinx_ssl_legacy_clients.t`). A list left with none of the suites rustls has gives the TLS 1.3 suites alone with TLS 1.3 on, and is refused as not implemented with TLS 1.3 off.
+- `ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1`: twinx has only TLS 1.2 and TLS 1.3. Both accept these values; nginx's OpenSSL has no SSLv2 or SSLv3 and keeps TLS 1.0 and 1.1 off at its default security level, so a TLS 1.0 or 1.1 client gets a handshake failure from either. nginx serves such a client when `ssl_ciphers` or `ssl_conf_command CipherString` lowers the level with `@SECLEVEL=0`; twinx refuses that list as not implemented (`harness/nginx-tests/extra/twinx_ssl_protocols_legacy.t`).
 
 ## ngx_conf_module
 
