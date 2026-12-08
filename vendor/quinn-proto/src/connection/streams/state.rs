@@ -926,6 +926,13 @@ impl StreamsState {
         self.ensure_remote_streams(dir);
     }
 
+    pub(crate) fn remote_counts(&self, dir: Dir) -> (u64, u64) {
+        (
+            self.next_remote[dir as usize],
+            self.next_reported_remote[dir as usize],
+        )
+    }
+
     pub(crate) fn max_concurrent(&self, dir: Dir) -> u64 {
         self.allocated_remote_count[dir as usize]
     }

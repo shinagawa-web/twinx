@@ -73,6 +73,16 @@ not tell the two cases apart. With the patch twinx reads `remote_address()`
 for each accepted stream: a stream opened by the migrating packet finds the
 new path unvalidated and gets the old address.
 
+`Connection::migrate` also records the address before the move and the counts
+of bidirectional streams the peer had opened and the application had accepted
+(`StreamsState::remote_counts`, new). `remote_address()` returns that address
+while the stream accepted last was opened before the move and accepted after
+it, whether or not the new path is validated yet. Without it the answer
+depended on whether the client's PATH_RESPONSE was handled before twinx read
+the address, and `quic_migration.t` subtest 3 failed at random (#1329). The
+test `stream_opened_by_migrating_packet_keeps_old_address` in
+`src/tests/mod.rs` covers it.
+
 ## Change 4: an undecryptable token is refused (#906)
 
 `src/token.rs`, `IncomingToken::from_header`: a token in an Initial packet that
