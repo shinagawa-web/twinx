@@ -1,0 +1,130 @@
+#!/usr/bin/perl
+
+use warnings;
+use strict;
+
+use Test::More;
+
+BEGIN { use FindBin; chdir($FindBin::Bin); }
+
+use lib 'lib';
+use Test::Nginx;
+
+select STDERR; $| = 1;
+select STDOUT; $| = 1;
+
+my $t = Test::Nginx->new()->has(qw/http http_ssl/)
+	->has_daemon('openssl');
+
+plan(skip_all => 'no Linux KTLS') unless -r '/proc/net/tls_stat';
+
+$t->write_file_expand('nginx.conf', <<'EOF');
+
+%%TEST_GLOBALS%%
+
+daemon off;
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    ssl_certificate localhost.crt;
+    ssl_certificate_key localhost.key;
+    ssl_protocols TLSv1.3;
+
+    server {
+        listen       127.0.0.1:8443 ssl;
+        server_name  localhost;
+        ssl_conf_command Options KTLS;
+    }
+}
+
+EOF
+
+$t->write_file('openssl.conf', <<EOF);
+[ req ]
+default_bits = 2048
+encrypt_key = no
+distinguished_name = req_distinguished_name
+[ req_distinguished_name ]
+EOF
+
+my $d = $t->testdir();
+
+system('openssl req -x509 -new '
+	. "-config $d/openssl.conf -subj /CN=localhost/ "
+	. "-out $d/localhost.crt -keyout $d/localhost.key "
+	. ">>$d/openssl.out 2>&1") == 0
+	or die "Can't create certificate for localhost: $!\n";
+
+$t->write_file('index.html', 'SEE-THIS');
+
+my @cases = (
+	['TLS_AES_128_GCM_SHA256', 'k', 'AES-128-GCM KeyUpdate'],
+	['TLS_AES_256_GCM_SHA384', 'K', 'AES-256-GCM KeyUpdate requested'],
+	['TLS_CHACHA20_POLY1305_SHA256', 'K',
+		'ChaCha20 KeyUpdate requested'],
+);
+
+$t->try_run('no ssl_conf_command')->plan(3 * @cases);
+
+my $kernel = `uname -r`;
+chomp $kernel;
+diag("kernel $kernel");
+
+for my $case (@cases) {
+	my ($suite, $command, $name) = @$case;
+
+	my $before = tls_stat();
+	my $out = exchange($d, port(8443), $suite, $command);
+	my $after = tls_stat();
+
+	diag(join ' ', map { "$_=" . delta($before, $after, $_) }
+		grep { /Rekey|Sw$|Decrypt/ } sort keys %$after);
+
+	my @bodies = $out =~ /SEE-THIS/g;
+	like($out, qr/KEYUPDATE/, "$name sent");
+	is(scalar @bodies, 2, "$name both responses");
+	cmp_ok(delta($before, $after, 'TlsRxSw'), '>', 0, "$name on KTLS");
+}
+
+sub tls_stat {
+	my %stat;
+	open my $fh, '<', '/proc/net/tls_stat' or return \%stat;
+	while (<$fh>) {
+		$stat{$1} = $2 if /^(\w+)\s+(\d+)/;
+	}
+	close $fh;
+	return \%stat;
+}
+
+sub delta {
+	my ($before, $after, $key) = @_;
+	return ($after->{$key} // 0) - ($before->{$key} // 0);
+}
+
+sub exchange {
+	my ($dir, $port, $suite, $command) = @_;
+	my $file = "$dir/s_client.out";
+	open my $in, '|-', "openssl s_client -connect 127.0.0.1:$port "
+		. "-tls1_3 -ciphersuites $suite -servername localhost "
+		. ">$file 2>&1"
+		or return '';
+	select((select($in), $| = 1)[0]);
+	my $request = "GET /index.html HTTP/1.1\r\nHost: localhost\r\n";
+	select undef, undef, undef, 1;
+	print $in "$request\r\n";
+	select undef, undef, undef, 1;
+	print $in "$command\n";
+	select undef, undef, undef, 1;
+	print $in "${request}Connection: close\r\n\r\n";
+	select undef, undef, undef, 1;
+	close $in;
+	open my $fh, '<', $file or return '';
+	local $/;
+	my $out = <$fh>;
+	close $fh;
+	return $out;
+}

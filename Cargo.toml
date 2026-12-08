@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 crc32fast = "1.5"
+cryptoki = "0.12.1"
 flate2 = "1.1.11"
 libz-sys = { version = "1.1", default-features = false, features = ["static", "libc"] }
 libc = "0.2"
