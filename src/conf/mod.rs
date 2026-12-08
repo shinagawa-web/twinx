@@ -1445,10 +1445,6 @@ impl Builder<'_> {
             let mut seen: Vec<(SocketAddr, bool)> = Vec::new();
             for e in inner.iter().filter(|e| e.name == "listen") {
                 let udp = e.args[1..].iter().any(|p| p == "udp");
-                if let Some(p) = e.args[1..].first().filter(|_| udp && e.args[0].starts_with("unix:")) {
-                    stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
-                    continue;
-                }
                 let addr = match e.args[0].strip_prefix("unix:") {
                     Some(path) => crate::unix::addr(Path::new(path)),
                     None => listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
