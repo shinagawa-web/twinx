@@ -331,7 +331,7 @@ impl Io {
 
     async fn secure(self, server: &Server) -> Result<Io, Closed> {
         let (Stream::Tcp(tcp), Some(tls)) = (self.stream, server.tls.as_deref()) else { return Err(Closed::Error) };
-        let (stream, session) = crate::tls::accept_fixed(tcp, tls, self.timeout).await.ok_or(Closed::Error)?;
+        let (stream, session) = Box::pin(crate::tls::accept_fixed(tcp, tls, self.timeout)).await.ok_or(Closed::Error)?;
         let mut io = Io { stream, buf: Vec::new(), pos: 0, ssl: None, timeout: self.timeout, limit: self.limit };
         if let Err(status) = crate::http::cert_error(server.verify, Some(&session)) {
             let _ = io.send(cert_reply(server.protocol, status == 496)).await;

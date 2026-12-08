@@ -1198,7 +1198,16 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     let mut first = [0u8; 2048];
     let n = tokio::time::timeout(timeout, tcp.peek(&mut first)).await.ok()?.ok()?;
     if too_old(&first[..n]).is_some() { refuse_old(&mut tcp, &first[..n]).await; return None }
-    let stream = tokio::time::timeout(timeout, tokio_rustls::TlsAcceptor::from(tls.config.clone()).accept(tcp)).await.ok()?.ok()?;
+    let stream = if tls.ktls {
+        let exact = async {
+            let accepted = client_hello(&mut tcp).await?;
+            let mut id = Vec::new();
+            Box::pin(record_exact(accepted, tcp, tls.config.clone(), &mut id)).await
+        };
+        tokio::time::timeout(timeout, exact).await.ok()??
+    } else {
+        tokio::time::timeout(timeout, tokio_rustls::TlsAcceptor::from(tls.config.clone()).accept(tcp)).await.ok()?.ok()?
+    };
     let conn = stream.get_ref().1;
     let protocol = conn.protocol_version().map(|v| format!("{v:?}").replace('_', ".")).unwrap_or_default();
     let cipher = conn.negotiated_cipher_suite().map(|c| cipher(u16::from(c.suite()))).unwrap_or_default();
@@ -1206,7 +1215,7 @@ pub async fn accept_fixed(mut tcp: TcpStream, tls: &ServerTls, timeout: Duration
     let verify = verified(&chain, (&tls.trusted, tls.crls.as_deref(), tls.depth), None);
     let reused = conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
     let session = Session { protocol, cipher, verify, subject: chain.first().and_then(|c| subject(c)), cert: chain.first().cloned(), reused, ..Session::default() };
-    Some((Stream::Server(Box::new(stream), None), session))
+    Some((kernel(stream, tls.ktls, None)?, session))
 }
 
 fn session_id(conn: &rustls::ServerConnection) -> Vec<u8> {
@@ -1372,21 +1381,25 @@ fn client_hello(msg: &[u8]) -> Result<Option<Hello>, ()> {
 
 const UNRECOGNIZED_NAME: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70];
 
+async fn client_hello(tcp: &mut TcpStream) -> Option<rustls::server::Accepted> {
+    let (mut acceptor, mut buf, mut came) = (rustls::server::Acceptor::default(), Vec::new(), Vec::new());
+    loop {
+        buf.clear();
+        if crate::stream::read_into(tcp, &mut buf, None).await == 0 { return None }
+        came.extend_from_slice(&buf);
+        let mut data = &buf[..];
+        while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
+        match acceptor.accept() {
+            Ok(Some(accepted)) => return Some(accepted),
+            Ok(None) => {}
+            Err(_) => { refuse_old(tcp, &came).await; return None }
+        }
+    }
+}
+
 pub async fn accept_choosing<T>(mut tcp: TcpStream, timeout: Duration, choose: impl FnOnce(Option<&str>) -> Option<Option<(Arc<ServerConfig>, T)>>) -> Option<(Stream, T, String)> {
     let handshake = async {
-        let (mut acceptor, mut buf, mut came) = (rustls::server::Acceptor::default(), Vec::new(), Vec::new());
-        let accepted = loop {
-            buf.clear();
-            if crate::stream::read_into(&mut tcp, &mut buf, None).await == 0 { return None }
-            came.extend_from_slice(&buf);
-            let mut data = &buf[..];
-            while !data.is_empty() { if acceptor.read_tls(&mut data).ok()? == 0 { break } }
-            match acceptor.accept() {
-                Ok(Some(accepted)) => break accepted,
-                Ok(None) => {}
-                Err(_) => { refuse_old(&mut tcp, &came).await; return None }
-            }
-        };
+        let accepted = client_hello(&mut tcp).await?;
         let Some((config, chosen)) = choose(accepted.client_hello().server_name())? else {
             let _ = tcp.write_all(&UNRECOGNIZED_NAME).await;
             return None
