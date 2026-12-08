@@ -9,7 +9,8 @@ pub(super) fn cacheline() -> u64 {
 }
 
 fn hash_number(d: &Directive) -> Result<u64, String> {
-    if atoi(&d.args[0]) { Ok(d.args[0].parse().unwrap_or_default()) } else { Err(format!("\"{}\" directive invalid number in {}", d.name, d.at)) }
+    let arg = d.args.first().map_or("", String::as_str);
+    if atoi(arg) { Ok(arg.parse().unwrap_or_default()) } else { Err(format!("\"{}\" directive invalid number in {}", d.name, d.at)) }
 }
 
 fn hash_numbers(block: &[Directive]) -> Result<(), String> {
