@@ -20,6 +20,13 @@ fn ssl_buffer_size_below_what_rustls_makes_is_refused_in_a_server_without_a_cert
 }
 
 #[test]
+fn ssl_buffer_size_below_what_rustls_makes_is_accepted_with_an_inherited_certificate_in_a_server_without_tls() {
+    let inherited = |listen: &str| build_text(&format!("events {{ }} http {{ ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; server {{ listen {listen}; ssl_buffer_size 16; }} }}"));
+    assert_eq!(inherited("127.0.0.1:8080").unwrap().servers[0].level.ssl_buffer_size.as_ref().map(|b| b.0), Some(16));
+    assert_eq!(inherited("127.0.0.1:8443 ssl").unwrap_err(), "\"ssl_buffer_size\" below 27 bytes (16) is not implemented by twinx in t.conf:1");
+}
+
+#[test]
 fn shared_session_caches() {
     let c = build_text("http { server { ssl_session_cache builtin shared:SSL:1m; } server { ssl_session_cache builtin; } server { ssl_session_cache none; } }").unwrap();
     assert_eq!(c.servers.iter().map(|s| s.level.ssl_sessions.zone.is_some()).collect::<Vec<_>>(), [true, false, false]);
