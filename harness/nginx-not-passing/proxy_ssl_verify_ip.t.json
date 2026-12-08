@@ -1,0 +1,10 @@
+{
+  "subtests": {
+    "1 verify ipv4": "not ok",
+    "2 verify ipv6": "not ok",
+    "3 verify ipv4 dns fail": "not ok",
+    "4 verify ipv6 dns fail": "not ok",
+    "7 verify cn ipv4 fail": "not ok",
+    "8 verify cn ipv6 fail": "not ok"
+  }
+}

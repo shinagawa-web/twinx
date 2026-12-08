@@ -1,0 +1,3 @@
+{
+  "skip_all": "Win32API::File not installed"
+}

@@ -14,6 +14,7 @@ JUDGE = Path(__file__).resolve().parent / "judge.py"
 sys.path.insert(0, str(JUDGE.parent))
 import same_as_main
 import run_tests
+import nginx_not_passing
 DONE = "access_log_variables.t"
 OPEN = "map.t"
 
@@ -1233,6 +1234,69 @@ class TestStates(unittest.TestCase):
                 self.write(Path(tmp), toml, files)
                 with self.assertRaises(ValueError):
                     run_tests.states(Path(tmp))
+
+
+class NginxNotPassing(unittest.TestCase):
+    DEAD = {"planned": None, "skip_all": None, "tests": {}, "exit": 255, "stderr": "Execution of x.t aborted.\n"}
+    REFERENCE = {
+        "all_ok.t": {"tests": {"1 - get": "ok", "2 - head": "ok"}, "exit": 0},
+        "mixed.t": {"tests": {"10 - late": "not ok", "2 - head": "skip", "1 - get": "ok", "3": "not ok"}, "exit": 1},
+        "skipped.t": {"planned": 0, "skip_all": "not yet", "tests": {}, "exit": 0},
+        "dead.t": DEAD,
+    }
+
+    def written(self, tmp):
+        found = nginx_not_passing.records(self.REFERENCE, list(self.REFERENCE))
+        nginx_not_passing.write(found, tmp)
+        return found
+
+    def test_records_hold_what_the_judge_does_not_expect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.written(tmp)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["dead.t.json", "mixed.t.json", "skipped.t.json"])
+            read = run_tests.nginx_not_passing(list(self.REFERENCE), tmp)
+        self.assertEqual(read["all_ok.t"], {"subtests": {}, "skip_all": None, "did_not_run": None})
+        self.assertEqual(list(read["mixed.t"]["subtests"].items()),
+                         [("2 - head", "skip"), ("3", "not ok"), ("10 - late", "not ok")])
+        self.assertEqual(read["skipped.t"]["skip_all"], "not yet")
+        self.assertEqual(read["dead.t"]["did_not_run"], "Execution of x.t aborted.")
+        for name, result in self.REFERENCE.items():
+            ok = {k for k, s in result["tests"].items() if s == "ok"}
+            self.assertEqual(set(result["tests"]) - set(read[name]["subtests"]), ok)
+
+    def test_rewrite_drops_records_of_files_nginx_now_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.written(tmp)
+            (Path(tmp) / "notes.txt").write_text("kept")
+            nginx_not_passing.write({}, tmp)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["notes.txt"])
+
+    def test_a_file_missing_from_the_nginx_results_stops_the_record(self):
+        with self.assertRaisesRegex(ValueError, "not in the nginx results: gone.t"):
+            nginx_not_passing.records(self.REFERENCE, ["all_ok.t", "gone.t"])
+
+    def test_reader_refuses_malformed_records(self):
+        bad = {
+            "x.json": "{}",
+            "a.t.json": "{}",
+            "b.t.json": '{"subtests": {"1 - get": "ok"}}',
+            "c.t.json": '{"subtests": {"get": "not ok"}}',
+            "d.t.json": '{"other": 1}',
+            "e.t.json": '{"skip_all": ""}',
+            "f.t.json": '{"subtests": {}}',
+        }
+        for file, text in bad.items():
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / file).write_text(text)
+                with self.assertRaises(ValueError):
+                    run_tests.nginx_records(tmp)
+
+    def test_every_judged_file_appears_and_every_record_is_of_a_file_run(self):
+        names = run_tests.main_run_files()
+        read = run_tests.nginx_not_passing(names)
+        self.assertEqual(sorted(read), sorted(names))
+        self.assertLessEqual(set(run_tests.nginx_records()), set(names))
+        self.assertTrue(run_tests.nginx_records())
 
 
 if __name__ == "__main__":

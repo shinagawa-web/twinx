@@ -1,0 +1,6 @@
+{
+  "subtests": {
+    "7 host exists, sni exists, and host is not equal sni": "not ok",
+    "8 host not found, sni exists": "not ok"
+  }
+}

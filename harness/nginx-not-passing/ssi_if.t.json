@@ -1,0 +1,17 @@
+{
+  "subtests": {
+    "31 if if": "not ok",
+    "32 if elif": "not ok",
+    "33 if else": "not ok",
+    "34 elif if": "not ok",
+    "35 elif elif": "not ok",
+    "36 elif else": "not ok",
+    "37 else if": "not ok",
+    "38 else elif": "not ok",
+    "39 else else": "not ok",
+    "40 zigzag": "not ok",
+    "41 zagzig": "not ok",
+    "42 zigzag block": "not ok",
+    "43 zagzig block": "not ok"
+  }
+}
