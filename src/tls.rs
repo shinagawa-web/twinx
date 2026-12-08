@@ -405,6 +405,8 @@ pub struct ServerTls {
     depth: usize,
     named: Option<Named>,
     ocsp: Option<crate::ocsp::Ocsp>,
+    #[allow(dead_code)]
+    pub(crate) ktls: bool,
 }
 
 pub const BUILTIN: usize = 20480;
@@ -660,6 +662,7 @@ pub struct Options {
     pub stapling: Option<Stapling>,
     pub client_ca: Option<PathBuf>,
     pub tls13: Option<Vec<rustls::SupportedCipherSuite>>,
+    pub ktls: bool,
 }
 
 const CIPHER_NAMES: &[(rustls::CipherSuite, &str)] = &[
@@ -865,7 +868,8 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     let keys = Rotated::new(sessions.zone.map(|z| (z, sessions.timeout)), file)?;
     if sessions.tickets && !sessions.early_data { config.ticketer = Arc::new(Timed(keys, sessions.timeout, context)); }
     if sessions.early_data { config.max_early_data_size = 16384; }
-    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp })
+    config.enable_secret_extraction = options.ktls;
+    Ok(ServerTls { config: Arc::new(config), trusted, crls: options.crl.as_deref().map(crls).transpose()?, depth: options.depth, named, ocsp: options.ocsp, ktls: options.ktls })
 }
 
 impl ServerTls {
@@ -1589,6 +1593,42 @@ pub async fn connect(tcp: TcpStream, (peer, name): (IpAddr, Option<&str>), timeo
     }
 }
 
+const MAX_RECORD: usize = 16384 + 2048;
+
+#[allow(dead_code)]
+pub async fn read_record<S: tokio::io::AsyncRead + Unpin>(io: &mut S, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    use tokio::io::AsyncReadExt;
+    let start = buf.len();
+    buf.resize(start + 5, 0);
+    io.read_exact(&mut buf[start..]).await?;
+    let len = usize::from(u16::from_be_bytes([buf[start + 3], buf[start + 4]]));
+    if len > MAX_RECORD { return Err(std::io::ErrorKind::InvalidData.into()) }
+    buf.resize(start + 5 + len, 0);
+    io.read_exact(&mut buf[start + 5..]).await?;
+    Ok(5 + len)
+}
+
+async fn flush_tls<S: tokio::io::AsyncWrite + Unpin>(io: &mut S, conn: &mut rustls::ServerConnection) -> Option<()> {
+    let mut out = Vec::new();
+    while conn.wants_write() { conn.write_tls(&mut out).ok()?; }
+    if !out.is_empty() { io.write_all(&out).await.ok()?; }
+    Some(())
+}
+
+#[allow(dead_code)]
+pub async fn handshake_records<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: &mut S, conn: &mut rustls::ServerConnection) -> Option<()> {
+    let mut record = Vec::new();
+    loop {
+        flush_tls(io, conn).await?;
+        if !conn.is_handshaking() { return Some(()) }
+        record.clear();
+        read_record(io, &mut record).await.ok()?;
+        let mut data = &record[..];
+        while !data.is_empty() { if conn.read_tls(&mut data).ok()? == 0 { return None } }
+        if conn.process_new_packets().is_err() { let _ = flush_tls(io, conn).await; return None }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2073,7 +2113,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = dir();
         let names = [(&*dir.join("$ssl_server_name"), &*dir.join("k.pem"))];
         let files = (&names[..], None);
-        let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
+        let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
         let tls = server(files, Some(Some(Arc::new(CertCache::new(4, 60, 10)))), &[], options.clone()).unwrap();
         let addrs = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap());
         assert!(tls.for_connection(addrs, "c.pem").is_some());
@@ -2431,7 +2471,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let dir = dir();
         crate::stream::block_on(async {
             let (c, k) = (dir.join("c.pem"), dir.join("k.pem"));
-            let options = Options { verify: true, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None };
+            let options = Options { verify: true, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
             let tls = Arc::new(server((&[(&c, &k)], None), None, &[&c], options).unwrap());
             for signed in [true, false] {
                 let (l, addr) = listener().await;
@@ -2675,5 +2715,70 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(check("k", &pem("DH PARAMETERS", &[0x30, 0])).unwrap_err().starts_with("PEM_read_bio_DHparams(\"F\") failed (SSL: "));
         assert_eq!(dhparam(&dir.join("nosuch")).unwrap_err(), format!("BIO_new_file(\"{}\") failed", dir.join("nosuch").display()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn options_ktls_turns_on_secret_extraction_in_http_stream_and_mail_servers() {
+        let dir = dir();
+        let tls = "ssl_certificate c.pem; ssl_certificate_key k.pem;";
+        for (option, on) in [(Some("KTLS"), true), (Some("-KTLS"), false), (Some("SessionTicket,ktls"), true), (None, false)] {
+            let command = option.map_or_else(String::new, |o| format!("ssl_conf_command Options {o};"));
+            let build = |text: String| crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), Path::new("t")).unwrap(), &dir).unwrap();
+            let http = build(format!("http {{ server {{ listen 127.0.0.1:8443 ssl; {tls} {command} }} }}"));
+            let stream = build(format!("stream {{ server {{ listen 127.0.0.1:9443 ssl; {tls} {command} return x; }} }}"));
+            let mail = build(format!("mail {{ auth_http 127.0.0.1:1; server {{ listen 127.0.0.1:9993 ssl; protocol imap; {tls} {command} }} }}"));
+            let servers = [http.servers[0].tls.as_ref().unwrap(), stream.stream[0].tls.as_deref().unwrap(), mail.mail[0].tls.as_deref().unwrap()];
+            for server in servers {
+                assert_eq!((server.ktls, server.config.enable_secret_extraction), (on, on), "{option:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_read_stops_at_the_record_boundary() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let mut server = l.accept().await.unwrap().0;
+            client.write_all(&[0x16, 3, 3, 0, 3, b'a', b'b', b'c', b'a', b'p', b'p']).await.unwrap();
+            let mut record = vec![9];
+            assert_eq!(read_record(&mut server, &mut record).await.unwrap(), 8);
+            assert_eq!(record, [9, 0x16, 3, 3, 0, 3, b'a', b'b', b'c']);
+            let mut rest = [0u8; 3];
+            server.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, b"app");
+            client.write_all(&[0x17, 3, 3, 0xff, 0xff]).await.unwrap();
+            assert_eq!(read_record(&mut server, &mut Vec::new()).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        });
+    }
+
+    #[test]
+    fn a_record_exact_handshake_leaves_application_data_in_the_socket() {
+        use tokio::io::AsyncWriteExt;
+        let dir = dir();
+        crate::stream::block_on(async {
+            for protocols in ["TLSv1.2", "TLSv1.3"] {
+                let (l, addr) = listener().await;
+                let text = format!("stream {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols {protocols}; ssl_conf_command Options KTLS; return x; }} }}");
+                let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), Path::new("t")).unwrap(), &dir).unwrap();
+                let server = config.stream[0].tls.as_ref().unwrap().config.clone();
+                let accepted = crate::clock::spawn_local(async move {
+                    let mut tcp = l.accept().await.unwrap().0;
+                    let mut conn = rustls::ServerConnection::new(server).unwrap();
+                    handshake_records(&mut tcp, &mut conn).await.unwrap();
+                    let mut plain = [0u8; 16];
+                    let buffered = std::io::Read::read(&mut conn.reader(), &mut plain).is_ok();
+                    let mut record = Vec::new();
+                    read_record(&mut tcp, &mut record).await.unwrap();
+                    (buffered, record[0], conn.dangerous_extract_secrets().is_ok())
+                });
+                let mut stream = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client((true, false, [true, true]), None, None).unwrap()).await.unwrap();
+                stream.write_all(b"hello").await.unwrap();
+                stream.flush().await.unwrap();
+                assert_eq!(accepted.await.unwrap(), (false, 0x17, true), "{protocols}");
+                drop(stream);
+            }
+        });
     }
 }
