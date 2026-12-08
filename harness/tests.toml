@@ -467,7 +467,14 @@ judged = [
   "worker_shutdown_timeout_stream.t",
   "working_directory.t",
 ]
-pending = []
+pending = [
+  "h3_bpf.t",
+  "h3_bpf_upgrade.t",
+]
+root = [
+  "h3_bpf.t",
+  "h3_bpf_upgrade.t",
+]
 
 [out]
 "autoindex_win32.t" = "Windows only (Win32API::File)"
@@ -483,8 +490,6 @@ pending = []
 "gunzip_perl.t" = "no perl module"
 "gzip_flush.t" = "no perl module"
 "h2_priority_update.t" = "nginx 1.30.6 does not signal RFC 9218 priorities (SETTINGS_NO_RFC7540_PRIORITIES), so all 62 subtests skip"
-"h3_bpf.t" = "tests run as uid 65534, and it must be root"
-"h3_bpf_upgrade.t" = "needs TEST_NGINX_UNSAFE, then root"
 "http_location_predicate.t" = "needs nginx 1.31.5"
 "http_location_predicate_extra.t" = "needs nginx 1.31.5"
 "http_location_win32.t" = "Windows only"

@@ -2,6 +2,11 @@ name: extra tests on nginx
 
 on:
   workflow_dispatch:
+    inputs:
+      files:
+        description: "judged or pending files to run instead of the extra ones, separated by spaces"
+        required: false
+        default: ""
 
 concurrency:
   group: nginx-extra-${{ github.ref }}
@@ -26,13 +31,15 @@ jobs:
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
       - name: Run the extra tests on nginx
+        env:
+          FILES: ${{ inputs.files }}
         run: |
           mkdir -p "$RUNNER_TEMP/nginx-extra"
           mapfile -t files < <(python3 -I -c '
           import sys
           sys.path.insert(0, sys.argv[1])
           import run_tests
-          print("\n".join(run_tests.extra_run_files()))' "$PWD/harness")
+          print("\n".join(sys.argv[2].split() or run_tests.extra_run_files()))' "$PWD/harness" "$FILES")
           [ "${#files[@]}" -gt 0 ] || { echo "no extra tests to run" >&2; exit 1; }
           python3 harness/run_tests.py --nginx --out "$RUNNER_TEMP/nginx-extra/results.json" "${files[@]}"
 
