@@ -425,6 +425,8 @@ my @texts = (
 	'emerg "listen" directive "multipath" parameter is incompatible with "quic"',
 	'listen quic with ssl' => 'server { listen 127.0.0.1:8080 quic ssl; }',
 	'emerg "listen" directive "ssl" parameter is incompatible with "quic"',
+	'listen quic with http2' => 'server { listen 127.0.0.1:8080 quic http2; }',
+	'warn the "listen ... http2" directive is deprecated, use the "http2" directive instead',
 	'listen quic with so_keepalive' => 'server { listen 127.0.0.1:8080 quic so_keepalive=off; }',
 	'emerg "listen" directive "so_keepalive" parameter is incompatible with "quic"',
 	'listen quic with proxy_protocol' => 'server { listen 127.0.0.1:8080 quic proxy_protocol; }',
@@ -472,7 +474,21 @@ my @texts = (
 	'emerg access_log "a.log" already defined with conflicting parameters',
 );
 
-$t->plan(@http / 2 + @server / 2 + @texts / 3 + 4);
+my @logs = (
+	'listen quic with http2, the warning before the refusal'
+		=> 'server { listen 127.0.0.1:8080 quic http2; }',
+	'warn the "listen ... http2" directive is deprecated, use the "http2" directive instead'
+		. "\n" . 'emerg "listen" directive "http2" parameter is incompatible with "quic"',
+	'a warning on a line before a refusal'
+		=> "server { listen 127.0.0.1:8080 http2; }\nserver { listen 127.0.0.1:8081 quic ssl; }",
+	'warn the "listen ... http2" directive is deprecated, use the "http2" directive instead'
+		. "\n" . 'emerg "listen" directive "ssl" parameter is incompatible with "quic"',
+	'no warning from a line after a refusal'
+		=> "server { listen 127.0.0.1:8081 quic ssl; }\nserver { listen 127.0.0.1:8080 http2; }",
+	'emerg "listen" directive "ssl" parameter is incompatible with "quic"',
+);
+
+$t->plan(@http / 2 + @server / 2 + @texts / 3 + @logs / 3 + 4);
 
 my $d = $t->testdir();
 
@@ -508,6 +524,10 @@ while (my ($name, $conf) = splice @server, 0, 2) {
 while (my ($name, $conf, $text) = splice @texts, 0, 3) {
 	is(said($t, $conf =~ /^\{(.*)\}$/ ? $1 : "events { } http { %%TEST_GLOBALS_HTTP%% $conf }"),
 		$text, $name);
+}
+
+while (my ($name, $conf, $text) = splice @logs, 0, 3) {
+	is(said_all($t, "events { } http { %%TEST_GLOBALS_HTTP%% $conf }"), $text, $name);
 }
 
 $t->write_file_expand('nginx.conf', <<'END');
@@ -582,6 +602,17 @@ sub handshake {
 }
 
 sub said {
+	my $err = checked(@_);
+	return $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/m ? "$1 $2" : $err;
+}
+
+sub said_all {
+	my $err = checked(@_);
+	my @lines = $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/mg;
+	return @lines ? join "\n", map { "$lines[2 * $_] $lines[2 * $_ + 1]" } 0 .. $#lines / 2 : $err;
+}
+
+sub checked {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
 
@@ -604,8 +635,7 @@ sub said {
 
 	unlink "$d/nginx.pid";
 
-	my $err = $t->read_file('test.err');
-	return $err =~ /\[(emerg|warn)\] (?:\d+#\d+: )?(.*?)(?: in \S+:\d+)?$/m ? "$1 $2" : $err;
+	return $t->read_file('test.err');
 }
 
 sub start {
