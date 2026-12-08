@@ -644,12 +644,6 @@ impl Staple {
     }
 }
 
-pub const MIN_BUFFER: u64 = 27;
-
-fn fragment(size: Option<u64>) -> Option<usize> {
-    size.filter(|s| *s < 16384).map(|s| s.max(MIN_BUFFER) as usize + 5)
-}
-
 #[derive(Debug, Clone)]
 pub struct Options {
     pub verify: bool,
@@ -882,14 +876,6 @@ impl ServerTls {
     pub fn with_alpns(mut self, protocols: Vec<Vec<u8>>) -> ServerTls {
         let mut config = (*self.config).clone();
         config.alpn_protocols = protocols;
-        self.config = Arc::new(config);
-        self
-    }
-
-    pub fn with_buffer(mut self, size: Option<u64>) -> ServerTls {
-        let Some(fragment) = fragment(size) else { return self };
-        let mut config = (*self.config).clone();
-        config.max_fragment_size = Some(fragment);
         self.config = Arc::new(config);
         self
     }
@@ -1380,7 +1366,6 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     let ciphers = hello.cipher_suites().iter().map(|c| cipher(u16::from(*c))).collect::<Vec<_>>().join(":");
     let curves = hello.named_groups().unwrap_or_default().iter().map(|g| curve(u16::from(*g))).collect::<Vec<_>>().join(":");
     let mut for_connection = (*tls.for_connection(addrs, &name)?).clone();
-    if server.tls.is_none() { for_connection.max_fragment_size = fragment(server.level.ssl_buffer_size.as_ref().map(|b| b.0)); }
     let h2 = crate::http::http2(config, listen, server).then_some(&b"h2"[..]);
     let was = Arc::new(Mutex::new(None));
     let current = hello.server_name().map(str::to_string);
@@ -1405,7 +1390,7 @@ async fn handshake<'a>(mut tcp: TcpStream, config: &'a Config, listen: SocketAdd
     let mut stream = stream;
     let mut early_data = Vec::new();
     if let Some(mut early) = stream.get_mut().1.early_data() { std::io::Read::read_to_end(&mut early, &mut early_data).ok()?; }
-    let most = server.level.ssl_buffer_size.as_ref().map(|b| b.0).filter(|b| *b < MIN_BUFFER).map(|b| b as usize);
+    let most = server.level.ssl_buffer_size.as_ref().map(|b| b.0).filter(|b| *b < 16384).map(|b| b as usize);
     Some((stream, tls, Session { protocol, server_name: sent.unwrap_or(name), resumed_name, reused, id, cipher, ciphers, curve, curves, alpn, early: !early_data.is_empty(), early_data, ..Session::default() }, most))
 }
 
@@ -2392,6 +2377,51 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let mut buf = [0u8; 4];
             client.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf, b"pong");
+        });
+    }
+
+    #[test]
+    fn splits_only_application_data_at_ssl_buffer_size() {
+        use tokio::io::AsyncReadExt;
+        let dir = dir();
+        crate::stream::block_on(async {
+            let (l, addr) = listener().await;
+            let text = format!("events {{ }} http {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_buffer_size 64; }} }}");
+            let config = Arc::new(crate::conf::build(&crate::config::parse(&text, Path::new("t")).unwrap(), &dir).unwrap());
+            let served = crate::clock::spawn_local(async move {
+                let mut server = accept(l.accept().await.unwrap().0, &config, addr).await.unwrap().0;
+                assert!(crate::stream::write_all(&mut server, &[b'x'; 1000], None).await);
+                server.shutdown().await.unwrap();
+            });
+            let tls = client((false, true, [true, true]), None, None).unwrap();
+            let mut conn = rustls::ClientConnection::new(tls, "localhost".try_into().unwrap()).unwrap();
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            let (mut handshake, mut after, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+            loop {
+                while conn.wants_write() {
+                    let mut out = Vec::new();
+                    conn.write_tls(&mut out).unwrap();
+                    tcp.write_all(&out).await.unwrap();
+                }
+                let mut buf = vec![0u8; 65536];
+                let n = tcp.read(&mut buf).await.unwrap();
+                if n == 0 { break }
+                if conn.is_handshaking() { handshake.extend_from_slice(&buf[..n]) } else { after.extend_from_slice(&buf[..n]) }
+                conn.read_tls(&mut &buf[..n]).unwrap();
+                conn.process_new_packets().unwrap();
+                let _ = std::io::Read::read_to_end(&mut conn.reader(), &mut plain);
+            }
+            served.await.unwrap();
+            assert_eq!(plain, vec![b'x'; 1000]);
+            let lengths = |wire: &[u8]| {
+                let (mut at, mut all) = (0, Vec::new());
+                while at + 5 <= wire.len() { let n = u16::from_be_bytes([wire[at + 3], wire[at + 4]]) as usize; all.push(n); at += 5 + n; }
+                all
+            };
+            let (handshake, after) = (lengths(&handshake), lengths(&after));
+            assert!(handshake.iter().any(|n| *n > 64 + 17), "{handshake:?}");
+            assert_eq!(after.iter().filter(|n| **n == 64 + 17).count(), 15, "{after:?}");
+            assert_eq!(after.iter().filter(|n| **n == 40 + 17).count(), 1, "{after:?}");
         });
     }
 
