@@ -22,6 +22,7 @@ pub fn fds() -> Vec<std::os::fd::RawFd> {
 pub fn bind(config: &Config) -> Result<(), String> {
     let mut addrs = Vec::new();
     for addr in config.stream.iter().flat_map(|s| &s.udp_listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    crate::http::fold(&mut addrs, |a| config.stream.iter().any(|s| s.binds.contains(&(*a, true))));
     let listening = |addr: SocketAddr| config.stream.iter().flat_map(|s| &s.udp_sockets).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
     let clones = |addr: SocketAddr| if listening(addr).reuseport && config.master_process { config.workers.max(1) } else { 1 };
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -239,14 +240,14 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
     let sessions: Sessions = Rc::default();
     let mut buf = vec![0u8; 65536];
     let mut next = 0u64;
-    let mut servers: Vec<_> = config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).collect();
-    servers.sort_by_key(|s| !s.defaults.contains(&addr));
-    let limit = servers.first().map_or(0, |s| s.requests);
+    let limit = |addr: SocketAddr| config.stream.iter().filter(|s| s.udp_listen.contains(&addr)).min_by_key(|s| !s.defaults.contains(&addr)).map_or(0, |s| s.requests);
     let raw = crate::unix::is(&addr) || (addr.ip().is_unspecified() && want_pktinfo(&socket, addr));
     loop {
         let Ok((n, peer, to)) = recv(&socket, &mut buf, raw).await else { tokio::time::sleep(std::time::Duration::from_millis(10)).await; continue };
         let data = buf[..n].to_vec();
         let key = (peer, to);
+        let listen = to.map(|ip| SocketAddr::new(ip, addr.port())).filter(|l| addr.ip().is_unspecified() && config.stream.iter().any(|s| s.udp_listen.contains(l))).unwrap_or(addr);
+        let limit = limit(listen);
         let shared = peer != crate::unix::PEER;
         let mut held = sessions.borrow_mut();
         let data = match held.get_mut(&key).filter(|_| shared) {
@@ -273,7 +274,7 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
             None if addr.ip().is_unspecified() => socket.local_addr().unwrap_or(addr),
             None => addr,
         };
-        crate::clock::spawn_local(crate::stream_proxy::serve_udp(config.clone(), datagrams, (addr, peer, local)));
+        crate::clock::spawn_local(crate::stream_proxy::serve_udp(config.clone(), datagrams, (listen, peer, local)));
     }
 }
 

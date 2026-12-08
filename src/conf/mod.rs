@@ -376,9 +376,9 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
         "only chooses nginx's connection processing method; twinx has its own, and the answers are the same. twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`, `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`.",
     ),
     (
-        "differs",
+        "validated",
         "listen ... bind",
-        "in http, twinx opens one socket on the wildcard address of a port and finds the server by the local address of the connection, as nginx does, unless the address has `bind` or an option that implies it. In stream and mail, twinx still gives every address a socket of its own beside a wildcard listen on the port, so `ss -ltn` lists one more socket and an address that is not on the host fails to bind where nginx starts.",
+        "in http, stream (tcp and udp apart) and mail, twinx opens one socket on the wildcard address of a port and finds the server by the local address of the connection, as nginx does, unless the address has `bind` or an option that implies it; bind()ed addresses are opened before the wildcard, so the same `Address already in use` stops the start.",
     ),
     (
         "validated",
@@ -1222,13 +1222,14 @@ impl Builder<'_> {
             let mut listen = Vec::new();
             let mut guessed = None;
             let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
-            let mut sockets = Vec::new();
+            let (mut sockets, mut binds) = (Vec::new(), Vec::new());
             for e in inner.iter().filter(|e| e.name == "listen") {
                 let addr = listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
                 let params = listening(&e.args[1..], &e.at, &["bind", "ssl", "proxy_protocol", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "multipath", "so_keepalive="])?;
                 if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
                 seen.push(addr);
                 if params != Listening::default() { sockets.push((addr, params)) }
+                if e.args[1..].iter().any(|p| p != "ssl" && p != "proxy_protocol") { binds.push(addr) }
                 listen.push(addr);
                 if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
                 if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
@@ -1241,7 +1242,7 @@ impl Builder<'_> {
             let caps = l.capabilities[i].clone().unwrap_or_else(|| protocol.default_capabilities());
             let name = l.server_name.clone().unwrap_or_else(|| crate::vars::hostname().to_lowercase());
             let mut server = crate::mail::Server::new(listen, protocol, name, &caps, l.auth[i].unwrap_or_else(|| protocol.default_auth()));
-            server.sockets = sockets;
+            (server.sockets, server.binds) = (sockets, binds);
             server.timeout = l.timeout;
             server.proxy_timeout = l.proxy_timeout;
             server.pass_error_message = l.pass_error_message;
@@ -1474,6 +1475,7 @@ impl Builder<'_> {
                 if seen.contains(&(addr, udp)) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
                 seen.push((addr, udp));
                 if udp { server.udp_listen.push(addr) } else { server.listen.push(addr) }
+                if e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str())) { server.binds.push((addr, udp)) }
                 if e.args[1..].iter().any(|p| p == "proxy_protocol") { server.proxy_protocol_listen.push(addr) }
                 if e.args[1..].iter().any(|p| p == "ssl") { server.ssl_listen.push(addr) }
                 if e.args[1..].iter().any(|p| p == "default_server") {

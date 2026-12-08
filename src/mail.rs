@@ -69,6 +69,7 @@ pub enum Starttls { #[default] Off, On, Only }
 pub struct Server {
     pub listen: Vec<SocketAddr>,
     pub sockets: Vec<(SocketAddr, crate::conf::Listening)>,
+    pub binds: Vec<SocketAddr>,
     pub protocol: Protocol,
     pub name: String,
     pub starttls: Starttls,
@@ -111,7 +112,7 @@ struct Replies {
 impl Server {
     pub fn new(listen: Vec<SocketAddr>, protocol: Protocol, name: String, capabilities: &[String], auth: u8) -> Server {
         let replies = replies(protocol, &name, capabilities, auth);
-        Server { listen, sockets: Vec::new(), protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, client_buffer: BUFFER, imap_client_buffer: BUFFER, proxy_buffer: BUFFER, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, auth, replies }
+        Server { listen, sockets: Vec::new(), binds: Vec::new(), protocol, name, starttls: Starttls::Off, tls: None, ssl: Vec::new(), verify: 0, pass_client_cert: false, max_errors: 5, timeout: Duration::from_secs(60), proxy_timeout: Duration::from_secs(24 * 3600), error_log: Vec::new(), auth_http: None, pass_error_message: false, proxy_protocol: Vec::new(), real_ip_from: Vec::new(), send_proxy_protocol: false, smtp_auth: false, xclient: true, auth_http_headers: String::new(), resolver: None, client_buffer: BUFFER, imap_client_buffer: BUFFER, proxy_buffer: BUFFER, auth_http_timeout: Duration::from_secs(60), greeting_delay: Duration::ZERO, auth, replies }
     }
 }
 
