@@ -12,12 +12,21 @@ fn hash_number(d: &Directive) -> Result<u64, String> {
     if atoi(&d.args[0]) { Ok(d.args[0].parse().unwrap_or_default()) } else { Err(format!("\"{}\" directive invalid number in {}", d.name, d.at)) }
 }
 
-pub(super) fn hash_numbers(block: &[Directive]) -> Result<(), String> {
+fn hash_numbers(block: &[Directive]) -> Result<(), String> {
     for d in block {
         if d.name.ends_with("_hash_max_size") || d.name.ends_with("_hash_bucket_size") { hash_number(d)?; }
         if let Some(inner) = d.block.as_deref() { if !matches!(d.name.as_str(), "types" | "map" | "geo" | "split_clients") { hash_numbers(inner)? } }
     }
     Ok(())
+}
+
+pub(super) fn numbers_and_maps(block: &[Directive]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for d in block {
+        hash_numbers(std::slice::from_ref(d))?;
+        if d.name == "map" { out.extend(map_hash(block, d)?) }
+    }
+    Ok(out)
 }
 
 fn hash_bucket(d: Option<&Directive>, default: u64) -> Result<u64, String> {
@@ -247,19 +256,15 @@ pub(super) fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
         let around = http.headers.clone();
         walk(d.block.as_deref().unwrap_or_default(), sizes, Some(&names), &names, &mut http, &around, (cache, false), &mut out)?;
     }
-    out.extend(map_hashes(block)?);
     Ok(out)
 }
 
-pub(super) fn map_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
+fn map_hash(block: &[Directive], map: &Directive) -> Result<Vec<String>, String> {
     let bucket = hash_bucket(block.iter().rfind(|d| d.name == "map_hash_bucket_size"), cacheline())?;
     let max = block.iter().rfind(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
-    let mut out = Vec::new();
-    for map in block.iter().filter(|d| d.name == "map") {
-        let keys = map_keys(map);
-        if !keys.is_empty() { out.extend(keys.build("map_hash", max, bucket)?) }
-    }
-    Ok(out)
+    let keys = map_keys(map);
+    if keys.is_empty() { return Ok(Vec::new()) }
+    keys.build("map_hash", max, bucket)
 }
 
 pub(super) fn variables_hash(block: &[Directive]) -> Result<(), String> {
