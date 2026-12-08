@@ -68,7 +68,7 @@ $ echo $?
 0
 ```
 
-The exit status is 0 when it reads to the end, 1 when nginx would refuse the configuration or the file cannot be read, and 2 when it is not given one file. More in [docs/check.md](docs/check.md).
+The exit status is 0 when it reads to the end with no unknown directive, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`), when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. More in [docs/check.md](docs/check.md).
 
 ## Explaining a request
 
