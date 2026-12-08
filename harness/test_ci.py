@@ -1257,7 +1257,7 @@ class BuildCopyTest(unittest.TestCase):
             script = "\n".join([
                 "set -euo pipefail", 'OUT="$CI_DIR/out"',
                 self.function("unit"), self.function("ci_tests"),
-                "copy_tree() { :; }", "fetch() { :; }", "unit_tests() { :; }",
+                "copy_tree() { :; }", "fetch() { :; }", "compile_unit_tests() { :; }", "unit_tests() { :; }",
                 "docker() { :; }", f"same_as_main() {{ {'true' if docs_only else 'false'}; }}", "unit"])
             subprocess.run(["bash", "-c", script], check=True, capture_output=True,
                            env={**os.environ, "CI_DIR": str(ci_dir), "IMAGE": "i", "CI_TESTS_IMAGE": "j"})
@@ -1279,7 +1279,8 @@ class BuildCopyTest(unittest.TestCase):
                 "set -euo pipefail", 'OUT="$CI_DIR/out"',
                 self.function("unit"), self.function("ci_tests"),
                 "copy_tree() { :; }", "fetch() { :; }", "same_as_main() { false; }",
-                'unit_tests() { touch "$CI_DIR/unit-started"; false; }',
+                'compile_unit_tests() { touch "$CI_DIR/compiled"; }',
+                'unit_tests() { [ -f "$CI_DIR/compiled" ] || exit 9; touch "$CI_DIR/unit-started"; false; }',
                 'docker() { [ "$1" != run ] && return 0; for _ in $(seq 50); do '
                 '[ -f "$CI_DIR/unit-started" ] && { echo ci-tests-ran; return 0; }; sleep 0.1; done; return 1; }',
                 "unit"])
