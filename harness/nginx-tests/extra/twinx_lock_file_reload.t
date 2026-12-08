@@ -40,14 +40,14 @@ http {
 
 END
 
-sub conf {
+my $conf_for = sub {
 	my ($lock, $text) = @_;
 	(my $c = $conf) =~ s/LOCK/$lock/;
 	$c =~ s/TEXT/$text/;
-	$t->write_file_expand('nginx.conf', $c);
-}
+	return $c;
+};
 
-sub reloaded {
+my $reloaded = sub {
 	my ($text) = @_;
 	for (1 .. 50) {
 		my $r = http_get('/') // '';
@@ -55,19 +55,19 @@ sub reloaded {
 		select undef, undef, undef, 0.2;
 	}
 	return 0;
-}
+};
 
 my $line = qr/\[emerg\] .*"lock_file" could not be changed, ignored/;
 
-conf('a.lock', 'first');
+$t->write_file_expand('nginx.conf', $conf_for->('a.lock', 'first'));
 $t->run();
 
-conf('a.lock', 'second');
+$t->write_file_expand('nginx.conf', $conf_for->('a.lock', 'second'));
 $t->reload();
-ok(reloaded('second'), 'same lock_file, reloaded');
+ok($reloaded->('second'), 'same lock_file, reloaded');
 unlike($t->read_file('error.log'), $line, 'same lock_file, no message');
 
-conf('b.lock', 'third');
+$t->write_file_expand('nginx.conf', $conf_for->('b.lock', 'third'));
 $t->reload();
-ok(reloaded('third'), 'changed lock_file, reloaded');
+ok($reloaded->('third'), 'changed lock_file, reloaded');
 like($t->read_file('error.log'), $line, 'changed lock_file, could not be changed');
