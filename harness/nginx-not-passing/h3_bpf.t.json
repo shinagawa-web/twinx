@@ -4,7 +4,7 @@
     "8 quic_bpf change on reload": "not ok"
   },
   "why": {
-    "5 new connections after reload": "fails intermittently on nginx 1.30.6 (failed in run 48023850994, passed in 48024056272)",
+    "5 new connections after reload": "fails on nginx 1.30.6 in runs 48023850994, 48025287625 and 48025313620 (passed once, in 48024056272)",
     "8 quic_bpf change on reload": "nginx 1.30.6 keeps the old group silently on reload: it has no \"cannot change\" path, so the message the test looks for is never logged"
   }
 }
