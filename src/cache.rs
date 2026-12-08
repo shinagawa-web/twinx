@@ -457,20 +457,17 @@ impl Zone {
         let _ = owner_dirs(file.parent().unwrap_or(dir)).and_then(|()| write_numbered(&file, &encode(key, e))).and_then(|temp| std::fs::rename(&temp, &file).inspect_err(|_| { let _ = std::fs::remove_file(&temp); }));
     }
 
-    fn save_through(&self, key: &str, e: &Entry, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<(), String> {
+    fn save_through(&self, key: &str, e: &Entry, mut temp: Temp) -> Result<(), String> {
         let Some(dir) = &self.dir else { return Ok(()) };
-        temp_dir_there(temp_dir, levels)?;
-        let (mut f, temp) = crate::spool::open_new(temp_dir, levels)?;
         let file = self.file(dir, key);
-        let moved = std::io::Write::write_all(&mut f, &encode(key, e)).and_then(|()| { drop(f); owner_dirs(file.parent().unwrap_or(dir)) })
-            .and_then(|()| std::fs::rename(&temp, &file).or_else(|_| {
+        let moved = std::io::Write::write_all(&mut temp.0, &encode(key, e)).and_then(|()| owner_dirs(file.parent().unwrap_or(dir)))
+            .and_then(|()| std::fs::rename(&temp.1, &file).or_else(|_| {
                 let part = numbered(&file, 1);
-                let copied = std::fs::copy(&temp, &part).and_then(|_| std::fs::rename(&part, &file));
+                let copied = std::fs::copy(&temp.1, &part).and_then(|_| std::fs::rename(&part, &file));
                 if copied.is_err() { let _ = std::fs::remove_file(&part); }
                 copied
             }));
-        let _ = std::fs::remove_file(&temp);
-        moved.map_err(|err| crate::spool::failed("rename()", &temp, &err))
+        moved.map_err(|err| crate::spool::failed("rename()", &temp.1, &err))
     }
 
     pub fn get(&self, key: &str) -> Option<Entry> {
@@ -501,13 +498,13 @@ impl Zone {
         self.save(key, e);
     }
 
-    pub fn temp_ready(&self, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<(), String> {
-        if self.dir.is_none() { return Ok(()) }
+    pub fn temp_open(&self, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<Option<Temp>, String> {
+        if self.dir.is_none() { return Ok(None) }
         temp_dir_there(temp_dir, levels)?;
-        crate::spool::open_new(temp_dir, levels).map(|(_, temp)| { let _ = std::fs::remove_file(&temp); })
+        crate::spool::open_new(temp_dir, levels).map(|(file, path)| Some(Temp(file, path)))
     }
 
-    pub fn put(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, Vec<(String, String)>), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<(&std::path::Path, &[usize])>) -> Option<String> {
+    pub fn put(&self, (key, at): (&str, &str), (status, ctype, headers, body): (u16, Option<String>, Vec<(String, String)>, Vec<u8>), (length, line, upstream): (Option<usize>, Option<String>, Vec<(String, String)>), (until, updating, error): (i64, i64, i64), (vary, request): (Vec<String>, &[(String, String)]), temp: Option<Temp>) -> Option<String> {
         let variant = variant(&vary, request);
         let key = if at == key || (!vary.is_empty() && at == format!("{key}\n{variant}")) { at } else { key };
         let e = Entry { status, ctype, headers, body: Arc::new(body), length, line, upstream, until, updating, error, vary, variant, stamp: None };
@@ -547,6 +544,15 @@ impl Zone {
             let aged = Duration::from_millis(u64::try_from(since.saturating_add(age) - now).unwrap_or(0));
             tokio::time::sleep(aged.min(deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(500))).await;
         }
+    }
+}
+
+#[derive(Debug)]
+pub struct Temp(std::fs::File, std::path::PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.1);
     }
 }
 
@@ -853,7 +859,9 @@ mod tests {
         let valid = (crate::clock::seconds() + 60, 0, 0);
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let temp_dir = dir.join("temp");
-        for (key, temp) in [("a", None), ("b", Some((temp_dir.as_path(), [1, 2].as_slice())))] {
+        for (key, through) in [("a", false), ("b", true)] {
+            let temp = through.then(|| z.temp_open((temp_dir.as_path(), [1, 2].as_slice())).unwrap()).flatten();
+            assert_eq!(temp.is_some(), through);
             assert!(z.put((key, key), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), valid, (Vec::new(), &[]), temp).is_none());
             let file = z.file(&dir, key);
             assert!(file.is_file());
