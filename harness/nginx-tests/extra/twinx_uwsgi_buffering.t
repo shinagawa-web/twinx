@@ -82,26 +82,14 @@ for my $r (@rows) {
 }
 $t->plan($tests + 2 * @early + @conf);
 
+my @fine = map { $_->[1] } grep { $_->[2] eq 'accepted' } @conf;
+my $together = @fine ? start($t, port(8082), conf(@fine)) : '';
+
 for my $c (@conf) {
 	my ($name, $set, $expect) = @$c;
-	is(start($t, port(8082), <<"END"), $expect, $name);
-events {
-}
-
-http {
-    %%TEST_GLOBALS_HTTP%%
-
-    server {
-        listen       127.0.0.1:8080;
-        server_name  localhost;
-
-        location / {
-            uwsgi_pass 127.0.0.1:%%PORT_8081%%;
-            $set
-        }
-    }
-}
-END
+	my $got = $expect eq 'accepted' && $together eq 'accepted'
+		? 'accepted' : start($t, port(8082), conf($set));
+	is($got, $expect, $name);
 }
 
 my $locations = '';
@@ -147,23 +135,32 @@ $t->write_file('connections', '');
 $t->run_daemon(\&uwsgi_daemon, $t);
 $t->run()->waitforsocket('127.0.0.1:' . port(8081));
 
+my @held = grep { defined $rows[$_][4] } 0 .. $#rows;
+my @blocking = grep { $rows[$_][1] =~ /buffering off|max_temp_file_size 0;/ } @held;
+my %blocking = map { $_ => 1 } @blocking;
+my %socket;
+for my $n ((grep { !$blocking{$_} } @held), @blocking) {
+	select undef, undef, undef, 0.2 if $blocking{$n};
+	$socket{$n} = http_get("/$n/?$rows[$n][2]", start => 1);
+}
+select undef, undef, undef, 2;
+
+my (%answer, %took);
+for my $n (0 .. $#rows) {
+	if (defined $rows[$n][4]) {
+		$answer{$n} = http_end($socket{$n});
+		next;
+	}
+	my $start = time();
+	$answer{$n} = http_get("/$n/?$rows[$n][2]");
+	$took{$n} = time() - $start;
+}
+
 for my $n (0 .. $#rows) {
 	my ($name, $set, $query, $status, $held, $slow) = @{$rows[$n]};
 	my $what = "$name: " . ($set || 'defaults') . ", $query";
-
-	my $before = log_warnings();
-	my $start = time();
-	my $r;
-
-	if (defined $held) {
-		my $s = http_get("/$n/?$query", start => 1);
-		select undef, undef, undef, 2;
-		$r = http_end($s);
-	} else {
-		$r = http_get("/$n/?$query");
-	}
-
-	my $took = time() - $start;
+	my $r = $answer{$n};
+	my $took = $took{$n};
 	my ($size) = $query =~ /b=(\d+)/;
 
 	like($r, qr!^HTTP/1\.1 $status !, "$what: status");
@@ -176,7 +173,7 @@ for my $n (0 .. $#rows) {
 		is($sent, $status == 200 ? 'header' : 'no header', "$what: header");
 	}
 
-	is(log_warnings() - $before, $held, "$what: temporary file")
+	is(log_warnings($n), $held, "$what: temporary file")
 		if defined $held;
 	is($took >= 1 ? 1 : 0, $slow, "$what: a second or more")
 		if defined $slow;
@@ -213,9 +210,34 @@ for my $n (0 .. $#early) {
 undef $t;
 
 sub log_warnings {
+	my ($n) = @_;
 	my $log = $t->read_file('uwsgi.log');
-	my $count = () = $log =~ /an upstream response is buffered to a temporary file/g;
+	my $count = () = $log =~ m!an upstream response is buffered to a temporary file[^\n]*request: "GET /$n/\?!g;
 	return $count;
+}
+
+sub conf {
+	my $locations = '';
+	for my $n (0 .. $#_) {
+		$locations .= "        location /$n/ {\n"
+			. "            uwsgi_pass 127.0.0.1:%%PORT_8081%%;\n"
+			. "            $_[$n]\n"
+			. "        }\n";
+	}
+	return <<"END";
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen       127.0.0.1:8080;
+        server_name  localhost;
+
+$locations    }
+}
+END
 }
 
 sub connections {
