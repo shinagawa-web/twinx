@@ -322,4 +322,11 @@ verdict() {
     --verdict "$OUT/verdict.json" --comment "$OUT/comment.md"
 }
 
+merge_base() {
+  local base
+  base=$(git merge-base HEAD "refs/remotes/origin/${BASE_REF:-main}")
+  [[ "$base" =~ ^[0-9a-f]{40}$ ]] || return 1
+  echo "$base"
+}
+
 "$1"

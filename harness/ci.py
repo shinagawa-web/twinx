@@ -207,7 +207,7 @@ def markdown(verdict):
     if verdict.get("docs_only"):
         lines += [*pr_extra_lines(verdict),
                   f"- Docs only, not measured: the pull request changes only {same_as_main.DESCRIPTION}",
-                  "", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
+                  "", f"base `{verdict['base'][:7]}` (merge-base with main), pull request head `{verdict['head'][:7]}`"]
         return "\n".join(lines) + "\n"
     if verdict.get("main_states_invalid"):
         lines.append(f"- main's test states are invalid: {code(verdict['main_states_invalid'])}; "
@@ -223,14 +223,14 @@ def markdown(verdict):
     else:
         lines.append("- Failing: " + (", ".join(capped(map(code, verdict["failing"]), MAX_FILES))
                                       or "none"))
-    lines += ["", f"main `{verdict['base'][:7]}`, pull request head `{verdict['head'][:7]}`"]
+    lines += ["", f"base `{verdict['base'][:7]}` (merge-base with main), pull request head `{verdict['head'][:7]}`"]
     return "\n".join(lines) + "\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description="Decide whether a pull request into main passes ci.")
     parser.add_argument("--branch", required=True)
-    parser.add_argument("--base", required=True, help="the main commit the pull request is judged against")
+    parser.add_argument("--base", required=True, help="the merge-base of the pull request head with main")
     parser.add_argument("--head", required=True, help="the pull request head commit")
     parser.add_argument("--build", required=True, choices=["success", "failure", "skipped"])
     parser.add_argument("--test", required=True, choices=["success", "failure", "skipped"])
