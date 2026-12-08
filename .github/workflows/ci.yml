@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   shard:
-    name: nginx-tests ${{ matrix.shard }}/1
+    name: nginx-tests ${{ matrix.shard }}/2
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -110,7 +110,7 @@ jobs:
           sys.path.insert(0, sys.argv[1])
           import run_tests
           files = run_tests.run_files()
-          print(json.dumps(run_tests.plan_split(files, 1, run_tests.planned_seconds(files))))' \
+          print(json.dumps(run_tests.plan_split(files, 2, run_tests.planned_seconds(files))))' \
             "$PWD/harness" > "$CI_DIR/out/split.json"
 
       - name: Measure the pull request
@@ -118,7 +118,7 @@ jobs:
         env:
           BASE: ${{ steps.base.outputs.sha }}
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
-          SHARD: ${{ matrix.shard }}/1
+          SHARD: ${{ matrix.shard }}/2
           VERDICT_STEP: 'true'
         run: harness/ci.sh pr
 
@@ -247,7 +247,7 @@ jobs:
           problem=
           [ "$SHARD_RESULT" = success ] || problem="the nginx-tests shards did not finish ($SHARD_RESULT)"
           [ "$UNIT_RESULT" = success ] || problem="${problem:+$problem; }the unit-test job did not finish ($UNIT_RESULT)"
-          for i in 1; do
+          for i in 1 2; do
             d="$RUNNER_TEMP/parts-download/ci-part-shard-$i-$PR_NUMBER"
             [ -d "$d" ] && cp -r "$d" "$PARTS/shard-$i" || problem="${problem:+$problem; }no results from shard $i"
           done
