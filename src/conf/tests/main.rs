@@ -312,3 +312,17 @@ fn debug_connection_is_ignored_with_nginx_warning_as_in_a_build_without_debug() 
     assert!(notes.is_empty(), "{notes:?}");
     assert_eq!(build_text("debug_connection 127.0.0.1;\nevents { }").unwrap_err(), "\"debug_connection\" directive is not allowed here in t.conf:1");
 }
+
+#[test]
+fn a_transparent_bind_anywhere_marks_the_configuration() {
+    for (conf, transparent) in [
+        ("http { }", false),
+        ("http { server { location / { proxy_bind 127.0.0.2; } } }", false),
+        ("http { server { location / { proxy_bind 127.0.0.2 transparent; } } }", true),
+        ("http { server { location / { fastcgi_bind $remote_addr transparent; } } }", true),
+        ("http { proxy_bind 127.0.0.2 transparent; server { proxy_bind off; } }", true),
+        ("stream { server { listen 127.0.0.1:8080; proxy_pass 127.0.0.1:8081; proxy_bind 127.0.0.2 transparent; } }", true),
+    ] {
+        assert_eq!(build_text(conf).unwrap().transparent, transparent, "{conf}");
+    }
+}

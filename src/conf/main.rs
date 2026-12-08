@@ -4,6 +4,10 @@ pub(super) fn user(d: &Directive) -> Result<User, String> {
     account(&d.args[0], d.args.get(1).unwrap_or(&d.args[0]), &format!(" in {}", d.at))
 }
 
+pub(super) fn transparent(level: &[Directive]) -> bool {
+    level.iter().any(|d| (d.name.ends_with("_bind") && d.args.get(1).is_some_and(|a| a == "transparent")) || d.block.as_deref().is_some_and(transparent))
+}
+
 pub(super) fn default_user() -> Result<User, String> {
     let group = if unsafe { libc::getgrnam(c"nobody".as_ptr()).is_null() && !libc::getgrnam(c"nogroup".as_ptr()).is_null() } { "nogroup" } else { "nobody" };
     account("nobody", group, "")

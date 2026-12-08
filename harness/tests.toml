@@ -181,6 +181,7 @@ judged = [
   "proxy.t",
   "proxy_available.t",
   "proxy_bind.t",
+  "proxy_bind_transparent_capability.t",
   "proxy_cache.t",
   "proxy_cache_bypass.t",
   "proxy_cache_chunked.t",
@@ -467,7 +468,6 @@ judged = [
   "working_directory.t",
 ]
 pending = [
-  "proxy_bind_transparent_capability.t",
   "ssl_engine_keys.t",
   "ssl_provider_keys.t",
 ]
