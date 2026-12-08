@@ -42,6 +42,8 @@ mod mp4;
 mod nginx_directives;
 mod ofc;
 #[allow(dead_code)]
+mod pkcs11;
+#[allow(dead_code)]
 mod nginx_variables;
 mod ocsp;
 mod resolver;
