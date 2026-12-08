@@ -78,6 +78,7 @@ pub fn tick_instant() -> Instant {
     at + Duration::from_millis(tick_msec().saturating_sub(ms))
 }
 
+#[allow(clippy::disallowed_methods)]
 pub fn spawn_local<F>(fut: F) -> tokio::task::JoinHandle<F::Output> where F: Future + 'static, F::Output: 'static {
     tokio::task::spawn_local(async move {
         let mut fut = std::pin::pin!(fut);

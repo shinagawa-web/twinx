@@ -23,6 +23,9 @@ pwhash = "1"
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
 quinn-proto = { version = "0.11", default-features = false }
 
+[lints.clippy]
+disallowed_methods = "deny"
+
 [patch.crates-io]
 quinn-proto = { path = "vendor/quinn-proto" }
 

@@ -712,7 +712,7 @@ impl Upstream {
         cache.waker = Some(Waker::noop().clone());
         drop(cache);
         CACHES.with_borrow_mut(|c| c.push(Arc::downgrade(self)));
-        tokio::task::spawn_local(watch(Arc::downgrade(self)));
+        crate::clock::spawn_local(watch(Arc::downgrade(self)));
     }
 
     fn sweep(&self, waker: &Waker) -> Option<Option<Instant>> {

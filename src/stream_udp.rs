@@ -42,7 +42,7 @@ pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
     sockets.into_iter().filter_map(|(socket, addr)| {
         socket.set_nonblocking(true).ok()?;
         let socket = tokio::net::UdpSocket::from_std(socket).ok()?;
-        Some(tokio::task::spawn_local(receive(config.clone(), Rc::new(socket), addr)))
+        Some(crate::clock::spawn_local(receive(config.clone(), Rc::new(socket), addr)))
     }).collect()
 }
 
@@ -231,7 +231,7 @@ async fn receive(config: Arc<Config>, socket: Rc<tokio::net::UdpSocket>, addr: S
             None if addr.ip().is_unspecified() => socket.local_addr().unwrap_or(addr),
             None => addr,
         };
-        tokio::task::spawn_local(crate::stream_proxy::serve_udp(config.clone(), datagrams, (addr, peer, local)));
+        crate::clock::spawn_local(crate::stream_proxy::serve_udp(config.clone(), datagrams, (addr, peer, local)));
     }
 }
 
@@ -249,7 +249,7 @@ mod tests {
             let dir = std::env::temp_dir();
             let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t.conf")).unwrap(), &dir).unwrap());
             front.set_nonblocking(true).unwrap();
-            tokio::task::spawn_local(receive(config, Rc::new(tokio::net::UdpSocket::from_std(front).unwrap()), addr));
+            crate::clock::spawn_local(receive(config, Rc::new(tokio::net::UdpSocket::from_std(front).unwrap()), addr));
             let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             for d in [b"a", b"b", b"c"] { client.send_to(d, addr).await.unwrap(); }
             let mut buf = [0u8; 8];

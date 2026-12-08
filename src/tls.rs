@@ -2248,7 +2248,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (l, addr) = listener().await;
             let text = format!("http {{ server {{ listen {addr} ssl; server_name localhost; ssl_certificate c.pem; ssl_certificate_key k.pem; }} server {{ listen {addr}; server_name virtual1; }} server {{ listen {addr}; server_name virtual2; ssl_reject_handshake on; }} }}");
             let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap());
-            let accepted = tokio::task::spawn_local(async move {
+            let accepted = crate::clock::spawn_local(async move {
                 let mut names = Vec::new();
                 for _ in 0..2 { names.push(accept(l.accept().await.unwrap().0, &config, addr).await.map(|a| a.1.server_name)); }
                 names
@@ -2266,7 +2266,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn a_chosen_server_may_reject_the_handshake() {
         crate::stream::block_on(async {
             let (l, addr) = listener().await;
-            let accepted = tokio::task::spawn_local(async move {
+            let accepted = crate::clock::spawn_local(async move {
                 let tcp = l.accept().await.unwrap().0;
                 accept_choosing(tcp, Duration::from_secs(5), |name| { assert_eq!(name, Some("virtual")); Some(None::<(Arc<ServerConfig>, ())>) }).await.is_none()
             });
@@ -2295,7 +2295,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(too_old(b"GET / HTTP/1.1\r\n"), None);
         crate::stream::block_on(async {
             let (l, addr) = listener().await;
-            let accepted = tokio::task::spawn_local(async move {
+            let accepted = crate::clock::spawn_local(async move {
                 let tcp = l.accept().await.unwrap().0;
                 accept_choosing(tcp, Duration::from_secs(5), |_| -> Option<Option<(Arc<ServerConfig>, ())>> { panic!("no server is chosen for it") }).await.is_none()
             });
@@ -2317,7 +2317,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let text = format!("stream {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_session_cache builtin; ssl_protocols TLSv1.2; return x; }} }}");
             let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), Path::new("t")).unwrap(), &dir).unwrap();
             let server = config.stream[0].tls.as_ref().unwrap().config.clone();
-            let accepted = tokio::task::spawn_local(async move {
+            let accepted = crate::clock::spawn_local(async move {
                 let mut ids = Vec::new();
                 for _ in 0..2 {
                     let (mut stream, (), id) = accept_choosing(l.accept().await.unwrap().0, Duration::from_secs(5), |_| Some(Some((server.clone(), ())))).await.unwrap();
@@ -2347,7 +2347,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let text = format!("http {{ server {{ listen {addr} ssl; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_verify_client optional_no_ca; ssl_trusted_certificate c.pem; }} }}");
             let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap());
             assert_eq!(config.servers[0].ssl, [addr]);
-            let accepted = tokio::task::spawn_local(async move { accept(l.accept().await.unwrap().0, &config, addr).await.unwrap() });
+            let accepted = crate::clock::spawn_local(async move { accept(l.accept().await.unwrap().0, &config, addr).await.unwrap() });
             let c = dir.join("c.pem");
             let tls = client((false, true, [true, true]), Some((&c, &dir.join("k.pem"), None)), None).unwrap();
             let mut client = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("localhost")), Duration::from_secs(5), &tls).await.unwrap();
@@ -2381,7 +2381,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             for signed in [true, false] {
                 let (l, addr) = listener().await;
                 let fixed = tls.clone();
-                let accepted = tokio::task::spawn_local(async move { accept_fixed(l.accept().await.unwrap().0, &fixed, Duration::from_secs(5)).await.unwrap().0 });
+                let accepted = crate::clock::spawn_local(async move { accept_fixed(l.accept().await.unwrap().0, &fixed, Duration::from_secs(5)).await.unwrap().0 });
                 let config = client((false, true, [true, true]), signed.then_some((&c, &k, None)), None).unwrap();
                 let _client = connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), Some("localhost")), Duration::from_secs(5), &config).await.unwrap();
                 let stream = accepted.await.unwrap();
@@ -2400,7 +2400,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (l, addr) = listener().await;
             let text = format!("http {{ server {{ listen {addr} ssl; server_name localhost; ssl_certificate c.pem; ssl_certificate_key k.pem; http2 on; }} server {{ listen {addr}; server_name plain; }} }}");
             let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap());
-            let accepted = tokio::task::spawn_local(async move {
+            let accepted = crate::clock::spawn_local(async move {
                 let mut alpn = Vec::new();
                 for _ in 0..2 { alpn.push(accept(l.accept().await.unwrap().0, &config, addr).await.unwrap().1.alpn); }
                 alpn
@@ -2423,7 +2423,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (l, addr) = listener().await;
             let text = format!("http {{ server {{ listen {addr} ssl; server_name localhost; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_protocols TLSv1.3; }} }}");
             let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap());
-            tokio::task::spawn_local(async move { loop { let s = l.accept().await.unwrap().0; drop(accept(s, &config, addr).await) } });
+            crate::clock::spawn_local(async move { loop { let s = l.accept().await.unwrap().0; drop(accept(s, &config, addr).await) } });
             let connected = |protocols| async move { connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client((true, false, protocols), None, None).unwrap()).await.is_ok() };
             assert!(connected([false, true]).await);
             assert!(connected([true, true]).await);
@@ -2441,7 +2441,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let (l, addr) = listener().await;
             let text = format!("http {{ server {{ listen {addr} ssl; server_name localhost; ssl_certificate c.pem; ssl_certificate_key k.pem; http2 on; }} }}");
             let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap());
-            let accepted = tokio::task::spawn_local(async move { accept(l.accept().await.unwrap().0, &config, addr).await.unwrap().1.alpn });
+            let accepted = crate::clock::spawn_local(async move { accept(l.accept().await.unwrap().0, &config, addr).await.unwrap().1.alpn });
             drop(connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &h2(&base)).await.unwrap());
             assert_eq!(accepted.await.unwrap(), "h2");
         });
@@ -2455,7 +2455,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let text = format!("mail {{ auth_http 127.0.0.1:1; server {{ listen {addr} ssl; protocol imap; ssl_certificate c.pem; ssl_certificate_key k.pem; }} }}");
             let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap();
             let tls = config.mail[0].tls.clone().unwrap();
-            let accepted = tokio::task::spawn_local(async move {
+            let accepted = crate::clock::spawn_local(async move {
                 let mut done = Vec::new();
                 for _ in 0..2 { done.push(accept_fixed(l.accept().await.unwrap().0, &tls, Duration::from_secs(5)).await.is_some()) }
                 done
@@ -2477,7 +2477,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             let text = format!("mail {{ auth_http 127.0.0.1:1; server {{ listen {addr} ssl; protocol imap; ssl_protocols TLSv1.2; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_conf_command Certificate c.pem; ssl_conf_command PrivateKey k.pem; }} }}");
             let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap();
             let tls = config.mail[0].tls.clone().unwrap();
-            let accepted = tokio::task::spawn_local(async move { accept_fixed(l.accept().await.unwrap().0, &tls, Duration::from_secs(5)).await.unwrap().1.protocol });
+            let accepted = crate::clock::spawn_local(async move { accept_fixed(l.accept().await.unwrap().0, &tls, Duration::from_secs(5)).await.unwrap().1.protocol });
             drop(connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client((true, false, [true, true]), None, None).unwrap()).await.unwrap());
             assert_eq!(accepted.await.unwrap(), "TLSv1.2");
         });
@@ -2492,7 +2492,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                 let text = format!("mail {{ auth_http 127.0.0.1:1; server {{ listen {addr} ssl; protocol imap; ssl_certificate c.pem; ssl_certificate_key k.pem; ssl_session_tickets off; ssl_session_cache {cache}; }} }}");
                 let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), Path::new("t")).unwrap(), &dir).unwrap();
                 let tls = config.mail[0].tls.clone().unwrap();
-                let accepted = tokio::task::spawn_local(async move {
+                let accepted = crate::clock::spawn_local(async move {
                     let mut reused = Vec::new();
                     for _ in 0..2 {
                         let (mut stream, session) = accept_fixed(l.accept().await.unwrap().0, &tls, Duration::from_secs(5)).await.unwrap();
@@ -2525,7 +2525,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn a_failed_handshake_gives_no_connection() {
         crate::stream::block_on(async {
             let (l, addr) = listener().await;
-            let peer = tokio::task::spawn_local(async move { let mut s = l.accept().await.unwrap().0; s.write_all(b"HTTP/1.0 400\r\n\r\n").await.unwrap(); });
+            let peer = crate::clock::spawn_local(async move { let mut s = l.accept().await.unwrap().0; s.write_all(b"HTTP/1.0 400\r\n\r\n").await.unwrap(); });
             assert!(connect(TcpStream::connect(addr).await.unwrap(), (addr.ip(), None), Duration::from_secs(5), &client((true, false, [true, true]), None, None).unwrap()).await.is_err());
             peer.await.unwrap();
             let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { }"), Path::new("t")).unwrap(), &dir()).unwrap();
