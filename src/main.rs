@@ -284,7 +284,7 @@ fn run(a: &Args) -> Result<(), String> {
         "ngx_quic_bpf_module failed to initialize, check limits".to_string()
     })?;
     if let Some(i) = &inherited { h3::inherit(&i.datagram); stream_udp::inherit(&i.datagram) }
-    let mut listeners = http::bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream))?;
+    let mut listeners = bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream), true)?;
     bpf::build(&config, &h3::sockets()).map_err(|(level, msg)| {
         report(level, &msg, Some(&a.prefix.join(&a.error_log)));
         "ngx_quic_bpf_module failed to initialize, check limits".to_string()
@@ -362,7 +362,7 @@ fn run(a: &Args) -> Result<(), String> {
             if c.lock_file.as_os_str() != config.lock_file.as_os_str() { log(&config.emerg_logs, "emerg", "\"lock_file\" could not be changed, ignored") }
             c.lock_file = config.lock_file.clone();
             Arc::new(c)
-        }).and_then(|c| Ok((c.clone(), http::bind(&c, &listeners)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
+        }).and_then(|c| Ok((c.clone(), bind(&c, &listeners, false)?))).map_err(|e| emerg(&e, Some(&a.prefix.join(&a.error_log)))) else { continue };
         if let Err((level, msg)) = bpf::build(&new, &h3::sockets()) {
             log(if level == "emerg" { &new.emerg_logs } else { &new.alert_logs }, level, &msg);
             log(&new.emerg_logs, "emerg", bpf::RELOAD_FAILED);
@@ -795,6 +795,22 @@ fn log(logs: &[Arc<crate::log::Log>], level: &str, msg: &str) {
     let time = crate::clock::local().format("%Y/%m/%d %H:%M:%S");
     let line = format!("{time} [{level}] {}#0: {msg}\n", std::process::id());
     logs.iter().for_each(|f| { let _ = f.write_all(line.as_bytes()); });
+}
+
+fn bind(config: &conf::Config, open: &[(TcpListener, SocketAddr)], stderr: bool) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
+    let in_use = http::os_error(&std::io::Error::from_raw_os_error(libc::EADDRINUSE));
+    for _ in 0..5 {
+        match http::bind(config, open) {
+            Err(e) if e.ends_with(&in_use) => {
+                if stderr { eprintln!("twinx: [emerg] {e}") }
+                log(&config.emerg_logs, "emerg", &e);
+                log(&config.notice_logs, "notice", "try again to bind() after 500ms");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            bound => return bound,
+        }
+    }
+    Err("still could not bind()".to_string())
 }
 
 fn emerg(msg: &str, log: Option<&Path>) {

@@ -26,7 +26,7 @@ pub fn bind(config: &Config) -> Result<(), String> {
     let clones = |addr: SocketAddr| if listening(addr).reuseport && config.master_process { config.workers.max(1) } else { 1 };
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let get = |addr: SocketAddr, n: usize| sockets.iter().filter(|o| o.1 == addr).nth(n).map_or_else(|| udp(addr, listening(addr)), |o| configure(&o.0, listening(addr)).and_then(|()| o.0.try_clone()));
-    let bound = addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {} failed ({e})", crate::unix::show(&addr)))).collect::<Result<Vec<_>, _>>()?;
+    let bound = addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {} failed {}", crate::unix::show(&addr), crate::http::os_error(&e)))).collect::<Result<Vec<_>, _>>()?;
     *sockets = bound;
     Ok(())
 }

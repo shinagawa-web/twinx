@@ -92,7 +92,7 @@ fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)], fresh: &[SocketAddr])
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         o.0.try_clone()
     });
-    addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect()
+    addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed {}", crate::http::os_error(&e)))).collect()
 }
 
 fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, SocketAddr)> {
