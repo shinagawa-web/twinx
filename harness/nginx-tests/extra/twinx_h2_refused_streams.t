@@ -190,15 +190,8 @@ sub status {
 	my ($s) = @_;
 
 	$s->new_stream();
+	my $frames = $s->read(all => [{ type => 'HEADERS' }], wait => 2);
+	my ($frame) = grep { $_->{type} eq 'HEADERS' } @$frames;
 
-	while (1) {
-		my $frames = $s->read(wait => 2);
-		my $frame = shift @$frames or last;
-
-		for ($frame, @$frames) {
-			return $_->{headers}->{':status'} if $_->{type} eq 'HEADERS';
-		}
-	}
-
-	return 'nothing';
+	return $frame ? $frame->{headers}->{':status'} : 'nothing';
 }

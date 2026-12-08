@@ -56,7 +56,8 @@ is(state('/b'), 'MISS 1', 'b stored');
 is(state('/a'), 'HIT 1', 'a used again');
 is(state('/c'), 'MISS 1', 'c stored');
 
-select undef, undef, undef, 0.5 while time() - $started < 12;
+my $cache = $t->testdir() . '/cache';
+select undef, undef, undef, 0.25 while cached($cache) > 2 && time() - $started < 15;
 
 is(state('/c'), 'HIT 1', 'c kept');
 is(state('/a'), 'HIT 1', 'a kept');
@@ -69,6 +70,14 @@ sub state {
 	my ($cache) = $r =~ /^X-Cache: ([^\x0d]*)\x0d$/mi;
 	my ($body) = $r =~ /\x0d\x0a\x0d\x0a(\d+)/s;
 	return join ' ', grep { defined && $_ ne '' } $cache, $body;
+}
+
+sub cached {
+	my ($dir) = @_;
+	opendir(my $dh, $dir) or return 0;
+	my $n = grep { -f "$dir/$_" } readdir($dh);
+	closedir($dh);
+	return $n;
 }
 
 sub http_daemon {
