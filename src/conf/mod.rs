@@ -39,7 +39,7 @@ use upstream::{http_peer, upstream_keepalive};
 #[cfg(test)]
 use upstream::peer;
 mod main;
-use main::{cpu_affinity, default_user, load_module, thread_pools, user};
+use main::{cpu_affinity, default_user, load_module, thread_pools, transparent, user};
 #[cfg(test)]
 use main::account;
 #[macro_use]
