@@ -914,6 +914,7 @@ pub(crate) struct Response {
     unbuffered: bool,
     http09: bool,
     status_line: Option<Box<Box<[u8]>>>,
+    pool_missing: Option<String>,
 }
 
 impl Response {
@@ -2677,6 +2678,10 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
     }
     let ranged = resp.status;
     range(r, level, &mut resp);
+    if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
+        error_log(level, r, &format!("thread pool \"{name}\" not found"));
+        *resp = special(444);
+    }
     if ranged != 416 && resp.status == 416 {
         for (name, value, ..) in level.add_header.iter().filter(|h| h.2) {
             let value = value.render(r, &at_head(&resp));
@@ -3889,8 +3894,9 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
         Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); (file, 0) }
         None => (file, 0),
     };
+    let pool_missing = level.aio_pool.as_ref().filter(|_| r.method != "HEAD" && meta.len() > 0).map(|(pool, pools)| (pool.render(r, &Sent::default()), pools)).filter(|(name, pools)| !pools.iter().any(|p| p == name)).map(|(name, _)| name);
     let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
-    Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
+    Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, pool_missing, ..Response::default() }
 }
 
 #[cfg(target_os = "linux")]
