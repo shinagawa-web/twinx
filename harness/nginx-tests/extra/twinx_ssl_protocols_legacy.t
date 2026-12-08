@@ -15,10 +15,9 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http http_ssl socket_ssl/)
-	->has_daemon('openssl')->plan(11);
-
 my $twinx = $Test::Nginx::NGINX =~ m!(^|/)twinx$!;
+my $t = Test::Nginx->new()->has(qw/http http_ssl socket_ssl/)
+	->has_daemon('openssl')->plan($twinx ? 9 : 11);
 my $d = $t->testdir();
 
 $t->write_file('openssl.conf', <<EOF);
@@ -83,8 +82,7 @@ is(get(8443, 'TLSv1_2'), "connect failed", 'TLSv1.2 client, legacy only');
 
 $t->stop();
 
-SKIP: {
-	skip 'refused by twinx', 2 if $twinx;
+unless ($twinx) {
 	$t->write_file_expand('nginx.conf', <<"EOF");
 %%TEST_GLOBALS%%
 
