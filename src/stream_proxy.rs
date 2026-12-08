@@ -944,7 +944,10 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                     *session.ssl_server_name.borrow_mut() = name.map(str::to_string);
                     let now = crate::vars::Now::default();
                     let value = |p: &[Piece]| String::from_utf8_lossy(&session.eval(p, &now)).into_owned();
-                    tls.with_files(&files.iter().map(|(c, k)| (prefix.join(value(c)), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())?
+                    match tls.with_files(&files.iter().map(|(c, k)| (prefix.join(value(c)), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())? {
+                        Ok(config) => config,
+                        Err(e) => { session.error(&server.error_log, ERROR, &format!("{e} while SSL handshaking"), true); return None }
+                    }
                 }
                 None => tls.config.clone(),
             };

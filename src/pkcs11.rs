@@ -548,6 +548,22 @@ pub const ENGINE_SYNTAX: &str = "invalid syntax";
 pub const ENGINE_BY_ID: &str = "ENGINE_by_id() failed";
 pub const ENGINE_LOAD: &str = "ENGINE_load_private_key() failed";
 
+pub fn engine_by_id_failed(key: &str) -> String {
+    let name = key.strip_prefix("engine:").unwrap_or(key).split_once(':').map_or("", |s| s.0);
+    let dir = std::env::var("OPENSSL_ENGINES").unwrap_or_else(|_| format!("/usr/lib/{}-linux-gnu/engines-3", std::env::consts::ARCH));
+    let file = format!("{dir}/{name}.so");
+    format!("{ENGINE_BY_ID} (SSL: error:12800067:DSO support routines::could not load the shared library:filename({file}): {file}: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id={name})")
+}
+
+pub fn store_scheme(uri: &str) -> Option<&str> {
+    uri.split_once(':').map(|s| s.0).filter(|s| !s.eq_ignore_ascii_case("file"))
+}
+
+pub fn store_open_failed(uri: &str) -> String {
+    let scheme = store_scheme(uri).unwrap_or_default();
+    format!("OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat({uri}) error:1608010C:STORE routines::unsupported:No store loader found. For standard store loaders you need at least one of the default or base providers available. Did you forget to load them? Info: Global default library context, Scheme ({scheme} : 0), Properties (<null>))")
+}
+
 pub fn engine_split(key: &str) -> Result<(&str, &str), &'static str> {
     let rest = key.strip_prefix("engine:").unwrap_or(key);
     let (name, id) = rest.split_once(':').ok_or(ENGINE_SYNTAX)?;
@@ -974,8 +990,9 @@ pub fn store_key(key: &str, conf: &crate::openssl_conf::OpensslConf, password: O
     let fail = |what: &str| format!("cannot load certificate key \"{key}\": {what}");
     let env = |name: &str| std::env::var(name).ok();
     let provider = conf.provider.as_ref().filter(|p| p.activate);
-    let uri = key.strip_prefix("store:").and_then(|u| parse_uri(u, &env));
-    let (Some(provider), Some(uri)) = (provider, uri) else { return Err(fail("OSSL_STORE_open() failed")) };
+    let text = key.strip_prefix("store:").unwrap_or(key);
+    let (Some(provider), true) = (provider, store_scheme(text).is_some_and(|s| s.eq_ignore_ascii_case("pkcs11"))) else { return Err(fail(&store_open_failed(text))) };
+    let Some(uri) = parse_uri(text, &env) else { return Err(fail("OSSL_STORE_open() failed")) };
     if uri.class.is_some_and(|c| c != UriClass::Private) {
         return Err(fail("OSSL_STORE_load() failed"));
     }
@@ -1365,9 +1382,10 @@ mod tests {
     fn store_key_errors_as_nginx_words_them() {
         let err = |key: &str, conf: &crate::openssl_conf::OpensslConf| store_key(key, conf, None).err().unwrap();
         let off = crate::openssl_conf::OpensslConf::default();
-        assert_eq!(err("store:pkcs11:object=k", &off), "cannot load certificate key \"store:pkcs11:object=k\": OSSL_STORE_open() failed");
+        assert_eq!(err("store:pkcs11:object=k", &off), format!("cannot load certificate key \"store:pkcs11:object=k\": {}", store_open_failed("pkcs11:object=k")));
+        assert!(store_open_failed("pkcs11:object=k").ends_with("calling stat(pkcs11:object=k) error:1608010C:STORE routines::unsupported:No store loader found. For standard store loaders you need at least one of the default or base providers available. Did you forget to load them? Info: Global default library context, Scheme (pkcs11 : 0), Properties (<null>))"));
         let on = crate::openssl_conf::OpensslConf { provider: Some(crate::openssl_conf::Provider { activate: true, module_path: Some("/nonexistent/p11.so".to_string()), ..Default::default() }), ..Default::default() };
-        assert_eq!(err("store:http:x", &on), "cannot load certificate key \"store:http:x\": OSSL_STORE_open() failed");
+        assert_eq!(err("store:http:x", &on), "cannot load certificate key \"store:http:x\": OSSL_STORE_open() failed (SSL: error:80000002:system library::No such file or directory:calling stat(http:x) error:1608010C:STORE routines::unsupported:No store loader found. For standard store loaders you need at least one of the default or base providers available. Did you forget to load them? Info: Global default library context, Scheme (http : 0), Properties (<null>))");
         assert_eq!(err("store:pkcs11:object=a b", &on), "cannot load certificate key \"store:pkcs11:object=a b\": OSSL_STORE_open() failed");
         assert_eq!(err("store:pkcs11:type=cert", &on), "cannot load certificate key \"store:pkcs11:type=cert\": OSSL_STORE_load() failed");
         assert_eq!(err("store:pkcs11:object=k", &on), "cannot load certificate key \"store:pkcs11:object=k\": OSSL_STORE_load() failed");
