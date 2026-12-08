@@ -763,10 +763,7 @@ impl Session<'_> {
             if skip { continue }
             let mut line = self.line(&log.format, &now);
             let buffer = log.buffer.as_ref().and_then(|b| b.get());
-            if let Some(level) = buffer.map_or(log.gzip, |b| b.gzip) {
-                let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
-                line = gz.write_all(&line).and_then(|()| gz.finish()).unwrap_or_default();
-            }
+            if let (None, Some(level)) = (buffer, log.gzip) { line = crate::log::gzip(&line, level) }
             match (&log.target, buffer) {
                 (Target::File(_), Some(buffer)) => buffer.write(&line),
                 (Target::File(file), None) => drop(file.write_all(&line)),
