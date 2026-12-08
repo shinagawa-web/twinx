@@ -681,7 +681,7 @@ def testdir_root():
 
 
 UNPRIVILEGED = ["--user", "65534:65534", "--cap-drop", "ALL"]
-ROOT = ["--user", "0:0", "--cap-drop", "ALL", *(a for c in ("BPF", "PERFMON", "NET_ADMIN", "CHOWN", "SETUID", "SETGID", "KILL")
+ROOT = ["--user", "0:0", "--cap-drop", "ALL", *(a for c in ("BPF", "PERFMON", "NET_ADMIN", "NET_RAW", "CHOWN", "SETUID", "SETGID", "KILL")
                                                     for a in ("--cap-add", c))]
 
 

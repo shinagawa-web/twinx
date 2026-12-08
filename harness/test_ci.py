@@ -574,7 +574,7 @@ class ExtraImage(unittest.TestCase):
             self.assertEqual(command[command.index("--user") + 1], "0:0")
             self.assertNotIn("65534:65534", command)
             self.assertEqual([command[i + 1] for i, a in enumerate(command) if a == "--cap-add"], 
-                             ["BPF", "PERFMON", "NET_ADMIN", "CHOWN", "SETUID", "SETGID", "KILL"])
+                             ["BPF", "PERFMON", "NET_ADMIN", "NET_RAW", "CHOWN", "SETUID", "SETGID", "KILL"])
             for flag in ["--network", "none", "--read-only", "--cap-drop", "ALL", "no-new-privileges"]:
                 self.assertIn(flag, command)
         plain = runs[2][0]
@@ -1398,9 +1398,10 @@ class TestStates(unittest.TestCase):
             self.assertEqual(run_tests.states(tmp), {"twinx_a.t": "judged"})
             self.write(tmp, 'root = ["a/b.t"]\n', [])
             self.assertRaises(ValueError, run_tests.states, tmp)
-        self.assertEqual(run_tests.root_files(), {"h3_bpf.t", "h3_bpf_upgrade.t", "twinx_h3_bpf_migration.t"})
+        self.assertLessEqual({"h3_bpf.t", "h3_bpf_upgrade.t", "twinx_h3_bpf_migration.t"}, run_tests.root_files())
         self.assertEqual({n: self.states[n] for n in run_tests.root_files()},
                          {"h3_bpf.t": "judged", "h3_bpf_upgrade.t": "judged",
+                          "proxy_bind_transparent_capability.t": "pending",
                           "twinx_h3_bpf_migration.t": "judged"})
 
     def test_extra_directory_is_the_state(self):
