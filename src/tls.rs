@@ -24,7 +24,20 @@ use crate::stream::Stream;
 
 const HANDSHAKE: Duration = Duration::from_secs(60);
 
-fn load(cert: &Path, key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+#[derive(Debug)]
+enum Key {
+    Der(PrivateKeyDer<'static>),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Signing(Arc<dyn rustls::sign::SigningKey>),
+}
+
+impl Key {
+    fn copy(&self) -> Key {
+        match self { Key::Der(der) => Key::Der(der.clone_key()), Key::Signing(key) => Key::Signing(key.clone()) }
+    }
+}
+
+fn load(cert: &Path, key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Vec<CertificateDer<'static>>, Key), String> {
     Ok((chain(cert, kept)?, private_key(key, passwords, kept)?.0))
 }
 
@@ -66,14 +79,14 @@ fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String
     chain.ok_or_else(|| format!("cannot load certificate \"{}\"", cert.display()))
 }
 
-fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(PrivateKeyDer<'static>, bool), String> {
+fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key, bool), String> {
     let text = String::from_utf8(read(&stored(key), kept).unwrap_or_default()).unwrap_or_default();
     let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?.unwrap_or_default();
     let encrypted = pkcs8::der::Document::from_pem(&text).ok().filter(|(label, _)| *label == "ENCRYPTED PRIVATE KEY").map(|(_, doc)| doc);
     let decrypt = |doc: &pkcs8::der::Document| passwords.lines().find_map(|p| pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).ok()?.decrypt(p).ok());
     let found = match &encrypted { Some(doc) => decrypt(doc).map(|d| PrivateKeyDer::Pkcs8(d.as_bytes().to_vec().into())), None => PrivateKeyDer::from_pem_slice(text.as_bytes()).ok() };
     let found = found.filter(|k| provider().key_provider.load_private_key(k.clone_key()).is_ok());
-    Ok((found.ok_or_else(|| format!("cannot load certificate key \"{}\"", key.display()))?, encrypted.is_some()))
+    Ok((Key::Der(found.ok_or_else(|| format!("cannot load certificate key \"{}\"", key.display()))?), encrypted.is_some()))
 }
 
 fn stored(key: &Path) -> PathBuf {
@@ -103,12 +116,12 @@ struct Node {
 #[derive(Debug)]
 struct Object {
     chain: Vec<CertificateDer<'static>>,
-    key: Option<PrivateKeyDer<'static>>,
+    key: Option<Key>,
 }
 
 impl Object {
     fn copy(&self) -> Object {
-        Object { chain: self.chain.clone(), key: self.key.as_ref().map(PrivateKeyDer::clone_key) }
+        Object { chain: self.chain.clone(), key: self.key.as_ref().map(Key::copy) }
     }
 }
 
@@ -786,7 +799,7 @@ struct Named {
     cache: Option<Arc<CertCache>>,
 }
 
-fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Path>), cache: Option<&CertCache>, check: &dyn Fn(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) -> Result<T, rustls::Error>) -> Result<Result<T, rustls::Error>, String> {
+fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Path>), cache: Option<&CertCache>, check: &dyn Fn(Vec<CertificateDer<'static>>, Key) -> Result<T, rustls::Error>) -> Result<Result<T, rustls::Error>, String> {
     let fetch = |key: bool, path: &Path, invalidate: bool, create: &dyn Fn() -> Result<(Object, bool), String>| match cache { Some(c) => c.fetch(key, path, invalidate, create), None => create().map(|o| o.0) };
     let mut invalidate = false;
     loop {
@@ -798,8 +811,17 @@ fn cached<T>((cert, key, passwords): (&Path, &Path, Option<&Path>), cache: Optio
     }
 }
 
-fn certified(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Arc<rustls::sign::CertifiedKey>, rustls::Error> {
-    let certified = rustls::sign::CertifiedKey::from_der(chain, key, &provider())?;
+fn paired(chain: Vec<CertificateDer<'static>>, key: Key) -> Result<rustls::sign::CertifiedKey, rustls::Error> {
+    let key = match key { Key::Der(der) => return rustls::sign::CertifiedKey::from_der(chain, der, &provider()), Key::Signing(key) => key };
+    let certified = rustls::sign::CertifiedKey::new(chain, key);
+    match certified.keys_match() {
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => Ok(certified),
+        Err(e) => Err(e),
+    }
+}
+
+fn certified(chain: Vec<CertificateDer<'static>>, key: Key) -> Result<Arc<rustls::sign::CertifiedKey>, rustls::Error> {
+    let certified = paired(chain, key)?;
     Ok(Arc::new(rustls::sign::CertifiedKey { key: Arc::new(Told(certified.key.clone())), ..certified }))
 }
 
@@ -1628,7 +1650,7 @@ pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded
     let groups = commanded.groups.as_deref().map(curves).transpose()?;
     let builder = proxied(verify, protocols, commanded.suites, groups)?;
     let mut c = match cert.map(|(c, k, p)| load(c, k, p, true)).transpose()? {
-        Some((chain, key)) => builder.with_client_auth_cert(chain, key).map_err(|e| e.to_string())?,
+        Some((chain, key)) => authed(builder, chain, key).map_err(|e| e.to_string())?,
         None => builder.with_no_client_auth(),
     };
     c.enable_sni = sni;
@@ -1636,6 +1658,13 @@ pub fn client_suites((reuse, sni, protocols): (bool, bool, [bool; 2]), commanded
     if commanded.no_tickets { c.resumption = c.resumption.tls12_resumption(rustls::client::Tls12Resumption::SessionIdOnly); }
     if !reuse { c.resumption = rustls::client::Resumption::disabled(); }
     Ok(Arc::new(c))
+}
+
+fn authed(builder: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, chain: Vec<CertificateDer<'static>>, key: Key) -> Result<ClientConfig, rustls::Error> {
+    match key {
+        Key::Der(der) => builder.with_client_auth_cert(chain, der),
+        key => Ok(builder.with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(paired(chain, key)?)))),
+    }
 }
 
 fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rustls::SupportedCipherSuite>>, groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, String> {
@@ -1652,7 +1681,7 @@ fn proxied(verify: Option<Verify>, protocols: [bool; 2], suites: Option<Vec<rust
 }
 
 pub fn client_cert(base: &Arc<ClientConfig>, files: (&Path, &Path, Option<&Path>), cache: Option<&CertCache>) -> Result<Arc<ClientConfig>, String> {
-    let config = cached(files, cache, &|chain, pkey| proxied(None, [true, true], None, None).expect("TLS 1.2 and 1.3 are both had").with_client_auth_cert(chain, pkey))?;
+    let config = cached(files, cache, &|chain, pkey| authed(proxied(None, [true, true], None, None).expect("TLS 1.2 and 1.3 are both had"), chain, pkey))?;
     let mut c = (**base).clone();
     c.client_auth_cert_resolver = config.map_err(|e| format!("SSL_use_PrivateKey(\"{}\") failed ({e})", files.1.display()))?.client_auth_cert_resolver;
     Ok(Arc::new(c))
@@ -2151,7 +2180,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn staples_the_response_of_a_file_or_fetched() {
         let dir = dir();
         std::fs::write(dir.join("resp.der"), b"response").unwrap();
-        let key = certified(vec![der(CERT)], PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap()).unwrap();
+        let key = certified(vec![der(CERT)], Key::Der(PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap())).unwrap();
         let stapling = |file: Option<&str>, responder: Option<&str>| Stapling { verify: false, responder: responder.map(str::to_string), file: file.map(|f| dir.join(f)) };
         let filed = Staple::new(&key, &stapling(Some("resp.der"), None), &[]).unwrap().unwrap();
         let fixed = Fixed(vec![key.clone()], vec![Some(filed)]);
@@ -2236,7 +2265,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     #[test]
     fn presents_the_certificate_the_client_can_verify() {
-        let key = |cert: &str, key: &str| certified(vec![der(cert)], PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap()).unwrap();
+        let key = |cert: &str, key: &str| certified(vec![der(cert)], Key::Der(PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap())).unwrap();
         let (ec, ed) = (key(CERT, KEY), key(ED_CERT, ED_KEY));
         let fixed = Fixed::new(vec![ed.clone(), key(CERT, KEY), ec.clone()]);
         assert_eq!(fixed.0.len(), 2);
@@ -2246,6 +2275,36 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert!(Arc::ptr_eq(&chosen(&[SignatureScheme::RSA_PSS_SHA256, SignatureScheme::ED25519]), &ed));
         assert!(Arc::ptr_eq(&chosen(&[SignatureScheme::RSA_PSS_SHA256]), &ed));
         assert!(Fixed::new(Vec::new()).choose(&[SignatureScheme::ED25519]).is_none());
+    }
+
+    #[test]
+    fn takes_a_signing_key_as_it_takes_der() {
+        let der_key = || Key::Der(PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap());
+        let Key::Der(loaded) = der_key() else { unreachable!() };
+        let signing = Key::Signing(provider().key_provider.load_private_key(loaded).unwrap());
+        let mismatched = certified(vec![der(ED_CERT)], signing.copy()).unwrap_err();
+        assert_eq!(mismatched, rustls::Error::InconsistentKeys(rustls::InconsistentKeys::KeyMismatch));
+        let shake = |key: Key| {
+            let resolver = Arc::new(Fixed::new(vec![certified(vec![der(CERT)], key.copy()).unwrap()]));
+            let verifier = Arc::new(AnyClient(provider().signature_verification_algorithms, Vec::new()));
+            let server = ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().unwrap().with_client_cert_verifier(verifier).with_cert_resolver(resolver);
+            let client = authed(proxied(None, [true, true], None, None).unwrap(), vec![der(CERT)], key).unwrap();
+            let mut c = rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap()).unwrap();
+            let mut s = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+            for _ in 0..10 {
+                let mut wire = Vec::new();
+                while c.wants_write() { c.write_tls(&mut wire).unwrap(); }
+                if !wire.is_empty() { s.read_tls(&mut &wire[..]).unwrap(); s.process_new_packets().unwrap(); }
+                let mut wire = Vec::new();
+                while s.wants_write() { s.write_tls(&mut wire).unwrap(); }
+                if !wire.is_empty() { c.read_tls(&mut &wire[..]).unwrap(); c.process_new_packets().unwrap(); }
+            }
+            assert!(!c.is_handshaking() && !s.is_handshaking());
+            (s.peer_certificates().map(<[_]>::to_vec), c.peer_certificates().map(<[_]>::to_vec), s.negotiated_cipher_suite(), c.protocol_version())
+        };
+        let by_der = shake(der_key());
+        assert_eq!(by_der.0.as_deref(), Some(&[der(CERT)][..]));
+        assert_eq!(shake(signing), by_der);
     }
 
     #[test]
