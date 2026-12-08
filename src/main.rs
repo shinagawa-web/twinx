@@ -284,7 +284,7 @@ fn run(a: &Args) -> Result<(), String> {
         "ngx_quic_bpf_module failed to initialize, check limits".to_string()
     })?;
     if let Some(i) = &inherited { h3::inherit(&i.datagram); stream_udp::inherit(&i.datagram) }
-    let mut listeners = http::bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream))?;
+    let listeners = http::bind(&config, inherited.as_ref().map_or(&[][..], |i| &i.stream))?;
     bpf::build(&config, &h3::sockets()).map_err(|(level, msg)| {
         report(level, &msg, Some(&a.prefix.join(&a.error_log)));
         "ngx_quic_bpf_module failed to initialize, check limits".to_string()
@@ -304,12 +304,13 @@ fn run(a: &Args) -> Result<(), String> {
     log(&config.notice_logs, "notice", http::NAME);
     if !config.master_process {
         set_environment(&config);
-        serve(&config, &listeners, &set, 0, true);
+        let (config, listeners) = serve(config, listeners, &set, 0, Some(a));
         remove_unix_sockets(&config, &listeners, &taken, parent);
         let _ = std::fs::remove_file(&pid);
         log(&config.notice_logs, "notice", "exit");
         return Ok(())
     }
+    let mut listeners = listeners;
     let mut workers = spawn(&config, &listeners, &set)?;
     let mut old = Vec::new();
     let mut up = Upgrade::default();
@@ -528,7 +529,7 @@ fn worker(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], s
         std::process::exit(2)
     }
     let listeners = http::own(listeners, n).unwrap_or_else(|e| fail(&format!("dup() failed ({e})"), None));
-    serve(config, &listeners, set, n, false);
+    serve(config.clone(), listeners, set, n, None);
     std::process::exit(0)
 }
 
@@ -554,23 +555,40 @@ fn set_environment(config: &conf::Config) {
     }
 }
 
-fn serve(config: &Arc<conf::Config>, listeners: &[(TcpListener, SocketAddr)], set: &sigset_t, worker: usize, single: bool) {
+type Listeners = Vec<(TcpListener, SocketAddr)>;
+
+fn serve(config: Arc<conf::Config>, listeners: Listeners, set: &sigset_t, worker: usize, single: Option<&Args>) -> (Arc<conf::Config>, Listeners) {
     crate::clock::keep_for(config.timer_resolution);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().on_thread_unpark(crate::clock::refresh).build().unwrap_or_else(|e| fail(&e.to_string(), None));
+    let (mut config, mut listeners) = (config, listeners);
     tokio::task::LocalSet::new().block_on(&runtime, async {
-        let accepting = http::accept(config.clone(), listeners, worker).unwrap_or_else(|e| fail(&e, None));
+        let mut accepting = http::accept(config.clone(), &listeners, worker).unwrap_or_else(|e| fail(&e, None));
         let signals = signal_fd(set).unwrap_or_else(|e| fail(&format!("signalfd() failed ({e})"), None));
         let mut sig = SIGHUP;
         while sig == SIGHUP || sig == SIGUSR1 {
-            sig = heard(config, &signals, single).await;
-            if sig == SIGUSR1 { reopen(config, None) }
+            sig = heard(&config, &signals, single.is_some()).await;
+            if sig == SIGUSR1 { reopen(&config, None) }
+            let (SIGHUP, Some(a)) = (sig, single) else { continue };
+            log(&config.notice_logs, "notice", "reconfiguring");
+            let Some((new, open)) = reconfigure(a, &config, &listeners) else { continue };
+            accepting.iter().for_each(tokio::task::JoinHandle::abort);
+            (config, listeners) = (new, open);
+            accepting = http::accept(config.clone(), &listeners, worker).unwrap_or_else(|e| fail(&e, None));
         }
         if sig == SIGQUIT {
             log(&config.notice_logs, "notice", "gracefully shutting down");
-            quit(config, &signals, single, http::shut_down(accepting, config.shutdown_timeout)).await
+            quit(&config, &signals, single.is_some(), http::shut_down(accepting, config.shutdown_timeout)).await
         }
     });
     crate::log::flush_all();
+    (config, listeners)
+}
+
+fn reconfigure(a: &Args, old: &conf::Config, listeners: &[(TcpListener, SocketAddr)]) -> Option<(Arc<conf::Config>, Listeners)> {
+    let failed = |e: String| log(&old.emerg_logs, "emerg", &e);
+    let config = load(a).map(Arc::new).map_err(failed).ok()?;
+    let open = http::bind(&config, listeners).map_err(failed).ok()?;
+    Some((config, open))
 }
 
 async fn quit(config: &conf::Config, signals: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>, single: bool, shutting: impl Future<Output = ()>) {
