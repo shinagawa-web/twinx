@@ -214,7 +214,8 @@ pub(super) fn conf_commands(directive: &str, commands: &[(String, String)], prot
                 match (option, on) {
                     ("SessionTicket", _) => done.tickets = Some(on),
                     ("ServerPreference", _) => done.prefer = Some(on),
-                    ("KTLS", _) | ("Compression", false) => {}
+                    ("KTLS", _) => done.ktls = Some(on),
+                    ("Compression", false) => {}
                     _ => return Err(refused(format!("\"{command} {}{option}\"", if on { "" } else { "-" }))),
                 }
             },
@@ -262,6 +263,7 @@ pub(super) fn server_conf_commands(directive: &str, commands: &[(String, String)
     let done = conf_commands(directive, commands, &mut options.protocols)?;
     if let Some(on) = done.tickets { options.sessions.tickets = on }
     if let Some(on) = done.prefer { options.prefer = on }
+    if let Some(on) = done.ktls { options.ktls = on }
     if done.ciphers.is_some() { options.ciphers = done.ciphers }
     if done.groups.is_some() { options.curves = done.groups }
     if done.tls13.is_some() { options.tls13 = done.tls13 }
