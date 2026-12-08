@@ -483,7 +483,7 @@ impl Var {
             Var::RequestMethod => r.method.clone(),
             Var::Status => format!("{:03}", if s.status == 0 { r.shared.err_status.load(std::sync::atomic::Ordering::Relaxed) } else { s.status }),
             Var::RequestLength => r.length.to_string(),
-            Var::RequestTime => format!("{:.3}", r.started.elapsed().as_secs_f64()),
+            Var::RequestTime => seconds(r.started.elapsed()),
             Var::BytesSent => s.bytes.to_string(),
             Var::BodyBytesSent => s.body.to_string(),
             Var::Pipe => (if r.pipelined { "p" } else { "." }).to_string(),
@@ -602,6 +602,11 @@ impl Var {
             Var::Set(name, var) => match r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name) { Some(v) => v.1.clone(), None => return var.value(r, s, now) },
         }.as_str()))
     }
+}
+
+fn seconds(took: std::time::Duration) -> String {
+    let ms = took.as_millis();
+    format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
 fn ratio((taken, made): (u64, u64)) -> Option<String> {
@@ -790,6 +795,12 @@ pub(crate) fn escape_json(b: u8, out: &mut Vec<u8>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn request_time_counts_whole_milliseconds_only() {
+        let at = |us: u64| seconds(std::time::Duration::from_micros(us));
+        assert_eq!([at(0), at(500), at(999), at(1000), at(1999), at(61_234_567)], ["0.000", "0.000", "0.000", "0.001", "0.001", "61.234"]);
+    }
 
     pub(crate) fn request() -> Request {
         Request {
