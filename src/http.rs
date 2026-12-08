@@ -1619,12 +1619,16 @@ async fn run_subrequest<'a>(server: &'a Server, method: &str, sub: Request) -> (
     (resp, at, done)
 }
 
-async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Vec<u8> {
-    sub_answer(server, r, (uri, target), vars).await.0.unwrap_or_default()
+async fn sub_body(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> Option<Vec<u8>> {
+    match sub_answer(server, r, (uri, target), vars).await.0 { Err(true) => None, got => Some(got.unwrap_or_default()) }
 }
 
-async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> (Result<Vec<u8>, ()>, bool, usize) {
+async fn sub_answer(server: &Server, r: &Request, (uri, target): (&str, &str), vars: &RefCell<crate::ssi::Vars>) -> (Result<Vec<u8>, bool>, bool, usize) {
     let (mut resp, at, done) = subrequest_at(server, r, uri, target).await;
+    if let Some(name) = resp.pool_missing.take().filter(|_| [200, 206].contains(&resp.status)) {
+        error_log(at, &done, &format!("thread pool \"{name}\" not found"));
+        return (Err(true), false, at.subrequest_output_buffer_size);
+    }
     let failed = resp.status >= 300 && !resp.proxied && !resp.fastcgi;
     if at.gunzip && resp.headers.iter().any(|h| h.0.eq_ignore_ascii_case("content-encoding") && h.1.eq_ignore_ascii_case("gzip")) {
         finish(&mut resp, (at, &done)).await;
@@ -1659,18 +1663,18 @@ async fn ssi(server: &Server, level: &Level, r: &Request, resp: &mut Response) {
     }
     match ssi_body(server, level, r, resp.bytes().to_vec(), &RefCell::default()).await {
         Ok(body) => (resp.body, resp.cached) = (body, None),
-        Err(()) => {
-            log_at(level, r, "error", "too big subrequest response while sending to client", "");
+        Err(logged) => {
+            if !logged { log_at(level, r, "error", "too big subrequest response while sending to client", ""); }
             *resp = special(444);
         }
     }
 }
 
-type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, ()>> + 'a>>;
+type Included<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, bool>> + 'a>>;
 
 struct Include<'a> { body: Included<'a>, set: Option<String>, wait: bool }
 
-async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Result<Vec<u8>, ()> {
+async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, vars: &RefCell<crate::ssi::Vars>) -> Result<Vec<u8>, bool> {
     let (mut out, mut pending) = (Vec::new(), Vec::new());
     let (mut timefmt, mut errmsg) = (crate::ssi::TIMEFMT.to_string(), crate::ssi::ERROR.to_vec());
     let mut state = Conditional { output: true, chosen: false, open: false };
@@ -1740,10 +1744,10 @@ impl Conditional {
     }
 }
 
-async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Result<Vec<u8>, ()> {
+async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Result<Vec<u8>, bool> {
     use std::task::Poll;
     let (at, mut subs): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-    let mut bodies: Vec<Option<Result<Vec<u8>, ()>>> = subs.iter().map(|_| None).collect();
+    let mut bodies: Vec<Option<Result<Vec<u8>, bool>>> = subs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
         let mut ready = true;
         for (sub, body) in subs.iter_mut().zip(bodies.iter_mut()).filter(|(_, b)| b.is_none()) {
@@ -1751,7 +1755,7 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Resul
         }
         if ready { Poll::Ready(()) } else { Poll::Pending }
     }).await;
-    let mut bodies = bodies.into_iter().map(|b| b.unwrap_or(Ok(Vec::new()))).collect::<Result<Vec<_>, ()>>()?;
+    let mut bodies = bodies.into_iter().map(|b| b.unwrap_or(Ok(Vec::new()))).collect::<Result<Vec<_>, bool>>()?;
     let last = if at.last() == Some(&usize::MAX) { bodies.pop().unwrap_or_default() } else { Vec::new() };
     for (&at, body) in at.iter().zip(bodies).rev() { out.splice(at..at, body); }
     Ok(last)
@@ -1788,7 +1792,7 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
             let in_memory = param("set").is_some();
             let body = Box::pin(async move {
                 let (body, failed, limit) = sub_answer(server, r, (&uri, &target), vars).await;
-                let body = body.and_then(|b| if in_memory && b.len() > limit { Err(()) } else { Ok(b) })?;
+                let body = body.and_then(|b| if in_memory && b.len() > limit { Err(false) } else { Ok(b) })?;
                 Ok(stub.filter(|_| failed).unwrap_or(body))
             });
             return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
@@ -1840,12 +1844,15 @@ async fn addition(server: &Server, level: &Level, r: &Request, resp: &mut Respon
     resp.headers.retain_mut(|h| !h.0.eq_ignore_ascii_case("etag") || h.1.starts_with("W/") || h.1.starts_with('"') && { h.1.insert_str(0, "W/"); true });
     (resp.told, resp.unknown_length, resp.ranges) = (None, true, false);
     if r.method == "HEAD" { return; }
-    let before = if level.addition[0].is_empty() { Vec::new() } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
+    let before = if level.addition[0].is_empty() { Some(Vec::new()) } else { sub_body(server, r, (&level.addition[0], &level.addition[0]), &RefCell::default()).await };
+    let Some(mut body) = before else { *resp = special(444); return };
     finish(resp, (level, r)).await;
     load(r, level, resp);
-    let mut body = before;
     body.extend_from_slice(resp.bytes());
-    if !level.addition[1].is_empty() && resp.cut.is_none() { body.extend(sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await); }
+    if !level.addition[1].is_empty() && resp.cut.is_none() {
+        let Some(after) = sub_body(server, r, (&level.addition[1], &level.addition[1]), &RefCell::default()).await else { *resp = special(444); return };
+        body.extend(after);
+    }
     (resp.body, resp.cached) = (body, None);
 }
 
