@@ -60,6 +60,10 @@ fn keepalive_settings() {
     assert_eq!((s.level.keepalive_time, s.level.keepalive_disable_msie6), (Duration::from_secs(3600), true));
     assert_eq!(build_text("http { keepalive_requests x; }").unwrap_err(), "invalid number in t.conf:1");
     assert_eq!(build_text("http { keepalive_timeout 1x; }").unwrap_err(), "\"keepalive_timeout\" directive invalid value in t.conf:1");
+    let ms = |value: &str| build_text(&format!("http {{ keepalive_timeout {value}; server {{ }} }}")).map(|c| (c.servers[0].level.keepalive_timeout, c.servers[0].level.keepalive_header));
+    assert_eq!(ms("500ms"), Ok((Duration::from_millis(500), None)));
+    assert_eq!(ms("500ms 10"), Ok((Duration::from_millis(500), Some(10))));
+    assert_eq!(build_text("http { keepalive_timeout 1 500ms; }").unwrap_err(), "\"keepalive_timeout\" directive invalid value in t.conf:1");
     assert_eq!(build_text("http { keepalive_disable opera; }").unwrap_err(), "invalid value \"opera\" in t.conf:1");
 }
 
