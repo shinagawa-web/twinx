@@ -22,23 +22,43 @@ pub fn fds() -> Vec<std::os::fd::RawFd> {
 pub fn bind(config: &Config) -> Result<(), String> {
     let mut addrs = Vec::new();
     for addr in config.stream.iter().flat_map(|s| &s.udp_listen) { if !addrs.contains(addr) { addrs.push(*addr) } }
+    let listening = |addr: SocketAddr| config.stream.iter().flat_map(|s| &s.udp_sockets).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
+    let clones = |addr: SocketAddr| if listening(addr).reuseport && config.master_process { config.workers.max(1) } else { 1 };
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let get = |addr: SocketAddr| sockets.iter().find(|o| o.1 == addr).map_or_else(|| udp(addr), |o| o.0.try_clone());
-    let bound = addrs.into_iter().map(|addr| get(addr).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect::<Result<Vec<_>, _>>()?;
+    let get = |addr: SocketAddr, n: usize| sockets.iter().filter(|o| o.1 == addr).nth(n).map_or_else(|| udp(addr, listening(addr)), |o| configure(&o.0, listening(addr)).and_then(|()| o.0.try_clone()));
+    let bound = addrs.into_iter().flat_map(|addr| (0..clones(addr)).map(move |n| (addr, n))).map(|(addr, n)| get(addr, n).map(|s| (s, addr)).map_err(|e| format!("bind() to {addr} failed ({e})"))).collect::<Result<Vec<_>, _>>()?;
     *sockets = bound;
     Ok(())
 }
 
-fn udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
-    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
-    socket.set_reuse_address(true)?;
-    if addr.is_ipv6() { socket.set_only_v6(true)?; }
-    socket.bind(&addr.into())?;
-    Ok(socket.into())
+fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, SocketAddr)> {
+    sockets.iter().enumerate().filter(|(i, (_, addr))| {
+        let clones: Vec<usize> = sockets.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
+        clones.len() == 1 || clones.get(worker % clones.len()) == Some(i)
+    }).filter_map(|(_, (s, a))| Some((s.try_clone().ok()?, *a))).collect()
 }
 
-pub fn serve(config: &Arc<Config>) -> Vec<tokio::task::JoinHandle<()>> {
-    let sockets: Vec<_> = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(|(s, a)| Some((s.try_clone().ok()?, *a))).collect();
+fn udp(addr: SocketAddr, l: crate::conf::Listening) -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), socket2::Type::DGRAM, None)?;
+    socket.set_reuse_address(true)?;
+    if l.reuseport { socket.set_reuse_port(true)?; }
+    if addr.is_ipv6() { socket.set_only_v6(!l.ipv6only_off)?; }
+    socket.bind(&addr.into())?;
+    let socket: UdpSocket = socket.into();
+    configure(&socket, l)?;
+    Ok(socket)
+}
+
+fn configure(socket: &UdpSocket, l: crate::conf::Listening) -> std::io::Result<()> {
+    let s = socket2::SockRef::from(socket);
+    if l.reuseport { s.set_reuse_port(true)?; }
+    if let Some(n) = l.buffers[0] { s.set_recv_buffer_size(n)?; }
+    if let Some(n) = l.buffers[1] { s.set_send_buffer_size(n)?; }
+    Ok(())
+}
+
+pub fn serve(config: &Arc<Config>, worker: usize) -> Vec<tokio::task::JoinHandle<()>> {
+    let sockets = own(&SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), worker);
     sockets.into_iter().filter_map(|(socket, addr)| {
         socket.set_nonblocking(true).ok()?;
         let socket = tokio::net::UdpSocket::from_std(socket).ok()?;
@@ -283,6 +303,6 @@ mod tests {
     #[test]
     fn sockets_are_bound_for_udp_listens() {
         let addr = std::net::UdpSocket::bind("127.0.0.1:0").and_then(|s| s.local_addr()).unwrap();
-        assert_eq!(udp(addr).unwrap().local_addr().unwrap(), addr);
+        assert_eq!(udp(addr, crate::conf::Listening::default()).unwrap().local_addr().unwrap(), addr);
     }
 }

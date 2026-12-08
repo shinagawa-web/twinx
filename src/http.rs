@@ -263,7 +263,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
     let mut listening = Listening::new(listeners).map_err(|e| e.to_string())?;
     let addrs: Vec<(SocketAddr, bool)> = listeners.iter().map(|(_, a)| (*a, config.servers.iter().any(|s| s.ssl.contains(a)))).collect();
     crate::h3::serve(&config, worker);
-    let mut quic = crate::stream_udp::serve(&config);
+    let mut quic = crate::stream_udp::serve(&config, worker);
     quic.extend(crate::stream_proxy::resolving(&config));
     quic.extend(config.upstreams.iter().filter(|u| !u.resolving.is_empty()).map(|u| crate::clock::spawn_local(u.clone().keep_resolved())));
     Ok(quic.into_iter().chain([crate::clock::spawn_local(async move {

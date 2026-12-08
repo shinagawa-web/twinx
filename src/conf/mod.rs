@@ -1445,10 +1445,7 @@ impl Builder<'_> {
             let mut seen: Vec<(SocketAddr, bool)> = Vec::new();
             for e in inner.iter().filter(|e| e.name == "listen") {
                 let udp = e.args[1..].iter().any(|p| p == "udp");
-                if let Some(p) = e.args[1..].iter().find(|p| udp && ["ssl", "proxy_protocol"].contains(&p.as_str())) { return Err(format!("\"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
-                if let Some(p) = e.args[1..].iter().find(|p| udp && (!["bind", "proxy_protocol", "ssl", "default_server", "udp"].contains(&p.as_str()) || e.args[0].starts_with("unix:"))) {
-                    let known = ["ssl", "udp", "proxy_protocol", "reuseport", "fastopen", "multipath", "deferred", "ipv6only=on", "ipv6only=off", "so_keepalive=on", "so_keepalive=off"].contains(&p.as_str()) || ["backlog=", "rcvbuf=", "sndbuf=", "so_keepalive=", "setfib=", "accept_filter="].iter().any(|k| p.starts_with(k));
-                    if !known { return Err(format!("invalid parameter \"{p}\" in {}", e.at)) }
+                if let Some(p) = e.args[1..].first().filter(|_| udp && e.args[0].starts_with("unix:")) {
                     stream_unimplemented(&e.at, format!("the \"{p}\" parameter of \"listen\" is not implemented by twinx"))?;
                     continue;
                 }
@@ -1456,11 +1453,12 @@ impl Builder<'_> {
                     Some(path) => crate::unix::addr(Path::new(path)),
                     None => listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
                 };
-                if !udp {
-                    let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
-                    for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
-                    if params != crate::conf::Listening::default() { server.sockets.push((addr, params)) }
-                }
+                let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
+                let has = |w: &str| e.args[1..].iter().any(|a| a == w);
+                let clashes = [("fastopen", params.opts.fastopen.is_some()), ("backlog", params.backlog.is_some()), ("deferred", params.opts.deferred), ("multipath", params.opts.multipath), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
+                if let Some((p, _)) = clashes.iter().find(|c| udp && c.1) { return Err(format!("\"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
+                for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
+                if params != crate::conf::Listening::default() { if udp { server.udp_sockets.push((addr, params)) } else { server.sockets.push((addr, params)) } }
                 if seen.contains(&(addr, udp)) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
                 seen.push((addr, udp));
                 if udp { server.udp_listen.push(addr) } else { server.listen.push(addr) }
