@@ -47,6 +47,12 @@ fn hash_bucket(d: Option<&Directive>, default: u64) -> Result<u64, String> {
 }
 
 pub(super) fn hash_init(name: &str, keys: &[Option<&str>], max: u64, bucket: u64) -> Result<Option<String>, String> {
+    let mut warnings = Vec::new();
+    hash_init_into(name, keys, max, bucket, &mut warnings)?;
+    Ok(warnings.pop())
+}
+
+fn hash_init_into(name: &str, keys: &[Option<&str>], max: u64, bucket: u64, warnings: &mut Vec<String>) -> Result<(), String> {
     let line = cacheline();
     if max == 0 { return Err(format!("could not build {name}, you should increase {name}_max_size: 0")) }
     if bucket > 65536 - line { return Err(format!("could not build {name}, too large {name}_bucket_size: {bucket}")) }
@@ -64,9 +70,12 @@ pub(super) fn hash_init(name: &str, keys: &[Option<&str>], max: u64, bucket: u64
         let mut test = vec![0u64; size as usize];
         hashed.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
     };
-    let (size, warning) = match (start..=max).find(|&s| fits(s)) {
-        Some(size) => (size, None),
-        None => (max, Some(format!("could not build optimal {name}, you should increase either {name}_max_size: {max} or {name}_bucket_size: {bucket}; ignoring {name}_bucket_size"))),
+    let size = match (start..=max).find(|&s| fits(s)) {
+        Some(size) => size,
+        None => {
+            warnings.push(format!("could not build optimal {name}, you should increase either {name}_max_size: {max} or {name}_bucket_size: {bucket}; ignoring {name}_bucket_size"));
+            max
+        }
     };
     let mut test = vec![8u64; size as usize];
     for &(k, e) in &hashed {
@@ -74,7 +83,7 @@ pub(super) fn hash_init(name: &str, keys: &[Option<&str>], max: u64, bucket: u64
         *b += e;
         if *b > 65536 - line { return Err(format!("could not build {name}, you should increase {name}_max_size: {max}")) }
     }
-    Ok(warning)
+    Ok(())
 }
 
 pub(super) fn wildcard_init(name: &str, names: &[Vec<u8>], max: u64, bucket: u64, out: &mut Vec<String>) -> Result<(), String> {
@@ -281,8 +290,64 @@ fn map_hash(before: &[Directive], map: &Directive) -> Result<Vec<String>, String
     keys.build("map_hash", max, bucket)
 }
 
-pub(super) fn variables_hash(block: &[Directive]) -> Result<(), String> {
-    fn made<'a>(block: &'a [Directive], out: &mut Vec<&'a str>) {
+const HTTP_VARIABLES: &[Option<&str>] = &[
+    Some("http_host"), Some("http_user_agent"), Some("http_referer"), Some("http_via"), Some("http_x_forwarded_for"), Some("http_cookie"),
+    Some("content_length"), Some("content_type"), Some("host"), Some("binary_remote_addr"), Some("remote_addr"), Some("remote_port"),
+    Some("proxy_protocol_addr"), Some("proxy_protocol_port"), Some("proxy_protocol_server_addr"), Some("proxy_protocol_server_port"),
+    Some("server_addr"), Some("server_port"), Some("server_protocol"), Some("scheme"), Some("https"), Some("request_port"), Some("is_request_port"),
+    Some("request_uri"), Some("uri"), Some("document_uri"), Some("request"), Some("document_root"), Some("realpath_root"), Some("query_string"),
+    Some("args"), Some("is_args"), Some("request_filename"), Some("server_name"), Some("request_method"), Some("remote_user"), Some("bytes_sent"),
+    Some("body_bytes_sent"), Some("pipe"), Some("request_completion"), Some("request_body"), Some("request_body_file"), Some("request_length"),
+    Some("request_time"), Some("request_id"), Some("status"), Some("sent_http_content_type"), Some("sent_http_content_length"),
+    Some("sent_http_location"), Some("sent_http_last_modified"), Some("sent_http_connection"), Some("sent_http_keep_alive"),
+    Some("sent_http_transfer_encoding"), Some("sent_http_cache_control"), Some("sent_http_link"), Some("limit_rate"), Some("connection"),
+    Some("connection_requests"), Some("connection_time"), Some("nginx_version"), Some("hostname"), Some("pid"), Some("msec"), Some("time_iso8601"),
+    Some("time_local"), Some("tcpinfo_rtt"), Some("tcpinfo_rttvar"), Some("tcpinfo_snd_cwnd"), Some("tcpinfo_rcv_space"),
+    Some("upstream_addr"), Some("upstream_status"), Some("upstream_connect_time"), Some("upstream_header_time"), Some("upstream_response_time"),
+    Some("upstream_response_length"), Some("upstream_bytes_received"), Some("upstream_bytes_sent"), Some("upstream_cache_status"), None, None,
+    Some("msie"), Some("modern_browser"), Some("ancient_browser"), None, None, None, Some("limit_conn_status"), Some("limit_req_status"),
+    None, None, None, None, None, None, Some("realip_remote_addr"), Some("realip_remote_port"), Some("date_local"), Some("date_gmt"),
+    Some("ssl_protocol"), Some("ssl_cipher"), Some("ssl_ciphers"), Some("ssl_curve"), Some("ssl_curves"), Some("ssl_sigalg"), Some("ssl_session_id"),
+    Some("ssl_session_reused"), Some("ssl_early_data"), Some("ssl_server_name"), Some("ssl_alpn_protocol"), Some("ssl_ech_status"),
+    Some("ssl_ech_outer_server_name"), Some("ssl_client_cert"), Some("ssl_client_raw_cert"), Some("ssl_client_escaped_cert"), Some("ssl_client_s_dn"),
+    Some("ssl_client_i_dn"), Some("ssl_client_s_dn_legacy"), Some("ssl_client_i_dn_legacy"), Some("ssl_client_serial"), Some("ssl_client_fingerprint"),
+    Some("ssl_client_verify"), Some("ssl_client_v_start"), Some("ssl_client_v_end"), Some("ssl_client_v_remain"), Some("ssl_client_sigalg"),
+    Some("connections_active"), Some("connections_reading"), Some("connections_writing"), Some("connections_waiting"), Some("http2"), Some("http3"),
+    Some("secure_link"), Some("secure_link_expires"), Some("uid_got"), Some("uid_set"), Some("uid_reset"), Some("slice_range"), None, Some("invalid_referer"),
+];
+
+const STREAM_VARIABLES: &[Option<&str>] = &[
+    Some("binary_remote_addr"), Some("remote_addr"), Some("remote_port"), Some("proxy_protocol_addr"), Some("proxy_protocol_port"),
+    Some("proxy_protocol_server_addr"), Some("proxy_protocol_server_port"), Some("server_addr"), Some("server_port"), Some("server_name"),
+    Some("bytes_sent"), Some("bytes_received"), Some("session_time"), Some("status"), Some("connection"), Some("nginx_version"), Some("hostname"),
+    Some("pid"), Some("msec"), Some("time_iso8601"), Some("time_local"), Some("protocol"), Some("limit_conn_status"), Some("realip_remote_addr"),
+    Some("realip_remote_port"), Some("ssl_protocol"), Some("ssl_cipher"), Some("ssl_ciphers"), Some("ssl_curve"), Some("ssl_curves"), Some("ssl_sigalg"),
+    Some("ssl_session_id"), Some("ssl_session_reused"), Some("ssl_server_name"), Some("ssl_alpn_protocol"), Some("ssl_ech_status"),
+    Some("ssl_ech_outer_server_name"), Some("ssl_client_cert"), Some("ssl_client_raw_cert"), Some("ssl_client_escaped_cert"), Some("ssl_client_s_dn"),
+    Some("ssl_client_i_dn"), Some("ssl_client_serial"), Some("ssl_client_fingerprint"), Some("ssl_client_verify"), Some("ssl_client_v_start"),
+    Some("ssl_client_v_end"), Some("ssl_client_v_remain"), Some("ssl_client_sigalg"), Some("ssl_preread_protocol"), Some("ssl_preread_server_name"),
+    Some("ssl_preread_alpn_protocols"), Some("upstream_addr"), Some("upstream_bytes_sent"), Some("upstream_connect_time"),
+    Some("upstream_first_byte_time"), Some("upstream_session_time"), Some("upstream_bytes_received"),
+];
+
+fn captures(text: &str, out: &mut Vec<String>) {
+    let mut rest = text;
+    while let Some(p) = rest.find("(?") {
+        rest = &rest[p + 2..];
+        let (open, close) = match rest.as_bytes().first() {
+            Some(b'<') => (1, '>'),
+            Some(b'P') if rest.as_bytes().get(1) == Some(&b'<') => (2, '>'),
+            Some(b'\'') => (1, '\''),
+            _ => continue,
+        };
+        let Some(end) = rest[open..].find(close) else { continue };
+        let name = &rest[open..open + end];
+        if !name.is_empty() && !name.starts_with(['=', '!']) { out.push(name.to_ascii_lowercase()) }
+    }
+}
+
+pub(super) fn variables_hash(block: &[Directive], stream: bool, warnings: &mut Vec<String>) -> Result<(), String> {
+    fn made(block: &[Directive], out: &mut Vec<String>) {
         for d in block {
             let name = match d.name.as_str() {
                 "set" | "auth_request_set" | "perl_set" | "js_set" => d.args.first(),
@@ -290,19 +355,23 @@ pub(super) fn variables_hash(block: &[Directive]) -> Result<(), String> {
                 "geo" => d.args.last(),
                 _ => None,
             };
-            if let Some(n) = name.and_then(|n| n.strip_prefix('$')) { if !out.contains(&n) { out.push(n) } }
-            if !matches!(d.name.as_str(), "map" | "geo" | "split_clients" | "types") { if let Some(b) = d.block.as_deref() { made(b, out) } }
+            if let Some(n) = name.and_then(|n| n.strip_prefix('$')) { out.push(n.to_ascii_lowercase()) }
+            for a in &d.args { captures(a, out) }
+            if let Some(b) = d.block.as_deref() {
+                if matches!(d.name.as_str(), "map" | "geo" | "split_clients" | "types") {
+                    if d.name == "map" { for e in b { captures(&e.name, out) } }
+                } else {
+                    made(b, out)
+                }
+            }
         }
     }
     let last = |name: &str| block.iter().rfind(|d| d.name == name);
     let bucket = hash_bucket(last("variables_hash_bucket_size"), 64)?;
     let max = last("variables_hash_max_size").map(hash_number).transpose()?.unwrap_or(1024);
-    let mut names = vec!["request_uri"];
-    made(block, &mut names);
-    if max == 0 { return Err("could not build variables_hash, you should increase variables_hash_max_size: 0".into()) }
-    if bucket > 65536 - cacheline() { return Err(format!("could not build variables_hash, too large variables_hash_bucket_size: {bucket}")) }
-    if names.iter().any(|n| bucket < 16 + (n.len() as u64 + 2).div_ceil(8) * 8) {
-        return Err(format!("could not build variables_hash, you should increase variables_hash_bucket_size: {bucket}"));
-    }
-    Ok(())
+    let mut defined = Vec::new();
+    made(block, &mut defined);
+    let mut keys: Vec<Option<&str>> = (if stream { STREAM_VARIABLES } else { HTTP_VARIABLES }).to_vec();
+    for n in &defined { if !keys.contains(&Some(n.as_str())) { keys.push(Some(n.as_str())) } }
+    hash_init_into("variables_hash", &keys, max, bucket, warnings)
 }
