@@ -28,7 +28,7 @@ def changed(base, cwd=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Tell whether a pull request changes only paths the judge need not measure (#648).")
+    parser = argparse.ArgumentParser(description="Tell whether a pull request changes only paths ci need not measure (#648).")
     parser.add_argument("--base", required=True, help="the main commit the pull request is merged into")
     args = parser.parse_args()
     paths = changed(args.base)

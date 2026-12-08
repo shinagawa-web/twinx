@@ -4,27 +4,27 @@ export NGINX_TESTS_JOBS=12
 
 HARNESS=$(cd "$(dirname "$0")" && pwd)
 IMAGE=$(python3 -c "import sys; sys.path.insert(0, '$HARNESS'); import run_tests; print(run_tests.RUST_IMAGE)")
-JUDGE_TESTS_IMAGE=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
+CI_TESTS_IMAGE=python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
 TWINX_PROFILE=fast
 TWINX_UNIT_CONFIG=profile.fast.package.twinx.opt-level=1
 TWINX_UNIT_THREADS=8
-OUT="$JUDGE_DIR/out"
-mkdir -p "$OUT" "$JUDGE_DIR/cargo"
+OUT="$CI_DIR/out"
+mkdir -p "$OUT" "$CI_DIR/cargo"
 cd "$TWINX_REPO"
 
 declare -A job_pids
 start_job() {
   local name=$1
   shift
-  "$@" > "$JUDGE_DIR/$name.log" 2>&1 &
+  "$@" > "$CI_DIR/$name.log" 2>&1 &
   job_pids[$name]=$!
 }
 await_job() {
   local status=0
   wait "${job_pids[$1]}" || status=$?
   if [ "$status" -ne 0 ]; then
-    cat "$JUDGE_DIR/$1.log" >&2
-    echo "judge: $1 failed ($status)" >&2
+    cat "$CI_DIR/$1.log" >&2
+    echo "ci: $1 failed ($status)" >&2
     exit 1
   fi
 }
@@ -41,19 +41,23 @@ cargo_in() {
   docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
     --network "$([ "$network" = net ] && echo bridge || echo none)" \
     -e HOME=/tmp -e CARGO_HOME=/cargo --tmpfs /tmp:rw,exec \
-    -v "$JUDGE_DIR/cargo:/cargo" -v "$tree:$tree" -w "$tree" "$IMAGE" cargo "$@"
+    -v "$CI_DIR/cargo:/cargo" -v "$tree:$tree" -w "$tree" "$IMAGE" cargo "$@"
 }
 
-judge_tests() {
+ci_tests() {
   local tree=$1
-  if [ ! -f "$tree/harness/test_judge.py" ]; then
-    echo "judge: the pull request has no harness/test_judge.py" >&2
+  local tests
+  for tests in harness/test_ci.py harness/test_judge.py ""; do
+    [ -z "$tests" ] || [ ! -f "$tree/$tests" ] || break
+  done
+  if [ -z "$tests" ]; then
+    echo "ci: the pull request has neither harness/test_ci.py nor harness/test_judge.py" >&2
     return 1
   fi
-  docker pull -q "$JUDGE_TESTS_IMAGE" >/dev/null || return 1
+  docker pull -q "$CI_TESTS_IMAGE" >/dev/null || return 1
   docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges --network none \
     -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --tmpfs /tmp:rw,exec \
-    -v "$tree:$tree:ro" -w "$tree" "$JUDGE_TESTS_IMAGE" python3 harness/test_judge.py
+    -v "$tree:$tree:ro" -w "$tree" "$CI_TESTS_IMAGE" python3 "$tests"
 }
 
 unit_tests() {
@@ -62,25 +66,25 @@ unit_tests() {
 }
 
 start_unit_tests() {
-  unit_tests "$@" > "$JUDGE_DIR/unit.log" 2>&1 &
+  unit_tests "$@" > "$CI_DIR/unit.log" 2>&1 &
   unit_tests_pid=$!
 }
 
 finish_unit_tests() {
   local status=0
   wait "$unit_tests_pid" || status=$?
-  cat "$JUDGE_DIR/unit.log"
+  cat "$CI_DIR/unit.log"
   return "$status"
 }
 
 build() {
   local tree=$1 binary=$2
-  rm -f "$binary" "$JUDGE_DIR/build.log"
+  rm -f "$binary" "$CI_DIR/build.log"
   no_link_on "$tree" target "$TWINX_PROFILE" twinx || return 1
   rm -f "$tree/target/$TWINX_PROFILE/twinx"
   fetch "$tree" || return 1
   cargo_in "$tree" none build --profile "$TWINX_PROFILE" --offline --color never 2>&1 |
-    tee "$JUDGE_DIR/build.log" || return 1
+    tee "$CI_DIR/build.log" || return 1
   no_link_on "$tree" target "$TWINX_PROFILE" twinx || return 1
   [ ! -f "$tree/target/$TWINX_PROFILE/twinx" ] || cp "$tree/target/$TWINX_PROFILE/twinx" "$binary"
 }
@@ -91,7 +95,7 @@ no_link_on() {
   for name in "$@"; do
     path=$path/$name
     if [ -L "$path" ]; then
-      echo "judge: ${path#"$JUDGE_DIR"/} is a symbolic link; the judge does not follow it (#1109)" >&2
+      echo "ci: ${path#"$CI_DIR"/} is a symbolic link; ci does not follow it (#1109)" >&2
       return 1
     fi
   done
@@ -123,7 +127,7 @@ manifests() {
 }
 
 fail_merge() {
-  printf '## judge: fail\n\nThe pull request does not merge cleanly into main. Update the branch.\n' > "$OUT/comment.md"
+  printf '## ci: fail\n\nThe pull request does not merge cleanly into main. Update the branch.\n' > "$OUT/comment.md"
   echo '{"passed": false, "problems": ["does not merge cleanly into main"]}' > "$OUT/verdict.json"
   exit 1
 }
@@ -135,22 +139,22 @@ same_as_main() {
 }
 
 deps() {
-  local tree="$JUDGE_DIR/pr"
+  local tree="$CI_DIR/pr"
   docker pull -q "$IMAGE" >/dev/null
   rm -rf "$tree" "$DEPS_OUT" && mkdir -p "$tree" "$DEPS_OUT/cargo"
   git archive HEAD | tar -x -C "$tree"
-  build "$tree" "$JUDGE_DIR/main-twinx"
+  build "$tree" "$CI_DIR/main-twinx"
   if [ -n "${DEPS_TESTS:-}" ]; then
     cargo_in "$tree" none test --profile "$TWINX_PROFILE" --offline --config "$TWINX_UNIT_CONFIG" --no-run
   fi
   mv "$tree/target" "$DEPS_OUT/target"
-  mv "$JUDGE_DIR/cargo/registry" "$DEPS_OUT/cargo/"
+  mv "$CI_DIR/cargo/registry" "$DEPS_OUT/cargo/"
   git rev-parse HEAD > "$DEPS_OUT/built-from"
   manifests . > "$DEPS_OUT/manifests"
 }
 
 merge_pr() {
-  git config user.name "twinx-judge"
+  git config user.name "twinx-ci"
   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
   if [ -n "${PR_REF:-}" ]; then
     git rev-parse -q --verify "$PR_REF" >/dev/null || fail_merge
@@ -167,7 +171,7 @@ copy_tree() {
   local tree=$1
   rm -rf "$tree" && mkdir -p "$tree"
   tar -C "$TWINX_REPO" --exclude=./.git -cf - . | tar -C "$tree" -xf -
-  [ -z "${DEPS:-}" ] || ! mv -T "$DEPS/cargo/registry" "$JUDGE_DIR/cargo/registry" ||
+  [ -z "${DEPS:-}" ] || ! mv -T "$DEPS/cargo/registry" "$CI_DIR/cargo/registry" ||
     [ ! -s "$DEPS/manifests" ] || export DEPS_MANIFESTS="$DEPS/manifests"
   if [ -n "${DEPS:-}" ] && mv -T "$DEPS/target" "$tree/target"; then
     stamp_unchanged "$tree" "$(cat "$DEPS/built-from" 2>/dev/null || true)"
@@ -177,7 +181,7 @@ copy_tree() {
 stamp_unchanged() {
   local tree=$1 built=$2
   [ -n "$built" ] && git -C "$TWINX_REPO" rev-parse -q --verify "$built^{commit}" >/dev/null || return 0
-  local changed="$JUDGE_DIR/changed-files"
+  local changed="$CI_DIR/changed-files"
   git -C "$TWINX_REPO" diff --no-renames --name-only -z "$built" -- > "$changed"
   git -C "$TWINX_REPO" ls-files -z --others --exclude-standard >> "$changed"
   git -C "$TWINX_REPO" ls-files -z |
@@ -188,7 +192,7 @@ for top, dirs, files in os.walk(tree.encode()):
     if top == tree.encode():
         dirs[:] = [d for d in dirs if d != b"target"]
     if any(os.path.islink(os.path.join(top, n)) for n in dirs + files):
-        print("judge: a symbolic link in the tree; nothing stamped, every crate built again")
+        print("ci: a symbolic link in the tree; nothing stamped, every crate built again")
         sys.exit(0)
 for name in sys.stdin.buffer.read().split(b"\0"):
     path = os.path.join(tree.encode(), name)
@@ -209,7 +213,7 @@ pr() {
   fi
 
   if same_as_main; then
-    echo "judge: the pull request changes only paths that nothing builds or measures; not measured"
+    echo "ci: the pull request changes only paths that nothing builds or measures; not measured"
     printf 'build=skipped\ntest=skipped\ndocs_only=true\n' > "$OUT/pr-status"
     echo "docs_only=true" >> "${GITHUB_OUTPUT:-/dev/null}"
     if [ -z "${VERDICT_STEP:-}" ]; then
@@ -220,7 +224,7 @@ pr() {
 
   start_pulls twinx
 
-  local tree="$JUDGE_DIR/pr" binary="$JUDGE_DIR/pr-twinx" build=skipped test=skipped
+  local tree="$CI_DIR/pr" binary="$CI_DIR/pr-twinx" build=skipped test=skipped
   copy_tree "$tree"
   await_job rust-image
   if [ -f "$tree/Cargo.toml" ]; then
@@ -228,7 +232,7 @@ pr() {
       build=success
     else
       build=failure
-      build_errors "$JUDGE_DIR/build.log" > "$OUT/build-errors"
+      build_errors "$CI_DIR/build.log" > "$OUT/build-errors"
     fi
   fi
 
@@ -254,22 +258,22 @@ pr() {
 unit() {
   merge_pr
   if same_as_main; then
-    printf 'test=skipped\njudge_tests=skipped\n' > "$OUT/unit-status"
+    printf 'test=skipped\nci_tests=skipped\n' > "$OUT/unit-status"
     return
   fi
-  local tree="$JUDGE_DIR/pr" test=failure judge_tests=failure
+  local tree="$CI_DIR/pr" test=failure ci_tests=failure
   copy_tree "$tree"
-  judge_tests "$tree" > "$JUDGE_DIR/judge-tests.log" 2>&1 &
-  local judge_tests_pid=$!
+  ci_tests "$tree" > "$CI_DIR/ci-tests.log" 2>&1 &
+  local ci_tests_pid=$!
   docker pull -q "$IMAGE" >/dev/null
   if [ -f "$tree/Cargo.toml" ]; then
     fetch "$tree" && unit_tests "$tree" && test=success || test=failure
   else
     test=skipped
   fi
-  wait "$judge_tests_pid" && judge_tests=success || judge_tests=failure
-  cat "$JUDGE_DIR/judge-tests.log"
-  printf 'test=%s\njudge_tests=%s\n' "$test" "$judge_tests" > "$OUT/unit-status"
+  wait "$ci_tests_pid" && ci_tests=success || ci_tests=failure
+  cat "$CI_DIR/ci-tests.log"
+  printf 'test=%s\nci_tests=%s\n' "$test" "$ci_tests" > "$OUT/unit-status"
 }
 
 aggregate() {
@@ -285,16 +289,16 @@ aggregate_exit() {
   local status=$1 reason
   [ "$status" -ne 0 ] || return 0
   if [ -f "$OUT/comment.md" ]; then
-    echo "judge: fail, the comment lists the problems" >&2
+    echo "ci: fail, the comment lists the problems" >&2
     return 0
   fi
   reason="aggregate stopped at \`${failed_command%%$'\n'*}\` (exit $status)"
-  printf '## judge: fail\n\nThe judge did not finish: %s. See the workflow run.\n' "$reason" > "$OUT/comment.md"
-  echo "judge: $reason" >&2
+  printf '## ci: fail\n\nCI did not finish: %s. See the workflow run.\n' "$reason" > "$OUT/comment.md"
+  echo "ci: $reason" >&2
 }
 
 aggregate_parts() {
-  local docs build test judge_tests
+  local docs build test ci_tests
   docs=$(sed -n 's/^docs_only=//p' "$PARTS/shard-1/pr-status")
   for f in pr-extra-tests pr-states build-errors; do
     [ ! -f "$PARTS/shard-1/$f" ] || cp "$PARTS/shard-1/$f" "$OUT/$f"
@@ -306,9 +310,9 @@ aggregate_parts() {
     case "$build" in success|skipped) ;; *) build=failure ;; esac
     test=$(sed -n 's/^test=//p' "$PARTS/unit/unit-status")
     [ -n "$test" ] || test=failure
-    judge_tests=$(sed -n 's/^judge_tests=//p' "$PARTS/unit/unit-status")
-    [ -n "$judge_tests" ] || judge_tests=failure
-    printf 'build=%s\ntest=%s\njudge_tests=%s\n' "$build" "$test" "$judge_tests" > "$OUT/pr-status"
+    ci_tests=$(sed -n 's/^ci_tests=//p' "$PARTS/unit/unit-status")
+    [ -n "$ci_tests" ] || ci_tests=failure
+    printf 'build=%s\ntest=%s\nci_tests=%s\n' "$build" "$test" "$ci_tests" > "$OUT/pr-status"
     python3 -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import run_tests
 parts = [json.load(open(p)) for p in sys.argv[3:]]
 open(sys.argv[2], "w").write(json.dumps(run_tests.merge_shards(parts), indent=2))' \
@@ -318,16 +322,16 @@ open(sys.argv[2], "w").write(json.dumps(run_tests.merge_shards(parts), indent=2)
 }
 
 verdict() {
-  local build test judge_tests extra=()
+  local build test ci_tests extra=()
   build=$(sed -n 's/^build=//p' "$OUT/pr-status")
   test=$(sed -n 's/^test=//p' "$OUT/pr-status")
   [ -z "$(sed -n 's/^docs_only=//p' "$OUT/pr-status")" ] || extra=(--docs-only)
-  judge_tests=$(sed -n 's/^judge_tests=//p' "$OUT/pr-status")
-  [ -z "$judge_tests" ] || extra+=(--judge-tests "$judge_tests")
+  ci_tests=$(sed -n 's/^ci_tests=//p' "$OUT/pr-status")
+  [ -z "$ci_tests" ] || extra+=(--ci-tests "$ci_tests")
   [ "$build" != failure ] || [ ! -f "$OUT/build-errors" ] || extra+=(--build-errors "$OUT/build-errors")
   [ ! -f "$OUT/pr-extra-tests" ] || extra+=(--pr-extra-tests "$OUT/pr-extra-tests")
   [ ! -f "$OUT/pr-states" ] || extra+=(--pr-states "$OUT/pr-states")
-  python3 "$HARNESS/judge.py" \
+  python3 "$HARNESS/ci.py" \
     --branch "$BRANCH" --base "$BASE" --head "$PR_HEAD" --build "$build" --test "$test" "${extra[@]}" \
     --results "$OUT/results.json" \
     --verdict "$OUT/verdict.json" --comment "$OUT/comment.md"

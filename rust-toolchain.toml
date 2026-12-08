@@ -1,4 +1,4 @@
-# The Rust the judge builds with (harness/run_tests.py, RUST_IMAGE: rust:1.100-slim-bookworm),
-# so that a build before pushing matches the judge's.
+# The Rust CI builds with (harness/run_tests.py, RUST_IMAGE: rust:1.100-slim-bookworm),
+# so that a build before pushing matches CI's.
 [toolchain]
 channel = "1.100.0"

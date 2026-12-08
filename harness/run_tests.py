@@ -520,7 +520,7 @@ def merge_shards(parts):
             files[name] = result
     splits = {json.dumps(s["part"]["summary"].get("split")) for s in shards.values()}
     if len(splits) != 1:
-        raise ValueError("the shards split different lists of files; re-run the judge")
+        raise ValueError("the shards split different lists of files; re-run ci")
     split = shards[1]["part"]["summary"].get("split")
     if not isinstance(split, list):
         raise ValueError("a shard does not say which files were split")
