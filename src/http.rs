@@ -276,7 +276,7 @@ pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], work
             let Ok((stream, peer)) = accepted.and_then(|(s, peer)| s.set_nonblocking(true).and_then(|()| TcpStream::from_std(s)).map(|s| (s, peer))) else { tokio::time::sleep(Duration::from_millis(10)).await; continue };
             let seat = match seat() {
                 Ok(seat) => seat,
-                Err(n) if retired() => { let _ = stream.try_write(alert(n).as_bytes()); drop(stream); continue }
+                Err(n) if retired() => { let _ = stream.try_write(not_enough(n).as_bytes()); drop(stream); continue }
                 Err(n) => { drop(stream); refused(&config, addr, n); continue }
             };
             crate::shm::count(Stat::Handled);
@@ -371,13 +371,13 @@ fn retired() -> bool {
     PLACES.with_borrow(|p| p.retired)
 }
 
-fn alert(n: usize) -> String {
+fn not_enough(n: usize) -> String {
     format!("{} [alert] {}#0: {n} worker_connections are not enough\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id())
 }
 
 fn refused(config: &Config, addr: SocketAddr, n: usize) {
     let Some(server) = config.servers.iter().find(|s| s.listen.contains(&addr)) else { return };
-    let line = alert(n);
+    let line = not_enough(n);
     let alert = crate::conf::LEVELS.iter().position(|l| *l == "alert");
     server.level.error_log.iter().filter(|l| alert >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
 }
