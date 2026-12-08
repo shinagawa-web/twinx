@@ -32,6 +32,8 @@ def load(path):
 def did_not_run(file):
     if not file or file.get("skip_all") or file.get("tests") or file.get("exit") == 0:
         return None
+    if file.get("timed_out"):
+        return "timed out"
     if file.get("exit") is None and "exit" in file:
         return "timed out or never finished"
     lines = [line.strip() for line in (file.get("stderr") or "").splitlines() if line.strip()]
@@ -106,6 +108,8 @@ def exit_failure(run, record):
 
 
 def failures(run, record):
+    if run and run.get("timed_out"):
+        return f"timed out on twinx, {len(run.get('tests') or {})} subtests reported"
     if record["skip_all"] or record["did_not_run"]:
         return None
     if not run:

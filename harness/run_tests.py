@@ -35,6 +35,7 @@ SECONDS_FILE = HARNESS / "seconds.json"
 DEFAULT_SECONDS = 5.0
 CHECK_BINARY = "/usr/local/bin/twinx-check-configs"
 TIMEOUT = 300
+TIMEOUT_STATUS = 124
 
 PLAN = re.compile(r"^1\.\.(\d+)(?:\s*#\s*skip\S*\s*(.*))?$", re.IGNORECASE)
 RESULT = re.compile(r"^(not )?ok (\d+)\b(.*)$")
@@ -613,16 +614,20 @@ def run_file(tag, name, binary, check_configs=False, source=None):
         stdout, stderr, status = expired.stdout or "", expired.stderr or "", None
         stdout = stdout if isinstance(stdout, str) else stdout.decode(errors="replace")
         stderr = stderr if isinstance(stderr, str) else stderr.decode(errors="replace")
+    seconds = time.monotonic() - started
+    timed_out = status is None or (status == TIMEOUT_STATUS and seconds >= TIMEOUT)
     tests, planned, skip_all = parse_tap(stdout)
     result = {
         "file": name,
         "planned": planned,
         "skip_all": skip_all,
         "tests": tests,
-        "exit": status,
-        "seconds": round(time.monotonic() - started, 1),
+        "exit": None if timed_out else status,
+        "seconds": round(seconds, 1),
         "stderr": stderr[-4000:],
     }
+    if timed_out:
+        result["timed_out"] = True
     if binary is not None and check_configs:
         result["checks"] = read_checks(checks_dir)
         shutil.rmtree(checks_dir, ignore_errors=True)
