@@ -417,6 +417,50 @@ class Record(unittest.TestCase):
             {"state": "pending", "files": 0, "files_passing": 0, "subtests": 0, "subtests_passing": 0,
              "excepted_subtests": 0, "files_skipped_on_nginx": 1}])
 
+    def test_exit_after_passing_subtests_fails_unless_recorded(self):
+        run = {"files": {DONE: {"planned": 2, "tests": self.PASS, "exit": 255,
+                                "stderr": "a\nb\nc\nLooks like it died.\n"}}}
+        verdict, comment = run_ci(self, run)
+        self.assertEqual(verdict["problems"], [
+            f"subtests of judged files fail: {DONE} (exit 255 on twinx after its subtests: "
+            "b | c | Looks like it died.)"])
+        self.assertIn("Looks like it died.", comment)
+        verdict, _ = run_ci(self, run, {DONE: {"exit": 255}})
+        self.assertTrue(verdict["passed"])
+        verdict, _ = run_ci(self, run, {DONE: {"exit": 2}})
+        self.assertFalse(verdict["passed"])
+        run["files"][DONE]["stderr"] = ""
+        verdict, _ = run_ci(self, run)
+        self.assertEqual(verdict["lost_subtests"],
+                         {DONE: "exit 255 on twinx after its subtests: no output on stderr"})
+
+    def test_exit_counting_failed_subtests_is_explained(self):
+        record = {DONE: {"subtests": {"2 - head": "not ok"}}}
+        failed = {"1 - get": "ok", "2 - head": "not ok"}
+        for status, passed in ((0, True), (1, True), (2, False), (255, False)):
+            run = {"files": {DONE: {"planned": 2, "tests": failed, "exit": status, "stderr": ""}}}
+            verdict, _ = run_ci(self, run, record)
+            self.assertEqual(verdict["passed"], passed, status)
+
+    def test_timeout_after_passing_subtests_fails(self):
+        run = {"files": {DONE: {"planned": 2, "tests": self.PASS, "exit": None, "stderr": ""}}}
+        verdict, _ = run_ci(self, run)
+        self.assertEqual(verdict["lost_subtests"], {DONE: "timed out on twinx after its subtests"})
+
+    def test_generator_records_unexplained_exit(self):
+        self.assertEqual(nginx_not_passing.record({"planned": 2, "tests": self.PASS, "exit": 255}),
+                         {"exit": 255})
+        self.assertEqual(nginx_not_passing.record(
+            {"planned": 2, "tests": {"1 - get": "ok", "2 - head": "not ok"}, "exit": 1}),
+            {"subtests": {"2 - head": "not ok"}})
+        self.assertEqual(nginx_not_passing.record({"planned": 2, "tests": self.PASS, "exit": 0}), {})
+
+    def test_malformed_exit_record_fails(self):
+        for status in (0, 256, "255", True, None):
+            verdict, _ = run_ci(self, results(self.PASS), {DONE: {"exit": status}})
+            self.assertFalse(verdict["passed"], status)
+            self.assertTrue(verdict["problems"][0].startswith("main's record of what nginx does not pass is invalid"))
+
     def test_malformed_record_fails(self):
         verdict, _ = run_ci(self, results(self.PASS), {DONE: {"subtests": {"x": "ok"}}})
         self.assertFalse(verdict["passed"])

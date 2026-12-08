@@ -225,7 +225,7 @@ def states(harness=HARNESS):
 
 
 NOT_PASSING = HARNESS / "nginx-not-passing"
-NOT_PASSING_KEYS = {"subtests", "skip_all", "did_not_run"}
+NOT_PASSING_KEYS = {"subtests", "skip_all", "did_not_run", "exit"}
 NOT_PASSING_STATES = {"not ok", "skip"}
 SUBTEST_KEY = re.compile(r"\d+(?: .*)?")
 
@@ -253,7 +253,12 @@ def read_not_passing(path):
     for key in ("skip_all", "did_not_run"):
         if key in data and (not isinstance(data[key], str) or not data[key].strip()):
             raise ValueError(f"{where}: {key} is not a non-empty string")
-    return name, {"subtests": dict(subtests), "skip_all": data.get("skip_all"), "did_not_run": data.get("did_not_run")}
+    if "exit" in data and (type(data["exit"]) is not int or not 0 < data["exit"] < 256):
+        raise ValueError(f"{where}: exit is not an exit status from 1 to 255")
+    found = {"subtests": dict(subtests), "skip_all": data.get("skip_all"), "did_not_run": data.get("did_not_run")}
+    if "exit" in data:
+        found["exit"] = data["exit"]
+    return name, found
 
 
 def nginx_records(directory=NOT_PASSING):
