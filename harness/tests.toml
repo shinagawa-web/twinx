@@ -473,6 +473,8 @@ pending = []
 root = [
   "h3_bpf.t",
   "h3_bpf_upgrade.t",
+  "proxy_bind_transparent.t",
+  "proxy_bind_transparent_capability.t",
 ]
 
 [out]
