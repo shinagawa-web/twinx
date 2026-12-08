@@ -117,7 +117,7 @@ sub logged {
 	my ($name, $lines) = @_;
 	my $log = '';
 	for (1 .. 50) {
-		$log = -e "$d/$name" ? $t->read_file($name) : '';
+		$log = -e "$d/$name" ? slurp_file("$d/$name") : '';
 		last if ($log =~ tr/\n//) >= $lines;
 		select undef, undef, undef, 0.1;
 	}
@@ -128,11 +128,20 @@ sub wait_log {
 	my ($re) = @_;
 	my $log = '';
 	for (1 .. 50) {
-		$log = -e "$d/cut.log" ? $t->read_file('cut.log') : '';
+		$log = -e "$d/cut.log" ? slurp_file("$d/cut.log") : '';
 		last if $log =~ $re;
 		select undef, undef, undef, 0.1;
 	}
 	return $log;
+}
+
+sub slurp_file {
+	my ($path) = @_;
+	open my $fh, '<', $path or return '';
+	local $/;
+	my $text = <$fh>;
+	close $fh;
+	return $text // '';
 }
 
 sub connect_to {
