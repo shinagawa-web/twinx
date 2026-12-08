@@ -110,7 +110,7 @@ pub(super) const HTTP_NOTES: &[(&str, &str, &str)] = &[
     (
         "validated",
         "aio",
-        "only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and whose pool nginx looks up at run time.",
+        "only makes nginx read files asynchronously or in a thread pool; no answer changes. twinx checks the value as nginx does: `on`, `off`, `threads`, or `threads=` and a pool that `thread_pool` defines or `default`, or a pool name with variables (`threads=$pool`), whose variables are checked and whose pool is looked up at run time: when a static file is read and no pool has the name worked out, twinx logs `thread pool \"<name>\" not found` at error and closes the connection without an answer, as nginx does.",
     ),
     (
         "validated",
@@ -172,6 +172,7 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub sendfile_max_chunk: u64 = 2 << 20,
     pub directio: Option<u64>,
     pub directio_alignment: u64 = 512,
+    pub aio_pool: Option<(Template, Arc<[String]>)>,
     pub postpone_output: u64 = 1460,
     pub tcp_nopush: bool,
     pub tcp_nodelay: bool = true,
@@ -274,10 +275,10 @@ impl Builder<'_> {
             "keepalive_requests" => level.keepalive_requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "keepalive_time" => level.keepalive_time = millis(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
             "keepalive_timeout" => {
-                let secs = d.args.iter().map(|a| crate::expires::parse_time(a).filter(|s| *s >= 0)).collect::<Option<Vec<_>>>();
-                let secs = secs.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
-                level.keepalive_timeout = Duration::from_secs(secs[0] as u64);
-                if let Some(&header) = secs.get(1) { level.keepalive_header = Some(header as u64); }
+                let timeout = millis(&d.args[0]).map_err(|_| invalid())?;
+                let header = d.args.get(1).map(|a| crate::expires::parse_time(a).filter(|s| *s >= 0).ok_or_else(invalid)).transpose()?;
+                level.keepalive_timeout = timeout;
+                if let Some(header) = header { level.keepalive_header = Some(header as u64); }
             }
             "keepalive_disable" => {
                 let unknown = d.args.iter().find(|a| !["none", "msie6", "safari"].contains(&a.as_str()));
@@ -297,9 +298,9 @@ impl Builder<'_> {
                 self.obsolete.push(format!("\"send_lowat\" is not supported, ignored in {}", d.at));
             }
             "aio" => match d.args[0].as_str() {
-                "on" | "off" | "threads" | "threads=default" => {}
-                a if a.starts_with("threads=") && a[8..].contains('$') => { Template::parse(&a[8..]).map_err(at)?; }
-                a if a.starts_with("threads=") && self.thread_pools.iter().any(|p| *p == a[8..]) => {}
+                "on" | "off" | "threads" | "threads=default" => level.aio_pool = None,
+                a if a.starts_with("threads=") && a[8..].contains('$') => level.aio_pool = Some((Template::parse(&a[8..]).map_err(at)?, self.thread_pools.clone().into())),
+                a if a.starts_with("threads=") && self.thread_pools.iter().any(|p| *p == a[8..]) => level.aio_pool = None,
                 a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                 _ => return Err(invalid()),
             },

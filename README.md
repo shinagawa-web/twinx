@@ -65,10 +65,10 @@ site.conf:9: "content_by_lua_block" is Lua (lua-nginx-module), which twinx does 
 site.conf:5: the value of $upstream_cache_etag is not known: twinx does not provide it
 warning: conflicting server name "example.com" on 0.0.0.0:80, ignored in site.conf:12
 $ echo $?
-0
+1
 ```
 
-The exit status is 0 when it reads to the end with no unknown directive, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`), when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. More in [docs/check.md](docs/check.md).
+The exit status is 0 when it reads to the end with no unknown directive and no Lua, 1 when the configuration has an unknown directive (a misspelled one comes with `did you mean "proxy_pass"?`) or a Lua directive, as `nginx -t` refuses both, when nginx would refuse it in another way, or when the file cannot be read, and 2 when it is not given one file. More in [docs/check.md](docs/check.md).
 
 ## Explaining a request
 
