@@ -40,6 +40,7 @@ http {
         server_name  localhost;
         ssl_conf_command Options KTLS;
         access_log %%TESTDIR%%/ktls.log bytes;
+        error_log %%TESTDIR%%/cut.log info;
 
         location /chunked/ {
             alias %%TESTDIR%%/;
@@ -52,6 +53,7 @@ http {
         listen       127.0.0.1:8444 ssl;
         server_name  localhost;
         access_log %%TESTDIR%%/plain.log bytes;
+        error_log %%TESTDIR%%/cut.log info;
     }
 }
 
@@ -126,7 +128,7 @@ sub wait_log {
 	my ($re) = @_;
 	my $log = '';
 	for (1 .. 50) {
-		$log = $t->read_file('error.log');
+		$log = -e "$d/cut.log" ? $t->read_file('cut.log') : '';
 		last if $log =~ $re;
 		select undef, undef, undef, 0.1;
 	}
