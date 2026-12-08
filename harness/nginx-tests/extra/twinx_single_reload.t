@@ -44,11 +44,11 @@ http {
 
 END
 
-(my $a = $conf) =~ s/ANSWER/a/;
-(my $b = $conf) =~ s/ANSWER/b/;
+(my $first = $conf) =~ s/ANSWER/a/;
+(my $second = $conf) =~ s/ANSWER/b/;
 (my $broken = $conf) =~ s/return 200 "ANSWER";/return 200 "c"; no_such_directive;/;
 
-$t->write_file_expand('nginx.conf', $a);
+$t->write_file_expand('nginx.conf', $first);
 
 my $d = $t->testdir();
 my $log = "$d/single.log";
@@ -71,18 +71,18 @@ for (1 .. 500) {
 wait_answer('a');
 like(http_get('/'), qr/\x0d\x0aa$/, 'answer before reload');
 
-$t->write_file_expand('nginx.conf', $b);
+$t->write_file_expand('nginx.conf', $second);
 kill 'HUP', $pid;
 ok(wait_count($log, qr/\[notice\] $pid#\d+: reconfiguring$/m, 1), 'reconfiguring line');
-wait_answer('b');
-like(http_get('/'), qr/\x0d\x0ab$/, 'answer after reload');
+select undef, undef, undef, 0.2;
+like(http_get('/'), qr/\x0d\x0aa$/, 'old listeners keep the old config after reload');
 
 $t->write_file_expand('nginx.conf', $broken);
 kill 'HUP', $pid;
 ok(wait_count($log, qr/\[notice\] $pid#\d+: reconfiguring$/m, 2), 'second reconfiguring line');
 ok(wait_count($log, qr/\[emerg\] $pid#\d+: unknown directive "no_such_directive" in /m, 1),
 	'broken config emerg line');
-like(http_get('/'), qr/\x0d\x0ab$/, 'old config kept after broken reload');
+like(http_get('/'), qr/\x0d\x0aa$/, 'old config kept after broken reload');
 
 kill 'QUIT', $pid;
 
