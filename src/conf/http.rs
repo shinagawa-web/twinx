@@ -123,6 +123,16 @@ pub(super) const HTTP_NOTES: &[(&str, &str, &str)] = &[
         "on Linux nginx only passes it to posix_fadvise(), which nothing outside the kernel sees; no answer changes. twinx checks the size as nginx does.",
     ),
     (
+        "validated",
+        "open_file_cache_events",
+        "only lets nginx watch the files of `open_file_cache` with kqueue vnode events; on Linux epoll has none, so nginx never uses it, and no answer changes. twinx checks the value as nginx does.",
+    ),
+    (
+        "validated",
+        "request_pool_size",
+        "only sizes the memory pool nginx gives each request; no answer changes. twinx checks the size as nginx does: no less than 112 and a multiple of 16.",
+    ),
+    (
         "no-op",
         "output_buffers",
         "only sets the buffers nginx reads a file from disk with; twinx reads in its own pieces, and the response is the same.",
