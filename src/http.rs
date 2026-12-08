@@ -8046,8 +8046,8 @@ pub(crate) mod tests {
                 client.write_all(sent).await.unwrap();
                 let mut answer = Vec::new();
                 let _ = within(Some(Duration::from_secs(2)), client.read_to_end(&mut answer)).await;
-                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
                 drop(client);
+                within(Some(Duration::from_secs(2)), task).await.unwrap().unwrap();
             });
             let text = logged(&errors);
             assert!(text.contains(&format!("#0: client timed out (110: Connection timed out) while reading client {action}, client: 127.0.0.1, ")), "{text}");
