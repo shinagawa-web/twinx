@@ -17,7 +17,7 @@ select STDOUT; $| = 1;
 
 plan(skip_all => 'no /proc/net/tcp') unless -r '/proc/net/tcp';
 
-my $t = Test::Nginx->new()->has(qw/stream stream_return mail imap/)->plan(12);
+my $t = Test::Nginx->new()->has(qw/stream stream_return stream_proxy mail imap/)->plan(12);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -33,6 +33,10 @@ stream {
 
     server {
         listen       127.0.0.1:8080 so_keepalive=30s:10s:3;
+        proxy_pass   127.0.0.1:8081;
+    }
+
+    server {
         listen       127.0.0.1:8081 deferred;
         listen       127.0.0.1:8082 multipath;
         return       "ok\n";
@@ -92,6 +96,7 @@ my ($st, $tr, $left) = server_side(port(8080), $s->sockport());
 is($tr, 2, 'stream so_keepalive timer');
 ok(defined $left && $left > 20 && $left <= 30, 'stream so_keepalive idle')
 	or diag("left " . ($left // 'none'));
+$s->syswrite("x");
 is(read_all($s), "ok\n", 'stream so_keepalive answer');
 
 $s = connect_to(8081);
