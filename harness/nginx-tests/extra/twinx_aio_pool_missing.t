@@ -13,7 +13,7 @@ use Test::Nginx;
 select STDERR; $| = 1;
 select STDOUT; $| = 1;
 
-my $t = Test::Nginx->new()->has(qw/http/)->plan(13);
+my $t = Test::Nginx->new()->has(qw/http ssi addition/)->plan(18);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
@@ -37,6 +37,9 @@ http {
 
         location /var/ { aio threads=$arg_pool; }
         location /sendfile/ { sendfile on; aio threads=$arg_pool; }
+        location /ssi/ { ssi on; }
+        location /add/ { add_before_body /addpool/index.html; }
+        location /addpool/ { alias %%TESTDIR%%/var/; aio threads=$uri; }
     }
 }
 
@@ -46,6 +49,13 @@ mkdir $t->testdir() . '/var';
 $t->write_file('var/index.html', 'index');
 mkdir $t->testdir() . '/sendfile';
 $t->write_file('sendfile/index.html', 'index');
+mkdir $t->testdir() . '/ssi';
+$t->write_file('ssi/found.html',
+	'x<!--# include virtual="/var/index.html?pool=pool1" -->y');
+$t->write_file('ssi/missing.html',
+	'x<!--# include virtual="/var/index.html?pool=ssi" -->y');
+mkdir $t->testdir() . '/add';
+$t->write_file('add/index.html', 'body');
 
 $t->run();
 
@@ -84,6 +94,13 @@ like(http_get('/sendfile/index.html?pool=sendfile'),
 	qr/^HTTP\/1\.1 200 .*Content-Length: 5\x0d\x0a(?:.*\x0d\x0a)?\x0d\x0a$/s,
 	'sendfile, pool missing, header without the body');
 
+like(http_get('/ssi/found.html'), qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0axindexy$/s,
+	'ssi include, pool found');
+is(http_get('/ssi/missing.html') // '', '',
+	'ssi include, pool missing, closed without an answer');
+is(http_get('/add/index.html') // '', '',
+	'addition, pool missing, closed without an answer');
+
 $t->stop();
 
 my $log = $t->read_file('error.log');
@@ -93,3 +110,7 @@ like($log, qr/\[error\] .*thread pool "" not found/,
 	'pool "" missing, logged');
 like($log, qr/\[error\] .*thread pool "sendfile" not found/,
 	'sendfile, pool missing, logged');
+like($log, qr/\[error\] .*thread pool "ssi" not found/,
+	'ssi include, pool missing, logged');
+like($log, qr/\[error\] .*thread pool "\/addpool\/index\.html" not found/,
+	'addition, pool missing, logged');

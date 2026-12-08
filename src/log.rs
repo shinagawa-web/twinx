@@ -197,7 +197,7 @@ impl Cache {
         Cache { max, inactive, min_uses, valid, entries: Mutex::new(Vec::new()) }
     }
 
-    fn write(&self, path: &Path, data: &[u8]) {
+    pub(crate) fn write(&self, path: &Path, data: &[u8]) {
         let now = Instant::now();
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|e| now - e.used <= self.inactive);

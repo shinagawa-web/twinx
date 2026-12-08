@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) const CACHE_DIRECTIVES: &[Spec] = &[
     ("open_log_file_cache", HSL, 1, 4, false),
+    ("open_log_file_cache", SSM, 1, 4, false),
     ("client_body_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("proxy_temp_path", HTTP | SRV | LOC, 1, 4, false),
     ("proxy_store", HSL, 1, 1, false),
