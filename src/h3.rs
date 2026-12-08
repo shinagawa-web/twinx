@@ -1819,6 +1819,21 @@ mod tests {
     }
 
     #[test]
+    fn the_server_keeps_the_client_first_connection_id_after_new_connection_id() {
+        let (mut client, mut server, now) = quic_peers(None);
+        assert!(quic_send(&mut client, &mut server, now));
+        assert!(quic_receive(&mut server, &mut client, now));
+        assert!(quic_send(&mut server, &mut client, now));
+        let initial = &client.inbound[0].1;
+        let first = initial[6..6 + initial[5] as usize].to_vec();
+        quic_drive(&mut client, &mut server, now);
+        server.conn.as_mut().unwrap().1.ping();
+        assert!(quic_send(&mut server, &mut client, now));
+        let short = client.inbound.iter().map(|(_, data)| data).find(|data| data[0] & 0x80 == 0).unwrap();
+        assert_eq!(short[1..1 + first.len()], first[..]);
+    }
+
+    #[test]
     fn an_undecryptable_token_is_refused_with_invalid_token() {
         let (mut client, mut server, now) = quic_peers(Some(vec![0; 64]));
         quic_drive(&mut client, &mut server, now);
