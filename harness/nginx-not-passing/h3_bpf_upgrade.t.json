@@ -1,0 +1,7 @@
+{
+  "subtests": {
+    "2 bpf maps inherited": "not ok",
+    "7 new connection after old master exit": "not ok",
+    "10 new group after next upgrade": "not ok"
+  }
+}

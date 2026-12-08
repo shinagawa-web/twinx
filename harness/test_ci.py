@@ -573,7 +573,8 @@ class ExtraImage(unittest.TestCase):
         for command in (runs[0][0], runs[1][0]):
             self.assertEqual(command[command.index("--user") + 1], "0:0")
             self.assertNotIn("65534:65534", command)
-            self.assertEqual([command[i + 1] for i, a in enumerate(command) if a == "--cap-add"], ["BPF", "NET_ADMIN"])
+            self.assertEqual([command[i + 1] for i, a in enumerate(command) if a == "--cap-add"], 
+                             ["BPF", "PERFMON", "NET_ADMIN", "CHOWN", "SETUID", "SETGID", "KILL"])
             for flag in ["--network", "none", "--read-only", "--cap-drop", "ALL", "no-new-privileges"]:
                 self.assertIn(flag, command)
         plain = runs[2][0]
