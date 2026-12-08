@@ -150,6 +150,7 @@ pub struct Connection {
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     prev_path: Option<(ConnectionId, PathData)>,
+    migrated_streams: Option<(SocketAddr, u64, u64)>,
     state: State,
     side: ConnectionSide,
     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
@@ -294,6 +295,7 @@ impl Connection {
             allow_mtud,
             local_ip,
             prev_path: None,
+            migrated_streams: None,
             state,
             side: connection_side,
             zero_rtt_enabled: false,
@@ -1387,6 +1389,12 @@ impl Connection {
 
     /// The latest socket address for this connection's peer
     pub fn remote_address(&self) -> SocketAddr {
+        if let Some((remote, opened, reported)) = self.migrated_streams {
+            let (_, accepted) = self.streams.remote_counts(Dir::Bi);
+            if reported < accepted && accepted <= opened {
+                return remote;
+            }
+        }
         // twinx patch (#906): while a migration is not validated, report the last validated
         // address, as nginx does; sending still goes to `self.path.remote`.
         match &self.prev_path {
@@ -3101,6 +3109,8 @@ impl Connection {
         new_path.challenge = Some(self.rng.random());
         new_path.challenge_pending = true;
         let prev_pto = self.pto(SpaceId::Data);
+        let (opened, reported) = self.streams.remote_counts(Dir::Bi);
+        self.migrated_streams = Some((self.path.remote, opened, reported));
 
         let mut prev = mem::replace(&mut self.path, new_path);
         self.datagrams().drop_oversized();
