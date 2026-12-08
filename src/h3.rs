@@ -141,8 +141,58 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     let (reset, token) = host_keys(level.quic_host_key.as_deref().unwrap_or(&random));
     server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token()).token_key(token);
     socket.set_nonblocking(true).ok()?;
+    let ids = ServerIds { fd: std::os::fd::AsRawFd::as_raw_fd(&socket), logs: level.error_log.clone() };
     let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
-    quinn::Endpoint::new_with_abstract_socket(quinn::EndpointConfig::new(reset), Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+    let mut ends = quinn::EndpointConfig::new(reset);
+    ends.cid_generator(move || Box::new(ids.clone()));
+    quinn::Endpoint::new_with_abstract_socket(ends, Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
+}
+
+const SERVER_CID_LEN: usize = 20;
+
+#[derive(Clone)]
+struct ServerIds {
+    fd: std::os::fd::RawFd,
+    logs: Vec<(Arc<crate::log::Log>, usize)>,
+}
+
+impl ServerIds {
+    fn error(&self, msg: &str) {
+        let least = crate::conf::LEVELS.iter().position(|l| *l == "error");
+        let line = format!("{} [error] {}#0: {msg}\n", crate::clock::local().format("%Y/%m/%d %H:%M:%S"), std::process::id());
+        self.logs.iter().filter(|l| least >= Some(l.1)).for_each(|l| { let _ = l.0.write_all(line.as_bytes()); });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn socket_key(fd: std::os::fd::RawFd) -> Option<Result<u64, String>> {
+    Some(crate::bpf::socket_cookie(fd).map_err(|e| format!("quic getsockopt(SO_COOKIE) failed {}", crate::http::os_error(&e))))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn socket_key(_: std::os::fd::RawFd) -> Option<Result<u64, String>> {
+    None
+}
+
+impl quinn_proto::ConnectionIdGenerator for ServerIds {
+    fn generate_cid(&mut self) -> quinn_proto::ConnectionId {
+        let mut id = [0; SERVER_CID_LEN];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id);
+        match socket_key(self.fd) {
+            Some(Ok(key)) => id[..8].copy_from_slice(&key.to_be_bytes()),
+            Some(Err(msg)) => { self.error(&msg); self.error("quic bpf failed to generate socket key") }
+            None => {}
+        }
+        quinn_proto::ConnectionId::new(&id)
+    }
+
+    fn cid_len(&self) -> usize {
+        SERVER_CID_LEN
+    }
+
+    fn cid_lifetime(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 fn segmenting(socket: Arc<dyn quinn::AsyncUdpSocket>, gso: bool) -> Arc<dyn quinn::AsyncUdpSocket> {
@@ -1017,6 +1067,21 @@ fn literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_ids_are_20_bytes_and_start_with_the_socket_cookie() {
+        use quinn_proto::ConnectionIdGenerator;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ids = ServerIds { fd: std::os::fd::AsRawFd::as_raw_fd(&socket), logs: Vec::new() };
+        let (a, b) = (ids.generate_cid(), ids.generate_cid());
+        assert_eq!((a.len(), b.len(), ids.cid_len()), (20, 20, 20));
+        assert_ne!(a, b);
+        #[cfg(target_os = "linux")]
+        {
+            let cookie = crate::bpf::socket_cookie(std::os::fd::AsRawFd::as_raw_fd(&socket)).unwrap().to_be_bytes();
+            assert_eq!((&a[..8], &b[..8]), (&cookie[..], &cookie[..]));
+        }
+    }
 
     #[test]
     fn binds_a_quic_socket_for_each_worker_with_reuseport() {
