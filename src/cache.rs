@@ -448,7 +448,7 @@ impl Zone {
         let Some(dir) = &self.dir else { return };
         let file = self.file(dir, key);
         let temp = file.with_extension("tmp");
-        let _ = std::fs::create_dir_all(file.parent().unwrap_or(dir)).and_then(|()| std::fs::write(&temp, encode(key, e))).and_then(|()| std::fs::rename(&temp, &file));
+        let _ = owner_dirs(file.parent().unwrap_or(dir)).and_then(|()| std::fs::write(&temp, encode(key, e))).and_then(|()| std::fs::rename(&temp, &file));
     }
 
     fn save_through(&self, key: &str, e: &Entry, (temp_dir, levels): (&std::path::Path, &[usize])) -> Result<(), String> {
@@ -461,7 +461,7 @@ impl Zone {
         }
         let (mut f, temp) = crate::spool::open_new(temp_dir, levels)?;
         let file = self.file(dir, key);
-        let moved = std::io::Write::write_all(&mut f, &encode(key, e)).and_then(|()| { drop(f); std::fs::create_dir_all(file.parent().unwrap_or(dir)) })
+        let moved = std::io::Write::write_all(&mut f, &encode(key, e)).and_then(|()| { drop(f); owner_dirs(file.parent().unwrap_or(dir)) })
             .and_then(|()| std::fs::rename(&temp, &file).or_else(|_| {
                 let part = file.with_extension("tmp");
                 let copied = std::fs::copy(&temp, &part).and_then(|_| std::fs::rename(&part, &file));
@@ -541,6 +541,10 @@ impl Zone {
             tokio::time::sleep(aged.min(deadline.saturating_duration_since(Instant::now())).min(Duration::from_millis(500))).await;
         }
     }
+}
+
+fn owner_dirs(dir: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir)
 }
 
 fn blocks(m: &std::fs::Metadata, bsize: u64) -> u64 {
@@ -802,6 +806,25 @@ mod tests {
         assert!(again.stale("c").is_none());
         std::fs::remove_file(again.file(&dir, "k")).unwrap();
         assert!(again.stale("k").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_directories_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("twinx-cache-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("temp")).unwrap();
+        let z = Zone::at(dir.clone(), &[1, 2], ("mode", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), Manager::default(), false)).unwrap();
+        let valid = (crate::clock::seconds() + 60, 0, 0);
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let temp_dir = dir.join("temp");
+        for (key, temp) in [("a", None), ("b", Some((temp_dir.as_path(), [1, 2].as_slice())))] {
+            assert!(z.put((key, key), (200, None, Vec::new(), b"x".to_vec()), (None, None, Vec::new()), valid, (Vec::new(), &[]), temp).is_none());
+            let file = z.file(&dir, key);
+            assert!(file.is_file());
+            assert_eq!((mode(file.parent().unwrap()), mode(file.parent().unwrap().parent().unwrap())), (0o700, 0o700));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
