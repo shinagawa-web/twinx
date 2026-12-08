@@ -73,8 +73,7 @@ is(scalar @{$found{8084} || []}, 2, 'no wildcard: socket per address');
 $t->stop();
 
 for my $opt ('bind', 'backlog=64') {
-	my $log = refused($t->testdir(), $opt);
-	diag(substr($log, 0, 400));
+	my $log = refused($t, $opt);
 	like($log, qr/bind\(\) to 0\.0\.0\.0:8081 failed \(98: Address already in use\)/,
 		"$opt beside wildcard: wildcard bind fails");
 	unlike($log, qr/bind\(\) to 127\.0\.0\.1:8081 failed/,
@@ -84,20 +83,20 @@ for my $opt ('bind', 'backlog=64') {
 ###############################################################################
 
 sub refused {
-	my ($d, $opt) = @_;
-	unlink "$d/bind.log";
-	open my $fh, '>', "$d/bind.conf" or die "Can't write bind.conf: $!\n";
-	print $fh "daemon off;\nerror_log bind.log;\nevents {\n}\n"
-		. "http {\n    server {\n        listen 8081;\n"
+	my ($n, $opt) = @_;
+	my $d = $n->testdir();
+	unlink "$d/bind.log", "$d/bind.err";
+	$n->write_file_expand('bind.conf', "%%TEST_GLOBALS%%\ndaemon off;\n"
+		. "events {\n}\nhttp {\n    %%TEST_GLOBALS_HTTP%%\n"
+		. "    server {\n        listen 8081;\n"
 		. "        listen 127.0.0.1:8081 $opt;\n        return 200 x;\n"
-		. "    }\n}\n";
-	close $fh;
+		. "    }\n}\n");
 
 	my $pid = fork();
 	die "Unable to fork(): $!\n" unless defined $pid;
 
 	if ($pid == 0) {
-		open STDERR, '>', '/dev/null';
+		open STDERR, '>', "$d/bind.err";
 		exec($Test::Nginx::NGINX, '-p', "$d/", '-c', 'bind.conf', '-e', 'bind.log')
 			or POSIX::_exit(1);
 	}
@@ -115,9 +114,13 @@ sub refused {
 		return 'started';
 	}
 
-	open my $l, '<', "$d/bind.log" or return 'no log';
 	local $/;
-	return <$l>;
+	my $log = '';
+	for my $f ("$d/bind.log", "$d/bind.err") {
+		open my $l, '<', $f or next;
+		$log .= <$l> // '';
+	}
+	return $log;
 }
 
 sub body {
