@@ -704,7 +704,6 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
     else:
         command += ["-v", f"{binary}:{TWINX_BINARY}:ro", "-e", f"TEST_NGINX_BINARY={TWINX_BINARY}"]
     run = ["timeout", str(TIMEOUT), "perl", "tap.pl", name]
-    run = ["sh", "-c", 'TEST_NGINX_LEAVE=1 "$@"; s=$?; cat /tmp/nginx-test-*/error.log >&2; exit $s', "sh"] + run
     if keep is not None:
         workdir = Path(tempfile.mkdtemp(prefix="twinx-testdir-", dir=testdir_root()))
         os.chmod(workdir, 0o777)
