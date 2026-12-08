@@ -1,12 +1,13 @@
 use super::*;
 
-pub(super) fn so_keepalive(value: &str) -> Option<(bool, [u32; 3])> {
-    if value == "on" || value == "off" { return Some((value == "on", [0; 3])) }
+pub(super) fn so_keepalive(value: &str, earlier: Option<(bool, [u32; 3])>) -> Option<(bool, [u32; 3])> {
+    let [old_idle, old_intvl, old_cnt] = earlier.map_or([0; 3], |(_, p)| p);
+    if value == "on" || value == "off" { return Some((value == "on", [old_idle, old_intvl, old_cnt])) }
     let mut parts = value.splitn(3, ':');
     let (idle, intvl, cnt) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let time = |s: &str| if s.is_empty() { Some(0) } else { seconds(s).ok().map(|t| t.as_secs() as u32) };
-    let cnt = if cnt.is_empty() { Some(0) } else if atoi(cnt) { cnt.parse::<u64>().ok().map(|c| c as u32) } else { None };
-    match (time(idle), time(intvl), cnt) {
+    let time = |s: &str, old: u32| if s.is_empty() { Some(old) } else { seconds(s).ok().map(|t| t.as_secs() as u32) };
+    let cnt = if cnt.is_empty() { Some(old_cnt) } else if atoi(cnt) { cnt.parse::<u64>().ok().map(|c| c as u32) } else { None };
+    match (time(idle, old_idle), time(intvl, old_intvl), cnt) {
         (Some(i), Some(v), Some(c)) if i > 0 || v > 0 || c > 0 => Some((true, [i, v, c])),
         _ => None,
     }
