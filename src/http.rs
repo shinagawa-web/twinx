@@ -3884,13 +3884,24 @@ fn file_at(level: &Level, r: &Request, path: PathBuf) -> Response {
     }
     headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
     let path = gz.unwrap_or(path);
-    let directio = match level.directio.filter(|&size| size <= meta.len()).map(|_| directio_set(&file, true)) {
-        Some(Ok(())) => (level.directio_alignment.max(1) as usize).next_power_of_two(),
-        Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); 0 }
-        None => 0,
+    let (file, directio) = match level.directio.filter(|&size| size <= meta.len()).map(|_| direct(&file)) {
+        Some(Ok(own)) => (own, (level.directio_alignment.max(1) as usize).next_power_of_two()),
+        Some(Err(e)) => { log_at(level, r, "alert", &format!("fcntl(O_DIRECT) \"{}\" failed {}", path.display(), os_error(&e)), ""); (file, 0) }
+        None => (file, 0),
     };
     let file = Some(Box::new(FileBody { file, path, start: 0, len: meta.len(), coder: None, directio }));
     Response { status: 200, ctype: Some(ctype), headers, file, vary, ranges: true, ..Response::default() }
+}
+
+#[cfg(target_os = "linux")]
+fn direct(file: &std::fs::File) -> std::io::Result<std::fs::File> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT | libc::O_NONBLOCK).open(format!("/proc/self/fd/{fd}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn direct(file: &std::fs::File) -> std::io::Result<std::fs::File> {
+    file.try_clone()
 }
 
 fn directio_set(file: &std::fs::File, on: bool) -> std::io::Result<()> {
@@ -5134,6 +5145,32 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use std::thread;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_location_without_directio_reads_a_cached_file_without_o_direct() {
+        let d = std::env::temp_dir().join(format!("twinx-directio-ofc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("big");
+        std::fs::write(&path, vec![b'x'; 5000]).unwrap();
+        let cache = Some(std::sync::Arc::new(crate::ofc::Cache::new(10, 60)));
+        let with = Level { open_file_cache: cache.clone(), directio: Some(4096), ..Level::default() };
+        let without = Level { open_file_cache: cache, ..Level::default() };
+        let r = request("GET /big HTTP/1.0\n\n").1;
+        let seen = |resp: &Response| {
+            let f = resp.file.as_ref().unwrap();
+            (f.directio, unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&f.file), libc::F_GETFL) } & libc::O_DIRECT)
+        };
+        let first = file_at(&with, &r, path.clone());
+        assert_eq!(seen(&first).0, 512);
+        assert_ne!(seen(&first).1, 0);
+        let second = file_at(&without, &r, path.clone());
+        assert_eq!(seen(&second), (0, 0));
+        let mut buf = [0u8; 1000];
+        assert_eq!(std::os::unix::fs::FileExt::read_at(&second.file.as_ref().unwrap().file, &mut buf, 1001).unwrap(), 1000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn ssi_conditionals_choose_one_branch() {
