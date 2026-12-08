@@ -33,6 +33,8 @@ RUN apt-get update -q \
 # they cannot touch the machine running them; nginx and twinx both get them.
 ENV TEST_NGINX_UNSAFE=1
 
+RUN groupadd -r wheel
+
 COPY tap.pl /nginx-tests/tap.pl
 
 # Subtests named in Perl's random hash order get a fixed one, for nginx and twinx.

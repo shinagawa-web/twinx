@@ -1401,6 +1401,7 @@ class TestStates(unittest.TestCase):
         self.assertLessEqual({"h3_bpf.t", "h3_bpf_upgrade.t", "twinx_h3_bpf_migration.t"}, run_tests.root_files())
         self.assertEqual({n: self.states[n] for n in run_tests.root_files()},
                          {"h3_bpf.t": "judged", "h3_bpf_upgrade.t": "judged",
+                          "proxy_bind_transparent.t": "judged",
                           "proxy_bind_transparent_capability.t": "judged",
                           "twinx_h3_bpf_migration.t": "judged"})
 
