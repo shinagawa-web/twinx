@@ -27,6 +27,8 @@ $t->write_file_expand('nginx.conf', <<'EOF');
 
 daemon off;
 
+env SOFTHSM2_CONF;
+
 events {
 }
 
