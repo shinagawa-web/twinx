@@ -16,6 +16,7 @@ select STDOUT; $| = 1;
 
 use IO::Select;
 use POSIX ();
+use Digest::MD5 ();
 
 my $t = Test::Nginx->new()->has(qw/http http_v2 proxy cache/)->plan(23);
 my $d = $t->testdir();
@@ -67,7 +68,9 @@ for (['reset', 'kept'], ['closed', 'kept'], ['off/reset', 'closed'], ['off/close
 	my $sid = $s->new_stream({ path => "/$name?d=1&b=first" });
 	select undef, undef, undef, 0.3;
 	$name =~ /reset/ ? $s->h2_rst($sid, 8) : close($s->{socket});
-	select undef, undef, undef, 1.2;
+	my $until = time() + 5;
+	select undef, undef, undef, 0.1 until -e "$d/ends" && ends("/$name") ne '' || time() > $until;
+	select undef, undef, undef, 0.2;
 	is(ends("/$name"), $end, "$name, connection to the server");
 	is(state("/$name?b=SEE-THIS") =~ /SEE-THIS$/ ? 1 : 0, 1, "$name, next request");
 	close($s->{socket}) if $name =~ /reset/;
@@ -77,7 +80,9 @@ my $s = Test::Nginx::HTTP2->new();
 my $sid = $s->new_stream({ path => '/body?z=20000&p=1&c=chunked' });
 select undef, undef, undef, 0.3;
 $s->h2_rst($sid, 8);
-select undef, undef, undef, 1.2;
+my $until = time() + 5;
+select undef, undef, undef, 0.1 until -e "$d/cache/" . Digest::MD5::md5_hex('/body') || time() > $until;
+select undef, undef, undef, 0.1;
 like(get('/body'), qr/^X-C: HIT\x0d$/m, 'reset in the body, kept');
 is((get('/body') =~ tr/Z//), 20000, 'reset in the body, whole');
 
