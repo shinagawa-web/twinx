@@ -2,5 +2,9 @@
   "subtests": {
     "3": "skip",
     "4": "skip"
+  },
+  "why": {
+    "3": "only for 32-bit time_t; the judge runs a 64-bit time_t",
+    "4": "only for 32-bit time_t; the judge runs a 64-bit time_t"
   }
 }

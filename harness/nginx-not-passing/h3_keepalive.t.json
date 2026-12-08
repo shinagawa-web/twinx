@@ -2,5 +2,9 @@
   "subtests": {
     "5": "skip",
     "6": "skip"
+  },
+  "why": {
+    "5": "todo_skip in nginx-tests: nginx 1.30.6 does not handle keepalive_timeout 0 over HTTP/3 (the keepalive timer is set before the first request is read)",
+    "6": "todo_skip in nginx-tests: nginx 1.30.6 does not handle keepalive_timeout 0 over HTTP/3 (the keepalive timer is set before the first request is read)"
   }
 }

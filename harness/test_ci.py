@@ -1515,6 +1515,18 @@ class NginxNotPassing(unittest.TestCase):
             nginx_not_passing.write({}, tmp)
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["notes.txt"])
 
+    def test_rewrite_keeps_the_why_of_subtests_still_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.written(tmp)
+            path = Path(tmp) / "mixed.t.json"
+            data = json.loads(path.read_text())
+            data["why"] = {"2 - head": "only for 32-bit time_t", "3": "todo"}
+            path.write_text(json.dumps(data))
+            self.assertEqual(run_tests.nginx_records(tmp)["mixed.t"]["why"], data["why"])
+            reference = {**self.REFERENCE, "mixed.t": {"tests": {"2 - head": "skip", "3": "ok"}, "exit": 0}}
+            nginx_not_passing.write(nginx_not_passing.records(reference, list(reference)), tmp)
+            self.assertEqual(run_tests.nginx_records(tmp)["mixed.t"]["why"], {"2 - head": "only for 32-bit time_t"})
+
     def test_a_file_missing_from_the_nginx_results_stops_the_record(self):
         with self.assertRaisesRegex(ValueError, "not in the nginx results: gone.t"):
             nginx_not_passing.records(self.REFERENCE, ["all_ok.t", "gone.t"])
@@ -1528,6 +1540,10 @@ class NginxNotPassing(unittest.TestCase):
             "d.t.json": '{"other": 1}',
             "e.t.json": '{"skip_all": ""}',
             "f.t.json": '{"subtests": {}}',
+            "g.t.json": '{"subtests": {"3": "skip"}, "why": {}}',
+            "h.t.json": '{"subtests": {"3": "skip"}, "why": {"4": "x"}}',
+            "i.t.json": '{"subtests": {"3": "skip"}, "why": {"3": " "}}',
+            "j.t.json": '{"skip_all": "no", "why": {"3": "x"}}',
         }
         for file, text in bad.items():
             with self.subTest(file=file), tempfile.TemporaryDirectory() as tmp:

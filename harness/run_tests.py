@@ -228,7 +228,7 @@ def states(harness=HARNESS):
 
 
 NOT_PASSING = HARNESS / "nginx-not-passing"
-NOT_PASSING_KEYS = {"subtests", "skip_all", "did_not_run", "exit"}
+NOT_PASSING_KEYS = {"subtests", "skip_all", "did_not_run", "exit", "why"}
 NOT_PASSING_STATES = {"not ok", "skip"}
 SUBTEST_KEY = re.compile(r"\d+(?: .*)?")
 
@@ -258,9 +258,17 @@ def read_not_passing(path):
             raise ValueError(f"{where}: {key} is not a non-empty string")
     if "exit" in data and (type(data["exit"]) is not int or not 0 < data["exit"] < 256):
         raise ValueError(f"{where}: exit is not an exit status from 1 to 255")
+    why = data.get("why", {})
+    if not isinstance(why, dict) or ("why" in data and not why):
+        raise ValueError(f"{where}: why is not a non-empty object")
+    for key, reason in why.items():
+        if key not in subtests or not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"{where}: why is not a reason for a recorded subtest: {key!r}: {reason!r}")
     found = {"subtests": dict(subtests), "skip_all": data.get("skip_all"), "did_not_run": data.get("did_not_run")}
     if "exit" in data:
         found["exit"] = data["exit"]
+    if why:
+        found["why"] = dict(why)
     return name, found
 
 
