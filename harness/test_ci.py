@@ -1397,7 +1397,7 @@ class TestStates(unittest.TestCase):
             self.assertRaises(ValueError, run_tests.states, tmp)
         self.assertEqual(run_tests.root_files(), {"h3_bpf.t", "h3_bpf_upgrade.t"})
         self.assertEqual({n: self.states[n] for n in run_tests.root_files()},
-                         {"h3_bpf.t": "pending", "h3_bpf_upgrade.t": "pending"})
+                         {"h3_bpf.t": "judged", "h3_bpf_upgrade.t": "judged"})
 
     def test_extra_directory_is_the_state(self):
         with tempfile.TemporaryDirectory() as tmp:
