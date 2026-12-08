@@ -53,6 +53,72 @@ jobs:
             "$PWD/harness" "$RUNNER_TEMP/twinx-seconds.json")
           echo "split=$split" >> "$GITHUB_OUTPUT"
 
+  build:
+    name: build twinx
+    needs: main
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      TWINX_REPO: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.main.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Keep main's harness, so the pull request is judged by main's rules
+        id: base
+        run: |
+          cp -r harness "$RUNNER_TEMP/harness"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "JUDGE_DIR=$RUNNER_TEMP/judge" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/judge/out"
+          git rev-parse HEAD > "$RUNNER_TEMP/judge/out/base"
+
+      - name: Start pulling the rust image
+        run: |
+          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$RUNNER_TEMP/harness")
+          nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
+
+      - name: Name main's build
+        id: keys
+        shell: bash
+        run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
+
+      - name: Restore main's build
+        id: deps-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/deps
+          key: ${{ steps.keys.outputs.build }}${{ steps.base.outputs.sha }}
+          restore-keys: ${{ steps.keys.outputs.build }}
+
+      - name: Build the merged pull request once for every shard
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+          DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
+        run: '"$RUNNER_TEMP/harness/judge.sh" build_once'
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: judge-build-${{ github.event.pull_request.number }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/judge/out/base
+            ${{ runner.temp }}/judge/out/build-status
+            ${{ runner.temp }}/judge/out/build-errors
+            ${{ runner.temp }}/judge/out/twinx
+            ${{ runner.temp }}/judge/out/twinx.sha256
+          if-no-files-found: ignore
+
   shard:
     name: nginx-tests ${{ matrix.shard }}/4
     needs: main
@@ -61,6 +127,7 @@ jobs:
     timeout-minutes: 40
     permissions:
       contents: read
+      actions: read
     env:
       BRANCH: ${{ github.event.pull_request.head.ref }}
       PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -85,11 +152,6 @@ jobs:
           echo "JUDGE_DIR=$RUNNER_TEMP/judge" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/judge/out"
           git rev-parse HEAD > "$RUNNER_TEMP/judge/out/base"
-
-      - name: Start pulling the rust image
-        run: |
-          image=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; print(run_tests.RUST_IMAGE)' "$RUNNER_TEMP/harness")
-          nohup docker pull -q "$image" > "$RUNNER_TEMP/rust-pull.log" 2>&1 &
 
       - name: Take the pull request's extra tests
         run: |
@@ -137,18 +199,10 @@ jobs:
       - name: Load the kernel's TLS module
         run: sudo modprobe tls && test -r /proc/net/tls_stat
 
-      - name: Name main's build
-        id: keys
-        shell: bash
-        run: '"$RUNNER_TEMP/harness/judge-keys.sh" >> "$GITHUB_OUTPUT"'
-
-      - name: Restore main's build
-        id: deps-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/deps
-          key: ${{ steps.keys.outputs.build }}${{ steps.base.outputs.sha }}
-          restore-keys: ${{ steps.keys.outputs.build }}
+      - name: Start building the tests image
+        run: |
+          nohup python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import run_tests; run_tests.build_image("twinx")' \
+            "$RUNNER_TEMP/harness" > "$RUNNER_TEMP/tests-image.log" 2>&1 &
 
       - name: Restore twinx's seconds from main's merges
         uses: actions/cache/restore@v6
@@ -164,11 +218,38 @@ jobs:
           [ ! -f "$RUNNER_TEMP/twinx-seconds.json" ] || cp "$RUNNER_TEMP/twinx-seconds.json" "$JUDGE_DIR/out/durations.json"
           printf '%s\n' "$SPLIT" > "$JUDGE_DIR/out/split.json"
 
+      - name: Wait for the build of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NAME: judge-build-${{ github.event.pull_request.number }}
+        run: |
+          while :; do
+            found=$(gh api "$RUN/artifacts?name=$NAME" --jq '.total_count')
+            [ "$found" = 0 ] || exit 0
+            state=$(gh api "$RUN/attempts/${{ github.run_attempt }}/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "build twinx") | .status] | first // ""')
+            if [ "$state" = completed ]; then
+              found=$(gh api "$RUN/artifacts?name=$NAME" --jq '.total_count')
+              [ "$found" = 0 ] || exit 0
+              echo "judge: the build job finished without handing a build" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: judge-build-${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/built
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+
       - name: Measure the pull request
         id: measure
         env:
           BASE: ${{ steps.base.outputs.sha }}
-          DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
+          BUILT: ${{ runner.temp }}/built
           SHARD: ${{ matrix.shard }}/4
           VERDICT_STEP: 'true'
         run: '"$RUNNER_TEMP/harness/judge.sh" pr'
@@ -256,7 +337,7 @@ jobs:
 
   judge:
     name: judge
-    needs: [main, shard, unit]
+    needs: [main, build, shard, unit]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10

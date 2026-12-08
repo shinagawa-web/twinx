@@ -31,6 +31,10 @@ await_job() {
 
 start_pulls() {
   start_job rust-image docker pull -q "$IMAGE"
+  start_tests_image "$@"
+}
+
+start_tests_image() {
   start_job tests-image python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import run_tests
 for target in sys.argv[2:]: run_tests.build_image(target)" "$HARNESS" "$@"
 }
@@ -218,12 +222,16 @@ pr() {
     return
   fi
 
-  start_pulls twinx
-
   local tree="$JUDGE_DIR/pr" binary="$JUDGE_DIR/pr-twinx" build=skipped test=skipped
-  copy_tree "$tree"
-  await_job rust-image
-  if [ -f "$tree/Cargo.toml" ]; then
+  if [ -n "${BUILT:-}" ]; then
+    start_tests_image twinx
+    build=$(take_build "$BUILT" "$binary") || exit 1
+  else
+    start_pulls twinx
+    copy_tree "$tree"
+    await_job rust-image
+  fi
+  if [ -z "${BUILT:-}" ] && [ -f "$tree/Cargo.toml" ]; then
     if build "$tree" "$binary"; then
       build=success
     else
@@ -249,6 +257,59 @@ pr() {
   if [ -z "${VERDICT_STEP:-}" ]; then
     verdict
   fi
+}
+
+build_once() {
+  merge_pr
+  rm -f "$OUT/twinx" "$OUT/twinx.sha256" "$OUT/build-errors" "$OUT/build-status"
+  if same_as_main; then
+    printf 'build=skipped\ndocs_only=true\n' > "$OUT/build-status"
+    return
+  fi
+  local tree="$JUDGE_DIR/pr" build=skipped
+  copy_tree "$tree"
+  docker pull -q "$IMAGE" >/dev/null
+  if [ -f "$tree/Cargo.toml" ]; then
+    if build "$tree" "$OUT/twinx"; then
+      build=success
+    else
+      build=failure
+      build_errors "$JUDGE_DIR/build.log" > "$OUT/build-errors"
+    fi
+  fi
+  [ ! -f "$OUT/twinx" ] || (cd "$OUT" && sha256sum twinx > twinx.sha256)
+  printf 'build=%s\n' "$build" > "$OUT/build-status"
+}
+
+take_build() {
+  local dir=$1 binary=$2 build
+  rm -f "$binary"
+  no_link_on "$dir" base || return 1
+  no_link_on "$dir" build-status || return 1
+  no_link_on "$dir" build-errors || return 1
+  no_link_on "$dir" twinx || return 1
+  no_link_on "$dir" twinx.sha256 || return 1
+  if [ "$(cat "$dir/base" 2>/dev/null)" != "$BASE" ]; then
+    echo "judge: the build was made on a commit of main other than $BASE" >&2
+    return 1
+  fi
+  build=$(sed -n 's/^build=//p' "$dir/build-status" 2>/dev/null || true)
+  case "$build" in
+    success)
+      [ -f "$dir/twinx" ] && [ -f "$dir/twinx.sha256" ] &&
+        [ "$(cut -d ' ' -f 1 "$dir/twinx.sha256")" = "$(sha256sum "$dir/twinx" | cut -d ' ' -f 1)" ] || {
+        echo "judge: the build's binary does not match the sha256 the build job recorded" >&2
+        return 1
+      }
+      cp "$dir/twinx" "$binary" && chmod 755 "$binary" ;;
+    failure)
+      [ ! -f "$dir/build-errors" ] || cp "$dir/build-errors" "$OUT/build-errors" ;;
+    skipped) ;;
+    *)
+      echo "judge: no build status from the build job" >&2
+      return 1 ;;
+  esac
+  echo "$build"
 }
 
 unit() {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import hashlib
 import json
 import os
 import re
@@ -305,6 +306,91 @@ class AggregateReason(unittest.TestCase):
             self.assertTrue(comment.startswith("## judge: fail\n\nThe judge did not finish: aggregate stopped at `python3 -c"))
             self.assertEqual(len(comment.splitlines()), 3)
             self.assertRegex(run.stderr, r"judge: aggregate stopped at `python3 -c .*` \(exit 1\)")
+
+
+class TakeBuildTest(unittest.TestCase):
+    BASE = "a" * 40
+
+    def take(self, files, links=()):
+        script = (JUDGE.parent / "judge.sh").read_text()
+        body = "".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", script, re.S | re.M).group(0)
+                       for name in ("no_link_on", "take_build"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            built, out = tmp / "built", tmp / "out"
+            built.mkdir()
+            out.mkdir()
+            for name, content in files.items():
+                (built / name).write_bytes(content)
+            for name, target in links:
+                (built / name).symlink_to(target)
+            env = dict(os.environ, OUT=str(out), BASE=self.BASE, JUDGE_DIR=str(tmp))
+            run = subprocess.run(["bash", "-c", "set -euo pipefail\n" + body + 'take_build "$1" "$2"',
+                                  "bash", str(built), str(tmp / "pr-twinx")],
+                                 env=env, capture_output=True, text=True)
+            binary = tmp / "pr-twinx"
+            return run, binary.read_bytes() if binary.exists() else None, sorted(p.name for p in out.iterdir())
+
+    def built(self, binary=b"ELF", recorded=None, status=b"build=success\n"):
+        digest = recorded or hashlib.sha256(binary).hexdigest()
+        return {"base": (self.BASE + "\n").encode(), "build-status": status, "twinx": binary,
+                "twinx.sha256": f"{digest}  twinx\n".encode()}
+
+    def test_takes_the_recorded_binary(self):
+        run, binary, _ = self.take(self.built())
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "success\n")
+        self.assertEqual(binary, b"ELF")
+
+    def test_refuses_a_binary_other_than_the_recorded_one(self):
+        run, binary, _ = self.take(self.built(recorded="0" * 64))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("does not match the sha256", run.stderr)
+        self.assertIsNone(binary)
+
+    def test_refuses_a_build_on_another_commit_of_main(self):
+        files = self.built()
+        files["base"] = b"b" * 40 + b"\n"
+        run, binary, _ = self.take(files)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("other than " + self.BASE, run.stderr)
+        self.assertIsNone(binary)
+
+    def test_refuses_a_symbolic_link(self):
+        files = self.built()
+        del files["twinx"]
+        run, binary, _ = self.take(files, links=[("twinx", "/bin/sh")])
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("is a symbolic link", run.stderr)
+        self.assertIsNone(binary)
+
+    def test_hands_on_a_failed_build_and_its_errors(self):
+        files = {"base": (self.BASE + "\n").encode(), "build-status": b"build=failure\n",
+                 "build-errors": b"error: x\n"}
+        run, binary, out = self.take(files)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout, "failure\n")
+        self.assertEqual(out, ["build-errors"])
+        self.assertIsNone(binary)
+
+    def test_refuses_no_build_status(self):
+        run, _, _ = self.take({"base": (self.BASE + "\n").encode()})
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("no build status", run.stderr)
+
+    def test_the_shards_run_no_cargo_and_take_the_build_of_this_run(self):
+        judge_yml = (JUDGE.parent.parent / ".github" / "workflows" / "judge.yml").read_text()
+        build = judge_yml.split("\n  build:\n", 1)[1].split("\n  shard:\n", 1)[0]
+        shard = judge_yml.split("\n  shard:\n", 1)[1].split("\n  unit:\n", 1)[0]
+        self.assertIn("judge.sh\" build_once", build)
+        self.assertIn("name: judge-build-${{ github.event.pull_request.number }}", build)
+        for gone in ("RUST_IMAGE", "judge-keys.sh", "deps-cache", "DEPS:"):
+            self.assertNotIn(gone, shard)
+        self.assertIn("BUILT: ${{ runner.temp }}/built", shard)
+        self.assertIn("run-id: ${{ github.run_id }}", shard)
+        self.assertNotIn(": write", shard)
+        self.assertNotIn(": write", build)
+        self.assertIn("needs: [main, build, shard, unit]", judge_yml)
 
 
 class BuildErrorsAwk(unittest.TestCase):
