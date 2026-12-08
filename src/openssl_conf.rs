@@ -21,6 +21,7 @@ const MODULES: [&str; 7] = [
 pub struct OpensslConf {
     pub engine: Option<Engine>,
     pub provider: Option<Provider>,
+    pub module_env: [Option<String>; 2],
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -61,7 +62,7 @@ pub fn conf_path() -> PathBuf {
 
 pub fn load() -> &'static OpensslConf {
     static LOADED: std::sync::OnceLock<OpensslConf> = std::sync::OnceLock::new();
-    LOADED.get_or_init(|| load_from(&conf_path()))
+    LOADED.get_or_init(|| OpensslConf { module_env: ["PKCS11_MODULE_PATH", "PKCS11_PROVIDER_MODULE"].map(|n| std::env::var(n).ok()), ..load_from(&conf_path()) })
 }
 
 pub fn load_from(path: &Path) -> OpensslConf {

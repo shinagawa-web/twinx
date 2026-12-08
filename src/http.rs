@@ -4289,7 +4289,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let handshake = p.ssl && taken.as_ref().is_none_or(|c| matches!(c.stream, Stream::Tcp(_)));
         let names = level.proxy_ssl.certificate_vars.as_ref().filter(|_| handshake).map(|(c, k, prefix)| (c.render(r, &Sent::default()), k.render(r, &Sent::default()), prefix));
         let tls = match (names.filter(|(c, ..)| !c.is_empty()), level.proxy_ssl.tls.as_ref().filter(|_| handshake)) {
-            (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&prefix.join(c), &prefix.join(k), level.proxy_ssl.password_file.as_deref()), level.proxy_ssl.certificate_cache.as_deref()) {
+            (Some((c, k, prefix)), Some(base)) => match crate::tls::client_cert(base, (&prefix.join(c), &crate::tls::key_path(prefix, &k), level.proxy_ssl.password_file.as_deref()), level.proxy_ssl.certificate_cache.as_deref()) {
                 Ok(tls) => Some(tls),
                 Err(e) => { error_log(level, r, &e); return special(500) }
             },

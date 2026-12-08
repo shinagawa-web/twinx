@@ -1509,7 +1509,7 @@ impl Builder<'_> {
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| server.certificate_cache.clone()), &trust, options)?.with_alpns(server.alpn.clone())));
+                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| (server.certificate_cache.clone(), self.prefix)), &trust, options)?.with_alpns(server.alpn.clone())));
             }
             servers.push(Arc::new(server));
             ats.push(&d.at);
@@ -1662,7 +1662,7 @@ impl Builder<'_> {
                     }
                 }
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path_or_template(&d.args[0])),
-                "ssl_certificate_key" => keys.get_or_insert_default().push(self.path_or_template(&d.args[0])),
+                "ssl_certificate_key" => keys.get_or_insert_default().push(if d.args[0].contains('$') { PathBuf::from(&d.args[0]) } else { crate::tls::key_path(self.prefix, &d.args[0]) }),
                 "ssl_session_tickets" => s.sessions.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => s.sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
@@ -1747,7 +1747,7 @@ impl Builder<'_> {
         if let Some(on) = proxy_ssl {
             let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
             let names = s.proxy_ssl_files.0.clone().zip(s.proxy_ssl_files.1.clone()).filter(|(c, _)| !c.is_empty());
-            let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
+            let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
             s.proxy_ssl_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
             let mut protocols = s.proxy_ssl_protocols;
             let done = if on { conf_commands("proxy_ssl_conf_command", &s.proxy_ssl_commands, &mut protocols)? } else { Commanded::default() };
@@ -1827,7 +1827,7 @@ impl Builder<'_> {
                 }
                 "ssl_certificate_key" => {
                     if !certs_set[1] { l.keys.clear(); certs_set[1] = true; }
-                    l.keys.push(self.path(&d.args[0]));
+                    l.keys.push(crate::tls::key_path(self.prefix, &d.args[0]));
                 }
                 "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),
@@ -1919,7 +1919,7 @@ impl Builder<'_> {
 
     fn ssl_to_tls(&self, s: &mut SslTo, used: bool, module: &str) -> Result<(), String> {
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
-        let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), self.path(&k)));
+        let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
         let analyzing = crate::config::analyzing();
         let mut protocols = s.protocols;
@@ -2281,7 +2281,7 @@ impl Builder<'_> {
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
         if !crate::config::analyzing() {
-            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options)).transpose()?;
+            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| (l.ssl_certificate_cache.clone(), self.prefix)), &trust, options)).transpose()?;
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;

@@ -943,8 +943,8 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
                 Some((files, prefix)) => {
                     *session.ssl_server_name.borrow_mut() = name.map(str::to_string);
                     let now = crate::vars::Now::default();
-                    let path = |p: &[Piece]| prefix.join(String::from_utf8_lossy(&session.eval(p, &now)).as_ref());
-                    tls.with_files(&files.iter().map(|(c, k)| (path(c), path(k))).collect::<Vec<_>>())?
+                    let value = |p: &[Piece]| String::from_utf8_lossy(&session.eval(p, &now)).into_owned();
+                    tls.with_files(&files.iter().map(|(c, k)| (prefix.join(value(c)), crate::tls::key_path(prefix, &value(k)))).collect::<Vec<_>>())?
                 }
                 None => tls.config.clone(),
             };
@@ -1043,7 +1043,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
             let now = crate::vars::Now::default();
             let names = server.proxy_ssl_vars.as_ref().map(|(c, k, prefix)| (String::from_utf8_lossy(&session.eval(c, &now)).into_owned(), String::from_utf8_lossy(&session.eval(k, &now)).into_owned(), prefix));
             let tls = match names.filter(|(c, ..)| !c.is_empty()) {
-                Some((c, k, prefix)) => match crate::tls::client_cert(base, (&prefix.join(c), &prefix.join(k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
+                Some((c, k, prefix)) => match crate::tls::client_cert(base, (&prefix.join(c), &crate::tls::key_path(prefix, &k), server.proxy_ssl_files.2.as_deref()), server.proxy_ssl_cache.as_deref()) {
                     Ok(tls) => tls,
                     Err(e) => { session.error(&server.error_log, ERROR, &e, true); session.status.set(500); return (Some(client), End::Done) }
                 },

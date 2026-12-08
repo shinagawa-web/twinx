@@ -795,8 +795,9 @@ fn engine_try(ctx: &Pkcs11, tokens: &[(Slot, TokenDesc)], slots: &[usize], e: &E
 pub fn engine_key(key: &str) -> Result<Arc<dyn rustls::sign::SigningKey>, &'static str> {
     let (_, id) = engine_split(key)?;
     let e = parse_engine_id(id).ok_or(ENGINE_LOAD)?;
-    let conf = crate::openssl_conf::load().engine.clone().unwrap_or_default();
-    let module = conf.module(std::env::var("PKCS11_MODULE_PATH").ok());
+    let loaded = crate::openssl_conf::load();
+    let conf = loaded.engine.clone().unwrap_or_default();
+    let module = conf.module(loaded.module_env[0].clone());
     let pin = e.pin.as_ref().filter(|p| p.first().is_some_and(|c| *c != 0)).map(|p| String::from_utf8_lossy(p).into_owned()).or(conf.pin.clone());
     let ctx = open_module(Path::new(&module)).map_err(|_| ENGINE_LOAD)?;
     let tokens = list_tokens(&ctx).map_err(|_| ENGINE_LOAD)?;
@@ -979,7 +980,7 @@ pub fn store_key(key: &str, conf: &crate::openssl_conf::OpensslConf, password: O
         return Err(fail("OSSL_STORE_load() failed"));
     }
     let (pin, asked) = store_pin(uri.pin.clone(), conf_pin(provider), password);
-    let module = store_module(provider, env("PKCS11_PROVIDER_MODULE"));
+    let module = store_module(provider, conf.module_env[1].clone());
     let tokens = open_module(&module).and_then(|ctx| list_tokens(&ctx)).map_err(|_| fail("OSSL_STORE_load() failed"))?;
     let descs: Vec<TokenDesc> = tokens.into_iter().map(|(_, d)| d).collect();
     for i in store_slots(&descs, &uri.token) {
