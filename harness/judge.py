@@ -90,13 +90,12 @@ def failures(run, record):
     tests = run.get("tests") or {}
     if not tests:
         return f"did not run on twinx: {did_not_run(run) or 'no subtests'}"
-    excepted = set(record["subtests"])
-    excepted_numbers = {number(k) for k in excepted}
-    failing = {number(k) for k, state in tests.items() if state != "ok" and k not in excepted}
+    excepted = {number(k) for k in record["subtests"]}
+    failing = {number(k) for k, state in tests.items() if state != "ok"} - excepted
     seen = {number(k) for k in tests}
     planned = run.get("planned")
     if isinstance(planned, int):
-        failing |= {str(n) for n in range(1, planned + 1)} - seen - excepted_numbers
+        failing |= {str(n) for n in range(1, planned + 1)} - seen - excepted
     return sorted(failing, key=lambda n: int(n) if n.isdigit() else 0)
 
 

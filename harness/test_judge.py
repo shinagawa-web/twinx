@@ -367,6 +367,13 @@ class Record(unittest.TestCase):
                                {DONE: {"subtests": {"2 - head": "not ok"}}})
             self.assertTrue(verdict["passed"], state)
 
+    def test_recorded_subtests_match_by_number(self):
+        run = {"files": {DONE: {"planned": 3, "tests": {"1 - get": "ok", "2 - head": "skip"}}}}
+        verdict, _ = judge(self, run, {DONE: {"subtests": {"2": "skip", "3": "skip"}}})
+        self.assertTrue(verdict["passed"])
+        verdict, _ = judge(self, run, {DONE: {"subtests": {"3": "skip"}}})
+        self.assertEqual(verdict["lost_subtests"], {DONE: ["2"]})
+
     def test_skipped_on_twinx_fails_unless_recorded(self):
         verdict, _ = judge(self, results({"1 - get": "ok", "2 - head": "skip"}))
         self.assertFalse(verdict["passed"])
