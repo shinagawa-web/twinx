@@ -17,7 +17,7 @@ select STDOUT; $| = 1;
 
 plan(skip_all => 'no /proc/net/tcp') unless -r '/proc/net/tcp';
 
-my $t = Test::Nginx->new()->has(qw/stream stream_return stream_proxy mail imap/)->plan(12);
+my $t = Test::Nginx->new()->has(qw/stream stream_return mail imap/)->plan(12);
 
 $t->write_file_expand('nginx.conf', <<'END');
 
