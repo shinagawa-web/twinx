@@ -1,0 +1,5 @@
+{
+  "subtests": {
+    "45 sticky after bad peer: request to '0' with 'sticky=0' is sticky": "not ok"
+  }
+}

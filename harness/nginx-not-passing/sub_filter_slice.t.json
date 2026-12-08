@@ -1,0 +1,6 @@
+{
+  "subtests": {
+    "2 range request - 206 partial reply": "not ok",
+    "3 range request - correct content": "not ok"
+  }
+}

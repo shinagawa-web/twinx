@@ -30,21 +30,17 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "judge: no commit for main ($sha)" >&2; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ steps.main.outputs.sha }}
           persist-credentials: false
 
-      - name: Name nginx's results
-        id: keys
-        shell: bash
-        run: 'harness/judge-keys.sh >> "$GITHUB_OUTPUT"'
-
-      - name: Restore nginx's results
-        uses: actions/cache/restore@v4
+      - name: Restore twinx's seconds from main's merges
+        uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.temp }}/judge/out/reference.json
-          key: ${{ steps.keys.outputs.reference }}
+          path: ${{ runner.temp }}/twinx-seconds.json
+          key: twinx-seconds-${{ steps.main.outputs.sha }}
+          restore-keys: twinx-seconds-
 
       - name: Split the files once for every shard
         id: split
@@ -54,7 +50,7 @@ jobs:
           sys.path.insert(0, sys.argv[1])
           import run_tests
           print(json.dumps(run_tests.plan_split(run_tests.run_files(), 4, run_tests.read_seconds(sys.argv[2]))))' \
-            "$PWD/harness" "$RUNNER_TEMP/judge/out/reference.json")
+            "$PWD/harness" "$RUNNER_TEMP/twinx-seconds.json")
           echo "split=$split" >> "$GITHUB_OUTPUT"
 
   shard:
@@ -75,7 +71,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.main.outputs.sha }}
           fetch-depth: 0
@@ -148,7 +144,7 @@ jobs:
 
       - name: Restore main's build
         id: deps-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/deps
           key: ${{ steps.keys.outputs.build }}${{ steps.base.outputs.sha }}
@@ -156,16 +152,23 @@ jobs:
 
       - name: Restore nginx's results
         id: reference-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/judge/out/reference.json
           key: ${{ steps.keys.outputs.reference }}
+
+      - name: Restore twinx's seconds from main's merges
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/twinx-seconds.json
+          key: twinx-seconds-${{ steps.base.outputs.sha }}
+          restore-keys: twinx-seconds-
 
       - name: Keep main's seconds for the order and the handed split
         env:
           SPLIT: ${{ needs.main.outputs.split }}
         run: |
-          [ ! -f "$JUDGE_DIR/out/reference.json" ] || cp "$JUDGE_DIR/out/reference.json" "$JUDGE_DIR/out/durations.json"
+          [ ! -f "$RUNNER_TEMP/twinx-seconds.json" ] || cp "$RUNNER_TEMP/twinx-seconds.json" "$JUDGE_DIR/out/durations.json"
           printf '%s\n' "$SPLIT" > "$JUDGE_DIR/out/split.json"
 
       - name: Measure the pull request
@@ -177,7 +180,7 @@ jobs:
           VERDICT_STEP: 'true'
         run: '"$RUNNER_TEMP/harness/judge.sh" pr'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: judge-part-shard-${{ matrix.shard }}-${{ github.event.pull_request.number }}
@@ -208,7 +211,7 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       TWINX_REPO: ${{ github.workspace }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.main.outputs.sha }}
           fetch-depth: 0
@@ -235,7 +238,7 @@ jobs:
 
       - name: Restore main's build with its unit tests
         id: deps-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/deps
           key: ${{ steps.keys.outputs.unit }}${{ steps.base.outputs.sha }}
@@ -247,7 +250,7 @@ jobs:
           DEPS: ${{ steps.deps-cache.outputs.cache-matched-key != '' && format('{0}/deps', runner.temp) || '' }}
         run: '"$RUNNER_TEMP/harness/judge.sh" unit'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: judge-part-unit-${{ github.event.pull_request.number }}
@@ -282,7 +285,7 @@ jobs:
           echo "judge: pull requests from forks are not judged; push the branch to this repository" >&2
           exit 1
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: judge-part-*-${{ github.event.pull_request.number }}
           path: ${{ runner.temp }}/parts-download
@@ -327,7 +330,7 @@ jobs:
           echo "sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
         shell: bash
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ steps.base.outputs.sha }}
           fetch-depth: 0
@@ -363,7 +366,7 @@ jobs:
         if: always()
         run: '[ -f "$JUDGE_DIR/out/comment.md" ] && cat "$JUDGE_DIR/out/comment.md" >> "$GITHUB_STEP_SUMMARY" || true'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: judge-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
@@ -381,7 +384,7 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: judge-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
         continue-on-error: true

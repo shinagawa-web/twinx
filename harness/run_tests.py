@@ -5,6 +5,7 @@ import concurrent.futures
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ import tempfile
 import time
 import tomllib
 import uuid
+import zipfile
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
@@ -216,6 +218,50 @@ def states(harness=HARNESS):
                      extra_entries(Path(harness) / "nginx-tests" / "extra"))
 
 
+NOT_PASSING = HARNESS / "nginx-not-passing"
+NOT_PASSING_KEYS = {"subtests", "skip_all", "did_not_run"}
+NOT_PASSING_STATES = {"not ok", "skip"}
+SUBTEST_KEY = re.compile(r"\d+(?: .*)?")
+
+
+def read_not_passing(path):
+    path = Path(path)
+    name = path.name.removesuffix(".json")
+    where = f"{path.parent.name}/{path.name}"
+    if path.name == name or not EXTRA_NAME.fullmatch(name):
+        raise ValueError(f"{where}: not <test file>.json")
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"{where}: not a regular file")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"{where}: not a non-empty object")
+    unknown = sorted(set(data) - NOT_PASSING_KEYS)
+    if unknown:
+        raise ValueError(f"{where}: unknown keys {', '.join(unknown)}")
+    subtests = data.get("subtests", {})
+    if not isinstance(subtests, dict) or ("subtests" in data and not subtests):
+        raise ValueError(f"{where}: subtests is not a non-empty object")
+    for key, state in subtests.items():
+        if not SUBTEST_KEY.fullmatch(key) or state not in NOT_PASSING_STATES:
+            raise ValueError(f"{where}: not a subtest nginx does not pass: {key!r}: {state!r}")
+    for key in ("skip_all", "did_not_run"):
+        if key in data and (not isinstance(data[key], str) or not data[key].strip()):
+            raise ValueError(f"{where}: {key} is not a non-empty string")
+    return name, {"subtests": dict(subtests), "skip_all": data.get("skip_all"), "did_not_run": data.get("did_not_run")}
+
+
+def nginx_records(directory=NOT_PASSING):
+    directory = Path(directory)
+    if not directory.is_dir():
+        return {}
+    return dict(read_not_passing(path) for path in sorted(directory.iterdir()))
+
+
+def nginx_not_passing(names, directory=NOT_PASSING):
+    records = nginx_records(directory)
+    return {name: records.get(name, {"subtests": {}, "skip_all": None, "did_not_run": None}) for name in names}
+
+
 EXTRA_PREFIX = "harness/nginx-tests/extra/"
 REGULAR_MODES = {"100644", "100755"}
 
@@ -318,6 +364,39 @@ def run_files(harness=HARNESS):
     return files + [f for f in pr_states_files() if f not in files]
 
 
+def extra_run_files(harness=HARNESS):
+    return [name for name in running(states(harness)) if name.startswith("twinx_")]
+
+
+def nginx_summary(out):
+    rows, passing = [], 0
+    for name in sorted(out["files"]):
+        result = out["files"][name]
+        if result.get("skip_all"):
+            rows.append(f"| {name} | 0 / 0 | skipped whole: {result['skip_all']} |")
+            continue
+        found = {int(key.split()[0]): state for key, state in (result.get("tests") or {}).items()}
+        total = result.get("planned") or len(found)
+        numbers = sorted(set(range(1, total + 1)) | set(found))
+        failing = [f"{n} (skip)" if found.get(n) == "skip" else str(n) for n in numbers if found.get(n) != "ok"]
+        ok = sum(1 for n in numbers if found.get(n) == "ok")
+        if total and not failing and result.get("exit") == 0:
+            passing += 1
+            continue
+        if not total:
+            failing.append("no subtest ran")
+        if result.get("exit") is None:
+            failing.append("timed out")
+        if not failing:
+            failing.append(f"exit {result.get('exit')}")
+        rows.append(f"| {name} | {ok} / {total} | {', '.join(failing)} |")
+    lines = [f"## Extra tests on nginx\n\n{passing} of {len(out['files'])} files pass every subtest on nginx."]
+    if rows:
+        lines.append("\nFiles whose subtests nginx does not all pass:\n\n| file | ok / total | not ok |\n|---|---|---|")
+        lines.extend(rows)
+    return "\n".join(lines) + "\n"
+
+
 def extra_rerun(harness=HARNESS):
     names = {p.name for p in extra_files()}
     return [f for f in run_files(harness) if f in names]
@@ -337,13 +416,40 @@ def longest_first(files, path):
     return sorted(range(len(files)), key=lambda i: (files[i] in seconds, -seconds.get(files[i], 0)))
 
 
+def seconds_of(data):
+    known = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(known, dict):
+        return {}
+    return {name: float(r["seconds"]) for name, r in known.items()
+            if re.fullmatch(r"[A-Za-z0-9_.-]+\.t", name) and isinstance(r, dict)
+            and isinstance(r.get("seconds"), (int, float)) and not isinstance(r["seconds"], bool)
+            and math.isfinite(r["seconds"]) and r["seconds"] > 0}
+
+
 def read_seconds(path):
     try:
-        known = json.loads(Path(path).read_text())["files"] if path else {}
-        return {name: float(r["seconds"]) for name, r in known.items()
-                if isinstance(r, dict) and isinstance(r.get("seconds"), (int, float))}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return seconds_of(json.loads(Path(path).read_text())) if path else {}
+    except Exception:
         return {}
+
+
+def judged_seconds(archive):
+    try:
+        with zipfile.ZipFile(archive) as packed:
+            if any(packed.getinfo(n).file_size > 64 << 20 for n in ("verdict.json", "results.json")):
+                return {}
+            verdict = json.loads(packed.read("verdict.json"))
+            if not isinstance(verdict, dict) or verdict.get("passed") is not True:
+                return {}
+            return seconds_of(json.loads(packed.read("results.json")))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return {}
+
+
+def record_seconds(older, fresh):
+    seconds = dict(older)
+    seconds.update(fresh)
+    return {"files": {name: {"seconds": round(s, 1)} for name, s in sorted(seconds.items())}}
 
 
 def parse_shard(text):

@@ -24,10 +24,20 @@ fn listen_sockopts() {
         ("127.0.0.1:8081".parse().unwrap(), opts(Some((false, [0; 3])), false, Some(16))),
         ("127.0.0.1:8082".parse().unwrap(), opts(Some((true, [0; 3])), false, None)),
     ]);
-    assert_eq!(so_keepalive("::5"), Some((true, [0, 0, 5])));
-    for bad in ["::", "0:0:0", "x", "1s:1s:x"] { assert_eq!(so_keepalive(bad), None, "{bad}"); }
+    assert_eq!(so_keepalive("::5", None), Some((true, [0, 0, 5])));
+    for bad in ["::", "0:0:0", "x", "1s:1s:x"] { assert_eq!(so_keepalive(bad, None), None, "{bad}"); }
     let e = build_text("events {} http { server { listen 127.0.0.1:8080 fastopen=x; } }").unwrap_err();
     assert!(e.starts_with("invalid fastopen \"fastopen=x\" in "), "{e}");
+}
+
+#[test]
+fn listen_so_keepalive_twice() {
+    let c = build_text("events {} http { server { listen 127.0.0.1:8080 so_keepalive=30s so_keepalive=on; listen 127.0.0.1:8081 so_keepalive=30s:10s:3 so_keepalive=::5; } }").unwrap();
+    let opts = |keepalive| SockOpts { keepalive: Some(keepalive), deferred: false, fastopen: None };
+    assert_eq!(c.servers[0].sockopts, vec![
+        ("127.0.0.1:8080".parse().unwrap(), opts((true, [30, 0, 0]))),
+        ("127.0.0.1:8081".parse().unwrap(), opts((true, [30, 10, 5]))),
+    ]);
 }
 
 #[test]

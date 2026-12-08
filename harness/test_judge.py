@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -14,6 +15,7 @@ JUDGE = Path(__file__).resolve().parent / "judge.py"
 sys.path.insert(0, str(JUDGE.parent))
 import same_as_main
 import run_tests
+import nginx_not_passing
 DONE = "access_log_variables.t"
 OPEN = "map.t"
 
@@ -266,6 +268,44 @@ class BuildFailureAndCaps(unittest.TestCase):
         import judge as judge_py
         self.assertEqual(judge_py.capped([1, 2], 2), [1, 2])
         self.assertEqual(judge_py.capped(iter([1, 2, 3]), 2), [1, 2, "… and 1 more"])
+
+
+class AggregateReason(unittest.TestCase):
+    def run_aggregate(self, parts, out):
+        script = (JUDGE.parent / "judge.sh").read_text()
+        body = "".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", script, re.S | re.M).group(0)
+                       for name in ("aggregate", "aggregate_exit", "aggregate_parts", "verdict"))
+        env = dict(os.environ, OUT=str(out), PARTS=str(parts), HARNESS=str(JUDGE.parent),
+                   BRANCH="b", BASE="0" * 40, PR_HEAD="1" * 40)
+        return subprocess.run(["bash", "-c", "set -euo pipefail\n" + body + "aggregate"],
+                              env=env, capture_output=True, text=True)
+
+    def test_missing_shard_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parts, out = Path(tmp) / "parts", Path(tmp) / "out"
+            (parts / "shard-1").mkdir(parents=True)
+            out.mkdir()
+            run = self.run_aggregate(parts, out)
+            self.assertNotEqual(run.returncode, 0)
+            comment = (out / "comment.md").read_text()
+            self.assertIn("aggregate stopped at `docs=$(sed -n 's/^docs_only=//p' \"$PARTS/shard-1/pr-status\")`", comment)
+            self.assertIn("judge: aggregate stopped at `docs=", run.stderr)
+
+    def test_broken_shard_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parts, out = Path(tmp) / "parts", Path(tmp) / "out"
+            (parts / "shard-1").mkdir(parents=True)
+            (parts / "unit").mkdir()
+            out.mkdir()
+            (parts / "shard-1" / "pr-status").write_text("build=success\ntest=skipped\n")
+            (parts / "shard-1" / "results.json").write_text("{")
+            (parts / "unit" / "unit-status").write_text("test=success\njudge_tests=success\n")
+            run = self.run_aggregate(parts, out)
+            self.assertNotEqual(run.returncode, 0)
+            comment = (out / "comment.md").read_text()
+            self.assertTrue(comment.startswith("## judge: fail\n\nThe judge did not finish: aggregate stopped at `python3 -c"))
+            self.assertEqual(len(comment.splitlines()), 3)
+            self.assertRegex(run.stderr, r"judge: aggregate stopped at `python3 -c .*` \(exit 1\)")
 
 
 class BuildErrorsAwk(unittest.TestCase):
@@ -905,6 +945,79 @@ class Shards(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not 4"):
             run_tests.handed_shard(files, 1, 4, plan)
 
+    def test_no_seconds_anywhere_splits_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in (None, "", f"{tmp}/missing.json"):
+                self.assertEqual(run_tests.read_seconds(path), {})
+            Path(tmp, "broken.json").write_text("{")
+            self.assertEqual(run_tests.read_seconds(f"{tmp}/broken.json"), {})
+            plan = run_tests.plan_split(self.FILES, 4, run_tests.read_seconds(f"{tmp}/missing.json"))
+        self.assertEqual(plan, run_tests.plan_split(self.FILES, 4, {}))
+        self.assertEqual(sorted(plan["files"]), sorted(self.FILES))
+
+    def test_a_huge_integer_in_the_seconds_record_reads_as_no_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "twinx-seconds.json")
+            path.write_text('{"files": {"a.t": {"seconds": 1%s}}}' % ("0" * 399))
+            self.assertEqual(run_tests.read_seconds(path), {})
+
+    def test_seconds_keep_only_test_files_with_real_seconds(self):
+        data = {"files": {"a.t": {"seconds": 3}, "b.t": {"seconds": 0}, "c.t": {"seconds": True},
+                          "d.t": {"seconds": float("nan")}, "../e.t": {"seconds": 1.0},
+                          "f.t": {"seconds": "1"}, "g.t": {}, "h.t": 2.0}}
+        self.assertEqual(run_tests.seconds_of(data), {"a.t": 3.0})
+        for bad in (None, [], {"files": []}, {}):
+            self.assertEqual(run_tests.seconds_of(bad), {})
+
+    def archive(self, tmp, verdict, results):
+        path = Path(tmp, "judge.zip")
+        with zipfile.ZipFile(path, "w") as packed:
+            if verdict is not None:
+                packed.writestr("verdict.json", json.dumps(verdict))
+            if results is not None:
+                packed.writestr("results.json", json.dumps(results))
+        return path
+
+    def test_judged_seconds_only_from_a_passing_verdict(self):
+        results = {"summary": {}, "files": {"a.t": {"seconds": 12.5}, "b.t": {"seconds": 0}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(run_tests.judged_seconds(self.archive(tmp, {"passed": True}, results)), {"a.t": 12.5})
+            for verdict, found in (({"passed": False}, results), ({"passed": "true"}, results),
+                                   (None, results), ({"passed": True}, None)):
+                self.assertEqual(run_tests.judged_seconds(self.archive(tmp, verdict, found)), {})
+            Path(tmp, "junk.zip").write_text("not a zip")
+            self.assertEqual(run_tests.judged_seconds(Path(tmp, "junk.zip")), {})
+            self.assertEqual(run_tests.judged_seconds(Path(tmp, "missing.zip")), {})
+
+    def test_record_keeps_older_seconds_for_files_not_measured_again(self):
+        record = run_tests.record_seconds({"a.t": 10.0, "b.t": 40.0}, {"b.t": 50.04, "c.t": 5.0})
+        self.assertEqual(record, {"files": {"a.t": {"seconds": 10.0}, "b.t": {"seconds": 50.0},
+                                            "c.t": {"seconds": 5.0}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "twinx-seconds.json")
+            path.write_text(json.dumps(record))
+            self.assertEqual(run_tests.read_seconds(path), {"a.t": 10.0, "b.t": 50.0, "c.t": 5.0})
+
+    def test_an_older_record_balances_files_it_does_not_know(self):
+        seconds = {f: 5.0 * (i + 1) for i, f in enumerate(self.FILES)}
+        actual = dict(seconds, **{"new.t": 50.0})
+        parts = run_tests.shard_files(self.FILES + ["new.t"], 4, seconds)
+        loads = [sum(actual[f] for f in part) for part in parts]
+        self.assertLessEqual(max(loads) - min(loads), 30.0)
+        unplanned = [sum(actual[f] for f in part) for part in run_tests.shard_files(self.FILES + ["new.t"], 4, {})]
+        self.assertGreater(max(unplanned) - min(unplanned), 30.0)
+
+    def test_workflows_split_and_order_by_twinx_seconds_not_nginx(self):
+        root = Path(run_tests.__file__).resolve().parent.parent / ".github" / "workflows"
+        judge_yml = (root / "judge.yml").read_text()
+        caches = (root / "judge-caches.yml").read_text()
+        split = judge_yml.split("Split the files once for every shard", 1)[1].split("shard:", 1)[0]
+        self.assertIn("twinx-seconds.json", split)
+        self.assertNotIn("reference.json", split)
+        self.assertEqual(judge_yml.count("restore-keys: twinx-seconds-"), 2)
+        self.assertIn("restore-keys: twinx-seconds-", caches)
+        self.assertIn("key: twinx-seconds-${{ github.sha }}", caches)
+
     def test_shard_needs_a_handed_split(self):
         script = str(Path(run_tests.__file__))
         for args, says in ((["--shard", "1/2"], "--shard needs --split"),
@@ -1174,6 +1287,29 @@ class TestStates(unittest.TestCase):
                 f.write("\n")
             self.assertNotEqual(reference(), first)
 
+    def test_extra_run_files_are_the_extra_judged_and_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.write(tmp, 'judged = ["a.t"]\npending = ["b.t"]\n',
+                       [("twinx_a.t", ""), ("pending/twinx_b.t", ""), ("out/twinx_c.t", ""),
+                        ("out/twinx_c.reason", "why\n")])
+            self.assertEqual(run_tests.extra_run_files(tmp), ["twinx_a.t", "twinx_b.t"])
+
+    def test_nginx_summary_lists_the_files_nginx_does_not_all_pass(self):
+        out = {"files": {
+            "twinx_pass.t": {"planned": 2, "skip_all": None, "tests": {"1 a": "ok", "2 b": "ok"}, "exit": 0},
+            "twinx_fail.t": {"planned": 4, "skip_all": None, "exit": 0,
+                             "tests": {"1 a": "ok", "2 b": "not ok", "3 c": "skip"}},
+            "twinx_whole.t": {"planned": 0, "skip_all": "no FCGI", "tests": {}, "exit": 0},
+            "twinx_hung.t": {"planned": None, "skip_all": None, "tests": {}, "exit": None},
+        }}
+        text = run_tests.nginx_summary(out)
+        self.assertIn("1 of 4 files pass every subtest on nginx.", text)
+        self.assertIn("| twinx_fail.t | 1 / 4 | 2, 3 (skip), 4 |", text)
+        self.assertIn("| twinx_whole.t | 0 / 0 | skipped whole: no FCGI |", text)
+        self.assertIn("| twinx_hung.t | 0 / 0 | no subtest ran, timed out |", text)
+        self.assertNotIn("twinx_pass.t", text)
+
     def test_unknown_keys_are_refused(self):
         for toml in ('judged = []\npendng = ["a.t"]\n', 'judged = []\n[outs]\n"a.t" = "why"\n'):
             with self.subTest(toml=toml), tempfile.TemporaryDirectory() as tmp:
@@ -1195,6 +1331,69 @@ class TestStates(unittest.TestCase):
                 self.write(Path(tmp), toml, files)
                 with self.assertRaises(ValueError):
                     run_tests.states(Path(tmp))
+
+
+class NginxNotPassing(unittest.TestCase):
+    DEAD = {"planned": None, "skip_all": None, "tests": {}, "exit": 255, "stderr": "Execution of x.t aborted.\n"}
+    REFERENCE = {
+        "all_ok.t": {"tests": {"1 - get": "ok", "2 - head": "ok"}, "exit": 0},
+        "mixed.t": {"tests": {"10 - late": "not ok", "2 - head": "skip", "1 - get": "ok", "3": "not ok"}, "exit": 1},
+        "skipped.t": {"planned": 0, "skip_all": "not yet", "tests": {}, "exit": 0},
+        "dead.t": DEAD,
+    }
+
+    def written(self, tmp):
+        found = nginx_not_passing.records(self.REFERENCE, list(self.REFERENCE))
+        nginx_not_passing.write(found, tmp)
+        return found
+
+    def test_records_hold_what_the_judge_does_not_expect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.written(tmp)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["dead.t.json", "mixed.t.json", "skipped.t.json"])
+            read = run_tests.nginx_not_passing(list(self.REFERENCE), tmp)
+        self.assertEqual(read["all_ok.t"], {"subtests": {}, "skip_all": None, "did_not_run": None})
+        self.assertEqual(list(read["mixed.t"]["subtests"].items()),
+                         [("2 - head", "skip"), ("3", "not ok"), ("10 - late", "not ok")])
+        self.assertEqual(read["skipped.t"]["skip_all"], "not yet")
+        self.assertEqual(read["dead.t"]["did_not_run"], "Execution of x.t aborted.")
+        for name, result in self.REFERENCE.items():
+            ok = {k for k, s in result["tests"].items() if s == "ok"}
+            self.assertEqual(set(result["tests"]) - set(read[name]["subtests"]), ok)
+
+    def test_rewrite_drops_records_of_files_nginx_now_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.written(tmp)
+            (Path(tmp) / "notes.txt").write_text("kept")
+            nginx_not_passing.write({}, tmp)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["notes.txt"])
+
+    def test_a_file_missing_from_the_nginx_results_stops_the_record(self):
+        with self.assertRaisesRegex(ValueError, "not in the nginx results: gone.t"):
+            nginx_not_passing.records(self.REFERENCE, ["all_ok.t", "gone.t"])
+
+    def test_reader_refuses_malformed_records(self):
+        bad = {
+            "x.json": "{}",
+            "a.t.json": "{}",
+            "b.t.json": '{"subtests": {"1 - get": "ok"}}',
+            "c.t.json": '{"subtests": {"get": "not ok"}}',
+            "d.t.json": '{"other": 1}',
+            "e.t.json": '{"skip_all": ""}',
+            "f.t.json": '{"subtests": {}}',
+        }
+        for file, text in bad.items():
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / file).write_text(text)
+                with self.assertRaises(ValueError):
+                    run_tests.nginx_records(tmp)
+
+    def test_every_judged_file_appears_and_every_record_is_of_a_file_run(self):
+        names = run_tests.main_run_files()
+        read = run_tests.nginx_not_passing(names)
+        self.assertEqual(sorted(read), sorted(names))
+        self.assertLessEqual(set(run_tests.nginx_records()), set(names))
+        self.assertTrue(run_tests.nginx_records())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+{
+  "subtests": {
+    "11 multipart range - 206 partial reply": "not ok",
+    "12 multipart range - content length": "not ok",
+    "13 multipart range - content range": "not ok"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "subtests": {
+    "4 upgrade stripped in HTTP/2 200": "not ok",
+    "5 upgrade stripped in HTTP/2 426": "not ok"
+  }
+}

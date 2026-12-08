@@ -2146,7 +2146,7 @@ impl Builder<'_> {
                         let ok = match name {
                             "rcvbuf" | "sndbuf" => size(value).is_ok(),
                             "fastopen" => value.parse::<i64>().ok().filter(|_| atoi(value)).map(|n| opts.fastopen = Some(n as i32)).is_some(),
-                            "so_keepalive" => so_keepalive(value).map(|k| opts.keepalive = Some(k)).is_some(),
+                            "so_keepalive" => so_keepalive(value, opts.keepalive).map(|k| opts.keepalive = Some(k)).is_some(),
                             "deferred" => { opts.deferred = true; true }
                             _ => true,
                         };

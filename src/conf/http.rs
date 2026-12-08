@@ -275,10 +275,10 @@ impl Builder<'_> {
             "keepalive_requests" => level.keepalive_requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "keepalive_time" => level.keepalive_time = millis(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
             "keepalive_timeout" => {
-                let secs = d.args.iter().map(|a| crate::expires::parse_time(a).filter(|s| *s >= 0)).collect::<Option<Vec<_>>>();
-                let secs = secs.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
-                level.keepalive_timeout = Duration::from_secs(secs[0] as u64);
-                if let Some(&header) = secs.get(1) { level.keepalive_header = Some(header as u64); }
+                let timeout = millis(&d.args[0]).map_err(|_| invalid())?;
+                let header = d.args.get(1).map(|a| crate::expires::parse_time(a).filter(|s| *s >= 0).ok_or_else(invalid)).transpose()?;
+                level.keepalive_timeout = timeout;
+                if let Some(header) = header { level.keepalive_header = Some(header as u64); }
             }
             "keepalive_disable" => {
                 let unknown = d.args.iter().find(|a| !["none", "msie6", "safari"].contains(&a.as_str()));

@@ -1,0 +1,5 @@
+{
+  "subtests": {
+    "12 $cookie_foo after a cookie without a name": "not ok"
+  }
+}

@@ -290,6 +290,27 @@ unit() {
 }
 
 aggregate() {
+  rm -f "$OUT/comment.md"
+  failed_command=
+  set -o errtrace
+  trap 'failed_command=$BASH_COMMAND' ERR
+  trap 'aggregate_exit $?' EXIT
+  aggregate_parts
+}
+
+aggregate_exit() {
+  local status=$1 reason
+  [ "$status" -ne 0 ] || return 0
+  if [ -f "$OUT/comment.md" ]; then
+    echo "judge: fail, the comment lists the problems" >&2
+    return 0
+  fi
+  reason="aggregate stopped at \`${failed_command%%$'\n'*}\` (exit $status)"
+  printf '## judge: fail\n\nThe judge did not finish: %s. See the workflow run.\n' "$reason" > "$OUT/comment.md"
+  echo "judge: $reason" >&2
+}
+
+aggregate_parts() {
   local docs build test judge_tests
   docs=$(sed -n 's/^docs_only=//p' "$PARTS/shard-1/pr-status")
   for f in reference.json pr-extra-tests pr-states build-errors; do

@@ -1,0 +1,11 @@
+{
+  "subtests": {
+    "3 escaped argument with complex query": "not ok",
+    "4 escaped $request_uri": "not ok",
+    "5 escaped $uri": "not ok",
+    "6 escaped $1": "not ok",
+    "7 escaped static": "not ok",
+    "8 escaped static with argument": "not ok",
+    "9 escaped static slash": "not ok"
+  }
+}
