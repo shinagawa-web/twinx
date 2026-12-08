@@ -180,7 +180,7 @@ sub client {
 	return `sleep 1 | openssl s_client -connect 127.0.0.1:$p $opts 2>&1`;
 }
 
-my $ok = qr/^\* OK/m;
+my $ok = qr/\* OK IMAP4 ready/;
 
 like(client(8993, '-tls1_3 -groups X25519'), $ok,
 	'ssl_ecdh_curve default: X25519 accepted');
@@ -210,8 +210,7 @@ my $good = "-cert $d/good.crt -key $d/good.key";
 my $rev = "-cert $d/rev.crt -key $d/rev.key";
 my $deep = "-cert $d/deep.crt -key $d/deep.key -cert_chain $d/int.crt";
 
-my $dbg = client(8999, $good);
-like($dbg, $ok, 'ssl_verify_depth default: direct client ' . join('|', grep { /verif|error|alert|\* /i } split /\n/, $dbg) . ' LOG ' . join('|', grep { /certificate|SSL/ } split /\n/, $t->read_file('error.log')));
+like(client(8999, $good), $ok, 'ssl_verify_depth default: direct client');
 unlike(client(8999, $deep), $ok,
 	'ssl_verify_depth default: client behind an intermediate refused');
 like(client(8989, $deep), $ok,
