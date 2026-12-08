@@ -49,7 +49,7 @@ pub(crate) use location::server_name;
 #[cfg(test)]
 use location::{error_page, try_files};
 mod hash;
-use hash::{block_server_names, hash_init, level_hashes, numbers_and_maps, server_names_hash, variables_hash, wildcard_init};
+use hash::{block_server_names, hash_error_first, hash_init, level_hashes, numbers_and_maps, server_names_hash, variables_hash, wildcard_init};
 #[cfg(test)]
 use hash::cacheline;
 mod analysis;
@@ -861,7 +861,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             },
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
-                config.servers = b.http(block)?;
+                config.servers = b.http(block).map_err(|e| hash_error_first(block, e))?;
                 config.upstreams = b.upstreams.values().cloned().collect();
                 config.caches = b.zones.values().cloned().collect();
                 config.ignored = std::mem::take(&mut b.ignored);
@@ -886,7 +886,7 @@ fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
             }
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
-                config.stream = b.stream(block)?;
+                config.stream = b.stream(block).map_err(|e| hash_error_first(block, e))?;
                 config.warnings.extend(numbers_and_maps(block)?);
                 variables_hash(block)?;
                 let names: Vec<Vec<String>> = config.stream.iter()

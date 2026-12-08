@@ -345,6 +345,14 @@ my @texts = (
 		=> '{ events { } stream { map $remote_addr $m { ' . ('k' x 47) . ' 1; }'
 		. ' variables_hash_max_size x; } }',
 	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
+	'map hash error before a later invalid keepalive_requests'
+		=> 'map $uri $m { /' . ('a' x 100) . ' 1; }'
+		. ' server { keepalive_requests x; }',
+	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
+	'stream map hash error before a later invalid proxy_next_upstream_tries'
+		=> '{ events { } stream { map $remote_addr $m { ' . ('k' x 47) . ' 1; }'
+		. ' server { listen 127.0.0.1:8090; proxy_next_upstream_tries x; } } }',
+	'emerg could not build map_hash, you should increase map_hash_bucket_size: 64',
 	'stream map keys that fit no map_hash_max_size'
 		=> '{ events { } stream { map_hash_max_size 1;'
 		. ' map $remote_addr $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; } } }',
