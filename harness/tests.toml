@@ -87,6 +87,8 @@ judged = [
   "h2_trailers.t",
   "h2_variables.t",
   "h3_absolute_redirect.t",
+  "h3_bpf.t",
+  "h3_bpf_upgrade.t",
   "h3_congestion_ack.t",
   "h3_headers.t",
   "h3_keepalive.t",
@@ -467,10 +469,7 @@ judged = [
   "worker_shutdown_timeout_stream.t",
   "working_directory.t",
 ]
-pending = [
-  "h3_bpf.t",
-  "h3_bpf_upgrade.t",
-]
+pending = []
 root = [
   "h3_bpf.t",
   "h3_bpf_upgrade.t",
