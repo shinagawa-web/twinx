@@ -196,14 +196,15 @@ $t->write_file('bad.txt', '9999');
 
 my $by_id = qr!\QENGINE_by_id() failed (SSL: error:12800067:DSO support routines::could not load the shared library:filename(\E(/usr/lib/[\w-]+/engines-3)\Q/nosuch.so): \E\1\Q/nosuch.so: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id=nosuch)\E!;
 my $no_loader = 'error:1608010C:STORE routines::unsupported:No store loader found. For standard store loaders you need at least one of the default or base providers available. Did you forget to load them? Info: Global default library context';
-my $load = 'ENGINE_load_private_key() failed';
+my $load = sub { "ENGINE_load_private_key() failed (SSL: $_[0] error:13000080:engine routines::failed loading private key)" };
+my $not_found = $load->('error:40000065:pkcs11 engine::object not found');
 
 my @static = (
 	'engine.conf', 'engine:nosuch:id', '', $by_id,
-	'engine.conf', 'engine:pkcs11:pkcs11:token=NginxZero;object=nosuch', '', $load,
-	'engine.conf', 'engine:pkcs11:slot_x', '', $load,
-	'badpin.conf', 'engine:pkcs11:pkcs11:token=NginxZero;object=nx_key_0', '', $load,
-	'engine.conf', 'engine:pkcs11:pkcs11:token=NoSuch;object=nx_key_0', '', $load,
+	'engine.conf', 'engine:pkcs11:pkcs11:token=NginxZero;object=nosuch', '', $not_found,
+	'engine.conf', 'engine:pkcs11:slot_x', '', $load->('error:40000064:pkcs11 engine::invalid id'),
+	'badpin.conf', 'engine:pkcs11:pkcs11:token=NginxZero;object=nx_key_0', '', $load->('error:418000A0:PKCS#11 module::PIN incorrect'),
+	'engine.conf', 'engine:pkcs11:pkcs11:token=NoSuch;object=nx_key_0', '', $not_found,
 	'openssl.conf', 'store:pkcs11:token=NginxZero;object=nx_key_0;pin-value=9999', '', 'OSSL_STORE_load() failed',
 	'openssl.conf', 'store:pkcs11:token=NginxZero;object=nx_key_0', 'bad.txt', 'OSSL_STORE_load() failed',
 	'openssl.conf', 'store:pkcs11:token=NoSuch;object=nx_key_0', 'pin.txt', 'OSSL_STORE_load() failed',
@@ -227,8 +228,6 @@ for (@lines) {
 	my $head = qq![emerg] cannot load certificate key "$key": !;
 	if (ref $text) {
 		like($line, qr/^\Q$head\E$text$/, "refused: $key");
-	} elsif ($text eq $load) {
-		like($line, qr/^\Q$head$load\E(?: \(SSL: .*\))?$/, "refused: $line");
 	} else {
 		is($line, $head . $text, "refused: $key");
 	}

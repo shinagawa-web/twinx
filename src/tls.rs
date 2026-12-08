@@ -80,7 +80,7 @@ fn chain(cert: &Path, kept: bool) -> Result<Vec<CertificateDer<'static>>, String
 
 fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key, bool), String> {
     if let Some(spec) = key.to_str().filter(|k| k.starts_with("engine:")) {
-        return crate::pkcs11::engine_key(spec).map(|k| (Key::Signing(k), false)).map_err(|e| engine_error(spec, e));
+        return crate::pkcs11::engine_key(spec).map(|k| (Key::Signing(k), false)).map_err(|e| engine_error(spec, &e));
     }
     let passwords = passwords.map(|p| std::fs::read_to_string(p).map_err(|e| format!("open() \"{}\" failed ({e})", p.display()))).transpose()?;
     if let Some(spec) = key.to_str().filter(|k| k.strip_prefix("store:").and_then(crate::pkcs11::store_scheme).is_some()) {
@@ -3109,6 +3109,6 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let file = format!("/usr/lib/{}-linux-gnu/engines-3/foo.so", std::env::consts::ARCH);
         let by_id = format!("cannot load certificate key \"engine:foo:01\": ENGINE_by_id() failed (SSL: error:12800067:DSO support routines::could not load the shared library:filename({file}): {file}: cannot open shared object file: No such file or directory error:12800067:DSO support routines::could not load the shared library error:13000084:engine routines::dso not found error:13000074:engine routines::no such engine:id=foo)");
         if std::env::var("OPENSSL_ENGINES").is_err() { assert_eq!(err("engine:foo:01"), Some(by_id)) }
-        assert_eq!(err("engine:pkcs11:slot_x").as_deref(), Some("cannot load certificate key \"engine:pkcs11:slot_x\": ENGINE_load_private_key() failed"));
+        assert_eq!(err("engine:pkcs11:slot_x").as_deref(), Some("cannot load certificate key \"engine:pkcs11:slot_x\": ENGINE_load_private_key() failed (SSL: error:40000064:pkcs11 engine::invalid id error:13000080:engine routines::failed loading private key)"));
     }
 }
