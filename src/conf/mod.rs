@@ -972,9 +972,39 @@ fn unimplemented(name: &str) -> String {
         format!("unknown directive \"{name}\"")
     } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
         format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
+    } else if let Some(close) = close_match(name) {
+        format!("unknown directive \"{name}\"; did you mean \"{close}\"?")
     } else {
         format!("unknown directive \"{name}\", perhaps from a third-party module")
     }
+}
+
+fn close_match(name: &str) -> Option<&'static str> {
+    let most = if name.len() <= 6 { 1 } else { 2 };
+    NGINX_DIRECTIVES.iter()
+        .map(|d| d.name)
+        .filter(|n| !NOT_BUILT.contains(n))
+        .map(|n| (edit_distance(name, n), n))
+        .filter(|&(d, _)| d <= most)
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, n)| n)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut rows = vec![(0..=b.len()).collect::<Vec<usize>>()];
+    for i in 1..=a.len() {
+        let mut row = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            row[j] = (rows[i - 1][j] + 1).min(row[j - 1] + 1).min(rows[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                row[j] = row[j].min(rows[i - 2][j - 2] + 1);
+            }
+        }
+        rows.push(row);
+    }
+    rows[a.len()][b.len()]
 }
 
 fn not_implemented(name: &str) -> String {

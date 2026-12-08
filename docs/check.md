@@ -4,11 +4,11 @@
 
 ## What it reports
 
-It stops only where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out:
+It stops where nginx would refuse the configuration, with nginx's own message on standard error, such as `twinx: "proxy_pass" directive is not allowed here in site.conf:3`. Otherwise it reads to the end and lists, one line each with the file and line, what twinx leaves out and the directives nginx does not know:
 
 - directives nginx has that twinx does not implement (`"image_filter" directive is not supported by twinx: it needs libgd`)
 - Lua (`"content_by_lua_block" is Lua (lua-nginx-module), which twinx does not run`)
-- directives nginx does not have, such as those of third-party modules (`unknown directive "geoip2", perhaps from a third-party module`)
+- directives nginx does not have, which make the exit status 1, as `nginx -t` refuses them: a close match to a directive nginx has is suggested (`unknown directive "proxy_pas"; did you mean "proxy_pass"?`), and any other is taken to be from a third-party module (`unknown directive "geoip2", perhaps from a third-party module`)
 - variables whose value is not known (`the value of $upstream_cache_etag is not known: twinx does not provide it`)
 - files it did not load (`ssl_certificate "/etc/ssl/site.crt" not loaded`) and host names it did not resolve
 
@@ -16,7 +16,7 @@ It also prints nginx's warnings, such as a server name that two servers have on 
 
 ## Exit status
 
-The exit status is 0 when it reads to the end, notes and warnings or not, 1 when nginx would refuse the configuration or the file cannot be read, and 2 when it is not given one file, after its usage line and `run "twinx check -h" for more` on standard error. `twinx check -h` (or `--help`) prints its usage and exits 0.
+The exit status is 0 when it reads to the end with no unknown directive, other notes and warnings or not, 1 when the configuration has an unknown directive, when nginx would refuse the configuration in another way, or when the file cannot be read, and 2 when it is not given one file, after its usage line and `run "twinx check -h" for more` on standard error. `twinx check -h` (or `--help`) prints its usage and exits 0.
 
 ## How it is tested
 

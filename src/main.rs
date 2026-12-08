@@ -577,7 +577,8 @@ fn check(list: &[String]) -> i32 {
         config.ignored.iter().chain(&config.warnings).for_each(|w| println!("warning: {w}"));
         config.conflicts.iter().for_each(|(at, w)| println!("warning: {w} in {at}"));
     }
-    read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| 0)
+    let unknown = notes.iter().any(|n| n.what.starts_with("unknown directive \""));
+    read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| i32::from(unknown))
 }
 
 fn explain(list: &[String]) -> i32 {
@@ -745,6 +746,28 @@ mod tests {
         assert_eq!(explain(&[]), 2);
         assert_eq!(explain(&strings(&["t.conf"])), 2);
         assert_eq!(explain(&strings(&["t.conf", "GET"])), 2);
+    }
+
+    #[test]
+    fn check_refuses_an_unknown_directive() {
+        let dir = std::env::temp_dir().join(format!("twinx-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let checked = |name: &str, text: &str| {
+            let file = dir.join(name);
+            std::fs::write(&file, text).unwrap();
+            let notes: Vec<String> = config::analysis(|| analyze(&file)).1.iter().map(|n| n.to_string()).collect();
+            (check(&[file.display().to_string()]), notes, file.display().to_string())
+        };
+        let (status, notes, file) = checked("typo.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pas http://127.0.0.1:8081;\n}\n}\n");
+        assert_eq!(notes, [format!("{file}:4: unknown directive \"proxy_pas\"; did you mean \"proxy_pass\"?")]);
+        assert_eq!(status, 1);
+        let (status, notes, file) = checked("module.conf", "server {\nlisten 127.0.0.1:8080;\nmore_set_headers \"X: y\";\n}\n");
+        assert_eq!(notes, [format!("{file}:3: unknown directive \"more_set_headers\", perhaps from a third-party module")]);
+        assert_eq!(status, 1);
+        let (status, notes, _) = checked("clean.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pass http://127.0.0.1:8081;\n}\n}\n");
+        assert_eq!(notes, Vec::<String>::new());
+        assert_eq!(status, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
