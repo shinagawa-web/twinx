@@ -172,7 +172,7 @@ run_openssl("genpkey -genparam -algorithm DH -pkeyopt group:ffdhe2048 "
 	. "-out $d/dh.pem");
 run_openssl("rand -out $d/ticket.key 80");
 
-$t->run()->plan(19);
+$t->run()->plan(20);
 
 sub client {
 	my ($port, $opts) = @_;
