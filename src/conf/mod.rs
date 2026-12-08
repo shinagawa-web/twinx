@@ -2086,7 +2086,7 @@ impl Builder<'_> {
         let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| Server { at: d.at.clone(), ..s })).collect::<Result<_, _>>()?;
         certified(&servers, &block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect::<Vec<_>>())?;
         let tls: Vec<SocketAddr> = servers.iter().flat_map(|s| s.ssl.iter().copied()).collect();
-        servers.iter().filter(|s| s.level.ssl_certificate.is_empty() && !s.level.ssl_reject_handshake && s.listen.iter().any(|a| tls.contains(a))).try_for_each(|s| small_ssl_buffer(&s.level))?;
+        servers.iter().filter(|s| s.listen.iter().any(|a| tls.contains(a))).try_for_each(|s| small_ssl_buffer(&s.level))?;
         let given = |block: &[Directive], name| block.iter().any(|d| d.name == name);
         let default = |name| !given(block, name) && block.iter().any(|d| d.name == "server" && !given(d.block.as_deref().unwrap_or_default(), name));
         if default("client_body_temp_path") { self.temp_path("client_body_temp", &[], None)?; }
@@ -2218,7 +2218,6 @@ impl Builder<'_> {
         let pairs = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).chain(extra[0].iter().zip(&extra[1]));
         let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
-        if !l.ssl_certificate.is_empty() || l.ssl_reject_handshake { small_ssl_buffer(l)?; }
         if !crate::config::analyzing() {
             let buffer = l.ssl_buffer_size.as_ref().map(|b| b.0);
             s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| l.ssl_certificate_cache.clone()), &trust, options).map(|t| t.with_buffer(buffer))).transpose()?;
