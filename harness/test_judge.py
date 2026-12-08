@@ -1014,6 +1014,47 @@ class BuildCopyTest(unittest.TestCase):
         self.assertEqual((status, copied, left), (1, None, ["fast/twinx", "twinx"]))
         self.assertIn("pr/target is a symbolic link", err)
 
+    def run_judge_tests(self, tree):
+        script = "\n".join([self.function("judge_tests"),
+                             'docker() { echo "$1" >> "$CALLS"; }',
+                             'status=0; judge_tests "$1" || status=$?', 'exit "$status"'])
+        calls = tree.parent / "calls"
+        run = subprocess.run(["bash", "-c", script, "bash", str(tree)], capture_output=True, text=True,
+                             env={**os.environ, "CALLS": str(calls), "JUDGE_TESTS_IMAGE": "image"})
+        return run.returncode, run.stderr, calls.read_text().split() if calls.exists() else []
+
+    def test_a_missing_test_judge_fails_without_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "pr"
+            (tree / "harness").mkdir(parents=True)
+            status, err, calls = self.run_judge_tests(tree)
+            self.assertEqual((status, calls), (1, []))
+            self.assertIn("no harness/test_judge.py", err)
+            (tree / "harness/test_judge.py").write_text("")
+            status, _, calls = self.run_judge_tests(tree)
+            self.assertEqual((status, calls), (0, ["pull", "run"]))
+
+    def unit_status(self, docs_only, test_judge):
+        with tempfile.TemporaryDirectory() as tmp:
+            judge_dir = Path(tmp)
+            (judge_dir / "out").mkdir()
+            (judge_dir / "pr/harness").mkdir(parents=True)
+            if test_judge:
+                (judge_dir / "pr/harness/test_judge.py").write_text("")
+            script = "\n".join([
+                "set -euo pipefail", 'OUT="$JUDGE_DIR/out"',
+                self.function("unit"), self.function("judge_tests"),
+                "merge_pr() { :; }", "copy_tree() { :; }", "fetch() { :; }", "unit_tests() { :; }",
+                "docker() { :; }", f"same_as_main() {{ {'true' if docs_only else 'false'}; }}", "unit"])
+            subprocess.run(["bash", "-c", script], check=True, capture_output=True,
+                           env={**os.environ, "JUDGE_DIR": str(judge_dir), "IMAGE": "i", "JUDGE_TESTS_IMAGE": "j"})
+            return (judge_dir / "out/unit-status").read_text().splitlines()
+
+    def test_unit_records_judge_tests(self):
+        self.assertIn("judge_tests=failure", self.unit_status(False, False))
+        self.assertIn("judge_tests=success", self.unit_status(False, True))
+        self.assertIn("judge_tests=skipped", self.unit_status(True, False))
+
     def test_manifests_never_read_through_a_link(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

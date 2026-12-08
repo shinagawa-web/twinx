@@ -46,6 +46,10 @@ cargo_in() {
 
 judge_tests() {
   local tree=$1
+  if [ ! -f "$tree/harness/test_judge.py" ]; then
+    echo "judge: the pull request has no harness/test_judge.py" >&2
+    return 1
+  fi
   docker pull -q "$JUDGE_TESTS_IMAGE" >/dev/null || return 1
   docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges --network none \
     -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 --tmpfs /tmp:rw,exec \
@@ -273,11 +277,9 @@ unit() {
     printf 'test=skipped\njudge_tests=skipped\n' > "$OUT/unit-status"
     return
   fi
-  local tree="$JUDGE_DIR/pr" test=failure judge_tests=skipped
+  local tree="$JUDGE_DIR/pr" test=failure judge_tests=failure
   copy_tree "$tree"
-  if [ -f "$tree/harness/test_judge.py" ]; then
-    judge_tests "$tree" && judge_tests=success || judge_tests=failure
-  fi
+  judge_tests "$tree" && judge_tests=success || judge_tests=failure
   docker pull -q "$IMAGE" >/dev/null
   if [ -f "$tree/Cargo.toml" ]; then
     fetch "$tree" && unit_tests "$tree" && test=success || test=failure
