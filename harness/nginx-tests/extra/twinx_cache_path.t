@@ -16,7 +16,7 @@ select STDOUT; $| = 1;
 use Digest::MD5 qw/ md5_hex /;
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(33);
+my $t = Test::Nginx->new()->has(qw/http proxy cache/)->plan(34);
 
 $t->run_daemon(\&http_daemon, port(8081));
 $t->waitforsocket('127.0.0.1:' . port(8081));
@@ -45,6 +45,8 @@ http {
     proxy_cache_key    $uri;
     proxy_cache_valid  200 1m;
 
+    log_format status  '$uri $status';
+
     server {
         listen       127.0.0.1:8080;
         server_name  localhost;
@@ -59,6 +61,7 @@ http {
             proxy_pass http://127.0.0.1:8081;
             proxy_cache $arg_z;
             proxy_temp_path %%TESTDIR%%/gone 1 2;
+            access_log %%TESTDIR%%/gone.log status;
         }
         location /flat {
             proxy_pass http://127.0.0.1:8081;
@@ -91,6 +94,7 @@ is(state('/gone/a?z=temp'), 'MISS 1', 'use_temp_path=off, temp path gone');
 is(state('/gone/a?z=temp'), 'HIT 1', 'use_temp_path=off, temp path gone, cached');
 is(get('/gone/b?z=on'), '', 'use_temp_path=on, temp path gone, no answer');
 unlike(get('/gone/b?z=on'), qr/X-C: HIT/, 'use_temp_path=on, temp path gone, not cached');
+like(logged('gone.log'), qr{^/gone/b 200$}m, 'use_temp_path=on, temp path gone, upstream status logged');
 
 is(state('/flat/a'), 'MISS 1', 'file');
 is(state('/flat/a'), 'HIT 1', 'file cached');
@@ -173,6 +177,16 @@ sub brief {
 
 sub state {
 	return brief(get(@_));
+}
+
+sub logged {
+	my ($name) = @_;
+	my $d = $t->testdir();
+	for (1 .. 50) {
+		last if -s "$d/$name";
+		select undef, undef, undef, 0.1;
+	}
+	return $t->read_file($name);
 }
 
 sub file {
