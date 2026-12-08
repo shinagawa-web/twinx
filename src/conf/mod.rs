@@ -336,12 +336,12 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
         "only turns on debug logging for the clients it names in an nginx built with `--with-debug`; the reference nginx is built without it, so nginx only warns that the directive is ignored, whatever the value, and logs no debug lines. twinx gives the same warning.",
     ),
     (
-        "no-op",
+        "validated",
         "multi_accept",
         "only decides whether a worker accepts all new connections at once or one at a time; the answers are the same. twinx checks the value as nginx does.",
     ),
     (
-        "no-op",
+        "validated",
         "accept_mutex",
         "only makes nginx's workers take turns accepting connections; the answers are the same. twinx checks the value as nginx does.",
     ),
@@ -371,7 +371,7 @@ const MOD_NOTES: &[(&str, &str, &str)] = &[
         "only sizes the io_setup() queue of nginx's file AIO with `aio on`; no answer changes. twinx checks the number as nginx does.",
     ),
     (
-        "no-op",
+        "validated",
         "use",
         "only chooses nginx's connection processing method; twinx has its own, and the answers are the same. twinx refuses every method but `epoll`, as the reference nginx does: it has not `kqueue`, `/dev/poll` or `eventport` on Linux, and is built without `poll` and `select`.",
     ),
