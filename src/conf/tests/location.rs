@@ -248,5 +248,9 @@ fn hash_init_as_nginx() {
     assert_eq!(build_text("stream { map_hash_max_size 0; map $remote_addr $m { a 1; } }").unwrap_err(), "could not build map_hash, you should increase map_hash_max_size: 0");
     let c = build_text("stream { map_hash_max_size 1; map $remote_addr $m { a 1; b 2; c 3; d 4; e 5; f 6; g 7; } }").unwrap();
     assert_eq!(c.warnings, ["could not build optimal map_hash, you should increase either map_hash_max_size: 1 or map_hash_bucket_size: 64; ignoring map_hash_bucket_size"]);
+    assert_eq!(build_text(&format!("http {{ map $uri $m {{ /{} 1; }} map_hash_bucket_size 128; server {{ }} }}", "a".repeat(50))).unwrap_err(), "could not build map_hash, you should increase map_hash_bucket_size: 64");
+    assert_eq!(build_text("http { map $uri $m { /a 1; } map_hash_max_size 4096; }").unwrap_err(), "\"map_hash_max_size\" directive is duplicate in t.conf:1");
+    assert_eq!(build_text(&format!("stream {{ map $remote_addr $m {{ {} 1; }} map_hash_bucket_size 128; }}", "k".repeat(50))).unwrap_err(), "could not build map_hash, you should increase map_hash_bucket_size: 64");
+    assert_eq!(build_text("stream { map $remote_addr $m { a 1; } map_hash_bucket_size 128; }").unwrap_err(), "\"map_hash_bucket_size\" directive is duplicate in t.conf:1");
     assert_eq!(build_text("stream { variables_hash_max_size +1; }").unwrap_err(), "\"variables_hash_max_size\" directive invalid number in t.conf:1");
 }

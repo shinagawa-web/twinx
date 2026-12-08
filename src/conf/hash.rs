@@ -29,7 +29,7 @@ fn numbers_and_maps_at(block: &[Directive]) -> Result<Vec<String>, (usize, Strin
     let mut out = Vec::new();
     for (i, d) in block.iter().enumerate() {
         hash_numbers(std::slice::from_ref(d)).map_err(|e| (i, e))?;
-        if d.name == "map" { out.extend(map_hash(block, d).map_err(|e| (i, e))?) }
+        if d.name == "map" { out.extend(map_hash(&block[..i], d).map_err(|e| (i, e))?) }
     }
     Ok(out)
 }
@@ -271,9 +271,9 @@ pub(super) fn level_hashes(block: &[Directive]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn map_hash(block: &[Directive], map: &Directive) -> Result<Vec<String>, String> {
-    let bucket = hash_bucket(block.iter().rfind(|d| d.name == "map_hash_bucket_size"), cacheline())?;
-    let max = block.iter().rfind(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
+fn map_hash(before: &[Directive], map: &Directive) -> Result<Vec<String>, String> {
+    let bucket = hash_bucket(before.iter().find(|d| d.name == "map_hash_bucket_size"), cacheline())?;
+    let max = before.iter().find(|d| d.name == "map_hash_max_size").map(hash_number).transpose()?.unwrap_or(2048);
     let keys = map_keys(map);
     if keys.is_empty() { return Ok(Vec::new()) }
     keys.build("map_hash", max, bucket)
