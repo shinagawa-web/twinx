@@ -37,13 +37,6 @@ COPY tap.pl /nginx-tests/tap.pl
 COPY order.pl /tmp/order.pl
 RUN perl /tmp/order.pl && rm /tmp/order.pl
 
-# twinx's own tests, beside nginx-tests' files: behaviour nginx-tests does not
-# check, written in its style and checked against nginx 1.30.6.
-COPY extra/ /tmp/extra/
-RUN find /tmp/extra -maxdepth 2 -type f -regex '/tmp/extra/\(pending/\)?[^/]*\.t' \
-      -exec cp -t /nginx-tests/ {} + \
- && rm -rf /tmp/extra
-
 # nginx's dynamic modules in /usr/lib/nginx/modules stay, as the release image
 # has them: the tests that load them (twinx_geoip.t, twinx_variable_names.t,
 # twinx_directives.t) find the same files in both images, so twinx can check a

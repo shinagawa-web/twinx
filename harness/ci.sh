@@ -31,7 +31,7 @@ await_job() {
 start_pulls() {
   start_job rust-image docker pull -q "$IMAGE"
   start_job tests-image python3 -c "import sys; sys.path.insert(0, sys.argv[1]); import run_tests
-for target in sys.argv[2:]: run_tests.build_image(target)" "$HARNESS" "$@"
+for target in sys.argv[2:]: run_tests.build_base_image(target)" "$HARNESS" "$@"
 }
 
 cargo_in() {
@@ -212,6 +212,7 @@ pr() {
   fi
 
   await_job tests-image
+  cat "$CI_DIR/tests-image.log"
   [ "$build" != success ] || [ -n "${SHARD:-}" ] || start_unit_tests "$tree"
   if [ -n "${SHARD:-}" ]; then
     python3 "$HARNESS/run_tests.py" \
