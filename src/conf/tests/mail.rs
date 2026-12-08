@@ -97,3 +97,9 @@ fn mail_ssl_options_are_read_and_checked_as_nginx_does() {
     }
     assert_eq!(build_text("http { proxy on; }").unwrap_err(), "\"proxy\" directive is not allowed here in t.conf:1");
 }
+
+#[test]
+fn resolver_timeout_millis() {
+    let built = build_text("mail { auth_http 127.0.0.1:80; resolver 127.0.0.1:5353; resolver_timeout 200ms; server { listen 127.0.0.1:25; } }").unwrap();
+    assert_eq!(built.mail[0].resolver.as_ref().unwrap().1, Duration::from_millis(200));
+}

@@ -389,3 +389,11 @@ fn stream_upstreams_and_error_logs_are_read() {
     assert_eq!(err("stream { upstream u { zone z 1m; server 127.0.0.1:1; } upstream v { zone z 2m; server 127.0.0.1:1; } }"), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:1");
     assert_eq!(err("stream { upstream u { zone z; server 127.0.0.1:1; } }"), "zero size shared memory zone \"z\"");
 }
+
+#[test]
+fn resolver_timeout_millis() {
+    let c = build_text("stream { resolver 127.0.0.1:5353; resolver_timeout 200ms; server { listen 9000; proxy_pass 127.0.0.1:1; } }").unwrap();
+    assert_eq!(c.stream[0].resolver_timeout, Duration::from_millis(200));
+    let c = build_text("stream { upstream u { zone z 1m; resolver 127.0.0.1; resolver_timeout 200ms; server example.net:80 resolve; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
+    assert_eq!(c.stream[0].group.as_ref().unwrap().resolver.as_ref().unwrap().1, Duration::from_millis(200));
+}

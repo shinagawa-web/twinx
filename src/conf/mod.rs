@@ -1275,7 +1275,7 @@ impl Builder<'_> {
                 if e.name == "resolver" || e.name == "resolver_timeout" {
                     self.check(e, SUPS)?;
                     let at = |m: String| format!("{m} in {}", e.at);
-                    if e.name == "resolver_timeout" { resolver_timeout = seconds(&e.args[0]).map_err(at)? } else { resolver = Some(self.resolver(e).map_err(at)?) }
+                    if e.name == "resolver_timeout" { resolver_timeout = millis(&e.args[0]).map_err(at)? } else { resolver = Some(self.resolver(e).map_err(at)?) }
                     continue
                 }
                 if e.name == "hash" {
@@ -1343,7 +1343,7 @@ impl Builder<'_> {
                     Some(r) => Some(r),
                     None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.resolver(r).map_err(|m| format!("{m} in {}", r.at))).transpose()?,
                 };
-                if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| !inner.iter().any(|e| e.name == "resolver_timeout")) { resolver_timeout = seconds(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
+                if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| !inner.iter().any(|e| e.name == "resolver_timeout")) { resolver_timeout = millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
                 stream_resolver = Some((resolver, resolver_timeout));
             }
@@ -1540,7 +1540,7 @@ impl Builder<'_> {
                 | "map_hash_bucket_size" | "map_hash_max_size" => {}
                 "resolver" if d.args == ["off"] => s.resolver = None,
                 "resolver" => s.resolver = Some(self.resolver(d).map_err(at)?),
-                "resolver_timeout" => s.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
+                "resolver_timeout" => s.resolver_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_ssl_verify" | "proxy_ssl_trusted_certificate" | "proxy_ssl_crl" | "proxy_ssl_verify_depth" => {
                     let v = &mut s.proxy_ssl_verify;
                     match d.name.as_str() {
@@ -1773,7 +1773,7 @@ impl Builder<'_> {
                 "proxy_smtp_auth" => l.smtp_auth = flag(d).map_err(at)?,
                 "resolver" if d.args == ["off"] => l.resolver = None,
                 "resolver" => l.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
-                "resolver_timeout" => l.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
+                "resolver_timeout" => l.resolver_timeout = millis(&d.args[0]).map_err(at)?,
                 "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
                 "imap_client_buffer" => l.imap_client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
                 "proxy_buffer" => l.proxy_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
@@ -1924,7 +1924,7 @@ impl Builder<'_> {
             if self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)); }
             block.iter().enumerate().try_for_each(|(i, s)| self.check(s, UPS).and_then(|()| once(&block[..i], s)))?;
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
-                if s.name == "resolver" { Resolver::parse(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { seconds(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
+                if s.name == "resolver" { Resolver::parse(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { millis(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
             }
             let (mut peers, mut resolving) = (Vec::new(), Vec::new());
             for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
@@ -1966,7 +1966,7 @@ impl Builder<'_> {
                 let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) };
                 let resolver = block.iter().rfind(|r| r.name == "resolver").or_else(|| http.iter().rfind(|r| r.name == "resolver")).filter(|r| r.args != ["off"]);
                 let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
-                let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| seconds(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
+                let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
                 upstream.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
                 upstream.resolving = resolving.into_iter().map(|(r, _)| r).collect();

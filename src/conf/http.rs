@@ -255,8 +255,8 @@ impl Builder<'_> {
                 (level.body_in_file_only, level.body_clean) = (value > 0, value == 2);
             }
             "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
-            "resolver_timeout" => level.resolver_timeout = seconds(&d.args[0]).map_err(at)?,
-            "send_timeout" => level.send_timeout = seconds(&d.args[0]).map_err(at)?,
+            "resolver_timeout" => level.resolver_timeout = millis(&d.args[0]).map_err(at)?,
+            "send_timeout" => level.send_timeout = millis(&d.args[0]).map_err(at)?,
             "disable_symlinks" => {
                 const VALUES: [(&str, u8); 3] = [("off", crate::symlinks::OFF), ("on", crate::symlinks::ON), ("if_not_owner", crate::symlinks::IF_NOT_OWNER)];
                 let mut set = (None, None);
@@ -272,11 +272,11 @@ impl Builder<'_> {
                 level.disable_symlinks = (mode, set.1);
             }
             "keepalive_requests" => level.keepalive_requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
-            "keepalive_timeout" | "keepalive_time" => {
+            "keepalive_time" => level.keepalive_time = millis(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
+            "keepalive_timeout" => {
                 let secs = d.args.iter().map(|a| crate::expires::parse_time(a).filter(|s| *s >= 0)).collect::<Option<Vec<_>>>();
                 let secs = secs.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
-                let time = Duration::from_secs(secs[0] as u64);
-                if d.name == "keepalive_time" { level.keepalive_time = time } else { level.keepalive_timeout = time }
+                level.keepalive_timeout = Duration::from_secs(secs[0] as u64);
                 if let Some(&header) = secs.get(1) { level.keepalive_header = Some(header as u64); }
             }
             "keepalive_disable" => {
@@ -328,8 +328,8 @@ impl Builder<'_> {
             "autoindex_localtime" => level.autoindex_localtime = flag(d).map_err(at)?,
             "modern_browser" | "ancient_browser" | "modern_browser_value" | "ancient_browser_value" => browser.get_or_insert_default().directive(&d.name, &d.args).map_err(at)?,
             "output_buffers" => { d.args[0].parse::<u64>().ok().filter(|&n| n > 0 && atoi(&d.args[0])).zip(size(&d.args[1]).ok().filter(|&n| n > 0)).ok_or_else(invalid)?; }
-            "client_header_timeout" => level.client_header_timeout = seconds(&d.args[0]).map_err(at)?,
-            "client_body_timeout" => level.client_body_timeout = seconds(&d.args[0]).map_err(at)?,
+            "client_header_timeout" => level.client_header_timeout = millis(&d.args[0]).map_err(at)?,
+            "client_body_timeout" => level.client_body_timeout = millis(&d.args[0]).map_err(at)?,
             "if_modified_since" => level.if_modified_since = [("off", None), ("exact", Some(false)), ("before", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"if_modified_since\" directive, it must be \"off\", \"exact\" or \"before\"", d.args[0])))?.1,
             _ => return Ok(false),
         }
