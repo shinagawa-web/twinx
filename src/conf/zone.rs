@@ -1,14 +1,5 @@
 use super::*;
 
-#[allow(dead_code)]
-pub(super) struct Load(pub(super) crate::limit::Load);
-
-impl Load {
-    pub(super) fn run(self) -> Result<(), String> {
-        (self.0)()
-    }
-}
-
 pub(super) struct CacheLoad {
     pub(super) name: String,
     pub(super) size: u64,
