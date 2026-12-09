@@ -235,10 +235,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)')
-          if grep -qE '^(crates/engine/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)' <<< "$files"; then
+          if grep -qE '^(crates/engine(-wasm)?/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)' <<< "$files"; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
-            echo "the pull request does not change the engine crate or the Cargo files; not built"
+            echo "the pull request does not change the engine crates or the Cargo files; not built"
           fi
 
       - uses: actions/checkout@v7
@@ -250,7 +250,7 @@ jobs:
       - name: Refuse the server's system crates in the engine
         if: steps.changed.outputs.build == 'true'
         run: |
-          if grep -rnE 'std::fs|std::net|std::process|libc|tokio|rustls' crates/engine/src crates/engine/Cargo.toml; then
+          if grep -rnE 'std::fs|std::net|std::process|libc|tokio|rustls' crates/engine/src crates/engine/Cargo.toml crates/engine-wasm/src crates/engine-wasm/Cargo.toml; then
             echo "ci: twinx-engine must not use the file system, sockets, processes, libc, tokio or rustls" >&2
             exit 1
           fi
@@ -263,6 +263,46 @@ jobs:
           rustup show active-toolchain
           cargo build -p twinx-engine --target wasm32-unknown-unknown --release --locked
           ls -l target/wasm32-unknown-unknown/release/libtwinx_engine.rlib
+          cargo build -p twinx-engine-wasm --target wasm32-unknown-unknown --release --locked
+
+      - name: Test twinx-engine-wasm on the host
+        if: steps.changed.outputs.build == 'true'
+        run: cargo test -p twinx-engine-wasm --locked
+
+      - name: Name the wasm-bindgen version
+        id: bindgen
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          v=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
+          grep -qx "wasm-bindgen = \"=$v\"" crates/engine-wasm/Cargo.toml || { echo "ci: crates/engine-wasm must pin wasm-bindgen to the locked $v" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Restore wasm-bindgen-cli
+        id: bindgen-cache
+        if: steps.changed.outputs.build == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/wasm-bindgen
+          key: wasm-bindgen-cli-${{ steps.bindgen.outputs.version }}
+
+      - name: Download wasm-bindgen-cli
+        if: steps.changed.outputs.build == 'true' && steps.bindgen-cache.outputs.cache-hit != 'true'
+        env:
+          V: ${{ steps.bindgen.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/wasm-bindgen"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$V/wasm-bindgen-$V-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1 "wasm-bindgen-$V-x86_64-unknown-linux-musl/wasm-bindgen"
+
+      - name: Package twinx-engine-wasm and smoke-test it in node
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --version
+          pkg=crates/engine-wasm/pkg
+          "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target nodejs --out-dir "$pkg" target/wasm32-unknown-unknown/release/twinx_engine_wasm.wasm
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          node -e 'const [src, out, v] = process.argv.slice(1); const p = JSON.parse(require("fs").readFileSync(src, "utf8")); require("fs").writeFileSync(out, JSON.stringify({ name: p.name, version: v, ...p }, null, 2) + "\n")' crates/engine-wasm/package.json "$pkg/package.json" "$v"
+          ls -l "$pkg"
+          node crates/engine-wasm/tests/smoke.mjs
 
   ci:
     name: ci

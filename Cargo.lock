@@ -1420,6 +1420,14 @@ name = "twinx-engine"
 version = "0.1.0"
 
 [[package]]
+name = "twinx-engine-wasm"
+version = "0.1.0"
+dependencies = [
+ "twinx-engine",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

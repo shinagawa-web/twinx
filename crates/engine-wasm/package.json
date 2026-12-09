@@ -1,0 +1,16 @@
+{
+  "name": "@shinagawa-web/twinx-engine",
+  "description": "The nginx configuration parser and directive tables of twinx, built for WebAssembly",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shinagawa-web/twinx"
+  },
+  "main": "twinx_engine_wasm.js",
+  "types": "twinx_engine_wasm.d.ts",
+  "files": [
+    "twinx_engine_wasm.js",
+    "twinx_engine_wasm.d.ts",
+    "twinx_engine_wasm_bg.wasm",
+    "twinx_engine_wasm_bg.wasm.d.ts"
+  ]
+}
