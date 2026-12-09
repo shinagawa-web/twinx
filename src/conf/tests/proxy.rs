@@ -177,3 +177,12 @@ fn proxy_bind_values() {
     assert_eq!(local_addr("[::1]:81"), Some("[::1]:81".parse().unwrap()));
     assert_eq!(local_addr("127.0.0.1:x"), None);
 }
+
+#[test]
+fn runtime_proxy_field_keeps_its_type() {
+    let level = Level::default();
+    let _: &Option<Arc<Proxy>> = &level.proxy;
+    let _: Option<Box<Pass>> = <kind::Plain as kind::Kind>::Proxy::default();
+    assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
+    assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
+}

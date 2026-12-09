@@ -247,27 +247,15 @@ impl Builder<'_> {
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "grpc_pass" => {
-                let a = &d.args[0];
-                let url = match (a.strip_prefix("grpc://"), a.strip_prefix("grpcs://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
-                let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(self.template(a).map_err(at)?), true); }
-                if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
+                let proxy = self.pass(PassModule::Grpc, &d.args[0]).map_err(at)?;
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, true, false, false);
             }
             "uwsgi_pass" => {
-                let a = &d.args[0];
-                let url = match (a.strip_prefix("uwsgi://"), a.strip_prefix("suwsgi://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
-                let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { proxy.url = Some(self.template(&url).map_err(at)?); }
-                if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
+                let proxy = self.pass(PassModule::Uwsgi, &d.args[0]).map_err(at)?;
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, true, false);
             }
             "scgi_pass" => {
-                let a = &d.args[0];
-                let url = format!("http://{a}");
-                let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { proxy.url = Some(self.template(&url).map_err(at)?); }
-                if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
+                let proxy = self.pass(PassModule::Scgi, &d.args[0]).map_err(at)?;
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, false, true);
             }
             "scgi_param" => {
@@ -357,14 +345,14 @@ impl Builder<'_> {
                 level.skipped_own += 1;
             }
             "fastcgi_pass" => {
-                level.fastcgi = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?));
+                level.fastcgi = Some(Arc::new(self.pass(PassModule::Fastcgi, &d.args[0]).map_err(at)?));
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
                 self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
                 level.skipped.push(kept);
                 level.skipped_own += 1;
             }
-            "memcached_pass" => level.memcached = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?)),
+            "memcached_pass" => level.memcached = Some(Arc::new(self.pass(PassModule::Memcached, &d.args[0]).map_err(at)?)),
             "memcached_bind" => level.memcached_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "memcached_socket_keepalive" => level.memcached_socket_keepalive = flag(d).map_err(at)?,
             "memcached_buffer_size" => level.memcached_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,

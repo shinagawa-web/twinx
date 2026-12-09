@@ -13,8 +13,8 @@ pub(super) const LOG_DIRECTIVES: &[Spec] = &[
 ];
 
 macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub access_log: Vec<Arc<AccessLog>>,
-    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
+    pub access_log: K::AccessLog,
+    pub error_log: K::ErrorLog,
     pub log_not_found: bool = true,
     pub log_subrequest: bool,
 } } }

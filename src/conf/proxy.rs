@@ -47,7 +47,7 @@ macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_cookie_path: Option<Vec<CookieRewrite>>,
     pub proxy_cookie_flags: Option<Vec<CookieFlags>>,
     pub proxy_redirect: Option<Vec<CookieRewrite>> = Some(Vec::new()),
-    pub proxy: Option<Arc<Proxy>>,
+    pub proxy: K::Proxy,
     pub proxy_pass: Option<Written>,
     pub proxy_set_header: Vec<(String, Template, Written)>,
     pub proxy_hide_header: Vec<String>,
@@ -149,7 +149,7 @@ impl Builder<'_> {
                 *flags = Some(rule.map(|rule| flags.take().flatten().unwrap_or_default().into_iter().chain([rule]).collect()));
             }
             "proxy_pass" => {
-                let proxy = self.proxy(&d.args[0]).map_err(at)?;
+                let proxy = self.pass(PassModule::Proxy, &d.args[0]).map_err(at)?;
                 let implicit = !self.upstreams.contains_key(&proxy.host);
                 if let Some(Addr::Name(name, _)) = proxy.upstream.peers.first().map(|p| &p.addr).filter(|_| implicit) {
                     crate::config::note(&d.at, format!("host \"{name}\" not resolved"));
