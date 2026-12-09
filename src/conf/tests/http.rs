@@ -201,3 +201,11 @@ fn variables_read_the_same_on_every_build_and_thread() {
     let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(run)).collect();
     for t in threads { assert_eq!(t.join().unwrap(), first); }
 }
+
+#[test]
+fn file_variables_are_flagged_per_config() {
+    let a = build_text("http { server { listen 127.0.0.1:8080; location / { return 200 $request_filename; } } }").unwrap();
+    let b = build_text("http { server { listen 127.0.0.1:8080; location / { return 200 $uri; } } }").unwrap();
+    assert!(a.servers[0].tables.names.files_used());
+    assert!(!b.servers[0].tables.names.files_used());
+}
