@@ -411,7 +411,7 @@ fn runtime_ssl_fields_keep_their_types() {
     let _: &Option<Arc<crate::tls::CertCache>> = &level.ssl_certificate_cache;
     let _: [&SslTo; 3] = [&level.proxy_ssl, &level.grpc_ssl, &level.uwsgi_ssl];
     let _: Vec<Vec<String>> = <kind::Plain as kind::Kind>::SslSessions::default();
-    let _: Option<Vec<String>> = <kind::Plain as kind::Kind>::CertCache::default();
+    let _: Option<(usize, Vec<String>)> = <kind::Plain as kind::Kind>::CertCache::default();
     let _: Vec<Vec<String>> = <kind::Plain as kind::Kind>::SslTo::default();
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
@@ -468,6 +468,20 @@ fn certificate_caches_are_built_from_their_plain_values() {
     assert_eq!(build_text("http { ssl_certificate_cache inactive=1s; }").unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter in t.conf:1");
     assert_eq!(build_text("http { proxy_ssl_certificate_cache max=x; }").unwrap_err(), "invalid parameter \"max=x\" in t.conf:1");
     assert_eq!(build_text("stream { ssl_certificate_cache bogus; }").unwrap_err(), "invalid parameter \"bogus\" in t.conf:1");
+}
+
+#[test]
+fn inheriting_levels_share_one_certificate_cache() {
+    let c = build_text("http { ssl_certificate_cache max=3; server { listen 127.0.0.1:8080; if ($arg_s) { return 204; } location /a { if ($arg_x) { return 204; } limit_except GET { deny all; } location /a/b { } } } server { listen 127.0.0.1:8081; ssl_certificate_cache max=4; location /c { } } server { listen 127.0.0.1:8082; } server { listen 127.0.0.1:8083; ssl_certificate_cache off; location /d { } } }").unwrap();
+    let cache = |l: &Level| l.ssl_certificate_cache.clone().unwrap();
+    let first_if = |l: &Level| match l.script.iter().find(|op| matches!(op, Op::If(..))) { Some(Op::If(_, _, inner, _)) => inner.clone(), _ => panic!("no if") };
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    let http = cache(&s.level);
+    let limited = &s.locations[0].level.limit_except.as_ref().unwrap().1;
+    for l in [&*first_if(&s.level), &s.locations[0].level, &s.locations[1].level, &*first_if(&s.locations[0].level), &**limited, &c.servers[2].level] { assert!(Arc::ptr_eq(&http, &cache(l))) }
+    assert!(!Arc::ptr_eq(&http, &cache(&t.level)));
+    assert!(Arc::ptr_eq(&cache(&t.level), &cache(&t.locations[0].level)));
+    assert!(c.servers[3].level.ssl_certificate_cache.is_none() && c.servers[3].locations[0].level.ssl_certificate_cache.is_none());
 }
 
 #[test]
