@@ -72,7 +72,7 @@ pub enum Verdict<'a> {
     Reject(u64, &'a str),
 }
 
-pub fn declare(block: &[Directive], min_size: u64, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<Zone>>, String> {
+pub fn declare(block: &[Directive], names: &crate::vars::Names, min_size: u64, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<Zone>>, String> {
     let mut zones = Vec::new();
     for d in block.iter().filter(|d| d.name == "limit_req_zone") {
         let (at, mut zone, mut rate) = (|e: String| format!("{e} in {}", d.at), None, None);
@@ -88,13 +88,13 @@ pub fn declare(block: &[Directive], min_size: u64, record: &mut dyn FnMut(Load))
         let (name, size) = zone.ok_or_else(|| at("\"limit_req_zone\" must have \"zone\" parameter".into()))?;
         if zones.iter().any(|z: &Arc<Zone>| z.name == name) { return Err(at(format!("duplicate zone \"{name}\""))) }
         let shm = attach(format!("limit_req {name}"), size, &d.at, record);
-        zones.push(Arc::new(Zone { name, key: Template::parse(&d.args[0]).map_err(at)?, rate: rate.unwrap_or(1000), shm }));
+        zones.push(Arc::new(Zone { name, key: Template::parse_in(names, &d.args[0]).map_err(at)?, rate: rate.unwrap_or(1000), shm }));
     }
     Ok(zones)
 }
 
-pub fn declare_conn(block: &[Directive], min_size: u64, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<ConnZone>>, String> {
-    declare_conn_with(block, min_size, "limit_conn", Template::parse, record)
+pub fn declare_conn(block: &[Directive], names: &crate::vars::Names, min_size: u64, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<ConnZone>>, String> {
+    declare_conn_with(block, min_size, "limit_conn", |k| Template::parse_in(names, k), record)
 }
 
 pub fn declare_conn_with<K>(block: &[Directive], min_size: u64, tag: &str, key: impl Fn(&str) -> Result<K, String>, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<ConnZone<K>>>, String> {
@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn zones_and_limits_are_read() {
         let block = [directive(&["$uri", "zone=limit_test_a:64k", "rate=2r/m"]), directive(&["$args", "zone=limit_test_b:64k", "rate=5r/s"])];
-        let zones = declare(&block, 32 << 10, &mut run).unwrap();
+        let zones = declare(&block, &crate::vars::Names::default(), 32 << 10, &mut run).unwrap();
         let limit = |args: &[String], limits: &[Limit]| limit(args, limits, &zones);
         let a = limit(&["zone=limit_test_a".into(), "burst=3".into()], &[]).unwrap();
         assert_eq!((a.zone.rate, a.burst, a.delay), (33, 3000, 0));
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(limit(&["zone=limit_test_a".into(), "burst=0".into()], &[]).unwrap_err(), "invalid burst value \"burst=0\"");
         assert_eq!(limit(&["zone=limit_test_a".into(), "x".into()], &[]).unwrap_err(), "invalid parameter \"x\"");
         assert_eq!(limit(&["burst=1".into()], &[]).unwrap_err(), "\"limit_req\" must have \"zone\" parameter");
-        let bad = |args: &[&str]| declare(&[directive(args)], 32 << 10, &mut run).unwrap_err();
+        let bad = |args: &[&str]| declare(&[directive(args)], &crate::vars::Names::default(), 32 << 10, &mut run).unwrap_err();
         assert_eq!(bad(&["$uri", "zone=x:1k", "rate=1r/s"]), "zone \"zone=x:1k\" is too small in t.conf:1");
         assert_eq!(bad(&["$uri", "zone=x:y", "rate=1r/s"]), "invalid zone size \"zone=x:y\" in t.conf:1");
         assert_eq!(bad(&["$uri", "zone=x:1m", "rate=0r/s"]), "invalid rate \"rate=0r/s\" in t.conf:1");
@@ -218,12 +218,12 @@ mod tests {
 
     #[test]
     fn connections_are_counted_while_held() {
-        let zones = declare_conn(&[Directive { name: "limit_conn_zone".into(), args: vec!["$remote_addr".into(), "zone=conn_test:64k".into()], block: None, at: "t.conf:1".into() }], 32 << 10, &mut run).unwrap();
+        let zones = declare_conn(&[Directive { name: "limit_conn_zone".into(), args: vec!["$remote_addr".into(), "zone=conn_test:64k".into()], block: None, at: "t.conf:1".into() }], &crate::vars::Names::default(), 32 << 10, &mut run).unwrap();
         let limit = conn_limit(&["conn_test".into(), "2".into()], &[], &zones).unwrap();
         assert_eq!(conn_limit(&["conn_test".into(), "1".into()], std::slice::from_ref(&limit), &zones).unwrap_err(), "\"limit_conn\" directive is duplicate");
         assert_eq!(conn_limit(&["conn_test".into(), "0".into()], &[], &zones).unwrap_err(), "invalid number of connections \"0\"");
         assert_eq!(conn_limit(&["none".into(), "1".into()], &[], &zones).unwrap_err(), "zero size shared memory zone \"none\"");
-        let bad = |arg: &str| declare_conn(&[Directive { name: "limit_conn_zone".into(), args: vec!["$uri".into(), arg.into()], block: None, at: "t.conf:2".into() }], 32 << 10, &mut run).unwrap_err();
+        let bad = |arg: &str| declare_conn(&[Directive { name: "limit_conn_zone".into(), args: vec!["$uri".into(), arg.into()], block: None, at: "t.conf:2".into() }], &crate::vars::Names::default(), 32 << 10, &mut run).unwrap_err();
         assert_eq!(bad("x=1"), "invalid parameter \"x=1\" in t.conf:2");
         assert_eq!(bad("zone=a:1k"), "zone \"zone=a:1k\" is too small in t.conf:2");
         let r = crate::vars::tests::request();

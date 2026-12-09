@@ -34,15 +34,10 @@ pub struct Geo {
 
 static GEOS: Mutex<Vec<(String, Arc<Geo>)>> = Mutex::new(Vec::new());
 
-thread_local! {
-    static READING: std::cell::RefCell<Vec<(String, Arc<Geo>)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 pub type Declared = Vec<(String, Arc<Geo>)>;
 
 pub fn find(name: &str) -> Option<Arc<Geo>> {
-    let read = READING.with_borrow(|r| r.iter().find(|g| g.0 == name).map(|g| g.1.clone()));
-    read.or_else(|| GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone()))
+    GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone())
 }
 
 pub fn find_in(declared: &Declared, name: &str) -> Option<Arc<Geo>> {
@@ -79,8 +74,12 @@ fn v4(s: &str) -> Option<u128> {
 }
 
 pub fn parse(args: &[String], block: &[Directive], at: &str, stream: bool) -> Result<(String, Geo), String> {
+    parse_in(&crate::vars::Names::default(), args, block, at, stream)
+}
+
+pub fn parse_in(names: &crate::vars::Names, args: &[String], block: &[Directive], at: &str, stream: bool) -> Result<(String, Geo), String> {
     let name = args.last().and_then(|a| a.strip_prefix('$')).ok_or_else(|| format!("invalid variable name \"{}\" in {at}", args.last().map_or("", |a| a.as_str())))?;
-    let source = args.get(..args.len() - 1).and_then(|a| a.first()).map(|a| Template::parse(a)).transpose().map_err(|e| format!("{e} in {at}"))?;
+    let source = args.get(..args.len() - 1).and_then(|a| a.first()).map(|a| Template::parse_in(names, a)).transpose().map_err(|e| format!("{e} in {at}"))?;
     let ranges = block.iter().any(|d| d.name == "ranges" && d.args.is_empty());
     let mut geo = Geo { source, proxies: Vec::new(), recursive: false, volatile: false, default: None, kind: if ranges { Kind::Ranges(Vec::new()) } else { Kind::Nets(Vec::new()) } };
     for d in block {
@@ -114,11 +113,9 @@ pub fn addr(text: &str) -> u128 {
 pub fn declare(declared: &mut Declared, name: String, geo: Geo) {
     declared.retain(|g| g.0 != name);
     declared.push((name, Arc::new(geo)));
-    READING.with_borrow_mut(|r| r.clone_from(declared));
 }
 
 pub fn install(declared: Declared) {
-    READING.with_borrow_mut(Vec::clear);
     let mut geos = GEOS.lock().unwrap();
     for (name, geo) in declared {
         geos.retain(|g| g.0 != name);

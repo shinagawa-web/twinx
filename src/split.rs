@@ -27,13 +27,8 @@ pub type Names = Vec<(String, Arc<OnceLock<Split>>)>;
 
 static SPLITS: Mutex<Names> = Mutex::new(Vec::new());
 
-thread_local! {
-    static READ: std::cell::RefCell<Names> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 pub fn find(name: &str) -> Option<Slot> {
-    let read = READ.with_borrow(|read| read.iter().rfind(|s| s.0 == name).map(|s| s.1.clone()));
-    read.or_else(|| SPLITS.lock().unwrap().iter().rfind(|s| s.0 == name).map(|s| s.1.clone())).map(Slot)
+    SPLITS.lock().unwrap().iter().rfind(|s| s.0 == name).map(|s| Slot(s.1.clone()))
 }
 
 pub fn find_in(names: &Names, name: &str) -> Option<Slot> {
@@ -41,7 +36,6 @@ pub fn find_in(names: &Names, name: &str) -> Option<Slot> {
 }
 
 pub fn install(names: Names) {
-    READ.with_borrow_mut(Vec::clear);
     SPLITS.lock().unwrap().extend(names);
 }
 
@@ -53,7 +47,6 @@ pub fn declare<'a>(names: &mut crate::vars::Names, block: &'a [Directive]) -> Re
         let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
         let slot = Arc::new(OnceLock::new());
         names.splits.push((name.to_string(), slot.clone()));
-        READ.with_borrow_mut(|read| read.push((name.to_string(), slot.clone())));
         declared.push((d, slot));
     }
     Ok(declared)
