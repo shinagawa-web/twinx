@@ -83,7 +83,7 @@ fn set_names_same_on_reload_and_in_parallel() {
     assert_eq!(built(), first);
     let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(built)).collect();
     for t in threads { assert_eq!(t.join().unwrap(), first); }
-    assert!(crate::vars::set_used());
+    assert!(build_text("http { server {\nlocation /x { set $set_twice $uri; }\n} }").unwrap().servers[0].tables.set.iter().any(|n| n == "set_twice"));
     let mut set = Vec::new();
     ["set_once", "set_once"].into_iter().for_each(|n| crate::vars::add_set(&mut set, &[], &[], n));
     assert_eq!(set, ["set_once"]);

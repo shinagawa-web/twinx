@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::config::Directive;
 use crate::vars::{Request, Sent, Template};
@@ -32,22 +32,12 @@ impl PartialEq for Slot {
 
 pub type Declared = Vec<(String, Arc<OnceLock<Map>>)>;
 
-static MAPS: Mutex<Declared> = Mutex::new(Vec::new());
-
 thread_local! {
     static EVALUATING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn find(name: &str) -> Option<Slot> {
-    MAPS.lock().unwrap().iter().rfind(|m| m.0 == name).map(|m| Slot(m.1.clone()))
-}
-
 pub fn find_in(declared: &Declared, name: &str) -> Option<Slot> {
-    declared.iter().rfind(|m| m.0 == name).map(|m| Slot(m.1.clone())).or_else(|| find(name))
-}
-
-pub fn install(declared: Declared) {
-    MAPS.lock().unwrap().extend(declared);
+    declared.iter().rfind(|m| m.0 == name).map(|m| Slot(m.1.clone()))
 }
 
 pub fn declare(names: &mut crate::vars::Names, block: &[Directive]) -> Result<(), String> {

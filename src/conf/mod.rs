@@ -744,6 +744,7 @@ pub struct ServerOf<K: kind::Kind> {
     pub binds: Vec<SocketAddr>,
     pub named: bool,
     pub at: String,
+    pub tables: Arc<crate::vars::Tables>,
 }
 
 const TLS_FILES: &[&str] = &["ssl_certificate", "ssl_certificate_key", "ssl_password_file", "ssl_trusted_certificate", "ssl_client_certificate", "ssl_crl", "ssl_stapling_file", "ssl_dhparam", "ssl_session_ticket_key", "proxy_ssl_certificate", "proxy_ssl_certificate_key", "proxy_ssl_password_file", "proxy_ssl_trusted_certificate", "proxy_ssl_crl", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_password_file", "grpc_ssl_trusted_certificate", "grpc_ssl_crl", "uwsgi_ssl_certificate", "uwsgi_ssl_certificate_key", "uwsgi_ssl_password_file", "uwsgi_ssl_trusted_certificate", "uwsgi_ssl_crl"];
@@ -955,22 +956,15 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: 
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
-    let (filled, names) = crate::vars::staged(std::mem::take(&mut b.names), || {
-        let filled = b.replay(read);
-        ssl::install(&mut config.servers);
-        ssl::install_mail(&mut config.mail);
-        ssl::install_stream(&mut config.stream);
-        filled
-    });
+    let filled = b.replay(read);
+    ssl::install(&mut config.servers);
+    ssl::install_mail(&mut config.mail);
+    ssl::install_stream(&mut config.stream);
     match filled {
         Ok(()) => {
-            crate::geo::install(names.geos);
-            crate::map::install(names.maps);
-            crate::split::install(names.splits);
-            crate::vars::install_captures(names.captures);
-            crate::vars::install_user(names.user);
-            crate::vars::install_set(std::mem::take(&mut b.set));
             crate::geoip::install(std::mem::take(&mut b.geoip));
+            let tables = Arc::new(crate::vars::Tables { names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set) });
+            for server in &mut config.servers { server.tables = tables.clone() }
             Ok(config)
         }
         Err(e) => {

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::config::Directive;
 use crate::vars::{Request, Sent, Template};
@@ -25,18 +25,8 @@ impl PartialEq for Slot {
 
 pub type Names = Vec<(String, Arc<OnceLock<Split>>)>;
 
-static SPLITS: Mutex<Names> = Mutex::new(Vec::new());
-
-pub fn find(name: &str) -> Option<Slot> {
-    SPLITS.lock().unwrap().iter().rfind(|s| s.0 == name).map(|s| Slot(s.1.clone()))
-}
-
 pub fn find_in(names: &Names, name: &str) -> Option<Slot> {
-    names.iter().rfind(|s| s.0 == name).map(|s| Slot(s.1.clone())).or_else(|| find(name))
-}
-
-pub fn install(names: Names) {
-    SPLITS.lock().unwrap().extend(names);
+    names.iter().rfind(|s| s.0 == name).map(|s| Slot(s.1.clone()))
 }
 
 pub type Declared<'a> = Vec<(&'a Directive, Arc<OnceLock<Split>>)>;

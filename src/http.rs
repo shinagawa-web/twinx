@@ -1502,7 +1502,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     r.shared.rewritten.store(false, std::sync::atomic::Ordering::Relaxed);
     r.shared.referers.lock().unwrap().clone_from(&level.referers);
     r.shared.browser.lock().unwrap().clone_from(&level.browser);
-    uninitialized_warn(r, level);
+    uninitialized_warn(r, server, level);
     r.shared.secure_link.lock().unwrap().clone_from(&level.secure_link);
     *r.shared.userid.lock().unwrap() = Some(level.userid.clone());
     if crate::vars::files_used() {
@@ -1518,7 +1518,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     let mut s = Script::new(level, false);
     let stop = script(&mut to, &level.script, &mut s);
     let (level, moved) = (s.level, s.moved);
-    uninitialized_warn(r, level);
+    uninitialized_warn(r, server, level);
     if s.proxied && level.proxy.is_none() { log_at(level, r, "alert", "no upstream configuration", ""); return (Box::new(special(500)), level, None); }
     if let Some(resp) = ended(&to, level, prefix, stop, client.as_deref_mut()).await { return (resp, level, owned(to)); }
     if s.changed { let to = to.into_owned(); return (Box::new(Response { internal: Some(Box::new((to.target, Some(to.uri)))), rewritten: true, ..Response::default() }), level, None); }
@@ -1793,7 +1793,7 @@ async fn ssi_body(server: &Server, level: &Level, r: &Request, body: Vec<u8>, va
             crate::ssi::Piece::Invalid if !state.output => Ok(()),
             crate::ssi::Piece::Invalid => Err(()),
             crate::ssi::Piece::Command(name, params) if ["if", "elif", "else", "endif"].contains(&name.as_str()) => state.apply(&name, &params, |e| {
-                let (matched, captures) = crate::ssi::test(e, |n| ssi_variable(r, vars, n, &timefmt))?;
+                let (matched, captures) = crate::ssi::test(e, |n| ssi_variable(server, r, vars, n, &timefmt))?;
                 if matched { vars.borrow_mut().extend(captures) }
                 Ok(matched)
             }),
@@ -1867,10 +1867,10 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Resul
     Ok(last)
 }
 
-fn ssi_variable(r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str, timefmt: &str) -> Option<Vec<u8>> {
+fn ssi_variable(server: &Server, r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str, timefmt: &str) -> Option<Vec<u8>> {
     vars.borrow().get(name).cloned().or_else(|| match name {
         "date_gmt" | "date_local" => crate::ssi::date(name == "date_gmt", timefmt),
-        _ => crate::vars::Var::named(name)?.value(r, &Sent::default(), &crate::vars::Now::default()),
+        _ => crate::vars::Var::named_in(&server.tables.names, name)?.value(r, &Sent::default(), &crate::vars::Now::default()),
     })
 }
 
@@ -1880,16 +1880,16 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
     let param = |k: &str| params.iter().find(|p| p.0 == k).map(|p| p.1.as_str());
     match name {
         "echo" => {
-            let value = ssi_variable(r, vars, param("var").ok_or(())?, timefmt).or_else(|| param("default").map(|d| d.as_bytes().to_vec())).unwrap_or_else(|| b"(none)".to_vec());
+            let value = ssi_variable(server, r, vars, param("var").ok_or(())?, timefmt).or_else(|| param("default").map(|d| d.as_bytes().to_vec())).unwrap_or_else(|| b"(none)".to_vec());
             out.extend(crate::ssi::encode(&value, param("encoding").unwrap_or("entity")).ok_or(())?);
         }
         "set" => {
-            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(r, vars, n, timefmt))?;
+            let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(server, r, vars, n, timefmt))?;
             vars.borrow_mut().insert(param("var").ok_or(())?.to_string(), value);
         }
         _ => {
             let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
-            let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(r, vars, n, timefmt))?).into_owned();
+            let mut target = String::from_utf8_lossy(&crate::ssi::evaluate(given, |n| ssi_variable(server, r, vars, n, timefmt))?).into_owned();
             if !target.starts_with('/') { target.insert_str(0, &r.uri[..r.uri.rfind('/').map_or(0, |i| i + 1)]) }
             let wait = match param("wait") { None => false, Some(w) if w.eq_ignore_ascii_case("no") => false, Some(w) if w.eq_ignore_ascii_case("yes") => true, Some(_) => return Err(()) };
             let (uri, args) = unsafe_uri(&target).ok_or(())?;
@@ -3543,7 +3543,7 @@ async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found
     if server.level.script.is_empty() { return Ok(found); }
     to.shared.referers.lock().unwrap().clone_from(&server.level.referers);
     to.shared.browser.lock().unwrap().clone_from(&server.level.browser);
-    uninitialized_warn(&**to, &server.level);
+    uninitialized_warn(&**to, server, &server.level);
     to.shared.secure_link.lock().unwrap().clone_from(&server.level.secure_link);
     *to.shared.userid.lock().unwrap() = Some(server.level.userid.clone());
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
@@ -3797,7 +3797,7 @@ fn mp4(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     if r.uri.ends_with('/') { return None }
     let path = file_path(level, r, prefix);
     let (file, meta) = match media_file(level, r, &path)? { Ok(opened) => opened, Err(resp) => return Some(resp) };
-    let arg = |name: &str| Template::parse(&format!("$arg_{name}")).map(|t| t.render(r, &Sent::default())).ok().and_then(|v| crate::mp4::atofp(&v, 3));
+    let arg = |name: &str| Template::requested(r, &format!("$arg_{name}")).map(|t| t.render(r, &Sent::default())).ok().and_then(|v| crate::mp4::atofp(&v, 3));
     let mut start = if args(r).is_empty() { None } else { arg("start") };
     let mut length = 0;
     if let Some(end) = arg("end").filter(|e| *e > 0 && !args(r).is_empty()) {
@@ -3861,7 +3861,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     let path = file_path(level, r, prefix);
     let (file, meta) = match media_file(level, r, &path)? { Ok(opened) => opened, Err(resp) => return Some(resp) };
     let size = meta.len();
-    let start = if args(r).is_empty() { None } else { Template::parse("$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
+    let start = if args(r).is_empty() { None } else { Template::requested(r, "$arg_start").ok().map(|t| t.render(r, &Sent::default())) };
     let start = start.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..size).contains(s));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let (mut body, mut file, mut len) = (Vec::new(), Some(Box::new(FileBody { file, path: path.clone(), start: 0, len: size, coder: None, directio: 0 })), size);
@@ -3917,7 +3917,7 @@ fn index(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
 
 fn autoindex(level: &Level, r: &Request, dir: &std::path::Path) -> Response {
     use crate::autoindex::Format;
-    let callback = Template::parse("$arg_callback").map(|t| t.render(r, &Sent::default())).unwrap_or_default();
+    let callback = Template::requested(r, "$arg_callback").map(|t| t.render(r, &Sent::default())).unwrap_or_default();
     let callback = if level.autoindex_format == Format::Jsonp { callback } else { String::new() };
     if !crate::autoindex::valid_callback(&callback) { log_at(level, r, "info", &format!("client sent invalid callback name: \"{callback}\""), ""); return special(400); }
     let ctype = match level.autoindex_format { Format::Html => "text/html", Format::Xml => "text/xml; charset=utf-8", Format::Jsonp if !callback.is_empty() => "application/javascript", _ => "application/json" };
@@ -3974,8 +3974,9 @@ fn error_log(level: &Level, r: &Request, msg: &str) {
     log_at(level, r, "error", msg, "")
 }
 
-fn uninitialized_warn(r: &Request, level: &Level) {
-    if crate::vars::set_used() { *r.shared.uninitialized.lock().unwrap() = level.uninitialized_variable_warn.then(|| level.error_log.clone()); }
+fn uninitialized_warn(r: &Request, server: &Server, level: &Level) {
+    *r.shared.tables.lock().unwrap() = Some(server.tables.clone());
+    if !server.tables.set.is_empty() { *r.shared.uninitialized.lock().unwrap() = level.uninitialized_variable_warn.then(|| level.error_log.clone()); }
 }
 
 fn log_at(level: &Level, r: &Request, severity: &str, msg: &str, upstream: &str) {
