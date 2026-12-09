@@ -595,10 +595,17 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         });
         if last { break }
     }
+    let sent = conn.stats().frame_tx.stream;
     let _ = control.write_all(&goaway(next)).await;
     while active.count.get() > 0 { active.done.notified().await; }
     let grace = conn.rtt() * 3 + std::time::Duration::from_millis(100);
-    let _ = tokio::time::timeout(grace, conn.closed()).await;
+    if crate::http::shutting() {
+        let _ = tokio::time::timeout(grace, async {
+            while conn.stats().frame_tx.stream == sent { tokio::time::sleep(std::time::Duration::from_millis(1)).await; }
+        }).await;
+    } else {
+        let _ = tokio::time::timeout(grace, conn.closed()).await;
+    }
     conn.close(NO_ERROR.into(), b"");
 }
 
