@@ -8,7 +8,7 @@ impl Builder<'_> {
         for d in block {
             match d.name.as_str() {
                 "listen" => {
-                    let addrs = listen_ports(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
+                    let addrs = listen_ports(self.host, &d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
                     if let Some(name) = listen_name(&d.args[0]).filter(|_| crate::config::analyzing()) {
                         crate::config::note(&d.at, format!("host \"{name}\" not resolved"));
                     }
@@ -94,16 +94,16 @@ impl Builder<'_> {
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
             if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
             if let Some(file) = l.ssl_dhparam.as_ref().filter(|_| !crate::config::analyzing()) {
-                crate::tls::dhparam(file)?;
+                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
-            match crate::tls::server_ciphers(list, l.ssl_protocols) {
-                Err(e) if e.ends_with("is not implemented by twinx") && crate::config::analyzing() => crate::config::note(at, e),
-                Err(e) if e.ends_with("is not implemented by twinx") => return Err(format!("{e} in {at}")),
-                _ => {}
+            if !crate::config::analyzing() {
+                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Ciphers { list: list.clone(), protocols: l.ssl_protocols, at: at.clone() })));
+            } else if let Err(e) = crate::tls::server_ciphers(list, l.ssl_protocols) {
+                if e.ends_with("is not implemented by twinx") { crate::config::note(at, e) }
             }
         }
         let sessions = &l.ssl_sessions;
@@ -118,10 +118,11 @@ impl Builder<'_> {
             r => r?,
         };
         let pairs = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).chain(extra[0].iter().zip(&extra[1]));
-        let files: Vec<(&Path, &Path)> = pairs.map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
+        let files: Vec<(PathBuf, PathBuf)> = pairs.map(|(cert, key)| (cert.clone(), key.clone())).collect();
         let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
         if !crate::config::analyzing() {
-            s.tls = (!files.is_empty()).then(|| crate::tls::server((&files, l.ssl_password_file.as_deref()), named.then(|| (l.ssl_certificate_cache.clone(), self.prefix)), &trust, options)).transpose()?;
+            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: named.then(|| (l.ssl_certificate_cache.clone(), self.prefix.to_path_buf())), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
+            self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Server(Box::new(load)))));
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;

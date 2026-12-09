@@ -8,13 +8,40 @@ pub struct Split {
     parts: Vec<(u32, String)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Slot(usize);
+#[derive(Clone)]
+pub struct Slot(Arc<OnceLock<Split>>);
 
-static SPLITS: Mutex<Vec<(String, Arc<OnceLock<Split>>)>> = Mutex::new(Vec::new());
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Slot")
+    }
+}
+
+impl PartialEq for Slot {
+    fn eq(&self, other: &Slot) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+pub type Names = Vec<(String, Arc<OnceLock<Split>>)>;
+
+static SPLITS: Mutex<Names> = Mutex::new(Vec::new());
+
+thread_local! {
+    static READ: std::cell::RefCell<Names> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 pub fn find(name: &str) -> Option<Slot> {
-    SPLITS.lock().unwrap().iter().rposition(|s| s.0 == name).map(Slot)
+    let read = READ.with_borrow(|read| read.iter().rfind(|s| s.0 == name).map(|s| s.1.clone()));
+    read.or_else(|| SPLITS.lock().unwrap().iter().rfind(|s| s.0 == name).map(|s| s.1.clone())).map(Slot)
+}
+
+pub fn take() -> Names {
+    READ.take()
+}
+
+pub fn install(names: Names) {
+    SPLITS.lock().unwrap().extend(names);
 }
 
 pub type Declared<'a> = Vec<(&'a Directive, Arc<OnceLock<Split>>)>;
@@ -24,7 +51,7 @@ pub fn declare(block: &[Directive]) -> Result<Declared<'_>, String> {
     for d in block.iter().filter(|d| d.name == "split_clients") {
         let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
         let slot = Arc::new(OnceLock::new());
-        SPLITS.lock().unwrap().push((name.to_string(), slot.clone()));
+        READ.with_borrow_mut(|read| read.push((name.to_string(), slot.clone())));
         declared.push((d, slot));
     }
     Ok(declared)
@@ -80,8 +107,7 @@ pub fn murmur2(data: &[u8]) -> u32 {
 
 impl Slot {
     pub fn value(&self, r: &Request, s: &Sent) -> Option<String> {
-        let split = SPLITS.lock().unwrap()[self.0].1.clone();
-        split.get().map(|split| split.cached(r, s))
+        self.0.get().map(|split| split.cached(r, s))
     }
 }
 

@@ -17,7 +17,7 @@ impl Builder<'_> {
             }
             let (mut peers, mut resolving) = (Vec::new(), Vec::new());
             for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
-                let (found, p) = http_peer(&s.args).map_err(|e| format!("{e} in {}", s.at))?;
+                let (found, p) = http_peer(self.host, &s.args).map_err(|e| format!("{e} in {}", s.at))?;
                 if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
                 match found {
                     Some((host, port, service)) => resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
@@ -103,7 +103,7 @@ impl Builder<'_> {
                 declare(d.block.as_deref().unwrap_or_default());
             }
         }
-        crate::geoip::configure(block)?;
+        crate::geoip::configure(&mut self.geoip, block)?;
         for d in block.iter().filter(|d| d.name == "geo") {
             let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
             crate::geo::declare(&mut self.geos, name, geo);

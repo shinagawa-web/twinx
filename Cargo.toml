@@ -4,6 +4,10 @@ version = "0.9.0"
 edition = "2024"
 publish = false
 
+[workspace]
+members = ["crates/engine"]
+default-members = [".", "crates/engine"]
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 crc32fast = "1.5"
@@ -23,6 +27,7 @@ x509-parser = { version = "0.18.1", features = ["verify"] }
 pwhash = "1"
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
 quinn-proto = { version = "0.11", default-features = false }
+twinx-engine = { path = "crates/engine" }
 
 [lints.clippy]
 disallowed_methods = "deny"
@@ -49,8 +54,14 @@ incremental = true
 [profile.ci.package.twinx]
 opt-level = 1
 
+[profile.ci.package.twinx-engine]
+opt-level = 1
+
 [profile.unit]
 inherits = "ci"
 
 [profile.unit.package.twinx]
+opt-level = 0
+
+[profile.unit.package.twinx-engine]
 opt-level = 0

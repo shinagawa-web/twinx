@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -85,6 +85,9 @@ mod media;
 mod mail;
 mod http_block;
 mod server;
+mod journal;
+mod shm;
+mod zone;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
@@ -534,12 +537,32 @@ thread_local! {
     static REFUSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub mod kind {
+    pub trait Kind {}
+
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Plain;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Runtime;
+
+    impl Kind for Plain {}
+    impl Kind for Runtime {}
+}
+
+pub type Level = LevelOf<kind::Runtime>;
+pub type Location = LocationOf<kind::Runtime>;
+pub type Server = ServerOf<kind::Runtime>;
+pub type Config = ConfigOf<kind::Runtime>;
+
 macro_rules! level {
     ([$next:ident $($rest:ident)*] $($fields:tt)*) => { $next! { [$($rest)*] $($fields)* } };
     ([] $( $(#[$attr:meta])* $vis:vis $name:ident : $ty:ty $(= $default:expr)? , )*) => {
         #[derive(Debug, Clone, Default)]
-        pub struct Level {
+        pub struct LevelOf<K: kind::Kind> {
             $( $(#[$attr])* $vis $name: $ty, )*
+            pub of: std::marker::PhantomData<K>,
         }
 
         impl Level {
@@ -602,10 +625,10 @@ pub enum Match {
 }
 
 #[derive(Debug)]
-pub struct Location {
+pub struct LocationOf<K: kind::Kind> {
     pub kind: Match,
     pub path: String,
-    pub level: Level,
+    pub level: LevelOf<K>,
     pub auto_redirect: bool,
     pub children: Vec<usize>,
     pub at: String,
@@ -621,12 +644,12 @@ pub enum ServerName {
 }
 
 #[derive(Debug)]
-pub struct Server {
+pub struct ServerOf<K: kind::Kind> {
     pub listen: Vec<SocketAddr>,
     pub names: Vec<ServerName>,
     pub name: Arc<str>,
-    pub level: Level,
-    pub locations: Vec<Location>,
+    pub level: LevelOf<K>,
+    pub locations: Vec<LocationOf<K>>,
     pub children: Vec<usize>,
     pub ssl: Vec<SocketAddr>,
     pub tls: Option<crate::tls::ServerTls>,
@@ -669,7 +692,7 @@ const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "acc
 pub const LISTEN_BACKLOG: i32 = 511;
 
 #[derive(Debug)]
-pub struct Config {
+pub struct ConfigOf<K: kind::Kind> {
     pub daemon: bool,
     pub pid: PathBuf,
     pub lock_file: PathBuf,
@@ -697,7 +720,7 @@ pub struct Config {
     pub quic_bpf: bool,
     pub transparent: bool,
     pub temp_paths: Vec<PathBuf>,
-    pub servers: Vec<Server>,
+    pub servers: Vec<ServerOf<K>>,
     pub mail: Vec<Arc<crate::mail::Server>>,
     pub stream: Vec<Arc<crate::stream_proxy::Server>>,
     pub upstreams: Vec<Arc<Upstream>>,
@@ -753,6 +776,8 @@ struct Builder<'a> {
     stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
     resolvers: HashMap<usize, Arc<Resolver>>,
     geos: crate::geo::Declared,
+    journal: Vec<journal::Event>,
+    geoip: crate::geoip::Configured,
 }
 
 #[derive(Clone)]
@@ -841,10 +866,18 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), geos: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), geos: Vec::new(), geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
-    let filled = fill(main, prefix, &mut b, &mut config);
+    ssl::clear_built();
+    let filled = match fill(main, prefix, &mut b, &mut config) {
+        Ok(()) => b.replay(),
+        Err(e) => b.replay().and(Err(e)),
+    };
+    ssl::install(&mut config.servers);
     crate::geo::install(std::mem::take(&mut b.geos));
+    crate::geoip::install(std::mem::take(&mut b.geoip));
+    crate::map::install(crate::map::take());
+    crate::split::install(crate::split::take());
     match filled {
         Ok(()) => Ok(config),
         Err(e) => {
@@ -1338,7 +1371,7 @@ impl Builder<'_> {
             if let Some(up) = implicit.get(&key) { return Ok(up.clone()); }
             let peers = match unresolved(name) {
                 Some(name) => vec![Peer::new(Addr::Name(name.into(), port))],
-                None => addresses(name, port).into_iter().map(Peer::new).collect(),
+                None => addresses(self.host, name, port).into_iter().map(Peer::new).collect(),
             };
             let mut up = Upstream::new(peers);
             up.name = name.to_string();
@@ -1386,23 +1419,18 @@ pub fn host_port(host: &str, default: u16) -> Option<(&str, u16)> {
     Some((name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name), port))
 }
 
-pub fn addresses(name: &str, port: u16) -> Vec<SocketAddr> {
+pub fn addresses(host: &dyn Host, name: &str, port: u16) -> Vec<SocketAddr> {
     if let Ok(ip) = name.parse::<IpAddr>() { return vec![SocketAddr::new(ip, port)]; }
-    let Ok(c) = std::ffi::CString::new(name) else { return Vec::new() };
-    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    (hints.ai_family, hints.ai_socktype, hints.ai_flags) = (libc::AF_UNSPEC, libc::SOCK_STREAM, libc::AI_ADDRCONFIG);
-    let (mut list, mut ips) = (std::ptr::null_mut(), Vec::<IpAddr>::new());
-    if unsafe { libc::getaddrinfo(c.as_ptr(), std::ptr::null(), &hints, &mut list) } != 0 { return Vec::new(); }
-    let mut at = list;
-    while let Some(ai) = unsafe { at.as_ref() } {
-        let v4 = || IpAddr::from(unsafe { *(ai.ai_addr as *const libc::sockaddr_in) }.sin_addr.s_addr.to_ne_bytes());
-        let v6 = || IpAddr::from(unsafe { *(ai.ai_addr as *const libc::sockaddr_in6) }.sin6_addr.s6_addr);
-        ips.extend(if ai.ai_family == libc::AF_INET { Some(v4()) } else { (ai.ai_family == libc::AF_INET6).then(v6) });
-        at = ai.ai_next;
-    }
-    unsafe { libc::freeaddrinfo(list) };
+    let mut ips = host.addrinfo(name);
     ips.sort_by_key(|ip| ip.is_ipv6());
     ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+}
+
+pub(super) fn socket_addrs(host: &dyn Host, s: &str) -> std::io::Result<Vec<SocketAddr>> {
+    if let Ok(addr) = s.parse::<SocketAddr>() { return Ok(vec![addr]) }
+    let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
+    let (name, port) = s.rsplit_once(':').ok_or_else(|| invalid("invalid socket address"))?;
+    host.resolve(name, port.parse().map_err(|_| invalid("invalid port value"))?)
 }
 
 fn proxy_bind(args: &[String]) -> Result<Option<(Template, bool)>, String> {

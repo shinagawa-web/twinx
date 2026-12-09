@@ -15,17 +15,41 @@ pub struct Map<T = Template> {
     regexes: Vec<(regex::Regex, T)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Slot(usize);
+#[derive(Clone)]
+pub struct Slot(Arc<OnceLock<Map>>);
 
-static MAPS: Mutex<Vec<(String, Arc<OnceLock<Map>>)>> = Mutex::new(Vec::new());
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Slot")
+    }
+}
+
+impl PartialEq for Slot {
+    fn eq(&self, other: &Slot) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+pub type Declared = Vec<(String, Arc<OnceLock<Map>>)>;
+
+static MAPS: Mutex<Declared> = Mutex::new(Vec::new());
 
 thread_local! {
     static EVALUATING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static READ: RefCell<Declared> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn find(name: &str) -> Option<Slot> {
-    MAPS.lock().unwrap().iter().rposition(|m| m.0 == name).map(Slot)
+    let read = READ.with_borrow(|read| read.iter().rfind(|m| m.0 == name).map(|m| m.1.clone()));
+    read.or_else(|| MAPS.lock().unwrap().iter().rfind(|m| m.0 == name).map(|m| m.1.clone())).map(Slot)
+}
+
+pub fn take() -> Declared {
+    READ.take()
+}
+
+pub fn install(declared: Declared) {
+    MAPS.lock().unwrap().extend(declared);
 }
 
 pub fn declare(block: &[Directive]) -> Result<(), String> {
@@ -34,7 +58,7 @@ pub fn declare(block: &[Directive]) -> Result<(), String> {
     for d in &maps {
         let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
         let slot = Arc::new(OnceLock::new());
-        MAPS.lock().unwrap().push((name.to_string(), slot.clone()));
+        READ.with_borrow_mut(|read| read.push((name.to_string(), slot.clone())));
         slots.push(slot);
     }
     for (d, slot) in maps.into_iter().zip(slots) {
@@ -76,8 +100,7 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
 
 impl Slot {
     pub fn value(&self, r: &Request, s: &Sent) -> Option<String> {
-        let map = MAPS.lock().unwrap()[self.0].1.clone();
-        map.get().map(|m| m.cached(r, s))
+        self.0.get().map(|m| m.cached(r, s))
     }
 }
 

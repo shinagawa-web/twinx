@@ -159,14 +159,22 @@ fn open(d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
     Ok(db)
 }
 
-pub fn configure(block: &[Directive]) -> Result<(), String> {
-    *CONF.lock().unwrap() = Some(Arc::new(parse(block)?));
+#[derive(Default)]
+pub struct Configured { http: Option<Arc<Conf>>, stream: Option<Arc<Conf>> }
+
+pub fn configure(configured: &mut Configured, block: &[Directive]) -> Result<(), String> {
+    configured.http = Some(Arc::new(parse(block)?));
     Ok(())
 }
 
-pub fn configure_stream(block: &[Directive]) -> Result<(), String> {
-    *STREAM_CONF.lock().unwrap() = Some(Arc::new(parse(block)?));
+pub fn configure_stream(configured: &mut Configured, block: &[Directive]) -> Result<(), String> {
+    configured.stream = Some(Arc::new(parse(block)?));
     Ok(())
+}
+
+pub fn install(configured: Configured) {
+    if let Some(conf) = configured.http { *CONF.lock().unwrap() = Some(conf) }
+    if let Some(conf) = configured.stream { *STREAM_CONF.lock().unwrap() = Some(conf) }
 }
 
 fn parse(block: &[Directive]) -> Result<Conf, String> {
@@ -282,6 +290,21 @@ mod tests {
         assert_eq!(get("geoip_city", 0), None);
         assert_eq!(get("geoip_country_code", at([10, 0, 0, 1])), None);
         assert_eq!(get("geoip_org", at([10, 0, 0, 1])), None);
+    }
+
+    #[test]
+    fn configuration_is_collected_and_kept_on_failure() {
+        let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string() };
+        let mut configured = Configured::default();
+        configure(&mut configured, &[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
+        configure_stream(&mut configured, &[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
+        assert!(configure(&mut configured, &[at("geoip_proxy", &["bad"])]).is_err());
+        assert!(configure_stream(&mut configured, &[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
+        let http = configured.http.as_ref().unwrap();
+        assert_eq!((http.proxies.len(), http.recursive), (1, true));
+        let stream = configured.stream.as_ref().unwrap();
+        assert_eq!((stream.proxies.len(), stream.recursive), (1, false));
+        assert!(Configured::default().http.is_none() && Configured::default().stream.is_none());
     }
 
     #[test]
