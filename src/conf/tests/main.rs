@@ -321,6 +321,7 @@ fn load_module_is_checked_as_nginx_does_and_loads_nothing() {
     };
     let refused = [
         ("load_module load_module/missing.so;\nevents { }".to_string(), failed("load_module/missing.so", "cannot open shared object file: No such file or directory")),
+        ("load_module load_module/missing.so;\nevents { }\nhttp { quic_retry maybe; }".to_string(), failed("load_module/missing.so", "cannot open shared object file: No such file or directory")),
         ("load_module load_module/modules;\nevents { }".to_string(), failed("load_module/modules", "cannot read file data: Is a directory")),
         ("load_module load_module/short.so;\nevents { }".to_string(), failed("load_module/short.so", "file too short")),
         ("load_module load_module/text.so;\nevents { }".to_string(), failed("load_module/text.so", "invalid ELF header")),

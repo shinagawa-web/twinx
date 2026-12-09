@@ -139,7 +139,7 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u64(level.http3_max_concurrent_streams).unwrap_or(quinn::VarInt::MAX));
     server.transport_config(Arc::new(transport));
     let random = *HOST_KEY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (reset, token) = host_keys(level.quic_host_key.as_deref().unwrap_or(&random));
+    let (reset, token) = host_keys(level.quic_host_key.as_deref().and_then(std::sync::OnceLock::get).map_or(&random[..], |k| &k[..]));
     server.retry_token_lifetime(RETRY_TOKEN_LIFETIME).validation_token_config(new_token()).token_key(token);
     socket.set_nonblocking(true).ok()?;
     let ids = ServerIds { fd: std::os::fd::AsRawFd::as_raw_fd(&socket), logs: level.error_log.clone() };
