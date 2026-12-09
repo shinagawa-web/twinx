@@ -222,7 +222,7 @@ impl Builder<'_> {
         if let Some(path) = path { level.proxy_cookie_path = path; }
         if secure_link.iter().any(Option::is_some) {
             let [variable, md5, secret] = secure_link.map(|d| d.map(|d| &d.args[0]));
-            let template = |t: Option<&String>| t.map(|t| Template::parse(t)).transpose();
+            let template = |t: Option<&String>| t.map(|t| self.template(t)).transpose();
             let around = level.secure_link.take().map(|l| (*l).clone()).unwrap_or_default();
             level.secure_link = Some(Arc::new(match secret {
                 Some(_) if variable.is_some() || md5.is_some() => return Err(format!("\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\" in {}", secure_link[2].map_or_else(String::new, |d| d.at.to_string()))),

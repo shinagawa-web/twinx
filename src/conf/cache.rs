@@ -235,7 +235,7 @@ impl Builder<'_> {
             }
             "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
-                let zone = match Template::parse(&d.args[0]).map_err(at)? {
+                let zone = match self.template(&d.args[0]).map_err(at)? {
                 t if t.fixed().is_none() => Some(CacheZone::Named(t, Arc::new(self.zones.clone()))),
                 _ => (d.args[0] != "off").then(|| self.zones.get(&d.args[0]).cloned().map(CacheZone::Fixed).ok_or_else(|| at(format!("\"{}\" zone \"{}\" is unknown", d.name, d.args[0])))).transpose()?,
                 };
@@ -246,9 +246,9 @@ impl Builder<'_> {
                 let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
                 match d.name.as_str() { "proxy_cache_valid" => level.proxy_cache_valid = valid, "scgi_cache_valid" => level.scgi_cache_valid = valid, "uwsgi_cache_valid" => level.uwsgi_cache_valid = valid, _ => level.fastcgi_cache_valid = valid }
             }
-            "uwsgi_cache_key" => level.uwsgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
-            "scgi_cache_key" => level.scgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
-            "fastcgi_cache_key" => level.fastcgi_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
+            "uwsgi_cache_key" => level.uwsgi_cache_key = Some(self.template(&d.args[0]).map_err(at)?),
+            "scgi_cache_key" => level.scgi_cache_key = Some(self.template(&d.args[0]).map_err(at)?),
+            "fastcgi_cache_key" => level.fastcgi_cache_key = Some(self.template(&d.args[0]).map_err(at)?),
             "proxy_cache_lock" => level.proxy_cache_lock = flag(d).map_err(at)?,
             "proxy_cache_lock_timeout" => level.proxy_cache_lock_timeout = millis(&d.args[0]).map_err(at)?,
             "proxy_cache_lock_age" => level.proxy_cache_lock_age = millis(&d.args[0]).map_err(at)?,
@@ -260,10 +260,11 @@ impl Builder<'_> {
                 level.proxy_cache_use_stale = if d.args.iter().any(|a| a == "off") { Vec::new() } else { d.args.clone() };
             }
             "proxy_no_cache" | "proxy_cache_bypass" | "fastcgi_no_cache" | "fastcgi_cache_bypass" | "scgi_no_cache" | "scgi_cache_bypass" | "uwsgi_no_cache" | "uwsgi_cache_bypass" => {
-                let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| Template::parse(a).map_err(|e| format!("{e} in {}", v.at))));
+                let names = &self.names;
+                let all = block.iter().filter(|v| v.name == d.name).flat_map(|v| v.args.iter().map(move |a| Template::parse_in(names, a).map_err(|e| format!("{e} in {}", v.at))));
                 *match d.name.as_str() { "proxy_no_cache" => &mut level.proxy_no_cache, "proxy_cache_bypass" => &mut level.proxy_cache_bypass, "fastcgi_no_cache" => &mut level.fastcgi_no_cache, "scgi_no_cache" => &mut level.scgi_no_cache, "scgi_cache_bypass" => &mut level.scgi_cache_bypass, "uwsgi_no_cache" => &mut level.uwsgi_no_cache, "uwsgi_cache_bypass" => &mut level.uwsgi_cache_bypass, _ => &mut level.fastcgi_cache_bypass } = all.collect::<Result<_, _>>()?;
             }
-            "proxy_cache_key" => level.proxy_cache_key = Some(Template::parse(&d.args[0]).map_err(at)?),
+            "proxy_cache_key" => level.proxy_cache_key = Some(self.template(&d.args[0]).map_err(at)?),
             "proxy_cache_background_update" => level.proxy_cache_background_update = flag(d).map_err(at)?,
             "proxy_cache_convert_head" => level.proxy_cache_convert_head = flag(d).map_err(at)?,
             "proxy_cache_methods" | "fastcgi_cache_methods" | "scgi_cache_methods" | "uwsgi_cache_methods" => {
@@ -340,7 +341,7 @@ impl Builder<'_> {
             "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
                 .ok_or_else(|| at("\"open_file_cache_min_uses\" directive invalid number".into()))? as u64,
             "open_file_cache_errors" => level.open_file_cache_use.errors = flag(d).map_err(at)?,
-            "proxy_store" | "fastcgi_store" | "scgi_store" | "uwsgi_store" => *match d.name.as_str() { "proxy_store" => &mut level.proxy_store, "scgi_store" => &mut level.scgi_store, "uwsgi_store" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store } = match d.args[0].as_str() { "off" => None, "on" => Some(None), a => Some(Some(Template::parse(a).map_err(at)?)) },
+            "proxy_store" | "fastcgi_store" | "scgi_store" | "uwsgi_store" => *match d.name.as_str() { "proxy_store" => &mut level.proxy_store, "scgi_store" => &mut level.scgi_store, "uwsgi_store" => &mut level.uwsgi_store, _ => &mut level.fastcgi_store } = match d.args[0].as_str() { "off" => None, "on" => Some(None), a => Some(Some(self.template(a).map_err(at)?)) },
             "proxy_store_access" | "fastcgi_store_access" | "scgi_store_access" | "uwsgi_store_access" => *match d.name.as_str() { "proxy_store_access" => &mut level.proxy_store_access, "scgi_store_access" => &mut level.scgi_store_access, "uwsgi_store_access" => &mut level.uwsgi_store_access, _ => &mut level.fastcgi_store_access } = crate::dav::access(&d.args).map_err(at)?,
             _ => return Ok(false),
         }

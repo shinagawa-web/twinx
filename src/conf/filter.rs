@@ -30,7 +30,7 @@ impl Builder<'_> {
                 if d.args[0].is_empty() { return Err(at("empty search pattern".to_string())); }
                 let subs = subs.get_or_insert_default();
                 if subs.len() == 255 { return Err(at("number of search patterns exceeds 255".to_string())); }
-                subs.push((Template::parse(&d.args[0].to_ascii_lowercase()).map_err(at)?, Template::parse(&d.args[1]).map_err(at)?));
+                subs.push((self.template(&d.args[0].to_ascii_lowercase()).map_err(at)?, self.template(&d.args[1]).map_err(at)?));
             }
             "sub_filter_once" => level.sub_filter_once = flag(d).map_err(at)?,
             "sub_filter_last_modified" => level.sub_filter_last_modified = flag(d).map_err(at)?,

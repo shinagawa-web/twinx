@@ -250,7 +250,7 @@ impl Builder<'_> {
                 let a = &d.args[0];
                 let url = match (a.strip_prefix("grpc://"), a.strip_prefix("grpcs://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
                 let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(Template::parse(a).map_err(at)?), true); }
+                if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(self.template(a).map_err(at)?), true); }
                 if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, true, false, false);
             }
@@ -258,7 +258,7 @@ impl Builder<'_> {
                 let a = &d.args[0];
                 let url = match (a.strip_prefix("uwsgi://"), a.strip_prefix("suwsgi://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
                 let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
+                if proxy.url.is_some() { proxy.url = Some(self.template(&url).map_err(at)?); }
                 if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, true, false);
             }
@@ -266,13 +266,13 @@ impl Builder<'_> {
                 let a = &d.args[0];
                 let url = format!("http://{a}");
                 let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
+                if proxy.url.is_some() { proxy.url = Some(self.template(&url).map_err(at)?); }
                 if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, false, true);
             }
             "scgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                scgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                scgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
             }
             "scgi_pass_request_headers" => level.scgi_pass_request_headers = flag(d).map_err(at)?,
             "scgi_pass_request_body" => level.scgi_pass_request_body = flag(d).map_err(at)?,
@@ -280,7 +280,7 @@ impl Builder<'_> {
             "scgi_request_buffering" => level.scgi_request_buffering = flag(d).map_err(at)?,
             "uwsgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                uwsgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                uwsgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
             }
             "uwsgi_pass_request_headers" => level.uwsgi_pass_request_headers = flag(d).map_err(at)?,
             "uwsgi_pass_request_body" => level.uwsgi_pass_request_body = flag(d).map_err(at)?,
@@ -296,7 +296,7 @@ impl Builder<'_> {
             "fastcgi_connect_timeout" => level.fastcgi_connect_timeout = millis(&d.args[0]).map_err(at)?,
             "fastcgi_socket_keepalive" => level.fastcgi_socket_keepalive = flag(d).map_err(at)?,
             "grpc_socket_keepalive" => level.grpc_socket_keepalive = flag(d).map_err(at)?,
-            "grpc_set_header" => grpc_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
+            "grpc_set_header" => grpc_headers.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
             "grpc_buffer_size" => level.grpc_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "grpc_connect_timeout" | "grpc_read_timeout" | "grpc_send_timeout" => level.grpc_timeouts[["grpc_connect_timeout", "grpc_read_timeout", "grpc_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
             "fastcgi_read_timeout" => level.fastcgi_read_timeout = millis(&d.args[0]).map_err(at)?,
@@ -334,7 +334,7 @@ impl Builder<'_> {
             "fastcgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
                 if fastcgi_params.is_none() { level.skipped.retain(|s| s.name != "fastcgi_param"); }
-                fastcgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                fastcgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
                 self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
