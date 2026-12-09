@@ -383,11 +383,15 @@ fn quic_host_key_must_be_a_file_with_a_key() {
     std::fs::write(dir.join("host.key"), "x".repeat(32)).unwrap();
     std::fs::write(dir.join("empty.key"), "").unwrap();
     let built = |name: &str| build(&crate::config::parse(&format!("events {{ }} http {{ server {{ quic_host_key {name}; }} }}"), Path::new("t.conf"), &crate::disk::Disk).unwrap(), &dir);
-    assert_eq!(built("host.key").unwrap().servers[0].level.quic_host_key.as_deref(), Some("x".repeat(32).as_bytes()));
+    assert_eq!(built("host.key").unwrap().servers[0].level.quic_host_key.as_deref().and_then(std::sync::OnceLock::get).map(|k| &k[..]), Some("x".repeat(32).as_bytes()));
     let empty = dir.join("empty.key");
     assert_eq!(built("empty.key").unwrap_err(), format!("\"{}\" zero key size in t.conf:1", empty.display()));
     let missing = dir.join("missing.key");
     assert_eq!(built("missing.key").unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", missing.display()));
+    let later = "missing.key; } server { quic_retry maybe";
+    assert!(!built("host.key; } server { quic_retry maybe").unwrap_err().contains("open()"));
+    assert_eq!(built(later).unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", missing.display()));
+    assert_eq!(crate::config::analysis(|| built(later)).0.unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", missing.display()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

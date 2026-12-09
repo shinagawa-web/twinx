@@ -66,38 +66,39 @@ pub(super) fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-pub(super) fn load_module(before: &[Directive], d: &Directive, prefix: &Path) -> Result<(), String> {
+pub(super) fn load_module(before: &[Directive], d: &Directive, prefix: &Path, journal: &mut Vec<super::journal::Event>) -> Result<(), String> {
     let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let name = file(&d.args[0]);
     if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
         return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
     }
-    let full = prefix.join(&d.args[0]);
-    let text = |e: std::io::Error| e.to_string().split(" (os error").next().unwrap_or_default().to_string();
-    let header = std::fs::File::open(&full).map_err(|e| format!("cannot open shared object file: {}", text(e))).and_then(|f| {
-        let mut head = Vec::with_capacity(64);
-        std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut head).map_err(|e| format!("cannot read file data: {}", text(e)))?;
-        match head.len() {
-            0..64 => Err("file too short".to_string()),
-            _ if !head.starts_with(b"\x7fELF") => Err("invalid ELF header".to_string()),
-            _ => Ok(()),
-        }
-    });
-    if let Err(e) = header {
-        let full = full.display();
-        return Err(format!("dlopen() \"{full}\" failed ({full}: {e}) in {}", d.at));
-    }
+    journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Module(Load { path: prefix.join(&d.args[0]), at: d.at.clone() })));
     if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
         return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));
     }
     Ok(())
 }
 
-#[allow(dead_code)]
-pub(super) struct Load;
+pub(super) struct Load {
+    pub(super) path: PathBuf,
+    pub(super) at: String,
+}
 
 impl Load {
     pub(super) fn run(self) -> Result<(), String> {
-        Ok(())
+        let text = |e: std::io::Error| e.to_string().split(" (os error").next().unwrap_or_default().to_string();
+        let header = std::fs::File::open(&self.path).map_err(|e| format!("cannot open shared object file: {}", text(e))).and_then(|f| {
+            let mut head = Vec::with_capacity(64);
+            std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut head).map_err(|e| format!("cannot read file data: {}", text(e)))?;
+            match head.len() {
+                0..64 => Err("file too short".to_string()),
+                _ if !head.starts_with(b"\x7fELF") => Err("invalid ELF header".to_string()),
+                _ => Ok(()),
+            }
+        });
+        header.map_err(|e| {
+            let full = self.path.display();
+            format!("dlopen() \"{full}\" failed ({full}: {e}) in {}", self.at)
+        })
     }
 }
