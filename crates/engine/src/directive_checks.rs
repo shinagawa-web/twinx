@@ -13,11 +13,6 @@ pub fn nginx_named(name: &str) -> impl Iterator<Item = &'static Directive> + '_ 
     NGINX_DIRECTIVES.iter().filter(move |d| d.name == name && !NOT_BUILT.contains(&name))
 }
 
-pub fn nginx_allows(name: &str, ctx: Context) -> bool {
-    let mut named = nginx_named(name).peekable();
-    named.peek().is_none() || named.any(|d| d.contexts.iter().any(|&c| c == ctx || c == Context::Any))
-}
-
 pub fn takes(args: Args, n: usize) -> bool {
     match args {
         Args::Counts(counts) => counts.iter().any(|&c| usize::from(c) == n),
@@ -163,16 +158,6 @@ mod tests {
             assert!(nginx_takes("more_set_headers", ctx, 0) && nginx_takes("more_set_headers", ctx, 7));
             assert!(nginx_takes("perl_set", ctx, 0) && nginx_takes("perl_set", ctx, 5));
         }
-    }
-
-    #[test]
-    fn contexts_of_known_directives() {
-        assert!(nginx_allows("proxy_pass", Context::HttpLocation));
-        assert!(nginx_allows("proxy_pass", Context::StreamServer));
-        assert!(!nginx_allows("proxy_pass", Context::HttpServer));
-        assert!(nginx_allows("include", Context::Events));
-        assert!(!nginx_allows("listen", Context::HttpLocationIf));
-        assert!(nginx_allows("more_set_headers", Context::Main));
     }
 
     #[test]
