@@ -140,9 +140,8 @@ fn pass_ids(block: &[Directive]) -> Ids {
 
 fn inner_passes(block: &[Directive]) -> Inner {
     let body = |d: &Directive| pass_ids(d.block.as_deref().unwrap_or_default());
-    let inner = |d: &Directive| d.block.as_deref().unwrap_or_default();
     let (ifs, limit_except) = (block.iter().filter(|d| d.name == "if"), block.iter().rfind(|d| d.name == "limit_except"));
-    let access_logs = ifs.clone().chain(limit_except).map(|d| access_log_id(inner(d))).collect();
+    let access_logs = ifs.clone().chain(limit_except).map(|d| access_log_id(d.block.as_deref().unwrap_or_default())).collect();
     Inner { own: pass_ids(block), ifs: ifs.map(body).collect(), limit_except: limit_except.map(body), access_logs }
 }
 
