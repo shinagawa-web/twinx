@@ -18,7 +18,7 @@ impl Builder<'_> {
             }
             let plain = http_upstream(self.host, d)?;
             let resolving_at = plain.resolving.first().map(|r| r.1.clone());
-            let zones = plain.zones.clone();
+            let (zones, sticky, hash) = (plain.zones.clone(), plain.sticky.clone(), plain.hash.clone());
             let mut upstream = plain.build();
             for (zone, size, at) in zones {
                 let declared = upstream_zones.entry(zone.clone()).or_insert(size);
@@ -38,16 +38,14 @@ impl Builder<'_> {
                 upstream.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
                 remembering.push((d.args[0].clone(), zone.args[0].clone()));
             }
-            let mut sticky = block.iter().filter(|st| st.name == "sticky");
-            if let (Some(_), Some(again)) = (sticky.next(), sticky.next()) { return Err(format!("\"sticky\" directive is duplicate in {}", again.at)) }
-            for st in block.iter().filter(|st| st.name == "sticky") {
-                if !["route", "cookie", "learn"].contains(&st.args[0].as_str()) { return Err(format!("unknown parameter \"{}\" in {}", st.args[0], st.at)) }
-                stickies.push((d.args[0].clone(), st));
+            if let Some((_, again)) = sticky.get(1) { return Err(format!("\"sticky\" directive is duplicate in {again}")) }
+            for (args, at) in sticky {
+                if !["route", "cookie", "learn"].contains(&args[0].as_str()) { return Err(format!("unknown parameter \"{}\" in {at}", args[0])) }
+                stickies.push((d.args[0].clone(), args, at));
             }
-            let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn" | "random"));
-            for h in block.iter().filter(|h| h.name == "hash") {
-                if let Some(a) = h.args.get(1).filter(|a| *a != "consistent") { return Err(format!("invalid parameter \"{a}\" in {}", h.at)) }
-                hashes.push((d.args[0].clone(), h, balancing.is_some_and(|b| std::ptr::eq(b, h))));
+            for (args, at, used) in hash {
+                if let Some(a) = args.get(1).filter(|a| *a != "consistent") { return Err(format!("invalid parameter \"{a}\" in {at}")) }
+                hashes.push((d.args[0].clone(), args, at, used));
             }
             self.upstreams.insert(d.args[0].clone(), Arc::new(upstream));
         }
@@ -96,36 +94,23 @@ impl Builder<'_> {
         crate::map::declare(&mut self.names, block)?;
         crate::split::define(&self.names, splits)?;
         let mut learned: Vec<(String, String)> = Vec::new();
-        for (name, st) in stickies {
+        for (name, args, at) in stickies {
             let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
-            if st.args[0] == "learn" {
-                let learn = crate::upstream::Learn::parse(&self.names, &st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?;
-                if let Some(other) = learned.iter().find(|(_, zone)| *zone == learn.zone.0).map(|u| &u.0) { return Err(format!("sticky zone \"{}\" is already used in upstream \"{other}\" in {}", learn.zone.0, st.at)) }
-                learned.push((name.clone(), learn.zone.0.clone()));
-                let (slot, named, size, at) = (Arc::clone(&learn.memory), format!("http sticky {}", learn.zone.0), learn.zone.1, st.at.clone());
-                up.sticky_learn = Some(Arc::new(learn));
-                if !crate::config::analyzing() {
-                    self.record_shm()(Box::new(move || {
-                        let _ = slot.set(crate::shm::zone(&named, size).map_err(|m| format!("{m} in {at}"))?);
-                        Ok(())
-                    }));
-                }
-                continue
+            super::upstream::apply_sticky(up, &self.names, &args, &at)?;
+            let Some(learn) = up.sticky_learn.as_ref().filter(|_| args[0] == "learn") else { continue };
+            if let Some(other) = learned.iter().find(|(_, zone)| *zone == learn.zone.0).map(|u| &u.0) { return Err(format!("sticky zone \"{}\" is already used in upstream \"{other}\" in {at}", learn.zone.0)) }
+            learned.push((name.clone(), learn.zone.0.clone()));
+            let (slot, named, size) = (Arc::clone(&learn.memory), format!("http sticky {}", learn.zone.0), learn.zone.1);
+            if !crate::config::analyzing() {
+                self.record_shm()(Box::new(move || {
+                    let _ = slot.set(crate::shm::zone(&named, size).map_err(|m| format!("{m} in {at}"))?);
+                    Ok(())
+                }));
             }
-            if st.args[0] == "cookie" {
-                up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&self.names, &st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?);
-                continue
-            }
-            up.sticky_route = st.args[1..].iter().map(|a| Template::parse_in(&self.names, a).map_err(|e| format!("{e} in {}", st.at))).collect::<Result<_, _>>()?;
         }
-        for (name, h, used) in hashes {
-            let key = self.template(&h.args[0]).map_err(|e| format!("{e} in {}", h.at))?;
-            if !used { continue }
+        for (name, args, at, used) in hashes {
             let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
-            up.balance = match h.args.get(1) {
-                Some(_) => Balance::Consistent(key, crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)))),
-                None => Balance::Hash(key),
-            };
+            super::upstream::apply_hash(up, &self.names, &args, &at, used)?;
         }
         let min = 8 * self.host.page_size();
         let names = std::mem::take(&mut self.names);
