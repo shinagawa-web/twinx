@@ -536,3 +536,27 @@ fn stream_limit_conn_is_checked_against_zone_names() {
     let c = build_text("stream { limit_conn_zone $remote_addr zone=c:1m; limit_conn c 1; server { listen 9000; return a; } server { listen 9001; limit_conn c 2; return a; } }").unwrap();
     assert!(Arc::ptr_eq(c.stream[0].conn_limits[0].zone(), c.stream[1].conn_limits[0].zone()));
 }
+
+#[test]
+fn stream_servers_are_built_from_the_read_plain_servers_and_levels() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("stream-built.crt"), crate::http::tests::CERT).unwrap();
+    std::fs::write(dir.join("stream-built.key"), crate::http::tests::KEY).unwrap();
+    let text = "events { } stream { map $remote_addr $m { default 1; } limit_conn_zone $remote_addr zone=c:1m; upstream u { server 127.0.0.1:9100; } server { listen 127.0.0.1:9443 ssl; server_name a; ssl_certificate stream-built.crt; ssl_certificate_key stream-built.key; limit_conn c 1; proxy_pass u; } server { listen 127.0.0.1:9443; listen 127.0.0.1:9444 proxy_protocol; server_name b; return $m; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert!(read.config.stream.is_empty());
+    assert_eq!(read.stream.iter().map(|r| (r.server.listen.len(), r.server.ssl_listen.len(), r.level.tls.certificates.len(), r.level.conn_limits.len(), r.level.pass_name.clone())).collect::<Vec<_>>(), [(1, 1, 1, 1, Some("u".to_string())), (2, 0, 0, 0, None)]);
+    let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    let addr = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
+    assert_eq!(c.stream.len(), 2);
+    let (a, b) = (&c.stream[0], &c.stream[1]);
+    assert_eq!((&a.listen, &a.ssl_listen, &a.proxy_protocol_listen, &a.names), (&vec![addr(9443)], &vec![addr(9443)], &Vec::new(), &vec!["a".to_string()]));
+    assert_eq!((&b.listen, &b.ssl_listen, &b.proxy_protocol_listen, &b.names), (&vec![addr(9443), addr(9444)], &vec![addr(9443)], &vec![addr(9444)], &vec!["b".to_string()]));
+    assert!(a.tls.is_some() && b.tls.is_none());
+    assert_eq!((a.certificates.len(), a.conn_limits.len(), b.conn_limits.len()), (1, 1, 0));
+    assert_eq!((a.pass_name.as_deref(), a.group.as_ref().map(|g| g.name.as_str()), b.pass_name.as_deref()), (Some("u"), Some("u"), None));
+    assert!(b.ret.is_some() && a.ret.is_none());
+    assert!(Arc::ptr_eq(&a.maps, &b.maps) && a.maps.0.iter().map(|m| m.0.as_str()).eq(["m"]));
+}
