@@ -191,6 +191,16 @@ fn unprovided_variables_are_noted_the_same_on_reload_and_in_parallel() {
 }
 
 #[test]
+fn analysis_notes_a_stream_geo_source_that_twinx_does_not_provide() {
+    let text = "events { }\nstream {\ngeo $ssl_curves $stream_geo { default 0; 10.0.0.0/8 1; }\nserver { listen 1; return 1; }\n}\n";
+    let noted = move || analyzed(text);
+    let (built, notes) = noted();
+    assert!(built.is_ok(), "{built:?}");
+    assert!(notes.contains(&"t.conf:3: the value of $ssl_curves is not known: twinx does not provide it".to_string()), "{notes:?}");
+    assert_eq!(noted().1, notes);
+}
+
+#[test]
 fn analysis_still_stops_at_an_undefined_variable() {
     let text = "http { perl_set $skipped_defined 'sub { }'; server { listen 127.0.0.1:8080; location / { add_header X $skipped_undefined; } } }";
     let (built, _) = analyzed(text);

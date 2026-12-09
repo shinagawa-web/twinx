@@ -574,7 +574,7 @@ impl Builder<'_> {
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
         let mut parsed = crate::stream_proxy::Maps::default();
         for d in geos {
-            let (name, geo) = crate::geo::parse(&d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true)?;
+            let (name, geo) = crate::geo::parse_in(&self.names, &d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true)?;
             let source = match d.args.len() {
                 2 => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => Some(pieces),
