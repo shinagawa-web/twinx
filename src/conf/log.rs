@@ -39,6 +39,7 @@ pub(super) fn syslog(host: &dyn Host, params: &str, access: bool) -> Result<(Arc
     let server = server.ok_or("no syslog server specified")?;
     let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
     let addr = if crate::config::analyzing() { None } else { socket_addrs(host, &named).ok().and_then(|a| a.into_iter().next()) };
+    if addr.is_none() && !crate::config::analyzing() { return Err(format!("host not found in syslog server \"{server}\"")) }
     Ok((Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog: Some(s) }), Open::Syslog(addr, server.to_string())))
 }
 
