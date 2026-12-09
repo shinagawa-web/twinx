@@ -967,7 +967,6 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
-    ssl::clear_built();
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
@@ -976,10 +975,8 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
 
 fn build_read(read: Read) -> Result<Config, Refused> {
     let Read { mut config, journal, names, set, geoip, mut obsolete, error } = read;
-    let filled = journal::replay_names(journal, error, &names);
-    ssl::install(&mut config.servers);
-    ssl::install_mail(&mut config.mail);
-    ssl::install_stream(&mut config.stream);
+    let (filled, built) = journal::replay_names(journal, error, &names);
+    built.install(&mut config);
     match filled {
         Ok(()) => {
             let tables = Arc::new(crate::vars::Tables { names, set, geoip });

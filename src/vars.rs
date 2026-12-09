@@ -86,12 +86,6 @@ impl Files {
     }
 }
 
-static FILES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn files_used() -> bool {
-    FILES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 pub(crate) fn hostname() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
@@ -221,6 +215,13 @@ pub struct Names {
     pub captures: Vec<String>,
     pub user: Vec<String>,
     pub unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub files: std::sync::atomic::AtomicBool,
+}
+
+impl Names {
+    pub fn files_used(&self) -> bool {
+        self.files.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[derive(Default)]
@@ -497,7 +498,7 @@ impl Var {
             .or_else(|| names.and_then(|n| crate::map::find_in(&n.maps, name)).map(Var::Map))
             .or_else(|| names.and_then(|n| crate::split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
         let var = var.map(|v| if (kept(&v) || is_prefixed) && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });
-        if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
+        if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) && let Some(names) = names { names.files.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
     }
 
