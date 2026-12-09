@@ -188,22 +188,23 @@ fn runtime_proxy_field_keeps_its_type() {
 }
 
 #[test]
-fn passes_are_built_from_their_plain_values() {
-    let mut b = Builder { prefix: Path::new("/p"), host: &crate::host::Os, analysis: false, unread: false, notes: Default::default(), formats: HashMap::new(), logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Vec::new() };
+fn passes_are_built_and_recorded_by_directive() {
+    let mut b = Builder { prefix: Path::new("/p"), host: &crate::host::Os, analysis: false, unread: false, notes: Default::default(), formats: HashMap::new(), logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Vec::new() };
     b.upstreams.insert("grp".into(), Arc::new(Upstream::new(Vec::new())));
-    let plain = |module, target: &str| Some(Box::new(Pass { module, target: target.to_string() }));
+    let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into() };
     let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
     for (module, target) in targets {
-        let old = b.pass(module, target).map(|p| Some(Arc::new(p)));
-        let built = b.runtime_pass(&plain(module, target));
+        let old = b.pass(module, target).map(Arc::new);
+        let d = directive(target);
+        let built = b.record_pass(module, &d);
         assert_eq!(format!("{built:?}"), format!("{old:?}"));
-        assert_eq!(built.unwrap().map(|p| b.default_redirect(&PassFacts::of(&p))).map(|r| format!("{r:?}")), old.unwrap().map(|p| b.default_redirect(&PassFacts::of(&p))).map(|r| format!("{r:?}")));
+        assert!(Arc::ptr_eq(&b.passes[&(std::ptr::from_ref(&d) as usize)], built.as_ref().unwrap()));
+        assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()))), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()))));
     }
-    assert_eq!(format!("{:?}", b.runtime_pass(&None)), "Ok(None)");
     let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix in \"ftp://x\""), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
     for (module, target, error) in errors {
         assert_eq!(b.pass(module, target).unwrap_err(), error);
-        assert_eq!(b.runtime_pass(&plain(module, target)).unwrap_err(), error);
+        assert_eq!(b.record_pass(module, &directive(target)).unwrap_err(), error);
     }
     assert_eq!(build_text("http { server { location / { proxy_pass ftp://x; } } }").unwrap_err(), "invalid URL prefix in \"ftp://x\" in t.conf:1");
     assert!(build_text("http { server { location / { proxy_pass http://no-such-host.invalid; } } }").unwrap_err().starts_with("host not found in upstream \"no-such-host.invalid\" in t.conf:1"));
@@ -230,9 +231,9 @@ fn plain_inner_pass_ids_line_up_with_if_and_limit_except_levels() {
     }
     assert_eq!(plain[0].inner.len(), c.servers[0].locations.len());
     let a = &plain[0].inner[0];
-    assert_eq!((a.ifs.len(), a.ifs[0].is_some(), a.ifs[1].is_none(), a.limit_except.is_some_and(|l| l.is_some())), (2, true, true, true));
+    assert_eq!((a.own[0].is_some(), a.ifs.len(), a.ifs[0][0].is_some(), a.ifs[1][0].is_none(), a.limit_except.is_some_and(|l| l[0].is_some())), (true, 2, true, true, true));
     assert_eq!(plain[0].inner[1].ifs.len(), 1);
-    assert_eq!(plain[0].inner[2], plain::Inner::default());
+    assert_eq!(plain[0].inner[2], plain::Inner { own: [plain[0].inner[2].own[0], None, None], ..Default::default() });
     let mut seen = Vec::new();
     for (l, i) in c.servers[0].locations.iter_mut().zip(&plain[0].inner) {
         let location = format!("{:?}", l.level.proxy);
@@ -240,11 +241,40 @@ fn plain_inner_pass_ids_line_up_with_if_and_limit_except_levels() {
         assert_eq!(pairs.len(), i.ifs.len() + usize::from(i.limit_except.is_some()));
         for (id, level) in pairs {
             let runtime = format!("{:?}", level.proxy);
-            match id {
+            match id[0] {
                 Some(id) => { assert!(runtime.contains(&targets[&id]), "{runtime}"); seen.push(targets[&id].clone()); }
                 None => assert_eq!(runtime, location),
             }
         }
     }
     assert_eq!(seen, ["127.0.0.1:9002", "127.0.0.1:9003", "127.0.0.1:9004"]);
+}
+
+#[test]
+fn installed_passes_follow_locations_ifs_and_limit_except() {
+    let text = "events { } http { server { listen 127.0.0.1:8080; \
+        location /a { proxy_pass http://127.0.0.1:9001/a/; memcached_pass 127.0.0.1:11211; if ($arg_x) { proxy_pass http://127.0.0.1:9002; } if ($arg_y) { fastcgi_pass 127.0.0.1:9000; } limit_except GET { } \
+            location /a/n { } location /a/m { grpc_pass 127.0.0.1:9003; } } \
+        location /b { proxy_pass http://127.0.0.1:9001/b/; limit_except GET { proxy_pass https://127.0.0.1:9004; } } location /c { } } }";
+    let c = build_text(text).unwrap();
+    let l = &c.servers[0].locations;
+    let (a, n, m, b, last) = (&l[0].level, &l[1].level, &l[2].level, &l[3].level, &l[4].level);
+    let (pa, pb) = (a.proxy.clone().unwrap(), b.proxy.clone().unwrap());
+    assert_eq!((pa.host.as_str(), pa.uri.as_deref(), pb.uri.as_deref(), pb.ssl), ("127.0.0.1:9001", Some("/a/"), Some("/b/"), false));
+    assert!(Arc::ptr_eq(&pa.upstream, &pb.upstream));
+    assert!(a.memcached.is_some() && a.fastcgi.is_none());
+    assert_eq!(a.pass_facts.as_ref().map(|f| (f.host.clone(), f.uri.clone(), f.ssl, f.variable)), Some(("127.0.0.1:9001".into(), Some("/a/".into()), false, false)));
+    let ifs: Vec<&Level> = a.script.iter().filter_map(|op| if let Op::If(_, _, l, _) = op { Some(&**l) } else { None }).collect();
+    assert_eq!(ifs.len(), 2);
+    assert_eq!(ifs[0].proxy.as_ref().map(|p| (p.host.as_str(), p.uri.clone())), Some(("127.0.0.1:9002", None)));
+    assert!(Arc::ptr_eq(ifs[0].memcached.as_ref().unwrap(), a.memcached.as_ref().unwrap()));
+    assert!(Arc::ptr_eq(ifs[1].proxy.as_ref().unwrap(), &pa) && ifs[1].fastcgi.is_some());
+    assert!(Arc::ptr_eq(a.limit_except.as_ref().unwrap().1.proxy.as_ref().unwrap(), &pa));
+    assert!(Arc::ptr_eq(a.limit_except.as_ref().unwrap().1.memcached.as_ref().unwrap(), a.memcached.as_ref().unwrap()));
+    let own = b.limit_except.as_ref().unwrap().1.proxy.clone().unwrap();
+    assert!(own.ssl && own.host == "127.0.0.1:9004" && !Arc::ptr_eq(&own, &pb));
+    assert!(n.proxy.is_none() && n.memcached.is_none() && n.pass_facts.is_none());
+    assert!(m.grpc && m.proxy.as_ref().is_some_and(|p| p.host == "127.0.0.1:9003") && m.memcached.is_none());
+    assert!(last.proxy.is_none() && c.servers[0].level.proxy.is_none());
+    assert_eq!(format!("{:?}", ifs[1].proxy), format!("{:?}", a.proxy));
 }

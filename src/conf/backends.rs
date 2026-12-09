@@ -247,19 +247,19 @@ impl Builder<'_> {
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "grpc_pass" => {
-                let proxy = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Grpc, target: d.args[0].clone() }))).map_err(at)?;
-                level.pass_facts = proxy.as_deref().map(PassFacts::of);
-                (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (proxy, true, true, false, false);
+                let proxy = self.record_pass(PassModule::Grpc, d).map_err(at)?;
+                level.pass_facts = Some(PassFacts::of(&proxy));
+                (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, true, false, false);
             }
             "uwsgi_pass" => {
-                let proxy = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Uwsgi, target: d.args[0].clone() }))).map_err(at)?;
-                level.pass_facts = proxy.as_deref().map(PassFacts::of);
-                (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (proxy, true, false, true, false);
+                let proxy = self.record_pass(PassModule::Uwsgi, d).map_err(at)?;
+                level.pass_facts = Some(PassFacts::of(&proxy));
+                (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, true, false);
             }
             "scgi_pass" => {
-                let proxy = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Scgi, target: d.args[0].clone() }))).map_err(at)?;
-                level.pass_facts = proxy.as_deref().map(PassFacts::of);
-                (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (proxy, true, false, false, true);
+                let proxy = self.record_pass(PassModule::Scgi, d).map_err(at)?;
+                level.pass_facts = Some(PassFacts::of(&proxy));
+                (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, false, true);
             }
             "scgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
@@ -348,14 +348,14 @@ impl Builder<'_> {
                 level.skipped_own += 1;
             }
             "fastcgi_pass" => {
-                level.fastcgi = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Fastcgi, target: d.args[0].clone() }))).map_err(at)?;
+                self.record_pass(PassModule::Fastcgi, d).map_err(at)?;
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
                 self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
                 level.skipped.push(kept);
                 level.skipped_own += 1;
             }
-            "memcached_pass" => level.memcached = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Memcached, target: d.args[0].clone() }))).map_err(at)?,
+            "memcached_pass" => { self.record_pass(PassModule::Memcached, d).map_err(at)?; }
             "memcached_bind" => level.memcached_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "memcached_socket_keepalive" => level.memcached_socket_keepalive = flag(d).map_err(at)?,
             "memcached_buffer_size" => level.memcached_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
