@@ -6,6 +6,7 @@ mod backends;
 mod cache;
 mod checks;
 mod http;
+mod journal;
 mod listen;
 mod location;
 mod log;
