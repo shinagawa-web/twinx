@@ -21,7 +21,7 @@ macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
 
 const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
 
-pub(super) fn syslog(host: &dyn Host, params: &str, access: bool) -> Result<(Arc<crate::log::Log>, Open), String> {
+pub(super) fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool) -> Result<(Arc<crate::log::Log>, Open), String> {
     let mut s = crate::log::Syslog { facility: 23, severity: access.then_some(6), tag: "nginx".into(), hostname: host.hostname().map(|h| h.to_lowercase()) };
     let mut server = None;
     for p in params.split_terminator(',') {
@@ -38,8 +38,8 @@ pub(super) fn syslog(host: &dyn Host, params: &str, access: bool) -> Result<(Arc
     }
     let server = server.ok_or("no syslog server specified")?;
     let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
-    let addr = if crate::config::analyzing() { None } else { socket_addrs(host, &named).ok().and_then(|a| a.into_iter().next()) };
-    if addr.is_none() && !crate::config::analyzing() { return Err(format!("host not found in syslog server \"{server}\"")) }
+    let addr = if analysis { None } else { socket_addrs(host, &named).ok().and_then(|a| a.into_iter().next()) };
+    if addr.is_none() && !analysis { return Err(format!("host not found in syslog server \"{server}\"")) }
     Ok((Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog: Some(s) }), Open::Syslog(addr, server.to_string())))
 }
 
@@ -153,7 +153,7 @@ impl Builder<'_> {
     }
 
     fn syslog_log(&mut self, params: &str, access: bool, at: &str) -> Result<Arc<crate::log::Log>, String> {
-        let (file, open) = syslog(self.host, params, access)?;
+        let (file, open) = syslog(self.host, params, access, self.analysis)?;
         self.load(open, &file, at);
         Ok(file)
     }

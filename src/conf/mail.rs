@@ -62,7 +62,7 @@ impl MailServer {
     }
 }
 
-pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<SocketAddr>) -> Result<(MailServer, Option<String>), String> {
+pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<SocketAddr>, analysis: bool) -> Result<(MailServer, Option<String>), String> {
     use crate::mail::{Protocol, Starttls};
     let inner = d.block.as_deref().unwrap_or_default();
     let mut listen = Vec::new();
@@ -88,7 +88,7 @@ pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &
     let capabilities = l.capabilities[i].clone().unwrap_or_else(|| protocol.default_capabilities());
     let name = l.server_name.clone().unwrap_or_else(|| crate::vars::hostname().to_lowercase());
     let auth = l.auth[i].unwrap_or_else(|| protocol.default_auth());
-    let auth_http = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing())
+    let auth_http = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !analysis)
         .and_then(|(host_name, uri)| self::listen(host, &host_name).ok().map(|addr| crate::mail::AuthHttp { addr, host: host_name, uri }));
     let server = MailServer {
         listen, sockets, binds, protocol, name, capabilities, auth,
@@ -113,7 +113,7 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| d.name == "server") {
             let inner = d.block.as_deref().unwrap_or_default();
             let l = self.mail_level(inner, MSRV, top.clone())?;
-            let (server, ssl_at) = mail_server(self.host, d, &l, &mut seen)?;
+            let (server, ssl_at) = mail_server(self.host, d, &l, &mut seen, self.analysis)?;
             let protocol = server.protocol;
             let error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
