@@ -959,12 +959,12 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: 
     config.capture_variables = b.names.captures.clone();
     crate::vars::install_captures(std::mem::take(&mut b.names.captures));
     crate::vars::install_user(std::mem::take(&mut b.names.user));
-    crate::vars::install_set(std::mem::take(&mut b.set));
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     let filled = b.replay(read);
     ssl::install(&mut config.servers);
     ssl::install_mail(&mut config.mail);
     ssl::install_stream(&mut config.stream);
+    crate::vars::install_set(std::mem::take(&mut b.set));
     crate::geoip::install(std::mem::take(&mut b.geoip));
     match filled {
         Ok(()) => Ok(config),
