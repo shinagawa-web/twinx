@@ -135,3 +135,16 @@ fn auth_delay() {
     assert_eq!(build_text("http { server { listen 127.0.0.1:8080; } }").unwrap().servers[0].level.auth_delay, Duration::ZERO);
     assert!(build_text("http { auth_delay x; }").is_err());
 }
+
+#[test]
+fn limit_zones_declared_again_on_reload() {
+    let conf = |rate: &str, size: &str| format!("http {{ limit_req_zone $uri zone=reload_req:{size} rate={rate}; limit_conn_zone $uri zone=reload_conn:{size}; server {{ location / {{ limit_req zone=reload_req; limit_conn reload_conn 1; }} }} }}");
+    let first = build_text(&conf("1r/s", "1m")).unwrap();
+    let second = build_text(&conf("5r/s", "2m")).unwrap();
+    let level = |c: &Config| c.servers[0].locations[0].level.clone();
+    let (a, b) = (level(&first), level(&second));
+    assert!(format!("{:?}", a.limit_req[0]).contains("rate: 1000,"));
+    assert!(format!("{:?}", b.limit_req[0]).contains("rate: 5000,"));
+    assert_ne!(format!("{:?}", a.limit_conn[0]), format!("{:?}", b.limit_conn[0]));
+    assert_eq!(build_text("http { limit_req_zone $uri zone=reload_req:1m; server { location / { limit_req zone=other; } } }").unwrap_err(), "zero size shared memory zone \"other\" in t.conf:1");
+}
