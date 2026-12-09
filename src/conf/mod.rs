@@ -439,6 +439,34 @@ pub struct PassFacts {
     pub variable: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PlainPass {
+    pub(super) host: String,
+    pub(super) ssl: bool,
+    pub(super) uri: Option<String>,
+    pub(super) url: Option<Template>,
+    pub(super) grpc: bool,
+    pub(super) group: PassGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PassGroup { Named(String), Implicit(String), Unix(Addr), Variable }
+
+fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<String, Arc<Upstream>>, implicit: &Implicit) -> HashMap<usize, Arc<Proxy>> {
+    let implicit_groups = implicit.lock().unwrap().clone();
+    passes.into_iter().map(|(id, p)| {
+        let upstream = match &p.group {
+            PassGroup::Named(name) => groups.get(name).cloned(),
+            PassGroup::Implicit(key) => implicit_groups.get(key).cloned(),
+            PassGroup::Unix(addr) => Some(Arc::new(Upstream::new(vec![Peer::new(addr.clone())]))),
+            PassGroup::Variable => None,
+        };
+        let upstream = upstream.unwrap_or_else(|| Arc::new(Upstream::new(Vec::new())));
+        let (groups, implicit) = if p.group == PassGroup::Variable { (groups.clone(), implicit.clone()) } else { (HashMap::new(), Implicit::default()) };
+        (id, Arc::new(Proxy { host: p.host, ssl: p.ssl, upstream, uri: p.uri, url: p.url, grpc: p.grpc, groups, implicit }))
+    }).collect()
+}
+
 impl PassFacts {
     fn of(p: &Proxy) -> PassFacts {
         PassFacts { ssl: p.ssl, host: p.host.clone(), uri: p.uri.clone(), variable: p.url.is_some() }
@@ -877,7 +905,7 @@ struct Builder<'a> {
     streams: Vec<stream::StreamRead>,
     resolvers: HashMap<usize, Arc<Resolver>>,
     quic_keys: quic::PlainKeys,
-    passes: HashMap<usize, Arc<Proxy>>,
+    passes: HashMap<usize, PlainPass>,
     limits: plain::Limits,
     access_logs: plain::AccessLogs,
     error_logs: plain::ErrorLogs,
@@ -999,7 +1027,9 @@ struct Read {
     error: Result<(), String>,
     plain: Vec<plain::PlainServer>,
     quic_keys: quic::PlainKeys,
-    passes: HashMap<usize, Arc<Proxy>>,
+    passes: HashMap<usize, PlainPass>,
+    groups: HashMap<String, Arc<Upstream>>,
+    implicit: Implicit,
     limits: plain::Limits,
     limit_zones: plain::LimitZones,
     access_logs: plain::AccessLogs,
@@ -1035,11 +1065,12 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), groups: std::mem::take(&mut b.upstreams), implicit: b.implicit.clone(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream } = read;
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, groups, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream } = read;
+    let passes = build_passes(passes, &groups, &implicit);
     {
         let mut kept = unprovided.lock().unwrap();
         for name in read_unprovided { if !kept.contains(&name) { kept.push(name) } }
@@ -1425,10 +1456,19 @@ impl Builder<'_> {
         Ok(proxy)
     }
 
-    fn record_pass(&mut self, module: PassModule, d: &Directive) -> Result<Arc<Proxy>, String> {
-        let proxy = Arc::new(self.pass(module, &d.args[0])?);
-        self.passes.insert(std::ptr::from_ref(d) as usize, proxy.clone());
+    fn record_pass(&mut self, module: PassModule, d: &Directive) -> Result<Proxy, String> {
+        let proxy = self.pass(module, &d.args[0])?;
+        let plain = self.plain_pass(&proxy);
+        self.passes.insert(std::ptr::from_ref(d) as usize, plain);
         Ok(proxy)
+    }
+
+    fn plain_pass(&self, proxy: &Proxy) -> PlainPass {
+        let named = || self.upstreams.iter().find(|u| Arc::ptr_eq(u.1, &proxy.upstream)).map(|u| PassGroup::Named(u.0.clone()));
+        let implicit = || self.implicit.lock().unwrap().iter().find(|u| Arc::ptr_eq(u.1, &proxy.upstream)).map(|u| PassGroup::Implicit(u.0.clone()));
+        let unix = || proxy.upstream.peers.first().map(|p| PassGroup::Unix(p.addr.clone()));
+        let group = if proxy.url.is_some() { PassGroup::Variable } else { named().or_else(implicit).or_else(unix).unwrap_or(PassGroup::Variable) };
+        PlainPass { host: proxy.host.clone(), ssl: proxy.ssl, uri: proxy.uri.clone(), url: proxy.url.clone(), grpc: proxy.grpc, group }
     }
 
     fn proxy(&self, url: &str) -> Result<Proxy, String> {

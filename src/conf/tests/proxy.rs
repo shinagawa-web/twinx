@@ -193,14 +193,20 @@ fn passes_are_built_and_recorded_by_directive() {
     b.upstreams.insert("grp".into(), Arc::new(Upstream::new(Vec::new())));
     let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into() };
     let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
+    let mut groups = Vec::new();
     for (module, target) in targets {
-        let old = b.pass(module, target).map(Arc::new);
+        let old = b.pass(module, target);
         let d = directive(target);
         let built = b.record_pass(module, &d);
         assert_eq!(format!("{built:?}"), format!("{old:?}"));
-        assert!(Arc::ptr_eq(&b.passes[&(std::ptr::from_ref(&d) as usize)], built.as_ref().unwrap()));
+        let id = std::ptr::from_ref(&d) as usize;
+        groups.push(b.passes[&id].group.clone());
+        let rebuilt = build_passes(HashMap::from([(id, b.passes[&id].clone())]), &b.upstreams, &b.implicit);
+        assert_eq!(format!("{:?}", rebuilt[&id]), format!("{:?}", old.as_ref().unwrap()));
         assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()))), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()))));
     }
+    let implicit = |key: &str| PassGroup::Implicit(key.into());
+    assert_eq!(groups, [PassGroup::Named("grp".into()), implicit("127.0.0.1:8081"), PassGroup::Unix(Addr::Unix(Path::new("/tmp/s").into())), PassGroup::Variable, implicit("127.0.0.1:8082"), PassGroup::Variable, implicit("127.0.0.1:8083"), implicit("127.0.0.1:8084"), implicit("127.0.0.1:9000"), implicit("127.0.0.1:11211")]);
     let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix in \"ftp://x\""), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
     for (module, target, error) in errors {
         assert_eq!(b.pass(module, target).unwrap_err(), error);
@@ -277,4 +283,14 @@ fn installed_passes_follow_locations_ifs_and_limit_except() {
     assert!(m.grpc && m.proxy.as_ref().is_some_and(|p| p.host == "127.0.0.1:9003") && m.memcached.is_none());
     assert!(last.proxy.is_none() && c.servers[0].level.proxy.is_none());
     assert_eq!(format!("{:?}", ifs[1].proxy), format!("{:?}", a.proxy));
+}
+
+#[test]
+fn built_passes_share_named_and_implicit_groups() {
+    let c = build_text("events { } http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; \
+        location /a { proxy_pass http://GRP/a/; } location /b { proxy_pass http://grp; } location /c { proxy_pass http://127.0.0.1:9001; } location /d { grpc_pass 127.0.0.1:9001; } location /e { proxy_pass http://$host; } } }").unwrap();
+    let p: Vec<_> = c.servers[0].locations.iter().map(|l| l.level.proxy.clone().unwrap()).collect();
+    assert!(Arc::ptr_eq(&p[0].upstream, &c.upstreams[0]) && Arc::ptr_eq(&p[1].upstream, &c.upstreams[0]) && !Arc::ptr_eq(&p[0], &p[1]));
+    assert!(Arc::ptr_eq(&p[2].upstream, &p[3].upstream) && !Arc::ptr_eq(&p[2], &p[3]));
+    assert!(p[4].url.is_some() && Arc::ptr_eq(&p[4].groups["grp"], &c.upstreams[0]) && p[4].implicit.lock().unwrap().contains_key("127.0.0.1:9001"));
 }
