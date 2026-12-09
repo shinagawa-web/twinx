@@ -1082,7 +1082,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
-    config.stream = stream::build_servers(stream, stream_conn_zones);
+    config.stream = stream::build_servers(stream, stream_conn_zones, &cert_caches);
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
     let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones);
     built.install(&mut config);

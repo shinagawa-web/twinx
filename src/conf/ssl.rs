@@ -429,6 +429,7 @@ pub(super) enum Load {
 pub(super) struct StreamLoad {
     pub(super) index: usize,
     pub(super) alpn: Vec<Vec<u8>>,
+    pub(super) cache: Option<usize>,
     pub(super) server: ServerLoad,
 }
 
@@ -612,8 +613,9 @@ impl Load {
                 Ok(())
             }
             Load::Stream(l) => {
-                let StreamLoad { index, alpn, server } = *l;
+                let StreamLoad { index, alpn, cache, server } = *l;
                 let ServerLoad { files, passwords, named, trust, options } = server;
+                let named = named.map(|(_, prefix)| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
                 let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
                 let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
                 let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));

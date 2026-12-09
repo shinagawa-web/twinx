@@ -233,7 +233,7 @@ pub(super) struct StreamTls {
     pub certificates: Vec<PathBuf>,
     pub keys: Vec<PathBuf>,
     pub password_file: Option<PathBuf>,
-    pub certificate_cache: Option<Arc<crate::tls::CertCache>>,
+    pub certificate_cache: Option<usize>,
     pub protocols: [bool; 2],
     pub ciphers: Option<(String, String)>,
     pub prefer: bool,
@@ -283,7 +283,7 @@ pub(super) struct StreamProxyTls {
     pub reuse: bool,
     pub files: (Option<Vec<crate::stream_proxy::Piece>>, Option<Vec<crate::stream_proxy::Piece>>, Option<PathBuf>),
     pub vars: Option<(Vec<crate::stream_proxy::Piece>, Vec<crate::stream_proxy::Piece>, PathBuf)>,
-    pub cache: Option<Arc<crate::tls::CertCache>>,
+    pub cache: Option<usize>,
     pub commands: Vec<(String, String)>,
     pub server_name: bool,
     pub protocols: [bool; 2],
@@ -315,13 +315,13 @@ impl StreamLevel {
         (s.preread, s.preread_buffer, s.half_close, s.buffer, s.nodelay, s.socket_keepalive) = (self.preread, self.preread_buffer, self.half_close, self.buffer, self.nodelay, self.socket_keepalive);
         (s.next_upstream, s.next_upstream_tries, s.next_upstream_timeout) = (self.next_upstream, self.next_upstream_tries, self.next_upstream_timeout);
         let t = self.tls;
-        (s.certificates, s.keys, s.password_file, s.certificate_cache, s.protocols, s.ciphers, s.prefer, s.conf_commands) = (t.certificates, t.keys, t.password_file, t.certificate_cache, t.protocols, t.ciphers, t.prefer, t.conf_commands);
+        (s.certificates, s.keys, s.password_file, s.protocols, s.ciphers, s.prefer, s.conf_commands) = (t.certificates, t.keys, t.password_file, t.protocols, t.ciphers, t.prefer, t.conf_commands);
         (s.verify, s.verify_depth, s.client_certificate, s.trusted_certificate, s.crl, s.ocsp, s.ocsp_responder, s.ocsp_cache) = (t.verify, t.verify_depth, t.client_certificate, t.trusted_certificate, t.crl, t.ocsp, t.ocsp_responder, t.ocsp_cache);
         (s.alpn, s.reject_handshake, s.compress, s.dhparam, s.curves, s.ticket_keys, s.sessions.tickets) = (t.alpn, t.reject_handshake, t.compress, t.dhparam, t.curves, t.ticket_keys, t.tickets);
         (s.stapling, s.sessions.cache, s.sessions.builtin, s.sessions.timeout) = (t.stapling, t.session_cache.on, t.session_cache.builtin, t.session_timeout);
         s.sessions.zone = s.sessions.zone.filter(|_| t.session_cache.shared.is_some());
         let x = self.proxy_tls;
-        (s.proxy_ssl, s.proxy_ssl_reuse, s.proxy_ssl_files, s.proxy_ssl_vars, s.proxy_ssl_cache, s.proxy_ssl_commands) = (x.slot, x.reuse, x.files, x.vars, x.cache, x.commands);
+        (s.proxy_ssl, s.proxy_ssl_reuse, s.proxy_ssl_files, s.proxy_ssl_vars, s.proxy_ssl_commands) = (x.slot, x.reuse, x.files, x.vars, x.commands);
         (s.proxy_ssl_server_name, s.proxy_ssl_protocols, s.proxy_ssl_ciphers, s.proxy_ssl_name, s.proxy_ssl_verify) = (x.server_name, x.protocols, x.ciphers, x.name, x.verify);
     }
 }
@@ -420,20 +420,22 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
     let conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>> = conn_zones.into_iter().map(Arc::new).collect();
     let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
     let proxied: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
     read.into_iter().map(|StreamRead { mut server, level, runtime }| {
         server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
         server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
-        Arc::new(server.build(level, runtime, &conn_zones))
+        Arc::new(server.build(level, runtime, (&conn_zones, cert_caches)))
     }).collect()
 }
 
 impl StreamServer {
-    pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>]) -> crate::stream_proxy::Server {
+    pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime, (conn_zones, cert_caches): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches)) -> crate::stream_proxy::Server {
         let mut server = runtime.level;
+        let cache = |id: Option<usize>| id.and_then(|id| cert_caches.get(&id).cloned().flatten());
+        (server.certificate_cache, server.proxy_ssl_cache) = (cache(plain.tls.certificate_cache), cache(plain.proxy_tls.cache));
         plain.apply(&mut server, conn_zones);
         (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (self.listen, self.sockets, self.udp_listen, self.udp_sockets);
         (server.binds, server.proxy_protocol_listen, server.ssl_listen, server.defaults) = (self.binds, self.proxy_protocol_listen, self.ssl_listen, self.defaults);
@@ -708,8 +710,8 @@ impl Builder<'_> {
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                let named = variable.then(|| (level.tls.certificate_cache.clone(), self.prefix.to_path_buf()));
-                let load = ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), server: ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named, trust, options } };
+                let named = variable.then(|| (None, self.prefix.to_path_buf()));
+                let load = ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, server: ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named, trust, options } };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Stream(Box::new(load)))));
             }
             if let Some(file) = level.tls.dhparam.as_ref().filter(|_| (!level.tls.certificates.is_empty() || level.tls.reject_handshake) && !self.analysis) {
@@ -798,7 +800,11 @@ impl Builder<'_> {
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
                 "proxy_ssl_password_file" => { p.proxy_tls.files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
-                "proxy_ssl_certificate_cache" => p.proxy_tls.cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone())).map_err(at)?,
+                "proxy_ssl_certificate_cache" => {
+                    let id = std::ptr::from_ref(d) as usize;
+                    self.cert_caches.insert(id, ssl::cert_cache_params(&d.name, &d.args).map_err(at)?);
+                    p.proxy_tls.cache = Some(id);
+                }
                 "proxy_ssl_server_name" => { p.proxy_tls.server_name = flag(d).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "proxy_ssl_protocols" => { p.proxy_tls.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "proxy_ssl_ciphers" => { p.proxy_tls.ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
@@ -839,7 +845,11 @@ impl Builder<'_> {
                 "ssl_dhparam" => p.tls.dhparam = Some(self.path(&d.args[0])),
                 "ssl_ecdh_curve" => p.tls.curves = Some(d.args[0].clone()),
                 "ssl_password_file" => p.tls.password_file = Some(self.path(&d.args[0])),
-                "ssl_certificate_cache" => p.tls.certificate_cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone())).map_err(at)?,
+                "ssl_certificate_cache" => {
+                    let id = std::ptr::from_ref(d) as usize;
+                    self.cert_caches.insert(id, ssl::cert_cache_params(&d.name, &d.args).map_err(at)?);
+                    p.tls.certificate_cache = Some(id);
+                }
                 "ssl_protocols" => p.tls.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                 "ssl_ciphers" => p.tls.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => p.tls.prefer = flag(d).map_err(at)?,

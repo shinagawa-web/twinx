@@ -574,3 +574,17 @@ fn stream_conn_zones_and_limit_conn_are_read_plain_and_built_once() {
     assert_eq!((a.len(), b.len()), (1, 2));
     assert!(Arc::ptr_eq(a[0].zone(), b[1].zone()) && !Arc::ptr_eq(b[0].zone(), b[1].zone()));
 }
+
+#[test]
+fn stream_certificate_caches_are_read_plain_by_directive_and_built_once() {
+    let text = "events { } stream { ssl_certificate_cache max=4 valid=1s; proxy_ssl_certificate_cache max=5; server { listen 127.0.0.1:9000; return a; } server { listen 127.0.0.1:9001; return a; } server { listen 127.0.0.1:9002; ssl_certificate_cache off; proxy_ssl_certificate_cache max=6 inactive=2s; return a; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    let ids: Vec<(usize, usize)> = read.stream.iter().map(|r| (r.level.tls.certificate_cache.unwrap(), r.level.proxy_tls.cache.unwrap())).collect();
+    assert_eq!((ids[0], ids[1].0 == ids[2].0), (ids[1], false));
+    assert_eq!([ids[0].0, ids[0].1, ids[2].0, ids[2].1].map(|id| read.cert_caches[&id]), [Some([4, 10, 1]), Some([5, 10, 60]), None, Some([6, 2, 60])]);
+    let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    let (a, b, d) = (&c.stream[0], &c.stream[1], &c.stream[2]);
+    assert!(Arc::ptr_eq(a.certificate_cache.as_ref().unwrap(), b.certificate_cache.as_ref().unwrap()) && d.certificate_cache.is_none());
+    assert!(Arc::ptr_eq(a.proxy_ssl_cache.as_ref().unwrap(), b.proxy_ssl_cache.as_ref().unwrap()) && !Arc::ptr_eq(a.proxy_ssl_cache.as_ref().unwrap(), d.proxy_ssl_cache.as_ref().unwrap()));
+}
