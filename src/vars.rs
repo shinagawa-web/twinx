@@ -1088,7 +1088,7 @@ pub(crate) mod tests {
         assert!(t.is_ok() && taken.is_empty(), "{taken:?}");
         assert_eq!(parse("$upstream_cache_last_modified$nope").0.unwrap_err(), "unknown \"nope\" variable");
         assert_eq!(Template::parse("$upstream_cache_last_modified").unwrap_err(), "unknown \"upstream_cache_last_modified\" variable");
-        assert!(crate::config::analysis(|| Template::parse("$upstream_cache_etag")).0.is_err());
+        assert!(Template::parse("$upstream_cache_etag").is_err());
         assert!(Template::parse_named(&Names { analyzing: true, ..Default::default() }, "$upstream_cache_etag").is_ok());
         assert!(Template::parse_in(&Names::default(), "$upstream_cache_etag").is_err());
     }

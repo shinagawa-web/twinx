@@ -41,8 +41,25 @@ fn refuse_text(text: &str) -> Refused {
     build_refusing(&parse(&format!("{events}{text}"), Path::new("t.conf")).unwrap(), &dir, &crate::host::Os).unwrap_err()
 }
 
+fn analyzed_in(text: &str, file: &Path, dir: &Path) -> (Result<Config, String>, Vec<crate::config::Note>) {
+    let mut notes = crate::config::Notes::taking();
+    let main = match crate::config::read_noting(text, file, file.parent().unwrap_or(Path::new("")), &crate::disk::Disk, &mut notes) {
+        Ok(p) => p.directives,
+        Err(e) => return (Err(e), notes.into_vec()),
+    };
+    let (built, notes) = analyze(&main, dir, &crate::host::Os, notes.into_vec());
+    (built.map_err(|r| r.error), notes)
+}
+
+fn analyzed_text(text: &str) -> (Result<Config, String>, Vec<crate::config::Note>) {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = if text.contains("events") { "" } else { "events { } " };
+    analyzed_in(&format!("{events}{text}"), Path::new("t.conf"), &dir)
+}
+
 fn analyzed(text: &str) -> (Result<Config, String>, Vec<String>) {
-    let (built, notes) = crate::config::analysis(|| build_text(text));
+    let (built, notes) = analyzed_text(text);
     (built, notes.iter().map(|n| n.to_string()).collect())
 }
 

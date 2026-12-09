@@ -10301,7 +10301,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(body("/after"), "from-set set-geo");
         assert_eq!(body("/both"), "from-map from-set");
         let text = "events { } http { server { set $proxy_host h; set $proxy_port 1; } }";
-        let (built, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).map(drop));
+        let built = crate::conf::analyze(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir(), &crate::host::Os, Vec::new()).0.map(drop).map_err(|r| r.error);
         assert_eq!(built, Ok(()));
     }
 
