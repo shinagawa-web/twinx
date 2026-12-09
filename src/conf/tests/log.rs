@@ -113,3 +113,15 @@ fn a_later_reading_error_wins_over_a_failing_log_open() {
     let e = build_text("http {\naccess_log /nonexistent/twinx-c1/a.log;\n}").unwrap_err();
     assert!(e.starts_with("open() \"/nonexistent/twinx-c1/a.log\" failed (") && e.ends_with(" in t.conf:2"), "{e}");
 }
+
+#[test]
+fn access_log_is_built_from_its_plain_value() {
+    let text = "http { log_format f $uri; access_log logs/$host.log f if=$arg_a; access_log off; server { listen 127.0.0.1:8080; } }";
+    let (a, b) = (build_text(text).unwrap(), build_text(text).unwrap());
+    let logs = &a.servers[0].level.access_log;
+    assert_eq!(logs.len(), 1);
+    assert!(matches!(logs[0].target, crate::log::Target::Path(_)) && logs[0].condition.is_some());
+    assert_eq!(format!("{logs:?}"), format!("{:?}", b.servers[0].level.access_log));
+    assert!(build_text("http { access_log off; server { listen 127.0.0.1:8080; } }").unwrap().servers[0].level.access_log.is_empty());
+    assert!(build_text("http { access_log logs/a.log nope; }").unwrap_err().contains("unknown log format \"nope\" in t.conf:1"));
+}
