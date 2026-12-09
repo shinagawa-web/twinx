@@ -39,6 +39,13 @@ fn plain_level(block: &[Directive], level: &mut LevelOf<kind::Plain>) {
         match d.name.as_str() {
             "open_log_file_cache" => level.log_cache = Some(d.args.clone()),
             "open_file_cache" => level.open_file_cache = Some(d.args.clone()),
+            "proxy_cache" => level.proxy_cache = Some(d.args[0].clone()),
+            "fastcgi_cache" => level.fastcgi_cache = Some(d.args[0].clone()),
+            "scgi_cache" => level.scgi_cache = Some(d.args[0].clone()),
+            "uwsgi_cache" => level.uwsgi_cache = Some(d.args[0].clone()),
+            "resolver" => level.resolver = Some(d.args.clone()),
+            "quic_host_key" => level.quic_host_key = Some(std::path::PathBuf::from(&d.args[0])),
+            "ssl_certificate_cache" => level.ssl_certificate_cache = Some(d.args.clone()),
             _ => {}
         }
     }

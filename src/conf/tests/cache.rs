@@ -267,4 +267,32 @@ fn plain_levels_convert_to_the_runtime_levels() {
     }
     assert_eq!(plain[0].locations[1].open_file_cache, Some(vec!["max=5".to_string(), "inactive=30s".to_string()]));
     assert_eq!(plain[1].locations[0].log_cache, Some(vec!["max=7".to_string()]));
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plain-host.key"), "k".repeat(32)).unwrap();
+    let text = "events { } http { proxy_cache_path c keys_zone=Z:1m; resolver 127.0.0.1 valid=5s; quic_host_key plain-host.key; ssl_certificate_cache max=4; fastcgi_cache Z; server { listen 127.0.0.1:8080; proxy_cache Z; resolver 127.0.0.2; ssl_certificate_cache off; location /a { proxy_cache off; scgi_cache Z; location /a/b { uwsgi_cache Z; resolver 127.0.0.3 ipv6=off; } } location /c { } } server { listen 127.0.0.1:8081; quic_host_key plain-host.key; ssl_certificate_cache max=9 valid=1m; location /d { fastcgi_cache off; } } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let c = build_text(text).unwrap();
+    let plain = plain::plain_servers(&main);
+    assert_eq!(c.caches.len(), 1);
+    let zone = |p: &Option<String>| format!("{:?}", p.as_deref().filter(|a| *a != "off").map(|a| { assert_eq!(a, "Z"); CacheZone::Fixed(c.caches[0].clone()) }));
+    let resolver = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(|a| crate::resolver::Resolver::parse(a, "").map(Arc::new)).transpose().unwrap());
+    let key = |p: &Option<std::path::PathBuf>| format!("{:?}", p.as_ref().map(|path| { let key = crate::conf::quic::HostKey::default(); crate::conf::quic::Load { path: dir.join(path), at: String::new(), key: key.clone() }.run().unwrap(); key }));
+    let certs = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(|a| crate::conf::ssl::cert_cache("ssl_certificate_cache", a)).transpose().map(Option::flatten).unwrap());
+    assert_eq!(plain.len(), c.servers.len());
+    for (p, s) in plain.iter().zip(&c.servers) {
+        assert_eq!(p.locations.len(), s.locations.len());
+        for (p, r) in std::iter::once(&p.level).chain(&p.locations).zip(std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))) {
+            for (p, r) in [(&p.proxy_cache, &r.proxy_cache), (&p.fastcgi_cache, &r.fastcgi_cache), (&p.scgi_cache, &r.scgi_cache), (&p.uwsgi_cache, &r.uwsgi_cache)] {
+                assert_eq!(zone(p), format!("{r:?}"));
+            }
+            assert_eq!(resolver(&p.resolver), format!("{:?}", r.resolver));
+            assert_eq!(key(&p.quic_host_key), format!("{:?}", r.quic_host_key));
+            assert_eq!(certs(&p.ssl_certificate_cache), format!("{:?}", r.ssl_certificate_cache));
+        }
+    }
+    assert_eq!(plain[0].locations[1].resolver, Some(vec!["127.0.0.3".to_string(), "ipv6=off".to_string()]));
+    assert_eq!(plain[0].locations[0].proxy_cache.as_deref(), Some("off"));
+    assert_eq!(plain[1].locations[0].fastcgi_cache.as_deref(), Some("off"));
+    assert!(c.servers[0].locations[1].level.uwsgi_cache.is_some() && c.servers[1].level.quic_host_key.is_some());
 }
