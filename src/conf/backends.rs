@@ -112,8 +112,8 @@ pub(super) const BACKENDS_DIRECTIVES: &[Spec] = &[
 ];
 
 macro_rules! backends_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub fastcgi: Option<K::Proxy>,
-    pub memcached: Option<K::Proxy>,
+    pub fastcgi: K::Proxy,
+    pub memcached: K::Proxy,
     pub memcached_gzip_flag: u32,
     pub memcached_next_upstream: Vec<String> = vec!["error".into(), "timeout".into()],
     pub memcached_bind: Option<(Template, bool)>,

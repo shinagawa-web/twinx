@@ -557,10 +557,10 @@ pub mod kind {
     use std::sync::Arc;
 
     pub trait Kind {
-        type LogCache: Debug + Clone;
-        type FileCache: Debug + Clone;
-        type CacheZone: Debug + Clone;
-        type Proxy: Debug + Clone;
+        type LogCache: Debug + Clone + Default;
+        type FileCache: Debug + Clone + Default;
+        type CacheZone: Debug + Clone + Default;
+        type Proxy: Debug + Clone + Default;
     }
 
     #[allow(dead_code)]
@@ -571,17 +571,17 @@ pub mod kind {
     pub struct Runtime;
 
     impl Kind for Plain {
-        type LogCache = ();
-        type FileCache = ();
-        type CacheZone = crate::vars::Template;
-        type Proxy = ();
+        type LogCache = bool;
+        type FileCache = bool;
+        type CacheZone = Option<crate::vars::Template>;
+        type Proxy = bool;
     }
 
     impl Kind for Runtime {
-        type LogCache = Arc<crate::log::Cache>;
-        type FileCache = Arc<crate::ofc::Cache>;
-        type CacheZone = super::CacheZone;
-        type Proxy = Arc<super::Proxy>;
+        type LogCache = Option<Arc<crate::log::Cache>>;
+        type FileCache = Option<Arc<crate::ofc::Cache>>;
+        type CacheZone = Option<super::CacheZone>;
+        type Proxy = Option<Arc<super::Proxy>>;
     }
 }
 
