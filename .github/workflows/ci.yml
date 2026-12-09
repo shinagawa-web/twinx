@@ -258,7 +258,9 @@ jobs:
       - name: Build twinx-engine for wasm32-unknown-unknown
         if: steps.changed.outputs.build == 'true'
         run: |
-          rustup toolchain install --profile minimal --target wasm32-unknown-unknown
+          rustup toolchain install --profile minimal
+          rustup target add wasm32-unknown-unknown
+          rustup show active-toolchain
           cargo build -p twinx-engine --target wasm32-unknown-unknown --release --locked
           ls -l target/wasm32-unknown-unknown/release/libtwinx_engine.rlib
 
