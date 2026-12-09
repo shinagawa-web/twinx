@@ -295,4 +295,36 @@ fn plain_levels_convert_to_the_runtime_levels() {
     assert_eq!(plain[0].locations[0].proxy_cache.as_deref(), Some("off"));
     assert_eq!(plain[1].locations[0].fastcgi_cache.as_deref(), Some("off"));
     assert!(c.servers[0].locations[1].level.uwsgi_cache.is_some() && c.servers[1].level.quic_host_key.is_some());
+    let text = "events { } error_log stderr warn; http { limit_req_zone $uri zone=r:1m rate=1r/s; limit_conn_zone $uri zone=k:1m; limit_conn_zone $uri zone=n:1m; limit_req zone=r; access_log off; server { listen 127.0.0.1:8080; limit_conn k 2; limit_conn n 3; access_log a.log; access_log b.log combined; error_log stderr error; location /a { limit_req zone=r burst=4; proxy_pass http://127.0.0.1:9000; location /a/b { fastcgi_pass 127.0.0.1:9001; access_log off; } location /a/g { grpc_pass 127.0.0.1:9002; } } location /c { memcached_pass 127.0.0.1:11211; error_log stderr info; error_log stderr crit; } } server { listen 127.0.0.1:8081; location /d { uwsgi_pass 127.0.0.1:9003; } location /e { scgi_pass 127.0.0.1:9004; } } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let c = build_text(text).unwrap();
+    let plain = plain::plain_servers(&main);
+    let target = |p: &Option<Box<Pass>>| p.as_ref().map(|p| p.target.clone());
+    assert_eq!(plain.len(), c.servers.len());
+    for (p, s) in plain.iter().zip(&c.servers) {
+        assert_eq!(p.locations.len(), s.locations.len());
+        for (p, r) in std::iter::once(&p.level).chain(&p.locations).zip(std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))) {
+            assert_eq!((p.limit_req.len(), p.limit_conn.len()), (r.limit_req.len(), r.limit_conn.len()));
+            assert_eq!(p.access_log.iter().filter(|a| a[0] != "off").count(), r.access_log.len());
+            assert_eq!(p.error_log.len(), r.error_log.len());
+            for (p, r) in [(&p.proxy, &r.proxy), (&p.fastcgi, &r.fastcgi), (&p.memcached, &r.memcached)] {
+                assert_eq!(p.is_some(), r.is_some());
+            }
+            assert_eq!(p.proxy.as_ref().is_some_and(|p| p.module == PassModule::Grpc), r.grpc);
+            assert_eq!(p.proxy.as_ref().is_some_and(|p| p.module == PassModule::Uwsgi), r.uwsgi);
+            assert_eq!(p.proxy.as_ref().is_some_and(|p| p.module == PassModule::Scgi), r.scgi);
+        }
+    }
+    assert_eq!(target(&plain[0].level.proxy), None);
+    assert_eq!(target(&plain[0].locations[0].proxy).as_deref(), Some("http://127.0.0.1:9000"));
+    assert_eq!((target(&plain[0].locations[1].proxy), target(&plain[0].locations[1].fastcgi).as_deref()), (None, Some("127.0.0.1:9001")));
+    assert_eq!(target(&plain[0].locations[2].proxy).as_deref(), Some("127.0.0.1:9002"));
+    assert_eq!(target(&plain[0].locations[3].memcached).as_deref(), Some("127.0.0.1:11211"));
+    assert_eq!(plain[0].locations[0].limit_req, vec![vec!["zone=r".to_string(), "burst=4".to_string()]]);
+    assert_eq!(plain[0].locations[1].limit_req.len(), 1);
+    assert_eq!(plain[0].level.limit_conn.len(), 2);
+    assert_eq!(plain[1].level.access_log, vec![vec!["off".to_string()]]);
+    assert_eq!(plain[1].level.error_log, vec![vec!["stderr".to_string(), "warn".to_string()]]);
+    assert_eq!(plain[0].locations[3].error_log.len(), 2);
+    assert!(c.servers[0].locations[0].level.proxy.is_some() && c.servers[1].locations[1].level.scgi);
 }
