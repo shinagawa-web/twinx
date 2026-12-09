@@ -31,7 +31,17 @@ pub(super) type CertCaches = HashMap<usize, Option<[u64; 3]>>;
 
 pub(super) type BuiltCertCaches = HashMap<usize, Option<Arc<crate::tls::CertCache>>>;
 
-pub(super) type Limits = (HashMap<usize, Vec<crate::limit::Limit>>, HashMap<usize, Vec<crate::limit::ConnLimit>>);
+pub(super) type Limits = (HashMap<usize, Vec<crate::limit::ReqPlain>>, HashMap<usize, Vec<crate::limit::ConnPlain>>);
+
+pub(super) type LimitZones = (Vec<crate::limit::Zone>, Vec<crate::limit::ConnZone>);
+
+pub(super) type BuiltLimits = (HashMap<usize, Vec<crate::limit::Limit>>, HashMap<usize, Vec<crate::limit::ConnLimit>>);
+
+pub(super) fn build_limits((reqs, conns): Limits, (req_zones, conn_zones): LimitZones) -> BuiltLimits {
+    let req_zones: Vec<Arc<crate::limit::Zone>> = req_zones.into_iter().map(Arc::new).collect();
+    let conn_zones: Vec<Arc<crate::limit::ConnZone>> = conn_zones.into_iter().map(Arc::new).collect();
+    (reqs.into_iter().map(|(id, p)| (id, crate::limit::built(&p, &req_zones))).collect(), conns.into_iter().map(|(id, p)| (id, crate::limit::built_conn(&p, &conn_zones))).collect())
+}
 
 pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     let mut servers = Vec::new();
@@ -55,7 +65,7 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 
 type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4], <kind::Runtime as kind::Kind>::CertCache);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &Limits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
     let (mut files, mut logs, mut resolvers, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let resolver: fn(&[String]) -> Result<Option<Arc<Resolver>>, String> = if names.analyzing { analyzed_resolver } else { resolver };
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
@@ -101,7 +111,7 @@ fn set_passes(level: &mut Level, ids: Ids, passes: &HashMap<usize, Arc<Proxy>>) 
     [level.proxy, level.fastcgi, level.memcached] = ids.map(|id| id.and_then(|id| passes.get(&id).cloned()));
 }
 
-fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&Limits, &AccessLogs, &ErrorLogs)) {
+fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&BuiltLimits, &AccessLogs, &ErrorLogs)) {
     for op in &mut level.script {
         if let Op::If(_, _, inner, _) = op { set_nearest(Arc::make_mut(inner), ids, lists) }
     }
