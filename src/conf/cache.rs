@@ -217,7 +217,34 @@ pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
     (levels.iter().sum::<usize>() <= 10).then_some(levels)
 }
 
+pub(super) fn file_cache(args: &[String]) -> Result<Option<Arc<crate::ofc::Cache>>, String> {
+    let (mut off, mut max, mut inactive) = (false, 0, 60);
+    for a in args {
+        let bad = || format!("invalid \"open_file_cache\" parameter \"{a}\"");
+        let digits = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
+        if let Some(v) = a.strip_prefix("max=") {
+            max = Some(v).filter(|v| digits(v)).and_then(|v| v.parse::<i64>().ok()).filter(|&n| n > 0).ok_or_else(bad)?;
+        } else if let Some(v) = a.strip_prefix("inactive=") {
+            inactive = crate::expires::parse_time(v).filter(|&t| t >= 0).ok_or_else(bad)?;
+        } else if a == "off" {
+            off = true;
+        } else {
+            return Err(bad());
+        }
+    }
+    if off { return Ok(None); }
+    if max == 0 { return Err("\"open_file_cache\" must have the \"max\" parameter".into()); }
+    Ok(Some(Arc::new(crate::ofc::Cache::new(max as usize, inactive as u64))))
+}
+
 impl Builder<'_> {
+    pub(super) fn cache_zone(&self, directive: &str, a: &str) -> Result<Option<CacheZone>, String> {
+        match self.template(a)? {
+            t if t.fixed().is_none() => Ok(Some(CacheZone::Named(t, Arc::new(self.zones.clone())))),
+            _ => (a != "off").then(|| self.zones.get(a).cloned().map(CacheZone::Fixed).ok_or_else(|| format!("\"{directive}\" zone \"{a}\" is unknown"))).transpose(),
+        }
+    }
+
     pub(super) fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
@@ -235,10 +262,7 @@ impl Builder<'_> {
             }
             "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
-                let zone = match self.template(&d.args[0]).map_err(at)? {
-                t if t.fixed().is_none() => Some(CacheZone::Named(t, Arc::new(self.zones.clone()))),
-                _ => (d.args[0] != "off").then(|| self.zones.get(&d.args[0]).cloned().map(CacheZone::Fixed).ok_or_else(|| at(format!("\"{}\" zone \"{}\" is unknown", d.name, d.args[0])))).transpose()?,
-                };
+                let zone = self.cache_zone(&d.name, &d.args[0]).map_err(at)?;
                 match d.name.as_str() { "proxy_cache" => level.proxy_cache = zone, "scgi_cache" => level.scgi_cache = zone, "uwsgi_cache" => level.uwsgi_cache = zone, _ => level.fastcgi_cache = zone }
             }
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {
@@ -317,26 +341,7 @@ impl Builder<'_> {
             "scgi_max_temp_file_size" => level.scgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "uwsgi_temp_file_write_size" => level.uwsgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "uwsgi_max_temp_file_size" => level.uwsgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-            "open_file_cache" => {
-                let (mut off, mut max, mut inactive) = (false, 0, 60);
-                for a in &d.args {
-                    let bad = || at(format!("invalid \"open_file_cache\" parameter \"{a}\""));
-                    let digits = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
-                    if let Some(v) = a.strip_prefix("max=") {
-                        max = Some(v).filter(|v| digits(v)).and_then(|v| v.parse::<i64>().ok()).filter(|&n| n > 0).ok_or_else(bad)?;
-                    } else if let Some(v) = a.strip_prefix("inactive=") {
-                        inactive = crate::expires::parse_time(v).filter(|&t| t >= 0).ok_or_else(bad)?;
-                    } else if a == "off" {
-                        off = true;
-                    } else {
-                        return Err(bad());
-                    }
-                }
-                level.open_file_cache = if off { None } else {
-                    if max == 0 { return Err(at("\"open_file_cache\" must have the \"max\" parameter".into())); }
-                    Some(Arc::new(crate::ofc::Cache::new(max as usize, inactive as u64)))
-                };
-            }
+            "open_file_cache" => level.open_file_cache = file_cache(&d.args).map_err(at)?,
             "open_file_cache_valid" => level.open_file_cache_use.valid = seconds(&d.args[0]).map_err(|_| invalid())?.as_secs(),
             "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
                 .ok_or_else(|| at("\"open_file_cache_min_uses\" directive invalid number".into()))? as u64,
