@@ -147,7 +147,8 @@ impl Builder<'_> {
         (self.limit_zones, self.conn_zones) = (req?, conn?);
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
-        let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| Server { at: d.at.clone(), ..s })).collect::<Result<_, _>>()?;
+        let servers: Vec<Server> = servers.map(|d| { self.later = later_upstreams(block, d); self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| Server { at: d.at.clone(), ..s }) }).collect::<Result<_, _>>()?;
+        self.later.clear();
         if servers.iter().any(|s| s.level.large_header_buffers.1 < s.level.connection_pool) { return Err("the \"large_client_header_buffers\" size must be equal to or greater than \"connection_pool_size\"".into()) }
         certified(self, &servers, &block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect::<Vec<_>>())?;
         let tls: Vec<SocketAddr> = servers.iter().flat_map(|s| s.ssl.iter().copied()).collect();

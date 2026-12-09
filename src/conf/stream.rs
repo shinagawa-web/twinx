@@ -659,6 +659,7 @@ impl Builder<'_> {
         let mut ats = Vec::new();
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
+            self.later = later_upstreams(block, d);
             let (mut server, level) = self.stream_level(inner, SSRV, Context::StreamServer, top.clone(), top_plain.clone())?;
             let defaults: Vec<SocketAddr> = servers.iter().flat_map(|s| s.defaults.iter().copied()).collect();
             let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
@@ -755,7 +756,7 @@ impl Builder<'_> {
                         Some(group) => s.group = Some(group.clone()),
                         None if d.args[0].rsplit_once(':').is_some_and(|(name, _)| self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))) => {
                             let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();
-                            return Err(at(port_refused(name, port)));
+                            return Err(at(port_refused(self.written(name), port)));
                         }
                         None => match stream_upstream(self.host, &d.args[0]) {
                             Ok(addr) => p.pass = Some(addr),
