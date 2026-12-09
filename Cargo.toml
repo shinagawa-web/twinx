@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/engine"]
+members = ["crates/engine", "crates/engine-wasm"]
 default-members = [".", "crates/engine"]
 
 [dependencies]
