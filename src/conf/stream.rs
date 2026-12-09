@@ -212,11 +212,67 @@ pub(super) struct StreamLevel {
     pub next_upstream: bool,
     pub next_upstream_tries: usize,
     pub next_upstream_timeout: Duration,
+    pub tls: StreamTls,
+    pub proxy_tls: StreamProxyTls,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StreamTls {
+    pub certificates: Vec<PathBuf>,
+    pub keys: Vec<PathBuf>,
+    pub password_file: Option<PathBuf>,
+    pub certificate_cache: Option<Arc<crate::tls::CertCache>>,
+    pub protocols: [bool; 2],
+    pub ciphers: Option<(String, String)>,
+    pub prefer: bool,
+    pub conf_commands: Vec<(String, String)>,
+    pub verify: u8,
+    pub verify_depth: usize,
+    pub client_certificate: Option<PathBuf>,
+    pub trusted_certificate: Option<PathBuf>,
+    pub crl: Option<PathBuf>,
+    pub ocsp: Option<bool>,
+    pub ocsp_responder: Option<String>,
+    pub ocsp_cache: Option<String>,
+    pub alpn: Vec<Vec<u8>>,
+    pub reject_handshake: bool,
+    pub compress: bool,
+    pub dhparam: Option<PathBuf>,
+    pub curves: Option<String>,
+    pub ticket_keys: Vec<PathBuf>,
+    pub tickets: bool,
+}
+
+impl Default for StreamTls {
+    fn default() -> StreamTls {
+        StreamTls { certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), reject_handshake: false, compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), tickets: crate::tls::Sessions::default().tickets }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct StreamProxyTls {
+    pub slot: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>>,
+    pub reuse: bool,
+    pub files: (Option<Vec<crate::stream_proxy::Piece>>, Option<Vec<crate::stream_proxy::Piece>>, Option<PathBuf>),
+    pub vars: Option<(Vec<crate::stream_proxy::Piece>, Vec<crate::stream_proxy::Piece>, PathBuf)>,
+    pub cache: Option<Arc<crate::tls::CertCache>>,
+    pub commands: Vec<(String, String)>,
+    pub server_name: bool,
+    pub protocols: [bool; 2],
+    pub ciphers: Option<String>,
+    pub name: Option<Vec<crate::stream_proxy::Piece>>,
+    pub verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
+}
+
+impl Default for StreamProxyTls {
+    fn default() -> StreamProxyTls {
+        StreamProxyTls { slot: None, reuse: true, files: (None, None, None), vars: None, cache: None, commands: Vec::new(), server_name: false, protocols: [true, true], ciphers: None, name: None, verify: (false, None, None, 1) }
+    }
 }
 
 impl Default for StreamLevel {
     fn default() -> StreamLevel {
-        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO }
+        StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default() }
     }
 }
 
@@ -228,6 +284,13 @@ impl StreamLevel {
         (s.server_name, s.names, s.name_regexes) = (self.server_name, self.names, self.name_regexes);
         (s.preread, s.preread_buffer, s.half_close, s.buffer, s.nodelay, s.socket_keepalive) = (self.preread, self.preread_buffer, self.half_close, self.buffer, self.nodelay, self.socket_keepalive);
         (s.next_upstream, s.next_upstream_tries, s.next_upstream_timeout) = (self.next_upstream, self.next_upstream_tries, self.next_upstream_timeout);
+        let t = self.tls;
+        (s.certificates, s.keys, s.password_file, s.certificate_cache, s.protocols, s.ciphers, s.prefer, s.conf_commands) = (t.certificates, t.keys, t.password_file, t.certificate_cache, t.protocols, t.ciphers, t.prefer, t.conf_commands);
+        (s.verify, s.verify_depth, s.client_certificate, s.trusted_certificate, s.crl, s.ocsp, s.ocsp_responder, s.ocsp_cache) = (t.verify, t.verify_depth, t.client_certificate, t.trusted_certificate, t.crl, t.ocsp, t.ocsp_responder, t.ocsp_cache);
+        (s.alpn, s.reject_handshake, s.compress, s.dhparam, s.curves, s.ticket_keys, s.sessions.tickets) = (t.alpn, t.reject_handshake, t.compress, t.dhparam, t.curves, t.ticket_keys, t.tickets);
+        let x = self.proxy_tls;
+        (s.proxy_ssl, s.proxy_ssl_reuse, s.proxy_ssl_files, s.proxy_ssl_vars, s.proxy_ssl_cache, s.proxy_ssl_commands) = (x.slot, x.reuse, x.files, x.vars, x.cache, x.commands);
+        (s.proxy_ssl_server_name, s.proxy_ssl_protocols, s.proxy_ssl_ciphers, s.proxy_ssl_name, s.proxy_ssl_verify) = (x.server_name, x.protocols, x.ciphers, x.name, x.verify);
     }
 }
 
@@ -556,37 +619,37 @@ impl Builder<'_> {
             let defaults: Vec<SocketAddr> = servers.iter().flat_map(|s| s.defaults.iter().copied()).collect();
             let plain = stream_server(self.host, d, &defaults, &mut self.ignored)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
-            if !server.certificates.is_empty() {
-                if [1, 2].contains(&server.verify) && server.client_certificate.is_none() && server.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
-                if server.ocsp.is_some() && server.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
-                if let Some(url) = server.ocsp_responder.as_ref().filter(|u| server.ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
+            if !level.tls.certificates.is_empty() {
+                if [1, 2].contains(&level.tls.verify) && level.tls.client_certificate.is_none() && level.tls.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
+                if level.tls.ocsp.is_some() && level.tls.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
+                if let Some(url) = level.tls.ocsp_responder.as_ref().filter(|u| level.tls.ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
             }
-            if !server.certificates.is_empty() || server.reject_handshake {
-                if server.stapling.0 && server.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
+            if !level.tls.certificates.is_empty() || level.tls.reject_handshake {
+                if server.stapling.0 && level.tls.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
             }
-            if !server.certificates.is_empty() && !crate::config::analyzing() {
-                if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
-                let ocsp = server.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: server.ocsp_responder.clone(), cache: server.ocsp_cache.clone() });
-                let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: server.compress, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: server.curves.clone(), crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: server.ticket_keys.clone(), stapling: server.stapling.0.then(|| server.stapling.1.clone()), client_ca: server.client_certificate.clone(), tls13: None, ktls: false };
-                let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
-                let trust: Vec<PathBuf> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
-                if let Some((list, at)) = &server.ciphers {
-                    crate::tls::server_ciphers(list, server.protocols).map_err(|e| format!("{e} in {at}"))?;
+            if !level.tls.certificates.is_empty() && !crate::config::analyzing() {
+                if level.tls.keys.len() < level.tls.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", level.tls.certificates[level.tls.keys.len()].display())) }
+                let ocsp = level.tls.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
+                let mut options = crate::tls::Options { verify: level.tls.verify > 0, sessions: crate::tls::Sessions { tickets: level.tls.tickets, ..server.sessions }, compress: level.tls.compress, ciphers: None, protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone(), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: server.stapling.0.then(|| server.stapling.1.clone()), client_ca: level.tls.client_certificate.clone(), tls13: None, ktls: false };
+                let client_ca = level.tls.client_certificate.as_ref().filter(|_| level.tls.verify > 0);
+                let trust: Vec<PathBuf> = [level.tls.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
+                if let Some((list, at)) = &level.tls.ciphers {
+                    crate::tls::server_ciphers(list, level.tls.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
-                let extra = server_conf_commands("ssl_conf_command", &server.conf_commands, &mut options)?;
-                let files: Vec<(PathBuf, PathBuf)> = server.certificates.iter().zip(&server.keys).chain(extra[0].iter().zip(&extra[1])).map(|(c, k)| (c.clone(), k.clone())).collect();
+                let extra = server_conf_commands("ssl_conf_command", &level.tls.conf_commands, &mut options)?;
+                let files: Vec<(PathBuf, PathBuf)> = level.tls.certificates.iter().zip(&level.tls.keys).chain(extra[0].iter().zip(&extra[1])).map(|(c, k)| (c.clone(), k.clone())).collect();
                 let variable = files.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$')));
                 if variable {
                     let template = |p: &Path| crate::stream_proxy::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                let named = variable.then(|| (server.certificate_cache.clone(), self.prefix.to_path_buf()));
-                let load = ssl::StreamLoad { index: servers.len(), alpn: server.alpn.clone(), server: ssl::ServerLoad { files, passwords: server.password_file.clone(), named, trust, options } };
+                let named = variable.then(|| (level.tls.certificate_cache.clone(), self.prefix.to_path_buf()));
+                let load = ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), server: ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named, trust, options } };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Stream(Box::new(load)))));
             }
-            if let Some(file) = server.dhparam.as_ref().filter(|_| (!server.certificates.is_empty() || server.reject_handshake) && !crate::config::analyzing()) {
+            if let Some(file) = level.tls.dhparam.as_ref().filter(|_| (!level.tls.certificates.is_empty() || level.tls.reject_handshake) && !crate::config::analyzing()) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
             servers.push(Arc::new(plain.build(level, StreamRuntime { level: server, tls: None })));
@@ -648,77 +711,77 @@ impl Builder<'_> {
                 }
                 "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
                 "upstream" => {}
-                "ssl_reject_handshake" => s.reject_handshake = flag(d).map_err(at)?,
+                "ssl_reject_handshake" => p.tls.reject_handshake = flag(d).map_err(at)?,
                 "ssl_stapling" => s.stapling.0 = flag(d).map_err(at)?,
                 "ssl_stapling_verify" => s.stapling.1.verify = flag(d).map_err(at)?,
                 "ssl_stapling_responder" => s.stapling.1.responder = Some(d.args[0].clone()),
                 "ssl_stapling_file" => s.stapling.1.file = Some(self.path(&d.args[0])),
                 "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
-                "proxy_ssl_session_reuse" => { s.proxy_ssl_reuse = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "proxy_ssl_session_reuse" => { p.proxy_tls.reuse = flag(d).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "proxy_ssl_certificate" | "proxy_ssl_certificate_key" => {
                     let pieces = match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                         Ok(pieces) => pieces,
                         Err(name) => { stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; continue }
                     };
-                    if d.name == "proxy_ssl_certificate" { s.proxy_ssl_files.0 = Some(pieces) } else { s.proxy_ssl_files.1 = Some(pieces) }
-                    proxy_ssl.get_or_insert(s.proxy_ssl.is_some());
+                    if d.name == "proxy_ssl_certificate" { p.proxy_tls.files.0 = Some(pieces) } else { p.proxy_tls.files.1 = Some(pieces) }
+                    proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
-                "proxy_ssl_password_file" => { s.proxy_ssl_files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
-                "proxy_ssl_certificate_cache" => s.proxy_ssl_cache = cert_cache(&d.name, &d.args).map_err(at)?,
-                "proxy_ssl_server_name" => { s.proxy_ssl_server_name = flag(d).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
-                "proxy_ssl_protocols" => { s.proxy_ssl_protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
-                "proxy_ssl_ciphers" => { s.proxy_ssl_ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(s.proxy_ssl.is_some()); }
+                "proxy_ssl_password_file" => { p.proxy_tls.files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
+                "proxy_ssl_certificate_cache" => p.proxy_tls.cache = cert_cache(&d.name, &d.args).map_err(at)?,
+                "proxy_ssl_server_name" => { p.proxy_tls.server_name = flag(d).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
+                "proxy_ssl_protocols" => { p.proxy_tls.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
+                "proxy_ssl_ciphers" => { p.proxy_tls.ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "server_names_hash_bucket_size" | "server_names_hash_max_size" | "variables_hash_bucket_size" | "variables_hash_max_size"
                 | "map_hash_bucket_size" | "map_hash_max_size" => {}
                 "resolver" if d.args == ["off"] => s.resolver = None,
                 "resolver" => s.resolver = Some(self.resolver(d).map_err(at)?),
                 "proxy_ssl_verify" | "proxy_ssl_trusted_certificate" | "proxy_ssl_crl" | "proxy_ssl_verify_depth" => {
-                    let v = &mut s.proxy_ssl_verify;
+                    let v = &mut p.proxy_tls.verify;
                     match d.name.as_str() {
                         "proxy_ssl_verify" => v.0 = flag(d).map_err(at)?,
                         "proxy_ssl_trusted_certificate" => v.1 = Some(self.path(&d.args[0])),
                         "proxy_ssl_crl" => v.2 = Some(self.path(&d.args[0])),
                         _ => v.3 = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
                     }
-                    proxy_ssl.get_or_insert(s.proxy_ssl.is_some());
+                    proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
                 "proxy_ssl_name" => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
-                    Ok(pieces) => s.proxy_ssl_name = Some(pieces),
+                    Ok(pieces) => p.proxy_tls.name = Some(pieces),
                     Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "proxy_ssl_conf_command" => {
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     commands.get_or_insert_default().push((d.args[0].clone(), value));
-                    proxy_ssl.get_or_insert(s.proxy_ssl.is_some());
+                    proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
                 "ssl_session_cache" => (s.sessions.cache, s.sessions.builtin, s.sessions.zone) = self.session_cache(d)?,
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path_or_template(&d.args[0])),
                 "ssl_certificate_key" => keys.get_or_insert_default().push(if d.args[0].contains('$') { PathBuf::from(&d.args[0]) } else { crate::tls::key_path(self.prefix, &d.args[0]) }),
-                "ssl_session_tickets" => s.sessions.tickets = flag(d).map_err(at)?,
+                "ssl_session_tickets" => p.tls.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => s.sessions.timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
-                "ssl_certificate_compression" => s.compress = flag(d).map_err(at)?,
-                "ssl_dhparam" => s.dhparam = Some(self.path(&d.args[0])),
-                "ssl_ecdh_curve" => s.curves = Some(d.args[0].clone()),
-                "ssl_password_file" => s.password_file = Some(self.path(&d.args[0])),
-                "ssl_certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
-                "ssl_protocols" => s.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
-                "ssl_ciphers" => s.ciphers = Some((d.args[0].clone(), d.at.clone())),
-                "ssl_prefer_server_ciphers" => s.prefer = flag(d).map_err(at)?,
-                "ssl_verify_client" => s.verify = verify_client(&d.args[0]).map_err(at)?,
-                "ssl_verify_depth" => s.verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
-                "ssl_client_certificate" => s.client_certificate = Some(self.path(&d.args[0])),
-                "ssl_trusted_certificate" => s.trusted_certificate = Some(self.path(&d.args[0])),
-                "ssl_crl" => s.crl = Some(self.path(&d.args[0])),
-                "ssl_ocsp" => s.ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
-                "ssl_ocsp_responder" => s.ocsp_responder = Some(d.args[0].clone()),
+                "ssl_certificate_compression" => p.tls.compress = flag(d).map_err(at)?,
+                "ssl_dhparam" => p.tls.dhparam = Some(self.path(&d.args[0])),
+                "ssl_ecdh_curve" => p.tls.curves = Some(d.args[0].clone()),
+                "ssl_password_file" => p.tls.password_file = Some(self.path(&d.args[0])),
+                "ssl_certificate_cache" => p.tls.certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
+                "ssl_protocols" => p.tls.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
+                "ssl_ciphers" => p.tls.ciphers = Some((d.args[0].clone(), d.at.clone())),
+                "ssl_prefer_server_ciphers" => p.tls.prefer = flag(d).map_err(at)?,
+                "ssl_verify_client" => p.tls.verify = verify_client(&d.args[0]).map_err(at)?,
+                "ssl_verify_depth" => p.tls.verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"{}\" directive", d.args[0], d.name)))?,
+                "ssl_client_certificate" => p.tls.client_certificate = Some(self.path(&d.args[0])),
+                "ssl_trusted_certificate" => p.tls.trusted_certificate = Some(self.path(&d.args[0])),
+                "ssl_crl" => p.tls.crl = Some(self.path(&d.args[0])),
+                "ssl_ocsp" => p.tls.ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
+                "ssl_ocsp_responder" => p.tls.ocsp_responder = Some(d.args[0].clone()),
                 "ssl_ocsp_cache" => {
                     let zone = ssl::ocsp_zone(&d.args[0]).map_err(at)?;
                     if let Some((name, size)) = zone.clone() {
                         let load = ssl::Load::OcspZone { name, size, at: d.at.clone() };
                         if crate::config::analyzing() { load.run()? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
                     }
-                    s.ocsp_cache = zone.map(|z| z.0);
+                    p.tls.ocsp_cache = zone.map(|z| z.0);
                 }
                 "ssl_conf_command" => {
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
@@ -726,7 +789,7 @@ impl Builder<'_> {
                 }
                 "ssl_alpn" => {
                     if d.args.iter().any(|a| a.len() > 255) { return Err(at("\"ssl_alpn\" directive protocol too long".into())) }
-                    s.alpn = d.args.iter().map(|a| a.as_bytes().to_vec()).collect();
+                    p.tls.alpn = d.args.iter().map(|a| a.as_bytes().to_vec()).collect();
                 }
                 "set" => match crate::stream_proxy::template_with(&d.args[1], &self.stream_maps) {
                     Ok(pieces) => s.sets.push((d.args[0][1..].to_ascii_lowercase(), pieces)),
@@ -758,26 +821,26 @@ impl Builder<'_> {
         if let Some(conns) = conns { s.conn_limits = conns }
         if let Some(logs) = logs { s.logs = logs }
         if let Some(errors) = errors { s.error_log = errors }
-        if let Some(certificates) = certificates { s.certificates = certificates }
-        if let Some(keys) = keys { s.keys = keys }
-        if let Some(commands) = commands { s.proxy_ssl_commands = commands }
-        if let Some(commands) = ssl_commands { s.conf_commands = commands }
-        if let Some(keys) = ticket_keys { s.ticket_keys = keys }
+        if let Some(certificates) = certificates { p.tls.certificates = certificates }
+        if let Some(keys) = keys { p.tls.keys = keys }
+        if let Some(commands) = commands { p.proxy_tls.commands = commands }
+        if let Some(commands) = ssl_commands { p.tls.conf_commands = commands }
+        if let Some(keys) = ticket_keys { p.tls.ticket_keys = keys }
         if let Some(on) = proxy_ssl {
             let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
-            let names = s.proxy_ssl_files.0.clone().zip(s.proxy_ssl_files.1.clone()).filter(|(c, _)| !c.is_empty());
+            let names = p.proxy_tls.files.0.clone().zip(p.proxy_tls.files.1.clone()).filter(|(c, _)| !c.is_empty());
             let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
-            s.proxy_ssl_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
+            p.proxy_tls.vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
             if on {
-                let load = ssl::StreamClientLoad { commands: s.proxy_ssl_commands.clone(), protocols: s.proxy_ssl_protocols, fixed, password: s.proxy_ssl_files.2.clone(), verify: s.proxy_ssl_verify.clone(), ciphers: s.proxy_ssl_ciphers.clone(), reuse: s.proxy_ssl_reuse, server_name: s.proxy_ssl_server_name, analyzing: crate::config::analyzing() };
+                let load = ssl::StreamClientLoad { commands: p.proxy_tls.commands.clone(), protocols: p.proxy_tls.protocols, fixed, password: p.proxy_tls.files.2.clone(), verify: p.proxy_tls.verify.clone(), ciphers: p.proxy_tls.ciphers.clone(), reuse: p.proxy_tls.reuse, server_name: p.proxy_tls.server_name, analyzing: crate::config::analyzing() };
                 let slot = Arc::new(std::sync::OnceLock::new());
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::StreamClient(Box::new(load), slot.clone()))));
-                s.proxy_ssl = Some(slot);
+                p.proxy_tls.slot = Some(slot);
             } else {
-                s.proxy_ssl = None;
+                p.proxy_tls.slot = None;
             }
         }
-        if ctx == SSRV && s.proxy_ssl.is_some() && s.proxy_ssl_verify.0 && s.proxy_ssl_verify.1.is_none() { return Err("no proxy_ssl_trusted_certificate for proxy_ssl_verify".into()) }
+        if ctx == SSRV && p.proxy_tls.slot.is_some() && p.proxy_tls.verify.0 && p.proxy_tls.verify.1.is_none() { return Err("no proxy_ssl_trusted_certificate for proxy_ssl_verify".into()) }
         Ok((s, p))
     }
 

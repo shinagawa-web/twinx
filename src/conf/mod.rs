@@ -428,6 +428,16 @@ pub struct Proxy {
 
 pub type Implicit = Arc<Mutex<HashMap<String, Arc<Upstream>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached }
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pass {
+    pub module: PassModule,
+    pub target: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ErrorPage {
     pub codes: Vec<u16>,
@@ -559,6 +569,10 @@ pub mod kind {
     pub trait Kind {
         type LimitReq: std::fmt::Debug + Clone + Default;
         type LimitConn: std::fmt::Debug + Clone + Default;
+        type AccessLog: std::fmt::Debug + Clone + Default;
+        type ErrorLog: std::fmt::Debug + Clone + Default;
+        type QuicHostKey: std::fmt::Debug + Clone + Default;
+        type Resolver: std::fmt::Debug + Clone + Default;
         type LogCache: Debug + Clone + Default;
         type FileCache: Debug + Clone + Default;
         type CacheZone: Debug + Clone + Default;
@@ -575,15 +589,23 @@ pub mod kind {
     impl Kind for Plain {
         type LimitReq = Vec<Vec<String>>;
         type LimitConn = Vec<Vec<String>>;
+        type AccessLog = Vec<Vec<String>>;
+        type ErrorLog = Vec<Vec<String>>;
+        type QuicHostKey = Option<std::path::PathBuf>;
+        type Resolver = Option<Vec<String>>;
         type LogCache = bool;
         type FileCache = bool;
         type CacheZone = Option<crate::vars::Template>;
-        type Proxy = bool;
+        type Proxy = Option<Box<super::Pass>>;
     }
 
     impl Kind for Runtime {
         type LimitReq = Vec<crate::limit::Limit>;
         type LimitConn = Vec<crate::limit::ConnLimit>;
+        type AccessLog = Vec<std::sync::Arc<crate::log::AccessLog>>;
+        type ErrorLog = Vec<(std::sync::Arc<crate::log::Log>, usize)>;
+        type QuicHostKey = Option<std::sync::Arc<std::sync::OnceLock<Box<[u8]>>>>;
+        type Resolver = Option<std::sync::Arc<crate::resolver::Resolver>>;
         type LogCache = Option<Arc<crate::log::Cache>>;
         type FileCache = Option<Arc<crate::ofc::Cache>>;
         type CacheZone = Option<super::CacheZone>;
@@ -592,6 +614,10 @@ pub mod kind {
 
     const _: fn(Vec<crate::limit::Limit>) -> <Runtime as Kind>::LimitReq = |v| v;
     const _: fn(Vec<crate::limit::ConnLimit>) -> <Runtime as Kind>::LimitConn = |v| v;
+    const _: fn(Vec<std::sync::Arc<crate::log::AccessLog>>) -> <Runtime as Kind>::AccessLog = |v| v;
+    const _: fn(Vec<(std::sync::Arc<crate::log::Log>, usize)>) -> <Runtime as Kind>::ErrorLog = |v| v;
+    const _: fn(Option<std::sync::Arc<std::sync::OnceLock<Box<[u8]>>>>) -> <Runtime as Kind>::QuicHostKey = |v| v;
+    const _: fn(Option<std::sync::Arc<crate::resolver::Resolver>>) -> <Runtime as Kind>::Resolver = |v| v;
 }
 
 pub type Level = LevelOf<kind::Runtime>;
@@ -1388,6 +1414,26 @@ impl Builder<'_> {
         let url = format!("{}://{}{}", if p.ssl { "https" } else { "http" }, p.host, p.uri.as_deref().unwrap_or("/"));
         let replacement = if p.uri.is_some() { self.location.clone() } else { "/".to_string() };
         p.url.is_none().then(|| CookieRewrite { pattern: CookiePattern::Text(text(url)), replacement: text(replacement) })
+    }
+
+    fn pass(&self, module: PassModule, a: &str) -> Result<Proxy, String> {
+        let wrapped = |plain: &str, secure: &str| match (a.strip_prefix(plain), a.strip_prefix(secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
+        let url = match module {
+            PassModule::Proxy => return self.proxy(a),
+            PassModule::Fastcgi | PassModule::Memcached => return self.proxy(&format!("http://{a}")),
+            PassModule::Grpc => wrapped("grpc://", "grpcs://"),
+            PassModule::Uwsgi => wrapped("uwsgi://", "suwsgi://"),
+            PassModule::Scgi => format!("http://{a}"),
+        };
+        let mut proxy = self.proxy(&url).map_err(|e| e.replace(&url, a))?;
+        if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(self.template(if module == PassModule::Grpc { a } else { url.as_str() })?), module == PassModule::Grpc); }
+        if proxy.uri.is_some() { return Err(format!("invalid host in upstream \"{a}\"")); }
+        Ok(proxy)
+    }
+
+    #[allow(dead_code)]
+    fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
+        plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
     }
 
     fn proxy(&self, url: &str) -> Result<Proxy, String> {
