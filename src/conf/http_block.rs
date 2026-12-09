@@ -89,12 +89,12 @@ impl Builder<'_> {
         crate::geoip::configure(&mut self.geoip, block)?;
         for d in block.iter().filter(|d| d.name == "geo") {
             let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
-            crate::geo::declare(&mut self.geos, name, geo);
+            crate::geo::declare(&mut self.names.geos, name, geo);
         }
         declare(block, &mut self.set);
-        let splits = crate::split::declare(block)?;
-        crate::map::declare(block)?;
-        crate::split::define(splits)?;
+        let splits = crate::split::declare(&mut self.names, block)?;
+        crate::map::declare(&mut self.names, block)?;
+        crate::split::define(&self.names, splits)?;
         let mut learned: Vec<(String, String)> = Vec::new();
         for (name, st) in stickies {
             let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
