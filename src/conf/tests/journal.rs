@@ -37,3 +37,9 @@ fn a_failing_certificate_wins_over_a_later_reading_error() {
     let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; } server { listen 127.0.0.1:8080 ipv6only=bad; } }").unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/a.crt"), "{e}");
 }
+
+#[test]
+fn a_failing_proxy_trusted_certificate_wins_over_a_later_reading_error() {
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; proxy_ssl_trusted_certificate /nonexistent/twinx-journal/ca.crt; } } server { listen 127.0.0.1:8082 ipv6only=bad; } }").unwrap_err();
+    assert_eq!(e, "cannot load certificate \"/nonexistent/twinx-journal/ca.crt\": BIO_new_file() failed");
+}

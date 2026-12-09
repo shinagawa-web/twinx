@@ -598,7 +598,7 @@ pub struct SslTo {
     pub protocols: [bool; 2],
     pub ciphers: Option<String>,
     pub conf_commands: Vec<(String, String)>,
-    pub tls: Option<Arc<rustls::ClientConfig>>,
+    pub tls: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>>,
 }
 
 #[derive(Debug)]
@@ -1291,35 +1291,18 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn ssl_to_tls(&self, s: &mut SslTo, used: bool, module: &str) -> Result<(), String> {
+    fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) -> Result<(), String> {
+        let after = if own { None } else { s.tls.clone() };
+        if after.as_ref().is_some_and(|t| t.get().is_some()) { return Ok(()) }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
         let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
         let analyzing = crate::config::analyzing();
-        let mut protocols = s.protocols;
-        let done = match conf_commands(&format!("{module}_ssl_conf_command"), &s.conf_commands, &mut protocols) {
-            Err(e) if used => return Err(e),
-            done => done.unwrap_or_else(|_| { protocols = s.protocols; Commanded::default() }),
-        };
-        let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
-            (None, None) => fixed,
-            (c, k) => fixed.map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
-        };
-        let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), s.password_file.as_deref()));
-        if s.verify && s.trusted_certificate.is_none() && used { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
-        let verify = (s.verify && !analyzing).then(|| crate::tls::verify(s.trusted_certificate.as_deref(), s.crl.as_deref(), s.verify_depth)).transpose()?;
-        let suites = match done.ciphers.as_deref().or(s.ciphers.as_deref()).map(crate::tls::ciphers) {
-            Some(Err(e)) if used => return Err(e.replace("\"ssl_ciphers\"", &format!("\"{module}_ssl_ciphers\""))),
-            suites => suites.and_then(Result::ok),
-        };
-        let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
-        let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false), ktls: done.ktls == Some(true) };
-        s.tls = match crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify) {
-            Ok(tls) => Some(tls),
-            Err(e) if used => return Err(e),
-            Err(_) => None,
-        };
-        Ok(())
+        let load = ssl::ClientLoad { ssl: SslTo { tls: None, ..s.clone() }, fixed, used, module: module.to_string(), analyzing };
+        let slot = Arc::new(std::sync::OnceLock::new());
+        s.tls = Some(slot.clone());
+        let load = ssl::Load::Client { load: Box::new(load), slot, after };
+        if analyzing { load.run() } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))); Ok(()) }
     }
 
     fn path(&self, p: &str) -> PathBuf {
