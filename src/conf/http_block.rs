@@ -65,14 +65,23 @@ impl Builder<'_> {
         fn walk<'a>(block: &'a [Directive], out: &mut Vec<&'a Directive>) { for d in block { out.push(d); walk(d.block.as_deref().unwrap_or_default(), out) } }
         let mut order = Vec::new();
         walk(block, &mut order);
+        let mut declared: HashMap<&str, &str> = HashMap::new();
+        for u in &order {
+            let tag = cache_tag(&u.name);
+            let name = match u.name.strip_prefix(tag).filter(|_| !tag.is_empty()) {
+                Some("_cache_path") => u.args.iter().find_map(|a| a.strip_prefix("keys_zone=")).and_then(|z| z.split(':').next()),
+                Some("_cache") => u.args.first().map(String::as_str).filter(|a| *a != "off" && self.template(a).is_ok_and(|t| t.fixed().is_some())),
+                _ => None,
+            };
+            if let Some(name) = name.filter(|n| *declared.entry(*n).or_insert(tag) != tag) { return Err(format!("the shared memory zone \"{name}\" is already declared for a different use in {}", u.at)); }
+        }
         for d in block.iter().filter(|d| ["proxy_cache_path", "fastcgi_cache_path", "scgi_cache_path", "uwsgi_cache_path"].contains(&d.name.as_str())) {
             self.check(d, HTTP)?;
             let ((name, size), levels, inactive, limits, manager) = cache_path(self.host, &d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
             if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {at} in {at}", path.display(), at = d.at)); }
             let tag = cache_tag(&d.name);
-            let earlier = order.iter().take_while(|u| !std::ptr::eq(**u, d)).any(|u| u.name.strip_suffix("_cache").is_some_and(|t| t != tag && cache_tag(&u.name) == t) && u.args.first() == Some(&name));
-            if earlier || self.zones.get(&name).is_some_and(|z| z.tag != tag) { return Err(format!("the shared memory zone \"{name}\" is already declared for a different use in {}", d.at)); }
+            if self.zones.get(&name).is_some_and(|z| z.tag != tag) { return Err(format!("the shared memory zone \"{name}\" is already declared for a different use in {}", d.at)); }
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
             cache_paths.push((path.clone(), d.at.clone()));
             let mut zone = crate::cache::Zone::unshared(path, &levels, inactive, limits, manager);
