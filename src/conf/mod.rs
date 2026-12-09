@@ -1353,6 +1353,8 @@ struct Pending<'d> {
     auth_sets: Option<Vec<Op>>,
     limits: Option<Vec<crate::limit::Limit>>,
     conns: Option<Vec<crate::limit::ConnLimit>>,
+    limit_args: <kind::Plain as kind::Kind>::LimitReq,
+    conn_args: <kind::Plain as kind::Kind>::LimitConn,
     real_from: Option<Vec<crate::geo::Net>>,
     access: Option<Vec<(Option<crate::geo::Net>, bool)>>,
     secure_link: [Option<&'d Directive>; 3],
