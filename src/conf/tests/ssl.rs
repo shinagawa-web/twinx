@@ -411,7 +411,7 @@ fn runtime_ssl_fields_keep_their_types() {
     let _: &Option<Arc<crate::tls::CertCache>> = &level.ssl_certificate_cache;
     let _: [&SslTo; 3] = [&level.proxy_ssl, &level.grpc_ssl, &level.uwsgi_ssl];
     let _: Vec<Vec<String>> = <kind::Plain as kind::Kind>::SslSessions::default();
-    let _: Option<Vec<String>> = <kind::Plain as kind::Kind>::CertCache::default();
+    let _: Option<(usize, Vec<String>)> = <kind::Plain as kind::Kind>::CertCache::default();
     let _: Vec<Vec<String>> = <kind::Plain as kind::Kind>::SslTo::default();
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
