@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::config::Directive;
 use crate::host::Host;
 use crate::nginx_directives::{Context, NGINX_DIRECTIVES};
-use twinx_engine::directive_checks::{NOT_BUILT, nginx_allows, nginx_has, nginx_takes};
+use twinx_engine::directive_checks::{NOT_BUILT, Refusal, nginx_has, nginx_refusal, nginx_takes};
 use crate::lua_directives::LUA_DIRECTIVES;
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
@@ -1169,12 +1169,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
     for d in block {
         if !directives().any(|s| s.0 == d.name) {
             let name = &d.name;
-            if ctx.is_some_and(|c| !nginx_allows(name, c)) {
-                return Err(format!("\"{name}\" directive is not allowed here in {}", d.at));
-            }
-            if !nginx_takes(name, d.args.len()) {
-                return Err(format!("invalid number of arguments in \"{name}\" directive in {}", d.at));
-            }
+            refuse_unread(d, ctx)?;
             if nginx_has(name) {
                 if let Some(level) = level {
                     let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
@@ -1262,18 +1257,40 @@ const LACKS: &[(&[&str], &str)] = &[
 fn check_unread(block: &[Directive], ctx: Option<Context>, notes: &mut crate::config::Notes) -> Result<(), String> {
     for d in block {
         let name = &d.name;
-        if ctx.is_some_and(|c| !nginx_allows(name, c)) {
-            return Err(format!("\"{name}\" directive is not allowed here in {}", d.at));
-        }
-        if !nginx_takes(name, d.args.len()) {
-            return Err(format!("invalid number of arguments in \"{name}\" directive in {}", d.at));
-        }
+        refuse_unread(d, ctx)?;
         notes.note(&d.at, unimplemented(name));
         if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
             check_unread(inner, Some(inner_ctx), notes)?;
         }
     }
     Ok(())
+}
+
+fn refuse_unread(d: &Directive, ctx: Option<Context>) -> Result<(), String> {
+    match nginx_refusal(&d.name, ctx, d.args.len(), None) {
+        Some(r @ (Refusal::NotAllowed | Refusal::Arguments)) => Err(format!("{} in {}", r.text(&d.name), d.at)),
+        _ => Ok(()),
+    }
+}
+
+fn engine_context(ctx: u16) -> Option<Context> {
+    Some(match ctx {
+        MAIN => Context::Main,
+        EVENTS => Context::Events,
+        HTTP => Context::Http,
+        SRV => Context::HttpServer,
+        LOC => Context::HttpLocation,
+        UPS => Context::HttpUpstream,
+        LIF => Context::HttpLocationIf,
+        SIF => Context::HttpServerIf,
+        LMT => Context::HttpLimitExcept,
+        MAIL => Context::Mail,
+        MSRV => Context::MailServer,
+        STREAM => Context::Stream,
+        SSRV => Context::StreamServer,
+        SUPS => Context::StreamUpstream,
+        _ => return None,
+    })
 }
 
 fn inner_context(ctx: Context, name: &str) -> Option<Context> {
@@ -1300,14 +1317,18 @@ fn check_directive(d: &Directive, ctx: u16) -> Result<(), String> {
     let at = &d.at;
     let named = || directives().filter(|s| s.0 == d.name);
     let spec = named().find(|s| s.1 & ctx != 0).or_else(|| named().next());
-    let (_, where_, min, max, block) = spec.ok_or_else(|| match nginx_has(&d.name) {
-        true if !nginx_takes(&d.name, d.args.len()) => format!("invalid number of arguments in \"{}\" directive in {at}", d.name),
-        true => format!("{} in {at}", not_implemented(&d.name)),
-        false => format!("unknown directive \"{}\" in {at}", d.name),
-    })?;
-    if where_ & ctx == 0 { return Err(format!("\"{}\" directive is not allowed here in {at}", d.name)); }
-    if d.block.is_some() != *block { return Err(format!("directive \"{}\" has no opening \"{{\" in {at}", d.name)); }
-    if d.args.len() < *min || d.args.len() > *max || !nginx_takes(&d.name, d.args.len()) { return Err(format!("invalid number of arguments in \"{}\" directive in {at}", d.name)); }
+    let (n, nginx_ctx) = (d.args.len(), engine_context(ctx));
+    let refuse = |r: Refusal| Err(format!("{} in {at}", r.text(&d.name)));
+    let Some((_, where_, min, max, block)) = spec else {
+        return match nginx_has(&d.name) {
+            true if !nginx_takes(&d.name, nginx_ctx, n) => refuse(Refusal::Arguments),
+            true => Err(format!("{} in {at}", not_implemented(&d.name))),
+            false => refuse(Refusal::Unknown),
+        };
+    };
+    if where_ & ctx == 0 { return refuse(Refusal::NotAllowed); }
+    if d.block.is_some() != *block { return refuse(if *block { Refusal::NoOpening } else { Refusal::NotTerminated }); }
+    if n < *min || n > *max || !nginx_takes(&d.name, nginx_ctx, n) { return refuse(Refusal::Arguments); }
     Ok(())
 }
 
