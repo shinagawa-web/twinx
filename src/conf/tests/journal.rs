@@ -12,7 +12,7 @@ fn replay_stops_at_the_first_failing_load() {
         Event::Load(Phase::CycleEnd, file("second", "a.conf:4")),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
     ];
-    let e = replay(journal).unwrap_err();
+    let e = replay(journal, Ok(())).unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/first") && e.ends_with(" in a.conf:3"), "{e}");
 }
 
@@ -27,21 +27,29 @@ fn replay_runs_every_load_and_returns_a_refusal_at_its_place() {
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
         Event::Load(Phase::Directive, Load::File(quic::Load { path: PathBuf::from("/nonexistent/twinx-journal/x"), at: "a.conf:6".to_string(), key: Default::default() })),
     ];
-    assert_eq!(replay(journal).unwrap_err(), "refused in a.conf:5");
-    assert_eq!(replay(Vec::new()), Ok(()));
+    assert_eq!(replay(journal, Ok(())).unwrap_err(), "refused in a.conf:5");
+    assert_eq!(replay(Vec::new(), Ok(())), Ok(()));
     let _ = std::fs::remove_file(&module);
 }
 
 #[test]
-fn a_failing_zone_wins_over_a_later_reading_error() {
-    let e = build_text("http { limit_req_zone $uri zone=huge:1000000000m; limit_req_zone $uri zone=x; }").unwrap_err();
-    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:1"), "{e}");
+fn a_later_reading_error_wins_over_a_failing_zone() {
+    let e = build_text("http { limit_req_zone $uri zone=huge:1000000000m rate=1r/s; log_not_found bogus; }").unwrap_err();
+    assert_eq!(e, "invalid value \"bogus\" in \"log_not_found\" directive, it must be \"on\" or \"off\" in t.conf:1");
 }
 
 #[test]
-fn a_failing_upstream_zone_wins_over_a_later_reading_error() {
-    let e = build_text("http { upstream u { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=huge:1000000000m; } limit_req_zone $uri zone=x; }").unwrap_err();
-    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:1"), "{e}");
+fn a_later_reading_error_wins_over_a_failing_upstream_zone() {
+    let e = build_text("http { upstream u { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=huge:1000000000m; } log_not_found bogus; }").unwrap_err();
+    assert_eq!(e, "invalid value \"bogus\" in \"log_not_found\" directive, it must be \"on\" or \"off\" in t.conf:1");
+}
+
+#[test]
+fn a_failing_log_open_wins_over_a_failing_zone() {
+    let e = build_text("http {\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\naccess_log /nonexistent/twinx-journal/a.log;\n}").unwrap_err();
+    assert!(e.starts_with("open() \"/nonexistent/twinx-journal/a.log\" failed (") && e.ends_with(" in t.conf:3"), "{e}");
+    let e = build_text("http {\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}").unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:2"), "{e}");
 }
 
 #[test]

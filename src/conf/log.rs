@@ -138,7 +138,8 @@ impl Builder<'_> {
 
 impl Builder<'_> {
     fn load(&mut self, open: Open, log: &Arc<crate::log::Log>, at: &str) {
-        self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Log(Load { log: log.clone(), open, at: at.to_string() })));
+        let phase = if matches!(open, Open::Syslog(..)) { super::journal::Phase::Directive } else { super::journal::Phase::CycleEnd };
+        self.journal.push(super::journal::Event::Load(phase, super::journal::Load::Log(Load { log: log.clone(), open, at: at.to_string() })));
     }
 
     pub(super) fn open(&mut self, p: &str, at: &str) -> Arc<crate::log::Log> {
