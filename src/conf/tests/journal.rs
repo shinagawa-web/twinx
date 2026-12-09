@@ -21,8 +21,8 @@ fn replay_runs_every_load_and_returns_a_refusal_at_its_place() {
     let module = std::env::temp_dir().join(format!("twinx-journal-{}.so", std::process::id()));
     std::fs::write(&module, [b"\x7fELF".as_slice(), &[0; 60]].concat()).unwrap();
     let journal = vec![
-        Event::Load(Phase::Directive, Load::Shm(shm::Load)),
-        Event::Load(Phase::BlockEnd(Block::Stream), Load::Zone(zone::Load)),
+        Event::Load(Phase::Directive, Load::Shm(shm::Load(Box::new(|| Ok(()))))),
+        Event::Load(Phase::BlockEnd(Block::Stream), Load::Zone(zone::Load(Box::new(|| Ok(()))))),
         Event::Load(Phase::BlockEnd(Block::Mail), Load::Module(main::Load { path: module.clone(), at: "a.conf:4".to_string() })),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
         Event::Load(Phase::Directive, Load::File(quic::Load { path: PathBuf::from("/nonexistent/twinx-journal/x"), at: "a.conf:6".to_string(), key: Default::default() })),
@@ -30,6 +30,12 @@ fn replay_runs_every_load_and_returns_a_refusal_at_its_place() {
     assert_eq!(replay(journal).unwrap_err(), "refused in a.conf:5");
     assert_eq!(replay(Vec::new()), Ok(()));
     let _ = std::fs::remove_file(&module);
+}
+
+#[test]
+fn a_failing_zone_wins_over_a_later_reading_error() {
+    let e = build_text("http { limit_req_zone $uri zone=huge:1000000000m; limit_req_zone $uri zone=x; }").unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:1"), "{e}");
 }
 
 #[test]
