@@ -702,7 +702,7 @@ fn check(list: &[String]) -> i32 {
     if list.first().is_some_and(|a| a == "-h" || a == "--help") { println!("{CHECK_USAGE}"); return 0 }
     let [file] = list else { eprintln!("{}\nrun \"twinx check -h\" for more", CHECK_USAGE.lines().next().unwrap_or_default()); return 2 };
     let file = PathBuf::from(file);
-    let (read, notes) = config::analysis(|| analyze(&file));
+    let (read, notes) = analyze(&file);
     if let Ok((files, wrapped, _)) = &read {
         let included = files - 1;
         println!("read {} and {included} included file{}", file.display(), if included == 1 { "" } else { "s" });
@@ -726,16 +726,18 @@ fn explain(list: &[String]) -> i32 {
     if list.len() < 3 { eprintln!("{}", explain::missing()); return 2 }
     let file = PathBuf::from(&list[0]);
     let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { eprintln!("twinx: {e}"); return 2 } };
-    let (read, _) = config::analysis(|| analyze(&file));
+    let (read, _) = analyze(&file);
     match read.map_err(|r| r.error).and_then(|(_, _, config)| explain::explain(&config, &ask)) {
         Ok(lines) => { lines.iter().for_each(|l| println!("{l}")); 0 }
         Err(e) => { eprintln!("twinx: {e}"); 1 }
     }
 }
 
-fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), conf::Refused> {
-    let text = std::fs::read_to_string(file).map_err(|e| spool::failed("open()", file, &e))?;
-    let parsed = config::read(&text, file, &disk::Disk)?;
+fn analyze(file: &Path) -> (Result<(usize, bool, conf::Config), conf::Refused>, Vec<config::Note>) {
+    let text = match std::fs::read_to_string(file) { Ok(t) => t, Err(e) => return (Err(spool::failed("open()", file, &e).into()), Vec::new()) };
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let mut notes = config::Notes::taking();
+    let parsed = match config::read_noting(&text, file, dir, &disk::Disk, &mut notes) { Ok(p) => p, Err(e) => return (Err(e.into()), notes.into_vec()) };
     let files = 1 + parsed.read.len();
     let mut main = parsed.directives;
     let wrapped = !main.iter().any(|d| d.name == "http" || d.name == "events");
@@ -744,8 +746,8 @@ fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), conf::Refused> {
         let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone() };
         main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at }, http];
     }
-    let config = conf::build_refusing(&main, file.parent().unwrap_or(Path::new("")), &host::Os)?;
-    Ok((files, wrapped, config))
+    let (config, notes) = conf::analyze(&main, dir, &host::Os, notes.into_vec());
+    (config.map(|config| (files, wrapped, config)), notes)
 }
 
 fn test(a: &Args) -> i32 {
@@ -913,7 +915,7 @@ mod tests {
         let checked = |name: &str, text: &str| {
             let file = dir.join(name);
             std::fs::write(&file, text).unwrap();
-            let notes: Vec<String> = config::analysis(|| analyze(&file)).1.iter().map(|n| n.to_string()).collect();
+            let notes: Vec<String> = analyze(&file).1.iter().map(|n| n.to_string()).collect();
             (check(&[file.display().to_string()]), notes, file.display().to_string())
         };
         let (status, notes, file) = checked("typo.conf", "server {\nlisten 127.0.0.1:8080;\nlocation / {\nproxy_pas http://127.0.0.1:8081;\n}\n}\n");
@@ -938,7 +940,7 @@ mod tests {
         let checked = |name: &str, text: &str| {
             let file = dir.join(name);
             std::fs::write(&file, text).unwrap();
-            let (read, _) = config::analysis(|| analyze(&file));
+            let (read, _) = analyze(&file);
             (warnings(&read), read.err().map(|r| r.error), file.display().to_string())
         };
         let deprecated = "warning: the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in";
