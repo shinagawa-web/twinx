@@ -249,8 +249,7 @@ pub fn add_set(set: &mut Vec<String>, user: &[String], captures: &[String], name
 }
 
 pub fn install_set(names: Vec<String>) {
-    let mut set = SET.lock().unwrap();
-    for name in names { if !set.contains(&name) { set.push(name) } }
+    *SET.lock().unwrap() = names;
 }
 
 pub fn set_used() -> bool {
