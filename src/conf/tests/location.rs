@@ -144,7 +144,7 @@ fn referer_directives_are_not_allowed_in_http() {
 
 #[test]
 fn types_referer_and_map_hashes() {
-    if cacheline() != 64 { return }
+    if crate::host::Os.cacheline() != 64 { return }
     let (e46, e47) = ("e".repeat(46), "e".repeat(47));
     assert!(build_text(&format!("http {{ types {{ a/b {e46}; }} server {{ }} }}")).is_ok());
     assert_eq!(build_text(&format!("http {{ types {{ a/b {e47}; }} server {{ }} }}")).unwrap_err(), "could not build types_hash, you should increase types_hash_bucket_size: 64");
@@ -176,7 +176,7 @@ fn types_referer_and_map_hashes() {
 
 #[test]
 fn server_names_hash() {
-    if cacheline() != 64 { return }
+    if crate::host::Os.cacheline() != 64 { return }
     let two = |pre: &str, name: &str| build_text(&format!("http {{ {pre} server {{ listen 127.0.0.1:8080; server_name {name}; }} server {{ listen 127.0.0.1:8080; server_name b; }} }}"));
     let refused = "could not build server_names_hash, you should increase server_names_hash_bucket_size: 64";
     let (n46, n47) = ("a".repeat(46), "a".repeat(47));
@@ -219,14 +219,14 @@ fn hash_errors_in_nginx_order() {
 
 #[test]
 fn hash_init_as_nginx() {
-    if cacheline() != 64 { return }
-    assert_eq!(hash_init("h", &[Some("a")], 1, 64), Ok(None));
-    assert_eq!(hash_init("h", &[Some("a"), None, None, None, None], 1, 64), Ok(None));
+    if crate::host::Os.cacheline() != 64 { return }
+    assert_eq!(hash_init(&crate::host::Os, "h", &[Some("a")], 1, 64), Ok(None));
+    assert_eq!(hash_init(&crate::host::Os, "h", &[Some("a"), None, None, None, None], 1, 64), Ok(None));
     let warned = "could not build optimal h, you should increase either h_max_size: 1 or h_bucket_size: 64; ignoring h_bucket_size";
-    assert_eq!(hash_init("h", &[Some("a"), Some("b"), Some("c"), Some("d")], 1, 64), Ok(Some(warned.to_string())));
+    assert_eq!(hash_init(&crate::host::Os, "h", &[Some("a"), Some("b"), Some("c"), Some("d")], 1, 64), Ok(Some(warned.to_string())));
     let many: Vec<String> = (0..5000).map(|i| format!("k{i}")).collect();
     let keys: Vec<Option<&str>> = many.iter().map(|k| Some(k.as_str())).collect();
-    assert_eq!(hash_init("h", &keys, 1, 64).unwrap_err(), "could not build h, you should increase h_max_size: 1");
+    assert_eq!(hash_init(&crate::host::Os, "h", &keys, 1, 64).unwrap_err(), "could not build h, you should increase h_max_size: 1");
     let mut wildcards = HashKeys::default();
     ["*.a.com", ".b.com", "www.c.*"].iter().for_each(|k| wildcards.add(k, true));
     assert_eq!(wildcards.exact, ["b.com"]);

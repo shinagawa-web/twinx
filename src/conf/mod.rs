@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::Directive;
+use crate::host::Host;
 use crate::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
 use crate::lua_directives::LUA_DIRECTIVES;
 use crate::log::{AccessLog, Cache, Format, Target};
@@ -50,8 +51,6 @@ pub(crate) use location::server_name;
 use location::{error_page, try_files};
 mod hash;
 use hash::{block_server_names, hash_error_first, hash_init, level_hashes, numbers_and_maps, server_names_hash, variables_hash, wildcard_init};
-#[cfg(test)]
-use hash::cacheline;
 mod analysis;
 use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_files};
 #[cfg(test)]
@@ -727,6 +726,7 @@ pub struct User {
 
 struct Builder<'a> {
     prefix: &'a Path,
+    host: &'a dyn Host,
     formats: HashMap<String, Arc<Format>>,
     logs: HashMap<PathBuf, Arc<crate::log::Log>>,
     buffers: HashMap<usize, crate::log::Slot>,
@@ -802,8 +802,13 @@ impl Default for MailLevel {
     }
 }
 
+#[cfg(test)]
 pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
-    let built = build_main(main, prefix);
+    build_with(main, prefix, &crate::host::Os)
+}
+
+pub fn build_with(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
+    let built = build_main(main, prefix, host);
     for name in crate::vars::take_unprovided() {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
         crate::config::note(&at, format!("the value of ${name} is not known: twinx does not provide it"));
@@ -820,19 +825,19 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
 }
 
-fn build_main(main: &[Directive], prefix: &Path) -> Result<Config, String> {
-    let built = build_levels(main, prefix);
+fn build_main(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
+    let built = build_levels(main, prefix, host);
     SKIPPED.with_borrow_mut(HashMap::clear);
     built
 }
 
-fn build_levels(main: &[Directive], prefix: &Path) -> Result<Config, String> {
+fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
     REFUSED.with_borrow_mut(Vec::clear);
     let skipped;
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     match fill(main, prefix, &mut b, &mut config) {
         Ok(()) => Ok(config),
@@ -856,7 +861,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
         let log = b.error_log(d)?;
         b.errors.push(log);
     }
-    let root = unsafe { libc::geteuid() } == 0;
+    let root = b.host.root();
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
         if d.name == "user" && !root {
@@ -879,9 +884,9 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "debug_points" => return Err(format!("invalid value \"{}\" in {}", d.args[0], d.at)),
             "pcre_jit" => _ = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "worker_rlimit_nofile" => config.rlimit_nofile = Some(d.args[0].parse().map_err(|_| format!("invalid number in {}", d.at))?),
-            "worker_processes" if d.args[0] == "auto" => config.workers = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize,
+            "worker_processes" if d.args[0] == "auto" => config.workers = b.host.cpus(),
             "worker_processes" => config.workers = d.args[0].parse::<u32>().map_err(|_| format!("invalid value \"{}\" in \"worker_processes\" directive in {}", d.args[0], d.at))? as usize,
-            "worker_cpu_affinity" => config.cpu_affinity = Some(cpu_affinity(d)?),
+            "worker_cpu_affinity" => config.cpu_affinity = Some(cpu_affinity(b.host, d)?),
             "load_module" => load_module(&main[..i], d, prefix)?,
             "quic_bpf" => config.quic_bpf = flag(d).map_err(|e| format!("{e} in {}", d.at))?,
             "timer_resolution" => config.timer_resolution = millis(&d.args[0]).map_err(|e| format!("\"timer_resolution\" directive {e} in {}", d.at))?,
@@ -889,7 +894,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "env" => config.env.push(d.args[0].clone()),
             "user" if crate::config::analyzing() => {}
-            "user" => config.user = Some(user(d)?),
+            "user" => config.user = Some(user(b.host, d)?),
             "error_log" => {
                 let level = log_level(d)?;
                 let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
@@ -919,18 +924,18 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             },
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
-                config.servers = b.http(block).map_err(|e| hash_error_first(block, e))?;
+                config.servers = b.http(block).map_err(|e| hash_error_first(b.host, block, e))?;
                 config.upstreams = b.upstreams.values().cloned().collect();
                 config.caches = b.zones.values().cloned().collect();
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
-                config.warnings.extend(numbers_and_maps(block)?);
-                config.warnings.extend(level_hashes(block)?);
-                variables_hash(block, false, &mut config.warnings)?;
+                config.warnings.extend(numbers_and_maps(b.host, block)?);
+                config.warnings.extend(level_hashes(b.host, block)?);
+                variables_hash(b.host, block, false, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
                 let sockets: Vec<Vec<(SocketAddr, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
-                config.warnings.extend(server_names_hash(block, &names, &sockets)?);
+                config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
                 if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
@@ -943,21 +948,21 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             }
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
-                config.stream = b.stream(block).map_err(|e| hash_error_first(block, e))?;
-                config.warnings.extend(numbers_and_maps(block)?);
-                variables_hash(block, true, &mut config.warnings)?;
+                config.stream = b.stream(block).map_err(|e| hash_error_first(b.host, block, e))?;
+                config.warnings.extend(numbers_and_maps(b.host, block)?);
+                variables_hash(b.host, block, true, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = config.stream.iter()
                     .map(|s| if s.names.is_empty() && s.name_regexes.is_empty() { vec![String::new()] } else { s.names.clone() }).collect();
                 let sockets: Vec<Vec<(SocketAddr, bool)>> = config.stream.iter()
                     .map(|s| s.listen.iter().map(|a| (*a, false)).chain(s.udp_listen.iter().map(|a| (*a, true))).collect()).collect();
-                config.warnings.extend(server_names_hash(block, &names, &sockets)?);
+                config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.warnings.append(&mut b.obsolete);
             }
             _ => {}
         }
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
-    if root && config.user.is_none() && !crate::config::analyzing() { config.user = Some(default_user()?) }
+    if root && config.user.is_none() && !crate::config::analyzing() { config.user = Some(default_user(b.host)?) }
     let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).chain(config.stream.iter().flat_map(|s| &s.listen)).collect();
     listening.sort();
     listening.dedup();
@@ -1345,7 +1350,7 @@ impl Builder<'_> {
             if let Err(n) = crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) { stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))? }
         }
         let names = self.stream_maps.clone();
-        self.stream_conn_zones = crate::limit::declare_conn_with(block, 8 * page_size(), "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()))?;
+        self.stream_conn_zones = crate::limit::declare_conn_with(block, 8 * self.host.page_size(), "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()))?;
         let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
@@ -1395,7 +1400,7 @@ impl Builder<'_> {
                         None => 0,
                         Some(a) => {
                             let n = size(a).map_err(|_| format!("invalid zone size \"{a}\" in {}", e.at))?;
-                            if n < 8 * page_size() { return Err(format!("zone \"{}\" is too small in {}", e.args[0], e.at)) }
+                            if n < 8 * self.host.page_size() { return Err(format!("zone \"{}\" is too small in {}", e.args[0], e.at)) }
                             n
                         }
                     };
@@ -1776,7 +1781,7 @@ impl Builder<'_> {
         let mut zone = None;
         for (a, (name, n)) in d.args.iter().filter_map(|a| Some((a, a.strip_prefix("shared:")?.split_once(':')?))) {
             let n = size(n).map_err(|_| at(format!("invalid session cache \"{a}\"")))?;
-            if n < 8 * page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
+            if n < 8 * self.host.page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
             let declared = *self.ssl_zones.entry(name.to_string()).or_insert(n);
             if declared != n { return Err(at(format!("the size {n} of shared memory zone \"{name}\" conflicts with already declared size {declared}"))); }
             zone = Some(crate::shm::zone(name, n).map_err(at)?);
@@ -1992,7 +1997,7 @@ impl Builder<'_> {
             return Ok(Arc::new(crate::log::Log::file(File::from(fd))));
         }
         if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {}", d.at)); }
-        if let Some(params) = p.strip_prefix("syslog:") { return syslog(params, false).map_err(|e| format!("{e} in {}", d.at)); }
+        if let Some(params) = p.strip_prefix("syslog:") { return syslog(self.host, params, false).map_err(|e| format!("{e} in {}", d.at)); }
         self.open(p).map_err(|e| format!("{e} in {}", d.at))
     }
 
@@ -2043,7 +2048,7 @@ impl Builder<'_> {
                     None => 0,
                     Some(a) => {
                         let n = size(a).map_err(|_| format!("invalid zone size \"{a}\" in {}", z.at))?;
-                        if n < 8 * page_size() { return Err(format!("zone \"{}\" is too small in {}", z.args[0], z.at)) }
+                        if n < 8 * self.host.page_size() { return Err(format!("zone \"{}\" is too small in {}", z.args[0], z.at)) }
                         n
                     }
                 };
@@ -2082,7 +2087,7 @@ impl Builder<'_> {
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
         for d in block.iter().filter(|d| ["proxy_cache_path", "fastcgi_cache_path", "scgi_cache_path", "uwsgi_cache_path"].contains(&d.name.as_str())) {
             self.check(d, HTTP)?;
-            let ((name, size), levels, inactive, limits, manager) = cache_path(&d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
+            let ((name, size), levels, inactive, limits, manager) = cache_path(self.host, &d.args[1..]).map_err(|e| format!("{e} in {}", d.at))?;
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
             if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {at} in {at}", path.display(), at = d.at)); }
@@ -2139,8 +2144,8 @@ impl Builder<'_> {
                 None => Balance::Hash(key),
             };
         }
-        self.limit_zones = crate::limit::declare(block, 8 * page_size())?;
-        self.conn_zones = crate::limit::declare_conn(block, 8 * page_size())?;
+        self.limit_zones = crate::limit::declare(block, 8 * self.host.page_size())?;
+        self.conn_zones = crate::limit::declare_conn(block, 8 * self.host.page_size())?;
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
         let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| Server { at: d.at.clone(), ..s })).collect::<Result<_, _>>()?;
@@ -2431,7 +2436,7 @@ impl Builder<'_> {
         let path = template(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.iter().all(|p| matches!(p, crate::stream_proxy::Piece::Text(_)));
         let target = if let Some(params) = args[0].strip_prefix("syslog:") {
-            crate::stream_proxy::Target::File(syslog(params, true).map_err(Err)?)
+            crate::stream_proxy::Target::File(syslog(self.host, params, true).map_err(Err)?)
         } else if literal {
             crate::stream_proxy::Target::File(self.open(&args[0]).map_err(Err)?)
         } else {
@@ -2456,7 +2461,7 @@ impl Builder<'_> {
         let condition = condition.map(|c| Template::parse(&c)).transpose()?;
         let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
-        let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(syslog(params, true)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
+        let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(syslog(self.host, params, true)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
         let file = match &target { Target::File(f) => Some(f.clone()), Target::Path(_) => None };
         let buffer = log_buffer(&mut self.buffers, &args[0], &file, buffer, gzip)?;
         Ok(Some(Arc::new(AccessLog { target, format, condition, gzip, buffer })))
@@ -2630,17 +2635,17 @@ impl HashKeys {
 
     fn is_empty(&self) -> bool { self.exact.is_empty() && self.head.is_empty() && self.tail.is_empty() }
 
-    fn build(mut self, name: &str, max: u64, bucket: u64) -> Result<Vec<String>, String> {
+    fn build(mut self, host: &dyn Host, name: &str, max: u64, bucket: u64) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         if !self.exact.is_empty() {
             let keys: Vec<Option<&str>> = self.exact.iter().map(|k| Some(k.as_str())).collect();
-            out.extend(hash_init(name, &keys, max, bucket)?);
+            out.extend(hash_init(host, name, &keys, max, bucket)?);
         }
         let dns = |k: &Vec<u8>| k.iter().map(|&c| if c == b'.' { b' ' } else { c }).collect::<Vec<u8>>();
         for list in [&mut self.head, &mut self.tail] {
             if list.is_empty() { continue }
             list.sort_by_key(dns);
-            wildcard_init(name, list, max, bucket, &mut out)?;
+            wildcard_init(host, name, list, max, bucket, &mut out)?;
         }
         Ok(out)
     }
@@ -2717,7 +2722,7 @@ fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy
 }
 
 pub(crate) fn page_size() -> u64 {
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    crate::host::Os.page_size()
 }
 
 fn atoi(s: &str) -> bool {

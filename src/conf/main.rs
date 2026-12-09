@@ -1,41 +1,37 @@
 use super::*;
 
-pub(super) fn user(d: &Directive) -> Result<User, String> {
-    account(&d.args[0], d.args.get(1).unwrap_or(&d.args[0]), &format!(" in {}", d.at))
+pub(super) fn user(host: &dyn Host, d: &Directive) -> Result<User, String> {
+    account(host, &d.args[0], d.args.get(1).unwrap_or(&d.args[0]), &format!(" in {}", d.at))
 }
 
 pub(super) fn transparent(level: &[Directive]) -> bool {
     level.iter().any(|d| (d.name.ends_with("_bind") && d.args.get(1).is_some_and(|a| a == "transparent")) || d.block.as_deref().is_some_and(transparent))
 }
 
-pub(super) fn default_user() -> Result<User, String> {
-    let group = if unsafe { libc::getgrnam(c"nobody".as_ptr()).is_null() && !libc::getgrnam(c"nogroup".as_ptr()).is_null() } { "nogroup" } else { "nobody" };
-    account("nobody", group, "")
+pub(super) fn default_user(host: &dyn Host) -> Result<User, String> {
+    let group = if host.group("nobody").is_err() && host.group("nogroup").is_ok() { "nogroup" } else { "nobody" };
+    account(host, "nobody", group, "")
 }
 
-pub(super) fn account(user: &str, group: &str, at: &str) -> Result<User, String> {
-    let failed = |call: &str, name: &str| {
-        let e = std::io::Error::last_os_error();
+pub(super) fn account(host: &dyn Host, user: &str, group: &str, at: &str) -> Result<User, String> {
+    let failed = |call: &str, name: &str, e: std::io::Error| {
         let text = e.to_string();
         let reason = match e.raw_os_error() { Some(0) | None => String::new(), Some(n) => format!(" ({n}: {})", text.split(" (os error").next().unwrap_or_default()) };
         format!("{call}(\"{name}\") failed{reason}{at}")
     };
-    let (Ok(name), Ok(group_name)) = (std::ffi::CString::new(user), std::ffi::CString::new(group)) else { return Err(failed("getpwnam", user)) };
-    let pwd = unsafe { *libc::__errno_location() = 0; libc::getpwnam(name.as_ptr()) };
-    if pwd.is_null() { return Err(failed("getpwnam", user)) }
-    let uid = unsafe { (*pwd).pw_uid };
-    let grp = unsafe { *libc::__errno_location() = 0; libc::getgrnam(group_name.as_ptr()) };
-    if grp.is_null() { return Err(failed("getgrnam", group)) }
-    Ok(User { name, uid, gid: unsafe { (*grp).gr_gid } })
+    let (Ok(name), Ok(_)) = (std::ffi::CString::new(user), std::ffi::CString::new(group)) else { return Err(failed("getpwnam", user, std::io::Error::last_os_error())) };
+    let uid = host.user(user).map_err(|e| failed("getpwnam", user, e))?;
+    let gid = host.group(group).map_err(|e| failed("getgrnam", group, e))?;
+    Ok(User { name, uid, gid })
 }
 
-pub(super) fn cpu_affinity(d: &Directive) -> Result<(bool, Vec<Vec<usize>>), String> {
+pub(super) fn cpu_affinity(host: &dyn Host, d: &Directive) -> Result<(bool, Vec<Vec<usize>>), String> {
     let auto = d.args[0] == "auto";
     let given = if auto { &d.args[1..] } else { &d.args[..] };
     if auto && given.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
     let mut masks = Vec::new();
     if auto {
-        let ncpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.clamp(1, 1024) as usize;
+        let ncpu = host.cpus().min(1024);
         masks.push((0..ncpu).collect());
     }
     for m in given {
