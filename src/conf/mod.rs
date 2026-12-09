@@ -428,6 +428,16 @@ pub struct Proxy {
 
 pub type Implicit = Arc<Mutex<HashMap<String, Arc<Upstream>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached }
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pass {
+    pub module: PassModule,
+    pub target: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ErrorPage {
     pub codes: Vec<u16>,
@@ -586,7 +596,7 @@ pub mod kind {
         type LogCache = bool;
         type FileCache = bool;
         type CacheZone = Option<crate::vars::Template>;
-        type Proxy = bool;
+        type Proxy = Option<Box<super::Pass>>;
     }
 
     impl Kind for Runtime {
@@ -1403,6 +1413,26 @@ impl Builder<'_> {
         let url = format!("{}://{}{}", if p.ssl { "https" } else { "http" }, p.host, p.uri.as_deref().unwrap_or("/"));
         let replacement = if p.uri.is_some() { self.location.clone() } else { "/".to_string() };
         p.url.is_none().then(|| CookieRewrite { pattern: CookiePattern::Text(text(url)), replacement: text(replacement) })
+    }
+
+    fn pass(&self, module: PassModule, a: &str) -> Result<Proxy, String> {
+        let wrapped = |plain: &str, secure: &str| match (a.strip_prefix(plain), a.strip_prefix(secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
+        let url = match module {
+            PassModule::Proxy => return self.proxy(a),
+            PassModule::Fastcgi | PassModule::Memcached => return self.proxy(&format!("http://{a}")),
+            PassModule::Grpc => wrapped("grpc://", "grpcs://"),
+            PassModule::Uwsgi => wrapped("uwsgi://", "suwsgi://"),
+            PassModule::Scgi => format!("http://{a}"),
+        };
+        let mut proxy = self.proxy(&url).map_err(|e| e.replace(&url, a))?;
+        if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(self.template(if module == PassModule::Grpc { a } else { url.as_str() })?), module == PassModule::Grpc); }
+        if proxy.uri.is_some() { return Err(format!("invalid host in upstream \"{a}\"")); }
+        Ok(proxy)
+    }
+
+    #[allow(dead_code)]
+    fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
+        plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
     }
 
     fn proxy(&self, url: &str) -> Result<Proxy, String> {
