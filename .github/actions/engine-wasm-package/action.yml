@@ -44,7 +44,7 @@ runs:
       run: |
         "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --version
         pkg=crates/engine-wasm/pkg
-        "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target nodejs --out-dir "$pkg" target/wasm32-unknown-unknown/release/twinx_engine_wasm.wasm
+        "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target web --out-dir "$pkg" target/wasm32-unknown-unknown/release/twinx_engine_wasm.wasm
         v=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "twinx-engine-wasm") | .version')
         node -e 'const [src, out, v] = process.argv.slice(1); const p = JSON.parse(require("fs").readFileSync(src, "utf8")); require("fs").writeFileSync(out, JSON.stringify({ name: p.name, version: v, ...p }, null, 2) + "\n")' crates/engine-wasm/package.json "$pkg/package.json" "$v"
         ls -l "$pkg"

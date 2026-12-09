@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 
 const pkg = new URL("../pkg/", import.meta.url);
-const engine = createRequire(pkg)("./twinx_engine_wasm.js");
+const engine = await import(new URL("twinx_engine_wasm.js", pkg));
+engine.initSync({ module: readFileSync(new URL("twinx_engine_wasm_bg.wasm", pkg)) });
 const meta = JSON.parse(readFileSync(new URL("package.json", pkg), "utf8"));
 
 assert.equal(meta.name, "@shinagawa-web/twinx-engine");

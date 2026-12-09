@@ -191,7 +191,7 @@ jobs:
           url = f"https://github.com/{os.environ['GH_REPO']}/releases/download/{os.environ['TAG']}"
           if os.path.exists(f"dist/{wasm}"):
               print()
-              print(f"{wasm} is the npm package @shinagawa-web/twinx-engine for node (the configuration parser and "
+              print(f"{wasm} is the npm package @shinagawa-web/twinx-engine for browsers and node (the configuration parser and "
                     "directive tables, built for WebAssembly); it is not on npm. Fetch and verify it:")
               print()
               print("```sh")

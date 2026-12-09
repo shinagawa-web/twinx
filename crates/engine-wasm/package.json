@@ -5,8 +5,17 @@
     "type": "git",
     "url": "https://github.com/shinagawa-web/twinx"
   },
-  "main": "twinx_engine_wasm.js",
-  "types": "twinx_engine_wasm.d.ts",
+  "type": "module",
+  "main": "./twinx_engine_wasm.js",
+  "types": "./twinx_engine_wasm.d.ts",
+  "exports": {
+    ".": {
+      "types": "./twinx_engine_wasm.d.ts",
+      "default": "./twinx_engine_wasm.js"
+    },
+    "./twinx_engine_wasm_bg.wasm": "./twinx_engine_wasm_bg.wasm",
+    "./package.json": "./package.json"
+  },
   "files": [
     "twinx_engine_wasm.js",
     "twinx_engine_wasm.d.ts",
