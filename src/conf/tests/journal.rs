@@ -83,3 +83,9 @@ fn a_failing_stream_zone_is_mapped_with_its_own_error() {
     let e = build_text("stream {\nssl_session_cache shared:huge:1000000000m;\nserver { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; }\n}").unwrap_err();
     assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:2"), "{e}");
 }
+
+#[test]
+fn a_failing_server_conf_command_wins_over_a_later_reading_error() {
+    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; ssl_conf_command NumTickets 1; } server { listen 127.0.0.1:8082 ipv6only=bad; } }").unwrap_err();
+    assert_eq!(e, "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx");
+}
