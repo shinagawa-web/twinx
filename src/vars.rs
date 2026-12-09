@@ -227,6 +227,7 @@ pub struct Names {
 pub struct Tables {
     pub names: Names,
     pub set: Vec<String>,
+    pub geoip: Option<std::sync::Arc<crate::geoip::Conf>>,
 }
 
 impl std::fmt::Debug for Tables {
