@@ -889,6 +889,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
         Err(e) => b.replay().and(Err(e)),
     };
     ssl::install(&mut config.servers);
+    ssl::install_mail(&mut config.mail);
     crate::geo::install(std::mem::take(&mut b.geos));
     crate::vars::install_set(std::mem::take(&mut b.set));
     crate::geoip::install(std::mem::take(&mut b.geoip));

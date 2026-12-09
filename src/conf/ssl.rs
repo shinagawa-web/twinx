@@ -387,6 +387,15 @@ pub(super) enum Load {
     Server(Box<ServerLoad>),
     Client { load: Box<ClientLoad>, slot: Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>, after: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>> },
     OcspZone { name: String, size: u64, at: String },
+    Mail(Box<MailLoad>),
+}
+
+pub(super) struct MailLoad {
+    pub(super) index: usize,
+    pub(super) ciphers: Option<(String, String)>,
+    pub(super) commands: Vec<(String, String)>,
+    pub(super) alpn: &'static [u8],
+    pub(super) server: ServerLoad,
 }
 
 pub(super) struct ClientLoad {
@@ -440,6 +449,7 @@ pub(super) struct ServerLoad {
 
 thread_local! {
     static BUILT: std::cell::RefCell<Vec<Option<crate::tls::ServerTls>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MAIL: std::cell::RefCell<Vec<(usize, Arc<crate::tls::ServerTls>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Load {
@@ -468,12 +478,34 @@ impl Load {
                 Ok(())
             }
             Load::OcspZone { name, size, at } => crate::ocsp::zone(&name, size).map_err(|e| format!("{e} in {at}")),
+            Load::Mail(l) => {
+                let MailLoad { index, ciphers, commands, alpn, server } = *l;
+                let ServerLoad { mut files, passwords, trust, mut options, .. } = server;
+                if let Some((list, at)) = ciphers {
+                    crate::tls::server_ciphers(&list, options.protocols).map_err(|e| format!("{e} in {at}"))?;
+                    options.ciphers = Some(list);
+                }
+                let extra = server_conf_commands("ssl_conf_command", &commands, &mut options)?;
+                files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
+                let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
+                let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
+                let tls = crate::tls::server((&files, passwords.as_deref()), None, &trust, options)?.with_alpn(alpn);
+                MAIL.with_borrow_mut(|m| m.push((index, Arc::new(tls))));
+                Ok(())
+            }
         }
     }
 }
 
 pub(super) fn clear_built() {
     BUILT.with_borrow_mut(Vec::clear);
+    MAIL.with_borrow_mut(Vec::clear);
+}
+
+pub(super) fn install_mail(servers: &mut [Arc<crate::mail::Server>]) {
+    for (index, tls) in MAIL.take() {
+        if let Some(server) = servers.get_mut(index).and_then(Arc::get_mut) { server.tls = Some(tls) }
+    }
 }
 
 pub(super) fn install(servers: &mut [Server]) {
