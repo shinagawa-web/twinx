@@ -219,3 +219,11 @@ fn runtime_cache_fields_keep_their_types() {
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }
+
+#[test]
+fn open_log_file_cache_is_built_from_its_plain_value() {
+    let args = ["max=3", "inactive=20s", "min_uses=2", "valid=1m"].map(String::from);
+    let c = build_text("http { open_log_file_cache max=3 inactive=20s min_uses=2 valid=1m; server { listen 127.0.0.1:8080; } }").unwrap();
+    assert_eq!(format!("{:?}", c.servers[0].level.log_cache), format!("{:?}", log_cache(&args).unwrap()));
+    assert!(build_text("http { open_log_file_cache max=0; }").unwrap_err().contains("\"open_log_file_cache\" must have \"max\" parameter in t.conf:1"));
+}
