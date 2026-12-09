@@ -620,3 +620,44 @@ fn stream_log_formats_and_access_logs_are_read_plain_and_built_once() {
     let clash = "http { access_log all.log combined buffer=4k; server { listen 127.0.0.1:8080; } } stream { log_format a $remote_addr; access_log all.log a buffer=8k; }";
     assert!(build_text(clash).unwrap_err().contains("access_log \"all.log\" already defined with conflicting parameters in t.conf:1"));
 }
+
+#[test]
+fn stream_maps_are_read_plain_and_built_once_for_every_server() {
+    let dir = std::env::temp_dir().join(format!("twinx-stream-maps-plain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let country = dir.join("country.dat");
+    std::fs::write(&country, [0; 12]).unwrap();
+    let text = format!("events {{ }} stream {{ map $remote_addr $M {{ default a; }} geo $g {{ default b; }} split_clients $connection $s {{ * c; }} geoip_country {}; limit_conn_zone $m zone=z:1m; log_format f $g; \
+        server {{ listen 127.0.0.1:9000; limit_conn z 1; access_log v.log f if=$s; return $m; }} server {{ listen 127.0.0.1:9001; set $v $m; proxy_pass $g:80; }} server {{ listen 127.0.0.1:9002 udp; return $geoip_country_code; }} }}", country.display());
+    let main = parse(&text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    let crate::stream_proxy::Maps(maps, geos, splits, geoip) = &read.stream_maps;
+    let var = |n: &str| vec![crate::stream_proxy::Piece::Var(n.into())];
+    assert_eq!(maps.iter().map(|m| (m.0.as_str(), m.1.source.clone())).collect::<Vec<_>>(), [("m", var("remote_addr"))]);
+    assert_eq!((geos.len(), geos[0].0.as_str(), splits.len(), splits[0].0.as_str()), (1, "g", 1, "s"));
+    let opened: &Option<crate::geoip::Conf> = geoip;
+    assert!(opened.is_some());
+    let empty = |m: &crate::stream_proxy::Maps| m.0.is_empty() && m.1.is_empty() && m.2.is_empty() && m.3.is_none();
+    assert!(read.stream.len() == 3 && read.stream.iter().all(|r| empty(&r.runtime.level.maps)));
+    let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    let shared = &c.stream[0].maps;
+    assert_eq!((c.stream.len(), Arc::strong_count(shared)), (3, 3));
+    assert!(c.stream.iter().all(|s| Arc::ptr_eq(&s.maps, shared)));
+    assert_eq!((shared.0[0].0.as_str(), shared.1[0].0.as_str(), shared.2[0].0.as_str(), shared.3.is_some()), ("m", "g", "s", true));
+    assert_eq!((&c.stream[0].ret, &c.stream[0].conn_limits[0].zone().name(), &c.stream[0].logs[0].condition), (&Some(var("m")), &"z", &Some(var("s"))));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_stream_level_error_comes_before_a_geoip_error_and_keeps_no_maps() {
+    let text = "events { } stream { geoip_country /nonexistent/GeoIP.dat; map 0 $m { default a; }\nproxy_timeout x; server { listen 127.0.0.1:9000; return $m; } }";
+    let failed = |text: &str| {
+        let main = parse(text, Path::new("t.conf")).unwrap();
+        let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+        assert!(read.stream.is_empty() && read.stream_maps.0.is_empty() && read.stream_maps.3.is_none());
+        read.error.unwrap_err()
+    };
+    assert!(failed(text).ends_with("in t.conf:2"));
+    assert_eq!(failed(&text.replace("proxy_timeout x;", "")), "GeoIP_open(\"/nonexistent/GeoIP.dat\") failed in t.conf:1");
+}
