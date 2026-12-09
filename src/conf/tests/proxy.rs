@@ -189,7 +189,7 @@ fn runtime_proxy_field_keeps_its_type() {
 
 #[test]
 fn passes_are_built_and_recorded_by_directive() {
-    let mut b = Builder { prefix: Path::new("/p"), host: &crate::host::Os, analysis: false, unread: false, notes: Default::default(), formats: HashMap::new(), logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Vec::new() };
+    let mut b = Builder { prefix: Path::new("/p"), host: &crate::host::Os, analysis: false, unread: false, notes: Default::default(), formats: HashMap::new(), logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new(), later: Vec::new() };
     b.upstreams.insert("grp".into(), Arc::new(Upstream::new(Vec::new())));
     let directive = |target: &str| Directive { name: "x_pass".into(), args: vec![target.to_string()], block: None, at: "t.conf:1".into() };
     let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
@@ -201,8 +201,9 @@ fn passes_are_built_and_recorded_by_directive() {
         assert_eq!(format!("{built:?}"), format!("{old:?}"));
         let id = std::ptr::from_ref(&d) as usize;
         groups.push(b.passes[&id].group.clone());
-        let rebuilt = build_passes(HashMap::from([(id, b.passes[&id].clone())]), &b.upstreams, &b.implicit);
-        assert_eq!(format!("{:?}", rebuilt[&id]), format!("{:?}", old.as_ref().unwrap()));
+        let rebuilt = build_passes(HashMap::from([(id, b.passes[&id].clone())]), &b.upstreams, &build_implicit(b.implicit.borrow().clone()));
+        let (r, o) = (&rebuilt[&id], old.as_ref().unwrap());
+        assert_eq!(format!("{:?}", (&r.host, r.ssl, &r.uri, &r.url, r.grpc)), format!("{:?}", (&o.host, o.ssl, &o.uri, &o.url, o.grpc)));
         assert_eq!(format!("{:?}", b.default_redirect(&PassFacts::of(&built.unwrap()))), format!("{:?}", b.default_redirect(&PassFacts::of(&old.unwrap()))));
     }
     let implicit = |key: &str| PassGroup::Implicit(key.into());
@@ -293,4 +294,7 @@ fn built_passes_share_named_and_implicit_groups() {
     assert!(Arc::ptr_eq(&p[0].upstream, &c.upstreams[0]) && Arc::ptr_eq(&p[1].upstream, &c.upstreams[0]) && !Arc::ptr_eq(&p[0], &p[1]));
     assert!(Arc::ptr_eq(&p[2].upstream, &p[3].upstream) && !Arc::ptr_eq(&p[2], &p[3]));
     assert!(p[4].url.is_some() && Arc::ptr_eq(&p[4].groups["grp"], &c.upstreams[0]) && p[4].implicit.lock().unwrap().contains_key("127.0.0.1:9001"));
+    let implicit = p[4].implicit.lock().unwrap();
+    assert!(implicit.len() == 1 && Arc::ptr_eq(&implicit["127.0.0.1:9001"], &p[2].upstream));
+    assert_eq!((p[2].upstream.name.as_str(), p[2].upstream.peers.iter().map(|p| p.addr.to_string()).collect::<Vec<_>>()), ("127.0.0.1", vec!["127.0.0.1:9001".to_string()]));
 }

@@ -151,8 +151,7 @@ impl Builder<'_> {
             }
             "proxy_pass" => {
                 let proxy = self.record_pass(PassModule::Proxy, d).map_err(at)?;
-                let implicit = !self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&proxy.host));
-                if let Some(Addr::Name(name, _)) = proxy.upstream.peers.first().map(|p| &p.addr).filter(|_| implicit) {
+                if let Some(name) = self.unresolved_name(&proxy) {
                     self.note(&d.at, format!("host \"{name}\" not resolved"));
                 }
                 if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
