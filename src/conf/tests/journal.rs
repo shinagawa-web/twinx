@@ -1,6 +1,6 @@
 use super::*;
 use super::super::journal::{replay, Block, Event, Load, Phase};
-use super::super::{log, main, quic, shm, ssl, zone};
+use super::super::{log, main, quic, shm, ssl};
 
 #[test]
 fn replay_stops_at_the_first_failing_load() {
@@ -23,7 +23,7 @@ fn replay_runs_every_load_and_returns_a_refusal_at_its_place() {
     std::fs::write(&module, [b"\x7fELF".as_slice(), &[0; 60]].concat()).unwrap();
     let journal = vec![
         Event::Load(Phase::Directive, Load::Shm(shm::Load(Box::new(|| Ok(()))))),
-        Event::Load(Phase::BlockEnd(Block::Stream), Load::Zone(zone::Load(Box::new(|| Ok(()))))),
+        Event::Load(Phase::BlockEnd(Block::Stream), Load::Shm(shm::Load(Box::new(|| Ok(()))))),
         Event::Load(Phase::BlockEnd(Block::Mail), Load::Module(main::Load { path: module.clone(), at: "a.conf:4".to_string() })),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
         Event::Load(Phase::Directive, Load::File(quic::Load { path: PathBuf::from("/nonexistent/twinx-journal/x"), at: "a.conf:6".to_string(), id: 0 })),
