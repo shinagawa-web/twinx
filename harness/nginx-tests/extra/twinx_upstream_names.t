@@ -24,6 +24,9 @@ my @texts = (
 	'proxy_pass with a port before the upstream'
 		=> "events { }\nhttp { %%TEST_GLOBALS_HTTP%%\nserver { location / {\nproxy_pass http://u:8080/x; } }\nupstream u { server 127.0.0.1:8081; } }",
 	'emerg upstream "u" may not have port 8080 at proxy_pass http://u:8080/x; } }',
+	'proxy_pass with a port in another case before the upstream'
+		=> "events { }\nhttp { %%TEST_GLOBALS_HTTP%%\nserver { location / {\nproxy_pass http://U:8080/x; } }\nupstream u { server 127.0.0.1:8081; } }",
+	'emerg upstream "u" may not have port 8080 at proxy_pass http://U:8080/x; } }',
 	'fastcgi_pass with a port'
 		=> "events { }\nhttp { %%TEST_GLOBALS_HTTP%%\nupstream u { server 127.0.0.1:8081; }\nserver { location / {\nfastcgi_pass u:9000; } } }",
 	'emerg upstream "u" may not have port 9000 at fastcgi_pass u:9000; } } }',
@@ -33,6 +36,9 @@ my @texts = (
 	'stream proxy_pass with a port'
 		=> "events { }\nstream {\nupstream u { server 127.0.0.1:8081; }\nserver { listen 127.0.0.1:8083;\nproxy_pass U:81; } }",
 	'emerg upstream "U" may not have port 81 at proxy_pass U:81; } }',
+	'stream proxy_pass with a port in another case before the upstream'
+		=> "events { }\nstream {\nserver { listen 127.0.0.1:8083;\nproxy_pass U:81; }\nupstream u { server 127.0.0.1:8081; } }",
+	'emerg upstream "u" may not have port 81 at proxy_pass U:81; }',
 	'upstream in another case'
 		=> "events { }\nhttp { %%TEST_GLOBALS_HTTP%%\nupstream Backend.invalid { server 127.0.0.1:8081; }\nserver { location / {\nproxy_pass http://BACKEND.invalid; } } }",
 	'ok',
