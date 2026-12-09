@@ -4622,7 +4622,7 @@ pub fn upstream_uri(p: &Proxy, r: &Request, prefix: &str) -> Result<(String, Str
 
 async fn resolved(host: &str, uri: String, p: &Proxy, level: &Level) -> Result<(String, String, Arc<Upstream>), u16> {
     if let Some(path) = host.strip_prefix("unix:") { return Ok(("localhost".into(), uri, Arc::new(Upstream::new(vec![Peer::new(Addr::Unix(std::path::Path::new(path).into()))])))) }
-    if let Some(up) = p.groups.get(host) { return Ok((host.to_string(), uri, up.now())); }
+    if let Some(up) = p.groups.iter().find(|g| g.0.eq_ignore_ascii_case(host)).map(|g| g.1) { return Ok((host.to_string(), uri, up.now())); }
     let (name, port) = crate::conf::host_port(host, if p.ssl { 443 } else { 80 }).ok_or(500u16)?;
     let implicit = p.implicit.lock().unwrap().get(&format!("{}:{port}", name.to_ascii_lowercase())).cloned();
     if let Some(up) = implicit { return Ok((host.to_string(), uri, up)); }

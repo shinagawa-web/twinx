@@ -753,6 +753,10 @@ impl Builder<'_> {
                     p.pass_name = Some(d.args[0].clone());
                     match self.stream_groups.iter().find(|g| g.name.eq_ignore_ascii_case(&d.args[0])) {
                         Some(group) => s.group = Some(group.clone()),
+                        None if d.args[0].rsplit_once(':').is_some_and(|(name, _)| self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))) => {
+                            let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();
+                            return Err(at(port_refused(name, port)));
+                        }
                         None => match stream_upstream(self.host, &d.args[0]) {
                             Ok(addr) => p.pass = Some(addr),
                             Err(m) => self.unimplemented_stream(&d.at, m)?,
