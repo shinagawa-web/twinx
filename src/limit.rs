@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(bad(&["$uri", "zone=x:1m", "rate=0r/s"]), "invalid rate \"rate=0r/s\" in t.conf:1");
         assert_eq!(bad(&["$uri", "zone=x:1m", "x"]), "invalid parameter \"x\" in t.conf:1");
         assert_eq!(bad(&["$uri", "rate=1r/s"]), "\"limit_req_zone\" must have \"zone\" parameter in t.conf:1");
-        assert_eq!(declare(&[directive(&["$uri", "zone=x:1m"]), directive(&["$uri", "zone=x:1m"])], 0, &mut run).unwrap_err(), "duplicate zone \"x\" in t.conf:1");
+        assert_eq!(declare(&[directive(&["$uri", "zone=x:1m"]), directive(&["$uri", "zone=x:1m"])], &crate::vars::Names::default(), 0, &mut run).unwrap_err(), "duplicate zone \"x\" in t.conf:1");
     }
 
     #[test]

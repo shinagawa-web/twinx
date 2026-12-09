@@ -115,8 +115,10 @@ fn real_ip_settings() {
 
 #[test]
 fn limit_req_zone_key_names_a_map_of_the_same_build() {
-    let text = |i: usize| format!("http {{ limit_req_zone $map_key_{i} zone=map_key_{i}:1m rate=1r/s; map $uri $map_key_{i} {{ default k; }} server {{ location / {{ limit_req zone=map_key_{i}; }} }} }}");
-    let built = |i: usize| build_text(&text(i)).map(|c| c.servers[0].locations[0].level.limit_req.len());
+    fn built(i: usize) -> Result<usize, String> {
+        let text = format!("http {{ limit_req_zone $map_key_{i} zone=map_key_{i}:1m rate=1r/s; map $uri $map_key_{i} {{ default k; }} server {{ location / {{ limit_req zone=map_key_{i}; }} }} }}");
+        build_text(&text).map(|c| c.servers[0].locations[0].level.limit_req.len())
+    }
     assert_eq!((built(0), built(0)), (Ok(1), Ok(1)));
     let threads: Vec<_> = (1..5).map(|i| std::thread::spawn(move || (built(i), built(i)))).collect();
     for t in threads { assert_eq!(t.join().unwrap(), (Ok(1), Ok(1))) }
