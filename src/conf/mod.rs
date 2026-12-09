@@ -431,6 +431,17 @@ pub struct Proxy {
 
 pub type Implicit = Arc<Mutex<HashMap<String, Arc<Upstream>>>>;
 
+pub(super) type Resolved = HashMap<String, (String, Vec<Addr>)>;
+
+fn build_implicit(resolved: Resolved) -> Implicit {
+    let groups = resolved.into_iter().map(|(key, (name, addrs))| {
+        let mut up = Upstream::new(addrs.into_iter().map(Peer::new).collect());
+        up.name = name;
+        (key, Arc::new(up))
+    }).collect();
+    Arc::new(Mutex::new(groups))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PassFacts {
     pub ssl: bool,
@@ -468,7 +479,7 @@ fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<String, Arc<
 }
 
 impl PassFacts {
-    fn of(p: &Proxy) -> PassFacts {
+    fn of(p: &PlainPass) -> PassFacts {
         PassFacts { ssl: p.ssl, host: p.host.clone(), uri: p.uri.clone(), variable: p.url.is_some() }
     }
 }
@@ -886,7 +897,7 @@ struct Builder<'a> {
     buffers: HashMap<usize, crate::log::Slot>,
     upstreams: HashMap<String, Arc<Upstream>>,
     zones: cache::CacheZones,
-    implicit: Implicit,
+    implicit: std::cell::RefCell<Resolved>,
     errors: Vec<(Arc<crate::log::Log>, usize)>,
     temp_paths: Vec<(PathBuf, Vec<usize>, Option<String>)>,
     location: String,
@@ -1028,7 +1039,7 @@ struct Read {
     quic_keys: quic::PlainKeys,
     passes: HashMap<usize, PlainPass>,
     groups: HashMap<String, Arc<Upstream>>,
-    implicit: Implicit,
+    implicit: Resolved,
     limits: plain::Limits,
     limit_zones: plain::LimitZones,
     access_logs: plain::AccessLogs,
@@ -1056,19 +1067,19 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), groups: std::mem::take(&mut b.upstreams), implicit: b.implicit.clone(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), groups: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
     let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, groups, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones } = read;
-    let passes = build_passes(passes, &groups, &implicit);
+    let passes = build_passes(passes, &groups, &build_implicit(implicit));
     {
         let mut kept = unprovided.lock().unwrap();
         for name in read_unprovided { if !kept.contains(&name) { kept.push(name) } }
@@ -1438,7 +1449,7 @@ impl Builder<'_> {
         (!p.variable).then(|| CookieRewrite { pattern: CookiePattern::Text(text(url)), replacement: text(replacement) })
     }
 
-    fn pass(&self, module: PassModule, a: &str) -> Result<Proxy, String> {
+    fn pass(&self, module: PassModule, a: &str) -> Result<PlainPass, String> {
         let wrapped = |plain: &str, secure: &str| match (a.strip_prefix(plain), a.strip_prefix(secure)) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
         let url = match module {
             PassModule::Proxy => return self.proxy(a),
@@ -1453,60 +1464,52 @@ impl Builder<'_> {
         Ok(proxy)
     }
 
-    fn record_pass(&mut self, module: PassModule, d: &Directive) -> Result<Proxy, String> {
-        let proxy = self.pass(module, &d.args[0])?;
-        let plain = self.plain_pass(&proxy);
-        self.passes.insert(std::ptr::from_ref(d) as usize, plain);
-        Ok(proxy)
+    fn record_pass(&mut self, module: PassModule, d: &Directive) -> Result<PlainPass, String> {
+        let plain = self.pass(module, &d.args[0])?;
+        self.passes.insert(std::ptr::from_ref(d) as usize, plain.clone());
+        Ok(plain)
     }
 
-    fn plain_pass(&self, proxy: &Proxy) -> PlainPass {
-        let named = || self.upstreams.iter().find(|u| Arc::ptr_eq(u.1, &proxy.upstream)).map(|u| PassGroup::Named(u.0.clone()));
-        let implicit = || self.implicit.lock().unwrap().iter().find(|u| Arc::ptr_eq(u.1, &proxy.upstream)).map(|u| PassGroup::Implicit(u.0.clone()));
-        let unix = || proxy.upstream.peers.first().map(|p| PassGroup::Unix(p.addr.clone()));
-        let group = if proxy.url.is_some() { PassGroup::Variable } else { named().or_else(implicit).or_else(unix).unwrap_or(PassGroup::Variable) };
-        PlainPass { host: proxy.host.clone(), ssl: proxy.ssl, uri: proxy.uri.clone(), url: proxy.url.clone(), grpc: proxy.grpc, group }
+    fn unresolved_name(&self, pass: &PlainPass) -> Option<Arc<str>> {
+        let PassGroup::Implicit(key) = &pass.group else { return None };
+        match self.implicit.borrow().get(key)?.1.first()? { Addr::Name(name, _) => Some(name.clone()), _ => None }
     }
 
-    fn proxy(&self, url: &str) -> Result<Proxy, String> {
+    fn proxy(&self, url: &str) -> Result<PlainPass, String> {
         let template = self.template(url)?;
         if template.0.iter().any(|p| matches!(p, Part::Var(_))) {
-            return Ok(Proxy { host: String::new(), ssl: false, upstream: Arc::new(Upstream::new(Vec::new())), uri: None, url: Some(template), grpc: false, groups: self.upstreams.clone(), implicit: self.implicit.clone() });
+            return Ok(PlainPass { host: String::new(), ssl: false, uri: None, url: Some(template), grpc: false, group: PassGroup::Variable });
         }
         let (rest, ssl) = url.strip_prefix("http://").map(|r| (r, false)).or_else(|| Some((url.strip_prefix("https://")?, true))).ok_or_else(|| format!("invalid URL prefix in \"{url}\""))?;
         if let Some((path, uri)) = unix_url(rest) {
-            let upstream = Arc::new(Upstream::new(vec![Peer::new(Addr::Unix(Path::new(path).into()))]));
-            return Ok(Proxy { host: "localhost".into(), ssl, upstream, uri, url: None, grpc: false, groups: HashMap::new(), implicit: Implicit::default() });
+            return Ok(PlainPass { host: "localhost".into(), ssl, uri, url: None, grpc: false, group: PassGroup::Unix(Addr::Unix(Path::new(path).into())) });
         }
         let (host, uri) = rest.find('/').map_or((rest, None), |i| (&rest[..i], Some(rest[i..].to_string())));
         if host_port(host, 80).is_some_and(|(_, port)| port == 0) { return Err(format!("invalid port in upstream \"{rest}\"")); }
         let implicit = || {
             let (name, port) = host_port(host, if ssl { 443 } else { 80 }).ok_or(())?;
             let key = format!("{}:{port}", name.to_ascii_lowercase());
-            let mut implicit = self.implicit.lock().unwrap();
-            if let Some(up) = implicit.get(&key) { return Ok(up.clone()); }
-            let peers = match unresolved(name, self.analysis) {
-                Some(name) => vec![Peer::new(Addr::Name(name.into(), port))],
-                None => addresses(self.host, name, port).into_iter().map(Peer::new).collect(),
+            let mut implicit = self.implicit.borrow_mut();
+            if implicit.contains_key(&key) { return Ok(PassGroup::Implicit(key)); }
+            let addrs = match unresolved(name, self.analysis) {
+                Some(name) => vec![Addr::Name(name.into(), port)],
+                None => addresses(self.host, name, port).into_iter().map(Addr::from).collect(),
             };
-            let mut up = Upstream::new(peers);
-            up.name = name.to_string();
-            let up = Arc::new(up);
-            if up.peers.is_empty() { return Err(()); }
-            implicit.insert(key, up.clone());
-            Ok(up)
+            if addrs.is_empty() { return Err(()); }
+            implicit.insert(key.clone(), (name.to_string(), addrs));
+            Ok(PassGroup::Implicit(key))
         };
-        let upstream = self.group(host)?.map_or_else(implicit, Ok);
-        let upstream = upstream.map_err(|_| format!("host not found in upstream \"{host}\""))?;
-        Ok(Proxy { host: host.to_string(), ssl, upstream, uri, url: None, grpc: false, groups: HashMap::new(), implicit: Implicit::default() })
+        let group = self.group(host)?.map(PassGroup::Named).map_or_else(implicit, Ok);
+        let group = group.map_err(|_| format!("host not found in upstream \"{host}\""))?;
+        Ok(PlainPass { host: host.to_string(), ssl, uri, url: None, grpc: false, group })
     }
 
     fn written<'a>(&'a self, name: &'a str) -> &'a str {
         self.later.iter().find(|u| u.eq_ignore_ascii_case(name)).map_or(name, String::as_str)
     }
 
-    fn group(&self, host: &str) -> Result<Option<Arc<Upstream>>, String> {
-        let named = |name: &str| self.upstreams.iter().find(|u| u.0.eq_ignore_ascii_case(name)).map(|u| u.1.clone());
+    fn group(&self, host: &str) -> Result<Option<String>, String> {
+        let named = |name: &str| self.upstreams.keys().find(|u| u.eq_ignore_ascii_case(name)).cloned();
         if let Some(up) = named(host) { return Ok(Some(up)) }
         match host.rsplit_once(':') {
             Some((name, port)) if named(name).is_some() => Err(port_refused(self.written(name), port)),
