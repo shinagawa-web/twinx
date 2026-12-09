@@ -262,7 +262,7 @@ impl Builder<'_> {
             }
             "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
-                let zone = self.cache_zone(&d.name, &d.args[0]).map_err(at)?;
+                let zone = self.runtime_cache_zone(&d.name, &Some(d.args[0].clone())).map_err(at)?;
                 match d.name.as_str() { "proxy_cache" => level.proxy_cache = zone, "scgi_cache" => level.scgi_cache = zone, "uwsgi_cache" => level.uwsgi_cache = zone, _ => level.fastcgi_cache = zone }
             }
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {

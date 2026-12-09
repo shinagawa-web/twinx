@@ -235,3 +235,16 @@ fn open_file_cache_is_built_from_its_plain_value() {
     assert_eq!(format!("{:?}", c.servers[0].level.open_file_cache), format!("{:?}", cache::file_cache(&args).unwrap()));
     assert!(build_text("http { open_file_cache inactive=10s; }").unwrap_err().contains("\"open_file_cache\" must have the \"max\" parameter in t.conf:1"));
 }
+
+#[test]
+fn cache_zones_are_built_from_their_plain_values() {
+    for name in ["proxy_cache", "fastcgi_cache", "scgi_cache", "uwsgi_cache"] {
+        let c = build_text(&format!("http {{ proxy_cache_path c keys_zone=Z:1m; server {{ listen 127.0.0.1:8080; {name} Z; }} }}")).unwrap();
+        let l = &c.servers[0].level;
+        let got = match name { "proxy_cache" => &l.proxy_cache, "fastcgi_cache" => &l.fastcgi_cache, "scgi_cache" => &l.scgi_cache, _ => &l.uwsgi_cache };
+        assert!(matches!(got, Some(CacheZone::Fixed(_))));
+        assert_eq!(build_text(&format!("http {{ server {{ {name} N; }} }}")).unwrap_err(), format!("\"{name}\" zone \"N\" is unknown in t.conf:1"));
+    }
+    let c = build_text("http { proxy_cache_path c keys_zone=Z:1m; server { listen 127.0.0.1:8080; proxy_cache off; } }").unwrap();
+    assert!(c.servers[0].level.proxy_cache.is_none());
+}
