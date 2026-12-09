@@ -225,6 +225,101 @@ pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[SocketAd
     Ok(server)
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct StreamUpstream {
+    pub name: String,
+    pub peers: Vec<crate::stream_proxy::Peer>,
+    pub resolving: Vec<(crate::stream_proxy::Resolving, String)>,
+    pub balance: crate::stream_proxy::Balance,
+    pub zone: Option<(String, u64)>,
+    pub resolver_timeout: Option<Duration>,
+}
+
+impl StreamUpstream {
+    pub(super) fn build(self) -> crate::stream_proxy::Group {
+        let mut balance = self.balance;
+        if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&self.peers) }
+        let mut group = crate::stream_proxy::Group::new(self.name, self.peers);
+        group.balance = balance;
+        group.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
+        group.zone = self.zone.map(|z| z.0).filter(|_| !group.resolving.is_empty());
+        group
+    }
+}
+
+pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], zones: &mut HashMap<String, u64>, resolver: &mut dyn FnMut(&Directive) -> Result<(), String>) -> Result<StreamUpstream, String> {
+    let inner = d.block.as_deref().unwrap_or_default();
+    let mut upstream = StreamUpstream { name: d.args[0].clone(), ..StreamUpstream::default() };
+    let mut hashed = false;
+    for e in inner {
+        if e.name == "resolver" || e.name == "resolver_timeout" {
+            check_directive(e, SUPS)?;
+            let at = |m: String| format!("{m} in {}", e.at);
+            if e.name == "resolver_timeout" { upstream.resolver_timeout = Some(millis(&e.args[0]).map_err(at)?) } else { resolver(e).map_err(at)? }
+            continue
+        }
+        if e.name == "hash" {
+            if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"hash\" directive in {}", e.at)) }
+            let consistent = match e.args.get(1).map(String::as_str) {
+                None => false,
+                Some("consistent") => true,
+                Some(a) => return Err(format!("invalid parameter \"{a}\" in {}", e.at)),
+            };
+            let key = match crate::stream_proxy::template_with(&e.args[0], names) {
+                Ok(key) => key,
+                Err(n) => { stream_unimplemented(&e.at, format!("the value of ${n} is not known: twinx does not provide it"))?; Vec::new() }
+            };
+            upstream.balance = if consistent { crate::stream_proxy::Balance::Consistent(key, Vec::new()) } else { crate::stream_proxy::Balance::Hash(key) };
+            hashed = true;
+            continue
+        }
+        if e.name == "random" {
+            if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"random\" directive in {}", e.at)) }
+            if let Some(a) = e.args.first().filter(|a| *a != "two").or_else(|| e.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", e.at)) }
+            upstream.balance = crate::stream_proxy::Balance::Random(!e.args.is_empty());
+            hashed = true;
+            continue
+        }
+        if e.name == "zone" {
+            if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"zone\" directive in {}", e.at)) }
+            let size = match e.args.get(1) {
+                None => 0,
+                Some(a) => {
+                    let n = size(a).map_err(|_| format!("invalid zone size \"{a}\" in {}", e.at))?;
+                    if n < 8 * host.page_size() { return Err(format!("zone \"{}\" is too small in {}", e.args[0], e.at)) }
+                    n
+                }
+            };
+            let declared = zones.entry(e.args[0].clone()).or_insert(size);
+            if *declared == 0 { *declared = size }
+            if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{}\" conflicts with already declared size {declared} in {}", e.args[0], e.at)) }
+            upstream.zone = Some((e.args[0].clone(), size));
+            continue
+        }
+        if e.name == "least_conn" {
+            if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"least_conn\" directive in {}", e.at)) }
+            upstream.balance = crate::stream_proxy::Balance::LeastConn;
+            hashed = false;
+            continue
+        }
+        if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
+        if e.name != "server" {
+            check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream))?;
+            stream_unimplemented(&e.at, not_implemented(&e.name))?;
+            continue
+        }
+        check_directive(e, SUPS)?;
+        match stream_peer(host, &e.args) {
+            Ok(Ok((p, None))) => upstream.peers.push(p),
+            Ok(Ok((peer, Some((name, port, service))))) => upstream.resolving.push((crate::stream_proxy::Resolving { peer, host: name, port, service }, e.at.clone())),
+            Ok(Err(m)) => stream_unimplemented(&e.at, m)?,
+            Err(m) => return Err(format!("{m} in {}", e.at)),
+        }
+    }
+    if upstream.peers.is_empty() && upstream.resolving.is_empty() && !crate::config::analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.at)) }
+    Ok(upstream)
+}
+
 impl Builder<'_> {
     pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::stream_proxy::Server>>, String> {
         check_stream_variables(block)?;
@@ -290,103 +385,28 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
             if self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
-            let inner = d.block.as_deref().unwrap_or_default();
-            let mut peers = Vec::new();
-            let mut balance = crate::stream_proxy::Balance::RoundRobin;
-            let mut hashed = false;
-            let mut shared = false;
-            let mut zone = None;
-            let mut resolving = Vec::new();
-            let mut stream_resolver = None;
+            let (host, names) = (self.host, self.stream_maps.clone());
             let mut resolver = None;
-            let mut resolver_timeout = Duration::from_secs(30);
-            for e in inner {
-                if e.name == "resolver" || e.name == "resolver_timeout" {
-                    self.check(e, SUPS)?;
-                    let at = |m: String| format!("{m} in {}", e.at);
-                    if e.name == "resolver_timeout" { resolver_timeout = millis(&e.args[0]).map_err(at)? } else { resolver = Some(self.resolver(e).map_err(at)?) }
-                    continue
-                }
-                if e.name == "hash" {
-                    if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"hash\" directive in {}", e.at)) }
-                    let consistent = match e.args.get(1).map(String::as_str) {
-                        None => false,
-                        Some("consistent") => true,
-                        Some(a) => return Err(format!("invalid parameter \"{a}\" in {}", e.at)),
-                    };
-                    let key = match crate::stream_proxy::template_with(&e.args[0], &self.stream_maps) {
-                        Ok(key) => key,
-                        Err(n) => { stream_unimplemented(&e.at, format!("the value of ${n} is not known: twinx does not provide it"))?; Vec::new() }
-                    };
-                    balance = if consistent { crate::stream_proxy::Balance::Consistent(key, Vec::new()) } else { crate::stream_proxy::Balance::Hash(key) };
-                    hashed = true;
-                    continue
-                }
-                if e.name == "random" {
-                    if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"random\" directive in {}", e.at)) }
-                    if let Some(a) = e.args.first().filter(|a| *a != "two").or_else(|| e.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", e.at)) }
-                    balance = crate::stream_proxy::Balance::Random(!e.args.is_empty());
-                    hashed = true;
-                    continue
-                }
-                if e.name == "zone" {
-                    if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"zone\" directive in {}", e.at)) }
-                    let size = match e.args.get(1) {
-                        None => 0,
-                        Some(a) => {
-                            let n = size(a).map_err(|_| format!("invalid zone size \"{a}\" in {}", e.at))?;
-                            if n < 8 * self.host.page_size() { return Err(format!("zone \"{}\" is too small in {}", e.args[0], e.at)) }
-                            n
-                        }
-                    };
-                    let declared = zones.entry(e.args[0].clone()).or_insert(size);
-                    if *declared == 0 { *declared = size }
-                    if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{}\" conflicts with already declared size {declared} in {}", e.args[0], e.at)) }
-                    shared = true;
-                    zone = Some(e.args[0].clone());
-                    continue
-                }
-                if e.name == "least_conn" {
-                    if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"least_conn\" directive in {}", e.at)) }
-                    balance = crate::stream_proxy::Balance::LeastConn;
-                    hashed = false;
-                    continue
-                }
-                if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
-                if e.name != "server" {
-                    check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream))?;
-                    stream_unimplemented(&e.at, not_implemented(&e.name))?;
-                    continue
-                }
-                self.check(e, SUPS)?;
-                match stream_peer(self.host, &e.args) {
-                    Ok(Ok((p, None))) => peers.push(p),
-                    Ok(Ok((peer, Some((host, port, service))))) => resolving.push((crate::stream_proxy::Resolving { peer, host, port, service }, e.at.clone())),
-                    Ok(Err(m)) => stream_unimplemented(&e.at, m)?,
-                    Err(m) => return Err(format!("{m} in {}", e.at)),
-                }
-            }
-            if let Some((_, at)) = resolving.first() {
-                if !shared { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
+            let plain = stream_upstream_block(host, d, &names, &mut zones, &mut |e| { resolver = Some(self.resolver(e)?); Ok(()) })?;
+            let mut stream_resolver = None;
+            if let Some((_, at)) = plain.resolving.first() {
+                if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
                 let resolver = match resolver {
                     Some(r) => Some(r),
                     None => block.iter().rfind(|r| r.name == "resolver" && r.args != ["off"]).map(|r| self.resolver(r).map_err(|m| format!("{m} in {}", r.at))).transpose()?,
                 };
-                if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| !inner.iter().any(|e| e.name == "resolver_timeout")) { resolver_timeout = millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
+                let mut resolver_timeout = plain.resolver_timeout.unwrap_or(Duration::from_secs(30));
+                if let Some(t) = block.iter().rfind(|r| r.name == "resolver_timeout").filter(|_| plain.resolver_timeout.is_none()) { resolver_timeout = millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at))? }
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
                 stream_resolver = Some((resolver, resolver_timeout));
             }
-            if peers.is_empty() && resolving.is_empty() && !crate::config::analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.at)) }
-            if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&peers) }
-            let mut group = crate::stream_proxy::Group::new(d.args[0].clone(), peers);
-            group.balance = balance;
+            let shared = plain.zone.is_some();
+            let mut group = plain.build();
             if shared && !crate::config::analyzing() {
                 let (load, at) = (group.sharing(), d.at.clone());
                 self.record_shm()(Box::new(move || load().map_err(|m| format!("{m} in {at}"))));
             }
-            group.resolving = resolving.into_iter().map(|(r, _)| r).collect();
             group.resolver = stream_resolver;
-            group.zone = zone.filter(|_| !group.resolving.is_empty());
             self.stream_groups.push(Arc::new(group));
         }
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }

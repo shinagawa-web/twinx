@@ -378,7 +378,7 @@ mod tests {
 pub(super) enum Load {
     Dhparam(PathBuf),
     Ciphers { list: String, protocols: [bool; 2], at: String },
-    Server(Box<ServerLoad>),
+    Server { load: Box<ServerLoad>, commands: Vec<(String, String)>, strict: bool },
     Client { load: Box<ClientLoad>, slot: Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>, after: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>> },
     OcspZone { name: String, size: u64, at: String },
     Mail(Box<MailLoad>),
@@ -490,8 +490,15 @@ impl Load {
                 Err(e) if e.ends_with("is not implemented by twinx") => Err(format!("{e} in {at}")),
                 _ => Ok(()),
             },
-            Load::Server(l) => {
-                let ServerLoad { files, passwords, named, trust, options } = *l;
+            Load::Server { load, commands, strict } => {
+                let ServerLoad { mut files, passwords, named, trust, mut options } = *load;
+                let extra = match server_conf_commands("ssl_conf_command", &commands, &mut options) {
+                    Err(_) if !strict => [Vec::new(), Vec::new()],
+                    r => r?,
+                };
+                files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
+                let variable = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
+                let named = named.filter(|_| variable);
                 let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
                 let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
                 let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path()));
