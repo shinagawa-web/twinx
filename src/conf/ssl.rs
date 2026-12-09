@@ -112,6 +112,7 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_conf_command: Vec<(String, String)>,
     pub ssl_sessions: K::SslSessions,
     pub ssl_certificate_cache: K::CertCache,
+    pub ssl_certificate_cache_id: Option<usize>,
     pub ssl_password_file: Option<PathBuf>,
     pub ssl_verify_client: u8,
     pub ssl_trusted_certificate: Option<PathBuf>,
@@ -316,7 +317,7 @@ impl Builder<'_> {
         Ok(sessions)
     }
 
-    pub(super) fn runtime_cert_cache(&self, directive: &str, plain: &<kind::Plain as kind::Kind>::CertCache) -> Result<<kind::Runtime as kind::Kind>::CertCache, String> {
+    pub(super) fn runtime_cert_cache(&self, directive: &str, plain: &Option<Vec<String>>) -> Result<<kind::Runtime as kind::Kind>::CertCache, String> {
         plain.as_deref().map(|a| cert_cache(directive, a)).transpose().map(Option::flatten)
     }
 
@@ -372,7 +373,11 @@ impl Builder<'_> {
             "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
             "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
             "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
-            "ssl_certificate_cache" => level.ssl_certificate_cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone())).map_err(at)?,
+            "ssl_certificate_cache" => {
+                let id = std::ptr::from_ref(d) as usize;
+                self.cert_caches.insert(id, cert_cache(&d.name, &d.args).map_err(at)?);
+                level.ssl_certificate_cache_id = Some(id);
+            }
             n if ssl_to(n).is_some() => {
                 let (module, rest) = ssl_to(n).unwrap_or_default();
                 if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }

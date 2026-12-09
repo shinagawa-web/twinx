@@ -471,6 +471,20 @@ fn certificate_caches_are_built_from_their_plain_values() {
 }
 
 #[test]
+fn inheriting_levels_share_one_certificate_cache() {
+    let c = build_text("http { ssl_certificate_cache max=3; server { listen 127.0.0.1:8080; if ($arg_s) { return 204; } location /a { if ($arg_x) { return 204; } limit_except GET { deny all; } location /a/b { } } } server { listen 127.0.0.1:8081; ssl_certificate_cache max=4; location /c { } } server { listen 127.0.0.1:8082; } server { listen 127.0.0.1:8083; ssl_certificate_cache off; location /d { } } }").unwrap();
+    let cache = |l: &Level| l.ssl_certificate_cache.clone().unwrap();
+    let first_if = |l: &Level| match l.script.iter().find(|op| matches!(op, Op::If(..))) { Some(Op::If(_, _, inner, _)) => inner.clone(), _ => panic!("no if") };
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    let http = cache(&s.level);
+    let limited = &s.locations[0].level.limit_except.as_ref().unwrap().1;
+    for l in [&*first_if(&s.level), &s.locations[0].level, &s.locations[1].level, &*first_if(&s.locations[0].level), &**limited, &c.servers[2].level] { assert!(Arc::ptr_eq(&http, &cache(l))) }
+    assert!(!Arc::ptr_eq(&http, &cache(&t.level)));
+    assert!(Arc::ptr_eq(&cache(&t.level), &cache(&t.locations[0].level)));
+    assert!(c.servers[3].level.ssl_certificate_cache.is_none() && c.servers[3].locations[0].level.ssl_certificate_cache.is_none());
+}
+
+#[test]
 fn ssl_to_is_built_from_its_plain_value() {
     let c = build_text("http { server { listen 127.0.0.1:8080; location /a { proxy_ssl_session_reuse off; proxy_ssl_verify_depth 3; proxy_ssl_server_name on; proxy_ssl_ciphers HIGH; grpc_ssl_conf_command Options -SessionTicket; } location /b { } } }").unwrap();
     let (a, b) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
