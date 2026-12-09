@@ -505,13 +505,14 @@ fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() 
     let c = build_text("stream { limit_conn_zone $remote_addr zone=c:1m; allow 127.0.0.1; limit_conn c 2; server { listen 9000; return a; } }").unwrap();
     assert_eq!((c.stream[0].access.len(), c.stream[0].conn_limits.len()), (1, 1));
     let block = parse("limit_conn_zone $remote_addr zone=c:1m;", Path::new("t.conf")).unwrap();
-    let zones = crate::limit::declare_conn_with(&block, 0, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::Load| {}).unwrap();
-    let args = vec!["c".to_string(), "2".to_string()];
+    let zones: Vec<_> = crate::limit::declare_conn_plain_with(&block, 0, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::Load| {}).unwrap().into_iter().map(Arc::new).collect();
+    let has = |n: &str| zones.iter().any(|z| z.name() == n);
+    let args = ["c".to_string(), "2".to_string()];
     let top = StreamLevel { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::ConnPlain { zone: "c".into(), max: 2 }], ..StreamLevel::default() };
     let level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..top.clone() };
     let mut after = crate::stream_proxy::Server::default();
     level.apply(&mut after, &zones);
-    let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::conn_limit(&args, &[], &zones).unwrap()], ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
+    let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: crate::limit::built_conn(&[crate::limit::conn_plain(&args, &[], has).unwrap()], &zones), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
 
