@@ -74,8 +74,24 @@ pub(super) fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 impl Builder<'_> {
+    pub(super) fn runtime_limit_req(plain: &<kind::Plain as kind::Kind>::LimitReq, zones: &[Arc<crate::limit::Zone>]) -> Result<<kind::Runtime as kind::Kind>::LimitReq, String> {
+        plain.iter().try_fold(Vec::new(), |mut limits, args| {
+            let limit = crate::limit::limit(args, &limits, zones)?;
+            limits.push(limit);
+            Ok(limits)
+        })
+    }
+
+    pub(super) fn runtime_limit_conn(plain: &<kind::Plain as kind::Kind>::LimitConn, zones: &[Arc<crate::limit::ConnZone>]) -> Result<<kind::Runtime as kind::Kind>::LimitConn, String> {
+        plain.iter().try_fold(Vec::new(), |mut limits, args| {
+            let limit = crate::limit::conn_limit(args, &limits, zones)?;
+            limits.push(limit);
+            Ok(limits)
+        })
+    }
+
     pub(super) fn access_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut Level, p: &mut Pending<'d>) -> Result<bool, String> {
-        let Pending { auth_sets, limits, conns, real_from, access, secure_link, .. } = p;
+        let Pending { auth_sets, limits, conns, limit_args, conn_args, real_from, access, secure_link, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {
             "secure_link" => { self.template(&d.args[0]).map_err(at)?; secure_link[0] = Some(d) }
@@ -85,11 +101,11 @@ impl Builder<'_> {
             "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
             "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
             "auth_request_set" => auth_sets.get_or_insert_default().push(set(&self.names, &d.args, &d.at).map_err(at)?),
-            "limit_req" => { let l = limits.get_or_insert_default(); l.push(crate::limit::limit(&d.args, l, &self.limit_zones).map_err(at)?) }
+            "limit_req" => { limit_args.push(d.args.clone()); *limits = Some(Self::runtime_limit_req(limit_args, &self.limit_zones).map_err(at)?) }
             "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
             "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
             "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
-            "limit_conn" => { let l = conns.get_or_insert_default(); l.push(crate::limit::conn_limit(&d.args, l, &self.conn_zones).map_err(at)?) }
+            "limit_conn" => { conn_args.push(d.args.clone()); *conns = Some(Self::runtime_limit_conn(conn_args, &self.conn_zones).map_err(at)?) }
             "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
             "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
             "limit_conn_dry_run" => level.limit_conn_dry_run = flag(d).map_err(at)?,
