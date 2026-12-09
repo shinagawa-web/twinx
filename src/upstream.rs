@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -133,7 +133,7 @@ pub struct Learn {
     pub zone: (String, u64),
     pub timeout: u64,
     pub header: bool,
-    pub memory: Option<&'static crate::shm::Zone>,
+    pub memory: Arc<OnceLock<&'static crate::shm::Zone>>,
 }
 
 impl PartialEq for Learn {
@@ -173,15 +173,15 @@ impl Learn {
         if lookup.is_empty() { return Err("\"sticky\" directive \"lookup\" parameter is not specified".into()) }
         if create.is_empty() { return Err("\"sticky\" directive \"create\" parameter is not specified".into()) }
         let zone = zone.ok_or("\"sticky\" directive \"zone\" parameter is not specified")?;
-        Ok(Learn { lookup, create, zone, timeout: timeout.unwrap_or(600_000), header, memory: None })
+        Ok(Learn { lookup, create, zone, timeout: timeout.unwrap_or(600_000), header, memory: Arc::default() })
     }
 
     pub fn server(&self, session: &str) -> Option<String> {
-        String::from_utf8(self.memory?.get(session.as_bytes(), crate::clock::msec()).filter(|v| !v.is_empty())?).ok()
+        String::from_utf8(self.memory.get()?.get(session.as_bytes(), crate::clock::msec()).filter(|v| !v.is_empty())?).ok()
     }
 
     pub fn learn(&self, session: &str, create: bool, server: &str) {
-        let Some(memory) = self.memory else { return };
+        let Some(memory) = self.memory.get() else { return };
         let now = crate::clock::msec();
         if create || memory.get(session.as_bytes(), now).is_some_and(|v| !v.is_empty()) { memory.put(session.as_bytes(), server.as_bytes(), now + self.timeout); }
     }
@@ -333,10 +333,10 @@ pub struct Upstream {
     pub balance: Balance,
     pub resolving: Vec<Resolving>,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
-    pub memory: Option<&'static crate::shm::Zone>,
+    pub memory: Arc<OnceLock<&'static crate::shm::Zone>>,
     resolved: RwLock<Option<Arc<Upstream>>>,
     state: Mutex<Vec<State>>,
-    zone: Option<Zone>,
+    zone: Arc<OnceLock<Zone>>,
     cache: Mutex<Cache>,
 }
 
@@ -376,7 +376,7 @@ impl std::ops::DerefMut for Locked<'_> {
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        let Some(Zone(lock, states)) = &self.0.zone else { return };
+        let Some(Zone(lock, states)) = self.0.zone.get() else { return };
         unsafe { std::ptr::copy_nonoverlapping(self.1.as_ptr(), *states, self.1.len()) }
         lock.store(0, Ordering::Release);
     }
@@ -389,7 +389,7 @@ fn now() -> u64 {
 impl Upstream {
     pub fn new(peers: Vec<Peer>) -> Upstream {
         let state = peers.iter().map(|p| State { effective: p.weight, ..State::default() }).collect();
-        Upstream { name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: None, resolved: RwLock::default(), state: Mutex::new(state), zone: None, cache: Mutex::default() }
+        Upstream { name: String::new(), sticky_route: Vec::new(), sticky_cookie: None, sticky_learn: None, peers, keepalive: None, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, memory: Arc::default(), resolved: RwLock::default(), state: Mutex::new(state), zone: Arc::default(), cache: Mutex::default() }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Upstream> {
@@ -457,7 +457,7 @@ impl Upstream {
     }
 
     fn remembered(&self, r: &Resolving) -> Option<Vec<Found>> {
-        let value = String::from_utf8(self.memory?.get(&self.memory_key(r), 0)?).ok()?;
+        let value = String::from_utf8(self.memory.get()?.get(&self.memory_key(r), 0)?).ok()?;
         value.split_whitespace().map(|e| {
             let mut parts = e.split(',');
             let (addr, weight, backup) = (parts.next()?.parse::<SocketAddr>().ok()?, parts.next()?.parse().ok()?, parts.next()? == "1");
@@ -466,26 +466,32 @@ impl Upstream {
     }
 
     fn remember(&self, r: &Resolving, found: &[Found]) {
-        let Some(memory) = self.memory else { return };
+        let Some(memory) = self.memory.get() else { return };
         let value = found.iter().map(|(addr, weight, backup)| format!("{addr},{weight},{}", u8::from(*backup))).collect::<Vec<_>>().join(" ");
         memory.put(&self.memory_key(r), value.as_bytes(), u64::MAX);
     }
 
-    pub fn share(&mut self) -> Result<(), String> {
-        let state = self.state.get_mut().unwrap();
-        if state.is_empty() { return Ok(()) }
-        let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
-        unsafe {
-            let states = p.cast::<u8>().add(8).cast::<State>();
-            std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
-            self.zone = Some(Zone(&*p.cast::<AtomicU32>(), states));
-        }
-        Ok(())
+    pub fn share(&self) -> Result<(), String> {
+        (self.sharing())()
+    }
+
+    pub fn sharing(&self) -> crate::limit::Load {
+        let (slot, state) = (Arc::clone(&self.zone), self.state.lock().unwrap().clone());
+        Box::new(move || {
+            if state.is_empty() { return Ok(()) }
+            let p = crate::shm::zeroed(8 + state.len() * size_of::<State>())?;
+            unsafe {
+                let states = p.cast::<u8>().add(8).cast::<State>();
+                std::ptr::copy_nonoverlapping(state.as_ptr(), states, state.len());
+                let _ = slot.set(Zone(&*p.cast::<AtomicU32>(), states));
+            }
+            Ok(())
+        })
     }
 
     fn lock(&self) -> Locked<'_> {
         let mut state = self.state.lock().unwrap();
-        if let Some(Zone(lock, states)) = &self.zone {
+        if let Some(Zone(lock, states)) = self.zone.get() {
             while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() { std::thread::yield_now() }
             unsafe { std::ptr::copy_nonoverlapping(*states, state.as_mut_ptr(), state.len()) }
         }
@@ -838,7 +844,7 @@ mod tests {
     fn a_learned_session_sends_its_requests_to_the_server_that_answered_it() {
         let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
         let mut learn = Learn::parse(&args("lookup=$arg_x create=$arg_y zone=learn_test:1m timeout=5")).unwrap();
-        learn.memory = Some(crate::shm::zone("learn test", 1 << 20).unwrap());
+        let _ = learn.memory.set(crate::shm::zone("learn test", 1 << 20).unwrap());
         let mut u = Upstream::new(vec![Peer::new(SocketAddr::from(([127, 0, 0, 1], 1))), Peer::new(SocketAddr::from(([127, 0, 0, 1], 2)))]);
         u.sticky_learn = Some(Arc::new(learn));
         let u = Arc::new(u);

@@ -135,7 +135,7 @@ fn servers_resolved_at_run_time() {
     assert_eq!(c.upstreams.iter().find(|u| u.name == "u").unwrap().sticky_cookie.as_ref().map(|s| s.name.as_str()), Some("srv"));
     let c = build_text("http { upstream u { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=z:1m timeout=2 header; } }").unwrap();
     let learn = c.upstreams.iter().find(|u| u.name == "u").unwrap().sticky_learn.clone().unwrap();
-    assert_eq!((learn.zone.clone(), learn.timeout, learn.header, learn.memory.is_some()), (("z".to_string(), 1 << 20), 2000, true, true));
+    assert_eq!((learn.zone.clone(), learn.timeout, learn.header, learn.memory.get().is_some()), (("z".to_string(), 1 << 20), 2000, true, true));
     assert_eq!(build_text("http { upstream u { server 127.0.0.1:1; sticky other x; } }").unwrap_err(), "unknown parameter \"other\" in t.conf:1");
     let twice = "http { upstream u { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=y:1m; } upstream v { server 127.0.0.1:1; sticky learn create=$cookie_a lookup=$cookie_b zone=y:1m; } }";
     assert_eq!(build_text(twice).unwrap_err(), "sticky zone \"y\" is already used in upstream \"u\" in t.conf:1");
