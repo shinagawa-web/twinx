@@ -1,4 +1,4 @@
-use twinx_engine::{nginx_directives, nginx_variables};
+use twinx_engine::{lua_directives, nginx_directives, nginx_variables};
 
 mod auth;
 mod autoindex;
@@ -38,7 +38,6 @@ mod http;
 #[allow(dead_code)]
 mod ktls;
 mod log;
-mod lua_directives;
 mod mail;
 mod stream_proxy;
 mod mp4;

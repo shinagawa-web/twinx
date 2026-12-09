@@ -1,4 +1,5 @@
 use super::*;
+use twinx_engine::directive_checks::NOT_BUILT;
 
 #[test]
 fn directives_nginx_allows_in_more_places() {

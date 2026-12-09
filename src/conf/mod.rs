@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use crate::config::Directive;
 use crate::host::Host;
-use crate::nginx_directives::{Context, NGINX_DIRECTIVES};
-use twinx_engine::directive_checks::{NOT_BUILT, Refusal, nginx_has, nginx_refusal, nginx_takes};
-use crate::lua_directives::LUA_DIRECTIVES;
+use crate::nginx_directives::Context;
+use twinx_engine::directive_checks::{Refusal, nginx_has, nginx_refusal, nginx_takes};
+use twinx_engine::directive_notes::{not_implemented, unimplemented_note};
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
 use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
@@ -1176,7 +1176,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
                     kept.push(Skipped { name: name.clone(), args: d.args.clone(), file: file.into(), line, level });
                 }
             }
-            notes.note(&d.at, unimplemented(name));
+            notes.note(&d.at, unimplemented_note(name));
             if let Some(var) = defined_variable(d) {
                 crate::vars::add_user(user, var);
                 notes.note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
@@ -1197,68 +1197,11 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
     Ok(out)
 }
 
-fn unimplemented(name: &str) -> String {
-    if nginx_has(name) {
-        not_implemented(name)
-    } else if NOT_BUILT.contains(&name) {
-        format!("unknown directive \"{name}\"")
-    } else if LUA_DIRECTIVES.iter().any(|l| l.0 == name) {
-        format!("\"{name}\" is Lua (lua-nginx-module), which twinx does not run")
-    } else if let Some(close) = close_match(name) {
-        format!("unknown directive \"{name}\"; did you mean \"{close}\"?")
-    } else {
-        format!("unknown directive \"{name}\", perhaps from a third-party module")
-    }
-}
-
-fn close_match(name: &str) -> Option<&'static str> {
-    let most = if name.len() <= 6 { 1 } else { 2 };
-    NGINX_DIRECTIVES.iter()
-        .map(|d| d.name)
-        .filter(|n| !NOT_BUILT.contains(n))
-        .map(|n| (edit_distance(name, n), n))
-        .filter(|&(d, _)| d <= most)
-        .min_by_key(|&(d, _)| d)
-        .map(|(_, n)| n)
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut rows = vec![(0..=b.len()).collect::<Vec<usize>>()];
-    for i in 1..=a.len() {
-        let mut row = vec![i; b.len() + 1];
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            row[j] = (rows[i - 1][j] + 1).min(row[j - 1] + 1).min(rows[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                row[j] = row[j].min(rows[i - 2][j - 2] + 1);
-            }
-        }
-        rows.push(row);
-    }
-    rows[a.len()][b.len()]
-}
-
-fn not_implemented(name: &str) -> String {
-    let lacks = |n: &&str| name == *n || n.strip_suffix('*').is_some_and(|start| name.starts_with(start));
-    match LACKS.iter().find(|l| l.0.iter().any(lacks)) {
-        Some((_, needs)) => format!("\"{name}\" directive is not supported by twinx: it needs {needs}"),
-        None => format!("\"{name}\" directive is not implemented by twinx"),
-    }
-}
-
-const LACKS: &[(&[&str], &str)] = &[
-    (&["xslt_*", "xml_entities"], "libxslt"),
-    (&["image_filter*"], "libgd"),
-    (&["ssl_engine"], "an OpenSSL ENGINE"),
-    (&["ssl_ech_file"], "ECH keys"),
-];
-
 fn check_unread(block: &[Directive], ctx: Option<Context>, notes: &mut crate::config::Notes) -> Result<(), String> {
     for d in block {
         let name = &d.name;
         refuse_unread(d, ctx)?;
-        notes.note(&d.at, unimplemented(name));
+        notes.note(&d.at, unimplemented_note(name));
         if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
             check_unread(inner, Some(inner_ctx), notes)?;
         }
