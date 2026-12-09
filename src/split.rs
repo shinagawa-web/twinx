@@ -104,7 +104,7 @@ mod tests {
     use super::*;
 
     fn splits(text: &str) -> Result<(), String> {
-        let block = crate::config::parse(text, std::path::Path::new("t")).unwrap();
+        let block = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         define(declare(&block)?)
     }
 

@@ -290,7 +290,7 @@ mod tests {
             let addr = front.local_addr().unwrap();
             let text = format!("events {{ }} stream {{ server {{ listen {addr} udp; proxy_pass {}; proxy_requests 2; proxy_timeout 300ms; }} }}", backend.local_addr().unwrap());
             let dir = std::env::temp_dir();
-            let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t.conf")).unwrap(), &dir).unwrap());
+            let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t.conf"), &crate::disk::Disk).unwrap(), &dir).unwrap());
             front.set_nonblocking(true).unwrap();
             crate::clock::spawn_local(receive(config, Rc::new(tokio::net::UdpSocket::from_std(front).unwrap()), addr));
             let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

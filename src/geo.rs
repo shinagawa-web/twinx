@@ -156,7 +156,7 @@ mod tests {
     use super::*;
 
     fn geo(args: &[&str], text: &str) -> Result<Geo, String> {
-        let block = crate::config::parse(&format!("geo {{ {text} }}"), std::path::Path::new("t")).unwrap().remove(0).block.unwrap();
+        let block = crate::config::parse(&format!("geo {{ {text} }}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap().remove(0).block.unwrap();
         parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &block, "t:0", false).map(|g| g.1)
     }
 

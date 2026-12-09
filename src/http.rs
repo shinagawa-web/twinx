@@ -5533,7 +5533,7 @@ pub(crate) mod tests {
 
     #[test]
     fn roots_with_variables() {
-        let config = crate::conf::build(&crate::config::parse("events { } http { server { location /a { root /r/$arg_x; } location /b { root /s; } } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse("events { } http { server { location /a { root /r/$arg_x; } location /b { root /s; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (_, r) = request("GET /a?x=y HTTP/1.0\n\n");
         let level = |i: usize| &config.servers[0].locations[i].level;
         assert_eq!((root(level(0), &r), root(level(1), &r)), (PathBuf::from("/r/y"), PathBuf::from("/s")));
@@ -5543,7 +5543,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(debug_assertions, ignore = "holds only with optimization")]
     fn the_future_of_a_connection_is_small() {
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { server { } }"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { server { } }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         block_on(async {
             let Stream::Tcp(stream) = pair().await.0 else { unreachable!() };
             let addr = "127.0.0.1:80".parse().unwrap();
@@ -5636,7 +5636,7 @@ pub(crate) mod tests {
     fn writes_the_head() {
         let byte = crate::vars::text(b"/\xff");
         let text = format!("http {{ server {{ keepalive_timeout 5 9; location / {{ add_header X \"\u{e9}\"; return 302 {byte}; }} location /a {{ return 200 ok; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got = exchanged_bytes(&config.servers[0], "/");
         let has = |part: &[u8]| got.windows(part.len()).any(|w| w == part);
         assert!(has(b"HTTP/1.1 302 Moved Temporarily\r\nServer: ") && has(b":8080/\xff\r\n") && has("X: \u{e9}\r\n\r\n".as_bytes()), "{}", String::from_utf8_lossy(&got));
@@ -5649,7 +5649,7 @@ pub(crate) mod tests {
     fn return_types_by_the_extension_of_the_uri() {
         assert_eq!([exten("/a.html"), exten("/a.b/c"), exten("/a/b.tar.GZ"), exten("/")], ["html", "", "GZ", ""]);
         let text = "http { server { location / { return 200 ok; } location /t/ { types { text/x x; } default_type a/b; return 200 ok; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         for (uri, ctype) in [("/a.html", "text/html"), ("/a.HTML", "text/html"), ("/a", "text/plain"), ("/t/a.x", "text/x"), ("/t/a.html", "a/b")] {
             assert!(exchanged(&config.servers[0], uri).contains(&format!("Content-Type: {ctype}\r\n")), "{uri}");
         }
@@ -5660,7 +5660,7 @@ pub(crate) mod tests {
         let text = "http { server { add_before_body /b; location / { add_after_body /a; return 200 body; } location /b { return 200 B; } \
             location /a { return 404; } location /p/ { addition_types text/plain; add_before_body \"\"; add_after_body /a.html; return 200 body; } \
             location /c.html { return 202 body; } location /a.html { return 200 A; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let body = |uri: &str| { let got = exchanged(&config.servers[0], uri); (got.contains("Content-Length"), got.split_once("\r\n\r\n").unwrap().1.to_string()) };
         assert_eq!(body("/x.html"), (false, format!("Bbody{}", page(404))));
         assert_eq!(body("/x"), (true, "body".to_string()));
@@ -5673,7 +5673,7 @@ pub(crate) mod tests {
     fn ssi_includes_sets_and_echoes() {
         let page = r#"<!--#include virtual="/i?a=1" set="x" -->[<!--#echo var="x" -->]<!--#set var="v" value="<b>" --><!--#echo var="v" --><!--#echo var="v" encoding="none" --><!--#echo var="no" --><!--#include virtual="/i" --><!--#bad -->"#;
         let text = format!("http {{ server {{ location /s {{ ssi on; return 200 '{page}'; }} location /q {{ ssi on; ssi_silent_errors on; return 200 '<!--#echo -->q'; }} location /i {{ return 200 'i$arg_a'; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let body = |uri: &str| { let got = exchanged(&config.servers[0], uri); (got.contains("Content-Length"), got.split_once("\r\n\r\n").unwrap().1.to_string()) };
         assert_eq!(body("/s.html"), (false, "[i1]&lt;b&gt;<b>(none)i[an error occurred while processing the directive]".to_string()));
         assert_eq!(body("/s.txt"), (true, page.to_string()));
@@ -5684,7 +5684,7 @@ pub(crate) mod tests {
     fn ssi_stubs_stand_for_failed_includes() {
         let page = |e: &str| format!(r#"<!--#block name="one" --><!--#if expr="{e}" -->A<!--#else -->B<!--#endif --><!--#endblock -->[<!--#include virtual="/404" stub="one" -->][<!--#include virtual="/i" stub="one" -->]<!--#include virtual="/i" stub="two" -->"#);
         let text = format!("http {{ server {{ location /s {{ ssi on; return 200 '{}'; }} location /t {{ ssi on; return 200 '{}'; }} location /i {{ return 200 'i'; }} location /404 {{ return 404; }} }} }}", page("a = a"), page("a != a"));
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let body = |uri: &str| exchanged(&config.servers[0], uri).split_once("\r\n\r\n").unwrap().1.to_string();
         assert_eq!(body("/s.html"), "[A][i][an error occurred while processing the directive]");
         assert_eq!(body("/t.html"), "[B][i][an error occurred while processing the directive]");
@@ -5694,7 +5694,7 @@ pub(crate) mod tests {
     fn ssi_in_memory_includes_end_the_response_past_the_buffer_size() {
         let page = r#"<!--#include virtual="/i" set="x" --><!--#echo var="x" -->|<!--#include virtual="/i" -->"#;
         let text = format!("http {{ server {{ location /s {{ ssi on; return 200 '{page}'; }} location /i {{ subrequest_output_buffer_size 3; return 200 'iii'; }} location /t {{ ssi on; return 200 '<!--#include virtual=\"/u\" set=\"x\" -->'; }} location /u {{ subrequest_output_buffer_size 2; return 200 'uuu'; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         assert_eq!(exchanged(&config.servers[0], "/s.html").split_once("\r\n\r\n").unwrap().1, "iii|iii");
         assert!(!exchanged(&config.servers[0], "/t.html").contains("200 OK"));
     }
@@ -5703,7 +5703,7 @@ pub(crate) mod tests {
     fn ssi_relative_includes_are_under_the_uri_of_the_page() {
         let page = r#"<!--#include virtual="i" -->,<!--#include virtual="/i" -->,<!--#include file="i" -->"#;
         let text = format!("http {{ server {{ location /d/s {{ ssi on; return 200 '{page}'; }} location /d/i {{ return 200 'di'; }} location /d/i/i {{ return 200 'x'; }} location /i {{ return 200 'i'; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got = exchanged(&config.servers[0], "/d/s.html");
         assert_eq!(got.split_once("\r\n\r\n").unwrap().1, "di,i,di");
     }
@@ -5717,7 +5717,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join("g"), b"plain").unwrap();
         std::fs::write(dir.join("g.gz"), gz.finish().unwrap()).unwrap();
         let text = format!("http {{ server {{ location /s {{ ssi on; return 200 'a<!--#include virtual=\"/g\" -->b'; }} location /g {{ root {}; gzip_static always; gunzip on; }} location /z/ {{ alias {}/; gzip_static always; }} location /t {{ ssi on; return 200 '<!--#include virtual=\"/z/g\" -->'; }} }} }}", dir.display(), dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let body = |uri: &str| { let got = exchanged_bytes(&config.servers[0], uri); got[got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..].to_vec() };
         assert_eq!(body("/s.html"), b"ainnerb");
         assert!(body("/t.html").starts_with(&[0x1f, 0x8b]));
@@ -5726,7 +5726,7 @@ pub(crate) mod tests {
 
     #[test]
     fn grpc_proxies_over_http2_with_its_own_settings() {
-        let c = crate::conf::build(&crate::config::parse("events { } http { proxy_set_header X a; server { location / { grpc_pass 127.0.0.1:1; grpc_set_header Y b; grpc_buffer_size 8k; } location /p { proxy_pass http://127.0.0.1:1; } } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse("events { } http { proxy_set_header X a; server { location / { grpc_pass 127.0.0.1:1; grpc_set_header Y b; grpc_buffer_size 8k; } location /p { proxy_pass http://127.0.0.1:1; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (grpc, plain) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
         let mut r = crate::vars::tests::request();
         r.headers = vec![("TE".into(), "deflate, trailers".into())];
@@ -5736,7 +5736,7 @@ pub(crate) mod tests {
         r.headers.clear();
         assert_eq!(grpc_level(grpc, &r).proxy_set_header.len(), 1);
         assert!(matches!(grpc_level(plain, &r), Cow::Borrowed(_)));
-        let c = crate::conf::build(&crate::config::parse("events { } http { proxy_ssl_server_name on; grpc_ssl_name n; server { location / { grpc_pass grpcs://127.0.0.1:1; } } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse("events { } http { proxy_ssl_server_name on; grpc_ssl_name n; server { location / { grpc_pass grpcs://127.0.0.1:1; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert!(!l.proxy_ssl.server_name && l.proxy_ssl.name.is_some());
     }
@@ -5745,7 +5745,7 @@ pub(crate) mod tests {
     fn uwsgi_buffering_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_buffers 16 8k; proxy_buffering off; uwsgi_temp_path /u 1 2; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_buffer_size 2k; uwsgi_buffers 4 4k; uwsgi_busy_buffers_size 8k; uwsgi_temp_file_write_size 16k; uwsgi_max_temp_file_size 0; uwsgi_limit_rate 40k; uwsgi_request_buffering off; } location /p { proxy_pass http://127.0.0.1:1; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let level = &c.servers[0].locations[0].level;
         let l = grpc_level(level, &r);
         assert_eq!((l.proxy_buffer_size, l.proxy_buffers, l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size), (2 << 10, (4, 4 << 10), Some(8 << 10), Some(16 << 10), 0));
@@ -5760,7 +5760,7 @@ pub(crate) mod tests {
     fn scgi_buffering_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_buffers 16 8k; scgi_temp_path /s 1 2; server { location / { scgi_pass 127.0.0.1:1; scgi_buffer_size 2k; scgi_buffers 4 4k; scgi_busy_buffers_size 8k; scgi_temp_file_write_size 16k; scgi_max_temp_file_size 0; scgi_limit_rate 40k; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_buffer_size, l.proxy_buffers, l.proxy_busy_buffers_size, l.proxy_temp_file_write_size, l.proxy_max_temp_file_size), (2 << 10, (4, 4 << 10), Some(8 << 10), Some(16 << 10), 0));
         assert_eq!((l.proxy_temp_path.as_path(), l.proxy_temp_levels.as_slice()), (std::path::Path::new("/s"), &[1, 2][..]));
@@ -5783,7 +5783,7 @@ pub(crate) mod tests {
     fn scgi_cache_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_cache_bypass $arg_p; proxy_cache_min_uses 3; proxy_cache_revalidate on; proxy_cache_methods POST; server { location / { scgi_pass 127.0.0.1:1; scgi_cache_bypass $arg_a $arg_b; scgi_no_cache $arg_n; scgi_cache_min_uses 2; scgi_cache_methods GET; } location /r { scgi_pass 127.0.0.1:1; scgi_cache_revalidate on; scgi_cache_methods POST; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate), (2, 1, 2, false, false));
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
@@ -5796,7 +5796,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-uwsgi-level-{}", std::process::id()));
         let text = format!("events {{ }} http {{ uwsgi_cache_path {}/u keys_zone=u:1m; proxy_cache_path {}/p keys_zone=p:1m; proxy_cache p; proxy_cache_min_uses 3; proxy_cache_revalidate on; proxy_cache_lock on; proxy_cache_use_stale error; \
             server {{ location / {{ uwsgi_pass 127.0.0.1:1; uwsgi_cache u; uwsgi_cache_key $uri; uwsgi_cache_valid 1m; uwsgi_cache_bypass $arg_a $arg_b; uwsgi_no_cache $arg_n; uwsgi_cache_min_uses 2; uwsgi_cache_methods POST; }} location /o {{ uwsgi_pass 127.0.0.1:1; }} }} }}", dir.display(), dir.display());
-        let c = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert!(l.proxy_cache.is_some() && l.proxy_cache_key.is_some() && l.proxy_cache_valid.len() == 3);
         assert_eq!((l.proxy_cache_bypass.len(), l.proxy_no_cache.len(), l.proxy_cache_min_uses, l.proxy_cache_post, l.proxy_cache_revalidate, l.proxy_cache_lock, l.proxy_cache_use_stale.len()), (2, 1, 2, true, false, false, 0));
@@ -5809,7 +5809,7 @@ pub(crate) mod tests {
     #[test]
     fn a_streamed_scgi_answer_ignores_the_client_abort_by_scgi_ignore_client_abort() {
         let text = "events { } http { proxy_ignore_client_abort on; server { location /a { scgi_pass 127.0.0.1:1; scgi_ignore_client_abort on; proxy_ignore_client_abort off; } location /b { scgi_pass 127.0.0.1:1; } location /c { proxy_pass http://127.0.0.1:1; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         assert_eq!(c.servers[0].locations.iter().map(|l| ignores_client_abort(&l.level)).collect::<Vec<_>>(), [true, false, true]);
     }
 
@@ -5817,7 +5817,7 @@ pub(crate) mod tests {
     fn uwsgi_header_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_hide_header X-P; proxy_force_ranges on; proxy_ignore_client_abort on; proxy_intercept_errors on; uwsgi_hide_header X-A; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_pass_header X-Accel-Expires; uwsgi_ignore_headers X-Accel-Redirect; uwsgi_intercept_errors on; uwsgi_force_ranges on; uwsgi_ignore_client_abort on; uwsgi_string $uri; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.as_slice(), l.proxy_ignore_headers.as_slice()), (&["x-a".to_string()][..], &["x-accel-expires".to_string()][..], &["x-accel-redirect".to_string()][..]));
         assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.uwsgi_string.as_deref()), (true, true, true, Some("$uri")));
@@ -5832,7 +5832,7 @@ pub(crate) mod tests {
     fn scgi_header_and_store_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_hide_header X-P; proxy_store on; proxy_force_ranges on; proxy_ignore_client_abort on; scgi_hide_header X-A; server { location / { scgi_pass 127.0.0.1:1; scgi_pass_header X-Accel-Expires; scgi_ignore_headers X-Accel-Redirect; scgi_intercept_errors on; scgi_force_ranges on; scgi_ignore_client_abort on; scgi_store on; scgi_store_access user:rw group:r; } location /d { scgi_pass 127.0.0.1:1; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_hide_header.as_slice(), l.proxy_pass_header.as_slice(), l.proxy_ignore_headers.as_slice()), (&["x-a".to_string()][..], &["x-accel-expires".to_string()][..], &["x-accel-redirect".to_string()][..]));
         assert_eq!((l.proxy_intercept_errors, l.proxy_force_ranges, l.proxy_ignore_client_abort, l.proxy_store.is_some(), l.proxy_store_access), (true, true, true, true, 0o640));
@@ -5845,7 +5845,7 @@ pub(crate) mod tests {
     fn uwsgi_store_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_store on; proxy_store_access all:rw; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_store /s$uri; uwsgi_store_access user:rw group:rw all:r; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((matches!(l.proxy_store, Some(Some(_))), l.proxy_store_access), (true, 0o664));
         let l = grpc_level(&c.servers[0].locations[1].level, &r);
@@ -5856,7 +5856,7 @@ pub(crate) mod tests {
     fn scgi_connection_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_read_timeout 5s; proxy_next_upstream off; proxy_socket_keepalive on; proxy_bind 127.0.0.2; server { location / { scgi_pass 127.0.0.1:1; scgi_bind 127.0.0.3; scgi_socket_keepalive on; scgi_connect_timeout 1s; scgi_read_timeout 2s; scgi_send_timeout 3s; scgi_next_upstream http_500 non_idempotent; scgi_next_upstream_tries 2; scgi_next_upstream_timeout 4s; } location /d { scgi_pass 127.0.0.1:1; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_connect_timeout, l.proxy_read_timeout, l.proxy_send_timeout, l.proxy_next_upstream_timeout), (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(3), Duration::from_secs(4)));
         assert_eq!((l.proxy_next_upstream.as_slice(), l.proxy_next_upstream_tries, l.proxy_socket_keepalive), (&["http_500".to_string(), "non_idempotent".to_string()][..], 2, true));
@@ -5869,7 +5869,7 @@ pub(crate) mod tests {
     fn uwsgi_connection_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_read_timeout 5s; proxy_next_upstream off; proxy_socket_keepalive on; proxy_bind 127.0.0.2; scgi_read_timeout 7s; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_bind 127.0.0.3; uwsgi_socket_keepalive on; uwsgi_connect_timeout 1s; uwsgi_read_timeout 2s; uwsgi_send_timeout 3s; uwsgi_next_upstream http_500 non_idempotent; uwsgi_next_upstream_tries 2; uwsgi_next_upstream_timeout 4s; } location /d { uwsgi_pass 127.0.0.1:1; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_connect_timeout, l.proxy_read_timeout, l.proxy_send_timeout, l.proxy_next_upstream_timeout), (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(3), Duration::from_secs(4)));
         assert_eq!((l.proxy_next_upstream.as_slice(), l.proxy_next_upstream_tries, l.proxy_socket_keepalive), (&["http_500".to_string(), "non_idempotent".to_string()][..], 2, true));
@@ -5882,7 +5882,7 @@ pub(crate) mod tests {
     fn scgi_stale_and_lock_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_cache_use_stale error; proxy_cache_lock on; proxy_cache_max_range_offset 9; server { location / { scgi_pass 127.0.0.1:1; scgi_cache_use_stale updating http_500; scgi_cache_background_update on; scgi_cache_lock_timeout 300ms; scgi_cache_lock_age 2s; scgi_cache_max_range_offset 2; } location /l { scgi_pass 127.0.0.1:1; scgi_cache_lock on; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_cache_use_stale.as_slice(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset), (&["updating".to_string(), "http_500".to_string()][..], true, false, Some(2)));
         assert_eq!((l.proxy_cache_lock_timeout, l.proxy_cache_lock_age), (Duration::from_millis(300), Duration::from_secs(2)));
@@ -5895,7 +5895,7 @@ pub(crate) mod tests {
     fn uwsgi_stale_lock_and_revalidate_settings_are_apart_from_proxy() {
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let text = "events { } http { proxy_cache_use_stale error; proxy_cache_lock on; proxy_cache_max_range_offset 9; proxy_cache_revalidate on; server { location / { uwsgi_pass 127.0.0.1:1; uwsgi_cache_use_stale updating http_500; uwsgi_cache_background_update on; uwsgi_cache_lock_timeout 300ms; uwsgi_cache_lock_age 2s; uwsgi_cache_max_range_offset 2; uwsgi_cache_revalidate on; } location /l { uwsgi_pass 127.0.0.1:1; uwsgi_cache_lock on; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let l = grpc_level(&c.servers[0].locations[0].level, &r);
         assert_eq!((l.proxy_cache_use_stale.as_slice(), l.proxy_cache_background_update, l.proxy_cache_lock, l.proxy_cache_max_range_offset, l.proxy_cache_revalidate), (&["updating".to_string(), "http_500".to_string()][..], true, false, Some(2), true));
         assert_eq!((l.proxy_cache_lock_timeout, l.proxy_cache_lock_age), (Duration::from_millis(300), Duration::from_secs(2)));
@@ -5942,13 +5942,13 @@ pub(crate) mod tests {
         let text = "http { server { sub_filter_types text/plain; location / { sub_filter $arg_a X; sub_filter b $arg_b; sub_filter_once off; return 200 aAbB; } \
             location /add.html { sub_filter a Y; add_before_body /in; add_after_body /out.html; return 200 a; } location /in { return 200 a; } \
             location /out.html { sub_filter a Z; return 200 a; } location /e { sub_filter a Z; return 200 \"\"; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let body = |uri: &str| { let got = exchanged(&config.servers[0], uri); (got.contains("Content-Length"), got.split_once("\r\n\r\n").unwrap().1.to_string()) };
         assert_eq!(body("/?a=A&b=-"), (false, "XX--".to_string()));
         assert_eq!(body("/?b="), (false, "aA".to_string()));
         assert_eq!(body("/add.html"), (false, "aYZ".to_string()));
         assert_eq!(body("/e"), (true, String::new()));
-        let built = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).err();
+        let built = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).err();
         assert_eq!(built("http { sub_filter \"\" x; }").as_deref(), Some("empty search pattern in t:1"));
         assert!(built("http { sub_filter_once on; sub_filter_once on; }").is_some());
     }
@@ -5959,7 +5959,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let text = format!("http {{ server {{ root {0}; client_body_temp_path {0}; location / {{ dav_methods PUT DELETE MKCOL COPY MOVE; dav_access group:rw; }} location /m/ {{ dav_methods off; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let send = |head: &str, body: &[u8]| -> String {
             block_on(async {
                 let (mut stream, mut out) = pair().await;
@@ -6005,7 +6005,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn served_by(directives: &str) -> (tokio::net::TcpStream, JoinHandle<()>) {
         let text = format!("http {{ {directives} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (Stream::Tcp(stream), client) = pair().await else { unreachable!() };
         let addr = "127.0.0.1:80".parse().unwrap();
         (client, crate::clock::spawn_local(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy::new())))
@@ -6232,7 +6232,7 @@ pub(crate) mod tests {
         let open = vec![(TcpListener::bind("127.0.0.1:0").unwrap(), "0.0.0.0:0".parse::<SocketAddr>().unwrap())];
         let addr = open[0].0.local_addr().unwrap();
         let text = format!("http {{ server {{ listen {addr}; }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let mut failed = Vec::new();
         assert_eq!(bind(&config, &[], |e| failed.push(e.map(str::to_string))).unwrap_err(), "still could not bind()");
         assert_eq!(failed.len(), 10);
@@ -6247,7 +6247,7 @@ pub(crate) mod tests {
         let [a, b] = held.as_ref().unwrap().each_ref().map(|l| l.local_addr().unwrap());
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let text = format!("http {{ server {{ listen {a}; listen {free}; listen {b}; }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let mut seen = Vec::new();
         let bound = bind(&config, &[], |e| {
             seen.push(e.map(|e| e.split(" failed").next().unwrap().to_string()));
@@ -6275,7 +6275,7 @@ pub(crate) mod tests {
     #[test]
     fn a_reload_applies_the_listen_options_to_a_kept_socket() {
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        let config = |options: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} http {{ server {{ listen {addr}{options}; }} }}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = |options: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} http {{ server {{ listen {addr}{options}; }} }}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let first = bind(&config(""), &[], |_| {}).unwrap();
         let socket = socket2::SockRef::from(&first[0].0);
         assert!(!socket.keepalive().unwrap() && !deferred(&socket));
@@ -6295,7 +6295,7 @@ pub(crate) mod tests {
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let bound = |conf: &str, option: &str| {
             let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} {option}; }} }}");
-            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
             let listeners = bind(&config, &[], |_| {}).unwrap();
             let reuse: Vec<bool> = listeners.iter().map(|l| socket2::SockRef::from(&l.0).reuse_port().unwrap()).collect();
             assert_eq!(bind(&config, &listeners, |_| {}).unwrap().len(), listeners.len());
@@ -6312,7 +6312,7 @@ pub(crate) mod tests {
         let (a, b) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
         let (a, b) = ((a.local_addr().unwrap(), a), (b.local_addr().unwrap(), b));
         let text = format!("http {{ server {{ listen {}; listen {}; server_name one; }} server {{ listen {}; listen {} default_server; server_name two; }} }}", a.0, b.0, a.0, b.0);
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let open = vec![(a.1, a.0), (b.1, b.0)];
         assert_eq!(bind(&config, &open, |_| {}).unwrap().iter().map(|l| l.1).collect::<Vec<_>>(), [a.0, b.0]);
         assert_eq!((&*default_server(&config, a.0).name, &*default_server(&config, b.0).name), ("one", "two"));
@@ -6325,7 +6325,7 @@ pub(crate) mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let text = format!("http {{ server {{ listen {addr}; location / {{ return 200 done; }} }} }}");
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         let mut client = TcpStream::connect(addr).unwrap();
         let writer = thread::spawn(move || {
             thread::sleep(Duration::from_millis(300));
@@ -6345,7 +6345,7 @@ pub(crate) mod tests {
         assert!(text.starts_with("HTTP/1.1 200 ") && text.contains("\r\nConnection: close\r\n") && text.ends_with("done"), "{text}");
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", format!("http {{ server {{ listen {addr}; }} }}")), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", format!("http {{ server {{ listen {addr}; }} }}")), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         let _idle = TcpStream::connect(addr).unwrap();
         block_on(async {
             let accepting = accept(config, &[(l, addr)], 0).unwrap();
@@ -6365,7 +6365,7 @@ pub(crate) mod tests {
         let log = std::env::temp_dir().join(format!("twinx-limit-req-gone-{}.log", std::process::id()));
         let _ = std::fs::remove_file(&log);
         let text = format!("http {{ limit_req_zone $binary_remote_addr zone=http_test_gone:1m rate=1r/m; log_format s '$status $limit_req_status'; server {{ listen {addr}; access_log {} s; location / {{ limit_req zone=http_test_gone burst=2; root {}; }} }} }}", log.display(), std::env::temp_dir().display());
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         let client = thread::spawn(move || {
             let mut first = TcpStream::connect(addr).unwrap();
             first.write_all(b"GET /twinx-none HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();
@@ -6697,7 +6697,7 @@ pub(crate) mod tests {
         });
         let text = format!("http {{ server {{ error_page 401 /e; location /on {{ proxy_pass http://{addr}; proxy_intercept_errors on; }} \
                             location /off {{ proxy_pass http://{addr}; }} location /e {{ return 200 e; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str| exchanged(s, target);
         let on = answer("/on");
@@ -6727,7 +6727,7 @@ pub(crate) mod tests {
         });
         let text = format!("http {{ server {{ error_page 404 /e; location /f {{ fastcgi_pass {addr}; fastcgi_pass_request_body off; }} location /g {{ fastcgi_pass 127.0.0.1:1; fastcgi_keep_conn on; }} \
                             location /i {{ fastcgi_pass {addr}; fastcgi_intercept_errors on; fastcgi_request_buffering off; }} location /e {{ return 200 e; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let f = exchanged(s, "/f");
         assert!(f.starts_with("HTTP/1.1 404 ") && f.contains("Content-Type: text/x\r\n") && f.contains("X-A: 1\r\n") && f.ends_with("\r\n\r\nfound not"), "{f}");
@@ -6750,7 +6750,7 @@ pub(crate) mod tests {
         let Ok(s) = fastcgi_sizes(&Level { fastcgi_busy_buffers_size: None, ..level }, true) else { panic!() };
         assert_eq!(s.busy, 4 << 10);
         let text = "events { } http { server { location / { fastcgi_pass 127.0.0.1:1; fastcgi_busy_buffers_size 8k; fastcgi_ignore_client_abort on; } location /p { proxy_pass http://127.0.0.1:1; } } }";
-        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let c = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         assert_eq!(c.servers[0].locations.iter().map(|l| ignores_client_abort(&l.level)).collect::<Vec<_>>(), [true, false]);
     }
 
@@ -6775,7 +6775,7 @@ pub(crate) mod tests {
             let _ = s.write_all(&out);
         });
         let text = format!("events {{ }} http {{ server {{ location / {{ fastcgi_pass {addr}; fastcgi_buffer_size 1k; fastcgi_buffers 2 1k; fastcgi_busy_buffers_size 1k; fastcgi_max_temp_file_size 0; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let level = &s.locations[0].level;
         let resp = block_on(fastcgi(level.fastcgi.as_ref().unwrap(), level, &request("GET / HTTP/1.1\n\n").1, None));
@@ -6801,7 +6801,7 @@ pub(crate) mod tests {
             s.write_all(b"Status: 404 Not Found\r\nX-A: 1\r\nContent-Type: text/x\r\n\r\nbody").unwrap();
         });
         let text = format!("events {{ }} http {{ server {{ location / {{ uwsgi_pass {addr}; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got = exchanged(&config.servers[0], "/");
         assert!(got.starts_with("HTTP/1.1 404 ") && got.contains("X-A: 1\r\n") && got.contains("Content-Type: text/x\r\n") && got.ends_with("\r\n\r\nbody"), "{got}");
         assert!(!got.contains("Status:"), "{got}");
@@ -6833,7 +6833,7 @@ pub(crate) mod tests {
             (closed, "", false), (closed, "fastcgi_buffering off;", false), (closed, "fastcgi_keep_conn on;", true), (closed, "fastcgi_keep_conn on; fastcgi_buffering off;", false),
         ] {
             let text = format!("events {{ }} http {{ server {{ location / {{ fastcgi_pass {addr}; {directives} }} }} }}");
-            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
             let s = &config.servers[0];
             let got = block_on(async {
                 let (mut stream, mut out) = pair().await;
@@ -6866,7 +6866,7 @@ pub(crate) mod tests {
         });
         let text = format!("http {{ server {{ location /p {{ fastcgi_pass {addr}; }} location /x {{ fastcgi_pass {addr}; add_after_body /after; }} \
             location /u {{ fastcgi_pass {addr}; fastcgi_buffering off; add_after_body /after; }} location /after {{ return 200 :after; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let extra = exchanged(s, "/p");
         assert!(extra.contains("Content-Length: 2\r\n") && extra.ends_with("\r\n\r\nab"), "{extra}");
@@ -6894,7 +6894,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-fastcgi-hold-{}", std::process::id()));
         let text = format!("http {{ server {{ location /small {{ fastcgi_pass {addr}; fastcgi_buffer_size 1k; }} location /fits {{ fastcgi_pass {addr}; }} \
             location /slow {{ fastcgi_pass {addr}; fastcgi_limit_rate 8k; }} location /held {{ fastcgi_pass {addr}; fastcgi_buffers 2 4k; fastcgi_busy_buffers_size 4k; fastcgi_temp_path {}; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         assert!(exchanged(s, "/small").starts_with("HTTP/1.1 502 "));
         let fits = exchanged(s, "/fits");
@@ -6924,7 +6924,7 @@ pub(crate) mod tests {
         let text = format!("http {{ upstream b {{ server {bad}; server {good}; }} upstream f {{ server {failing}; server {good}; }} upstream l {{ server {good}; server {failing}; }} upstream c {{ server {bad}; server {good}; }} server {{ \
                             location /b {{ fastcgi_pass b; fastcgi_next_upstream invalid_header; }} location /c {{ fastcgi_pass c; fastcgi_next_upstream error; }} \
                             location /f {{ fastcgi_pass f; fastcgi_next_upstream http_500; }} location /l {{ fastcgi_pass l; fastcgi_next_upstream http_500; }} location /o {{ fastcgi_pass {failing}; fastcgi_next_upstream off; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         for (target, want) in [("/b", "Good: header"), ("/f", "Good: header"), ("/f", "Good: header"), ("/o", "HTTP/1.1 500 ")] {
             let got = exchanged(s, target);
@@ -6935,7 +6935,7 @@ pub(crate) mod tests {
         let l = [exchanged(s, "/l"), exchanged(s, "/l")];
         assert!(l.iter().all(|l| l.contains("Good: header")), "{l:?}");
         assert!(s.locations[4].level.fastcgi_next_upstream.is_empty() && s.locations[0].level.fastcgi_next_upstream == ["invalid_header"]);
-        let refused = crate::conf::build(&crate::config::parse("events { } http { server { location / { fastcgi_next_upstream http_502; } } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir());
+        let refused = crate::conf::build(&crate::config::parse("events { } http { server { location / { fastcgi_next_upstream http_502; } } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir());
         assert!(refused.is_err_and(|e| e.contains("invalid value \"http_502\"")));
     }
 
@@ -6959,7 +6959,7 @@ pub(crate) mod tests {
         let text = format!("http {{ upstream u {{ server {addr}; }} fastcgi_param OUTER 1; server {{ fastcgi_catch_stderr nothing; \
             location /p {{ fastcgi_param HTTP_X_A forced; fastcgi_param EMPTY $arg_none if_not_empty; fastcgi_param KEPT $arg_none; fastcgi_param URI $request_uri; fastcgi_pass {addr}; }} \
             location /c {{ fastcgi_catch_stderr sample; fastcgi_pass {addr}; }} location /o {{ fastcgi_pass {addr}; }} location /v {{ fastcgi_pass $arg_b; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let got = block_on(async {
             let (mut stream, mut out) = pair().await;
@@ -6983,7 +6983,7 @@ pub(crate) mod tests {
         assert_eq!(s.level.fastcgi_catch_stderr, ["nothing"]);
         assert_eq!(s.locations[1].level.fastcgi_catch_stderr, ["sample"]);
         assert_eq!(s.locations[2].level.fastcgi_param.len(), 1);
-        let refused = crate::conf::build(&crate::config::parse("events { } http { server { fastcgi_param A b if_empty; } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir());
+        let refused = crate::conf::build(&crate::config::parse("events { } http { server { fastcgi_param A b if_empty; } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir());
         assert_eq!(refused.err().as_deref(), Some("invalid parameter \"if_empty\" in t:1"));
     }
 
@@ -7001,7 +7001,7 @@ pub(crate) mod tests {
         });
         let text = format!("http {{ upstream u {{ server {silent}; server {answering} backup; }} upstream all {{ server {silent}; }} server {{ fastcgi_read_timeout 200ms; \
             location /u {{ fastcgi_pass u; }} location /all {{ fastcgi_pass all; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         assert_eq!(s.level.fastcgi_read_timeout, Duration::from_millis(200));
         let u = exchanged(s, "/u");
@@ -7029,7 +7029,7 @@ pub(crate) mod tests {
         let text = format!("http {{ fastcgi_cache_path {} keys_zone=F:1m; server {{ fastcgi_cache_key $uri; \
             location /c {{ fastcgi_cache F; fastcgi_cache_valid 302 1m; fastcgi_pass {addr}; }} location /n {{ fastcgi_cache F; fastcgi_cache_valid 200 1m; fastcgi_pass {addr}; }} \
             location /v {{ fastcgi_cache $arg_z; fastcgi_cache_valid 1m; fastcgi_pass {addr}; }} location /o {{ fastcgi_cache off; fastcgi_pass {addr}; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
         let first = exchanged(s, "/c");
@@ -7045,7 +7045,7 @@ pub(crate) mod tests {
         assert_eq!(*told.told.lock().unwrap(), 4);
         assert!(s.locations[3].level.fastcgi_cache.is_none());
         assert_eq!(s.locations[1].level.fastcgi_cache_valid, [(Some(200), Duration::from_secs(60))]);
-        let unknown = crate::conf::build(&crate::config::parse("events { } http { server { fastcgi_cache X; } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir());
+        let unknown = crate::conf::build(&crate::config::parse("events { } http { server { fastcgi_cache X; } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir());
         assert_eq!(unknown.err().as_deref(), Some("\"fastcgi_cache\" zone \"X\" is unknown in t:1"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7070,7 +7070,7 @@ pub(crate) mod tests {
         let (a, b) = (free(), free());
         let text = format!("http {{ upstream u {{ server {a}; server {b}; }} upstream v {{ server {a}; server {b}; }} server {{ add_header X-Addr $upstream_addr always; \
             location /one {{ fastcgi_pass u; fastcgi_next_upstream_tries 1; }} location /all {{ fastcgi_pass v; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let one = exchanged(s, "/one");
         assert!(one.starts_with("HTTP/1.1 502 ") && one.contains(&format!("X-Addr: {a}\r\n")), "{one}");
@@ -7097,7 +7097,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("twinx-fastcgi-cache-stale-{}", std::process::id()));
         let text = format!("http {{ fastcgi_cache_path {} keys_zone=F:1m; server {{ fastcgi_cache_key $uri; fastcgi_cache F; fastcgi_cache_valid 1m; \
             location /s {{ fastcgi_cache_use_stale http_500 error; fastcgi_pass {addr}; }} location /p {{ fastcgi_pass {addr}; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
         assert!(exchanged(s, "/s").ends_with("\r\n\r\n0\n"));
@@ -7130,7 +7130,7 @@ pub(crate) mod tests {
         let text = format!("http {{ fastcgi_cache_path {} keys_zone=F:1m; server {{ fastcgi_cache_key $uri; fastcgi_cache F; fastcgi_cache_valid 1m; \
             location /m {{ fastcgi_cache_min_uses 2; fastcgi_pass {addr}; }} location /b {{ fastcgi_cache_bypass $arg_b; fastcgi_pass {addr}; }} \
             location /n {{ fastcgi_no_cache $arg_n; fastcgi_pass {addr}; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
         let count = || *told.told.lock().unwrap();
@@ -7168,7 +7168,7 @@ pub(crate) mod tests {
     #[test]
     fn speaks_http2_where_the_address_or_the_server_says_so() {
         let text = "events {} http { server { listen 127.0.0.1:8080; server_name one; } server { listen 127.0.0.1:8080 http2; server_name two; } server { listen 127.0.0.1:8081; server_name three; } server { listen 127.0.0.1:8081; server_name four; http2 on; } }";
-        let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let on = |addr: &str, name: &str| http2(&config, addr.parse().unwrap(), server(&config, addr.parse().unwrap(), Some(name)).0);
         assert!(on("127.0.0.1:8080", "one") && on("127.0.0.1:8080", "two"));
         assert!(!on("127.0.0.1:8081", "three") && on("127.0.0.1:8081", "four"));
@@ -7189,14 +7189,14 @@ pub(crate) mod tests {
     #[test]
     fn server_tokens() {
         let text = "http { server { location /a { return 404; } location /b { server_tokens off; return 404; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let get = |target: &str| exchanged(s, target);
         let a = get("/a");
         assert!(a.contains(&format!("Server: {NAME}\r\n")) && a.contains(&format!("<center>{NAME}</center>")), "{a}");
         let b = get("/b");
         assert!(b.contains("Server: twinx\r\n") && b.contains("<center>twinx</center>"), "{b}");
-        let refused = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { server_tokens x; }"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err();
+        let refused = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { server_tokens x; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err();
         assert_eq!(refused, "invalid value \"x\" in \"server_tokens\" directive, it must be \"on\", \"off\" or \"build\" in t:1");
     }
 
@@ -7205,7 +7205,7 @@ pub(crate) mod tests {
         let text = "http { server { location /a { error_page 405 /n; return 405; } location /b { error_page 302 /t; return 302 x; } \
                     location /c { error_page 302 /r; return 302 x; } location /d { error_page 405 = /n; return 405; } \
                     location /n { return 204; } location /t { return 200 t; } location /r { return 302 y; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let get = |target: &str| exchanged(s, target);
         assert!(get("/a").starts_with("HTTP/1.1 405 "));
@@ -7221,7 +7221,7 @@ pub(crate) mod tests {
         let text = "http { server { location /r/ { recursive_error_pages on; error_page 404 /r/2; location = /r/2 { error_page 404 = /f; return 404; } } \
                     location /n/ { error_page 404 /n/2; location = /n/2 { error_page 404 = /f; return 404; } } location = /f { return 200 f; } \
                     location /loop/ { recursive_error_pages on; error_page 404 /loop/x; return 404; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let r = exchanged(s, "/r/x");
         assert!(r.starts_with("HTTP/1.1 200 ") && r.ends_with("\r\n\r\nf"), "{r}");
@@ -7232,7 +7232,7 @@ pub(crate) mod tests {
     #[test]
     fn error_pages_are_padded_for_msie_and_chrome() {
         let text = "http { server { location / { return 404; } location /off/ { msie_padding off; return 404; } location /text/ { return 404 t; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let padding = "<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n";
         let as_ = |target: &str, ua: &str| exchanged(s, &format!("{target} HTTP/1.0\nUser-Agent: {ua}\nX: x"));
@@ -7249,7 +7249,7 @@ pub(crate) mod tests {
         let text = "http { server { rewrite ^/s/ /i/s; error_page 404 /p/404; location /i/ { internal; return 200 i; } \
                     location /p/ { internal; return 200 p; location /p/n/ { return 200 n; } } \
                     location /e/ { error_page 403 = /i/e; return 403; } location /r/ { rewrite ^ /i/r last; } location /a/ { set $args x; return 200 a; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let get = |target: &str| exchanged(s, target);
         let i = get("/i/a");
@@ -7267,7 +7267,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("page.html"), "page").unwrap();
         let text = format!("http {{ server {{ root {}; location / {{ error_page 404 /page.html; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got = exchanged(&config.servers[0], "/nx");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(got.starts_with("HTTP/1.1 404 ") && got.contains("\r\nETag: ") && got.ends_with("page"), "{got}");
@@ -7474,7 +7474,7 @@ pub(crate) mod tests {
             let servers = [failing(&answer, false), failing(&answer, false)];
             let text = format!("http {{ upstream u {{ server {}; server {}; keepalive 2; }} server {{ proxy_read_timeout 1s; proxy_next_upstream error timeout invalid_header http_502 non_idempotent; \
                                 location / {{ proxy_pass http://u; {rate} }} }} }}", servers[0].0, servers[1].0);
-            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
             for want in [[1, 0], [1, 1], [2, 1], [2, 2]] {
                 assert_eq!(exchanged(&config.servers[0], "/"), "", "{answer} {rate}");
                 assert_eq!([0, 1].map(|i| *servers[i].1.lock().unwrap()), want, "{answer} {rate}");
@@ -8288,7 +8288,7 @@ pub(crate) mod tests {
         for (default, sni, keepalive) in [("200ms", "10s", false), ("10s", "200ms", true)] {
             block_on(async {
                 let text = format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443; client_header_timeout {default}; location / {{ return 200; }} }} server {{ listen 127.0.0.1:8443; server_name sni; client_header_timeout {sni}; location / {{ return 200; }} }} }}");
-                let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+                let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
                 let (stream, mut client) = pair().await;
                 let (addr, ssl) = ("127.0.0.1:8443".parse().unwrap(), Arc::new(crate::tls::Session { server_name: "sni".into(), ..Default::default() }));
                 let task = crate::clock::spawn_local(async move { connection(&config, stream, (addr, addr, (addr, 0), Some(ssl)), Busy::new(), None, Vec::new()).await });
@@ -8371,7 +8371,7 @@ pub(crate) mod tests {
         let (addr, came) = answering("");
         let dir = log_path("methods-cache");
         let text = format!("http {{ proxy_cache_path {} keys_zone=z:1m; proxy_cache z; proxy_cache_valid 200 1m; server {{ location / {{ proxy_pass http://{addr}; }} }} }}", dir.display());
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
@@ -8393,7 +8393,7 @@ pub(crate) mod tests {
     fn cached_as_asked(addr: SocketAddr, name: &str, uris: &[&str]) -> Vec<(u128, String)> {
         let dir = log_path(name);
         let text = format!("http {{ proxy_cache_path {} keys_zone=z:1m; proxy_cache z; proxy_cache_valid 200 1m; server {{ location / {{ proxy_pass http://{addr}; }} }} }}", dir.display());
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         let got = block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
@@ -8465,7 +8465,7 @@ pub(crate) mod tests {
         let dir = log_path("key-cache");
         let at = |l: &str| format!("location /{l}/ {{ proxy_pass http://{addr}/x/; }}");
         let text = format!("http {{ proxy_cache_path {} keys_zone=z:1m; proxy_cache z; proxy_cache_valid 200 1m; server {{ {} {} location / {{ proxy_pass http://{addr}; }} }} }}", dir.display(), at("one"), at("two"));
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
@@ -8487,7 +8487,7 @@ pub(crate) mod tests {
         let (addr, _counts) = plays(&vec![(0, format!("HTTP/1.1 200 All Fine\r\nX-A: a\r\nTransfer-Encoding: chunked\r\n\r\n{}0\r\n\r\n", chunk_of("ok")).into_bytes())], true);
         let dir = log_path("unknown-cache");
         let text = format!("http {{ proxy_cache_path {} keys_zone=z:1m; {} }}", dir.display(), passing(addr, "proxy_cache z; proxy_cache_valid 200 1m; add_header X-U $upstream_http_x_a;"));
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         let answers = block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
@@ -8513,7 +8513,7 @@ pub(crate) mod tests {
         let errors = log_path("numbers");
         let (addr, _count) = plays(&vec![], true);
         let text = format!("http {{ error_log {}; server {{ location / {{ proxy_pass http://{addr}; }} }} }}", errors.display());
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap());
         block_on(async {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let to = listener.local_addr().unwrap();
@@ -9057,7 +9057,7 @@ pub(crate) mod tests {
     fn proxied(settings: &str, lines: &'static str, requests: &[(&str, &str)]) -> (Vec<String>, Vec<(usize, String)>) {
         let (addr, came) = answering(lines);
         let text = format!("http {{ upstream u {{ server {addr}; {settings} }} server {{ location /a {{ proxy_pass http://u; }} location /b {{ proxy_pass http://u; }} location /c {{ proxy_pass http://u; proxy_limit_rate 1m; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let bodies = block_on(async {
             let mut bodies = Vec::new();
             for (head, body) in requests {
@@ -9098,7 +9098,7 @@ pub(crate) mod tests {
         let _busy = serving_on();
         let (addr, _came) = answering("Date: then\r\nX-Pad: pad\r\nX-Accel-Charset: a\r\n");
         let text = format!("http {{ proxy_hide_header X-A; server {{ location /a {{ proxy_pass http://{addr}; }} location /b {{ proxy_pass http://{addr}; proxy_pass_header Date; proxy_pass_header Server; proxy_pass_header X-Pad; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (a, b) = (exchanged(&config.servers[0], "/a"), exchanged(&config.servers[0], "/b"));
         assert!(a.contains(&format!("Server: {NAME}\r\n")) && a.contains("Date: ") && !a.contains("then") && !a.contains("X-Pad") && !a.contains("X-Accel"), "{a}");
         assert!(!b.contains("Server: ") && b.contains("\r\nDate: then\r\n") && b.contains("X-Pad: pad\r\n") && !b.contains("X-Accel"), "{b}");
@@ -9116,7 +9116,7 @@ pub(crate) mod tests {
         }
         let (addr, came) = closing("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab");
         let text = format!("http {{ upstream u {{ server {addr}; keepalive 2; }} server {{ location / {{ proxy_pass http://u; proxy_limit_rate 1m; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         block_on(async {
             for connections in 1..3 {
                 let mut resp = answered(&config.servers[0], "GET / HTTP/1.0\n\n").await;
@@ -9160,7 +9160,7 @@ pub(crate) mod tests {
     fn passed_to(servers: [SocketAddr; 2], directives: &str, head: &str, rest: Option<Unread>) -> u16 {
         let [first, second] = servers;
         let text = format!("http {{ upstream u {{ server {first}; server {second}; }} proxy_read_timeout 1s; server {{ location / {{ proxy_pass http://u; {directives} }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         block_on(async {
             let (mut client, mut out) = pair().await;
             if let Some(u) = &rest { out.write_all(if u.chunked.is_some() { b"1\r\nc\r\n0\r\n\r\n" } else { b"c" }).await.unwrap(); }
@@ -9263,7 +9263,7 @@ pub(crate) mod tests {
             let servers: Vec<_> = answers.iter().map(|a| dropping(a)).collect();
             let list: String = servers.iter().map(|s| format!("server {}; ", s.0)).collect();
             let text = format!("http {{ upstream u {{ {list}keepalive 2; }} proxy_read_timeout 1s; server {{ location / {{ proxy_pass http://u; {directives} }} }} }}");
-            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
             let server = &config.servers[0];
             let resp = block_on(async {
                 let get = || answered(server, "GET / HTTP/1.0\n\n");
@@ -9301,7 +9301,7 @@ pub(crate) mod tests {
         let list: String = servers.iter().map(|s| format!("server {s}; ")).collect();
         let text = format!("http {{ upstream u {{ {list}keepalive 2; }} proxy_connect_timeout 1s; proxy_read_timeout 1s; \
                             server {{ location / {{ proxy_pass http://u; {directives} }} }} }}");
-        crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap()
+        crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap()
     }
 
     #[test]
@@ -9469,7 +9469,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     fn secured(settings: &str, addr: SocketAddr, requests: &[&str]) -> Vec<(String, String)> {
         let text = format!("http {{ upstream u {{ server {addr}; {settings} }} server {{ location /s {{ proxy_pass https://u; }} location /p {{ proxy_pass http://u; }} }} }}");
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         block_on(async {
             let mut answers = Vec::new();
             for target in requests {
@@ -9931,7 +9931,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     location /d { proxy_pass http://127.0.0.1:1; proxy_pass_request_body off; } \
                     location /e { proxy_pass http://127.0.0.1:1; proxy_request_buffering on; } \
                     location /f { } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got: Vec<_> = config.servers[0].locations.iter().map(|l| (unbuffered(&l.level, false), unbuffered(&l.level, true))).collect();
         assert_eq!(got, [(true, true), (true, false), (false, false), (false, false), (false, false), (false, false)]);
     }
@@ -9957,7 +9957,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     location /b { scgi_pass 127.0.0.1:1; } \
                     location /c { scgi_pass 127.0.0.1:1; scgi_request_buffering off; scgi_pass_request_body off; } \
                     location /d { uwsgi_pass 127.0.0.1:1; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let got: Vec<_> = config.servers[0].locations.iter().map(|l| (unbuffered(&l.level, false), unbuffered(&l.level, true))).collect();
         assert_eq!(got, [(true, false), (false, false), (false, false), (false, false)]);
     }
@@ -10043,7 +10043,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     server { listen 127.0.0.1:8080; server_name *.b.c; } server { listen 127.0.0.1:8080; server_name *.x.b.c .d.e; } \
                     server { listen 127.0.0.1:8080; server_name f.*; server_name f.g.*; } \
                     server { listen 127.0.0.1:8080; server_name \"~^(?P<n1>[a-z]+)\\Q.h\\E$\"; } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let listen = "127.0.0.1:8080".parse().unwrap();
         let name = |host: Option<&str>| server(&config, listen, host).0.name.clone();
         let cases = [(Some("zz"), "a"), (None, ""), (Some("y.b.c"), "*.b.c"), (Some("y.x.b.c"), "*.x.b.c"), (Some("d.e"), "*.x.b.c"), (Some("y.d.e"), "*.x.b.c"),
@@ -10064,7 +10064,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let text = "http { server { listen 127.0.0.1:8080; server_name a; location /p/ { proxy_pass http://127.0.0.1:8081; } \
                     location /q { } location /q/ { proxy_pass http://127.0.0.1:8081; } } \
                     server { listen 127.0.0.1:8080; server_name b; } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let listen = "127.0.0.1:8080".parse().unwrap();
         assert_eq!(&*server(&config, listen, Some("b")).0.name, "b");
         assert_eq!(&*server(&config, listen, Some("c")).0.name, "a");
@@ -10081,7 +10081,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/f.txt"), "F").unwrap();
         let text = format!("http {{ server {{ location ~ ^/c/(\\w+)$ {{ return 200 $1; }} location ~ ^/a/(.+)$ {{ alias {}/sub/$1; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &dir).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap();
         let s = &config.servers[0];
         let body = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10097,7 +10097,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn limit_except_and_proxy_pass_in_if() {
         let text = "http { server { location /lg { limit_except GET { proxy_pass http://127.0.0.1:1; } } \
                     location /i { set $t 1; if ($t) { proxy_pass http://127.0.0.1:1; } if ($t) { } } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let status = |line: &str| {
             let (_, r) = request(&format!("{line} HTTP/1.0\n\n"));
@@ -10113,7 +10113,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn rewrites_redirect_with_the_arguments() {
         let text = "http { server { location /a { rewrite ^ http://e/$arg_x; } location /b { rewrite ^ http://e/?y=1; } \
                     location /c { rewrite ^/c http://e/? permanent; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10134,7 +10134,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let text = "http { server { location /a { rewrite ^/a(.*) /b$1?c=$1; rewrite ^/b /c; return 200 $uri:$args; } \
                     location /l { rewrite ^ /n last; return 403; } location /n { return 200 n$uri; } \
                     location /k { break; return 403; } location /r { rewrite ^/r(.*) http://e$1?$1 redirect; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let get = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10154,7 +10154,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn rewrites_keep_a_question_mark_of_the_uri() {
         let text = "http { server { location /a { rewrite ^/a(.*) /s$1 last; } location /e { rewrite ^/e(.*) $1; return 200 x; } \
                     location /s { return 200 $uri:$args; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let get = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10172,7 +10172,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn named_captures_and_set_args() {
         let text = "http { server { location /r { rewrite ^/r/(?<a>\\w+)/(?P<b>\\w+)$ /s/$b/$a last; } location /s { return 200 \"$uri $a $b\"; } \
                     location /set { set $args \"x=y&$args\"; return 200 \"$args $arg_x $request_uri\"; } location /none { set $args \"\"; return 200 \"[$args]\"; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let get = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10187,7 +10187,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn regular_expressions_that_do_not_match_drop_the_numbered_captures() {
         let text = "http { server { location /if { if ($arg_v ~ (x)) { set $z 1; } if ($arg_v ~ (y)) { set $z 2; } return 200 \"$z [$1]\"; } \
                     location /rw { if ($arg_v ~ (?<a>x)) { set $q 1; } rewrite ^/none(y) /z; return 200 \"[$1] [$a]\"; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let get = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10205,7 +10205,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     location / { return 200 \"$uri x=$x y=$y\"; } } \
                     server { listen 127.0.0.1:8081; location /t { if ($arg_a) { return 200 first; } set $z 1; if ($arg_c) { set $z 2; } \
                     if ($arg_b) { return 200 z=$z; } return 200 after; break; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let get = |i: usize, target: &str| {
             let s = &config.servers[i];
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10225,7 +10225,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn auth_request_lets_through_or_denies() {
         let text = "http { server { location /a { auth_request /x/a; auth_request_set $who $uri; } location /b { auth_request @n; } \
                     location /c { auth_request /missing; } location /d { auth_request off; } location = /x/a { return 204; } location @n { return 401; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10247,19 +10247,19 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                     location /f { satisfy all; allow all; auth_request /x/403; } location /g { satisfy any; auth_request /x/500; } \
                     location /h { satisfy any; auth_basic off; auth_basic_user_file /dev/null; deny all; } location = /x/401 { return 401; } location = /x/403 { return 403; } \
                     location = /x/204 { return 204; } location = /x/500 { return 500; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let status = |target: &str| { let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n")); block_on(respond(s, &r, Ok(()), location(s, &r.uri), None)).0.status };
         assert_eq!(["/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h"].map(status), [404, 403, 403, 401, 404, 403, 500, 403]);
         assert!(s.locations[3].level.satisfy_any && !s.locations[5].level.satisfy_any);
-        assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { allow 1.2.3; }"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid parameter \"1.2.3\""));
-        assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { satisfy some; }"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid value \"some\" in \"satisfy\" directive"));
+        assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { allow 1.2.3; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid parameter \"1.2.3\""));
+        assert!(crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", "http { satisfy some; }"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err().starts_with("invalid value \"some\" in \"satisfy\" directive"));
     }
 
     #[test]
     fn rewrites_with_break_and_named_locations() {
         let text = "http { server { location /a { rewrite ^/a(.*) /b break; return 403; } location @n { return 200 n$uri; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         assert!(location(s, "@n").0.is_empty());
         let (_, r) = request("GET /a?x=1 HTTP/1.0\n\n");
@@ -10271,7 +10271,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn sets_limit_rate() {
         let text = "http { server { set $limit_rate 1k; location /a { set $limit_rate $arg_l; return 200 $limit_rate; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let rate = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10289,7 +10289,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             location /before { return 200 \"$cm $cg\"; }
             location /after { set $cm from-set; set $cg set-geo; return 200 \"$cm $cg\"; }
             location /both { set $cx $cm; set $cm from-set; return 200 \"$cx $cm\"; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let body = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10299,14 +10299,14 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(body("/after"), "from-set set-geo");
         assert_eq!(body("/both"), "from-map from-set");
         let text = "events { } http { server { set $proxy_host h; set $proxy_port 1; } }";
-        let (built, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).map(drop));
+        let (built, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).map(drop));
         assert_eq!(built, Ok(()));
     }
 
     #[test]
     fn set_and_if() {
         let text = "http { server { set $s srv; if ($s) { set $t x; } location / { if ($arg_a) { set $v \"[$arg_a]\"; add_header X-If $s; } set $w $v$t; return 200 $v$w; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10317,14 +10317,14 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(answer("/?a=0"), ("x".to_string(), 0));
         assert_eq!(answer("/"), ("x".to_string(), 0));
         let text = "http { server { if ($arg_r) { return 200 r; } location / { return 200 l; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let body = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
             String::from_utf8(block_on(super::answer(s, &r, Ok(()), location(s, &r.uri), None)).0.body).unwrap()
         };
         assert_eq!((body("/?r=1"), body("/")), ("r".to_string(), "l".to_string()));
-        let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err();
+        let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err();
         assert_eq!(refused("http { server { set $uri x; } }"), "the duplicate \"uri\" variable in t:1");
         assert_eq!(refused("http { server { set $proxy_host x; } }"), "\"set\" of the \"$proxy_host\" variable is not implemented by twinx in t:1");
         assert_eq!(refused("http { server { if $a { } } }"), "invalid condition \"$a\" in t:1");
@@ -10342,7 +10342,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
                             location /re {{ if ($arg_c ~* ^F(o+)) {{ return 200 $1; }} }} \
                             location /f {{ if (!-f {d}/$arg_c) {{ return 204; }} }} location /x {{ if (-x {d}/$arg_c) {{ return 204; }} }} \
                             location /e {{ if (-e {d}/$arg_c) {{ return 204; }} }} location /d {{ if (-d {d}/$arg_c) {{ return 204; }} }} }} }}", d = dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let get = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10362,7 +10362,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn rewrites_cookies() {
         let text = "http { server { proxy_cookie_domain .a.org b.org; proxy_cookie_domain ~^(.+)\\.com$ $1.net; proxy_cookie_path /p/ /$server_name/; proxy_cookie_path ~*^/R/(.*) /$1; \
                     location /off/ { proxy_cookie_domain off; proxy_cookie_path off; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (on, off) = (&config.servers[0].level, &config.servers[0].locations[0].level);
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let rw = |cookie: &str, level: &Level| rewrite_cookie(&r, cookie, level);
@@ -10373,7 +10373,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(rw("v=1; Path=/q/; Domain=c.org; Max-Age=1", on), None);
         assert_eq!(rw("v; Path=/p/", on), None);
         assert_eq!(rw("v=1; Path=/p/", off), None);
-        let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err();
+        let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err();
         assert_eq!(refused("http { proxy_cookie_path off; proxy_cookie_path /a /b; }"), "\"proxy_cookie_path\" directive is duplicate in t:1");
         assert_eq!(refused("http { proxy_cookie_path on; }"), "invalid parameter \"on\" in t:1");
     }
@@ -10515,7 +10515,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let text = "http { server { location /d/ { proxy_pass http://127.0.0.1:1/u/; } location /n/ { proxy_pass http://127.0.0.1:1; \
                     proxy_redirect http://a/$server_name/ /x/; proxy_redirect ~*^(.+)/RE/ $1/y/; location /n/i/ { proxy_pass http://127.0.0.1:2; } } \
                     location /o/ { proxy_pass http://127.0.0.1:1; proxy_redirect off; location /o/i/ { } } location /p/ { proxy_pass http://127.0.0.1:1; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let level = |i: usize| &config.servers[0].locations[i].level;
         let (_, r) = request("GET / HTTP/1.0\n\n");
         let rw = |i: usize, name: &str, value: &str| {
@@ -10532,7 +10532,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(rw(1, "Refresh", "7"), (false, "7".into()));
         assert_eq!(rw(3, "Location", "http://127.0.0.1:1/a"), (false, "http://127.0.0.1:1/a".into()));
         assert_eq!(level(4).proxy_redirect.as_ref().map(Vec::len), None);
-        let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err();
+        let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err();
         assert_eq!(refused("http { server { location / { proxy_redirect default; } } }"), "\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive in t:1");
         assert_eq!(refused("http { server { location / { proxy_pass http://$host; proxy_redirect default; } } }"), "\"proxy_redirect default\" cannot be used with \"proxy_pass\" directive with variables in t:1");
         assert_eq!(refused("http { proxy_redirect off; proxy_redirect /a /b; }"), "\"proxy_redirect\" directive is duplicate in t:1");
@@ -10543,7 +10543,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn sets_cookie_flags() {
         let text = "http { server { proxy_cookie_flags a secure SameSite=Lax samesite=strict; proxy_cookie_flags ~^B nosecure nosamesite $arg_f; \
                     proxy_cookie_flags c; location /off/ { proxy_cookie_flags off; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (on, off) = (&config.servers[0].level, &config.servers[0].locations[0].level);
         let (_, r) = request("GET /?f=httponly HTTP/1.0\n\n");
         let rw = |cookie: &str, level: &Level| rewrite_cookie(&r, cookie, level);
@@ -10553,7 +10553,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(rw("c=1;Secure", on), None);
         assert_eq!(rw("d=1;Secure", on), None);
         assert_eq!(rw("a=1", off), None);
-        let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap_err();
+        let refused = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap_err();
         assert_eq!(refused("http { proxy_cookie_flags a secure; proxy_cookie_flags off; }"), "\"proxy_cookie_flags\" directive is duplicate in t:1");
         assert_eq!(refused("http { proxy_cookie_flags off; proxy_cookie_flags a secure; }"), "\"proxy_cookie_flags\" directive is duplicate in t:1");
         assert_eq!(refused("http { proxy_cookie_flags a sure; }"), "invalid parameter \"sure\" in t:1");
@@ -10629,7 +10629,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::create_dir_all(dir.join("a/empty")).unwrap();
         std::fs::write(dir.join("a/index.html"), "hi").unwrap();
         let text = format!("http {{ server {{ root {}; location /a/ {{ }} location = /a/index.html {{ return 200 i$uri; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let status = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10647,7 +10647,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::create_dir_all(&dir).unwrap();
         let text = format!("http {{ charset_map B A {{ 58 59; }} server {{ error_log {d}/e.log; location /r {{ charset A; source_charset B; }} \
                             location /o {{ charset B; override_charset on; }} location /t {{ charset A; charset_types text/foo; }} location /n {{ charset C; source_charset B; }} }} }}", d = dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let run = |target: &str, ctype: &str, status: u16, headers: Vec<(String, String)>| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10669,7 +10669,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let accel = |v: &str| vec![("X-Accel-Charset".to_string(), v.to_string())];
         assert_eq!([overriding(&s.level, &r, &accel("A")), overriding(&s.level, &r, &accel("")), overriding(&s.level, &r, &accel("D"))], [Some(Some("A".into())), None, Some(None)]);
         assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains("unknown charset \"D\" to override"));
-        let ignoring = crate::conf::build(&crate::config::parse("events { } http { charset_map B A { } proxy_ignore_headers X-Accel-Charset; server { } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let ignoring = crate::conf::build(&crate::config::parse("events { } http { charset_map B A { } proxy_ignore_headers X-Accel-Charset; server { } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         assert_eq!(overriding(&ignoring.servers[0].level, &r, &accel("A")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -10680,7 +10680,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::create_dir_all(&dir).unwrap();
         let text = format!("http {{ server {{ location /on/ {{ error_log {d}/on.log notice; rewrite_log on; rewrite ^/on/x(.*)$ /on/y$1?a=1; rewrite ^/on/q /on/z; rewrite ^/on/y(.*) http://h/r$1 permanent; }} \
                             location /off/ {{ error_log {d}/off.log notice; rewrite ^/off/x(.*)$ /off/y$1; }} }} }}", d = dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         for target in ["/on/x/b?c=2", "/off/x/b"] {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10708,7 +10708,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::write(dir.join("\u{444}"), "").unwrap();
         let text = format!("http {{ server {{ root {d}; error_log {d}/e.log info; autoindex on; location /u/ {{ alias {d}/; charset utf-8; }} \
                             location /j/ {{ alias {d}/; autoindex_format jsonp; }} location /n/ {{ autoindex off; }} }} }}", d = dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str, method: &str| {
             let (_, r) = request(&format!("{method} {target} HTTP/1.0\n\n"));
@@ -10741,7 +10741,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let text = format!("http {{ server {{ root {d}; error_log {d}/e.log; location /m/ {{ index one.html two.html; }} \
                             location /abs/ {{ index /m/$server_name; }} location /q/ {{ log_not_found off; }} \
                             location /c/ {{ error_log {d}/c.log crit; }} }} }}", d = dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10768,7 +10768,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::fs::create_dir_all(dir.join("d")).unwrap();
         std::fs::write(dir.join("v.flv"), "0123456789").unwrap();
         let text = format!("http {{ server {{ root {d}; location / {{ flv; }} }} }}", d = dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |line: &str| {
             let (_, r) = request(&format!("{line} HTTP/1.0\n\n"));
@@ -10795,7 +10795,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         std::os::unix::fs::symlink(dir.join("none"), dir.join("x/gone")).unwrap();
         std::fs::write(dir.join("e/index.html"), "").unwrap();
         let text = format!("http {{ server {{ root {d}; error_log {d}/e.log; location / {{ random_index on; location /e/ {{ random_index off; }} }} location /n/ {{ }} }} }}", d = dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10808,7 +10808,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(answer("/none/").0, 404);
         assert_eq!(answer("/n/").0, 403);
         assert!(std::fs::read_to_string(dir.join("e.log")).unwrap().contains(&format!("[error] {}#0: opendir() \"{}/none\" failed (2: No such file or directory)", std::process::id(), dir.display())));
-        assert!(crate::conf::build(&crate::config::parse("events { } http { server { random_index on; } }", std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).is_err());
+        assert!(crate::conf::build(&crate::config::parse("events { } http { server { random_index on; } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).is_err());
     }
 
     #[test]
@@ -10826,7 +10826,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
              location /n/ {{ alias {0}/; try_files $uri =404; }} }} }}",
             dir.display()
         );
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let answer = |target: &str| {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -10852,7 +10852,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
              location /n { location /n/ { location /n/o { } } location = /n/e { } location ~ \\.php$ { } } \
              location ~ ^/r { location ~ ^/r/(.) { } } location /p { location ^~ /p/q { } } \
              location ~ \\.php$ { } location ~ /p/q { } location / { } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         let found = |uri: &str| {
             let (_, r) = request(&format!("GET {uri} HTTP/1.0\n\n"));
@@ -10926,7 +10926,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
             location /rn/ {{ rewrite ^/rn(.*)$ /tn$1 last; }} location /bx/ {{ rewrite ^/bx(.*)$ /b$1 break; proxy_pass http://{addr}; }} \
             location /ta {{ try_files /none /px/t?$args; }} location /q/ {{ rewrite ^/q/(.*)$ /r/$1 last; }} location /p/ {{ rewrite ^/p/(.*)$ /r/+$1 last; }} \
             location /r/ {{ rewrite ^/r/(.*)$ /out?z=$1 last; }} }} }}", dir.display());
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         for (target, body) in [
             ("/rw", "/rw /out x=1"), ("/rw?q=2", "/rw?q=2 /out x=1&q=2"), ("/two?q=2", "/two?q=2 /out "), ("/break?q=2", "/break?q=2 /out q=2"),
             ("/ep?q=2", "/ep?q=2 /out "), ("/tf?q=2", "/tf?q=2 /out "), ("/i/?q=2", "/i/?q=2 /i/index.html q=2"), ("/xa?q=2", "/xa?q=2 /out x=1"), ("/if", "if"),
@@ -10945,7 +10945,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn post_action_answers_in_the_background() {
         let text = "http { server { location / { post_action @n; } location @n { return 204; } location /u { post_action /x?a; } } }";
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let s = &config.servers[0];
         for target in ["/", "/u"] {
             let (_, r) = request(&format!("GET {target} HTTP/1.0\n\n"));
@@ -11141,7 +11141,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     fn unread(dir: &std::path::Path, head: &str) -> (Config, Request, Response) {
-        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", format!("http {{ {} }}", serves_files(dir, ""))), std::path::Path::new("t")).unwrap(), dir).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", format!("http {{ {} }}", serves_files(dir, ""))), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), dir).unwrap();
         let (_, r) = request(head);
         let resp = block_on(answered(&config.servers[0], head));
         (config, r, resp)

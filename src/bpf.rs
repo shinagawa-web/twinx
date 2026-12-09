@@ -328,7 +328,7 @@ mod tests {
     use super::*;
 
     fn config(text: &str) -> crate::conf::Config {
-        crate::conf::build(&crate::config::parse(text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap()
+        crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap()
     }
 
     #[test]

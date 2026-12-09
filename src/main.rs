@@ -10,6 +10,7 @@ mod clock;
 mod coding;
 mod conf;
 mod dav;
+mod disk;
 mod expires;
 mod fastcgi;
 mod browser;
@@ -153,9 +154,9 @@ fn args(list: &[String]) -> Result<Args, String> {
 fn load(a: &Args) -> Result<conf::Config, String> {
     let file = a.prefix.join(&a.conf);
     let text = std::fs::read_to_string(&file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
-    let mut main = config::parse_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")))?;
-    main.extend(config::parse(&text, &file)?);
-    if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file)?); }
+    let mut main = config::parse_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")), &disk::Disk)?;
+    main.extend(config::parse(&text, &file, &disk::Disk)?);
+    if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }
     let config = conf::build(&main, &a.prefix).inspect_err(|_| conf::refused_warnings().iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))))?;
     config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
     let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
@@ -726,7 +727,7 @@ fn explain(list: &[String]) -> i32 {
 fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), String> {
     let text = std::fs::read_to_string(file).map_err(|e| spool::failed("open()", file, &e))?;
     config::DUMP.set(Some(Vec::new()));
-    let parsed = config::parse(&text, file);
+    let parsed = config::parse(&text, file, &disk::Disk);
     let files = 1 + config::DUMP.take().map_or(0, |d| d.len());
     let mut main = parsed?;
     let wrapped = !main.iter().any(|d| d.name == "http" || d.name == "events");
@@ -949,7 +950,7 @@ mod tests {
     fn alert_goes_to_the_main_error_logs() {
         let dir = std::env::temp_dir().join(format!("twinx-alert-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let main = config::parse("error_log a.log; error_log b.log emerg; events { }", Path::new("t.conf")).unwrap();
+        let main = config::parse("error_log a.log; error_log b.log emerg; events { }", Path::new("t.conf"), &crate::disk::Disk).unwrap();
         alert(&conf::build(&main, &dir).unwrap(), "chdir(\"wd\") failed");
         let a = std::fs::read_to_string(dir.join("a.log")).unwrap();
         assert!(a.ends_with(&format!(" [alert] {}#0: chdir(\"wd\") failed\n", std::process::id())));
@@ -988,7 +989,7 @@ mod tests {
     fn logs_signals_heard_by_a_worker_or_a_single_process() {
         let dir = std::env::temp_dir().join(format!("twinx-heard-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let config = conf::build(&config::parse("error_log a.log notice; events { }", Path::new("t.conf")).unwrap(), &dir).unwrap();
+        let config = conf::build(&config::parse("error_log a.log notice; events { }", Path::new("t.conf"), &crate::disk::Disk).unwrap(), &dir).unwrap();
         let mut set = unsafe { std::mem::zeroed() };
         unsafe { libc::sigemptyset(&mut set); libc::sigaddset(&mut set, SIGHUP); libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
         stream::block_on(async {
@@ -1009,7 +1010,7 @@ mod tests {
     fn logs_the_ignored_changing_binary_signal_at_crit() {
         let dir = std::env::temp_dir().join(format!("twinx-changebin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let main = config::parse("error_log a.log crit; error_log b.log notice; events { }", Path::new("t.conf")).unwrap();
+        let main = config::parse("error_log a.log crit; error_log b.log notice; events { }", Path::new("t.conf"), &crate::disk::Disk).unwrap();
         let config = conf::build(&main, &dir).unwrap();
         received(&config, (SIGUSR2, 5), false, true);
         let pid = std::process::id();
@@ -1048,7 +1049,7 @@ mod tests {
     fn term_wins_over_quit_while_shutting_down() {
         let set = signal_set();
         unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
-        let config = conf::build(&config::parse("events { }", Path::new("t.conf")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = conf::build(&config::parse("events { }", Path::new("t.conf"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let limit = std::time::Duration::from_secs(1);
         stream::block_on(async {
             let fd = signal_fd(&set).unwrap();

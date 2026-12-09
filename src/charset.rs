@@ -59,7 +59,7 @@ mod tests {
     use super::*;
 
     fn block(text: &str) -> Vec<Directive> {
-        crate::config::parse(&format!("m {{ {text} }}"), std::path::Path::new("t")).unwrap().remove(0).block.unwrap()
+        crate::config::parse(&format!("m {{ {text} }}"), std::path::Path::new("t"), &crate::disk::Disk).unwrap().remove(0).block.unwrap()
     }
 
     fn args(a: &str, b: &str) -> Vec<String> {

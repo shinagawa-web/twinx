@@ -120,7 +120,7 @@ mod tests {
     use super::*;
 
     fn maps(text: &str) -> Result<(), String> {
-        declare(&crate::config::parse(text, std::path::Path::new("t")).unwrap())
+        declare(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())
     }
 
     fn get(name: &str, args: &str) -> String {
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn a_regex_gives_its_captures_by_number_and_name() {
-        let block = crate::config::parse("x exact; ~^(a)(?P<Rest>.*)$ re; default d;", std::path::Path::new("t")).unwrap();
+        let block = crate::config::parse("x exact; ~^(a)(?P<Rest>.*)$ re; default d;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let map = parse("$k", &block, &|v: &str| Ok(v.to_string())).unwrap();
         let pairs = |v: &[(&str, &str)]| v.iter().map(|(n, c)| (n.to_string(), c.to_string())).collect::<Vec<_>>();
         assert_eq!(map.lookup("abc"), Some((&"re".to_string(), pairs(&[("0", "abc"), ("1", "a"), ("2", "bc"), ("rest", "bc")]))));

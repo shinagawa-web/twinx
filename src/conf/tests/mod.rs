@@ -1,5 +1,4 @@
 use super::*;
-use crate::config::parse;
 
 mod access;
 mod analysis;
@@ -18,6 +17,10 @@ mod rewrite;
 mod ssl;
 mod stream;
 mod upstream;
+
+fn parse(text: &str, file: &Path) -> Result<Vec<Directive>, String> {
+    crate::config::parse(text, file, &crate::disk::Disk)
+}
 
 fn return_code(level: &Level) -> u16 {
     level.script.iter().find_map(|s| if let Op::Return(code, ..) = s { Some(*code) } else { None }).unwrap()

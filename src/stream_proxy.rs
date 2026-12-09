@@ -1764,10 +1764,10 @@ mod tests {
     fn geo_looks_up_the_client_or_its_source_and_unix_clients_as_the_broadcast_address() {
         let names = ["peer".to_string(), "from".to_string(), "port".to_string()];
         let geo = |args: &[&str], text: &str| {
-            let block = crate::config::parse(text, std::path::Path::new("t")).unwrap();
+            let block = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
             crate::geo::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &block, "t:0", true).unwrap().1
         };
-        let port = crate::map::parse("$server_port", &crate::config::parse("9000 192.0.2.1;", std::path::Path::new("t")).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let port = crate::map::parse("$server_port", &crate::config::parse("9000 192.0.2.1;", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let peer = geo(&["$peer"], "default d; 127.0.0.0/8 lo; 255.255.255.255 none;");
         let from = geo(&["$from"], "ranges; default d; 192.0.2.0-192.0.2.255 test;");
         let maps = Maps(vec![("port".into(), port)], vec![("peer".into(), None, peer), ("from".into(), Some(template_with("$port", &names).unwrap()), from)], Vec::new());
@@ -1777,13 +1777,13 @@ mod tests {
         assert_eq!((get(&s, "peer"), get(&s, "from")), ("lo".into(), "test".into()));
         s.remote = crate::unix::PEER;
         assert_eq!(get(&s, "peer"), "none");
-        let block = crate::config::parse("proxy 127.0.0.1;", std::path::Path::new("t")).unwrap();
+        let block = crate::config::parse("proxy 127.0.0.1;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         assert_eq!(crate::geo::parse(&["$g".to_string()], &block, "t:0", true).unwrap_err(), "invalid network \"proxy\" in t:1");
     }
 
     #[test]
     fn a_split_clients_value_is_chosen_by_the_murmur2_hash_of_its_source() {
-        let block = crate::config::parse("51.2% first; 10% second; * third;", std::path::Path::new("t")).unwrap();
+        let block = crate::config::parse("51.2% first; 10% second; * third;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let parts = crate::split::parts(&block, "t:0").unwrap();
         let maps = Maps(Vec::new(), Vec::new(), vec![("v".into(), template_with("$connection", &[]).unwrap(), parts)]);
         let mut s = session(&maps);
@@ -1799,7 +1799,7 @@ mod tests {
     #[test]
     fn a_set_variable_takes_the_place_of_a_map_and_is_not_found_until_set() {
         let names = ["m".to_string(), "v".to_string()];
-        let m = crate::map::parse("0", &crate::config::parse("default original;", std::path::Path::new("t")).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
+        let m = crate::map::parse("0", &crate::config::parse("default original;", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let maps = Maps(vec![("m".into(), m)], Vec::new(), Vec::new());
         let s = session(&maps);
         let now = crate::vars::Now::default();
@@ -1813,7 +1813,7 @@ mod tests {
     #[test]
     fn a_map_value_reads_the_captures_of_its_regex() {
         let names = ["x".to_string(), "ncap".to_string()];
-        let block = crate::config::parse("~^(9)0(?P<ncap>0)0$ $1-$ncap-$10; default d;", std::path::Path::new("t")).unwrap();
+        let block = crate::config::parse("~^(9)0(?P<ncap>0)0$ $1-$ncap-$10; default d;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let x = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let maps = Maps(vec![("x".into(), x)], Vec::new(), Vec::new());
         let s = session(&maps);
@@ -1825,7 +1825,7 @@ mod tests {
     #[test]
     fn a_log_line_is_escaped_and_upstream_values_are_missing_without_one() {
         let names = ["port".to_string(), "self".to_string()];
-        let block = crate::config::parse("9000 yes; default no;", std::path::Path::new("t")).unwrap();
+        let block = crate::config::parse("9000 yes; default no;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let port = crate::map::parse("$server_port", &block, &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let itself = crate::map::parse("$self", &[], &|v| Ok(template_with(v, &names).unwrap())).unwrap();
         let maps = Maps(vec![("port".into(), port), ("self".into(), itself)], Vec::new(), Vec::new());
