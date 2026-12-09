@@ -424,7 +424,7 @@ impl StreamServer {
     }
 }
 
-pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[SocketAddr], ignored: &mut Vec<String>) -> Result<StreamServer, String> {
+pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[SocketAddr], ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut server = StreamServer::default();
     let mut seen: Vec<(SocketAddr, bool)> = Vec::new();
@@ -432,7 +432,7 @@ pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[SocketAd
         let udp = e.args[1..].iter().any(|p| p == "udp");
         let addr = match e.args[0].strip_prefix("unix:") {
             Some(path) => crate::unix::addr(Path::new(path)),
-            None => listen_addr(host, &e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
+            None => listen_addr(host, &e.args[0], analysis).map_err(|m| format!("{m} in {}", e.at))?,
         };
         let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
         let has = |w: &str| e.args[1..].iter().any(|a| a == w);
@@ -661,7 +661,7 @@ impl Builder<'_> {
             let inner = d.block.as_deref().unwrap_or_default();
             let (mut server, level) = self.stream_level(inner, SSRV, Context::StreamServer, top.clone(), top_plain.clone())?;
             let defaults: Vec<SocketAddr> = servers.iter().flat_map(|s| s.defaults.iter().copied()).collect();
-            let plain = stream_server(self.host, d, &defaults, &mut self.ignored)?;
+            let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             if !level.tls.certificates.is_empty() {
                 if [1, 2].contains(&level.tls.verify) && level.tls.client_certificate.is_none() && level.tls.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }

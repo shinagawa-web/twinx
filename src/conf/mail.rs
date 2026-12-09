@@ -70,7 +70,7 @@ pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &
     let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
     let (mut sockets, mut binds) = (Vec::new(), Vec::new());
     for e in inner.iter().filter(|e| e.name == "listen") {
-        let addr = listen_addr(host, &e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
+        let addr = listen_addr(host, &e.args[0], analysis).map_err(|m| format!("{m} in {}", e.at))?;
         let params = listening(&e.args[1..], &e.at, &["bind", "ssl", "proxy_protocol", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "multipath", "so_keepalive="])?;
         if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
         seen.push(addr);

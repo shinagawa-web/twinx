@@ -408,7 +408,7 @@ fn a_stream_server_block_is_read_into_plain_data() {
     use crate::conf::stream::stream_server;
     let block = parse("server {\nlisten 127.0.0.1:9000 ssl default_server;\nlisten 127.0.0.1:9001 udp reuseport;\nlisten 127.0.0.1:9002 proxy_protocol accept_filter=dataready;\nreturn 1;\n}", Path::new("t.conf")).unwrap();
     let mut ignored = Vec::new();
-    let server = stream_server(&crate::host::Os, &block[0], &[], &mut ignored).unwrap();
+    let server = stream_server(&crate::host::Os, &block[0], &[], &mut ignored, false).unwrap();
     let a: SocketAddr = "127.0.0.1:9000".parse().unwrap();
     let b: SocketAddr = "127.0.0.1:9001".parse().unwrap();
     let c: SocketAddr = "127.0.0.1:9002".parse().unwrap();
@@ -416,9 +416,9 @@ fn a_stream_server_block_is_read_into_plain_data() {
     assert_eq!(server.binds, [(b, true), (c, false)]);
     assert_eq!((server.sockets.len(), server.udp_sockets.len()), (0, 1));
     assert_eq!(ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:4"]);
-    assert_eq!(stream_server(&crate::host::Os, &block[0], &[a], &mut ignored).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
+    assert_eq!(stream_server(&crate::host::Os, &block[0], &[a], &mut ignored, false).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
     let empty = parse("server {\nreturn 1;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(stream_server(&crate::host::Os, &empty[0], &[], &mut ignored).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
+    assert_eq!(stream_server(&crate::host::Os, &empty[0], &[], &mut ignored, false).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
 }
 
 #[test]

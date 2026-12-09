@@ -8,7 +8,7 @@ impl Builder<'_> {
         for d in block {
             match d.name.as_str() {
                 "listen" => {
-                    let addrs = listen_ports(self.host, &d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
+                    let addrs = listen_ports(self.host, &d.args[0], self.analysis).map_err(|e| format!("{e} in {}", d.at))?;
                     if let Some(name) = listen_name(&d.args[0]).filter(|_| self.analysis) {
                         self.note(&d.at, format!("host \"{name}\" not resolved"));
                     }
