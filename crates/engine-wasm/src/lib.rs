@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -44,20 +45,48 @@ pub fn version() -> JsValue {
     json_parse(&version_json())
 }
 
-pub struct MapFiles(pub BTreeMap<String, String>);
+pub const MAX_OPEN_FILES: usize = 128;
+
+pub struct MapFiles {
+    files: BTreeMap<String, String>,
+    open: Cell<usize>,
+}
+
+impl MapFiles {
+    pub fn new(files: BTreeMap<String, String>) -> MapFiles {
+        MapFiles { files, open: Cell::new(0) }
+    }
+}
+
+struct OpenFile<'a>(&'a Cell<usize>);
+
+impl<'a> OpenFile<'a> {
+    fn open(count: &'a Cell<usize>) -> Option<OpenFile<'a>> {
+        if count.get() == MAX_OPEN_FILES { return None; }
+        count.set(count.get() + 1);
+        Some(OpenFile(count))
+    }
+}
+
+impl Drop for OpenFile<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
 
 impl Files for MapFiles {
     fn read(&self, path: &Path) -> Result<(String, impl Sized), String> {
         let key = path.to_string_lossy();
-        match self.0.get(key.as_ref()) {
-            Some(text) => Ok((text.clone(), ())),
+        let open = OpenFile::open(&self.open).ok_or_else(|| format!("open() \"{key}\" {}", config::TOO_MANY_OPEN))?;
+        match self.files.get(key.as_ref()) {
+            Some(text) => Ok((text.clone(), open)),
             None => Err(format!("open() \"{key}\" failed (2: No such file or directory)")),
         }
     }
 
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
         let pattern = pattern.to_str()?;
-        Some(self.0.keys().filter(|p| glob_match(pattern, p)).map(PathBuf::from).collect())
+        Some(self.files.keys().filter(|p| glob_match(pattern, p)).map(PathBuf::from).collect())
     }
 }
 
@@ -262,8 +291,8 @@ fn error_json(message: &str) -> String {
 
 fn parse_files(files_json: &str, main: &str) -> Result<Vec<Directive>, String> {
     let map = read_files(files_json).ok_or("files must be an object that maps paths to text")?;
-    let files = MapFiles(map);
-    let (text, _) = files.read(Path::new(main))?;
+    let files = MapFiles::new(map);
+    let (text, _open) = files.read(Path::new(main))?;
     config::parse(&text, Path::new(main), &files)
 }
 
@@ -372,7 +401,7 @@ mod tests {
     use super::*;
 
     fn files(list: &[&str]) -> MapFiles {
-        MapFiles(list.iter().map(|p| (p.to_string(), String::new())).collect())
+        MapFiles::new(list.iter().map(|p| (p.to_string(), String::new())).collect())
     }
 
     fn glob(f: &MapFiles, pattern: &str) -> Vec<String> {
@@ -422,6 +451,60 @@ mod tests {
         let f = files(&["a.conf"]);
         assert!(f.read(Path::new("a.conf")).is_ok());
         assert_eq!(f.read(Path::new("b.conf")).err().unwrap(), "open() \"b.conf\" failed (2: No such file or directory)");
+    }
+
+    fn object(list: &[(String, String)]) -> String {
+        let fields: Vec<String> = list.iter().map(|(p, t)| format!("{}:{}", quote(p), quote(t))).collect();
+        format!("{{{}}}", fields.join(","))
+    }
+
+    fn chain(n: usize) -> String {
+        let text = |i: usize| if i + 1 == n { "events { }\n".to_string() } else { format!("include f{}.conf;\n", i + 1) };
+        object(&(0..n).map(|i| (format!("f{i}.conf"), text(i))).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_file_is_open_until_its_guard_is_dropped() {
+        let f = files(&["a.conf"]);
+        let mut held: Vec<_> = (0..MAX_OPEN_FILES).map(|_| f.read(Path::new("a.conf")).unwrap()).collect();
+        assert_eq!(f.read(Path::new("a.conf")).err().unwrap(), "open() \"a.conf\" failed (24: Too many open files)");
+        held.pop();
+        assert!(f.read(Path::new("missing.conf")).is_err());
+        assert!(f.read(Path::new("a.conf")).is_ok());
+        drop(held);
+        assert_eq!(f.open.get(), 0);
+    }
+
+    #[test]
+    fn an_include_loop_is_an_error_and_a_good_config_still_reads_after_it() {
+        let own = |list: &[(&str, &str)]| object(&list.iter().map(|(p, t)| (p.to_string(), t.to_string())).collect::<Vec<_>>());
+        let loops = [
+            (own(&[("nginx.conf", "\ninclude nginx.conf;\n")]), "nginx.conf", "nginx.conf", 2),
+            (own(&[("nginx.conf", "\ninclude b.conf;\n"), ("b.conf", "include nginx.conf;\n")]), "nginx.conf", "b.conf", 1),
+            (own(&[("nginx.conf", "http {\ninclude conf.d/*.conf;\n}\n"), ("conf.d/a.conf", "\n\ninclude conf.d/*.conf;\n")]), "conf.d/a.conf", "conf.d/a.conf", 3),
+            (own(&[("nginx.conf", "include nginx.conf;\ninclude nginx.conf;\n")]), "nginx.conf", "nginx.conf", 1),
+        ];
+        for (json, opened, file, line) in loops {
+            let error = format!(r#"{{"message":"open() \"{opened}\" failed (24: Too many open files)","file":"{file}","line":{line}}}"#);
+            assert_eq!(parse_json(&json, "nginx.conf"), format!(r#"{{"error":{error}}}"#));
+            assert_eq!(check_json(&json, "nginx.conf"), format!(r#"{{"error":{error},"notes":[]}}"#));
+            assert_eq!(checked("events { }\n"), r#"{"error":null,"notes":[]}"#);
+        }
+    }
+
+    #[test]
+    fn a_chain_of_includes_reads_up_to_the_limit() {
+        for n in [1, 10, MAX_OPEN_FILES] {
+            assert_eq!(check_json(&chain(n), "f0.conf"), r#"{"error":null,"notes":[]}"#);
+        }
+        assert!(check_json(&chain(MAX_OPEN_FILES + 1), "f0.conf").contains("(24: Too many open files)"));
+    }
+
+    #[test]
+    fn many_files_side_by_side_are_not_limited() {
+        let mut list: Vec<(String, String)> = (0..MAX_OPEN_FILES * 4).map(|i| (format!("conf.d/{i}.conf"), "server { }\n".to_string())).collect();
+        list.push(("nginx.conf".into(), "events { }\nhttp {\ninclude conf.d/*.conf;\n}\n".into()));
+        assert_eq!(check_json(&object(&list), "nginx.conf"), r#"{"error":null,"notes":[]}"#);
     }
 
     #[test]
