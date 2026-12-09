@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::config::Directive;
 use crate::vars::{Request, Sent, Template};
@@ -32,16 +32,10 @@ pub struct Geo {
     kind: Kind,
 }
 
-static GEOS: Mutex<Vec<(String, Arc<Geo>)>> = Mutex::new(Vec::new());
-
 pub type Declared = Vec<(String, Arc<Geo>)>;
 
-pub fn find(name: &str) -> Option<Arc<Geo>> {
-    GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone())
-}
-
 pub fn find_in(declared: &Declared, name: &str) -> Option<Arc<Geo>> {
-    declared.iter().find(|g| g.0 == name).map(|g| g.1.clone()).or_else(|| find(name))
+    declared.iter().find(|g| g.0 == name).map(|g| g.1.clone())
 }
 
 pub fn unix() -> Net {
@@ -113,14 +107,6 @@ pub fn addr(text: &str) -> u128 {
 pub fn declare(declared: &mut Declared, name: String, geo: Geo) {
     declared.retain(|g| g.0 != name);
     declared.push((name, Arc::new(geo)));
-}
-
-pub fn install(declared: Declared) {
-    let mut geos = GEOS.lock().unwrap();
-    for (name, geo) in declared {
-        geos.retain(|g| g.0 != name);
-        geos.push((name, geo));
-    }
 }
 
 pub fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool) -> u128 {

@@ -334,7 +334,7 @@ impl Builder<'_> {
                 let zone = ocsp_zone(&d.args[0]).map_err(at)?;
                 if let Some((name, size)) = zone.clone() {
                     let load = Load::OcspZone { name, size, at: d.at.clone() };
-                    if crate::config::analyzing() { load.run()? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
+                    if crate::config::analyzing() { load.run(&self.names)? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
                 }
                 level.ssl_ocsp_cache = zone.map(|z| z.0);
             }
@@ -483,7 +483,7 @@ thread_local! {
 }
 
 impl Load {
-    pub(super) fn run(self) -> Result<(), String> {
+    pub(super) fn run(self, names: &crate::vars::Names) -> Result<(), String> {
         match self {
             Load::Dhparam(file) => crate::tls::dhparam(&file),
             Load::Ciphers { list, protocols, at } => match crate::tls::server_ciphers(&list, protocols) {
@@ -509,7 +509,7 @@ impl Load {
                 files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
                 let named = named.filter(|_| variable(&files));
                 let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path()));
+                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));
                 let built = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
                 if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
                 BUILT.with_borrow_mut(|b| b.push(built));
@@ -544,7 +544,7 @@ impl Load {
                 let ServerLoad { files, passwords, named, trust, options } = server;
                 let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
                 let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
-                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path()));
+                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));
                 let tls = crate::tls::server((&files, passwords.as_deref()), named, &trust, options)?.with_alpns(alpn);
                 STREAM.with_borrow_mut(|m| m.push((index, Arc::new(tls))));
                 Ok(())

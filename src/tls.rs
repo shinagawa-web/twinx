@@ -891,15 +891,15 @@ fn sigalg(scheme: Option<SignatureScheme>) -> String {
     scheme.map(u16::from).map_or_else(String::new, |id| SIGALGS.iter().find(|s| s.0 == id).map_or_else(|| format!("0x{id:04x}"), |s| s.1.to_string()))
 }
 
-pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Option<(Option<Arc<CertCache>>, &Path)>, trust: &[&Path], options: Options) -> Result<ServerTls, String> {
+pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Option<(Option<Arc<CertCache>>, &Path, &crate::vars::Names)>, trust: &[&Path], options: Options) -> Result<ServerTls, String> {
     let mut fixed = Vec::new();
     for (cert, key) in files.iter().filter(|_| named.is_none()) {
         let (chain, key) = load(cert, key, passwords, true)?;
         fixed.push(certified(chain, key).map_err(|e| format!("cannot load certificate \"{}\" ({e})", cert.display()))?);
     }
-    let template = |p: &Path| crate::vars::Template::parse(&p.to_string_lossy());
-    let templates = || files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
-    let named = named.map(|(cache, prefix)| Named { files: templates().unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache, prefix: prefix.to_path_buf() });
+    let template = |names: &crate::vars::Names, p: &Path| crate::vars::Template::parse_named(names, &p.to_string_lossy());
+    let templates = |names: &crate::vars::Names| files.iter().map(|(c, k)| Ok((template(names, c)?, template(names, k)?))).collect::<Result<Vec<_>, String>>();
+    let named = named.map(|(cache, prefix, names)| Named { files: templates(names).unwrap_or_default(), passwords: passwords.map(Path::to_path_buf), cache, prefix: prefix.to_path_buf() });
     let trusted = trust.iter().map(|p| trusted(p)).collect::<Result<Vec<_>, _>>()?.concat();
     let suites = options.ciphers.as_deref().map(|list| server_ciphers(list, options.protocols)).transpose()?;
     let groups = options.curves.as_deref().map(curves).transpose()?;
@@ -2357,12 +2357,12 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let names = [(&*dir.join("$ssl_server_name"), &*dir.join("k.pem"))];
         let files = (&names[..], None);
         let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
-        let tls = server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""))), &[], options.clone()).unwrap();
+        let tls = server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""), &crate::vars::Names::default())), &[], options.clone()).unwrap();
         let addrs = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap());
         assert!(matches!(tls.for_connection(addrs, "c.pem"), Some(Ok(_))));
         assert!(matches!(tls.for_connection(addrs, "none"), Some(Err(_))));
         assert!(server(files, None, &[], options.clone()).is_err());
-        assert!(server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""))), &[], Options { protocols: [false, false], ..options }).is_ok());
+        assert!(server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""), &crate::vars::Names::default())), &[], Options { protocols: [false, false], ..options }).is_ok());
     }
 
     #[test]

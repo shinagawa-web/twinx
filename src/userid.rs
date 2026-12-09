@@ -103,7 +103,7 @@ impl Userid {
     fn create(&self, r: &Request, ctx: &mut Ctx) {
         if ctx.set.is_some() { return }
         if let Some(got) = ctx.got {
-            let reset = Template::parse("$uid_reset").map(|t| t.render(r, &Sent::default())).unwrap_or_default();
+            let reset = Template::requested(r, "$uid_reset").map(|t| t.render(r, &Sent::default())).unwrap_or_default();
             if reset.is_empty() || reset == "0" {
                 let b = ctx.cookie.as_bytes();
                 if self.mark == 0 || b.len() > 23 && b[22] == self.mark && b[23] == b'=' { return }

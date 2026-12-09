@@ -46,6 +46,7 @@ pub struct Shared {
     pub userid_ctx: std::sync::Mutex<Option<crate::userid::Ctx>>,
     pub uninitialized: std::sync::Mutex<Option<Vec<(std::sync::Arc<crate::log::Log>, usize)>>>,
     pub warned: std::sync::Mutex<Vec<String>>,
+    pub tables: std::sync::Mutex<Option<std::sync::Arc<Tables>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -222,59 +223,31 @@ pub struct Names {
     pub unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-thread_local! {
-    static STAGED: std::cell::RefCell<Option<Names>> = const { std::cell::RefCell::new(None) };
+#[derive(Default)]
+pub struct Tables {
+    pub names: Names,
+    pub set: Vec<String>,
 }
 
-pub fn staged<T>(names: Names, f: impl FnOnce() -> T) -> (T, Names) {
-    STAGED.set(Some(names));
-    let done = f();
-    (done, STAGED.take().unwrap_or_default())
+impl std::fmt::Debug for Tables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Tables") }
 }
-
-static CAPTURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn add_captures(names: &mut Names, re: &regex::Regex) {
     for name in re.capture_names().flatten() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
 }
 
-pub fn install_captures(names: Vec<String>) {
-    *CAPTURES.lock().unwrap() = names;
-}
-
-static USER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
 pub fn add_user(user: &mut Vec<String>, name: &str) {
     if !user.iter().any(|u| u == name) { user.push(name.to_string()) }
 }
-
-pub fn install_user(names: Vec<String>) {
-    *USER.lock().unwrap() = names;
-}
-
-static SET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn add_set(set: &mut Vec<String>, user: &[String], captures: &[String], name: &str) {
     let declared = user.iter().chain(captures).any(|u| u == name);
     if !declared && !set.iter().any(|n| n == name) { set.push(name.to_string()); }
 }
 
-pub fn install_set(names: Vec<String>) {
-    let mut set = SET.lock().unwrap();
-    for name in names { if !set.contains(&name) { set.push(name) } }
-}
-
-#[cfg(test)]
-pub fn set_has(name: &str) -> bool {
-    SET.lock().unwrap().iter().any(|n| n == name)
-}
-
-pub fn set_used() -> bool {
-    !SET.lock().unwrap().is_empty()
-}
-
 fn uninitialized(r: &Request, name: &str) {
-    if !SET.lock().unwrap().iter().any(|n| n == name) { return }
+    if !r.shared.tables.lock().unwrap().as_ref().is_some_and(|t| t.set.iter().any(|n| n == name)) { return }
     {
         let mut warned = r.shared.warned.lock().unwrap();
         if warned.iter().any(|n| n == name) { return }
@@ -296,10 +269,6 @@ fn unknown(names: Option<&Names>, name: &str) -> Result<Var, String> {
         if !unprovided.iter().any(|n| n == name) { unprovided.push(name.to_string()) }
     }
     Ok(Var::Unprovided(name.to_string()))
-}
-
-pub fn builtin(name: &str) -> bool {
-    !matches!(Var::named(name), None | Some(Var::User(_)))
 }
 
 pub fn builtin_in(names: &Names, name: &str) -> bool {
@@ -471,6 +440,14 @@ impl Var {
         Var::lookup(Some(names), name)
     }
 
+    pub(crate) fn requested(r: &Request, name: &str) -> Option<Var> {
+        let tables = r.shared.tables.lock().unwrap().clone();
+        match tables {
+            Some(t) => Var::named_in(&t.names, name),
+            None => Var::named(name),
+        }
+    }
+
     fn lookup(names: Option<&Names>, name: &str) -> Option<Var> {
         let known = [
             ("uri", Var::Uri), ("status", Var::Status), ("request_length", Var::RequestLength),
@@ -512,12 +489,12 @@ impl Var {
         ];
         let found = prefixed.into_iter().find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
         let is_prefixed = found.is_some();
-        let capture = || names.map_or_else(|| CAPTURES.lock().unwrap().iter().any(|c| c == name), |n| n.captures.iter().any(|c| c == name)).then(|| Var::Capture(name.to_string()));
-        let declared = || names.map_or_else(|| USER.lock().unwrap().iter().any(|u| u == name), |n| n.user.iter().any(|u| u == name));
+        let capture = || names.is_some_and(|n| n.captures.iter().any(|c| c == name)).then(|| Var::Capture(name.to_string()));
+        let declared = || names.is_some_and(|n| n.user.iter().any(|u| u == name));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || declared()).then(|| Var::User(name.to_string()));
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.map_or_else(|| crate::geo::find(name), |n| crate::geo::find_in(&n.geos, name)).map(Var::Geo))
-            .or_else(|| names.map_or_else(|| crate::map::find(name), |n| crate::map::find_in(&n.maps, name)).map(Var::Map))
-            .or_else(|| names.map_or_else(|| crate::split::find(name), |n| crate::split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
+        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.and_then(|n| crate::geo::find_in(&n.geos, name)).map(Var::Geo))
+            .or_else(|| names.and_then(|n| crate::map::find_in(&n.maps, name)).map(Var::Map))
+            .or_else(|| names.and_then(|n| crate::split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
         let var = var.map(|v| if (kept(&v) || is_prefixed) && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
@@ -767,10 +744,15 @@ pub(crate) use crate::template::{escape_default, escape_json};
 
 impl Template {
     pub fn parse(s: &str) -> Result<Template, String> {
-        STAGED.with_borrow(|staged| match staged {
-            Some(names) => Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(None, name), Ok)),
-            None => Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(None, name), Ok)),
-        })
+        Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(None, name), Ok))
+    }
+
+    pub fn parse_named(names: &Names, s: &str) -> Result<Template, String> {
+        Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(None, name), Ok))
+    }
+
+    pub fn requested(r: &Request, s: &str) -> Result<Template, String> {
+        Template::parse_with(s, |name| Var::requested(r, name).map_or_else(|| unknown(None, name), Ok))
     }
 
     pub fn parse_in(names: &Names, s: &str) -> Result<Template, String> {

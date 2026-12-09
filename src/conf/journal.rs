@@ -34,10 +34,10 @@ pub(super) enum Event {
 }
 
 impl Load {
-    fn run(self) -> Result<(), String> {
+    fn run(self, names: &crate::vars::Names) -> Result<(), String> {
         match self {
             Load::Log(l) => l.run(),
-            Load::Tls(l) => l.run(),
+            Load::Tls(l) => l.run(names),
             Load::Shm(l) => l.run(),
             Load::Zone(l) => l.run(),
             Load::File(l) => l.run(),
@@ -47,25 +47,29 @@ impl Load {
 }
 
 pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<(), String> {
+    replay_in(journal, read, &crate::vars::Names::default())
+}
+
+fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names) -> Result<(), String> {
     let mut last = Vec::new();
     let mut open: Vec<(Block, Load)> = Vec::new();
     for event in journal {
         match event {
             Event::Load(Phase::CycleEnd, load) => last.push(load),
             Event::Load(Phase::BlockEnd(block), load) => open.push((block, load)),
-            Event::Load(Phase::Directive, load) => load.run()?,
+            Event::Load(Phase::Directive, load) => load.run(names)?,
             Event::End(block) => {
                 let (mut ended, rest): (Vec<_>, Vec<_>) = open.into_iter().partition(|(b, _)| *b == block);
                 open = rest;
                 ended.sort_by_key(|(_, load)| merged(load));
-                ended.into_iter().try_for_each(|(_, load)| load.run())?;
+                ended.into_iter().try_for_each(|(_, load)| load.run(names))?;
             }
             Event::Refused { at, message } => return Err(format!("{message} in {at}")),
         }
     }
     read?;
     last.sort_by_key(|load| !matches!(load, Load::Log(_)));
-    last.into_iter().try_for_each(Load::run)
+    last.into_iter().try_for_each(|load| load.run(names))
 }
 
 fn merged(load: &Load) -> u8 {
@@ -78,6 +82,6 @@ fn merged(load: &Load) -> u8 {
 
 impl Builder<'_> {
     pub(super) fn replay(&mut self, read: Result<(), String>) -> Result<(), String> {
-        replay(std::mem::take(&mut self.journal), read)
+        replay_in(std::mem::take(&mut self.journal), read, &self.names)
     }
 }

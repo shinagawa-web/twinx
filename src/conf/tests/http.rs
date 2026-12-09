@@ -176,10 +176,9 @@ fn resolver_timeout_millis() {
 #[test]
 fn geo_declared_again_on_reload() {
     let conf = |v: &str| format!("http {{ geo $geo_reload {{ default {v}; 10.0.0.0/8 net; }} server {{ location / {{ return 200 $geo_reload; }} }} }}");
-    build_text(&conf("first")).unwrap();
-    assert_eq!(crate::geo::find("geo_reload").unwrap().lookup(crate::geo::addr("192.0.2.1")), "first");
-    build_text(&conf("second")).unwrap();
-    let geo = crate::geo::find("geo_reload").unwrap();
+    let built = |v: &str| crate::geo::find_in(&build_text(&conf(v)).unwrap().servers[0].tables.names.geos, "geo_reload").unwrap();
+    assert_eq!(built("first").lookup(crate::geo::addr("192.0.2.1")), "first");
+    let geo = built("second");
     assert_eq!(geo.lookup(crate::geo::addr("192.0.2.1")), "second");
     assert_eq!(geo.lookup(crate::geo::addr("10.1.2.3")), "net");
 }
@@ -187,11 +186,12 @@ fn geo_declared_again_on_reload() {
 #[test]
 fn variables_read_the_same_on_every_build_and_thread() {
     let good = "http { geo $names_geo { default g; } map $names_geo $names_map { default m$names_split; } split_clients $names_geo $names_split { 50% a; * b; } server { location / { return 200 $names_map$names_geo$names_split; } } }";
-    let bad = "http { map $names_geo $names_bad { default $names_unknown; } }";
+    let bad = "http { map $uri $names_bad { default $names_unknown; } }";
     let run = move || {
-        let ok = build_text(good).map(|_| ());
+        let ok = build_text(good);
+        let known = ok.as_ref().map(|c| ["names_geo", "names_map", "names_split", "names_unknown"].map(|n| crate::vars::builtin_in(&c.servers[0].tables.names, n))).unwrap_or_default();
         let err = build_text(bad).map(|_| ());
-        (ok, err, ["names_geo", "names_map", "names_split", "names_unknown"].map(crate::vars::builtin))
+        (ok.map(|_| ()), err, known)
     };
     let first = run();
     assert_eq!(first.0, Ok(()));
