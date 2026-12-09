@@ -975,6 +975,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block).map_err(|e| hash_error_first(b.host, block, e))?;
+                b.journal.push(journal::Event::End(journal::Block::Http));
                 config.upstreams = b.upstreams.values().cloned().collect();
                 config.caches = b.zones.values().cloned().collect();
                 config.ignored = std::mem::take(&mut b.ignored);
@@ -994,11 +995,13 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             }
             "mail" => {
                 config.mail = b.mail(d.block.as_deref().unwrap_or_default())?;
+                b.journal.push(journal::Event::End(journal::Block::Mail));
                 config.warnings.append(&mut b.obsolete);
             }
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.stream = b.stream(block).map_err(|e| hash_error_first(b.host, block, e))?;
+                b.journal.push(journal::Event::End(journal::Block::Stream));
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 variables_hash(b.host, block, true, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = config.stream.iter()
@@ -1313,7 +1316,7 @@ impl Builder<'_> {
         let slot = Arc::new(std::sync::OnceLock::new());
         s.tls = Some(slot.clone());
         let load = ssl::Load::Client { load: Box::new(load), slot, after };
-        if analyzing { load.run() } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))); Ok(()) }
+        if analyzing { load.run() } else { self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load))); Ok(()) }
     }
 
     fn template(&self, s: &str) -> Result<Template, String> {

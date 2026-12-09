@@ -8,6 +8,7 @@ fn replay_stops_at_the_first_failing_load() {
     let journal = vec![
         Event::Load(Phase::Directive, Load::Log(log::Load { log: Arc::new(crate::log::Log { file: Default::default(), syslog: None }), open: log::Open::Stderr, at: "a.conf:2".to_string() })),
         Event::Load(Phase::BlockEnd(Block::Http), Load::Tls(ssl::Load::Ciphers { list: "HIGH:!aNULL:!MD5".to_string(), protocols: [true, true], at: "a.conf:2".to_string() })),
+        Event::End(Block::Http),
         Event::Load(Phase::Directive, file("first", "a.conf:3")),
         Event::Load(Phase::CycleEnd, file("second", "a.conf:4")),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
@@ -53,27 +54,74 @@ fn a_failing_log_open_wins_over_a_failing_zone() {
 }
 
 #[test]
-fn a_failing_certificate_wins_over_a_later_reading_error() {
-    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; } server { listen 127.0.0.1:8080 ipv6only=bad; } }").unwrap_err();
+fn block_end_loads_run_at_their_end_marker() {
+    let file = |name: &str, at: &str| Load::File(quic::Load { path: PathBuf::from(format!("/nonexistent/twinx-journal/{name}")), at: at.to_string(), key: Default::default() });
+    let journal = || vec![
+        Event::Load(Phase::BlockEnd(Block::Http), file("block", "a.conf:2")),
+        Event::Load(Phase::Directive, file("directive", "a.conf:3")),
+        Event::End(Block::Http),
+    ];
+    let e = replay(journal(), Ok(())).unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/directive"), "{e}");
+    let unended = vec![Event::Load(Phase::BlockEnd(Block::Http), file("block", "a.conf:2"))];
+    assert_eq!(replay(unended, Err("reading".to_string())), Err("reading".to_string()));
+    let ended = vec![Event::Load(Phase::BlockEnd(Block::Http), file("block", "a.conf:2")), Event::End(Block::Http)];
+    let e = replay(ended, Err("reading".to_string())).unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/block"), "{e}");
+}
+
+const BOGUS: &str = "invalid value \"bogus\" in \"log_not_found\" directive, it must be \"on\" or \"off\" in t.conf:1";
+
+#[test]
+fn a_reading_error_later_in_http_wins_over_a_failing_certificate() {
+    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; } server { listen 127.0.0.1:8080; log_not_found bogus; } }").unwrap_err();
+    assert_eq!(e, BOGUS);
+}
+
+#[test]
+fn a_failing_certificate_wins_over_a_reading_error_in_a_later_block() {
+    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; } } stream { server { listen 127.0.0.1:8082 ipv6only=bad; proxy_pass 127.0.0.1:8081; } }").unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/a.crt"), "{e}");
 }
 
 #[test]
-fn a_failing_proxy_trusted_certificate_wins_over_a_later_reading_error() {
-    let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; proxy_ssl_trusted_certificate /nonexistent/twinx-journal/ca.crt; } } server { listen 127.0.0.1:8082 ipv6only=bad; } }").unwrap_err();
+fn a_failing_certificate_wins_over_a_failing_dhparam_in_the_same_server() {
+    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_dhparam /nonexistent/twinx-journal/dh.pem; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; } }").unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/a.crt"), "{e}");
+}
+
+#[test]
+fn every_server_certificate_loads_before_proxy_certificates() {
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; proxy_ssl_trusted_certificate /nonexistent/twinx-journal/ca.crt; } } server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; } }").unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/a.crt"), "{e}");
+}
+
+#[test]
+fn a_reading_error_later_in_http_wins_over_a_failing_proxy_trusted_certificate() {
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; proxy_ssl_trusted_certificate /nonexistent/twinx-journal/ca.crt; } } server { listen 127.0.0.1:8082; log_not_found bogus; } }").unwrap_err();
+    assert_eq!(e, BOGUS);
+    let e = build_text("http { server { listen 127.0.0.1:8080; location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_verify on; proxy_ssl_trusted_certificate /nonexistent/twinx-journal/ca.crt; } } }").unwrap_err();
     assert_eq!(e, "cannot load certificate \"/nonexistent/twinx-journal/ca.crt\": BIO_new_file() failed");
 }
 
 #[test]
-fn a_failing_mail_certificate_wins_over_a_later_reading_error() {
+fn a_reading_error_later_in_mail_wins_over_a_failing_mail_certificate() {
     let e = build_text("mail { auth_http 127.0.0.1:9000; server { listen 127.0.0.1:8993 ssl; protocol imap; ssl_certificate /nonexistent/twinx-journal/m.crt; ssl_certificate_key /nonexistent/twinx-journal/m.key; } server { listen 127.0.0.1:8143 ipv6only=bad; protocol imap; } }").unwrap_err();
+    assert!(!e.contains("/nonexistent/twinx-journal/m.crt") && e.contains("ipv6only"), "{e}");
+    let e = build_text("mail { auth_http 127.0.0.1:9000; server { listen 127.0.0.1:8993 ssl; protocol imap; ssl_certificate /nonexistent/twinx-journal/m.crt; ssl_certificate_key /nonexistent/twinx-journal/m.key; } } http { server { listen 127.0.0.1:8080; log_not_found bogus; } }").unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/m.crt"), "{e}");
 }
 
 #[test]
-fn a_failing_stream_certificate_wins_over_a_later_reading_error() {
+fn a_reading_error_later_in_stream_wins_over_a_failing_stream_certificate() {
     let e = build_text("stream { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; proxy_pass 127.0.0.1:8081; } server { listen 127.0.0.1:8082 ipv6only=bad; proxy_pass 127.0.0.1:8081; } }").unwrap_err();
-    assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
+    assert!(!e.contains("/nonexistent/twinx-journal/s.crt") && e.contains("ipv6only"), "{e}");
+}
+
+#[test]
+fn stream_proxy_certificates_load_before_stream_server_certificates() {
+    let e = build_text("stream { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; proxy_pass 127.0.0.1:8081; } server { listen 127.0.0.1:8082; proxy_pass 127.0.0.1:8081; proxy_ssl on; proxy_ssl_verify on; proxy_ssl_trusted_certificate /nonexistent/twinx-journal/sca.crt; } }").unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/sca.crt"), "{e}");
 }
 
 #[test]
