@@ -202,7 +202,7 @@ jobs:
               print(f"npm install ./{wasm}")
               print("```")
               print()
-              print("Loading changed from v0.10.0, which worked only in node: the package is now an ES module, and it must be "
+              print("Loading changed after v0.10.0, whose package worked only in node: the package is now an ES module, and it must be "
                     "initialised once before any call. In a browser with Vite:")
               print()
               print("```js")
