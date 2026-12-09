@@ -211,6 +211,14 @@ fn file_variables_are_flagged_per_config() {
 }
 
 #[test]
+fn ssi_on_flags_file_variables() {
+    let on = build_text("http { server { listen 127.0.0.1:8080; location / { ssi on; } } }").unwrap();
+    let off = build_text("http { ssi off; server { listen 127.0.0.1:8080; location / { ssi off; } } }").unwrap();
+    assert!(on.servers[0].tables.names.files_used());
+    assert!(!off.servers[0].tables.names.files_used());
+}
+
+#[test]
 fn resolver_is_built_from_its_plain_value() {
     let args = ["127.0.0.1", "valid=30s", "ipv6=off"].map(String::from);
     let c = build_text("http { resolver 127.0.0.1 valid=30s ipv6=off; server { listen 127.0.0.1:8080; } }").unwrap();
