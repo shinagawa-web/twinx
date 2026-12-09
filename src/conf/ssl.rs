@@ -110,8 +110,8 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_ecdh_curve: Option<String>,
     pub ssl_session_ticket_key: Vec<PathBuf>,
     pub ssl_conf_command: Vec<(String, String)>,
-    pub ssl_sessions: crate::tls::Sessions,
-    pub ssl_certificate_cache: Option<Arc<crate::tls::CertCache>>,
+    pub ssl_sessions: K::SslSessions,
+    pub ssl_certificate_cache: K::CertCache,
     pub ssl_password_file: Option<PathBuf>,
     pub ssl_verify_client: u8,
     pub ssl_trusted_certificate: Option<PathBuf>,
@@ -127,9 +127,9 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_stapling_file: Option<PathBuf>,
     pub ssl_stapling_responder: Option<String>,
     pub ssl_stapling_verify: bool,
-    pub proxy_ssl: SslTo,
-    pub grpc_ssl: SslTo,
-    pub uwsgi_ssl: SslTo,
+    pub proxy_ssl: K::SslTo,
+    pub grpc_ssl: K::SslTo,
+    pub uwsgi_ssl: K::SslTo,
 } } }
 
 pub(super) fn verify_client(value: &str) -> Result<u8, String> {
