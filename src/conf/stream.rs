@@ -534,7 +534,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         }
         if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
         if e.name != "server" {
-            check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream))?;
+            check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream), notes)?;
             stream_unimplemented(notes, &e.at, not_implemented(&e.name))?;
             continue
         }
@@ -730,7 +730,10 @@ impl Builder<'_> {
         let mut ticket_keys: Option<Vec<PathBuf>> = None;
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
-                check_unread(std::slice::from_ref(d), Some(context))?;
+                let mut notes = self.notes();
+                let unread = check_unread(std::slice::from_ref(d), Some(context), &mut notes);
+                self.keep(notes);
+                unread?;
                 if !self.analysis { return Err(format!("{} in {}", not_implemented(&d.name), d.at)) }
                 continue;
             }

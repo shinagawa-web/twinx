@@ -835,6 +835,8 @@ struct Builder<'a> {
     prefix: &'a Path,
     host: &'a dyn Host,
     analysis: bool,
+    notes: std::cell::RefCell<crate::config::Notes>,
+    mark: usize,
     formats: HashMap<String, Arc<Format>>,
     logs: HashMap<PathBuf, Arc<crate::log::Log>>,
     buffers: HashMap<usize, crate::log::Slot>,
@@ -944,7 +946,8 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
 }
 
 fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let read = read(main, prefix, host, unprovided)?;
+    let mut read = read(main, prefix, host, unprovided)?;
+    crate::config::restore(std::mem::take(&mut read.notes));
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     build_read(read)
 }
@@ -957,6 +960,7 @@ struct Read {
     geoip: Option<Arc<crate::geoip::Conf>>,
     obsolete: Vec<String>,
     error: Result<(), String>,
+    notes: crate::config::Notes,
     #[allow(dead_code)]
     plain: Vec<plain::PlainServer>,
 }
@@ -966,19 +970,31 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
     let mut skips = Skips::new();
     let mut user = Vec::new();
     let analysis = crate::config::analyzing();
-    let main = if analysis { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user)?; &skipped } else { main };
+    let mark = crate::config::mark();
+    let mut notes = if analysis { crate::config::Notes::taking() } else { crate::config::Notes::default() };
+    let main = if analysis {
+        match skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user, &mut notes) {
+            Ok(s) => { skipped = s; &skipped[..] }
+            Err(e) => { crate::config::restore(notes); return Err(e.into()) }
+        }
+    } else { main };
+    let thread_pools = match thread_pools(main) {
+        Ok(t) => t,
+        Err(e) => { crate::config::restore(notes); return Err(e.into()) }
+    };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names::default(), COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, analysis, notes: std::cell::RefCell::new(notes), mark, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main) })
+    b.drain();
+    Ok(Read { notes: b.notes.take(), config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main) })
 }
 
 fn build_read(read: Read) -> Result<Config, Refused> {
-    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain: _ } = read;
+    let Read { mut config, journal, names, set, geoip, mut obsolete, error, notes: _, plain: _ } = read;
     let (filled, built) = journal::replay_names(journal, error, &names);
     built.install(&mut config);
     match filled {
@@ -1127,7 +1143,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
 
 const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
 
-fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Skips, user: &mut Vec<String>) -> Result<Vec<Directive>, String> {
+fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Skips, user: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<Vec<Directive>, String> {
     let mut out = Vec::with_capacity(block.len());
     let mut kept = Vec::new();
     let level = ctx.and_then(|c| Some(match c {
@@ -1153,13 +1169,13 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
                     kept.push(Skipped { name: name.clone(), args: d.args.clone(), file: file.into(), line, level });
                 }
             }
-            crate::config::note(&d.at, unimplemented(name));
+            notes.note(&d.at, unimplemented(name));
             if let Some(var) = defined_variable(d) {
                 crate::vars::add_user(user, var);
-                crate::config::note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
+                notes.note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
             }
             if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
-                check_unread(inner, Some(inner_ctx))?;
+                check_unread(inner, Some(inner_ctx), notes)?;
                 if inner_ctx == Context::Stream {
                     check_stream_variables(inner)?;
                 }
@@ -1167,7 +1183,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
             continue;
         }
         let inner_ctx = ctx.and_then(|c| inner_context(c, &d.name));
-        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx, skips, user)).transpose()?;
+        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx, skips, user, notes)).transpose()?;
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
     if !kept.is_empty() { skips.insert(out.as_ptr() as usize, kept); }
@@ -1236,7 +1252,7 @@ const NOT_BUILT: &[&str] = &[
     "kqueue_changes", "kqueue_events", "perl", "perl_modules", "perl_require", "perl_set", "post_acceptex",
 ];
 
-fn check_unread(block: &[Directive], ctx: Option<Context>) -> Result<(), String> {
+fn check_unread(block: &[Directive], ctx: Option<Context>, notes: &mut crate::config::Notes) -> Result<(), String> {
     for d in block {
         let name = &d.name;
         if ctx.is_some_and(|c| !nginx_allows(name, c)) {
@@ -1245,9 +1261,9 @@ fn check_unread(block: &[Directive], ctx: Option<Context>) -> Result<(), String>
         if !nginx_takes(name, d.args.len()) {
             return Err(format!("invalid number of arguments in \"{name}\" directive in {}", d.at));
         }
-        crate::config::note(&d.at, unimplemented(name));
+        notes.note(&d.at, unimplemented(name));
         if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
-            check_unread(inner, Some(inner_ctx))?;
+            check_unread(inner, Some(inner_ctx), notes)?;
         }
     }
     Ok(())
@@ -1405,7 +1421,13 @@ impl Builder<'_> {
     }
 
     fn note(&self, at: &str, what: String) {
-        crate::config::note(at, what)
+        self.drain();
+        self.notes.borrow_mut().note(at, what)
+    }
+
+    fn drain(&self) {
+        let mut notes = self.notes.borrow_mut();
+        for n in crate::config::pending(self.mark) { notes.note(&n.at, n.what) }
     }
 
     fn notes(&self) -> crate::config::Notes {
