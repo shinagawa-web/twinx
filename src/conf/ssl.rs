@@ -476,14 +476,31 @@ pub(super) struct ServerLoad {
     pub(super) options: crate::tls::Options,
 }
 
-thread_local! {
-    static BUILT: std::cell::RefCell<Vec<Option<crate::tls::ServerTls>>> = const { std::cell::RefCell::new(Vec::new()) };
-    static MAIL: std::cell::RefCell<Vec<(usize, Arc<crate::tls::ServerTls>)>> = const { std::cell::RefCell::new(Vec::new()) };
-    static STREAM: std::cell::RefCell<Vec<(usize, Arc<crate::tls::ServerTls>)>> = const { std::cell::RefCell::new(Vec::new()) };
+#[derive(Default)]
+pub(super) struct Built {
+    servers: Vec<Option<crate::tls::ServerTls>>,
+    mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
+    stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
+}
+
+impl Built {
+    pub(super) fn install(self, config: &mut Config) {
+        for (server, tls) in config.servers.iter_mut().zip(self.servers) { server.tls = tls; }
+        for (index, tls) in self.mail {
+            if let Some(server) = config.mail.get_mut(index).and_then(Arc::get_mut) { server.tls = Some(tls) }
+        }
+        for (index, tls) in self.stream {
+            if let Some(server) = config.stream.get_mut(index).and_then(Arc::get_mut) { server.tls = Some(tls) }
+        }
+    }
 }
 
 impl Load {
     pub(super) fn run(self, names: &crate::vars::Names) -> Result<(), String> {
+        self.run_into(names, &mut Built::default())
+    }
+
+    pub(super) fn run_into(self, names: &crate::vars::Names, built_tls: &mut Built) -> Result<(), String> {
         match self {
             Load::Dhparam(file) => crate::tls::dhparam(&file),
             Load::Ciphers { list, protocols, at } => match crate::tls::server_ciphers(&list, protocols) {
@@ -512,7 +529,7 @@ impl Load {
                 let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));
                 let built = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
                 if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
-                BUILT.with_borrow_mut(|b| b.push(built));
+                built_tls.servers.push(built);
                 Ok(())
             }
             Load::Client { load, slot, after } => {
@@ -536,7 +553,7 @@ impl Load {
                 let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
                 let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
                 let tls = crate::tls::server((&files, passwords.as_deref()), None, &trust, options)?.with_alpn(alpn);
-                MAIL.with_borrow_mut(|m| m.push((index, Arc::new(tls))));
+                built_tls.mail.push((index, Arc::new(tls)));
                 Ok(())
             }
             Load::Stream(l) => {
@@ -546,7 +563,7 @@ impl Load {
                 let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
                 let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path(), names));
                 let tls = crate::tls::server((&files, passwords.as_deref()), named, &trust, options)?.with_alpns(alpn);
-                STREAM.with_borrow_mut(|m| m.push((index, Arc::new(tls))));
+                built_tls.stream.push((index, Arc::new(tls)));
                 Ok(())
             }
             Load::StreamClient(load, slot) => {
@@ -555,26 +572,4 @@ impl Load {
             }
         }
     }
-}
-
-pub(super) fn clear_built() {
-    BUILT.with_borrow_mut(Vec::clear);
-    MAIL.with_borrow_mut(Vec::clear);
-    STREAM.with_borrow_mut(Vec::clear);
-}
-
-pub(super) fn install_stream(servers: &mut [Arc<crate::stream_proxy::Server>]) {
-    for (index, tls) in STREAM.take() {
-        if let Some(server) = servers.get_mut(index).and_then(Arc::get_mut) { server.tls = Some(tls) }
-    }
-}
-
-pub(super) fn install_mail(servers: &mut [Arc<crate::mail::Server>]) {
-    for (index, tls) in MAIL.take() {
-        if let Some(server) = servers.get_mut(index).and_then(Arc::get_mut) { server.tls = Some(tls) }
-    }
-}
-
-pub(super) fn install(servers: &mut [Server]) {
-    for (server, tls) in servers.iter_mut().zip(BUILT.take()) { server.tls = tls; }
 }
