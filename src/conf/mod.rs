@@ -803,6 +803,8 @@ pub struct ConfigOf<K: kind::Kind> {
     pub stream: Vec<Arc<crate::stream_proxy::Server>>,
     pub upstreams: Vec<Arc<Upstream>>,
     pub caches: Vec<Arc<crate::cache::Zone>>,
+    pub user_variables: Vec<String>,
+    pub capture_variables: Vec<String>,
 }
 
 impl Config {
@@ -947,12 +949,14 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: 
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names::default(), COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), ..Default::default() }, set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
+    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     ssl::clear_built();
     let read = fill(main, prefix, &mut b, &mut config);
     crate::geo::install(std::mem::take(&mut b.names.geos));
     crate::map::install(std::mem::take(&mut b.names.maps));
     crate::split::install(std::mem::take(&mut b.names.splits));
+    config.user_variables = b.names.user.clone();
+    config.capture_variables = b.names.captures.clone();
     crate::vars::install_captures(std::mem::take(&mut b.names.captures));
     crate::vars::install_user(std::mem::take(&mut b.names.user));
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }

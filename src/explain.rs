@@ -218,6 +218,7 @@ fn listen(config: &Config, host: &str, port: u16) -> Result<SocketAddr, String> 
 pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     let (authority, host, port, target) = url(&ask.url)?;
     let listen = listen(config, host, port)?;
+    let names = crate::vars::Names { user: config.user_variables.clone(), captures: config.capture_variables.clone(), ..Default::default() };
     let given_host = ask.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host"));
     let mut head = format!("{} {target} HTTP/1.1\r\n", ask.method);
     if !given_host { head += &format!("Host: {authority}\r\n") }
@@ -307,7 +308,7 @@ pub fn explain(config: &Config, ask: &Ask) -> Result<Vec<String>, String> {
     lines.extend(access);
     if !denied {
         lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| proxy_lines(l, level, r, moved, tried)));
-        lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(level, r)));
+        lines.extend(level.map_or_else(Vec::new, |level| fastcgi_lines(&names, level, r)));
         lines.extend(location.zip(level).map_or_else(Vec::new, |(l, level)| file_lines(l, level, r)));
     }
     lines.extend(header_lines(level.unwrap_or(&server.level), r));
@@ -400,7 +401,7 @@ fn proxy_header_lines(level: &Level, r: &crate::vars::Request, host: Option<Stri
     lines
 }
 
-fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
+fn fastcgi_lines(names: &crate::vars::Names, level: &Level, r: &crate::vars::Request) -> Vec<String> {
     let Some(pass) = level.skipped_here("fastcgi_pass").next() else { return Vec::new() };
     let mut lines = vec![format!("fastcgi {}:{} {}", pass.file, pass.line, pass.args.join(" "))];
     let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| regex::Regex::new(s.args.first()?).ok());
@@ -422,8 +423,7 @@ fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
             "document_root" => return Some(document_root.clone()),
             _ => {}
         }
-        let declared = crate::vars::Names { user: vec![name.to_string()], ..Default::default() };
-        let Ok(t) = crate::vars::Template::parse(&format!("${{{name}}}")).or_else(|_| crate::vars::Template::parse_in(&declared, &format!("${{{name}}}"))) else { return None };
+        let Ok(t) = crate::vars::Template::parse_in(names, &format!("${{{name}}}")) else { return None };
         let [Part::Var(v)] = &t.0[..] else { return None };
         let request = matches!(v, Var::Uri | Var::RequestMethod | Var::Args | Var::IsArgs | Var::RequestUri | Var::Host | Var::Arg(_)
             | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_)
@@ -764,6 +764,16 @@ mod tests {
     fn says_a_variable_set_gives_a_value_to() {
         let conf = "location / {\nset $x \"v-$arg_a\";\nfastcgi_param X $x;\nfastcgi_pass 127.0.0.1:9000;\n}";
         assert_eq!(fastcgi_of(conf, "http://a:8080/?a=1", &[]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:6 X: v-1"]);
+    }
+
+    #[test]
+    fn refuses_a_variable_nothing_declares_as_nginx_does() {
+        let refused = |conf: &str| {
+            let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
+            crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir())).0.unwrap_err()
+        };
+        assert_eq!(refused("location / {\nfastcgi_param X $nope;\nfastcgi_pass 127.0.0.1:9000;\n}"), "unknown \"nope\" variable in t:5");
+        assert!(refused("location / {\nadd_header X $nope;\n}").starts_with("unknown \"nope\" variable"));
     }
 
     #[test]
