@@ -248,14 +248,17 @@ impl Builder<'_> {
         match d.name.as_str() {
             "grpc_pass" => {
                 let proxy = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Grpc, target: d.args[0].clone() }))).map_err(at)?;
+                level.pass_facts = proxy.as_deref().map(PassFacts::of);
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (proxy, true, true, false, false);
             }
             "uwsgi_pass" => {
                 let proxy = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Uwsgi, target: d.args[0].clone() }))).map_err(at)?;
+                level.pass_facts = proxy.as_deref().map(PassFacts::of);
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (proxy, true, false, true, false);
             }
             "scgi_pass" => {
                 let proxy = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Scgi, target: d.args[0].clone() }))).map_err(at)?;
+                level.pass_facts = proxy.as_deref().map(PassFacts::of);
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (proxy, true, false, false, true);
             }
             "scgi_param" => {

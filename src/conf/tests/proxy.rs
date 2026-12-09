@@ -197,7 +197,7 @@ fn passes_are_built_from_their_plain_values() {
         let old = b.pass(module, target).map(|p| Some(Arc::new(p)));
         let built = b.runtime_pass(&plain(module, target));
         assert_eq!(format!("{built:?}"), format!("{old:?}"));
-        assert_eq!(built.unwrap().map(|p| b.default_redirect(&p)).map(|r| format!("{r:?}")), old.unwrap().map(|p| b.default_redirect(&p)).map(|r| format!("{r:?}")));
+        assert_eq!(built.unwrap().map(|p| b.default_redirect(&PassFacts::of(&p))).map(|r| format!("{r:?}")), old.unwrap().map(|p| b.default_redirect(&PassFacts::of(&p))).map(|r| format!("{r:?}")));
     }
     assert_eq!(format!("{:?}", b.runtime_pass(&None)), "Ok(None)");
     let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix in \"ftp://x\""), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
@@ -214,4 +214,37 @@ fn passes_are_built_from_their_plain_values() {
     assert!(locations.iter().any(|l| l.level.grpc && l.level.proxy.is_some()));
     assert!(locations.iter().any(|l| l.level.fastcgi.is_some()));
     assert!(locations.iter().any(|l| l.level.memcached.is_some()));
+}
+
+#[test]
+fn plain_inner_pass_ids_line_up_with_if_and_limit_except_levels() {
+    let text = "events { } http { server { listen 127.0.0.1:8080; location /a { proxy_pass http://127.0.0.1:9001; if ($arg_x) { proxy_pass http://127.0.0.1:9002; } if ($arg_y) { return 204; } limit_except GET { proxy_pass http://127.0.0.1:9003; } } location /b { if ($arg_z) { grpc_pass 127.0.0.1:9004; } } location /c { proxy_pass http://127.0.0.1:9005; } } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let mut c = build_text(text).unwrap();
+    let plain = plain::plain_servers(&main);
+    let mut targets = HashMap::new();
+    let mut stack: Vec<&Directive> = main.iter().collect();
+    while let Some(d) = stack.pop() {
+        if d.name.ends_with("_pass") { targets.insert(std::ptr::from_ref(d) as usize, d.args[0].rsplit('/').next().unwrap().to_string()); }
+        stack.extend(d.block.iter().flatten());
+    }
+    assert_eq!(plain[0].inner.len(), c.servers[0].locations.len());
+    let a = &plain[0].inner[0];
+    assert_eq!((a.ifs.len(), a.ifs[0].is_some(), a.ifs[1].is_none(), a.limit_except.is_some_and(|l| l.is_some())), (2, true, true, true));
+    assert_eq!(plain[0].inner[1].ifs.len(), 1);
+    assert_eq!(plain[0].inner[2], plain::Inner::default());
+    let mut seen = Vec::new();
+    for (l, i) in c.servers[0].locations.iter_mut().zip(&plain[0].inner) {
+        let location = format!("{:?}", l.level.proxy);
+        let pairs = plain::inner_levels(&mut l.level, i);
+        assert_eq!(pairs.len(), i.ifs.len() + usize::from(i.limit_except.is_some()));
+        for (id, level) in pairs {
+            let runtime = format!("{:?}", level.proxy);
+            match id {
+                Some(id) => { assert!(runtime.contains(&targets[&id]), "{runtime}"); seen.push(targets[&id].clone()); }
+                None => assert_eq!(runtime, location),
+            }
+        }
+    }
+    assert_eq!(seen, ["127.0.0.1:9002", "127.0.0.1:9003", "127.0.0.1:9004"]);
 }

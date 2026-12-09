@@ -431,6 +431,20 @@ pub struct Proxy {
 
 pub type Implicit = Arc<Mutex<HashMap<String, Arc<Upstream>>>>;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PassFacts {
+    pub ssl: bool,
+    pub host: String,
+    pub uri: Option<String>,
+    pub variable: bool,
+}
+
+impl PassFacts {
+    fn of(p: &Proxy) -> PassFacts {
+        PassFacts { ssl: p.ssl, host: p.host.clone(), uri: p.uri.clone(), variable: p.url.is_some() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached }
 
@@ -1365,11 +1379,11 @@ impl Builder<'_> {
         })
     }
 
-    fn default_redirect(&self, p: &Proxy) -> Option<CookieRewrite> {
+    fn default_redirect(&self, p: &PassFacts) -> Option<CookieRewrite> {
         let text = |s: String| Template::new(vec![Part::Text(s)]);
         let url = format!("{}://{}{}", if p.ssl { "https" } else { "http" }, p.host, p.uri.as_deref().unwrap_or("/"));
         let replacement = if p.uri.is_some() { self.location.clone() } else { "/".to_string() };
-        p.url.is_none().then(|| CookieRewrite { pattern: CookiePattern::Text(text(url)), replacement: text(replacement) })
+        (!p.variable).then(|| CookieRewrite { pattern: CookiePattern::Text(text(url)), replacement: text(replacement) })
     }
 
     fn pass(&self, module: PassModule, a: &str) -> Result<Proxy, String> {
