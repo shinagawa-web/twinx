@@ -431,7 +431,6 @@ pub type Implicit = Arc<Mutex<HashMap<String, Arc<Upstream>>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pass {
     pub module: PassModule,
@@ -1463,13 +1462,16 @@ impl Builder<'_> {
         Ok(proxy)
     }
 
-    #[allow(dead_code)]
     fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
         plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
     }
 
     fn runtime_log_cache(&self, plain: &<kind::Plain as kind::Kind>::LogCache) -> Result<<kind::Runtime as kind::Kind>::LogCache, String> {
         plain.as_deref().map(log_cache).transpose().map(Option::flatten)
+    }
+
+    fn runtime_resolver(&self, plain: &<kind::Plain as kind::Kind>::Resolver, at: &str) -> Result<<kind::Runtime as kind::Kind>::Resolver, String> {
+        plain.as_deref().map(|a| Resolver::parse(a, at).map(Arc::new)).transpose()
     }
 
     fn runtime_file_cache(&self, plain: &<kind::Plain as kind::Kind>::FileCache) -> Result<<kind::Runtime as kind::Kind>::FileCache, String> {
