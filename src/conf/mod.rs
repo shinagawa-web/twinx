@@ -36,7 +36,7 @@ use ssl::{cert_cache, certified, conf_command_file, conf_commands, ocsp_cache, p
 #[cfg(test)]
 use ssl::ssl_to;
 mod upstream;
-use upstream::{http_peer, upstream_keepalive};
+use upstream::http_upstream;
 #[cfg(test)]
 use upstream::peer;
 mod main;
