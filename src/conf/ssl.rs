@@ -271,11 +271,16 @@ pub(super) fn server_conf_commands(directive: &str, commands: &[(String, String)
 }
 
 pub(super) fn ocsp_cache(value: &str) -> Result<Option<String>, String> {
+    let zone = ocsp_zone(value)?;
+    if let Some((name, size)) = &zone { crate::ocsp::zone(name, *size)? }
+    Ok(zone.map(|z| z.0))
+}
+
+fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
     if value == "off" { return Ok(None) }
     let zone = value.strip_prefix("shared:").and_then(|z| z.rsplit_once(':')).filter(|(name, n)| !name.is_empty() && size(n).is_ok());
     let (name, n) = zone.ok_or_else(|| format!("invalid value \"{value}\""))?;
-    crate::ocsp::zone(name, size(n)?)?;
-    Ok(Some(name.to_string()))
+    Ok(Some((name.to_string(), size(n)?)))
 }
 
 pub(super) fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
@@ -331,7 +336,14 @@ impl Builder<'_> {
             "ssl_stapling" => level.ssl_stapling = flag(d).map_err(at)?,
             "ssl_stapling_verify" => level.ssl_stapling_verify = flag(d).map_err(at)?,
             "ssl_stapling_file" => level.ssl_stapling_file = Some(self.path(&d.args[0])),
-            "ssl_ocsp_cache" => level.ssl_ocsp_cache = ocsp_cache(&d.args[0]).map_err(at)?,
+            "ssl_ocsp_cache" => {
+                let zone = ocsp_zone(&d.args[0]).map_err(at)?;
+                if let Some((name, size)) = zone.clone() {
+                    let load = Load::OcspZone { name, size, at: d.at.clone() };
+                    if crate::config::analyzing() { load.run()? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
+                }
+                level.ssl_ocsp_cache = zone.map(|z| z.0);
+            }
             "ssl_trusted_certificate" => level.ssl_trusted_certificate = Some(self.path(&d.args[0])),
             "ssl_dhparam" => level.ssl_dhparam = Some(self.path(&d.args[0])),
             "ssl_buffer_size" => level.ssl_buffer_size = Some((size(&d.args[0]).map_err(|_| invalid())?, d.at.clone())),
@@ -373,6 +385,49 @@ pub(super) enum Load {
     Dhparam(PathBuf),
     Ciphers { list: String, protocols: [bool; 2], at: String },
     Server(Box<ServerLoad>),
+    Client { load: Box<ClientLoad>, slot: Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>, after: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>> },
+    OcspZone { name: String, size: u64, at: String },
+}
+
+pub(super) struct ClientLoad {
+    pub(super) ssl: SslTo,
+    pub(super) fixed: Option<(PathBuf, PathBuf)>,
+    pub(super) used: bool,
+    pub(super) module: String,
+    pub(super) analyzing: bool,
+}
+
+impl SslTo {
+    pub fn client(&self) -> Option<&Arc<rustls::ClientConfig>> {
+        self.tls.as_ref()?.get()
+    }
+}
+
+fn client(load: ClientLoad) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
+    let ClientLoad { ssl: s, fixed, used, module, analyzing } = load;
+    let mut protocols = s.protocols;
+    let done = match conf_commands(&format!("{module}_ssl_conf_command"), &s.conf_commands, &mut protocols) {
+        Err(e) if used => return Err(e),
+        done => done.unwrap_or_else(|_| { protocols = s.protocols; Commanded::default() }),
+    };
+    let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
+        (None, None) => fixed,
+        (c, k) => fixed.map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
+    };
+    let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), s.password_file.as_deref()));
+    if s.verify && s.trusted_certificate.is_none() && used { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
+    let verify = (s.verify && !analyzing).then(|| crate::tls::verify(s.trusted_certificate.as_deref(), s.crl.as_deref(), s.verify_depth)).transpose()?;
+    let suites = match done.ciphers.as_deref().or(s.ciphers.as_deref()).map(crate::tls::ciphers) {
+        Some(Err(e)) if used => return Err(e.replace("\"ssl_ciphers\"", &format!("\"{module}_ssl_ciphers\""))),
+        suites => suites.and_then(Result::ok),
+    };
+    let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
+    let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false), ktls: done.ktls == Some(true) };
+    match crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify) {
+        Ok(tls) => Ok(Some(tls)),
+        Err(e) if used => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 pub(super) struct ServerLoad {
@@ -404,6 +459,15 @@ impl Load {
                 BUILT.with_borrow_mut(|b| b.push(built));
                 Ok(())
             }
+            Load::Client { load, slot, after } => {
+                let built = match after.as_ref().and_then(|a| a.get()) {
+                    Some(config) => Some(config.clone()),
+                    None => client(*load)?,
+                };
+                if let Some(config) = built { let _ = slot.set(config); }
+                Ok(())
+            }
+            Load::OcspZone { name, size, at } => crate::ocsp::zone(&name, size).map_err(|e| format!("{e} in {at}")),
         }
     }
 }
