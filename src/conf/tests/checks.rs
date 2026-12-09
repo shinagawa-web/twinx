@@ -200,3 +200,59 @@ fn the_engine_table_of_twinx_directives_is_the_spec_table() {
     let engine: Vec<_> = twinx_engine::twinx_directives::TWINX_DIRECTIVES.iter().map(|&(name, ctx, min, max, block)| (name, ctx.to_vec(), min, max, block)).collect();
     assert_eq!(specs, engine);
 }
+
+fn string_literals(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = source.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' { continue }
+        let mut s = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => s.push('\n'),
+                    Some('t') => s.push('\t'),
+                    Some('\n') => while chars.clone().next().is_some_and(char::is_whitespace) { chars.next(); },
+                    Some(e) => s.push(e),
+                    None => {}
+                },
+                c => s.push(c),
+            }
+        }
+        out.push(s);
+    }
+    out
+}
+
+fn directive_level(error: &str) -> bool {
+    ["directive is not allowed here", "invalid number of arguments in \"", "unknown directive \"", "has no opening \"{\"", "is not terminated by \";\"", "directive is not implemented by twinx", "directive is not supported by twinx"].iter().any(|m| error.contains(m))
+}
+
+#[test]
+fn the_engine_check_gives_the_directive_level_error_and_unread_directive_notes_of_twinx_check_for_the_analysis_configs() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id())).join("engine-check");
+    let mut compared = 0;
+    for text in string_literals(include_str!("analysis.rs")) {
+        if !text.contains(';') || text.contains("{{") || text.contains("}}") { continue }
+        let text = if text.contains("events") { text } else { format!("events {{ }} {text}") };
+        let file = Path::new("t.conf");
+        let mut read = crate::config::Notes::taking();
+        let Ok(parsed) = crate::config::read_noting(&text, file, Path::new(""), &crate::disk::Disk, &mut read) else { continue };
+        let engine = twinx_engine::check::check(&parsed.directives);
+        let (built, notes) = analyze(&parsed.directives, &dir, &crate::host::Os, read.into_vec());
+        let error = built.err().map(|r| r.error);
+        let notes: Vec<(String, String)> = notes.into_iter().map(|n| (n.at, n.what)).collect();
+        let mut rest = notes.iter();
+        for n in &engine.notes {
+            assert!(rest.any(|m| m == n), "{text:?}: engine note {n:?} is not among {notes:?}");
+        }
+        match (&engine.error, &error) {
+            (Some(e), None) => panic!("{text:?}: engine refuses with {e:?}, twinx check does not"),
+            (Some(e), Some(c)) => assert!(c == e || !directive_level(c), "{text:?}: engine {e:?}, twinx check {c:?}"),
+            (None, _) => {}
+        }
+        compared += 1;
+    }
+    assert!(compared > 20, "{compared}");
+}
