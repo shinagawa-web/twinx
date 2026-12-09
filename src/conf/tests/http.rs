@@ -217,3 +217,19 @@ fn resolver_is_built_from_its_plain_value() {
     assert_eq!(format!("{:?}", c.servers[0].level.resolver), format!("{:?}", Some(crate::resolver::Resolver::parse(&args, "t.conf:1").unwrap())));
     assert!(build_text("http { resolver 127.0.0.1 ipv4=maybe; }").unwrap_err().contains("invalid parameter: ipv4=maybe in t.conf:1"));
 }
+
+#[test]
+fn quic_host_key_is_built_from_its_plain_value() {
+    let dir = std::env::temp_dir().join(format!("twinx-quic-plain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("host.key"), "k".repeat(32)).unwrap();
+    let built = |text: &str| build(&crate::config::parse(&format!("events {{ }} http {{ {text} }}"), Path::new("t.conf"), &crate::disk::Disk).unwrap(), &dir);
+    let c = built("quic_host_key host.key; server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8081; quic_host_key host.key; }").unwrap();
+    let key = |s: usize| c.servers[s].level.quic_host_key.clone().unwrap();
+    assert_eq!(key(0).get().map(|k| &k[..]), Some("k".repeat(32).as_bytes()));
+    assert_eq!(format!("{:?}", key(0)), format!("{:?}", key(1)));
+    assert!(!Arc::ptr_eq(&key(0), &key(1)));
+    assert!(built("server { listen 127.0.0.1:8080; }").unwrap().servers[0].level.quic_host_key.is_none());
+    assert_eq!(built("server { quic_host_key none.key; }").unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", dir.join("none.key").display()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
