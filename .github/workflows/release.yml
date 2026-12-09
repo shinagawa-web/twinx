@@ -153,7 +153,7 @@ jobs:
 
   publish:
     needs: [build, engine-wasm]
-    if: ${{ always() && needs.build.result == 'success' && (needs.engine-wasm.result == 'success' || needs.engine-wasm.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.engine-wasm.result == 'success' || needs.engine-wasm.result == 'skipped') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -215,7 +215,7 @@ jobs:
 
   image-check:
     needs: [build, engine-wasm]
-    if: ${{ always() && needs.build.result == 'success' && (needs.engine-wasm.result == 'success' || needs.engine-wasm.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.engine-wasm.result == 'success' || needs.engine-wasm.result == 'skipped') }}
     strategy:
       matrix:
         include:
