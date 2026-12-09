@@ -17,28 +17,43 @@ use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()->has(qw/http limit_req/)->plan(4);
 
-$t->write_file('later.conf', <<'END');
+$t->write_file_expand('later.conf', <<'END');
+
+%%TEST_GLOBALS%%
+
 error_log /nonexistent/twinx-load-order/e.log;
+
 events {
 }
+
 http {
+    %%TEST_GLOBALS_HTTP%%
+
     load_order_unknown;
 }
 END
 
-$t->write_file('zone.conf', <<'END');
+$t->write_file_expand('zone.conf', <<'END');
+
+%%TEST_GLOBALS%%
+
 events {
 }
+
 http {
+    %%TEST_GLOBALS_HTTP%%
+
     limit_req_zone $uri zone=huge:1000000000m rate=1r/s;
     access_log /nonexistent/twinx-load-order/a.log;
 }
 END
 
+$t->write_file('error.log', '');
+
 my $d = $t->testdir();
 
 my ($code, $out, $err) = nginx('-c', 'later.conf', '-t');
-like($err, qr/\[emerg\] unknown directive "load_order_unknown" in \Q$d\E\/later\.conf:5$/m,
+like($err, qr/\[emerg\] unknown directive "load_order_unknown" in \Q$d\E\/later\.conf:\d+$/m,
 	'a later reading error wins over a log file');
 unlike($err, qr/open\(\) "\/nonexistent/, 'the log file is not opened');
 
