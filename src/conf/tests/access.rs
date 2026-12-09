@@ -169,3 +169,28 @@ fn limit_req_and_limit_conn_are_built_from_their_plain_values() {
     assert!(build_text("http { limit_conn_zone $uri zone=plain_conn_c:1m; limit_conn plain_conn_c 1; limit_conn plain_conn_c 2; }").unwrap_err().contains("\"limit_conn\" directive is duplicate in t.conf:1"));
     assert!(build_text("http { limit_conn plain_conn_missing 1; }").unwrap_err().contains("zero size shared memory zone \"plain_conn_missing\" in t.conf:1"));
 }
+
+#[test]
+fn installed_limits_follow_http_server_locations_ifs_and_limit_except() {
+    let text = "http { limit_req_zone $uri zone=inst_req_a:1m rate=1r/s; limit_req_zone $uri zone=inst_req_b:1m rate=2r/s; limit_conn_zone $uri zone=inst_conn_a:1m; limit_conn_zone $uri zone=inst_conn_b:1m; \
+        limit_req zone=inst_req_a; limit_conn inst_conn_a 1; \
+        server { listen 127.0.0.1:8080; limit_conn inst_conn_b 2; limit_conn inst_conn_a 3; \
+            location /a { if ($arg_x) { } limit_except GET { } location /a/n { } location /a/m { limit_req zone=inst_req_b burst=3; limit_req zone=inst_req_a; } } \
+            location /b { limit_req zone=inst_req_b; } } server { listen 127.0.0.1:8081; } }";
+    let c = build_text(text).unwrap();
+    let s = &c.servers[0];
+    let l = &s.locations;
+    let dbg = |v: &dyn std::fmt::Debug| format!("{v:?}");
+    let (a, n, m, b) = (&l[0].level, &l[1].level, &l[2].level, &l[3].level);
+    assert_eq!((s.level.limit_req.len(), s.level.limit_conn.len()), (1, 2));
+    assert_eq!((c.servers[1].level.limit_req.len(), c.servers[1].level.limit_conn.len()), (1, 1));
+    assert_eq!(dbg(&c.servers[1].level.limit_req), dbg(&s.level.limit_req));
+    for level in [a, n, b] { assert_eq!(dbg(&level.limit_conn), dbg(&s.level.limit_conn)) }
+    for level in [a, n] { assert_eq!(dbg(&level.limit_req), dbg(&s.level.limit_req)) }
+    assert_eq!((m.limit_req.len(), b.limit_req.len()), (2, 1));
+    let ifs: Vec<&Level> = a.script.iter().filter_map(|op| if let Op::If(_, _, l, _) = op { Some(&**l) } else { None }).collect();
+    assert_eq!(ifs.len(), 1);
+    let except = &a.limit_except.as_ref().unwrap().1;
+    for level in [ifs[0], &**except] { assert_eq!((dbg(&level.limit_req), dbg(&level.limit_conn)), (dbg(&a.limit_req), dbg(&a.limit_conn))) }
+    assert!(build_text("http { server { location / { if ($arg_x) { limit_req zone=x; } } } }").unwrap_err().contains("\"limit_req\" directive is not allowed here"));
+}
