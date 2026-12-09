@@ -537,12 +537,32 @@ thread_local! {
     static REFUSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+pub mod kind {
+    pub trait Kind {}
+
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Plain;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Runtime;
+
+    impl Kind for Plain {}
+    impl Kind for Runtime {}
+}
+
+pub type Level = LevelOf<kind::Runtime>;
+pub type Location = LocationOf<kind::Runtime>;
+pub type Server = ServerOf<kind::Runtime>;
+pub type Config = ConfigOf<kind::Runtime>;
+
 macro_rules! level {
     ([$next:ident $($rest:ident)*] $($fields:tt)*) => { $next! { [$($rest)*] $($fields)* } };
     ([] $( $(#[$attr:meta])* $vis:vis $name:ident : $ty:ty $(= $default:expr)? , )*) => {
         #[derive(Debug, Clone, Default)]
-        pub struct Level {
+        pub struct LevelOf<K: kind::Kind> {
             $( $(#[$attr])* $vis $name: $ty, )*
+            pub of: std::marker::PhantomData<K>,
         }
 
         impl Level {
@@ -605,10 +625,10 @@ pub enum Match {
 }
 
 #[derive(Debug)]
-pub struct Location {
+pub struct LocationOf<K: kind::Kind> {
     pub kind: Match,
     pub path: String,
-    pub level: Level,
+    pub level: LevelOf<K>,
     pub auto_redirect: bool,
     pub children: Vec<usize>,
     pub at: String,
@@ -624,12 +644,12 @@ pub enum ServerName {
 }
 
 #[derive(Debug)]
-pub struct Server {
+pub struct ServerOf<K: kind::Kind> {
     pub listen: Vec<SocketAddr>,
     pub names: Vec<ServerName>,
     pub name: Arc<str>,
-    pub level: Level,
-    pub locations: Vec<Location>,
+    pub level: LevelOf<K>,
+    pub locations: Vec<LocationOf<K>>,
     pub children: Vec<usize>,
     pub ssl: Vec<SocketAddr>,
     pub tls: Option<crate::tls::ServerTls>,
@@ -672,7 +692,7 @@ const LISTEN_VALUES: &[&str] = &["fastopen", "backlog", "rcvbuf", "sndbuf", "acc
 pub const LISTEN_BACKLOG: i32 = 511;
 
 #[derive(Debug)]
-pub struct Config {
+pub struct ConfigOf<K: kind::Kind> {
     pub daemon: bool,
     pub pid: PathBuf,
     pub lock_file: PathBuf,
@@ -700,7 +720,7 @@ pub struct Config {
     pub quic_bpf: bool,
     pub transparent: bool,
     pub temp_paths: Vec<PathBuf>,
-    pub servers: Vec<Server>,
+    pub servers: Vec<ServerOf<K>>,
     pub mail: Vec<Arc<crate::mail::Server>>,
     pub stream: Vec<Arc<crate::stream_proxy::Server>>,
     pub upstreams: Vec<Arc<Upstream>>,
