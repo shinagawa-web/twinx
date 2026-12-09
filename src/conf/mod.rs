@@ -888,6 +888,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     crate::geo::install(std::mem::take(&mut b.names.geos));
     crate::map::install(std::mem::take(&mut b.names.maps));
     crate::split::install(std::mem::take(&mut b.names.splits));
+    if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     let filled = b.replay(read);
     ssl::install(&mut config.servers);
     ssl::install_mail(&mut config.mail);
@@ -903,9 +904,12 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     }
 }
 
+fn inheritable(main: &[Directive]) -> Result<bool, String> {
+    main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))
+}
+
 fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Config) -> Result<(), String> {
-    let inheritable = main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))?;
-    crate::tls::new_configuration(inheritable);
+    inheritable(main)?;
     for d in main.iter().filter(|d| d.name == "error_log") {
         b.check(d, MAIN)?;
         let log = b.error_log(d)?;
@@ -1182,6 +1186,21 @@ fn nginx_allows(name: &str, ctx: Context) -> bool {
     named.peek().is_none() || named.any(|d| d.contexts.iter().any(|&c| c == ctx || c == Context::Any))
 }
 
+fn check_directive(d: &Directive, ctx: u16) -> Result<(), String> {
+    let at = &d.at;
+    let named = || directives().filter(|s| s.0 == d.name);
+    let spec = named().find(|s| s.1 & ctx != 0).or_else(|| named().next());
+    let (_, where_, min, max, block) = spec.ok_or_else(|| match nginx_has(&d.name) {
+        true if !nginx_takes(&d.name, d.args.len()) => format!("invalid number of arguments in \"{}\" directive in {at}", d.name),
+        true => format!("{} in {at}", not_implemented(&d.name)),
+        false => format!("unknown directive \"{}\" in {at}", d.name),
+    })?;
+    if where_ & ctx == 0 { return Err(format!("\"{}\" directive is not allowed here in {at}", d.name)); }
+    if d.block.is_some() != *block { return Err(format!("directive \"{}\" has no opening \"{{\" in {at}", d.name)); }
+    if d.args.len() < *min || d.args.len() > *max || !nginx_takes(&d.name, d.args.len()) { return Err(format!("invalid number of arguments in \"{}\" directive in {at}", d.name)); }
+    Ok(())
+}
+
 fn nginx_takes(name: &str, n: usize) -> bool {
     let mut named = nginx_named(name).peekable();
     named.peek().is_none() || named.any(|d| match d.args {
@@ -1267,18 +1286,7 @@ impl Builder<'_> {
     }
 
     fn check(&self, d: &Directive, ctx: u16) -> Result<(), String> {
-        let at = &d.at;
-        let named = || directives().filter(|s| s.0 == d.name);
-        let spec = named().find(|s| s.1 & ctx != 0).or_else(|| named().next());
-        let (_, where_, min, max, block) = spec.ok_or_else(|| match nginx_has(&d.name) {
-            true if !nginx_takes(&d.name, d.args.len()) => format!("invalid number of arguments in \"{}\" directive in {at}", d.name),
-            true => format!("{} in {at}", not_implemented(&d.name)),
-            false => format!("unknown directive \"{}\" in {at}", d.name),
-        })?;
-        if where_ & ctx == 0 { return Err(format!("\"{}\" directive is not allowed here in {at}", d.name)); }
-        if d.block.is_some() != *block { return Err(format!("directive \"{}\" has no opening \"{{\" in {at}", d.name)); }
-        if d.args.len() < *min || d.args.len() > *max || !nginx_takes(&d.name, d.args.len()) { return Err(format!("invalid number of arguments in \"{}\" directive in {at}", d.name)); }
-        Ok(())
+        check_directive(d, ctx)
     }
 
     fn ssl_to(&self, d: &Directive, rest: &str, s: &mut SslTo) -> Result<(), String> {

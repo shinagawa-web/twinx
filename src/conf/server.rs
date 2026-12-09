@@ -113,16 +113,14 @@ impl Builder<'_> {
             if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
         }
         let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone(), tls13: None, ktls: false };
-        let extra = match server_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut options) {
-            Err(_) if l.ssl_certificate.is_empty() && !l.ssl_reject_handshake => [Vec::new(), Vec::new()],
-            r => r?,
-        };
-        let pairs = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).chain(extra[0].iter().zip(&extra[1]));
-        let files: Vec<(PathBuf, PathBuf)> = pairs.map(|(cert, key)| (cert.clone(), key.clone())).collect();
-        let named = files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
-        if !crate::config::analyzing() {
-            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: named.then(|| (l.ssl_certificate_cache.clone(), self.prefix.to_path_buf())), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
-            self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Server(Box::new(load)))));
+        let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
+        if crate::config::analyzing() {
+            if let Err(e) = server_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut options) { if strict { return Err(e) } }
+        } else {
+            let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();
+            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some((l.ssl_certificate_cache.clone(), self.prefix.to_path_buf())), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
+            let load = ssl::Load::Server { load: Box::new(load), commands: l.ssl_conf_command.clone(), strict };
+            self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load)));
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
