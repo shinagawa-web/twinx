@@ -24,11 +24,12 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     servers
 }
 
-type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache);
+type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer]) {
-    let (mut files, mut logs) = (HashMap::new(), HashMap::new());
-    let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache));
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: &HashMap<usize, quic::HostKey>, analyzing: bool) {
+    let (mut files, mut logs, mut resolvers) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let resolver: fn(&[String]) -> Result<Option<Arc<Resolver>>, String> = if analyzing { analyzed_resolver } else { resolver };
+    let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), built(&mut resolvers, &p.resolver, resolver));
     for (s, p) in servers.iter_mut().zip(plain) {
         set_shared(&mut s.level, &shared(&p.level));
         for (l, p) in s.locations.iter_mut().zip(&p.locations) {
@@ -41,12 +42,20 @@ fn built<T: Clone>(values: &mut HashMap<usize, Option<T>>, plain: &Option<(usize
     plain.as_ref().and_then(|(id, args)| values.entry(*id).or_insert_with(|| make(args).ok().flatten()).clone())
 }
 
+fn resolver(args: &[String]) -> Result<Option<Arc<Resolver>>, String> {
+    Resolver::parse(args, "").map(|r| Some(Arc::new(r)))
+}
+
+fn analyzed_resolver(args: &[String]) -> Result<Option<Arc<Resolver>>, String> {
+    Resolver::parse_noting(args, "", &mut crate::config::Notes::taking()).map(|r| Some(Arc::new(r)))
+}
+
 fn set_shared(level: &mut Level, value: &Shared) {
     for op in &mut level.script {
         if let Op::If(_, _, inner, _) = op { set_shared(Arc::make_mut(inner), value) }
     }
     if let Some((_, inner, _)) = &mut level.limit_except { set_shared(Arc::make_mut(inner), value) }
-    (level.open_file_cache, level.log_cache) = value.clone();
+    (level.open_file_cache, level.log_cache, level.quic_host_key, level.resolver) = value.clone();
 }
 
 fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>) {
@@ -80,8 +89,8 @@ fn plain_level(block: &[Directive], level: &mut LevelOf<kind::Plain>) {
             "fastcgi_cache" => level.fastcgi_cache = Some(d.args[0].clone()),
             "scgi_cache" => level.scgi_cache = Some(d.args[0].clone()),
             "uwsgi_cache" => level.uwsgi_cache = Some(d.args[0].clone()),
-            "resolver" => level.resolver = Some(d.args.clone()),
-            "quic_host_key" => level.quic_host_key = Some(std::path::PathBuf::from(&d.args[0])),
+            "resolver" => level.resolver = Some((std::ptr::from_ref(d) as usize, d.args.clone())),
+            "quic_host_key" => level.quic_host_key = Some((std::ptr::from_ref(d) as usize, std::path::PathBuf::from(&d.args[0]))),
             "ssl_certificate_cache" => level.ssl_certificate_cache = Some(d.args.clone()),
             _ => {}
         }
