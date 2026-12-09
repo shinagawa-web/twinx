@@ -120,3 +120,10 @@ fn uwsgi_pass_takes_uwsgi_and_suwsgi_addresses() {
     assert!(build_text("http { server { listen 127.0.0.1:8080; uwsgi_param A b if_empty; } }").unwrap_err().contains("invalid parameter \"if_empty\""));
     assert!(build_text("http { server { listen 127.0.0.1:8080; uwsgi_modifier1 x; } }").is_err());
 }
+
+#[test]
+fn runtime_backend_fields_keep_their_types() {
+    let level = Level::default();
+    let _: (&Option<Arc<Proxy>>, &Option<Arc<Proxy>>) = (&level.fastcgi, &level.memcached);
+    assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
+}

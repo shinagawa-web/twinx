@@ -560,6 +560,7 @@ pub mod kind {
         type LogCache: Debug + Clone;
         type FileCache: Debug + Clone;
         type CacheZone: Debug + Clone;
+        type Proxy: Debug + Clone;
     }
 
     #[allow(dead_code)]
@@ -573,12 +574,14 @@ pub mod kind {
         type LogCache = ();
         type FileCache = ();
         type CacheZone = crate::vars::Template;
+        type Proxy = ();
     }
 
     impl Kind for Runtime {
         type LogCache = Arc<crate::log::Cache>;
         type FileCache = Arc<crate::ofc::Cache>;
         type CacheZone = super::CacheZone;
+        type Proxy = Arc<super::Proxy>;
     }
 }
 
