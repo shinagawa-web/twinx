@@ -1,0 +1,52 @@
+name: Package twinx-engine-wasm
+description: Runs the pinned wasm-bindgen over the built twinx_engine_wasm.wasm, writes package.json into crates/engine-wasm/pkg and smoke-tests it in node
+outputs:
+  version:
+    description: the twinx-engine-wasm version written into package.json
+    value: ${{ steps.package.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Name the wasm-bindgen version
+      id: bindgen
+      shell: bash
+      env:
+        PINNED: 0.2.130
+      run: |
+        v=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
+        grep -qx "wasm-bindgen = \"=$v\"" crates/engine-wasm/Cargo.toml || { echo "ci: crates/engine-wasm must pin wasm-bindgen to the locked $v" >&2; exit 1; }
+        [ "$v" = "$PINNED" ] || { echo "ci: wasm-bindgen $v is locked but .github/actions/engine-wasm-package pins the wasm-bindgen-cli $PINNED download and its SHA-256; update both" >&2; exit 1; }
+        echo "version=$v" >> "$GITHUB_OUTPUT"
+
+    - name: Restore wasm-bindgen-cli
+      id: bindgen-cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/wasm-bindgen
+        key: wasm-bindgen-cli-${{ steps.bindgen.outputs.version }}-sha256
+
+    - name: Download wasm-bindgen-cli
+      if: steps.bindgen-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        V: ${{ steps.bindgen.outputs.version }}
+        SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+      run: |
+        tgz="$RUNNER_TEMP/wasm-bindgen.tar.gz"
+        curl -fsSL -o "$tgz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$V/wasm-bindgen-$V-x86_64-unknown-linux-musl.tar.gz"
+        echo "$SHA256  $tgz" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/wasm-bindgen"
+        tar -xzf "$tgz" -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1 "wasm-bindgen-$V-x86_64-unknown-linux-musl/wasm-bindgen"
+
+    - name: Package twinx-engine-wasm and smoke-test it in node
+      id: package
+      shell: bash
+      run: |
+        "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --version
+        pkg=crates/engine-wasm/pkg
+        "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target nodejs --out-dir "$pkg" target/wasm32-unknown-unknown/release/twinx_engine_wasm.wasm
+        v=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "twinx-engine-wasm") | .version')
+        node -e 'const [src, out, v] = process.argv.slice(1); const p = JSON.parse(require("fs").readFileSync(src, "utf8")); require("fs").writeFileSync(out, JSON.stringify({ name: p.name, version: v, ...p }, null, 2) + "\n")' crates/engine-wasm/package.json "$pkg/package.json" "$v"
+        ls -l "$pkg"
+        node crates/engine-wasm/tests/smoke.mjs
+        echo "version=$v" >> "$GITHUB_OUTPUT"

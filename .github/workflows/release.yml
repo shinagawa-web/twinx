@@ -6,11 +6,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: an existing version tag to build and publish again
-        required: true
+        description: an existing version tag to build and publish again; leave empty with dry_run
+        required: false
+      dry_run:
+        description: build, pack and smoke-test the twinx-engine wasm package from the chosen branch and keep it as a workflow artifact, with no binaries and no release
+        type: boolean
+        default: false
 
 jobs:
   build:
+    if: ${{ !inputs.dry_run }}
     strategy:
       matrix:
         include:
@@ -64,8 +69,59 @@ jobs:
           name: dist-${{ matrix.arch }}
           path: dist/
 
+  engine-wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ !inputs.dry_run && (inputs.tag || github.ref) || github.ref }}
+          persist-credentials: false
+
+      - name: Build twinx-engine-wasm for wasm32-unknown-unknown
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add wasm32-unknown-unknown
+          cargo build -p twinx-engine-wasm --target wasm32-unknown-unknown --release --locked
+
+      - name: Run wasm-bindgen and smoke-test the package in node
+        id: package
+        uses: ./.github/actions/engine-wasm-package
+
+      - name: Pack the archive and smoke-test it unpacked
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" != true ] && [ "$TAG" != "v$VERSION" ]; then
+            echo "release: the tag $TAG does not match the workspace version $VERSION" >&2
+            exit 1
+          fi
+          archive="twinx-engine-wasm-$VERSION.tgz"
+          mkdir -p dist
+          rm -f crates/engine-wasm/pkg/.gitignore
+          packed=$(cd crates/engine-wasm/pkg && npm pack --json --pack-destination "$GITHUB_WORKSPACE/dist" | jq -r ".[0].filename")
+          mv "dist/$packed" "dist/$archive"
+          tar -tzf "dist/$archive"
+          check="$RUNNER_TEMP/unpacked"
+          mkdir -p "$check/pkg" "$check/tests"
+          tar -xzf "dist/$archive" -C "$check/pkg" --strip-components=1
+          cp crates/engine-wasm/tests/smoke.mjs "$check/tests/"
+          node "$check/tests/smoke.mjs"
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+          cat "dist/$archive.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-engine-wasm
+          path: dist/
+
   publish:
-    needs: build
+    needs: [build, engine-wasm]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -99,6 +155,18 @@ jobs:
           print()
           print("The binaries are built in rust:1.100-slim-bookworm (glibc 2.36). The JSON files hold every "
                 "subtest's result for nginx and for each binary.")
+          print()
+          wasm = f"twinx-engine-wasm-{os.environ['TAG'].removeprefix('v')}.tgz"
+          url = f"https://github.com/{os.environ['GH_REPO']}/releases/download/{os.environ['TAG']}"
+          print(f"{wasm} is the npm package @shinagawa-web/twinx-engine for node (the configuration parser and "
+                "directive tables, built for WebAssembly); it is not on npm. Fetch and verify it:")
+          print()
+          print("```sh")
+          print(f"curl -LO {url}/{wasm}")
+          print(f"curl -LO {url}/{wasm}.sha256")
+          print(f"sha256sum -c {wasm}.sha256")
+          print(f"npm install ./{wasm}")
+          print("```")
           PY
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
           (cd dist && sha256sum twinx-* nginx-tests-* > SHA256SUMS)
