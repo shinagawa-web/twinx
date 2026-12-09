@@ -553,7 +553,10 @@ impl std::fmt::Display for Refused {
 }
 
 pub mod kind {
-    pub trait Kind {}
+    pub trait Kind {
+        type LimitReq: std::fmt::Debug + Clone + Default;
+        type LimitConn: std::fmt::Debug + Clone + Default;
+    }
 
     #[allow(dead_code)]
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -562,8 +565,18 @@ pub mod kind {
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Runtime;
 
-    impl Kind for Plain {}
-    impl Kind for Runtime {}
+    impl Kind for Plain {
+        type LimitReq = Vec<Vec<String>>;
+        type LimitConn = Vec<Vec<String>>;
+    }
+
+    impl Kind for Runtime {
+        type LimitReq = Vec<crate::limit::Limit>;
+        type LimitConn = Vec<crate::limit::ConnLimit>;
+    }
+
+    const _: fn(Vec<crate::limit::Limit>) -> <Runtime as Kind>::LimitReq = |v| v;
+    const _: fn(Vec<crate::limit::ConnLimit>) -> <Runtime as Kind>::LimitConn = |v| v;
 }
 
 pub type Level = LevelOf<kind::Runtime>;
