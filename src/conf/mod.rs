@@ -596,7 +596,7 @@ pub mod kind {
         type AccessLog = Vec<Vec<String>>;
         type ErrorLog = Vec<Vec<String>>;
         type QuicHostKey = Option<(usize, std::path::PathBuf)>;
-        type Resolver = Option<Vec<String>>;
+        type Resolver = Option<(usize, Vec<String>)>;
         type LogCache = Option<(usize, Vec<String>)>;
         type FileCache = Option<(usize, Vec<String>)>;
         type CacheZone = Option<String>;
@@ -1008,7 +1008,7 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
 
 fn build_read(read: Read) -> Result<Config, Refused> {
     let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain, quic_keys } = read;
-    plain::install(&mut config.servers, &plain, &quic_keys);
+    plain::install(&mut config.servers, &plain, &quic_keys, names.analyzing);
     let (filled, built) = journal::replay_names(journal, error, &names);
     built.install(&mut config);
     match filled {
@@ -1514,10 +1514,6 @@ impl Builder<'_> {
 
     fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
         plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
-    }
-
-    fn runtime_resolver(&self, plain: &<kind::Plain as kind::Kind>::Resolver, at: &str) -> Result<<kind::Runtime as kind::Kind>::Resolver, String> {
-        plain.as_deref().map(|a| self.resolver_noting(a, at).map(Arc::new)).transpose()
     }
 
     fn runtime_cache_zone(&self, directive: &str, plain: &<kind::Plain as kind::Kind>::CacheZone) -> Result<<kind::Runtime as kind::Kind>::CacheZone, String> {

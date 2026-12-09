@@ -227,6 +227,20 @@ fn resolver_is_built_from_its_plain_value() {
 }
 
 #[test]
+fn inheriting_levels_share_one_resolver() {
+    let c = build_text("http { resolver 127.0.0.1; server { listen 127.0.0.1:8080; location /a { if ($arg_x) { return 204; } limit_except GET { deny all; } location /a/b { } } location /c { resolver 127.0.0.1; } } server { listen 127.0.0.1:8081; resolver 127.0.0.2; location /d { } } server { listen 127.0.0.1:8082; } }").unwrap();
+    let resolver = |l: &Level| l.resolver.clone().unwrap();
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    let http = resolver(&s.level);
+    let Some(Op::If(_, _, inner, _)) = s.locations[0].level.script.first() else { panic!("no if") };
+    let limited = &s.locations[0].level.limit_except.as_ref().unwrap().1;
+    for l in [&s.locations[0].level, &s.locations[1].level, &**inner, &**limited, &c.servers[2].level] { assert!(Arc::ptr_eq(&http, &resolver(l))) }
+    assert!(!Arc::ptr_eq(&http, &resolver(&s.locations[2].level)));
+    assert!(!Arc::ptr_eq(&http, &resolver(&t.level)));
+    assert!(Arc::ptr_eq(&resolver(&t.level), &resolver(&t.locations[0].level)));
+}
+
+#[test]
 fn quic_host_key_is_built_from_its_plain_value() {
     let dir = std::env::temp_dir().join(format!("twinx-quic-plain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
