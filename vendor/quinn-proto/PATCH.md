@@ -125,7 +125,22 @@ with that ID, the client read the packet number two bytes too far and died with
 `sizeof(iv) should be equal to blocksize (16)` on a short packet
 (`twinx_h3_bpf_migration.t`).
 
-## Tests in ci
+## Change 6: an acknowledged reset ends a stream like an acknowledged finish (#1503)
+
+`src/connection/streams/state.rs`, `StreamsState::reset_acked`: once the
+peer acknowledges a RESET_STREAM and the stream is freed, a
+`StreamEvent::Finished` is queued, as `received_ack_of` does when the last
+byte of a finished stream is acknowledged. The line carries no comment.
+
+### Why
+
+nginx (`ngx_quic_close_stream`) keeps a request stream until its send side
+reaches DATA_RECVD or RESET_RECVD, and only then lets an HTTP/3 connection
+that sent GOAWAY close (`ngx_quic_shutdown_quic`). twinx waits on
+`SendStream::stopped()` for the same moment. Upstream wakes that future on
+`Finished` and `Stopped` only, so for a stream twinx had reset it did not
+complete until the connection closed.
+
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
 here need dev-dependencies that are not in twinx's `Cargo.lock`, so they never
@@ -160,6 +175,7 @@ in this list; `harness/test_ci.py` checks that every name listed exists.
 6. Re-apply the block in `upgrade_crypto` (`git show` the patch commit of #880),
    the probe change (`git show` the patch commit of #890) and the address and
    token changes (`git show` the patch commit of #906) and the connection ID
-   change (`git show` the patch commit of #1413), each in its own commit,
+   change (`git show` the patch commit of #1413) and the reset event
+   (`git show` the patch commit of #1503), each in its own commit,
    then update this file's version and checksum. `diff -r` against the
    unpacked crate must show only these changes and this file.
