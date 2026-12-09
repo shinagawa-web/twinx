@@ -382,7 +382,7 @@ fn quic_host_key_must_be_a_file_with_a_key() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("host.key"), "x".repeat(32)).unwrap();
     std::fs::write(dir.join("empty.key"), "").unwrap();
-    let built = |name: &str| build(&crate::config::parse(&format!("events {{ }} http {{ server {{ quic_host_key {name}; }} }}"), Path::new("t.conf")).unwrap(), &dir);
+    let built = |name: &str| build(&crate::config::parse(&format!("events {{ }} http {{ server {{ quic_host_key {name}; }} }}"), Path::new("t.conf"), &crate::disk::Disk).unwrap(), &dir);
     assert_eq!(built("host.key").unwrap().servers[0].level.quic_host_key.as_deref(), Some("x".repeat(32).as_bytes()));
     let empty = dir.join("empty.key");
     assert_eq!(built("empty.key").unwrap_err(), format!("\"{}\" zero key size in t.conf:1", empty.display()));

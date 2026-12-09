@@ -1101,7 +1101,7 @@ mod tests {
         let addr = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let bound = |conf: &str, option: &str| {
             let text = format!("{conf} events {{ }} http {{ server {{ listen {addr} quic {option}; }} }}");
-            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+            let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
             let sockets = open(&config, &[], &[]).unwrap();
             let reuse: Vec<bool> = sockets.iter().map(|s| socket2::SockRef::from(&s.0).reuse_port().unwrap()).collect();
             assert_eq!(open(&config, &sockets, &[]).unwrap().len(), sockets.len());
@@ -1120,7 +1120,7 @@ mod tests {
         let grouped = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let plain = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let text = format!("worker_processes 2; quic_bpf on; events {{ }} http {{ server {{ listen {grouped} quic reuseport; listen {plain} quic; }} }}");
-        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &std::env::temp_dir()).unwrap();
+        let config = crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let inode = |s: &UdpSocket| {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             assert_eq!(unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(s), &mut st) }, 0);
@@ -1270,7 +1270,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("access.log");
         let text = format!("events {{ }} http {{ limit_req_zone $binary_remote_addr zone=h3_reset:1m rate=1r/m; log_format s '$status $limit_req_status'; server {{ listen 127.0.0.1:1; access_log {} s; location / {{ limit_req zone=h3_reset burst=2; root {}; dav_methods PUT; }} }} }}", log.display(), dir.display());
-        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), &dir).unwrap());
+        let config = Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &dir).unwrap());
         let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let addrs: crate::h2::Addrs = (at, at, (at, 1), None);
         let origin = || Origin { connected: Instant::now(), number: 1, made: 0, length: 0, reading: None, held: Arc::default(), refuse: None };
@@ -1471,7 +1471,7 @@ mod tests {
     fn configured(dir: &std::path::Path, server: &str) -> Arc<Config> {
         std::fs::create_dir_all(dir).unwrap();
         let text = format!("events {{ }} http {{ log_format s '$uri:$status:$request_completion'; server {{ listen 127.0.0.1:1; access_log {} s; {server} }} }}", dir.join("access.log").display());
-        Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t")).unwrap(), dir).unwrap())
+        Arc::new(crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), dir).unwrap())
     }
 
     fn head(path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
