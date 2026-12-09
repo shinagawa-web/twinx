@@ -596,9 +596,9 @@ pub mod kind {
         type ErrorLog = Vec<Vec<String>>;
         type QuicHostKey = Option<std::path::PathBuf>;
         type Resolver = Option<Vec<String>>;
-        type LogCache = bool;
-        type FileCache = bool;
-        type CacheZone = Option<crate::vars::Template>;
+        type LogCache = Option<Vec<String>>;
+        type FileCache = Option<Vec<String>>;
+        type CacheZone = Option<String>;
         type Proxy = Option<Box<super::Pass>>;
         type SslSessions = Vec<Vec<String>>;
         type CertCache = Option<Vec<String>>;
@@ -1445,6 +1445,21 @@ impl Builder<'_> {
     #[allow(dead_code)]
     fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
         plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
+    }
+
+    #[allow(dead_code)]
+    fn runtime_log_cache(&self, plain: &<kind::Plain as kind::Kind>::LogCache) -> Result<<kind::Runtime as kind::Kind>::LogCache, String> {
+        plain.as_deref().map(log_cache).transpose().map(Option::flatten)
+    }
+
+    #[allow(dead_code)]
+    fn runtime_file_cache(&self, plain: &<kind::Plain as kind::Kind>::FileCache) -> Result<<kind::Runtime as kind::Kind>::FileCache, String> {
+        plain.as_deref().map(cache::file_cache).transpose().map(Option::flatten)
+    }
+
+    #[allow(dead_code)]
+    fn runtime_cache_zone(&self, directive: &str, plain: &<kind::Plain as kind::Kind>::CacheZone) -> Result<<kind::Runtime as kind::Kind>::CacheZone, String> {
+        plain.as_deref().map(|a| self.cache_zone(directive, a)).transpose().map(Option::flatten)
     }
 
     fn proxy(&self, url: &str) -> Result<Proxy, String> {

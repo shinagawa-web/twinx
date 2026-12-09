@@ -215,6 +215,7 @@ fn runtime_cache_fields_keep_their_types() {
     let level = Level::default();
     let _: (&Option<CacheZone>, &Option<Arc<crate::log::Cache>>, &Option<Arc<crate::ofc::Cache>>) = (&level.proxy_cache, &level.log_cache, &level.open_file_cache);
     let _: (&Option<CacheZone>, &Option<CacheZone>, &Option<CacheZone>) = (&level.fastcgi_cache, &level.scgi_cache, &level.uwsgi_cache);
+    let _: (Option<Vec<String>>, Option<Vec<String>>, Option<String>) = (<kind::Plain as kind::Kind>::LogCache::default(), <kind::Plain as kind::Kind>::FileCache::default(), <kind::Plain as kind::Kind>::CacheZone::default());
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }
