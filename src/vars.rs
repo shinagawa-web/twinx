@@ -212,6 +212,13 @@ impl Rate {
     pub fn get(&self) -> Option<u64> { Some(self.0.load(std::sync::atomic::Ordering::Relaxed)).filter(|r| *r != u64::MAX) }
 }
 
+#[derive(Default)]
+pub struct Names {
+    pub geos: crate::geo::Declared,
+    pub maps: crate::map::Declared,
+    pub splits: crate::split::Names,
+}
+
 static CAPTURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn add_captures<'a>(names: impl Iterator<Item = &'a str>) {
@@ -432,6 +439,14 @@ pub enum Var {
 
 impl Var {
     pub(crate) fn named(name: &str) -> Option<Var> {
+        Var::lookup(None, name)
+    }
+
+    pub(crate) fn named_in(names: &Names, name: &str) -> Option<Var> {
+        Var::lookup(Some(names), name)
+    }
+
+    fn lookup(names: Option<&Names>, name: &str) -> Option<Var> {
         let known = [
             ("uri", Var::Uri), ("status", Var::Status), ("request_length", Var::RequestLength),
             ("request_time", Var::RequestTime), ("bytes_sent", Var::BytesSent),
@@ -474,7 +489,9 @@ impl Var {
         let is_prefixed = found.is_some();
         let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
-        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| crate::geo::find(name).map(Var::Geo)).or_else(|| crate::map::find(name).map(Var::Map)).or_else(|| crate::split::find(name).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
+        let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.map_or_else(|| crate::geo::find(name), |n| crate::geo::find_in(&n.geos, name)).map(Var::Geo))
+            .or_else(|| names.map_or_else(|| crate::map::find(name), |n| crate::map::find_in(&n.maps, name)).map(Var::Map))
+            .or_else(|| names.map_or_else(|| crate::split::find(name), |n| crate::split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
         let var = var.map(|v| if (kept(&v) || is_prefixed) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
@@ -725,6 +742,10 @@ pub(crate) use crate::template::{escape_default, escape_json};
 impl Template {
     pub fn parse(s: &str) -> Result<Template, String> {
         Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(name), Ok))
+    }
+
+    pub fn parse_in(names: &Names, s: &str) -> Result<Template, String> {
+        Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(name), Ok))
     }
 
     pub fn value(&self, r: &Request, s: &Sent) -> Cow<'_, str> {

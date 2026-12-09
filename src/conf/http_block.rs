@@ -16,53 +16,26 @@ impl Builder<'_> {
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
                 if s.name == "resolver" { Resolver::parse(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { millis(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
             }
-            let (mut peers, mut resolving) = (Vec::new(), Vec::new());
-            for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
-                let (found, p) = http_peer(self.host, &s.args).map_err(|e| format!("{e} in {}", s.at))?;
-                if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
-                match found {
-                    Some((host, port, service)) => resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
-                    None => {
-                        if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
-                        peers.push(p)
-                    }
-                }
-            }
-            if peers.is_empty() && resolving.is_empty() { return Err(format!("no servers are inside upstream in {}", d.at)); }
-            if resolving.is_empty() && peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
-            let mut upstream = Upstream::new(peers);
-            upstream.name = d.args[0].clone();
-            upstream.keepalive = upstream_keepalive(block)?;
-            let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn" | "random"));
-            upstream.balance = match balancing.map(|d| (d.name.as_str(), d)) { Some(("ip_hash", _)) => Balance::IpHash, Some(("least_conn", _)) => Balance::LeastConn, Some(("random", r)) => Balance::Random(!r.args.is_empty()), _ => Balance::RoundRobin };
-            for r in block.iter().filter(|r| r.name == "random") {
-                if let Some(a) = r.args.first().filter(|a| *a != "two").or_else(|| r.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", r.at)) }
-            }
-            for z in block.iter().filter(|z| z.name == "zone") {
-                let size = match z.args.get(1) {
-                    None => 0,
-                    Some(a) => {
-                        let n = size(a).map_err(|_| format!("invalid zone size \"{a}\" in {}", z.at))?;
-                        if n < 8 * self.host.page_size() { return Err(format!("zone \"{}\" is too small in {}", z.args[0], z.at)) }
-                        n
-                    }
-                };
-                let declared = upstream_zones.entry(z.args[0].clone()).or_insert(size);
+            let plain = http_upstream(self.host, d)?;
+            let resolving_at = plain.resolving.first().map(|r| r.1.clone());
+            let zones = plain.zones.clone();
+            let mut upstream = plain.build();
+            for (zone, size, at) in zones {
+                let declared = upstream_zones.entry(zone.clone()).or_insert(size);
                 if *declared == 0 { *declared = size }
-                if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{}\" conflicts with already declared size {declared} in {}", z.args[0], z.at)) }
+                if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{zone}\" conflicts with already declared size {declared} in {at}")) }
             }
             if block.iter().any(|z| z.name == "zone") && !crate::config::analyzing() {
                 let (load, at) = (upstream.sharing(), d.at.clone());
                 self.record_shm()(Box::new(move || load().map_err(|m| format!("{m} in {at}"))));
             }
-            if let Some((_, at)) = resolving.first() {
+            if let Some(at) = resolving_at {
                 let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) };
                 let resolver = block.iter().rfind(|r| r.name == "resolver").or_else(|| http.iter().rfind(|r| r.name == "resolver")).filter(|r| r.args != ["off"]);
                 let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
                 let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
                 upstream.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
-                upstream.resolving = resolving.into_iter().map(|(r, _)| r).collect();
                 remembering.push((d.args[0].clone(), zone.args[0].clone()));
             }
             let mut sticky = block.iter().filter(|st| st.name == "sticky");
@@ -71,6 +44,7 @@ impl Builder<'_> {
                 if !["route", "cookie", "learn"].contains(&st.args[0].as_str()) { return Err(format!("unknown parameter \"{}\" in {}", st.args[0], st.at)) }
                 stickies.push((d.args[0].clone(), st));
             }
+            let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn" | "random"));
             for h in block.iter().filter(|h| h.name == "hash") {
                 if let Some(a) = h.args.get(1).filter(|a| *a != "consistent") { return Err(format!("invalid parameter \"{a}\" in {}", h.at)) }
                 hashes.push((d.args[0].clone(), h, balancing.is_some_and(|b| std::ptr::eq(b, h))));
@@ -115,12 +89,12 @@ impl Builder<'_> {
         crate::geoip::configure(&mut self.geoip, block)?;
         for d in block.iter().filter(|d| d.name == "geo") {
             let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
-            crate::geo::declare(&mut self.geos, name, geo);
+            crate::geo::declare(&mut self.names.geos, name, geo);
         }
         declare(block, &mut self.set);
-        let splits = crate::split::declare(block)?;
-        crate::map::declare(block)?;
-        crate::split::define(splits)?;
+        let splits = crate::split::declare(&mut self.names, block)?;
+        crate::map::declare(&mut self.names, block)?;
+        crate::split::define(&self.names, splits)?;
         let mut learned: Vec<(String, String)> = Vec::new();
         for (name, st) in stickies {
             let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;

@@ -183,3 +183,21 @@ fn geo_declared_again_on_reload() {
     assert_eq!(geo.lookup(crate::geo::addr("192.0.2.1")), "second");
     assert_eq!(geo.lookup(crate::geo::addr("10.1.2.3")), "net");
 }
+
+#[test]
+fn variables_read_the_same_on_every_build_and_thread() {
+    let good = "http { geo $names_geo { default g; } map $names_geo $names_map { default m$names_split; } split_clients $names_geo $names_split { 50% a; * b; } server { location / { return 200 $names_map$names_geo$names_split; } } }";
+    let bad = "http { map $names_geo $names_bad { default $names_unknown; } }";
+    let run = move || {
+        let ok = build_text(good).map(|_| ());
+        let err = build_text(bad).map(|_| ());
+        (ok, err, ["names_geo", "names_map", "names_split", "names_unknown"].map(crate::vars::builtin))
+    };
+    let first = run();
+    assert_eq!(first.0, Ok(()));
+    assert!(first.1.as_ref().is_err_and(|e| e.contains("unknown \"names_unknown\" variable")));
+    assert_eq!(first.2, [true, true, true, false]);
+    assert_eq!(run(), first);
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(run)).collect();
+    for t in threads { assert_eq!(t.join().unwrap(), first); }
+}
