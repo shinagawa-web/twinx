@@ -29,6 +29,7 @@ pub(super) enum Load {
 #[allow(dead_code)]
 pub(super) enum Event {
     Load(Phase, Load),
+    End(Block),
     Refused { at: String, message: String },
 }
 
@@ -47,16 +48,32 @@ impl Load {
 
 pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<(), String> {
     let mut last = Vec::new();
+    let mut open: Vec<(Block, Load)> = Vec::new();
     for event in journal {
         match event {
             Event::Load(Phase::CycleEnd, load) => last.push(load),
-            Event::Load(_, load) => load.run()?,
+            Event::Load(Phase::BlockEnd(block), load) => open.push((block, load)),
+            Event::Load(Phase::Directive, load) => load.run()?,
+            Event::End(block) => {
+                let (mut ended, rest): (Vec<_>, Vec<_>) = open.into_iter().partition(|(b, _)| *b == block);
+                open = rest;
+                ended.sort_by_key(|(_, load)| merged(load));
+                ended.into_iter().try_for_each(|(_, load)| load.run())?;
+            }
             Event::Refused { at, message } => return Err(format!("{message} in {at}")),
         }
     }
     read?;
     last.sort_by_key(|load| !matches!(load, Load::Log(_)));
     last.into_iter().try_for_each(Load::run)
+}
+
+fn merged(load: &Load) -> u8 {
+    match load {
+        Load::Tls(ssl::Load::StreamClient(..)) => 0,
+        Load::Tls(ssl::Load::Client { .. }) => 2,
+        _ => 1,
+    }
 }
 
 impl Builder<'_> {

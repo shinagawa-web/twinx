@@ -562,7 +562,6 @@ impl Builder<'_> {
                 if let Some(url) = server.ocsp_responder.as_ref().filter(|u| server.ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
             }
             if !server.certificates.is_empty() || server.reject_handshake {
-                if let Some(file) = server.dhparam.as_ref().filter(|_| !crate::config::analyzing()) { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Dhparam(file.clone())))); }
                 if server.stapling.0 && server.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
             }
             if !server.certificates.is_empty() && !crate::config::analyzing() {
@@ -585,7 +584,10 @@ impl Builder<'_> {
                 }
                 let named = variable.then(|| (server.certificate_cache.clone(), self.prefix.to_path_buf()));
                 let load = ssl::StreamLoad { index: servers.len(), alpn: server.alpn.clone(), server: ssl::ServerLoad { files, passwords: server.password_file.clone(), named, trust, options } };
-                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Stream(Box::new(load)))));
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Stream(Box::new(load)))));
+            }
+            if let Some(file) = server.dhparam.as_ref().filter(|_| (!server.certificates.is_empty() || server.reject_handshake) && !crate::config::analyzing()) {
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
             servers.push(Arc::new(plain.build(level, StreamRuntime { level: server, tls: None })));
             ats.push(&d.at);
@@ -769,7 +771,7 @@ impl Builder<'_> {
             if on {
                 let load = ssl::StreamClientLoad { commands: s.proxy_ssl_commands.clone(), protocols: s.proxy_ssl_protocols, fixed, password: s.proxy_ssl_files.2.clone(), verify: s.proxy_ssl_verify.clone(), ciphers: s.proxy_ssl_ciphers.clone(), reuse: s.proxy_ssl_reuse, server_name: s.proxy_ssl_server_name, analyzing: crate::config::analyzing() };
                 let slot = Arc::new(std::sync::OnceLock::new());
-                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::StreamClient(Box::new(load), slot.clone()))));
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::StreamClient(Box::new(load), slot.clone()))));
                 s.proxy_ssl = Some(slot);
             } else {
                 s.proxy_ssl = None;

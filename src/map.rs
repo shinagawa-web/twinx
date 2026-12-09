@@ -36,12 +36,10 @@ static MAPS: Mutex<Declared> = Mutex::new(Vec::new());
 
 thread_local! {
     static EVALUATING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    static READ: RefCell<Declared> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn find(name: &str) -> Option<Slot> {
-    let read = READ.with_borrow(|read| read.iter().rfind(|m| m.0 == name).map(|m| m.1.clone()));
-    read.or_else(|| MAPS.lock().unwrap().iter().rfind(|m| m.0 == name).map(|m| m.1.clone())).map(Slot)
+    MAPS.lock().unwrap().iter().rfind(|m| m.0 == name).map(|m| Slot(m.1.clone()))
 }
 
 pub fn find_in(declared: &Declared, name: &str) -> Option<Slot> {
@@ -49,7 +47,6 @@ pub fn find_in(declared: &Declared, name: &str) -> Option<Slot> {
 }
 
 pub fn install(declared: Declared) {
-    READ.with_borrow_mut(Vec::clear);
     MAPS.lock().unwrap().extend(declared);
 }
 
@@ -60,7 +57,6 @@ pub fn declare(names: &mut crate::vars::Names, block: &[Directive]) -> Result<()
         let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
         let slot = Arc::new(OnceLock::new());
         names.maps.push((name.to_string(), slot.clone()));
-        READ.with_borrow_mut(|read| read.push((name.to_string(), slot.clone())));
         slots.push(slot);
     }
     let names = &*names;
@@ -146,7 +142,10 @@ mod tests {
     use super::*;
 
     fn maps(text: &str) -> Result<(), String> {
-        declare(&mut crate::vars::Names::default(), &crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())
+        let mut names = crate::vars::Names::default();
+        declare(&mut names, &crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())?;
+        install(names.maps);
+        Ok(())
     }
 
     fn get(name: &str, args: &str) -> String {

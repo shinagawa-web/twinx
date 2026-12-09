@@ -93,15 +93,12 @@ impl Builder<'_> {
             if [1, 2].contains(&l.ssl_verify_client) && l.ssl_client_certificate.is_none() && l.ssl_trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
             if l.ssl_ocsp.is_some() && l.ssl_verify_client == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
             if let Some(url) = l.ssl_ocsp_responder.as_ref().filter(|u| l.ssl_ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
-            if let Some(file) = l.ssl_dhparam.as_ref().filter(|_| !crate::config::analyzing()) {
-                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
-            }
         }
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             if !crate::config::analyzing() {
-                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Ciphers { list: list.clone(), protocols: l.ssl_protocols, at: at.clone() })));
+                self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Ciphers { list: list.clone(), protocols: l.ssl_protocols, at: at.clone() })));
             } else if let Err(e) = crate::tls::server_ciphers(list, l.ssl_protocols) {
                 if e.ends_with("is not implemented by twinx") { crate::config::note(at, e) }
             }
@@ -120,7 +117,10 @@ impl Builder<'_> {
             let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();
             let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some((l.ssl_certificate_cache.clone(), self.prefix.to_path_buf())), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
             let load = ssl::Load::Server { load: Box::new(load), commands: l.ssl_conf_command.clone(), strict };
-            self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load)));
+            self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load)));
+        }
+        if let Some(file) = l.ssl_dhparam.as_ref().filter(|_| strict && !crate::config::analyzing()) {
+            self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;

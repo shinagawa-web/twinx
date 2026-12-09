@@ -88,7 +88,7 @@ impl Builder<'_> {
         }
         crate::geoip::configure(&mut self.geoip, block)?;
         for d in block.iter().filter(|d| d.name == "geo") {
-            let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
+            let (name, geo) = crate::geo::parse_in(&self.names, &d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
             crate::geo::declare(&mut self.names.geos, name, geo);
         }
         declare(block, &mut self.set);
@@ -99,7 +99,7 @@ impl Builder<'_> {
         for (name, st) in stickies {
             let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
             if st.args[0] == "learn" {
-                let learn = crate::upstream::Learn::parse(&st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?;
+                let learn = crate::upstream::Learn::parse(&self.names, &st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?;
                 if let Some(other) = learned.iter().find(|(_, zone)| *zone == learn.zone.0).map(|u| &u.0) { return Err(format!("sticky zone \"{}\" is already used in upstream \"{other}\" in {}", learn.zone.0, st.at)) }
                 learned.push((name.clone(), learn.zone.0.clone()));
                 let (slot, named, size, at) = (Arc::clone(&learn.memory), format!("http sticky {}", learn.zone.0), learn.zone.1, st.at.clone());
@@ -113,7 +113,7 @@ impl Builder<'_> {
                 continue
             }
             if st.args[0] == "cookie" {
-                up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?);
+                up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&self.names, &st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?);
                 continue
             }
             up.sticky_route = st.args[1..].iter().map(|a| Template::parse_in(&self.names, a).map_err(|e| format!("{e} in {}", st.at))).collect::<Result<_, _>>()?;
@@ -128,10 +128,11 @@ impl Builder<'_> {
             };
         }
         let min = 8 * self.host.page_size();
-        let zones = crate::limit::declare(block, min, &mut self.record_shm())?;
-        self.limit_zones = zones;
-        let zones = crate::limit::declare_conn(block, min, &mut self.record_shm())?;
-        self.conn_zones = zones;
+        let names = std::mem::take(&mut self.names);
+        let req = crate::limit::declare(block, &names, min, &mut self.record_shm());
+        let conn = if req.is_ok() { crate::limit::declare_conn(block, &names, min, &mut self.record_shm()) } else { Ok(Vec::new()) };
+        self.names = names;
+        (self.limit_zones, self.conn_zones) = (req?, conn?);
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
         let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| Server { at: d.at.clone(), ..s })).collect::<Result<_, _>>()?;

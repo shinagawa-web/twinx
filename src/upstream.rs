@@ -81,7 +81,7 @@ pub struct StickyCookie {
 }
 
 impl StickyCookie {
-    pub fn parse(args: &[String]) -> Result<StickyCookie, String> {
+    pub fn parse(names: &crate::vars::Names, args: &[String]) -> Result<StickyCookie, String> {
         let mut c = StickyCookie { name: args[0].clone(), expires: None, domain: None, path: None, samesite: None, secure: false, httponly: false };
         let mut seen: Vec<&str> = Vec::new();
         for a in &args[1..] {
@@ -96,10 +96,10 @@ impl StickyCookie {
             match key {
                 "expires" if value == "max" => c.expires = Some(Expires::Max),
                 "expires" => c.expires = Some(Expires::In(crate::expires::parse_time(value).filter(|t| *t >= 0).ok_or_else(invalid)?)),
-                "domain" => c.domain = Some(Template::parse(value)?),
+                "domain" => c.domain = Some(Template::parse_in(names, value)?),
                 "path" => c.path = Some(value.to_string()),
                 "samesite" => {
-                    let t = Template::parse(value)?;
+                    let t = Template::parse_in(names, value)?;
                     if t.fixed().is_some_and(|f| samesite(f).is_none()) { return Err(invalid()) }
                     c.samesite = Some(t)
                 }
@@ -143,11 +143,11 @@ impl PartialEq for Learn {
 }
 
 impl Learn {
-    pub fn parse(args: &[String]) -> Result<Learn, String> {
+    pub fn parse(names: &crate::vars::Names, args: &[String]) -> Result<Learn, String> {
         let (mut lookup, mut create, mut zone, mut timeout, mut header) = (Vec::new(), Vec::new(), None, None, false);
         for a in args {
             let var = |v: &str, name: &str| match v.strip_prefix('$') {
-                Some(_) => Template::parse(v),
+                Some(_) => Template::parse_in(names, v),
                 None => Err(format!("\"sticky\" directive missing variable in the \"{name}\" parameter")),
             };
             if let Some(z) = a.strip_prefix("zone=") {
@@ -828,7 +828,7 @@ mod tests {
         let cookie = vec![("Cookie".to_string(), "s=x; sticky=".to_string() + &first)];
         let mut stuck = u.hashed([127, 0, 0, 1].into(), &cookie, |_| String::new());
         assert_eq!(stuck.hint, None);
-        Arc::get_mut(&mut u).unwrap().sticky_cookie = Some(StickyCookie::parse(&["sticky".into()]).unwrap());
+        Arc::get_mut(&mut u).unwrap().sticky_cookie = Some(StickyCookie::parse(&crate::vars::Names::default(), &["sticky".into()]).unwrap());
         for _ in 0..100 {
             stuck = u.hashed([127, 0, 0, 1].into(), &cookie, |_| String::new());
             let i = u.choose(&mut [false; 4], &mut stuck).unwrap();
@@ -843,7 +843,7 @@ mod tests {
     #[test]
     fn a_learned_session_sends_its_requests_to_the_server_that_answered_it() {
         let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
-        let mut learn = Learn::parse(&args("lookup=$arg_x create=$arg_y zone=learn_test:1m timeout=5")).unwrap();
+        let mut learn = Learn::parse(&crate::vars::Names::default(), &args("lookup=$arg_x create=$arg_y zone=learn_test:1m timeout=5")).unwrap();
         let _ = learn.memory.set(crate::shm::zone("learn test", 1 << 20).unwrap());
         let mut u = Upstream::new(vec![Peer::new(SocketAddr::from(([127, 0, 0, 1], 1))), Peer::new(SocketAddr::from(([127, 0, 0, 1], 2)))]);
         u.sticky_learn = Some(Arc::new(learn));
@@ -863,7 +863,7 @@ mod tests {
         u.learn(0, None, Some("s"), &mut held);
         drop(held);
         assert_eq!(u.sticky_learn.as_ref().unwrap().server("s"), Some(u.peers[0].sticky_id()));
-        let err = |a: &str| Learn::parse(&args(a)).unwrap_err();
+        let err = |a: &str| Learn::parse(&crate::vars::Names::default(), &args(a)).unwrap_err();
         assert_eq!(err("create=$a zone=z:1m"), "\"sticky\" directive \"lookup\" parameter is not specified");
         assert_eq!(err("lookup=$a zone=z:1m"), "\"sticky\" directive \"create\" parameter is not specified");
         assert_eq!(err("lookup=$a create=$b"), "\"sticky\" directive \"zone\" parameter is not specified");
@@ -881,15 +881,15 @@ mod tests {
     #[test]
     fn a_sticky_cookie_is_read_and_written_as_nginx_does() {
         let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
-        let c = StickyCookie::parse(&["s".into(), "domain=$x".into(), "path=/".into(), "expires=1h 3m".into(), "secure".into(), "httponly".into(), "samesite=$y".into()]).unwrap();
+        let c = StickyCookie::parse(&crate::vars::Names::default(), &["s".into(), "domain=$x".into(), "path=/".into(), "expires=1h 3m".into(), "secure".into(), "httponly".into(), "samesite=$y".into()]).unwrap();
         let header = |x: &str, y: &str| c.header("id", |t| if t == &Template::parse("$x").unwrap() { x.into() } else { y.into() }, 0);
         assert_eq!(header("a.b", "LAX"), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; domain=a.b; httponly; secure; samesite=LAX; path=/");
         assert_eq!(header("", "bogus"), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; httponly; secure; samesite=strict; path=/");
         assert_eq!(header("", ""), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; httponly; secure; path=/");
-        let max = StickyCookie::parse(&args("s expires=max")).unwrap();
+        let max = StickyCookie::parse(&crate::vars::Names::default(), &args("s expires=max")).unwrap();
         assert_eq!(max.header("r1", |_| String::new(), 0), "s=r1; expires=Thu, 31-Dec-37 23:55:55 GMT; max-age=315360000");
         assert_eq!(cookie_time(4_102_444_800), "Fri, 01-Jan-2100 00:00:00 GMT");
-        let err = |a: &str| StickyCookie::parse(&args(a)).unwrap_err();
+        let err = |a: &str| StickyCookie::parse(&crate::vars::Names::default(), &args(a)).unwrap_err();
         assert_eq!(err("s foo"), "unknown parameter \"foo\"");
         assert_eq!(err("s secure=1"), "unknown parameter \"secure=1\"");
         assert_eq!(err("s expires=-1"), "\"sticky\" directive invalid \"expires\" parameter value");

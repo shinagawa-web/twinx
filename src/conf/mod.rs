@@ -553,6 +553,9 @@ impl std::fmt::Display for Refused {
 }
 
 pub mod kind {
+    use std::fmt::Debug;
+    use std::sync::Arc;
+
     pub trait Kind {
         type LimitReq: std::fmt::Debug + Clone + Default;
         type LimitConn: std::fmt::Debug + Clone + Default;
@@ -560,6 +563,10 @@ pub mod kind {
         type ErrorLog: std::fmt::Debug + Clone + Default;
         type QuicHostKey: std::fmt::Debug + Clone + Default;
         type Resolver: std::fmt::Debug + Clone + Default;
+        type LogCache: Debug + Clone + Default;
+        type FileCache: Debug + Clone + Default;
+        type CacheZone: Debug + Clone + Default;
+        type Proxy: Debug + Clone + Default;
     }
 
     #[allow(dead_code)]
@@ -576,6 +583,10 @@ pub mod kind {
         type ErrorLog = Vec<Vec<String>>;
         type QuicHostKey = Option<std::path::PathBuf>;
         type Resolver = Option<Vec<String>>;
+        type LogCache = bool;
+        type FileCache = bool;
+        type CacheZone = Option<crate::vars::Template>;
+        type Proxy = bool;
     }
 
     impl Kind for Runtime {
@@ -585,6 +596,10 @@ pub mod kind {
         type ErrorLog = Vec<(std::sync::Arc<crate::log::Log>, usize)>;
         type QuicHostKey = Option<std::sync::Arc<std::sync::OnceLock<Box<[u8]>>>>;
         type Resolver = Option<std::sync::Arc<crate::resolver::Resolver>>;
+        type LogCache = Option<Arc<crate::log::Cache>>;
+        type FileCache = Option<Arc<crate::ofc::Cache>>;
+        type CacheZone = Option<super::CacheZone>;
+        type Proxy = Option<Arc<super::Proxy>>;
     }
 
     const _: fn(Vec<crate::limit::Limit>) -> <Runtime as Kind>::LimitReq = |v| v;
@@ -914,16 +929,16 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     ssl::clear_built();
     let read = fill(main, prefix, &mut b, &mut config);
+    crate::geo::install(std::mem::take(&mut b.names.geos));
+    crate::map::install(std::mem::take(&mut b.names.maps));
+    crate::split::install(std::mem::take(&mut b.names.splits));
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     let filled = b.replay(read);
     ssl::install(&mut config.servers);
     ssl::install_mail(&mut config.mail);
     ssl::install_stream(&mut config.stream);
-    crate::geo::install(std::mem::take(&mut b.names.geos));
     crate::vars::install_set(std::mem::take(&mut b.set));
     crate::geoip::install(std::mem::take(&mut b.geoip));
-    crate::map::install(std::mem::take(&mut b.names.maps));
-    crate::split::install(std::mem::take(&mut b.names.splits));
     match filled {
         Ok(()) => Ok(config),
         Err(e) => {
@@ -1008,6 +1023,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block).map_err(|e| hash_error_first(b.host, block, e))?;
+                b.journal.push(journal::Event::End(journal::Block::Http));
                 config.upstreams = b.upstreams.values().cloned().collect();
                 config.caches = b.zones.values().cloned().collect();
                 config.ignored = std::mem::take(&mut b.ignored);
@@ -1027,11 +1043,13 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             }
             "mail" => {
                 config.mail = b.mail(d.block.as_deref().unwrap_or_default())?;
+                b.journal.push(journal::Event::End(journal::Block::Mail));
                 config.warnings.append(&mut b.obsolete);
             }
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 config.stream = b.stream(block).map_err(|e| hash_error_first(b.host, block, e))?;
+                b.journal.push(journal::Event::End(journal::Block::Stream));
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 variables_hash(b.host, block, true, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = config.stream.iter()
@@ -1350,7 +1368,7 @@ impl Builder<'_> {
         let slot = Arc::new(std::sync::OnceLock::new());
         s.tls = Some(slot.clone());
         let load = ssl::Load::Client { load: Box::new(load), slot, after };
-        if analyzing { load.run() } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))); Ok(()) }
+        if analyzing { load.run() } else { self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load))); Ok(()) }
     }
 
     fn template(&self, s: &str) -> Result<Template, String> {
