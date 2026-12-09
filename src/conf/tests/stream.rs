@@ -505,13 +505,14 @@ fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() 
     let c = build_text("stream { limit_conn_zone $remote_addr zone=c:1m; allow 127.0.0.1; limit_conn c 2; server { listen 9000; return a; } }").unwrap();
     assert_eq!((c.stream[0].access.len(), c.stream[0].conn_limits.len()), (1, 1));
     let block = parse("limit_conn_zone $remote_addr zone=c:1m;", Path::new("t.conf")).unwrap();
-    let zones = crate::limit::declare_conn_with(&block, 0, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::Load| {}).unwrap();
-    let args = vec!["c".to_string(), "2".to_string()];
+    let zones: Vec<_> = crate::limit::declare_conn_plain_with(&block, 0, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::Load| {}).unwrap().into_iter().map(Arc::new).collect();
+    let has = |n: &str| zones.iter().any(|z| z.name() == n);
+    let args = ["c".to_string(), "2".to_string()];
     let top = StreamLevel { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::ConnPlain { zone: "c".into(), max: 2 }], ..StreamLevel::default() };
     let level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..top.clone() };
     let mut after = crate::stream_proxy::Server::default();
     level.apply(&mut after, &zones);
-    let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::conn_limit(&args, &[], &zones).unwrap()], ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
+    let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: crate::limit::built_conn(&[crate::limit::conn_plain(&args, &[], has).unwrap()], &zones), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
 
@@ -587,4 +588,35 @@ fn stream_certificate_caches_are_read_plain_by_directive_and_built_once() {
     let (a, b, d) = (&c.stream[0], &c.stream[1], &c.stream[2]);
     assert!(Arc::ptr_eq(a.certificate_cache.as_ref().unwrap(), b.certificate_cache.as_ref().unwrap()) && d.certificate_cache.is_none());
     assert!(Arc::ptr_eq(a.proxy_ssl_cache.as_ref().unwrap(), b.proxy_ssl_cache.as_ref().unwrap()) && !Arc::ptr_eq(a.proxy_ssl_cache.as_ref().unwrap(), d.proxy_ssl_cache.as_ref().unwrap()));
+}
+
+#[test]
+fn stream_log_formats_and_access_logs_are_read_plain_and_built_once() {
+    let dir = std::env::temp_dir().join(format!("twinx-stream-logs-plain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "events { } http { access_log all.log; server { listen 127.0.0.1:8080; } } stream { log_format a $remote_addr; log_format b escape=json x$bytes_sent; access_log all.log a; server { listen 127.0.0.1:9000; return a; } server { listen 127.0.0.1:9001; return a; } \
+        server { listen 127.0.0.1:9002; access_log all.log a buffer=4k gzip=2 if=$bytes_sent; access_log v_$bytes_sent.log b; access_log syslog:server=127.0.0.1 a; access_log syslog:server=127.0.0.1 a; return a; } server { listen 127.0.0.1:9003; access_log off; return a; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    use crate::stream_proxy::Piece::{Text, Var};
+    let formats = &read.stream_logs.formats;
+    assert_eq!((formats.len(), &formats["a"].line, &formats["b"].line), (2, &vec![Var("remote_addr".into())], &vec![Text("x".into()), Var("bytes_sent".into())]));
+    assert!(matches!((&formats["a"].escape, &formats["b"].escape), (Escape::Default, Escape::Json)));
+    assert_eq!(read.stream.iter().map(|r| (r.level.access_log.clone(), r.runtime.level.logs.len())).collect::<Vec<_>>(), [(vec![0], 0), (vec![0], 0), (vec![1, 2, 3, 4], 0), (vec![], 0)]);
+    assert_eq!(read.stream_logs.access.iter().map(|l| (l.format.as_str(), l.gzip, l.condition.clone())).collect::<Vec<_>>(), [("a", None, None), ("a", Some(2), Some(vec![Var("bytes_sent".into())])), ("b", None, None), ("a", None, None), ("a", None, None)]);
+    let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    let [a, b, own, off] = [0, 1, 2, 3].map(|i| &c.stream[i].logs);
+    assert_eq!((a.len(), b.len(), own.len(), off.len()), (1, 1, 4, 0));
+    assert!(Arc::ptr_eq(&a[0], &b[0]) && !Arc::ptr_eq(&a[0], &own[0]));
+    assert!([&own[0], &own[2], &own[3]].iter().all(|l| Arc::ptr_eq(&l.format, &a[0].format)) && !Arc::ptr_eq(&own[1].format, &a[0].format));
+    let file = |l: &crate::stream_proxy::AccessLog| target_file(&l.target).unwrap();
+    let crate::log::Target::File(http) = &c.servers[0].level.access_log[0].target else { panic!("a literal path is a file") };
+    assert!(Arc::ptr_eq(&file(&a[0]), &file(&own[0])) && Arc::ptr_eq(&file(&a[0]), http));
+    assert!(!Arc::ptr_eq(&file(&own[2]), &file(&own[3])) && target_file(&own[1].target).is_none());
+    assert!([&a[0], &own[0], &own[2], &own[3]].iter().all(|l| file(l).file.get().is_some()));
+    assert!(Arc::ptr_eq(a[0].buffer.as_ref().unwrap(), own[0].buffer.as_ref().unwrap()) && a[0].buffer.as_ref().unwrap().get().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    let clash = "http { access_log all.log combined buffer=4k; server { listen 127.0.0.1:8080; } } stream { log_format a $remote_addr; access_log all.log a buffer=8k; }";
+    assert!(build_text(clash).unwrap_err().contains("access_log \"all.log\" already defined with conflicting parameters in t.conf:1"));
 }
