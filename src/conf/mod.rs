@@ -942,6 +942,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     crate::geo::install(std::mem::take(&mut b.names.geos));
     crate::map::install(std::mem::take(&mut b.names.maps));
     crate::split::install(std::mem::take(&mut b.names.splits));
+    crate::vars::install_captures(std::mem::take(&mut b.names.captures));
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     let filled = b.replay(read);
     ssl::install(&mut config.servers);

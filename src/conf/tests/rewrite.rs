@@ -85,6 +85,18 @@ fn set_names_same_on_reload_and_in_parallel() {
     for t in threads { assert_eq!(t.join().unwrap(), first); }
     assert!(crate::vars::set_used());
     let mut set = Vec::new();
-    ["set_once", "set_once"].into_iter().for_each(|n| crate::vars::add_set(&mut set, n));
+    ["set_once", "set_once"].into_iter().for_each(|n| crate::vars::add_set(&mut set, &[], n));
     assert_eq!(set, ["set_once"]);
+}
+
+#[test]
+fn capture_names_same_on_reload_and_in_parallel_and_gone_without_the_regex() {
+    let built = || build_text("http { server {\nserver_name ~^(?<sn_capture_once>.+)$;\nlocation /x { return 200 $sn_capture_once; }\n} }").map(|_| ());
+    let first = built();
+    assert_eq!(first, Ok(()));
+    assert_eq!(built(), first);
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(built)).collect();
+    for t in threads { assert_eq!(t.join().unwrap(), first); }
+    let without = build_text("http { server {\nlocation /x { return 200 $sn_capture_once; }\n} }").map(|_| ());
+    assert!(without.unwrap_err().contains("unknown \"sn_capture_once\" variable"));
 }

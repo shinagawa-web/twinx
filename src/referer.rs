@@ -11,7 +11,7 @@ pub struct Referers {
 }
 
 impl Referers {
-    pub fn parse(args: &[String]) -> Result<Referers, String> {
+    pub fn parse(names: &mut crate::vars::Names, args: &[String]) -> Result<Referers, String> {
         let mut r = Referers::default();
         for a in args {
             match a.as_str() {
@@ -21,7 +21,7 @@ impl Referers {
                 _ => {
                     if let Some(re) = a.strip_prefix('~') {
                         let re = regex::Regex::new(&format!("(?i){}", crate::conf::pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
-                        crate::vars::add_captures(re.capture_names().flatten());
+                        crate::vars::add_captures(names, &re);
                         r.regexes.push(re);
                         continue;
                     }
@@ -81,7 +81,7 @@ mod tests {
     use super::*;
 
     fn referers(args: &str) -> Referers {
-        Referers::parse(&args.split(' ').map(String::from).collect::<Vec<_>>()).unwrap()
+        Referers::parse(&mut crate::vars::Names::default(), &args.split(' ').map(String::from).collect::<Vec<_>>()).unwrap()
     }
 
     #[test]
@@ -104,6 +104,6 @@ mod tests {
         r.add_server_names(&crate::conf::server_name("~^ba").unwrap().into_iter().chain(crate::conf::server_name("loc").unwrap()).collect::<Vec<_>>());
         for ok in ["http://EXAmple.org", "http://x.org/u", "http://BAr/x", "http://LOC:1"] { assert!(r.valid(Some(ok)), "{ok}"); }
         for bad in ["http://exaMple.org", "http://foobar", "loc", &format!("http://{}", "e".repeat(257))] { assert!(!r.valid(Some(bad)), "{bad}"); }
-        assert!(Referers::parse(&["ex*ample".to_string()]).unwrap_err().contains("invalid hostname or wildcard \"ex*ample\""));
+        assert!(Referers::parse(&mut crate::vars::Names::default(), &["ex*ample".to_string()]).unwrap_err().contains("invalid hostname or wildcard \"ex*ample\""));
     }
 }
