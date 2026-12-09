@@ -106,8 +106,8 @@ pub(super) fn target_file(target: &crate::stream_proxy::Target) -> Option<Arc<cr
     match target { crate::stream_proxy::Target::File(f) => Some(f.clone()), crate::stream_proxy::Target::Path(_) => None }
 }
 
-pub(super) fn stream_unimplemented(at: &str, what: String) -> Result<(), String> {
-    if crate::config::analyzing() { crate::config::note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
+pub(super) fn stream_unimplemented(notes: &mut crate::config::Notes, at: &str, what: String) -> Result<(), String> {
+    if notes.analyzing() { notes.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
 }
 
 pub(super) fn stream_reads(d: &Directive, ctx: u16) -> bool {
@@ -332,7 +332,7 @@ pub(super) fn stream_conn_limits(args: &[Vec<String>], zones: &[Arc<crate::limit
     Ok(limits)
 }
 
-pub(super) fn stream_level_plain(p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>) -> Result<bool, String> {
+pub(super) fn stream_level_plain(p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
     let at = |m: String| format!("{m} in {}", d.at);
     match d.name.as_str() {
         "pass" => match crate::stream_proxy::template_with(&d.args[0], maps) {
@@ -341,7 +341,7 @@ pub(super) fn stream_level_plain(p: &mut StreamLevel, d: &Directive, maps: &[Str
                 Some(addr) => p.pass_to = Some(vec![crate::stream_proxy::Piece::Text(crate::unix::show(&addr))]),
                 None => return Err(at(format!("invalid address \"{}\"", d.args[0]))),
             },
-            Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+            Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
         },
         "server_name" => {
             for n in &d.args {
@@ -380,12 +380,12 @@ pub(super) fn stream_level_plain(p: &mut StreamLevel, d: &Directive, maps: &[Str
                     if literal && local_addr(&d.args[0]).is_none() { return Err(at(format!("invalid address \"{}\"", d.args[0]))) }
                     p.bind = Some((pieces, d.args.len() == 2));
                 }
-                Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
             }
         }
         "return" => match crate::stream_proxy::template_with(&d.args[0], maps) {
             Ok(pieces) => p.ret = Some(pieces),
-            Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+            Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
         },
         "proxy_protocol" => p.proxy_protocol = flag(d).map_err(at)?,
         "proxy_timeout" => p.timeout = millis(&d.args[0]).map_err(at)?,
@@ -396,7 +396,7 @@ pub(super) fn stream_level_plain(p: &mut StreamLevel, d: &Directive, maps: &[Str
             let rate = match crate::stream_proxy::template_with(&d.args[0], maps) {
                 Ok(r) if r.iter().any(|r| matches!(r, crate::stream_proxy::Piece::Var(_))) => r,
                 Ok(_) => vec![crate::stream_proxy::Piece::Text(size(&d.args[0]).map_err(at)?.to_string())],
-                Err(name) => { stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; return Ok(true) }
+                Err(name) => { stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; return Ok(true) }
             };
             if d.name == "proxy_download_rate" { p.download_rate = rate } else { p.upload_rate = rate }
         }
@@ -477,7 +477,7 @@ impl StreamUpstream {
     }
 }
 
-pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], zones: &mut HashMap<String, u64>, resolver: &mut dyn FnMut(&Directive) -> Result<(), String>) -> Result<StreamUpstream, String> {
+pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], zones: &mut HashMap<String, u64>, notes: &mut crate::config::Notes, resolver: &mut dyn FnMut(&Directive) -> Result<(), String>) -> Result<StreamUpstream, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut upstream = StreamUpstream { name: d.args[0].clone(), ..StreamUpstream::default() };
     let mut hashed = false;
@@ -497,7 +497,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
             };
             let key = match crate::stream_proxy::template_with(&e.args[0], names) {
                 Ok(key) => key,
-                Err(n) => { stream_unimplemented(&e.at, format!("the value of ${n} is not known: twinx does not provide it"))?; Vec::new() }
+                Err(n) => { stream_unimplemented(notes, &e.at, format!("the value of ${n} is not known: twinx does not provide it"))?; Vec::new() }
             };
             upstream.balance = if consistent { crate::stream_proxy::Balance::Consistent(key, Vec::new()) } else { crate::stream_proxy::Balance::Hash(key) };
             hashed = true;
@@ -535,18 +535,18 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
         if e.name != "server" {
             check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream))?;
-            stream_unimplemented(&e.at, not_implemented(&e.name))?;
+            stream_unimplemented(notes, &e.at, not_implemented(&e.name))?;
             continue
         }
         check_directive(e, SUPS)?;
         match stream_peer(host, &e.args) {
             Ok(Ok((p, None))) => upstream.peers.push(p),
             Ok(Ok((peer, Some((name, port, service))))) => upstream.resolving.push((crate::stream_proxy::Resolving { peer, host: name, port, service }, e.at.clone())),
-            Ok(Err(m)) => stream_unimplemented(&e.at, m)?,
+            Ok(Err(m)) => stream_unimplemented(notes, &e.at, m)?,
             Err(m) => return Err(format!("{m} in {}", e.at)),
         }
     }
-    if upstream.peers.is_empty() && upstream.resolving.is_empty() && !crate::config::analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.at)) }
+    if upstream.peers.is_empty() && upstream.resolving.is_empty() && !notes.analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.at)) }
     Ok(upstream)
 }
 
@@ -578,7 +578,7 @@ impl Builder<'_> {
             let source = match d.args.len() {
                 2 => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => Some(pieces),
-                    Err(n) => { stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?; continue }
+                    Err(n) => { self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?; continue }
                 },
                 _ => None,
             };
@@ -589,7 +589,7 @@ impl Builder<'_> {
             let parts = crate::split::parts(d.block.as_deref().unwrap_or_default(), &d.at)?;
             match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                 Ok(source) => parsed.2.push((name.to_ascii_lowercase(), source, parts)),
-                Err(n) => stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
+                Err(n) => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
             }
         }
         for d in maps {
@@ -599,13 +599,13 @@ impl Builder<'_> {
             let template = |v: &str| crate::stream_proxy::template_with(v, &names).map_err(|n| { unknown.borrow_mut().get_or_insert(n); String::new() });
             match crate::map::parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &template) {
                 Ok(map) => parsed.0.push((name.to_ascii_lowercase(), map)),
-                Err(_) if let Some(n) = unknown.take() => stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
+                Err(_) if let Some(n) = unknown.take() => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
                 Err(e) => return Err(if e.contains(" in ") { e } else { format!("{e} in {}", d.at) }),
             }
         }
         for d in block.iter().filter(|d| d.name == "limit_conn_zone" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
-            if let Err(n) = crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) { stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))? }
+            if let Err(n) = crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) { self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))? }
         }
         let names = self.stream_maps.clone();
         let min = 8 * self.host.page_size();
@@ -617,7 +617,10 @@ impl Builder<'_> {
             if self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(&d.args[0])) { return Err(format!("duplicate upstream \"{}\" in {}", d.args[0], d.at)) }
             let (host, names) = (self.host, self.stream_maps.clone());
             let mut resolver = None;
-            let plain = stream_upstream_block(host, d, &names, &mut zones, &mut |e| { resolver = Some(self.resolver(e)?); Ok(()) })?;
+            let mut notes = self.notes();
+            let plain = stream_upstream_block(host, d, &names, &mut zones, &mut notes, &mut |e| { resolver = Some(self.resolver(e)?); Ok(()) });
+            self.keep(notes);
+            let plain = plain?;
             let mut stream_resolver = None;
             if let Some((_, at)) = plain.resolving.first() {
                 if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
@@ -733,12 +736,15 @@ impl Builder<'_> {
             }
             self.check(d, ctx)?;
             once(&block[..i], d)?;
-            if stream_level_plain(&mut p, d, &self.stream_maps, &mut self.obsolete)? { continue }
+            let mut notes = self.notes();
+            let read = stream_level_plain(&mut p, d, &self.stream_maps, &mut self.obsolete, &mut notes);
+            self.keep(notes);
+            if read? { continue }
             let at = |m: String| format!("{m} in {}", d.at);
             match d.name.as_str() {
                 "proxy_pass" if d.args[0].contains('$') => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => { p.pass_var = Some(pieces); s.groups = Arc::new(self.stream_groups.clone()) }
-                    Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                    Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "proxy_pass" => {
                     p.pass_name = Some(d.args[0].clone());
@@ -746,7 +752,7 @@ impl Builder<'_> {
                         Some(group) => s.group = Some(group.clone()),
                         None => match stream_upstream(self.host, &d.args[0]) {
                             Ok(addr) => p.pass = Some(addr),
-                            Err(m) => stream_unimplemented(&d.at, m)?,
+                            Err(m) => self.unimplemented_stream(&d.at, m)?,
                         },
                     }
                 }
@@ -766,7 +772,7 @@ impl Builder<'_> {
                 "proxy_ssl_certificate" | "proxy_ssl_certificate_key" => {
                     let pieces = match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                         Ok(pieces) => pieces,
-                        Err(name) => { stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; continue }
+                        Err(name) => { self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; continue }
                     };
                     if d.name == "proxy_ssl_certificate" { p.proxy_tls.files.0 = Some(pieces) } else { p.proxy_tls.files.1 = Some(pieces) }
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
@@ -792,7 +798,7 @@ impl Builder<'_> {
                 }
                 "proxy_ssl_name" => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => p.proxy_tls.name = Some(pieces),
-                    Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                    Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "proxy_ssl_conf_command" => {
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
@@ -842,7 +848,7 @@ impl Builder<'_> {
                 }
                 "set" => match crate::stream_proxy::template_with(&d.args[1], &self.stream_maps) {
                     Ok(pieces) => p.sets.push((d.args[0][1..].to_ascii_lowercase(), pieces)),
-                    Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                    Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "set_real_ip_from" => p.real_ip_from.extend(real_ip_from(self.host, &d.args[0]).map_err(at)?),
                 "allow" | "deny" => access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow")),
@@ -862,7 +868,7 @@ impl Builder<'_> {
                     let line = &d.args[1 + escape.is_some() as usize..].concat();
                     match crate::stream_proxy::template_with(line, &self.stream_maps) {
                         Ok(line) => { self.stream_formats.insert(d.args[0].clone(), Arc::new(crate::stream_proxy::Format { line, escape: escape.unwrap_or(Escape::Default) })); }
-                        Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                        Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     }
                 }
                 "access_log" => match self.stream_access_log(&d.args, &d.at) {
@@ -871,7 +877,7 @@ impl Builder<'_> {
                         l.0.extend(log);
                         l.1.push(d.args.clone());
                     }
-                    Err(Ok(name)) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
+                    Err(Ok(name)) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     Err(Err(m)) => return Err(at(m)),
                 },
                 _ => {}

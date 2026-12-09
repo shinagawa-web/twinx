@@ -16,7 +16,10 @@ impl Builder<'_> {
             for s in block.iter().filter(|s| s.name == "resolver" || s.name == "resolver_timeout") {
                 if s.name == "resolver" { Resolver::parse(&s.args, &s.at).map_err(|e| format!("{e} in {}", s.at))?; } else { millis(&s.args[0]).map_err(|e| format!("{e} in {}", s.at))?; }
             }
-            let plain = http_upstream(self.host, d)?;
+            let mut notes = self.notes();
+            let plain = http_upstream(self.host, d, &mut notes);
+            self.keep(notes);
+            let plain = plain?;
             let resolving_at = plain.resolving.first().map(|r| r.1.clone());
             let (zones, sticky, hash) = (plain.zones.clone(), plain.sticky.clone(), plain.hash.clone());
             let mut upstream = plain.build();
