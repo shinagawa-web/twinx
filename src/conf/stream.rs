@@ -534,7 +534,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         }
         if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
         if e.name != "server" {
-            check_unread(std::slice::from_ref(e), Some(Context::StreamUpstream), notes)?;
+            note_inside(std::slice::from_ref(e), Some(Context::StreamUpstream), notes)?;
             stream_unimplemented(notes, &e.at, not_implemented(&e.name))?;
             continue
         }
@@ -731,7 +731,7 @@ impl Builder<'_> {
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 let mut notes = self.notes();
-                let unread = check_unread(std::slice::from_ref(d), Some(context), &mut notes);
+                let unread = note_inside(std::slice::from_ref(d), Some(context), &mut notes);
                 self.keep(notes);
                 unread?;
                 if !self.analysis { return Err(format!("{} in {}", not_implemented(&d.name), d.at)) }
@@ -753,6 +753,10 @@ impl Builder<'_> {
                     p.pass_name = Some(d.args[0].clone());
                     match self.stream_groups.iter().find(|g| g.name.eq_ignore_ascii_case(&d.args[0])) {
                         Some(group) => s.group = Some(group.clone()),
+                        None if d.args[0].rsplit_once(':').is_some_and(|(name, _)| self.stream_groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))) => {
+                            let (name, port) = d.args[0].rsplit_once(':').unwrap_or_default();
+                            return Err(at(port_refused(name, port)));
+                        }
                         None => match stream_upstream(self.host, &d.args[0]) {
                             Ok(addr) => p.pass = Some(addr),
                             Err(m) => self.unimplemented_stream(&d.at, m)?,

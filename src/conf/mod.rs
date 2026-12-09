@@ -8,8 +8,9 @@ use std::time::Duration;
 use crate::config::Directive;
 use crate::host::Host;
 use crate::nginx_directives::Context;
-use twinx_engine::directive_checks::{Refusal, nginx_has, nginx_refusal, nginx_takes};
-use twinx_engine::directive_notes::{not_implemented, unimplemented_note};
+use twinx_engine::directive_checks::{Refusal, nginx_has, nginx_takes};
+use twinx_engine::directive_notes::not_implemented;
+use twinx_engine::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
 use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
@@ -1156,8 +1157,6 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
     Ok(())
 }
 
-const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
-
 fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Skips, user: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<Vec<Directive>, String> {
     let mut out = Vec::with_capacity(block.len());
     let mut kept = Vec::new();
@@ -1172,23 +1171,18 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
     for d in block {
         if !directives().any(|s| s.0 == d.name) {
             let name = &d.name;
-            refuse_unread(d, ctx)?;
+            note_unread(d, ctx, notes)?;
             if nginx_has(name) {
                 if let Some(level) = level {
                     let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                     kept.push(Skipped { name: name.clone(), args: d.args.clone(), file: file.into(), line, level });
                 }
             }
-            notes.note(&d.at, unimplemented_note(name));
             if let Some(var) = defined_variable(d) {
                 crate::vars::add_user(user, var);
-                notes.note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
             }
-            if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
-                check_unread(inner, Some(inner_ctx), notes)?;
-                if inner_ctx == Context::Stream {
-                    check_stream_variables(inner)?;
-                }
+            if let (Some(inner), Some(Context::Stream)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
+                check_stream_variables(inner)?;
             }
             continue;
         }
@@ -1198,25 +1192,6 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
     }
     if !kept.is_empty() { skips.insert(out.as_ptr() as usize, kept); }
     Ok(out)
-}
-
-fn check_unread(block: &[Directive], ctx: Option<Context>, notes: &mut crate::config::Notes) -> Result<(), String> {
-    for d in block {
-        let name = &d.name;
-        refuse_unread(d, ctx)?;
-        notes.note(&d.at, unimplemented_note(name));
-        if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
-            check_unread(inner, Some(inner_ctx), notes)?;
-        }
-    }
-    Ok(())
-}
-
-fn refuse_unread(d: &Directive, ctx: Option<Context>) -> Result<(), String> {
-    match nginx_refusal(&d.name, ctx, d.args.len(), None) {
-        Some(r @ (Refusal::NotAllowed | Refusal::Arguments)) => Err(format!("{} in {}", r.text(&d.name), d.at)),
-        _ => Ok(()),
-    }
 }
 
 fn engine_context(ctx: u16) -> Option<Context> {
@@ -1239,53 +1214,8 @@ fn engine_context(ctx: u16) -> Option<Context> {
     })
 }
 
-fn inner_context(ctx: Context, name: &str) -> Option<Context> {
-    use Context::*;
-    Some(match (ctx, name) {
-        (Main, "events") => Events,
-        (Main, "http") => Http,
-        (Main, "stream") => Stream,
-        (Main, "mail") => Mail,
-        (Http, "server") => HttpServer,
-        (Http, "upstream") => HttpUpstream,
-        (HttpServer | HttpLocation, "location") => HttpLocation,
-        (HttpServer, "if") => HttpServerIf,
-        (HttpLocation, "if") => HttpLocationIf,
-        (HttpLocation, "limit_except") => HttpLimitExcept,
-        (Stream, "server") => StreamServer,
-        (Stream, "upstream") => StreamUpstream,
-        (Mail, "server") => MailServer,
-        _ => return None,
-    })
-}
-
 fn check_directive(d: &Directive, ctx: u16) -> Result<(), String> {
-    let at = &d.at;
-    let named = || directives().filter(|s| s.0 == d.name);
-    let spec = named().find(|s| s.1 & ctx != 0).or_else(|| named().next());
-    let (n, nginx_ctx) = (d.args.len(), engine_context(ctx));
-    let refuse = |r: Refusal| Err(format!("{} in {at}", r.text(&d.name)));
-    let Some((_, where_, min, max, block)) = spec else {
-        return match nginx_has(&d.name) {
-            true if !nginx_takes(&d.name, nginx_ctx, n) => refuse(Refusal::Arguments),
-            true => Err(format!("{} in {at}", not_implemented(&d.name))),
-            false => refuse(Refusal::Unknown),
-        };
-    };
-    if where_ & ctx == 0 { return refuse(Refusal::NotAllowed); }
-    if d.block.is_some() != *block { return refuse(if *block { Refusal::NoOpening } else { Refusal::NotTerminated }); }
-    if n < *min || n > *max || !nginx_takes(&d.name, nginx_ctx, n) { return refuse(Refusal::Arguments); }
-    Ok(())
-}
-
-fn defined_variable(d: &Directive) -> Option<&str> {
-    let arg = match d.name.as_str() {
-        "perl_set" | "js_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
-        _ => None,
-    }?;
-    let name = arg.strip_prefix('$')?;
-    let name = name.strip_prefix('{').and_then(|n| n.strip_suffix('}')).unwrap_or(name);
-    (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(name)
+    engine_context(ctx).map_or(Ok(()), |c| twinx_engine::check::check_directive(d, c))
 }
 
 #[derive(Default)]
@@ -1488,10 +1418,23 @@ impl Builder<'_> {
             implicit.insert(key, up.clone());
             Ok(up)
         };
-        let upstream = self.upstreams.get(host).cloned().map_or_else(implicit, Ok);
+        let upstream = self.group(host)?.map_or_else(implicit, Ok);
         let upstream = upstream.map_err(|_| format!("host not found in upstream \"{host}\""))?;
         Ok(Proxy { host: host.to_string(), ssl, upstream, uri, url: None, grpc: false, groups: HashMap::new(), implicit: Implicit::default() })
     }
+
+    fn group(&self, host: &str) -> Result<Option<Arc<Upstream>>, String> {
+        let named = |name: &str| self.upstreams.iter().find(|u| u.0.eq_ignore_ascii_case(name)).map(|u| u.1.clone());
+        if let Some(up) = named(host) { return Ok(Some(up)) }
+        match host.rsplit_once(':') {
+            Some((name, port)) if named(name).is_some() => Err(port_refused(name, port)),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub(crate) fn port_refused(name: &str, port: &str) -> String {
+    format!("upstream \"{name}\" may not have port {}", port.parse::<u16>().map_or_else(|_| port.to_string(), |p| p.to_string()))
 }
 
 impl Config {

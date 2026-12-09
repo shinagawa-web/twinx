@@ -1,4 +1,4 @@
-use crate::config::Directive;
+use crate::config::{Directive, Notes};
 use crate::directive_checks::{Refusal, nginx_has, nginx_refusal, nginx_takes};
 use crate::directive_notes::{not_implemented, unimplemented_note};
 use crate::nginx_directives::Context;
@@ -13,9 +13,9 @@ pub struct Checked {
 }
 
 pub fn check(main: &[Directive]) -> Checked {
-    let mut notes = Vec::new();
-    let error = note_unread(main, Some(Context::Main), &mut notes).and_then(|()| check_read(main, Some(Context::Main))).err();
-    Checked { error, notes }
+    let mut notes = Notes::taking();
+    let error = note_block(main, Some(Context::Main), &mut notes).and_then(|()| check_read(main, Some(Context::Main))).err();
+    Checked { error, notes: notes.into_vec().into_iter().map(|n| (n.at, n.what)).collect() }
 }
 
 pub fn inner_context(ctx: Context, name: &str) -> Option<Context> {
@@ -74,32 +74,38 @@ pub fn check_directive(d: &Directive, ctx: Context) -> Result<(), String> {
     Ok(())
 }
 
-fn note_unread(block: &[Directive], ctx: Option<Context>, notes: &mut Vec<(String, String)>) -> Result<(), String> {
+fn note_block(block: &[Directive], ctx: Option<Context>, notes: &mut Notes) -> Result<(), String> {
     for d in block {
         let name = &d.name;
         if twinx_has(name) {
             if let Some(inner) = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&name.as_str())) {
-                note_unread(inner, ctx.and_then(|c| inner_context(c, name)), notes)?;
+                note_block(inner, ctx.and_then(|c| inner_context(c, name)), notes)?;
             }
             continue;
         }
-        refuse_unread(d, ctx)?;
-        notes.push((d.at.clone(), unimplemented_note(name)));
-        if let Some(var) = defined_variable(d) {
-            notes.push((d.at.clone(), format!("the value of ${var} (\"{name}\") is not known")));
-        }
-        if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
-            note_inside(inner, Some(inner_ctx), notes)?;
-        }
+        note_unread(d, ctx, notes)?;
     }
     Ok(())
 }
 
-fn note_inside(block: &[Directive], ctx: Option<Context>, notes: &mut Vec<(String, String)>) -> Result<(), String> {
+pub fn note_unread(d: &Directive, ctx: Option<Context>, notes: &mut Notes) -> Result<(), String> {
+    let name = &d.name;
+    refuse_unread(d, ctx)?;
+    notes.note(&d.at, unimplemented_note(name));
+    if let Some(var) = defined_variable(d) {
+        notes.note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
+    }
+    if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
+        note_inside(inner, Some(inner_ctx), notes)?;
+    }
+    Ok(())
+}
+
+pub fn note_inside(block: &[Directive], ctx: Option<Context>, notes: &mut Notes) -> Result<(), String> {
     for d in block {
         let name = &d.name;
         refuse_unread(d, ctx)?;
-        notes.push((d.at.clone(), unimplemented_note(name)));
+        notes.note(&d.at, unimplemented_note(name));
         if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
             note_inside(inner, Some(inner_ctx), notes)?;
         }
