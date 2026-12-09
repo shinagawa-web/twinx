@@ -403,3 +403,29 @@ fn plain_levels_convert_to_the_runtime_levels() {
     assert_eq!(plain[0].locations[3].error_log.len(), 2);
     assert!(c.servers[0].locations[0].level.proxy.is_some() && c.servers[1].locations[1].level.scgi);
 }
+
+#[test]
+fn cache_paths_read_plain_zone_specs() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = parse("events { } http { proxy_cache_path c/ levels=1:2 keys_zone=Z:1m inactive=30s max_size=5m use_temp_path=off; fastcgi_cache_path f keys_zone=F:2m; }", Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, &Default::default(), None).unwrap_or_else(|r| panic!("{}", r.error));
+    let manager = crate::cache::Manager::default();
+    assert_eq!(read.zones["Z"], super::super::cache::CacheZonePlain { path: dir.join("c"), levels: vec![1, 2], size: 1 << 20, inactive: 30, limits: (5 << 20, 0), manager: (manager, manager, false), tag: "proxy" });
+    assert_eq!(read.zones["F"], super::super::cache::CacheZonePlain { path: dir.join("f"), levels: Vec::new(), size: 2 << 20, inactive: 600, limits: (u64::MAX, 0), manager: (manager, manager, true), tag: "fastcgi" });
+    assert_eq!(read.zones.len(), 2);
+    assert!(read.config.caches.is_empty());
+}
+
+#[test]
+fn every_level_and_the_config_share_one_cache_zone_arc() {
+    let c = build_text("events { } http { proxy_cache_path c keys_zone=Z:1m; uwsgi_cache_path u keys_zone=U:1m; proxy_cache Z; server { listen 127.0.0.1:8080; uwsgi_cache U; location /a { proxy_cache $arg_z; } location /b { proxy_cache Z; } } server { listen 127.0.0.1:8081; location /c { } } }").unwrap();
+    assert_eq!(c.caches.len(), 2);
+    let cached = |tag: &str| c.caches.iter().find(|z| z.tag == tag).unwrap().clone();
+    let fixed = |z: &Option<CacheZone>| match z { Some(CacheZone::Fixed(z)) => z.clone(), z => panic!("{z:?}") };
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    for l in [&s.level, &s.locations[1].level, &t.level, &t.locations[0].level] { assert!(Arc::ptr_eq(&cached("proxy"), &fixed(&l.proxy_cache))) }
+    for l in [&s.level, &s.locations[0].level, &s.locations[1].level] { assert!(Arc::ptr_eq(&cached("uwsgi"), &fixed(&l.uwsgi_cache))) }
+    let Some(CacheZone::Named(_, _, zones)) = &s.locations[0].level.proxy_cache else { panic!("not named") };
+    assert!(Arc::ptr_eq(&cached("proxy"), &zones["Z"]) && Arc::ptr_eq(&cached("uwsgi"), &zones["U"]));
+}

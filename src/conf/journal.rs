@@ -22,6 +22,7 @@ pub(super) enum Load {
     Tls(ssl::Load),
     Shm(shm::Load),
     Zone(zone::Load),
+    Cache(zone::CacheLoad),
     File(quic::Load),
     Module(main::Load),
 }
@@ -34,12 +35,13 @@ pub(super) enum Event {
 }
 
 impl Load {
-    fn run(self, names: &crate::vars::Names, built: &mut ssl::Built) -> Result<(), String> {
+    fn run(self, names: &crate::vars::Names, built: &mut ssl::Built, zones: &cache::BuiltCacheZones) -> Result<(), String> {
         match self {
             Load::Log(l) => l.run(),
             Load::Tls(l) => l.run_into(names, built),
             Load::Shm(l) => l.run(),
             Load::Zone(l) => l.run(),
+            Load::Cache(l) => l.run(zones),
             Load::File(l) => l.run(),
             Load::Module(l) => l.run(),
         }
@@ -47,29 +49,29 @@ impl Load {
 }
 
 pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<(), String> {
-    replay_in(journal, read, &crate::vars::Names::default(), &mut ssl::Built::default())
+    replay_in(journal, read, &crate::vars::Names::default(), &mut ssl::Built::default(), &HashMap::new())
 }
 
-fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, built: &mut ssl::Built) -> Result<(), String> {
+fn replay_in(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, built: &mut ssl::Built, zones: &cache::BuiltCacheZones) -> Result<(), String> {
     let mut last = Vec::new();
     let mut open: Vec<(Block, Load)> = Vec::new();
     for event in journal {
         match event {
             Event::Load(Phase::CycleEnd, load) => last.push(load),
             Event::Load(Phase::BlockEnd(block), load) => open.push((block, load)),
-            Event::Load(Phase::Directive, load) => load.run(names, built)?,
+            Event::Load(Phase::Directive, load) => load.run(names, built, zones)?,
             Event::End(block) => {
                 let (mut ended, rest): (Vec<_>, Vec<_>) = open.into_iter().partition(|(b, _)| *b == block);
                 open = rest;
                 ended.sort_by_key(|(_, load)| merged(load));
-                ended.into_iter().try_for_each(|(_, load)| load.run(names, built))?;
+                ended.into_iter().try_for_each(|(_, load)| load.run(names, built, zones))?;
             }
             Event::Refused { at, message } => return Err(format!("{message} in {at}")),
         }
     }
     read?;
     last.sort_by_key(|load| !matches!(load, Load::Log(_)));
-    last.into_iter().try_for_each(|load| load.run(names, built))
+    last.into_iter().try_for_each(|load| load.run(names, built, zones))
 }
 
 fn merged(load: &Load) -> u8 {
@@ -80,7 +82,7 @@ fn merged(load: &Load) -> u8 {
     }
 }
 
-pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, mut built: ssl::Built) -> (Result<(), String>, ssl::Built) {
-    let result = replay_in(journal, read, names, &mut built);
+pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, mut built: ssl::Built, zones: &cache::BuiltCacheZones) -> (Result<(), String>, ssl::Built) {
+    let result = replay_in(journal, read, names, &mut built, zones);
     (result, built)
 }

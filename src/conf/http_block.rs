@@ -90,12 +90,8 @@ impl Builder<'_> {
             if self.zones.get(&name).is_some_and(|z| z.tag != tag) { return Err(format!("the shared memory zone \"{name}\" is already declared for a different use in {}", d.at)); }
             if self.zones.contains_key(&name) { return Err(format!("duplicate zone \"{name}\" in {}", d.at)); }
             cache_paths.push((path.clone(), d.at.clone()));
-            let mut zone = crate::cache::Zone::unshared(path, &levels, inactive, limits, manager);
-            zone.tag = tag;
-            let zone = Arc::new(zone);
-            let (shared, named) = (Arc::clone(&zone), name.clone());
-            self.record_zone(Box::new(move || shared.share(&named, size)));
-            self.zones.insert(name, zone);
+            self.record_cache_zone(name.clone(), size);
+            self.zones.insert(name, super::cache::CacheZonePlain { path, levels, size, inactive, limits, manager, tag });
         }
         let names = block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "server_name");
         for found in names.flat_map(|d| d.args.iter()).filter(|n| n.starts_with('~')).filter_map(|n| server_name(n).ok()) { super::location::regex_captures(&mut self.names, &found) }
