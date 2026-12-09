@@ -27,7 +27,9 @@ pub(super) type AccessLogs = HashMap<usize, Vec<Arc<AccessLog>>>;
 
 pub(super) type ErrorLogs = HashMap<usize, Vec<(Arc<crate::log::Log>, usize)>>;
 
-pub(super) type CertCaches = HashMap<usize, Option<Arc<crate::tls::CertCache>>>;
+pub(super) type CertCaches = HashMap<usize, Option<[u64; 3]>>;
+
+pub(super) type BuiltCertCaches = HashMap<usize, Option<Arc<crate::tls::CertCache>>>;
 
 pub(super) type Limits = (HashMap<usize, Vec<crate::limit::Limit>>, HashMap<usize, Vec<crate::limit::ConnLimit>>);
 
@@ -53,7 +55,7 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 
 type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4], <kind::Runtime as kind::Kind>::CertCache);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches): (&HashMap<usize, quic::HostKey>, &CertCaches), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &Limits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &Limits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
     let (mut files, mut logs, mut resolvers, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let resolver: fn(&[String]) -> Result<Option<Arc<Resolver>>, String> = if names.analyzing { analyzed_resolver } else { resolver };
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());

@@ -1035,8 +1035,9 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
 
 fn build_read(read: Read) -> Result<Config, Refused> {
     let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain, quic_keys, passes, limits, access_logs, error_logs, cert_caches, zones } = read;
+    let cert_caches: plain::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::new(zones), &names);
-    let (filled, built) = journal::replay_names(journal, error, &names);
+    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches));
     built.install(&mut config);
     match filled {
         Ok(()) => {

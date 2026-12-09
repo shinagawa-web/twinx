@@ -494,3 +494,23 @@ fn ssl_to_is_built_from_its_plain_value() {
     assert_eq!(build_text("http { proxy_ssl_verify_depth x; }").unwrap_err(), "invalid value \"x\" in \"proxy_ssl_verify_depth\" directive in t.conf:1");
     assert_eq!(build_text("http { uwsgi_ssl_verify maybe; }").unwrap_err(), "invalid value \"maybe\" in \"uwsgi_ssl_verify\" directive, it must be \"on\" or \"off\" in t.conf:1");
 }
+
+#[test]
+fn ssl_certificate_cache_reads_plain_parameters() {
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["max=4".into(), "inactive=1s".into(), "valid=2s".into()]), Ok(Some([4, 1, 2])));
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["max=9".into()]), Ok(Some([9, 10, 60])));
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["off".into()]), Ok(None));
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["valid=2s".into()]).unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter");
+}
+
+#[test]
+fn inheriting_levels_share_one_certificate_cache() {
+    let c = build_text("events { } http { ssl_certificate_cache max=4; server { listen 127.0.0.1:8080; location /a { location /a/b { } } } server { listen 127.0.0.1:8081; ssl_certificate_cache max=4; location /c { } } server { listen 127.0.0.1:8082; ssl_certificate_cache off; } }").unwrap();
+    let cache = |l: &Level| l.ssl_certificate_cache.clone().unwrap();
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    let http = cache(&s.level);
+    for l in [&s.locations[0].level, &s.locations[1].level] { assert!(Arc::ptr_eq(&http, &cache(l))) }
+    assert!(!Arc::ptr_eq(&http, &cache(&t.level)));
+    assert!(Arc::ptr_eq(&cache(&t.level), &cache(&t.locations[0].level)));
+    assert!(c.servers[2].level.ssl_certificate_cache.is_none());
+}

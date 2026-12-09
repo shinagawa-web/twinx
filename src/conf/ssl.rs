@@ -145,6 +145,14 @@ pub(super) fn ssl_to(name: &str) -> Option<(usize, &str)> {
 }
 
 pub(super) fn cert_cache(name: &str, args: &[String]) -> Result<Option<Arc<crate::tls::CertCache>>, String> {
+    Ok(cert_cache_params(name, args)?.map(cert_cache_of))
+}
+
+pub(super) fn cert_cache_of([max, inactive, valid]: [u64; 3]) -> Arc<crate::tls::CertCache> {
+    Arc::new(crate::tls::CertCache::new(max as usize, valid, inactive))
+}
+
+pub(super) fn cert_cache_params(name: &str, args: &[String]) -> Result<Option<[u64; 3]>, String> {
     let mut values = [("max", 0), ("inactive", 10), ("valid", 60)];
     for a in args {
         if a == "off" { return Ok(None); }
@@ -155,7 +163,7 @@ pub(super) fn cert_cache(name: &str, args: &[String]) -> Result<Option<Arc<crate
     }
     let [max, inactive, valid] = values.map(|v| v.1 as u64);
     if max == 0 { return Err(format!("\"{name}\" must have the \"max\" parameter")); }
-    Ok(Some(Arc::new(crate::tls::CertCache::new(max as usize, valid, inactive))))
+    Ok(Some([max, inactive, valid]))
 }
 
 pub(super) fn protocols(args: &[String]) -> Result<[bool; 2], String> {
@@ -375,7 +383,7 @@ impl Builder<'_> {
             "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
             "ssl_certificate_cache" => {
                 let id = std::ptr::from_ref(d) as usize;
-                self.cert_caches.insert(id, cert_cache(&d.name, &d.args).map_err(at)?);
+                self.cert_caches.insert(id, cert_cache_params(&d.name, &d.args).map_err(at)?);
                 level.ssl_certificate_cache_id = Some(id);
             }
             n if ssl_to(n).is_some() => {
@@ -410,7 +418,7 @@ mod tests {
 pub(super) enum Load {
     Dhparam(PathBuf),
     Ciphers { list: String, protocols: [bool; 2], at: String },
-    Server { load: Box<ServerLoad>, commands: Vec<(String, String)>, strict: bool, dhparam: Option<PathBuf> },
+    Server { load: Box<ServerLoad>, commands: Vec<(String, String)>, strict: bool, dhparam: Option<PathBuf>, cache: Option<usize> },
     Client { load: Box<ClientLoad>, slot: Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>, after: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>> },
     OcspZone { name: String, size: u64, at: String },
     Mail(Box<MailLoad>),
@@ -510,12 +518,17 @@ pub(super) struct ServerLoad {
 
 #[derive(Default)]
 pub(super) struct Built {
+    cert_caches: super::plain::BuiltCertCaches,
     servers: Vec<Option<crate::tls::ServerTls>>,
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
 }
 
 impl Built {
+    pub(super) fn with_cert_caches(cert_caches: super::plain::BuiltCertCaches) -> Built {
+        Built { cert_caches, ..Built::default() }
+    }
+
     pub(super) fn install(self, config: &mut Config) {
         for (server, tls) in config.servers.iter_mut().zip(self.servers) { server.tls = tls; }
         for (index, tls) in self.mail {
@@ -539,8 +552,9 @@ impl Load {
                 Err(e) if e.ends_with("is not implemented by twinx") => Err(format!("{e} in {at}")),
                 _ => Ok(()),
             },
-            Load::Server { load, commands, strict, dhparam } => {
+            Load::Server { load, commands, strict, dhparam, cache } => {
                 let ServerLoad { mut files, passwords, named, trust, mut options } = *load;
+                let named = named.map(|(_, prefix)| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
                 let plain = options.clone();
                 let extra = match server_conf_commands("ssl_conf_command", &commands, &mut options) {
                     Err(_) if !strict => Ok([Vec::new(), Vec::new()]),

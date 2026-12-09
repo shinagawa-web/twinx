@@ -80,8 +80,7 @@ fn merged(load: &Load) -> u8 {
     }
 }
 
-pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names) -> (Result<(), String>, ssl::Built) {
-    let mut built = ssl::Built::default();
+pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names, mut built: ssl::Built) -> (Result<(), String>, ssl::Built) {
     let result = replay_in(journal, read, names, &mut built);
     (result, built)
 }
