@@ -393,6 +393,7 @@ impl StreamsState {
                 if let Some(SendState::ResetSent) = e.get().as_ref().map(|s| s.state) {
                     e.remove_entry();
                     self.stream_freed(id, StreamHalf::Send);
+                    self.events.push_back(StreamEvent::Finished { id });
                 }
             }
         }
