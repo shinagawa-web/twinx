@@ -62,3 +62,15 @@ fn core_answer_directives() {
     let d = build_text("http { server { } }").unwrap();
     assert_eq!((d.servers[0].level.lingering_time, d.servers[0].level.lingering_timeout, d.servers[0].level.keepalive_min_timeout), (Duration::from_secs(30), Duration::from_secs(5), Duration::ZERO));
 }
+
+#[test]
+fn map_and_split_variables_resolve_in_later_directives_across_a_reload() {
+    let text = |v: &str| format!("http {{ map $uri $read_map {{ default m{v}; }} split_clients $uri $read_split {{ * s{v}; }} server {{ location / {{ return 200 $read_map$read_split; }} }} }}");
+    let body = |c: &Config| c.servers[0].locations[0].level.script.iter().find_map(|s| if let Op::Return(_, t, _) = s { Some(t.render(&crate::vars::tests::request(), &crate::vars::Sent::default())) } else { None }).unwrap();
+    let first = build_text(&text("1")).unwrap();
+    assert_eq!(body(&first), "m1s1");
+    let second = build_text(&text("2")).unwrap();
+    assert_eq!((body(&first), body(&second)), ("m1s1".to_string(), "m2s2".to_string()));
+    assert_eq!(Template::parse("$read_map$read_split").unwrap().render(&crate::vars::tests::request(), &crate::vars::Sent::default()), "m2s2");
+    assert!(build_text("http { server { location / { return 200 $read_missing_map; } } }").unwrap_err().starts_with("unknown \"read_missing_map\" variable"));
+}
