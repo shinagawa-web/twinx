@@ -45,7 +45,7 @@ impl Builder<'_> {
         let Some(path) = plain else { return Ok(None) };
         let key = HostKey::default();
         let load = Load { path: self.prefix.join(path), at: at.to_string(), key: key.clone() };
-        if crate::config::analyzing() { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))) } else { load.run()? }
+        if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))) } else { load.run()? }
         Ok(Some(key))
     }
 }

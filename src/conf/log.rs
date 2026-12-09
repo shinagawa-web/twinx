@@ -187,7 +187,7 @@ impl Builder<'_> {
         let Some(name) = args.get(1) else { return Err(Err("invalid number of arguments in \"access_log\" directive".into())) };
         let format = match self.stream_formats.get(name) {
             Some(format) => format.clone(),
-            None if crate::config::analyzing() => return Ok(None),
+            None if self.analysis => return Ok(None),
             None => return Err(Err(format!("unknown log format \"{name}\""))),
         };
         let LogParameters { buffer, gzip, condition } = log_parameters(args).map_err(Err)?;
@@ -217,8 +217,8 @@ impl Builder<'_> {
         let name = args.get(1).map_or("combined", |n| n.as_str());
         let format = match self.formats.get(name) {
             Some(format) => format.clone(),
-            None if crate::config::analyzing() => {
-                crate::config::note(at, format!("unknown log format \"{name}\", read as \"combined\""));
+            None if self.analysis => {
+                self.note(at, format!("unknown log format \"{name}\", read as \"combined\""));
                 self.formats["combined"].clone()
             }
             None => return Err(format!("unknown log format \"{name}\"")),

@@ -362,7 +362,7 @@ impl Builder<'_> {
                 let zone = ocsp_zone(&d.args[0]).map_err(at)?;
                 if let Some((name, size)) = zone.clone() {
                     let load = Load::OcspZone { name, size, at: d.at.clone() };
-                    if crate::config::analyzing() { load.run(&self.names)? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
+                    if self.analysis { load.run(&self.names)? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
                 }
                 level.ssl_ocsp_cache = zone.map(|z| z.0);
             }

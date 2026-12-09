@@ -834,6 +834,7 @@ pub struct User {
 struct Builder<'a> {
     prefix: &'a Path,
     host: &'a dyn Host,
+    analysis: bool,
     formats: HashMap<String, Arc<Format>>,
     logs: HashMap<PathBuf, Arc<crate::log::Log>>,
     buffers: HashMap<usize, crate::log::Slot>,
@@ -964,10 +965,11 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
     let skipped;
     let mut skips = Skips::new();
     let mut user = Vec::new();
-    let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user)?; &skipped } else { main };
+    let analysis = crate::config::analyzing();
+    let main = if analysis { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user)?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names::default(), COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, analysis, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
@@ -1006,7 +1008,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
         if d.name == "user" && !b.host.root() {
-            if !crate::config::analyzing() { config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at)) }
+            if !b.analysis { config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at)) }
             continue;
         }
         once(&main[..i], d)?;
@@ -1034,7 +1036,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "worker_shutdown_timeout" => config.shutdown_timeout = Some(millis(&d.args[0]).map_err(|e| format!("{e} in {}", d.at))?),
             "working_directory" => config.working_directory = Some(d.args[0].clone().into()),
             "env" => config.env.push(d.args[0].clone()),
-            "user" if crate::config::analyzing() => {}
+            "user" if b.analysis => {}
             "user" => config.user = Some(user(b.host, d)?),
             "error_log" => {
                 let level = log_level(&d.args, &d.at)?;
@@ -1080,9 +1082,9 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
-                if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
+                if b.analysis { config.conflicts.extend(location_order(block)) }
                 config.conflicts.extend(skipped_try_files(block));
-                if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block, &b.skips)) }
+                if b.analysis { config.conflicts.extend(fastcgi_traps(block, &b.skips)) }
             }
             "mail" => {
                 config.mail = b.mail(d.block.as_deref().unwrap_or_default())?;
@@ -1106,7 +1108,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
         }
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
-    if config.user.is_none() && !crate::config::analyzing() && b.host.root() { config.user = Some(default_user(b.host)?) }
+    if config.user.is_none() && !b.analysis && b.host.root() { config.user = Some(default_user(b.host)?) }
     let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).chain(config.stream.iter().flat_map(|s| &s.listen)).collect();
     listening.sort();
     listening.dedup();
@@ -1402,13 +1404,17 @@ impl Builder<'_> {
         Ok(())
     }
 
+    fn note(&self, at: &str, what: String) {
+        crate::config::note(at, what)
+    }
+
     fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) -> Result<(), String> {
         let after = if own { None } else { s.tls.clone() };
         if after.as_ref().is_some_and(|t| t.get().is_some()) { return Ok(()) }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
         let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-        let analyzing = crate::config::analyzing();
+        let analyzing = self.analysis;
         let load = ssl::ClientLoad { ssl: SslTo { tls: None, ..s.clone() }, fixed, used, module: module.to_string(), analyzing };
         let slot = Arc::new(std::sync::OnceLock::new());
         s.tls = Some(slot.clone());
