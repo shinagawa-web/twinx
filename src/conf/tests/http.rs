@@ -186,7 +186,7 @@ fn geo_declared_again_on_reload() {
 #[test]
 fn variables_read_the_same_on_every_build_and_thread() {
     let good = "http { geo $names_geo { default g; } map $names_geo $names_map { default m$names_split; } split_clients $names_geo $names_split { 50% a; * b; } server { location / { return 200 $names_map$names_geo$names_split; } } }";
-    let bad = "http { map $names_geo $names_bad { default $names_unknown; } }";
+    let bad = "http { map $uri $names_bad { default $names_unknown; } }";
     let run = move || {
         let ok = build_text(good);
         let known = ok.as_ref().map(|c| ["names_geo", "names_map", "names_split", "names_unknown"].map(|n| crate::vars::builtin_in(&c.servers[0].tables.names, n))).unwrap_or_default();
