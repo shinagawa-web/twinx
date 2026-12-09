@@ -253,7 +253,7 @@ impl Builder<'_> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
-            "open_log_file_cache" => level.log_cache = self.runtime_log_cache(&Some(d.args.clone())).map_err(at)?,
+            "open_log_file_cache" => _ = log_cache_params(&d.args).map_err(at)?,
             "scgi_temp_path" => {
                 level.scgi_temp_path = self.path(&d.args[0]);
                 level.scgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;

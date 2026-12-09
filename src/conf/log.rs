@@ -102,6 +102,10 @@ pub(super) fn log_escape(e: &str) -> Result<Escape, String> {
 }
 
 pub(super) fn log_cache(args: &[String]) -> Result<Option<Arc<Cache>>, String> {
+    Ok(log_cache_params(args)?.map(|(max, inactive, min_uses, valid)| Arc::new(Cache::new(max, inactive, min_uses, valid))))
+}
+
+pub(super) fn log_cache_params(args: &[String]) -> Result<Option<(usize, Duration, u32, Duration)>, String> {
     if args[0] == "off" { return Ok(None); }
     let mut values = [("max", 0), ("inactive", 10), ("min_uses", 1), ("valid", 60)];
     for a in args {
@@ -113,7 +117,7 @@ pub(super) fn log_cache(args: &[String]) -> Result<Option<Arc<Cache>>, String> {
     let [max, inactive, min_uses, valid] = values.map(|v| v.1);
     if max == 0 { return Err("\"open_log_file_cache\" must have \"max\" parameter".into()); }
     let secs = |s: i64| Duration::from_secs(s as u64);
-    Ok(Some(Arc::new(Cache::new(max as usize, secs(inactive), min_uses as u32, secs(valid)))))
+    Ok(Some((max as usize, secs(inactive), min_uses as u32, secs(valid))))
 }
 
 impl Builder<'_> {

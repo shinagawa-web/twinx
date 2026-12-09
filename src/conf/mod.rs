@@ -27,7 +27,7 @@ mod listen;
 use listen::{listen, listen_addr, listen_name, listen_ports, listening, so_keepalive};
 #[macro_use]
 mod log;
-use log::{log_buffer, log_cache, log_escape, log_level, log_parameters, syslog};
+use log::{log_buffer, log_cache, log_cache_params, log_escape, log_level, log_parameters, syslog};
 #[macro_use]
 mod proxy;
 use proxy::proxy_pass_slashes;
@@ -597,7 +597,7 @@ pub mod kind {
         type ErrorLog = Vec<Vec<String>>;
         type QuicHostKey = Option<std::path::PathBuf>;
         type Resolver = Option<Vec<String>>;
-        type LogCache = Option<Vec<String>>;
+        type LogCache = Option<(usize, Vec<String>)>;
         type FileCache = Option<(usize, Vec<String>)>;
         type CacheZone = Option<String>;
         type Proxy = Option<Box<super::Pass>>;
@@ -1491,10 +1491,6 @@ impl Builder<'_> {
 
     fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
         plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
-    }
-
-    fn runtime_log_cache(&self, plain: &<kind::Plain as kind::Kind>::LogCache) -> Result<<kind::Runtime as kind::Kind>::LogCache, String> {
-        plain.as_deref().map(log_cache).transpose().map(Option::flatten)
     }
 
     fn runtime_resolver(&self, plain: &<kind::Plain as kind::Kind>::Resolver, at: &str) -> Result<<kind::Runtime as kind::Kind>::Resolver, String> {
