@@ -553,7 +553,14 @@ impl std::fmt::Display for Refused {
 }
 
 pub mod kind {
-    pub trait Kind {}
+    use std::fmt::Debug;
+    use std::sync::Arc;
+
+    pub trait Kind {
+        type LogCache: Debug + Clone;
+        type FileCache: Debug + Clone;
+        type CacheZone: Debug + Clone;
+    }
 
     #[allow(dead_code)]
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -562,8 +569,17 @@ pub mod kind {
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct Runtime;
 
-    impl Kind for Plain {}
-    impl Kind for Runtime {}
+    impl Kind for Plain {
+        type LogCache = ();
+        type FileCache = ();
+        type CacheZone = crate::vars::Template;
+    }
+
+    impl Kind for Runtime {
+        type LogCache = Arc<crate::log::Cache>;
+        type FileCache = Arc<crate::ofc::Cache>;
+        type CacheZone = super::CacheZone;
+    }
 }
 
 pub type Level = LevelOf<kind::Runtime>;

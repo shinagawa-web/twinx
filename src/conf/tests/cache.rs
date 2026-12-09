@@ -209,3 +209,12 @@ fn scgi_cache_takes_its_own_zone_key_and_validity() {
     assert!(build_text("http { server { listen 127.0.0.1:8080; scgi_cache two; } }").unwrap_err().contains("\"scgi_cache\" zone \"two\" is unknown"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn runtime_cache_fields_keep_their_types() {
+    let level = Level::default();
+    let _: (&Option<CacheZone>, &Option<Arc<crate::log::Cache>>, &Option<Arc<crate::ofc::Cache>>) = (&level.proxy_cache, &level.log_cache, &level.open_file_cache);
+    let _: (&Option<CacheZone>, &Option<CacheZone>, &Option<CacheZone>) = (&level.fastcgi_cache, &level.scgi_cache, &level.uwsgi_cache);
+    assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
+    assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
+}
