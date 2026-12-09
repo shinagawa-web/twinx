@@ -320,6 +320,16 @@ impl Builder<'_> {
         plain.as_deref().map(|a| cert_cache(directive, a)).transpose().map(Option::flatten)
     }
 
+    pub(super) fn runtime_ssl_to(&self, plain: &<kind::Plain as kind::Kind>::SslTo, at: &str, mut to: <kind::Runtime as kind::Kind>::SslTo) -> Result<<kind::Runtime as kind::Kind>::SslTo, String> {
+        for entry in plain {
+            let Some((name, args)) = entry.split_first() else { continue };
+            let Some((_, rest)) = ssl_to(name) else { continue };
+            let d = Directive { name: name.clone(), args: args.to_vec(), block: None, at: at.to_string() };
+            self.ssl_to(&d, rest, &mut to).map_err(|e| format!("{e} in {at}"))?;
+        }
+        Ok(to)
+    }
+
     pub(super) fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
         let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
@@ -367,7 +377,7 @@ impl Builder<'_> {
                 let (module, rest) = ssl_to(n).unwrap_or_default();
                 if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }
                 let to = match module { 0 => &mut level.proxy_ssl, 1 => &mut level.grpc_ssl, _ => &mut level.uwsgi_ssl };
-                if rest == "protocols" { to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; } else { self.ssl_to(d, rest, to).map_err(at)?; }
+                if rest == "protocols" { to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; } else { *to = self.runtime_ssl_to(&vec![std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, to.clone())?; }
                 own_tls[module] = true;
             }
             _ => return Ok(false),
