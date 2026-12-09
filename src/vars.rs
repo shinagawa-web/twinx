@@ -281,8 +281,12 @@ pub fn builtin(name: &str) -> bool {
     !matches!(Var::named(name), None | Some(Var::User(_)))
 }
 
-pub fn changeable(name: &str) -> bool {
-    Var::named(name).is_some_and(|v| matches!(v, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::Set(..)) || kept(&v))
+pub fn builtin_in(names: &Names, name: &str) -> bool {
+    !matches!(Var::named_in(names, name), None | Some(Var::User(_)))
+}
+
+pub fn changeable(names: &Names, name: &str) -> bool {
+    Var::named_in(names, name).is_some_and(|v| matches!(v, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::Set(..)) || kept(&v))
 }
 
 fn kept(var: &Var) -> bool {

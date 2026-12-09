@@ -11,7 +11,7 @@ fn sizes_and_error_pages() {
     assert_eq!(error_page(&["200".into(), "http://e/".into()]).unwrap_err(), "value \"200\" must be between 300 and 599");
     assert!(error_page(&["404".into(), "@named".into()]).is_ok());
     assert!(matches!(location(&["@named".into()]).unwrap().0, Match::Named));
-    let r = rewrite(&["^".into(), "/x?".into(), "break".into()]).unwrap();
+    let r = rewrite(&Default::default(), &["^".into(), "/x?".into(), "break".into()]).unwrap();
     assert_eq!((r.redirect, r.add_args, r.flag), (false, false, Flag::Break));
     assert_eq!(error_page(&["404".into(), "/local".into()]).unwrap().status, None);
     assert_eq!(error_page(&["404".into(), "=".into(), "/local".into()]).unwrap().status, Some(0));
