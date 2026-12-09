@@ -469,3 +469,16 @@ fn stream_plain_level_values_are_inherited_by_servers_and_applied_as_before() {
     let c = build_text("stream { proxy_timeout 5s; proxy_connect_timeout 2s; tcp_nodelay off; server { listen 9000; proxy_timeout 7s; return a; } server { listen 9001; return b; } }").unwrap();
     assert_eq!(c.stream.iter().map(|s| (s.timeout, s.connect_timeout, s.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);
 }
+
+#[test]
+fn stream_tls_and_proxy_tls_level_values_are_inherited_by_servers_and_applied_as_before() {
+    use crate::conf::stream::StreamLevel;
+    let c = build_text("stream { ssl_prefer_server_ciphers on; proxy_ssl_ciphers HIGH; server { listen 9000; return a; } }").unwrap();
+    assert_eq!((c.stream[0].prefer, c.stream[0].proxy_ssl_ciphers.as_deref()), (true, Some("HIGH")));
+    let mut level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..StreamLevel::default() };
+    (level.tls.prefer, level.proxy_tls.ciphers) = (true, Some("HIGH".into()));
+    let mut after = crate::stream_proxy::Server::default();
+    level.apply(&mut after);
+    let before = crate::stream_proxy::Server { prefer: true, proxy_ssl_ciphers: Some("HIGH".into()), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+}
