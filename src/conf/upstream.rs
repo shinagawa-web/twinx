@@ -1,7 +1,7 @@
 use super::*;
 
-pub(super) fn peer(host: &dyn Host, args: &[String]) -> Result<Peer, String> {
-    let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(name)?, port)));
+pub(super) fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, String> {
+    let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(name, analysis)?, port)));
     let addr = match (unix_url(&args[0]), name) {
         (Some((path, _)), _) => Addr::Unix(Path::new(path).into()),
         (None, Some((name, port))) => Addr::Name(name.into(), port),
@@ -23,7 +23,7 @@ pub(super) fn peer(host: &dyn Host, args: &[String]) -> Result<Peer, String> {
     Ok(Peer { addr, name: args[0].as_str().into(), route, weight: weight as i64, max_fails, fail_timeout, backup, down, drain, max_conns })
 }
 
-pub(super) fn http_peer(resolver: &dyn Host, args: &[String]) -> Result<(Resolving, Peer), String> {
+pub(super) fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result<(Resolving, Peer), String> {
     let (resolve, service) = (args[1..].iter().any(|a| a == "resolve"), args[1..].iter().find_map(|a| a.strip_prefix("service=")));
     let rest = || args[1..].iter().filter(|a| *a != "resolve" && !a.starts_with("service="));
     let host = &args[0];
@@ -33,16 +33,16 @@ pub(super) fn http_peer(resolver: &dyn Host, args: &[String]) -> Result<(Resolvi
         if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
         if host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
         let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
-        let p = peer(resolver, &std::iter::once("0.0.0.0:1".to_string()).chain(rest().cloned()).collect::<Vec<_>>())?;
+        let p = peer(resolver, &std::iter::once("0.0.0.0:1".to_string()).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?;
         return Ok((Some((host.clone(), 0, Some(name))), Peer { name: host.as_str().into(), ..p }))
     }
     if resolve && host.parse::<SocketAddr>().is_err() && !host.starts_with("unix:") {
         let (name, port) = host.rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{host}\""))?;
         let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{host}\""))?;
-        let p = peer(resolver, &std::iter::once(format!("0.0.0.0:{port}")).chain(rest().cloned()).collect::<Vec<_>>())?;
+        let p = peer(resolver, &std::iter::once(format!("0.0.0.0:{port}")).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?;
         return Ok((Some((name.to_string(), port, None)), Peer { name: host.as_str().into(), ..p }))
     }
-    Ok((None, peer(resolver, &std::iter::once(host.clone()).chain(rest().cloned()).collect::<Vec<_>>())?))
+    Ok((None, peer(resolver, &std::iter::once(host.clone()).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?))
 }
 
 pub(super) fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
@@ -109,7 +109,7 @@ pub(super) fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::c
     let block = d.block.as_deref().unwrap_or_default();
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
     for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
-        let (found, p) = http_peer(host, &s.args).map_err(|e| format!("{e} in {}", s.at))?;
+        let (found, p) = http_peer(host, &s.args, notes.analyzing()).map_err(|e| format!("{e} in {}", s.at))?;
         if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
         match found {
             Some((host, port, service)) => upstream.resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),

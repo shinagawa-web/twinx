@@ -93,6 +93,10 @@ pub type Service = (SocketAddr, u16, u16);
 
 impl Resolver {
     pub fn parse(args: &[String], at: &str) -> Result<Resolver, String> {
+        Resolver::parse_noting(args, at, &mut crate::config::Notes::default())
+    }
+
+    pub fn parse_noting(args: &[String], at: &str, notes: &mut crate::config::Notes) -> Result<Resolver, String> {
         let (mut servers, mut valid, mut types) = (Vec::new(), None, vec![A, AAAA]);
         for a in args {
             if let Some((qtype, on)) = a.strip_prefix("ipv4=").map(|v| (A, v)).or_else(|| a.strip_prefix("ipv6=").map(|v| (AAAA, v))) {
@@ -108,8 +112,8 @@ impl Resolver {
             }
             let addr = match a.parse().or_else(|_| format!("{a}:53").parse()) {
                 Ok(addr) => addr,
-                Err(_) if crate::config::analyzing() && crate::conf::host_port(a, 53).is_some() => {
-                    crate::config::note(at, format!("host \"{a}\" not resolved"));
+                Err(_) if notes.analyzing() && crate::conf::host_port(a, 53).is_some() => {
+                    notes.note(at, format!("host \"{a}\" not resolved"));
                     continue;
                 }
                 Err(_) => return Err(format!("host not found in resolver \"{a}\"")),

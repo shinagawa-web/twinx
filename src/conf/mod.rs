@@ -1100,7 +1100,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
                 config.conflicts.extend(proxy_pass_slashes(block));
                 if b.analysis { config.conflicts.extend(location_order(block)) }
                 config.conflicts.extend(skipped_try_files(block));
-                if b.analysis { config.conflicts.extend(fastcgi_traps(block, &b.skips)) }
+                if b.analysis { let mut notes = b.notes(); config.conflicts.extend(fastcgi_traps(block, &b.skips, crate::config::unread_includes(), &mut notes)); b.keep(notes) }
             }
             "mail" => {
                 config.mail = b.mail(d.block.as_deref().unwrap_or_default())?;
@@ -1390,7 +1390,7 @@ impl Builder<'_> {
     fn resolver(&mut self, d: &Directive) -> Result<Arc<Resolver>, String> {
         let key = std::ptr::from_ref(d) as usize;
         if let Some(r) = self.resolvers.get(&key) { return Ok(r.clone()) }
-        let r = Arc::new(Resolver::parse(&d.args, &d.at)?);
+        let r = Arc::new(self.resolver_noting(&d.args, &d.at)?);
         self.resolvers.insert(key, r.clone());
         Ok(r)
     }
@@ -1436,6 +1436,13 @@ impl Builder<'_> {
 
     fn keep(&self, notes: crate::config::Notes) {
         for n in notes.into_vec() { self.note(&n.at, n.what) }
+    }
+
+    fn resolver_noting(&self, args: &[String], at: &str) -> Result<Resolver, String> {
+        let mut notes = self.notes();
+        let r = Resolver::parse_noting(args, at, &mut notes);
+        self.keep(notes);
+        r
     }
 
     fn unimplemented_stream(&self, at: &str, what: String) -> Result<(), String> {
@@ -1514,7 +1521,7 @@ impl Builder<'_> {
     }
 
     fn runtime_resolver(&self, plain: &<kind::Plain as kind::Kind>::Resolver, at: &str) -> Result<<kind::Runtime as kind::Kind>::Resolver, String> {
-        plain.as_deref().map(|a| Resolver::parse(a, at).map(Arc::new)).transpose()
+        plain.as_deref().map(|a| self.resolver_noting(a, at).map(Arc::new)).transpose()
     }
 
     fn runtime_file_cache(&self, plain: &<kind::Plain as kind::Kind>::FileCache) -> Result<<kind::Runtime as kind::Kind>::FileCache, String> {
@@ -1542,7 +1549,7 @@ impl Builder<'_> {
             let key = format!("{}:{port}", name.to_ascii_lowercase());
             let mut implicit = self.implicit.lock().unwrap();
             if let Some(up) = implicit.get(&key) { return Ok(up.clone()); }
-            let peers = match unresolved(name) {
+            let peers = match unresolved(name, self.analysis) {
                 Some(name) => vec![Peer::new(Addr::Name(name.into(), port))],
                 None => addresses(self.host, name, port).into_iter().map(Peer::new).collect(),
             };
@@ -1808,8 +1815,8 @@ fn inherited<T>(how: Inherit, around: Vec<T>, own: Option<Vec<T>>) -> Vec<T> {
     }
 }
 
-fn unresolved(name: &str) -> Option<&str> {
-    (crate::config::analyzing() && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
+fn unresolved(name: &str, analysis: bool) -> Option<&str> {
+    (analysis && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
 }
 
 type Resolving = Option<(String, u16, Option<String>)>;
