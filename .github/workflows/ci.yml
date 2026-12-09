@@ -235,10 +235,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)')
-          if grep -qE '^(crates/engine(-wasm)?/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)' <<< "$files"; then
+          if grep -qE '^(crates/engine(-wasm)?/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)' <<< "$files"; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
-            echo "the pull request does not change the engine crates or the Cargo files; not built"
+            echo "the pull request does not change the engine crates, the Cargo files or ci.yml; not built"
           fi
 
       - uses: actions/checkout@v7
@@ -272,9 +272,12 @@ jobs:
       - name: Name the wasm-bindgen version
         id: bindgen
         if: steps.changed.outputs.build == 'true'
+        env:
+          PINNED: 0.2.130
         run: |
           v=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print }' Cargo.lock)
           grep -qx "wasm-bindgen = \"=$v\"" crates/engine-wasm/Cargo.toml || { echo "ci: crates/engine-wasm must pin wasm-bindgen to the locked $v" >&2; exit 1; }
+          [ "$v" = "$PINNED" ] || { echo "ci: wasm-bindgen $v is locked but ci.yml pins the wasm-bindgen-cli $PINNED download and its SHA-256; update both" >&2; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Restore wasm-bindgen-cli
@@ -283,15 +286,19 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/wasm-bindgen
-          key: wasm-bindgen-cli-${{ steps.bindgen.outputs.version }}
+          key: wasm-bindgen-cli-${{ steps.bindgen.outputs.version }}-sha256
 
       - name: Download wasm-bindgen-cli
         if: steps.changed.outputs.build == 'true' && steps.bindgen-cache.outputs.cache-hit != 'true'
         env:
           V: ${{ steps.bindgen.outputs.version }}
+          SHA256: 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
         run: |
+          tgz="$RUNNER_TEMP/wasm-bindgen.tar.gz"
+          curl -fsSL -o "$tgz" "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$V/wasm-bindgen-$V-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  $tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/wasm-bindgen"
-          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$V/wasm-bindgen-$V-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1 "wasm-bindgen-$V-x86_64-unknown-linux-musl/wasm-bindgen"
+          tar -xzf "$tgz" -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1 "wasm-bindgen-$V-x86_64-unknown-linux-musl/wasm-bindgen"
 
       - name: Package twinx-engine-wasm and smoke-test it in node
         if: steps.changed.outputs.build == 'true'
@@ -299,7 +306,7 @@ jobs:
           "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --version
           pkg=crates/engine-wasm/pkg
           "$RUNNER_TEMP/wasm-bindgen/wasm-bindgen" --target nodejs --out-dir "$pkg" target/wasm32-unknown-unknown/release/twinx_engine_wasm.wasm
-          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          v=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "twinx-engine-wasm") | .version')
           node -e 'const [src, out, v] = process.argv.slice(1); const p = JSON.parse(require("fs").readFileSync(src, "utf8")); require("fs").writeFileSync(out, JSON.stringify({ name: p.name, version: v, ...p }, null, 2) + "\n")' crates/engine-wasm/package.json "$pkg/package.json" "$v"
           ls -l "$pkg"
           node crates/engine-wasm/tests/smoke.mjs

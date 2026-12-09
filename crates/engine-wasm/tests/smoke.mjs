@@ -50,6 +50,11 @@ assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error,
 });
 
 const directives = engine.directives();
-assert.ok(directives.some((d) => d.name === "proxy_pass" && d.module === "ngx_http_proxy_module"));
+const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;
+assert.deepEqual(contexts("proxy_pass", "ngx_http_proxy_module"), ["location", "if in location", "limit_except"]);
+assert.deepEqual(contexts("proxy_pass", "ngx_stream_proxy_module"), ["server"]);
+assert.deepEqual(contexts("worker_connections", "ngx_event_core_module"), ["events"]);
+assert.deepEqual(contexts("worker_processes", "ngx_core_module"), ["main"]);
+assert.deepEqual(contexts("keepalive", "ngx_http_upstream_keepalive_module"), ["upstream"]);
 assert.ok(engine.variables().some((v) => v.name === "remote_addr" && v.protocol === "http"));
 console.log(`smoke: ${directives.length} directives, ${engine.variables().length} variables, engine ${meta.version}`);
