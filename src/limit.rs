@@ -31,6 +31,43 @@ pub struct ConnLimit<K = Template> {
     max: u32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReqPlain {
+    pub zone: String,
+    pub burst: u64,
+    pub delay: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnPlain {
+    pub zone: String,
+    pub max: u32,
+}
+
+impl Zone {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl<K> ConnZone<K> {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Limit {
+    pub(crate) fn zone(&self) -> &Arc<Zone> {
+        &self.zone
+    }
+}
+
+impl<K> ConnLimit<K> {
+    pub(crate) fn zone(&self) -> &Arc<ConnZone<K>> {
+        &self.zone
+    }
+}
+
 impl<K> Clone for ConnLimit<K> {
     fn clone(&self) -> Self {
         ConnLimit { zone: self.zone.clone(), max: self.max }
@@ -72,8 +109,13 @@ pub enum Verdict<'a> {
     Reject(u64, &'a str),
 }
 
+#[cfg(test)]
 pub fn declare(block: &[Directive], names: &crate::vars::Names, min_size: u64, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<Zone>>, String> {
-    let mut zones = Vec::new();
+    Ok(declare_plain(block, names, min_size, record)?.into_iter().map(Arc::new).collect())
+}
+
+pub fn declare_plain(block: &[Directive], names: &crate::vars::Names, min_size: u64, record: &mut dyn FnMut(Load)) -> Result<Vec<Zone>, String> {
+    let mut zones: Vec<Zone> = Vec::new();
     for d in block.iter().filter(|d| d.name == "limit_req_zone") {
         let (at, mut zone, mut rate) = (|e: String| format!("{e} in {}", d.at), None, None);
         for a in &d.args[1..] {
@@ -86,25 +128,34 @@ pub fn declare(block: &[Directive], names: &crate::vars::Names, min_size: u64, r
             }
         }
         let (name, size) = zone.ok_or_else(|| at("\"limit_req_zone\" must have \"zone\" parameter".into()))?;
-        if zones.iter().any(|z: &Arc<Zone>| z.name == name) { return Err(at(format!("duplicate zone \"{name}\""))) }
+        if zones.iter().any(|z| z.name == name) { return Err(at(format!("duplicate zone \"{name}\""))) }
         let shm = attach(format!("limit_req {name}"), size, &d.at, record);
-        zones.push(Arc::new(Zone { name, key: Template::parse_in(names, &d.args[0]).map_err(at)?, rate: rate.unwrap_or(1000), shm }));
+        zones.push(Zone { name, key: Template::parse_in(names, &d.args[0]).map_err(at)?, rate: rate.unwrap_or(1000), shm });
     }
     Ok(zones)
 }
 
+#[cfg(test)]
 pub fn declare_conn(block: &[Directive], names: &crate::vars::Names, min_size: u64, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<ConnZone>>, String> {
     declare_conn_with(block, min_size, "limit_conn", |k| Template::parse_in(names, k), record)
 }
 
+pub fn declare_conn_plain(block: &[Directive], names: &crate::vars::Names, min_size: u64, record: &mut dyn FnMut(Load)) -> Result<Vec<ConnZone>, String> {
+    conn_zones(block, min_size, "limit_conn", |k| Template::parse_in(names, k), record)
+}
+
 pub fn declare_conn_with<K>(block: &[Directive], min_size: u64, tag: &str, key: impl Fn(&str) -> Result<K, String>, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<ConnZone<K>>>, String> {
-    let mut zones: Vec<Arc<ConnZone<K>>> = Vec::new();
+    Ok(conn_zones(block, min_size, tag, key, record)?.into_iter().map(Arc::new).collect())
+}
+
+fn conn_zones<K>(block: &[Directive], min_size: u64, tag: &str, key: impl Fn(&str) -> Result<K, String>, record: &mut dyn FnMut(Load)) -> Result<Vec<ConnZone<K>>, String> {
+    let mut zones: Vec<ConnZone<K>> = Vec::new();
     for d in block.iter().filter(|d| d.name == "limit_conn_zone") {
         let (at, value) = (|e: String| format!("{e} in {}", d.at), &d.args[1]);
         let (name, size) = value.strip_prefix("zone=").ok_or_else(|| format!("invalid parameter \"{value}\"")).and_then(|z| sized(value, z, min_size)).map_err(at)?;
         if zones.iter().any(|z| z.name == name) { return Err(at(format!("duplicate zone \"{name}\""))) }
         let shm = attach(format!("{tag} {name}"), size, &d.at, record);
-        zones.push(Arc::new(ConnZone { name, key: key(&d.args[0]).map_err(at)?, shm }));
+        zones.push(ConnZone { name, key: key(&d.args[0]).map_err(at)?, shm });
     }
     Ok(zones)
 }
@@ -116,10 +167,20 @@ fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
 }
 
 pub fn conn_limit<K>(args: &[String], limits: &[ConnLimit<K>], zones: &[Arc<ConnZone<K>>]) -> Result<ConnLimit<K>, String> {
-    let zone = zones.iter().find(|z| z.name == args[0]).cloned().ok_or_else(|| format!("zero size shared memory zone \"{}\"", args[0]))?;
+    let plain: Vec<ConnPlain> = limits.iter().map(|l| ConnPlain { zone: l.zone.name.clone(), max: l.max }).collect();
+    let checked = conn_plain(args, &plain, |n| zones.iter().any(|z| z.name == n))?;
+    Ok(built_conn(&[checked], zones).remove(0))
+}
+
+pub fn conn_plain(args: &[String], limits: &[ConnPlain], has: impl Fn(&str) -> bool) -> Result<ConnPlain, String> {
+    let zone = Some(args[0].clone()).filter(|z| has(z.as_str())).ok_or_else(|| format!("zero size shared memory zone \"{}\"", args[0]))?;
     let max = args[1].parse::<u32>().ok().filter(|n| (1..65536).contains(n)).ok_or_else(|| format!("invalid number of connections \"{}\"", args[1]))?;
-    if limits.iter().any(|l| Arc::ptr_eq(&l.zone, &zone)) { return Err("\"limit_conn\" directive is duplicate".into()) }
-    Ok(ConnLimit { zone, max })
+    if limits.iter().any(|l| l.zone == zone) { return Err("\"limit_conn\" directive is duplicate".into()) }
+    Ok(ConnPlain { zone, max })
+}
+
+pub fn built_conn<K>(plain: &[ConnPlain], zones: &[Arc<ConnZone<K>>]) -> Vec<ConnLimit<K>> {
+    plain.iter().filter_map(|p| zones.iter().find(|z| z.name == p.zone).map(|zone| ConnLimit { zone: Arc::clone(zone), max: p.max })).collect()
 }
 
 pub fn hold<'a>(limits: &'a [ConnLimit], r: &Request) -> Option<Result<Vec<Held>, &'a str>> {
@@ -138,21 +199,32 @@ pub fn hold_with<'a, K>(limits: &'a [ConnLimit<K>], key: impl Fn(&K) -> Vec<u8>)
     any.then_some(Ok(held))
 }
 
+#[cfg(test)]
 pub fn limit(args: &[String], limits: &[Limit], zones: &[Arc<Zone>]) -> Result<Limit, String> {
+    let plain: Vec<ReqPlain> = limits.iter().map(|l| ReqPlain { zone: l.zone.name.clone(), burst: l.burst, delay: l.delay }).collect();
+    let checked = req_plain(args, &plain, |n| zones.iter().any(|z| z.name == n))?;
+    Ok(built(&[checked], zones).remove(0))
+}
+
+pub fn built(plain: &[ReqPlain], zones: &[Arc<Zone>]) -> Vec<Limit> {
+    plain.iter().filter_map(|p| zones.iter().find(|z| z.name == p.zone).map(|zone| Limit { zone: Arc::clone(zone), burst: p.burst, delay: p.delay })).collect()
+}
+
+pub fn req_plain(args: &[String], limits: &[ReqPlain], has: impl Fn(&str) -> bool) -> Result<ReqPlain, String> {
     let (mut zone, mut burst, mut delay) = (None, 0, 0);
     let number = |a: &str, v: &str, what: &str| v.parse::<u64>().ok().filter(|&n| n > 0 && n < u64::MAX / 1000).ok_or_else(|| format!("invalid {what} \"{a}\""));
     for a in args {
         let Some((key, value)) = a.split_once('=').filter(|(k, _)| ["zone", "burst", "delay"].contains(k)).or((a == "nodelay").then_some(("nodelay", ""))) else { return Err(format!("invalid parameter \"{a}\"")) };
         match key {
-            "zone" => zone = Some(zones.iter().find(|z| z.name == value).cloned().ok_or_else(|| format!("zero size shared memory zone \"{value}\""))?),
+            "zone" => zone = Some(Some(value.to_string()).filter(|z| has(z.as_str())).ok_or_else(|| format!("zero size shared memory zone \"{value}\""))?),
             "burst" => burst = number(a, value, "burst value")? * 1000,
             "delay" => delay = number(a, value, "delay")? * 1000,
             _ => delay = u64::MAX,
         }
     }
     let zone = zone.ok_or("\"limit_req\" must have \"zone\" parameter")?;
-    if limits.iter().any(|l| Arc::ptr_eq(&l.zone, &zone)) { return Err("\"limit_req\" directive is duplicate".into()) }
-    Ok(Limit { zone, burst, delay })
+    if limits.iter().any(|l| l.zone == zone) { return Err("\"limit_req\" directive is duplicate".into()) }
+    Ok(ReqPlain { zone, burst, delay })
 }
 
 fn excess(limit: &Limit, key: &[u8], now: u64) -> u64 {

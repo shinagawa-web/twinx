@@ -865,8 +865,8 @@ struct Builder<'a> {
     location_no_uri: bool,
     listens: HashMap<(SocketAddr, bool), (bool, bool)>,
     ssl_zones: HashMap<String, u64>,
-    limit_zones: Vec<Arc<crate::limit::Zone>>,
-    conn_zones: Vec<Arc<crate::limit::ConnZone>>,
+    limit_zones: Vec<crate::limit::Zone>,
+    conn_zones: Vec<crate::limit::ConnZone>,
     ignored: Vec<String>,
     obsolete: Vec<String>,
     stream_formats: HashMap<String, Arc<crate::stream_proxy::Format>>,
@@ -999,6 +999,7 @@ struct Read {
     quic_keys: quic::PlainKeys,
     passes: HashMap<usize, Arc<Proxy>>,
     limits: plain::Limits,
+    limit_zones: plain::LimitZones,
     access_logs: plain::AccessLogs,
     error_logs: plain::ErrorLogs,
     cert_caches: plain::CertCaches,
@@ -1030,11 +1031,12 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), limits: std::mem::take(&mut b.limits), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones) })
 }
 
 fn build_read(read: Read) -> Result<Config, Refused> {
-    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain, quic_keys, passes, limits, access_logs, error_logs, cert_caches, zones } = read;
+    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain, quic_keys, passes, limits, limit_zones, access_logs, error_logs, cert_caches, zones } = read;
+    let limits = plain::build_limits(limits, limit_zones);
     let cert_caches: plain::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));

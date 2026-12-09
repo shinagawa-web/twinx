@@ -74,6 +74,7 @@ pub(super) fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 impl Builder<'_> {
+    #[cfg(test)]
     pub(super) fn runtime_limit_req(plain: &<kind::Plain as kind::Kind>::LimitReq, zones: &[Arc<crate::limit::Zone>]) -> Result<<kind::Runtime as kind::Kind>::LimitReq, String> {
         plain.iter().try_fold(Vec::new(), |mut limits, args| {
             let limit = crate::limit::limit(args, &limits, zones)?;
@@ -82,9 +83,26 @@ impl Builder<'_> {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn runtime_limit_conn(plain: &<kind::Plain as kind::Kind>::LimitConn, zones: &[Arc<crate::limit::ConnZone>]) -> Result<<kind::Runtime as kind::Kind>::LimitConn, String> {
         plain.iter().try_fold(Vec::new(), |mut limits, args| {
             let limit = crate::limit::conn_limit(args, &limits, zones)?;
+            limits.push(limit);
+            Ok(limits)
+        })
+    }
+
+    pub(super) fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::Zone]) -> Result<Vec<crate::limit::ReqPlain>, String> {
+        args.iter().try_fold(Vec::new(), |mut limits, a| {
+            let limit = crate::limit::req_plain(a, &limits, |n| zones.iter().any(|z| z.name() == n))?;
+            limits.push(limit);
+            Ok(limits)
+        })
+    }
+
+    pub(super) fn plain_limit_conn(args: &[Vec<String>], zones: &[crate::limit::ConnZone]) -> Result<Vec<crate::limit::ConnPlain>, String> {
+        args.iter().try_fold(Vec::new(), |mut limits, a| {
+            let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.name() == n))?;
             limits.push(limit);
             Ok(limits)
         })
@@ -103,16 +121,16 @@ impl Builder<'_> {
             "auth_request_set" => auth_sets.get_or_insert_default().push(set(self, &d.args, &d.at).map_err(at)?),
             "limit_req" => {
                 limit_args.push(d.args.clone());
-                let built = Self::runtime_limit_req(limit_args, &self.limit_zones).map_err(at)?;
-                self.limits.0.insert(std::ptr::from_ref(d) as usize, built);
+                let checked = Self::plain_limit_req(limit_args, &self.limit_zones).map_err(at)?;
+                self.limits.0.insert(std::ptr::from_ref(d) as usize, checked);
             }
             "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
             "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
             "limit_req_dry_run" => level.limit_req_dry_run = flag(d).map_err(at)?,
             "limit_conn" => {
                 conn_args.push(d.args.clone());
-                let built = Self::runtime_limit_conn(conn_args, &self.conn_zones).map_err(at)?;
-                self.limits.1.insert(std::ptr::from_ref(d) as usize, built);
+                let checked = Self::plain_limit_conn(conn_args, &self.conn_zones).map_err(at)?;
+                self.limits.1.insert(std::ptr::from_ref(d) as usize, checked);
             }
             "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
             "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,

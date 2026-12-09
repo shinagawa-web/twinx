@@ -194,3 +194,33 @@ fn installed_limits_follow_http_server_locations_ifs_and_limit_except() {
     for level in [ifs[0], &**except] { assert_eq!((dbg(&level.limit_req), dbg(&level.limit_conn)), (dbg(&a.limit_req), dbg(&a.limit_conn))) }
     assert!(build_text("http { server { location / { if ($arg_x) { limit_req zone=x; } } } }").unwrap_err().contains("\"limit_req\" directive is not allowed here"));
 }
+
+#[test]
+fn limit_req_and_limit_conn_read_plain_values() {
+    let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let block = parse("limit_req_zone k zone=a:1m rate=1r/s; limit_conn_zone k zone=c:1m;", Path::new("t.conf")).unwrap();
+    let names = crate::vars::Names::default();
+    let req_zones = crate::limit::declare_plain(&block, &names, 0, &mut |_: crate::limit::Load| {}).unwrap();
+    let conn_zones = crate::limit::declare_conn_plain(&block, &names, 0, &mut |_: crate::limit::Load| {}).unwrap();
+    assert_eq!((req_zones[0].name(), conn_zones[0].name()), ("a", "c"));
+    let req = Builder::plain_limit_req(&[strings(&["zone=a", "burst=5", "nodelay"])], &req_zones).unwrap();
+    assert_eq!(req, [crate::limit::ReqPlain { zone: "a".into(), burst: 5000, delay: u64::MAX }]);
+    let conn = Builder::plain_limit_conn(&[strings(&["c", "3"])], &conn_zones).unwrap();
+    assert_eq!(conn, [crate::limit::ConnPlain { zone: "c".into(), max: 3 }]);
+    assert_eq!(Builder::plain_limit_req(&[strings(&["zone=a"]), strings(&["zone=a", "burst=2"])], &req_zones).unwrap_err(), "\"limit_req\" directive is duplicate");
+    assert_eq!(Builder::plain_limit_req(&[strings(&["zone=b"])], &req_zones).unwrap_err(), "zero size shared memory zone \"b\"");
+    assert_eq!(Builder::plain_limit_conn(&[strings(&["c", "1"]), strings(&["c", "2"])], &conn_zones).unwrap_err(), "\"limit_conn\" directive is duplicate");
+    assert_eq!(Builder::plain_limit_conn(&[strings(&["d", "1"])], &conn_zones).unwrap_err(), "zero size shared memory zone \"d\"");
+}
+
+#[test]
+fn every_level_shares_one_limit_zone_arc() {
+    let c = build_text("http { limit_req_zone $uri zone=share_req:1m rate=1r/s; limit_conn_zone $uri zone=share_conn:1m; limit_req zone=share_req; limit_conn share_conn 1; \
+        server { listen 127.0.0.1:8080; location /a { limit_req zone=share_req burst=2; limit_conn share_conn 2; } location /b { } } server { listen 127.0.0.1:8081; limit_req zone=share_req burst=3; } }").unwrap();
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    let (a, b) = (&s.locations[0].level, &s.locations[1].level);
+    let req = s.level.limit_req[0].zone();
+    for level in [a, b, &t.level] { assert!(Arc::ptr_eq(level.limit_req[0].zone(), req)) }
+    let conn = s.level.limit_conn[0].zone();
+    for level in [a, b, &t.level] { assert!(Arc::ptr_eq(level.limit_conn[0].zone(), conn)) }
+}
