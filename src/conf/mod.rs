@@ -556,6 +556,8 @@ pub mod kind {
     pub trait Kind {
         type LimitReq: std::fmt::Debug + Clone + Default;
         type LimitConn: std::fmt::Debug + Clone + Default;
+        type AccessLog: std::fmt::Debug + Clone + Default;
+        type ErrorLog: std::fmt::Debug + Clone + Default;
     }
 
     #[allow(dead_code)]
@@ -568,15 +570,21 @@ pub mod kind {
     impl Kind for Plain {
         type LimitReq = Vec<Vec<String>>;
         type LimitConn = Vec<Vec<String>>;
+        type AccessLog = Vec<Vec<String>>;
+        type ErrorLog = Vec<Vec<String>>;
     }
 
     impl Kind for Runtime {
         type LimitReq = Vec<crate::limit::Limit>;
         type LimitConn = Vec<crate::limit::ConnLimit>;
+        type AccessLog = Vec<std::sync::Arc<crate::log::AccessLog>>;
+        type ErrorLog = Vec<(std::sync::Arc<crate::log::Log>, usize)>;
     }
 
     const _: fn(Vec<crate::limit::Limit>) -> <Runtime as Kind>::LimitReq = |v| v;
     const _: fn(Vec<crate::limit::ConnLimit>) -> <Runtime as Kind>::LimitConn = |v| v;
+    const _: fn(Vec<std::sync::Arc<crate::log::AccessLog>>) -> <Runtime as Kind>::AccessLog = |v| v;
+    const _: fn(Vec<(std::sync::Arc<crate::log::Log>, usize)>) -> <Runtime as Kind>::ErrorLog = |v| v;
 }
 
 pub type Level = LevelOf<kind::Runtime>;
