@@ -31,6 +31,7 @@ mod proxy_protocol;
 mod config;
 mod h2;
 mod h3;
+mod host;
 mod http;
 #[allow(dead_code)]
 mod ktls;
@@ -157,7 +158,7 @@ fn load(a: &Args) -> Result<conf::Config, String> {
     let mut main = config::parse_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")), &disk::Disk)?;
     main.extend(config::parse(&text, &file, &disk::Disk)?);
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }
-    let config = conf::build(&main, &a.prefix).inspect_err(|_| conf::refused_warnings().iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))))?;
+    let config = conf::build_with(&main, &a.prefix, &host::Os).inspect_err(|_| conf::refused_warnings().iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))))?;
     config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
     let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
     warnings.for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
@@ -736,7 +737,7 @@ fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), String> {
         let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone() };
         main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at }, http];
     }
-    let config = conf::build(&main, file.parent().unwrap_or(Path::new("")))?;
+    let config = conf::build_with(&main, file.parent().unwrap_or(Path::new("")), &host::Os)?;
     Ok((files, wrapped, config))
 }
 

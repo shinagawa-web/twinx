@@ -178,7 +178,7 @@ macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
 
 type CachePath = ((String, u64), Vec<usize>, i64, (u64, u64), (crate::cache::Manager, crate::cache::Manager, bool));
 
-pub(super) fn cache_path(args: &[String]) -> Result<CachePath, String> {
+pub(super) fn cache_path(host: &dyn Host, args: &[String]) -> Result<CachePath, String> {
     let (mut zone, mut levels, mut inactive, mut limits, mut manager, mut loader, mut use_temp) = (None, Vec::new(), 600, (u64::MAX, 0), crate::cache::Manager::default(), crate::cache::Manager::default(), true);
     for a in args {
         let Some((name, value)) = a.split_once('=') else { return Err(format!("invalid parameter \"{a}\"")) };
@@ -192,7 +192,7 @@ pub(super) fn cache_path(args: &[String]) -> Result<CachePath, String> {
             "keys_zone" => {
                 let (n, s) = value.split_once(':').ok_or_else(|| format!("invalid keys zone size \"{a}\""))?;
                 let s = size(s).map_err(|_| format!("invalid keys zone size \"{a}\""))?;
-                if s < 2 * page_size() { return Err(format!("keys zone \"{a}\" is too small")); }
+                if s < 2 * host.page_size() { return Err(format!("keys zone \"{a}\" is too small")); }
                 zone = Some((n.to_string(), s)).filter(|z| !z.0.is_empty());
                 true
             }

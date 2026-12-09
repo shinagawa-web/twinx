@@ -58,11 +58,45 @@ fn user_when_analyzing() {
 
 #[test]
 fn default_user() {
-    let u = super::default_user().unwrap();
+    let u = super::default_user(&crate::host::Os).unwrap();
     let nobody = unsafe { &*libc::getpwnam(c"nobody".as_ptr()) };
     assert_eq!((u.name.as_c_str(), u.uid), (c"nobody", nobody.pw_uid));
-    assert_eq!(account("nosuchuser", "nogroup", "").unwrap_err(), "getpwnam(\"nosuchuser\") failed");
-    assert_eq!(account("nobody", "nosuchgroup", "").unwrap_err(), "getgrnam(\"nosuchgroup\") failed");
+    assert_eq!(account(&crate::host::Os, "nosuchuser", "nogroup", "").unwrap_err(), "getpwnam(\"nosuchuser\") failed");
+    assert_eq!(account(&crate::host::Os, "nobody", "nosuchgroup", "").unwrap_err(), "getgrnam(\"nosuchgroup\") failed");
+}
+
+struct Fake;
+
+impl Host for Fake {
+    fn root(&self) -> bool { true }
+    fn cpus(&self) -> usize { 6 }
+    fn page_size(&self) -> u64 { 4096 }
+    fn cacheline(&self) -> u64 { 64 }
+    fn hostname(&self) -> Option<String> { Some("Fake".into()) }
+    fn user(&self, name: &str) -> std::io::Result<libc::uid_t> {
+        match name { "www" => Ok(33), "nobody" => Ok(65534), _ => Err(std::io::Error::from_raw_os_error(0)) }
+    }
+    fn group(&self, name: &str) -> std::io::Result<libc::gid_t> {
+        match name { "www" => Ok(34), "nogroup" => Ok(65534), _ => Err(std::io::Error::from_raw_os_error(0)) }
+    }
+}
+
+fn build_fake(text: &str) -> Result<Config, String> {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    build_with(&parse(&format!("events {{ }} {text}"), Path::new("t.conf")).unwrap(), &dir, &Fake)
+}
+
+#[test]
+fn host_lookups() {
+    assert_eq!(build_fake("user nosuchuser;").unwrap_err(), "getpwnam(\"nosuchuser\") failed in t.conf:1");
+    assert_eq!(build_fake("user www nosuchgroup;").unwrap_err(), "getgrnam(\"nosuchgroup\") failed in t.conf:1");
+    let u = build_fake("user www;").unwrap().user.unwrap();
+    assert_eq!((u.name.as_c_str(), u.uid, u.gid), (c"www", 33, 34));
+    let u = build_fake("").unwrap().user.unwrap();
+    assert_eq!((u.name.as_c_str(), u.uid, u.gid), (c"nobody", 65534, 65534));
+    assert_eq!(build_fake("worker_processes auto;").unwrap().workers, 6);
+    assert_eq!(build_fake("worker_cpu_affinity auto;").unwrap().worker_cpus(7), Some(vec![1]));
 }
 
 #[test]
