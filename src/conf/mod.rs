@@ -553,9 +553,16 @@ impl std::fmt::Display for Refused {
 }
 
 pub mod kind {
+    use std::fmt::Debug;
+    use std::sync::Arc;
+
     pub trait Kind {
         type LimitReq: std::fmt::Debug + Clone + Default;
         type LimitConn: std::fmt::Debug + Clone + Default;
+        type LogCache: Debug + Clone + Default;
+        type FileCache: Debug + Clone + Default;
+        type CacheZone: Debug + Clone + Default;
+        type Proxy: Debug + Clone + Default;
     }
 
     #[allow(dead_code)]
@@ -568,11 +575,19 @@ pub mod kind {
     impl Kind for Plain {
         type LimitReq = Vec<Vec<String>>;
         type LimitConn = Vec<Vec<String>>;
+        type LogCache = bool;
+        type FileCache = bool;
+        type CacheZone = Option<crate::vars::Template>;
+        type Proxy = bool;
     }
 
     impl Kind for Runtime {
         type LimitReq = Vec<crate::limit::Limit>;
         type LimitConn = Vec<crate::limit::ConnLimit>;
+        type LogCache = Option<Arc<crate::log::Cache>>;
+        type FileCache = Option<Arc<crate::ofc::Cache>>;
+        type CacheZone = Option<super::CacheZone>;
+        type Proxy = Option<Arc<super::Proxy>>;
     }
 
     const _: fn(Vec<crate::limit::Limit>) -> <Runtime as Kind>::LimitReq = |v| v;
