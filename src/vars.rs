@@ -226,10 +226,14 @@ pub fn add_user(name: &str) {
 
 static SET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-pub fn add_set(name: &str) {
+pub fn add_set(set: &mut Vec<String>, name: &str) {
     let declared = USER.lock().unwrap().iter().chain(CAPTURES.lock().unwrap().iter()).any(|u| u == name);
-    let mut set = SET.lock().unwrap();
     if !declared && !set.iter().any(|n| n == name) { set.push(name.to_string()); }
+}
+
+pub fn install_set(names: Vec<String>) {
+    let mut set = SET.lock().unwrap();
+    for name in names { if !set.contains(&name) { set.push(name) } }
 }
 
 pub fn set_used() -> bool {

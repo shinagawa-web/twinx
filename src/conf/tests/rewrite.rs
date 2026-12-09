@@ -74,3 +74,17 @@ fn map_and_split_variables_resolve_in_later_directives_across_a_reload() {
     assert_eq!(Template::parse("$read_map$read_split").unwrap().render(&crate::vars::tests::request(), &crate::vars::Sent::default()), "m2s2");
     assert!(build_text("http { server { location / { return 200 $read_missing_map; } } }").unwrap_err().starts_with("unknown \"read_missing_map\" variable"));
 }
+
+#[test]
+fn set_names_same_on_reload_and_in_parallel() {
+    let built = || build_text("http { server {\nlocation /x { set $set_twice $uri; set $set_twice $args; return 200 $set_twice; }\n} }").map(|_| ());
+    let first = built();
+    assert_eq!(first, Ok(()));
+    assert_eq!(built(), first);
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(built)).collect();
+    for t in threads { assert_eq!(t.join().unwrap(), first); }
+    assert!(crate::vars::set_used());
+    let mut set = Vec::new();
+    ["set_once", "set_once"].into_iter().for_each(|n| crate::vars::add_set(&mut set, n));
+    assert_eq!(set, ["set_once"]);
+}
