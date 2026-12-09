@@ -232,11 +232,18 @@ fn quic_host_key_is_built_from_its_plain_value() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("host.key"), "k".repeat(32)).unwrap();
     let built = |text: &str| build(&crate::config::parse(&format!("events {{ }} http {{ {text} }}"), Path::new("t.conf"), &crate::disk::Disk).unwrap(), &dir);
-    let c = built("quic_host_key host.key; server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8081; quic_host_key host.key; }").unwrap();
+    let c = built("quic_host_key host.key; server { listen 127.0.0.1:8080; location /a { if ($arg_x) { return 204; } limit_except GET { deny all; } location /a/b { } } } server { listen 127.0.0.1:8081; quic_host_key host.key; location /c { } } server { listen 127.0.0.1:8082; }").unwrap();
     let key = |s: usize| c.servers[s].level.quic_host_key.clone().unwrap();
+    let held = |l: &Level| l.quic_host_key.clone().unwrap();
     assert_eq!(key(0).get().map(|k| &k[..]), Some("k".repeat(32).as_bytes()));
     assert_eq!(format!("{:?}", key(0)), format!("{:?}", key(1)));
     assert!(!Arc::ptr_eq(&key(0), &key(1)));
+    assert!(Arc::ptr_eq(&key(0), &key(2)));
+    let s = &c.servers[0];
+    let Some(Op::If(_, _, inner, _)) = s.locations[0].level.script.first() else { panic!("no if") };
+    let limited = &s.locations[0].level.limit_except.as_ref().unwrap().1;
+    for l in [&s.locations[0].level, &s.locations[1].level, &**inner, &**limited] { assert!(Arc::ptr_eq(&key(0), &held(l))) }
+    assert!(Arc::ptr_eq(&key(1), &held(&c.servers[1].locations[0].level)));
     assert!(built("server { listen 127.0.0.1:8080; }").unwrap().servers[0].level.quic_host_key.is_none());
     assert_eq!(built("server { quic_host_key none.key; }").unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", dir.join("none.key").display()));
     let _ = std::fs::remove_dir_all(&dir);

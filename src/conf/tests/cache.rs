@@ -307,7 +307,7 @@ fn plain_levels_convert_to_the_runtime_levels() {
     assert_eq!(c.caches.len(), 1);
     let zone = |p: &Option<String>| format!("{:?}", p.as_deref().filter(|a| *a != "off").map(|a| { assert_eq!(a, "Z"); CacheZone::Fixed(c.caches[0].clone()) }));
     let resolver = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(|a| crate::resolver::Resolver::parse(a, "").map(Arc::new)).transpose().unwrap());
-    let key = |p: &Option<std::path::PathBuf>| format!("{:?}", p.as_ref().map(|path| { let key = crate::conf::quic::HostKey::default(); crate::conf::quic::Load { path: dir.join(path), at: String::new(), key: key.clone() }.run().unwrap(); key }));
+    let key = |p: &Option<(usize, std::path::PathBuf)>| format!("{:?}", p.as_ref().map(|(_, path)| { let key = crate::conf::quic::HostKey::default(); crate::conf::quic::Load { path: dir.join(path), at: String::new(), key: key.clone() }.run().unwrap(); key }));
     let certs = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(|a| crate::conf::ssl::cert_cache("ssl_certificate_cache", a)).transpose().map(Option::flatten).unwrap());
     assert_eq!(plain.len(), c.servers.len());
     for (p, s) in plain.iter().zip(&c.servers) {

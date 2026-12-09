@@ -24,11 +24,11 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     servers
 }
 
-type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache);
+type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer]) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: &HashMap<usize, quic::HostKey>) {
     let (mut files, mut logs) = (HashMap::new(), HashMap::new());
-    let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache));
+    let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()));
     for (s, p) in servers.iter_mut().zip(plain) {
         set_shared(&mut s.level, &shared(&p.level));
         for (l, p) in s.locations.iter_mut().zip(&p.locations) {
@@ -46,7 +46,7 @@ fn set_shared(level: &mut Level, value: &Shared) {
         if let Op::If(_, _, inner, _) = op { set_shared(Arc::make_mut(inner), value) }
     }
     if let Some((_, inner, _)) = &mut level.limit_except { set_shared(Arc::make_mut(inner), value) }
-    (level.open_file_cache, level.log_cache) = value.clone();
+    (level.open_file_cache, level.log_cache, level.quic_host_key) = value.clone();
 }
 
 fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>) {
@@ -81,7 +81,7 @@ fn plain_level(block: &[Directive], level: &mut LevelOf<kind::Plain>) {
             "scgi_cache" => level.scgi_cache = Some(d.args[0].clone()),
             "uwsgi_cache" => level.uwsgi_cache = Some(d.args[0].clone()),
             "resolver" => level.resolver = Some(d.args.clone()),
-            "quic_host_key" => level.quic_host_key = Some(std::path::PathBuf::from(&d.args[0])),
+            "quic_host_key" => level.quic_host_key = Some((std::ptr::from_ref(d) as usize, std::path::PathBuf::from(&d.args[0]))),
             "ssl_certificate_cache" => level.ssl_certificate_cache = Some(d.args.clone()),
             _ => {}
         }

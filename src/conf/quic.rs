@@ -32,7 +32,7 @@ impl Builder<'_> {
             "http3_max_concurrent_streams" => level.http3_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "quic_active_connection_id_limit" => level.quic_active_connection_id_limit = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "quic_gso" => level.quic_gso = flag(d).map_err(at)?,
-            "quic_host_key" => level.quic_host_key = self.runtime_quic_host_key(&Some(PathBuf::from(&d.args[0])), &d.at)?,
+            "quic_host_key" => self.quic_host_key(d)?,
             "http3_stream_buffer_size" => level.http3_stream_buffer_size = size(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
             _ => return Ok(false),
         }
@@ -41,12 +41,12 @@ impl Builder<'_> {
 }
 
 impl Builder<'_> {
-    pub(super) fn runtime_quic_host_key(&mut self, plain: &<kind::Plain as kind::Kind>::QuicHostKey, at: &str) -> Result<<kind::Runtime as kind::Kind>::QuicHostKey, String> {
-        let Some(path) = plain else { return Ok(None) };
+    pub(super) fn quic_host_key(&mut self, d: &Directive) -> Result<(), String> {
         let key = HostKey::default();
-        let load = Load { path: self.prefix.join(path), at: at.to_string(), key: key.clone() };
+        let load = Load { path: self.path(&d.args[0]), at: d.at.clone(), key: key.clone() };
         if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))) } else { load.run()? }
-        Ok(Some(key))
+        self.quic_keys.insert(std::ptr::from_ref(d) as usize, key);
+        Ok(())
     }
 }
 
