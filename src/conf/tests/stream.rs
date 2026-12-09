@@ -420,3 +420,30 @@ fn a_stream_server_block_is_read_into_plain_data() {
     let empty = parse("server {\nreturn 1;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(stream_server(&crate::host::Os, &empty[0], &[], &mut ignored).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
 }
+
+#[test]
+fn a_stream_upstream_block_is_read_into_plain_data() {
+    use crate::conf::stream::stream_upstream_block;
+    let block = parse("upstream u {\nzone z 1m;\nhash $remote_addr consistent;\nresolver 127.0.0.1;\nresolver_timeout 2s;\nserver 127.0.0.1:8081 weight=2;\nserver 127.0.0.1:8082 down;\nserver example.net:80 resolve;\n}", Path::new("t.conf")).unwrap();
+    let mut zones = std::collections::HashMap::new();
+    let mut resolvers = Vec::new();
+    let plain = stream_upstream_block(&crate::host::Os, &block[0], &[], &mut zones, &mut |r| { resolvers.push(r.at.clone()); Ok(()) }).unwrap();
+    assert_eq!(resolvers, ["t.conf:4"]);
+    assert_eq!(plain.name, "u");
+    assert_eq!(plain.peers.iter().map(|p| (p.addr.to_string(), p.weight, p.down)).collect::<Vec<_>>(), [("127.0.0.1:8081".to_string(), 2, false), ("127.0.0.1:8082".to_string(), 1, true)]);
+    assert_eq!(plain.resolving.iter().map(|(r, at)| (r.host.as_str(), r.port, at.as_str())).collect::<Vec<_>>(), [("example.net", 80, "t.conf:8")]);
+    let crate::stream_proxy::Balance::Consistent(key, points) = &plain.balance else { panic!("{:?}", plain.balance) };
+    assert!(!key.is_empty() && points.is_empty());
+    assert_eq!(plain.zone, Some(("z".to_string(), 1 << 20)));
+    assert_eq!(plain.resolver_timeout, Some(Duration::from_secs(2)));
+    assert_eq!(zones.get("z"), Some(&(1 << 20)));
+    let mut before = crate::stream_proxy::Group::new("u".into(), plain.peers.clone());
+    before.balance = crate::stream_proxy::Balance::Consistent(key.clone(), crate::stream_proxy::points(&plain.peers));
+    before.resolving = plain.resolving.iter().map(|(r, _)| r.clone()).collect();
+    before.zone = Some("z".into());
+    assert_eq!(format!("{:?}", plain.build()), format!("{before:?}"));
+    let empty = parse("upstream u {\nzone z 1m;\n}", Path::new("t.conf")).unwrap();
+    assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:1");
+    let clash = parse("upstream v {\nserver 127.0.0.1:1;\nzone z 2m;\n}", Path::new("t.conf")).unwrap();
+    assert_eq!(stream_upstream_block(&crate::host::Os, &clash[0], &[], &mut zones, &mut |_| Ok(())).unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:3");
+}
