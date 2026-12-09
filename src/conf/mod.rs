@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use crate::config::Directive;
 use crate::host::Host;
-use crate::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
+use crate::nginx_directives::{Context, NGINX_DIRECTIVES};
+use twinx_engine::directive_checks::{NOT_BUILT, nginx_allows, nginx_has, nginx_takes};
 use crate::lua_directives::LUA_DIRECTIVES;
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
@@ -1258,11 +1259,6 @@ const LACKS: &[(&[&str], &str)] = &[
     (&["ssl_ech_file"], "ECH keys"),
 ];
 
-const NOT_BUILT: &[&str] = &[
-    "acceptex_read", "degradation", "degrade", "devpoll_changes", "devpoll_events", "eventport_events", "iocp_threads",
-    "kqueue_changes", "kqueue_events", "perl", "perl_modules", "perl_require", "perl_set", "post_acceptex",
-];
-
 fn check_unread(block: &[Directive], ctx: Option<Context>, notes: &mut crate::config::Notes) -> Result<(), String> {
     for d in block {
         let name = &d.name;
@@ -1300,11 +1296,6 @@ fn inner_context(ctx: Context, name: &str) -> Option<Context> {
     })
 }
 
-fn nginx_allows(name: &str, ctx: Context) -> bool {
-    let mut named = nginx_named(name).peekable();
-    named.peek().is_none() || named.any(|d| d.contexts.iter().any(|&c| c == ctx || c == Context::Any))
-}
-
 fn check_directive(d: &Directive, ctx: u16) -> Result<(), String> {
     let at = &d.at;
     let named = || directives().filter(|s| s.0 == d.name);
@@ -1320,17 +1311,6 @@ fn check_directive(d: &Directive, ctx: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn nginx_takes(name: &str, n: usize) -> bool {
-    let mut named = nginx_named(name).peekable();
-    named.peek().is_none() || named.any(|d| match d.args {
-        Args::Counts(counts) => counts.iter().any(|&c| usize::from(c) == n),
-        Args::Flag => n == 1,
-        Args::OneOrMore => n >= 1,
-        Args::TwoOrMore => n >= 2,
-        Args::Any => true,
-    })
-}
-
 fn defined_variable(d: &Directive) -> Option<&str> {
     let arg = match d.name.as_str() {
         "perl_set" | "js_set" | "set_by_lua" | "set_by_lua_block" | "set_by_lua_file" => d.args.first(),
@@ -1339,14 +1319,6 @@ fn defined_variable(d: &Directive) -> Option<&str> {
     let name = arg.strip_prefix('$')?;
     let name = name.strip_prefix('{').and_then(|n| n.strip_suffix('}')).unwrap_or(name);
     (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some(name)
-}
-
-fn nginx_has(name: &str) -> bool {
-    !NOT_BUILT.contains(&name) && NGINX_DIRECTIVES.binary_search_by(|d| d.name.cmp(name)).is_ok()
-}
-
-fn nginx_named(name: &str) -> impl Iterator<Item = &'static crate::nginx_directives::Directive> + '_ {
-    NGINX_DIRECTIVES.iter().filter(move |d| d.name == name && !NOT_BUILT.contains(&name))
 }
 
 #[derive(Default)]
