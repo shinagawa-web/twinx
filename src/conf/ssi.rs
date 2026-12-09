@@ -33,7 +33,10 @@ impl Builder<'_> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
-            "ssi" => level.ssi = flag(d).map_err(at)?,
+            "ssi" => {
+                level.ssi = flag(d).map_err(at)?;
+                if level.ssi { self.names.files.store(true, std::sync::atomic::Ordering::Relaxed) }
+            }
             "ssi_types" => level.ssi_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
             "ssi_last_modified" => level.ssi_last_modified = flag(d).map_err(at)?,
             "ssi_silent_errors" => level.ssi_silent_errors = flag(d).map_err(at)?,

@@ -209,3 +209,11 @@ fn file_variables_are_flagged_per_config() {
     assert!(a.servers[0].tables.names.files_used());
     assert!(!b.servers[0].tables.names.files_used());
 }
+
+#[test]
+fn ssi_on_flags_file_variables() {
+    let on = build_text("http { server { listen 127.0.0.1:8080; location / { ssi on; } } }").unwrap();
+    let off = build_text("http { ssi off; server { listen 127.0.0.1:8080; location / { ssi off; } } }").unwrap();
+    assert!(on.servers[0].tables.names.files_used());
+    assert!(!off.servers[0].tables.names.files_used());
+}
