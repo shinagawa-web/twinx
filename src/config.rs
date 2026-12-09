@@ -30,7 +30,11 @@ pub fn pending(from: usize) -> Vec<Note> {
 }
 
 pub fn restore(notes: Notes) {
-    NOTES.with_borrow_mut(|n| if let Some(n) = n { n.extend(notes.into_vec()) });
+    extend(notes.into_vec())
+}
+
+pub fn extend(notes: Vec<Note>) {
+    NOTES.with_borrow_mut(|n| if let Some(n) = n { n.extend(notes) });
 }
 
 pub fn unread_includes() -> bool {

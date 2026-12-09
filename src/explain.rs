@@ -700,7 +700,7 @@ mod tests {
 
     fn fastcgi_of(conf: &str, url: &str, headers: &[&str]) -> Vec<String> {
         let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
-        let (config, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()));
+        let config = crate::conf::analyze(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir(), &crate::host::Os, Vec::new()).0.map_err(|r| r.error);
         let mut list = vec!["GET".to_string(), url.to_string()];
         headers.iter().for_each(|h| list.extend(["-H".to_string(), h.to_string()]));
         explain(&config.unwrap(), &ask(&list).unwrap()).unwrap().into_iter().filter(|l| l.starts_with("fastcgi")).collect()
@@ -732,7 +732,7 @@ mod tests {
         let conf = format!("root {};\nlocation / {{\ntry_files $uri $uri/ /index.php?$args;\n}}\nlocation ~ \\.php$ {{\nfastcgi_param Q $query_string;\nfastcgi_param U $uri;\nfastcgi_pass 127.0.0.1:9000;\n}}\nlocation /s/ {{\ntry_files $uri =404;\n}}", dir.display());
         let run = |conf: &str, url: &str| {
             let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
-            let (config, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()));
+            let config = crate::conf::analyze(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir(), &crate::host::Os, Vec::new()).0.map_err(|r| r.error);
             explain(&config.unwrap(), &ask(&["GET".to_string(), url.to_string()]).unwrap()).unwrap()[1..].iter().filter(|l| !l.starts_with("default_server ")).cloned().collect::<Vec<_>>()
         };
         let tf = "try_files t:6 $uri $uri/ /index.php?$args ->";
@@ -770,7 +770,7 @@ mod tests {
     fn refuses_a_variable_nothing_declares_as_nginx_does() {
         let refused = |conf: &str| {
             let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
-            crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir())).0.unwrap_err()
+            crate::conf::analyze(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir(), &crate::host::Os, Vec::new()).0.map_err(|r| r.error).unwrap_err()
         };
         assert_eq!(refused("location / {\nfastcgi_param X $nope;\nfastcgi_pass 127.0.0.1:9000;\n}"), "unknown \"nope\" variable in t:5");
         assert!(refused("location / {\nadd_header X $nope;\n}").starts_with("unknown \"nope\" variable"));

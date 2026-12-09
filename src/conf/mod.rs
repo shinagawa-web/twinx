@@ -927,13 +927,27 @@ pub fn build_with(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<
 }
 
 pub fn build_refusing(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
-    let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-    let built = build_levels(main, prefix, host, &unprovided);
-    for name in std::mem::take(&mut *unprovided.lock().unwrap()) {
-        let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
-        crate::config::note(&at, format!("the value of ${name} is not known: twinx does not provide it"));
-    }
+    if !crate::config::analyzing() { return build_levels(main, prefix, host, &Default::default(), &mut Vec::new()) }
+    let (built, notes) = analyze(main, prefix, host, crate::config::pending(0));
+    crate::config::extend(notes);
     built
+}
+
+pub fn analyze(main: &[Directive], prefix: &Path, host: &dyn Host, read: Vec<crate::config::Note>) -> (Result<Config, Refused>, Vec<crate::config::Note>) {
+    let ((built, mut notes), rest) = crate::config::analysis(|| {
+        crate::config::extend(read);
+        let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let mut notes = Vec::new();
+        let built = build_levels(main, prefix, host, &unprovided, &mut notes);
+        notes.extend(crate::config::pending(0));
+        for name in std::mem::take(&mut *unprovided.lock().unwrap()) {
+            let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
+            notes.push(crate::config::Note { at, what: format!("the value of ${name} is not known: twinx does not provide it") });
+        }
+        (built, notes)
+    });
+    notes.extend(rest);
+    (built, notes)
 }
 
 fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
@@ -945,9 +959,10 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
 }
 
-fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
+fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, notes: &mut Vec<crate::config::Note>) -> Result<Config, Refused> {
     let mut read = read(main, prefix, host, unprovided)?;
-    crate::config::restore(std::mem::take(&mut read.notes));
+    notes.extend(crate::config::pending(0));
+    notes.extend(std::mem::take(&mut read.notes).into_vec());
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     build_read(read)
 }
