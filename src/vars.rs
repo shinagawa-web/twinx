@@ -711,38 +711,16 @@ pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Part {
-    Text(String),
-    Var(Var),
-}
+pub type Part = crate::template::Part<Var>;
 
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Template(pub Vec<Part>);
+pub type Template = crate::template::Template<Var>;
+
+pub use crate::template::Escape;
+pub(crate) use crate::template::{escape_default, escape_json};
 
 impl Template {
     pub fn parse(s: &str) -> Result<Template, String> {
-        let (mut parts, mut text, mut rest) = (Vec::new(), String::new(), s);
-        while let Some(i) = rest.find('$') {
-            text.push_str(&rest[..i]);
-            let after = &rest[i + 1..];
-            let braced = after.starts_with('{');
-            let body = if braced { &after[1..] } else { after };
-            let len = if body.starts_with(|c: char| c.is_ascii_digit()) { 1 } else { body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len()) };
-            let name = &body[..len];
-            if name.is_empty() || (braced && !body[len..].starts_with('}')) { return Err(format!("invalid variable name in \"{s}\"")); }
-            let var = Var::named(name).map_or_else(|| unknown(name), Ok)?;
-            parts.extend((!text.is_empty()).then(|| Part::Text(std::mem::take(&mut text))));
-            parts.push(Part::Var(var));
-            rest = &body[len + braced as usize..];
-        }
-        text.push_str(rest);
-        parts.extend((!text.is_empty()).then_some(Part::Text(text)));
-        Ok(Template(parts))
-    }
-
-    pub fn fixed(&self) -> Option<&str> {
-        match &self.0[..] { [] => Some(""), [Part::Text(t)] => Some(t), _ => None }
+        Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(name), Ok))
     }
 
     pub fn value(&self, r: &Request, s: &Sent) -> Cow<'_, str> {
@@ -768,27 +746,6 @@ impl Template {
             }
         }
         out
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Escape {
-    Default,
-    Json,
-    None,
-}
-
-pub(crate) fn escape_default(b: u8, out: &mut Vec<u8>) {
-    let plain = (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\';
-    if plain { out.push(b) } else { out.extend(format!("\\x{b:02X}").bytes()) }
-}
-
-pub(crate) fn escape_json(b: u8, out: &mut Vec<u8>) {
-    const NAMED: &[(u8, u8)] = &[(b'"', b'"'), (b'\\', b'\\'), (b'\n', b'n'), (b'\r', b'r'), (b'\t', b't'), (8, b'b'), (12, b'f')];
-    match NAMED.iter().find(|e| e.0 == b) {
-        Some(&(_, c)) => out.extend([b'\\', c]),
-        None if b < 0x20 => out.extend(format!("\\u{b:04X}").bytes()),
-        None => out.push(b),
     }
 }
 

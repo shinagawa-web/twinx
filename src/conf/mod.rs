@@ -2463,7 +2463,7 @@ impl Builder<'_> {
     }
 
     fn default_redirect(&self, p: &Proxy) -> Option<CookieRewrite> {
-        let text = |s: String| Template(vec![Part::Text(s)]);
+        let text = |s: String| Template::new(vec![Part::Text(s)]);
         let url = format!("{}://{}{}", if p.ssl { "https" } else { "http" }, p.host, p.uri.as_deref().unwrap_or("/"));
         let replacement = if p.uri.is_some() { self.location.clone() } else { "/".to_string() };
         p.url.is_none().then(|| CookieRewrite { pattern: CookiePattern::Text(text(url)), replacement: text(replacement) })
