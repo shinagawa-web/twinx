@@ -162,7 +162,7 @@ impl Builder<'_> {
                 "auth_http" => {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
                     let host = url.split('/').next().unwrap_or_default();
-                    if !self.analysis && unresolved(host).is_none() && listen(self.host, host).is_err() {
+                    if !self.analysis && listen(self.host, host).is_err() {
                         return Err(at(format!("host not found in auth_http \"{}\"", d.args[0])));
                     }
                     l.auth_http = Some(d.args[0].clone());
@@ -217,7 +217,7 @@ impl Builder<'_> {
                 "proxy_protocol" => l.proxy_protocol = flag(d).map_err(at)?,
                 "proxy_smtp_auth" => l.smtp_auth = flag(d).map_err(at)?,
                 "resolver" if d.args == ["off"] => l.resolver = None,
-                "resolver" => l.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
+                "resolver" => l.resolver = Some(Arc::new(self.resolver_noting(&d.args, &d.at).map_err(at)?)),
                 "resolver_timeout" => l.resolver_timeout = millis(&d.args[0]).map_err(at)?,
                 "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
                 "imap_client_buffer" => l.imap_client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,

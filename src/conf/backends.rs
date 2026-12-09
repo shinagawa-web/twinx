@@ -205,14 +205,14 @@ macro_rules! backends_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [
     pub uwsgi_modifier: [u8; 2],
 } } }
 
-pub(super) fn fastcgi_traps(block: &[Directive], skips: &Skips) -> Vec<(String, String)> {
+pub(super) fn fastcgi_traps(block: &[Directive], skips: &Skips, unread: bool, notes: &mut crate::config::Notes) -> Vec<(String, String)> {
     fn kept(skips: &Skips, block: &[Directive], name: &str) -> Vec<Skipped> {
         skips.get(&(block.as_ptr() as usize)).map(|k| k.iter().filter(|s| s.name == name).cloned().collect()).unwrap_or_default()
     }
     fn checks(d: &Directive) -> bool {
         d.name == "try_files" || d.name == "if" && d.args.iter().any(|a| matches!(a.trim_start_matches('('), "-f" | "!-f" | "-e" | "!-e"))
     }
-    fn walk(skips: &Skips, block: &[Directive], params: &[Skipped], php: Option<&Directive>, unread: bool, out: &mut Vec<(String, String)>) {
+    fn walk(skips: &Skips, block: &[Directive], params: &[Skipped], php: Option<&Directive>, unread: bool, notes: &mut crate::config::Notes, out: &mut Vec<(String, String)>) {
         for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location" | "if")) {
             let inner = d.block.as_deref().unwrap_or_default();
             let own = kept(skips, inner, "fastcgi_param");
@@ -224,7 +224,7 @@ pub(super) fn fastcgi_traps(block: &[Directive], skips: &Skips) -> Vec<(String, 
                 let at = format!("{}:{}", pass.file, pass.line);
                 if params.iter().any(|p| p.args.first().is_some_and(|n| n == "SCRIPT_FILENAME")) {
                 } else if unread {
-                    crate::config::note(&at, "whether \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\" is not known: an include was not read".into());
+                    notes.note(&at, "whether \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\" is not known: an include was not read".into());
                 } else {
                     out.push((at.clone(), "no \"fastcgi_param SCRIPT_FILENAME\" applies to \"fastcgi_pass\": PHP-FPM gets no script to run (the stock \"fastcgi_params\" has none, \"fastcgi.conf\" has it)".into()));
                 }
@@ -232,11 +232,11 @@ pub(super) fn fastcgi_traps(block: &[Directive], skips: &Skips) -> Vec<(String, 
                     out.push((at, format!("location \"{}\" of {} passes to FastCGI without checking that the script exists, as \"try_files $uri =404\" does: with cgi.fix_pathinfo, \"/uploads/x.jpg/a.php\" runs \"/uploads/x.jpg\" as PHP", l.args.join(" "), l.at)));
                 }
             }
-            walk(skips, inner, params, php, unread, out);
+            walk(skips, inner, params, php, unread, notes, out);
         }
     }
     let mut out = Vec::new();
-    walk(skips, block, &kept(skips, block, "fastcgi_param"), None, crate::config::unread_includes(), &mut out);
+    walk(skips, block, &kept(skips, block, "fastcgi_param"), None, unread, notes, &mut out);
     out
 }
 
