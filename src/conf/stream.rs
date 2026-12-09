@@ -421,6 +421,22 @@ pub(super) struct StreamRuntime {
     pub conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
 }
 
+pub(super) struct StreamRead {
+    pub server: StreamServer,
+    pub level: StreamLevel,
+    pub runtime: StreamRuntime,
+}
+
+pub(super) fn build_servers(read: Vec<StreamRead>) -> Vec<Arc<crate::stream_proxy::Server>> {
+    let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
+    let proxied: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
+    read.into_iter().map(|StreamRead { mut server, level, runtime }| {
+        server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
+        server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
+        Arc::new(server.build(level, runtime))
+    }).collect()
+}
+
 impl StreamServer {
     pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime) -> crate::stream_proxy::Server {
         let mut server = runtime.level;
@@ -559,7 +575,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
 }
 
 impl Builder<'_> {
-    pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::stream_proxy::Server>>, String> {
+    pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
         check_stream_variables(block)?;
         let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map" && stream_reads(d, STREAM)).collect();
         let geos: Vec<&Directive> = block.iter().filter(|d| d.name == "geo" && stream_reads(d, STREAM)).collect();
@@ -663,13 +679,13 @@ impl Builder<'_> {
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let (top, top_plain) = self.stream_level(block, STREAM, Context::Stream, top, StreamLevel::default())?;
         geoip?;
-        let mut servers: Vec<Arc<crate::stream_proxy::Server>> = Vec::new();
+        let mut servers: Vec<StreamRead> = Vec::new();
         let mut ats = Vec::new();
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
             self.later = later_upstreams(block, d);
             let (mut server, level) = self.stream_level(inner, SSRV, Context::StreamServer, top.clone(), top_plain.clone())?;
-            let defaults: Vec<SocketAddr> = servers.iter().flat_map(|s| s.defaults.iter().copied()).collect();
+            let defaults: Vec<SocketAddr> = servers.iter().flat_map(|s| s.server.defaults.iter().copied()).collect();
             let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             if !level.tls.certificates.is_empty() {
@@ -705,22 +721,16 @@ impl Builder<'_> {
             if let Some(file) = level.tls.dhparam.as_ref().filter(|_| (!level.tls.certificates.is_empty() || level.tls.reject_handshake) && !self.analysis) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
-            servers.push(Arc::new(plain.build(level, StreamRuntime { level: server, tls: None, conn_zones: conn_zones.clone() })));
+            servers.push(StreamRead { server: plain, level, runtime: StreamRuntime { level: server, tls: None, conn_zones: conn_zones.clone() } });
             ats.push(&d.at);
         }
-        let ssl: Vec<SocketAddr> = servers.iter().flat_map(|s| s.ssl_listen.clone()).collect();
-        let proxied: Vec<SocketAddr> = servers.iter().flat_map(|s| s.proxy_protocol_listen.clone()).collect();
-        for server in &mut servers {
-            let Some(s) = Arc::get_mut(server) else { continue };
-            s.ssl_listen = s.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
-            s.proxy_protocol_listen = s.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
-        }
+        let ssl: Vec<SocketAddr> = servers.iter().flat_map(|s| s.server.ssl_listen.clone()).collect();
         for addr in &ssl {
-            let on: Vec<_> = servers.iter().zip(&ats).filter(|(s, _)| s.listen.contains(addr)).collect();
-            let default = on.iter().find(|(s, _)| s.defaults.contains(addr)).unwrap_or(&on[0]);
+            let on: Vec<_> = servers.iter().zip(&ats).filter(|(s, _)| s.server.listen.contains(addr)).collect();
+            let default = on.iter().find(|(s, _)| s.server.defaults.contains(addr)).unwrap_or(&on[0]);
             let mut on = on.iter().copied();
-            let Some(default) = Some(*default).filter(|(s, _)| s.certificates.is_empty()) else { continue };
-            if let Some((_, at)) = if default.0.reject_handshake { on.find(|(s, _)| s.certificates.is_empty() && !s.reject_handshake) } else { Some(default) } {
+            let Some(default) = Some(*default).filter(|(s, _)| s.level.tls.certificates.is_empty()) else { continue };
+            if let Some((_, at)) = if default.0.level.tls.reject_handshake { on.find(|(s, _)| s.level.tls.certificates.is_empty() && !s.level.tls.reject_handshake) } else { Some(default) } {
                 return Err(format!("no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive in {at}"))
             }
         }

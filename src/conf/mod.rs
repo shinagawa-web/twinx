@@ -874,6 +874,7 @@ struct Builder<'a> {
     stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
     thread_pools: Vec<String>,
     stream_conn_zones: Vec<String>,
+    streams: Vec<stream::StreamRead>,
     resolvers: HashMap<usize, Arc<Resolver>>,
     quic_keys: quic::PlainKeys,
     passes: HashMap<usize, Arc<Proxy>>,
@@ -1005,6 +1006,7 @@ struct Read {
     error_logs: plain::ErrorLogs,
     cert_caches: plain::CertCaches,
     zones: cache::CacheZones,
+    stream: Vec<stream::StreamRead>,
 }
 
 fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Vec<crate::config::Note>>) -> Result<Read, Refused> {
@@ -1026,18 +1028,18 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, limits, limit_zones, access_logs, error_logs, cert_caches, zones } = read;
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream } = read;
     {
         let mut kept = unprovided.lock().unwrap();
         for name in read_unprovided { if !kept.contains(&name) { kept.push(name) } }
@@ -1048,6 +1050,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
+    config.stream = stream::build_servers(stream);
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
     let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones);
     built.install(&mut config);
@@ -1163,14 +1166,14 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             }
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
-                config.stream = b.stream(block).map_err(|e| hash_error_first(b.host, block, e))?;
+                b.streams = b.stream(block).map_err(|e| hash_error_first(b.host, block, e))?;
                 b.journal.push(journal::Event::End(journal::Block::Stream));
                 config.warnings.extend(numbers_and_maps(b.host, block)?);
                 variables_hash(b.host, block, true, &mut config.warnings)?;
-                let names: Vec<Vec<String>> = config.stream.iter()
-                    .map(|s| if s.names.is_empty() && s.name_regexes.is_empty() { vec![String::new()] } else { s.names.clone() }).collect();
-                let sockets: Vec<Vec<(SocketAddr, bool)>> = config.stream.iter()
-                    .map(|s| s.listen.iter().map(|a| (*a, false)).chain(s.udp_listen.iter().map(|a| (*a, true))).collect()).collect();
+                let names: Vec<Vec<String>> = b.streams.iter()
+                    .map(|s| if s.level.names.is_empty() && s.level.name_regexes.is_empty() { vec![String::new()] } else { s.level.names.clone() }).collect();
+                let sockets: Vec<Vec<(SocketAddr, bool)>> = b.streams.iter()
+                    .map(|s| s.server.listen.iter().map(|a| (*a, false)).chain(s.server.udp_listen.iter().map(|a| (*a, true))).collect()).collect();
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.warnings.append(&mut b.obsolete);
             }
@@ -1179,10 +1182,10 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
     if config.user.is_none() && !b.analysis && b.host.root() { config.user = Some(default_user(b.host)?) }
-    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).chain(config.stream.iter().flat_map(|s| &s.listen)).collect();
+    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).chain(b.streams.iter().flat_map(|s| &s.server.listen)).collect();
     listening.sort();
     listening.dedup();
-    let mut udp: Vec<&SocketAddr> = config.stream.iter().flat_map(|s| &s.udp_listen).collect();
+    let mut udp: Vec<&SocketAddr> = b.streams.iter().flat_map(|s| &s.server.udp_listen).collect();
     udp.sort();
     udp.dedup();
     listening.extend(udp);
