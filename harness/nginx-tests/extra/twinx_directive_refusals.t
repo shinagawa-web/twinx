@@ -46,6 +46,7 @@ my @texts = (
 );
 
 $t->plan(@texts / 3);
+$t->write_file('error.log', '');
 
 while (my ($name, $conf, $text) = splice @texts, 0, 3) {
 	is(said($t, $conf), $text, $name);
