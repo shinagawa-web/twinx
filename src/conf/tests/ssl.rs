@@ -494,3 +494,11 @@ fn ssl_to_is_built_from_its_plain_value() {
     assert_eq!(build_text("http { proxy_ssl_verify_depth x; }").unwrap_err(), "invalid value \"x\" in \"proxy_ssl_verify_depth\" directive in t.conf:1");
     assert_eq!(build_text("http { uwsgi_ssl_verify maybe; }").unwrap_err(), "invalid value \"maybe\" in \"uwsgi_ssl_verify\" directive, it must be \"on\" or \"off\" in t.conf:1");
 }
+
+#[test]
+fn ssl_certificate_cache_reads_plain_parameters() {
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["max=4".into(), "inactive=1s".into(), "valid=2s".into()]), Ok(Some([4, 1, 2])));
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["max=9".into()]), Ok(Some([9, 10, 60])));
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["off".into()]), Ok(None));
+    assert_eq!(crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &["valid=2s".into()]).unwrap_err(), "\"ssl_certificate_cache\" must have the \"max\" parameter");
+}
