@@ -441,12 +441,14 @@ pub struct ServerTls {
 
 pub const BUILTIN: usize = 20480;
 
+pub type SessionZone = &'static std::sync::OnceLock<&'static crate::shm::Zone>;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Sessions {
     pub tickets: bool,
     pub cache: bool,
     pub builtin: usize,
-    pub zone: Option<&'static crate::shm::Zone>,
+    pub zone: Option<SessionZone>,
     pub timeout: u64,
     pub early_data: bool,
 }
@@ -458,7 +460,7 @@ impl Default for Sessions {
 }
 
 #[derive(Debug)]
-struct Shared(&'static crate::shm::Zone, u64, [u8; 32]);
+struct Shared(SessionZone, u64, [u8; 32]);
 
 impl Shared {
     fn key(&self, id: &[u8]) -> Vec<u8> {
@@ -468,11 +470,11 @@ impl Shared {
 
 impl rustls::server::StoresServerSessions for Shared {
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
-        self.0.put(&self.key(&key), &value, now() + self.1)
+        self.0.get().is_some_and(|zone| zone.put(&self.key(&key), &value, now() + self.1))
     }
 
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.0.get(&self.key(key), now())
+        self.0.get()?.get(&self.key(key), now())
     }
 
     fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -486,20 +488,20 @@ impl rustls::server::StoresServerSessions for Shared {
 
 #[derive(Debug)]
 struct Rotated {
-    zone: Option<(&'static crate::shm::Zone, u64)>,
+    zone: Option<(SessionZone, u64)>,
     file: Vec<TicketKey>,
     fixed: TicketKey,
 }
 
 impl Rotated {
-    fn new(zone: Option<(&'static crate::shm::Zone, u64)>, file: Vec<TicketKey>) -> Result<Rotated, String> {
+    fn new(zone: Option<(SessionZone, u64)>, file: Vec<TicketKey>) -> Result<Rotated, String> {
         Ok(Rotated { zone, file, fixed: TicketKey::random()? })
     }
 
     fn keys(&self) -> Option<Vec<TicketKey>> {
         let Some((zone, timeout)) = self.zone else { return None };
         let now = now();
-        zone.ticket_keys(now, now + timeout, || random_key().ok())?.iter().map(TicketKey::raw).collect()
+        zone.get()?.ticket_keys(now, now + timeout, || random_key().ok())?.iter().map(TicketKey::raw).collect()
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
@@ -2437,10 +2439,11 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn shared_ticket_keys_rotate_after_the_timeout() {
         let zone = crate::shm::zone("rotate", 32768).unwrap();
-        let keys = Rotated::new(Some((zone, 10)), Vec::new()).unwrap();
+        let slot: SessionZone = Box::leak(Box::new(std::sync::OnceLock::from(zone)));
+        let keys = Rotated::new(Some((slot, 10)), Vec::new()).unwrap();
         let first = keys.encrypt(b"a").unwrap();
         assert_eq!(&keys.encrypt(b"b").unwrap()[..16], &first[..16]);
-        let other = Rotated::new(Some((zone, 10)), Vec::new()).unwrap();
+        let other = Rotated::new(Some((slot, 10)), Vec::new()).unwrap();
         assert_eq!(other.decrypt(&first), Some(b"a".to_vec()));
         let fresh = || random_key().ok();
         let [current, ..] = zone.ticket_keys(now() + 5, now() + 15, fresh).unwrap();
