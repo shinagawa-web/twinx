@@ -56,6 +56,7 @@ mod spool;
 mod stream;
 mod stream_udp;
 mod symlinks;
+mod template;
 mod tls;
 mod unix;
 mod upgrade;
