@@ -4,7 +4,7 @@ use super::super::{log, main, quic, shm, ssl, zone};
 
 #[test]
 fn replay_stops_at_the_first_failing_load() {
-    let file = |name: &str, at: &str| Load::File(quic::Load { path: PathBuf::from(format!("/nonexistent/twinx-journal/{name}")), at: at.to_string(), key: Default::default() });
+    let file = |name: &str, at: &str| Load::File(quic::Load { path: PathBuf::from(format!("/nonexistent/twinx-journal/{name}")), at: at.to_string(), id: 0 });
     let journal = vec![
         Event::Load(Phase::Directive, Load::Log(log::Load { log: Arc::new(crate::log::Log { file: Default::default(), syslog: None }), open: log::Open::Stderr, at: "a.conf:2".to_string(), analysis: false })),
         Event::Load(Phase::BlockEnd(Block::Http), Load::Tls(ssl::Load::Ciphers { list: "HIGH:!aNULL:!MD5".to_string(), protocols: [true, true], at: "a.conf:2".to_string() })),
@@ -26,7 +26,7 @@ fn replay_runs_every_load_and_returns_a_refusal_at_its_place() {
         Event::Load(Phase::BlockEnd(Block::Stream), Load::Zone(zone::Load(Box::new(|| Ok(()))))),
         Event::Load(Phase::BlockEnd(Block::Mail), Load::Module(main::Load { path: module.clone(), at: "a.conf:4".to_string() })),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
-        Event::Load(Phase::Directive, Load::File(quic::Load { path: PathBuf::from("/nonexistent/twinx-journal/x"), at: "a.conf:6".to_string(), key: Default::default() })),
+        Event::Load(Phase::Directive, Load::File(quic::Load { path: PathBuf::from("/nonexistent/twinx-journal/x"), at: "a.conf:6".to_string(), id: 0 })),
     ];
     assert_eq!(replay(journal, Ok(())).unwrap_err(), "refused in a.conf:5");
     assert_eq!(replay(Vec::new(), Ok(())), Ok(()));
@@ -55,7 +55,7 @@ fn a_failing_log_open_wins_over_a_failing_zone() {
 
 #[test]
 fn block_end_loads_run_at_their_end_marker() {
-    let file = |name: &str, at: &str| Load::File(quic::Load { path: PathBuf::from(format!("/nonexistent/twinx-journal/{name}")), at: at.to_string(), key: Default::default() });
+    let file = |name: &str, at: &str| Load::File(quic::Load { path: PathBuf::from(format!("/nonexistent/twinx-journal/{name}")), at: at.to_string(), id: 0 });
     let journal = || vec![
         Event::Load(Phase::BlockEnd(Block::Http), file("block", "a.conf:2")),
         Event::Load(Phase::Directive, file("directive", "a.conf:3")),

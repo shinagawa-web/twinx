@@ -241,6 +241,25 @@ fn inheriting_levels_share_one_resolver() {
 }
 
 #[test]
+fn quic_host_key_reads_its_path_and_checked_bytes() {
+    let dir = std::env::temp_dir().join(format!("twinx-quic-read-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("host.key"), "k".repeat(32)).unwrap();
+    let main = parse("events { } http { server { quic_host_key host.key; } }", Path::new("t.conf")).unwrap();
+    let keys = |kept: Option<&mut Vec<crate::config::Note>>| match super::super::read(&main, &dir, &crate::host::Os, &Default::default(), kept) {
+        Ok(r) => r.quic_keys.into_values().collect::<Vec<_>>(),
+        Err(r) => panic!("{}", r.error),
+    };
+    assert_eq!(keys(None), vec![(dir.join("host.key"), Some("k".repeat(32).into_bytes().into_boxed_slice()))]);
+    assert_eq!(keys(Some(&mut Vec::new())), vec![(dir.join("host.key"), None)]);
+    let key = crate::conf::quic::host_key(None);
+    crate::conf::quic::Load { path: dir.join("host.key"), at: "t.conf:1".into(), id: 7 }.run_into(&HashMap::from([(7, key.clone())])).unwrap();
+    assert_eq!(key.get().map(|k| &k[..]), Some("k".repeat(32).as_bytes()));
+    assert!(crate::conf::quic::host_key(None).get().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn quic_host_key_is_built_from_its_plain_value() {
     let dir = std::env::temp_dir().join(format!("twinx-quic-plain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
