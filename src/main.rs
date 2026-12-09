@@ -156,7 +156,7 @@ fn load(a: &Args) -> Result<conf::Config, String> {
     let mut main = config::parse_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")), &disk::Disk)?;
     main.extend(config::parse(&text, &file, &disk::Disk)?);
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }
-    let config = conf::build_with(&main, &a.prefix, &host::Os).inspect_err(|_| conf::refused_warnings().iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))))?;
+    let config = conf::build_refusing(&main, &a.prefix, &host::Os).map_err(|r| { r.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))); r.error })?;
     config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
     let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
     warnings.for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
@@ -705,10 +705,10 @@ fn check(list: &[String]) -> i32 {
     read.map_or_else(|e| { eprintln!("twinx: {e}"); 1 }, |_| i32::from(refused))
 }
 
-fn warnings(read: &Result<(usize, bool, conf::Config), String>) -> Vec<String> {
+fn warnings(read: &Result<(usize, bool, conf::Config), conf::Refused>) -> Vec<String> {
     match read {
         Ok((_, _, config)) => config.ignored.iter().chain(&config.warnings).map(|w| format!("warning: {w}")).chain(config.conflicts.iter().map(|(at, w)| format!("warning: {w} in {at}"))).collect(),
-        Err(_) => conf::refused_warnings().iter().map(|w| format!("warning: {w}")).collect(),
+        Err(r) => r.warnings.iter().map(|w| format!("warning: {w}")).collect(),
     }
 }
 
@@ -718,13 +718,13 @@ fn explain(list: &[String]) -> i32 {
     let file = PathBuf::from(&list[0]);
     let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { eprintln!("twinx: {e}"); return 2 } };
     let (read, _) = config::analysis(|| analyze(&file));
-    match read.and_then(|(_, _, config)| explain::explain(&config, &ask)) {
+    match read.map_err(|r| r.error).and_then(|(_, _, config)| explain::explain(&config, &ask)) {
         Ok(lines) => { lines.iter().for_each(|l| println!("{l}")); 0 }
         Err(e) => { eprintln!("twinx: {e}"); 1 }
     }
 }
 
-fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), String> {
+fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), conf::Refused> {
     let text = std::fs::read_to_string(file).map_err(|e| spool::failed("open()", file, &e))?;
     config::DUMP.set(Some(Vec::new()));
     let parsed = config::parse(&text, file, &disk::Disk);
@@ -736,7 +736,7 @@ fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), String> {
         let http = config::Directive { name: "http".into(), args: Vec::new(), block: Some(main), at: at.clone() };
         main = vec![config::Directive { name: "events".into(), args: Vec::new(), block: Some(Vec::new()), at }, http];
     }
-    let config = conf::build_with(&main, file.parent().unwrap_or(Path::new("")), &host::Os)?;
+    let config = conf::build_refusing(&main, file.parent().unwrap_or(Path::new("")), &host::Os)?;
     Ok((files, wrapped, config))
 }
 
@@ -930,7 +930,7 @@ mod tests {
             let file = dir.join(name);
             std::fs::write(&file, text).unwrap();
             let (read, _) = config::analysis(|| analyze(&file));
-            (warnings(&read), read.err(), file.display().to_string())
+            (warnings(&read), read.err().map(|r| r.error), file.display().to_string())
         };
         let deprecated = "warning: the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in";
         let (lines, err, file) = checked("loads.conf", "server {\nlisten 127.0.0.1:8080 http2;\n}\n");

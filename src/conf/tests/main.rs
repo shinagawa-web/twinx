@@ -389,11 +389,11 @@ fn listen_http2_is_deprecated_with_a_warning_and_kept_before_a_refusal() {
     let warning = "the \"listen ... http2\" directive is deprecated, use the \"http2\" directive instead in t.conf:2";
     let c = build_text("events { } http { server {\nlisten 127.0.0.1:80 http2; } }").unwrap();
     assert_eq!(c.warnings, [warning]);
-    assert!(refused_warnings().is_empty());
-    let e = build_text("events { } http { server {\nlisten 127.0.0.1:80 http2; }\nserver { listen 127.0.0.1:81 quic ssl; }\nserver { listen 127.0.0.1:82 http2; } }").unwrap_err();
-    assert_eq!(e, "\"listen\" directive \"ssl\" parameter is incompatible with \"quic\" in t.conf:3");
-    assert_eq!(refused_warnings(), [warning]);
-    assert!(refused_warnings().is_empty());
-    assert!(build_text("events { } http { server {\nlisten 127.0.0.1:80 nosuch http2; } }").is_err());
-    assert!(refused_warnings().is_empty());
+    let text = "events { } http { server {\nlisten 127.0.0.1:80 http2; }\nserver { listen 127.0.0.1:81 quic ssl; }\nserver { listen 127.0.0.1:82 http2; } }";
+    let refused = Refused { error: "\"listen\" directive \"ssl\" parameter is incompatible with \"quic\" in t.conf:3".to_string(), warnings: vec![warning.to_string()] };
+    assert_eq!(refuse_text(text), refused);
+    assert_eq!(refuse_text(text), refused);
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(move || refuse_text(text))).collect();
+    threads.into_iter().for_each(|t| assert_eq!(t.join().unwrap(), refused));
+    assert!(refuse_text("events { } http { server {\nlisten 127.0.0.1:80 nosuch http2; } }").warnings.is_empty());
 }

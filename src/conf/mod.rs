@@ -534,8 +534,22 @@ impl Level {
 
 type Skips = HashMap<usize, Vec<Skipped>>;
 
-thread_local! {
-    static REFUSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+#[derive(Debug, PartialEq)]
+pub struct Refused {
+    pub error: String,
+    pub warnings: Vec<String>,
+}
+
+impl From<String> for Refused {
+    fn from(error: String) -> Self {
+        Refused { error, warnings: Vec::new() }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
 }
 
 pub mod kind {
@@ -839,6 +853,10 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
 }
 
 pub fn build_with(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
+    build_refusing(main, prefix, host).map_err(|r| r.error)
+}
+
+pub fn build_refusing(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
     let built = build_levels(main, prefix, host);
     for name in crate::vars::take_unprovided() {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
@@ -856,8 +874,7 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
 }
 
-fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
-    REFUSED.with_borrow_mut(Vec::clear);
+fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
     let skipped;
     let mut skips = Skips::new();
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips)?; &skipped } else { main };
@@ -879,14 +896,9 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
         Ok(()) => Ok(config),
         Err(e) => {
             config.warnings.append(&mut b.obsolete);
-            REFUSED.with_borrow_mut(|w| *w = std::mem::take(&mut config.warnings));
-            Err(e)
+            Err(Refused { error: e, warnings: config.warnings })
         }
     }
-}
-
-pub fn refused_warnings() -> Vec<String> {
-    REFUSED.take()
 }
 
 fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Config) -> Result<(), String> {

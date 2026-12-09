@@ -34,6 +34,13 @@ fn build_text(text: &str) -> Result<Config, String> {
     build(&parse(&format!("{events}{text}"), Path::new("t.conf")).unwrap(), &dir)
 }
 
+fn refuse_text(text: &str) -> Refused {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let events = if text.contains("events") { "" } else { "events { } " };
+    build_refusing(&parse(&format!("{events}{text}"), Path::new("t.conf")).unwrap(), &dir, &crate::host::Os).unwrap_err()
+}
+
 fn analyzed(text: &str) -> (Result<Config, String>, Vec<String>) {
     let (built, notes) = crate::config::analysis(|| build_text(text));
     (built, notes.iter().map(|n| n.to_string()).collect())
