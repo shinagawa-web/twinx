@@ -266,7 +266,7 @@ impl Builder<'_> {
                 let value = ["off", "on", "clean"].iter().position(|v| v.eq_ignore_ascii_case(&d.args[0])).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))?;
                 (level.body_in_file_only, level.body_clean) = (value > 0, value == 2);
             }
-            "resolver" => level.resolver = Some(Arc::new(Resolver::parse(&d.args, &d.at).map_err(at)?)),
+            "resolver" => level.resolver = self.runtime_resolver(&Some(d.args.clone()), &d.at).map_err(at)?,
             "resolver_timeout" => level.resolver_timeout = millis(&d.args[0]).map_err(at)?,
             "send_timeout" => level.send_timeout = millis(&d.args[0]).map_err(at)?,
             "disable_symlinks" => {

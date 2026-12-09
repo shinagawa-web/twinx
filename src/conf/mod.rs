@@ -1475,6 +1475,10 @@ impl Builder<'_> {
         plain.as_deref().map(log_cache).transpose().map(Option::flatten)
     }
 
+    fn runtime_resolver(&self, plain: &<kind::Plain as kind::Kind>::Resolver, at: &str) -> Result<<kind::Runtime as kind::Kind>::Resolver, String> {
+        plain.as_deref().map(|a| Resolver::parse(a, at).map(Arc::new)).transpose()
+    }
+
     fn runtime_file_cache(&self, plain: &<kind::Plain as kind::Kind>::FileCache) -> Result<<kind::Runtime as kind::Kind>::FileCache, String> {
         plain.as_deref().map(cache::file_cache).transpose().map(Option::flatten)
     }
