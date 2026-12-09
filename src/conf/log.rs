@@ -38,13 +38,12 @@ pub(super) fn syslog(host: &dyn Host, params: &str, access: bool) -> Result<Arc<
     }
     let server = server.ok_or("no syslog server specified")?;
     let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
-    let file = if crate::config::analyzing() { File::open("/dev/null").map_err(|e| e.to_string())? } else { connect(&named).ok_or_else(|| format!("host not found in \"{server}\""))? };
+    let file = if crate::config::analyzing() { File::open("/dev/null").map_err(|e| e.to_string())? } else { connect(host, &named).ok_or_else(|| format!("host not found in \"{server}\""))? };
     Ok(Arc::new(crate::log::Log { file, syslog: Some(s) }))
 }
 
-fn connect(server: &str) -> Option<File> {
-    use std::net::ToSocketAddrs;
-    let addr = server.to_socket_addrs().ok()?.next()?;
+fn connect(host: &dyn Host, server: &str) -> Option<File> {
+    let addr = socket_addrs(host, server).ok()?.into_iter().next()?;
     let socket = std::net::UdpSocket::bind(if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
     socket.connect(addr).ok()?;
     Some(File::from(std::os::fd::OwnedFd::from(socket)))

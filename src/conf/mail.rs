@@ -14,7 +14,7 @@ impl Builder<'_> {
             let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
             let (mut sockets, mut binds) = (Vec::new(), Vec::new());
             for e in inner.iter().filter(|e| e.name == "listen") {
-                let addr = listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
+                let addr = listen_addr(self.host, &e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
                 let params = listening(&e.args[1..], &e.at, &["bind", "ssl", "proxy_protocol", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "multipath", "so_keepalive="])?;
                 if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
                 seen.push(addr);
@@ -45,7 +45,7 @@ impl Builder<'_> {
             (server.imap_client_buffer, server.proxy_buffer, server.auth_http_timeout) = (l.imap_client_buffer, l.proxy_buffer, l.auth_http_timeout);
             server.greeting_delay = l.greeting_delay;
             if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
-                server.auth_http = self::listen(&host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
+                server.auth_http = self::listen(self.host, &host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
             }
             server.error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             server.starttls = l.starttls.as_ref().map_or(Starttls::Off, |s| s.0);
@@ -99,7 +99,7 @@ impl Builder<'_> {
                 "auth_http" => {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
                     let host = url.split('/').next().unwrap_or_default();
-                    if !crate::config::analyzing() && unresolved(host).is_none() && listen(host).is_err() {
+                    if !crate::config::analyzing() && unresolved(host).is_none() && listen(self.host, host).is_err() {
                         return Err(at(format!("host not found in auth_http \"{}\"", d.args[0])));
                     }
                     l.auth_http = Some(d.args[0].clone());
@@ -168,7 +168,7 @@ impl Builder<'_> {
                 }
                 "set_real_ip_from" => {
                     if !real_set { l.real_ip_from = Some(Vec::new()); real_set = true; }
-                    l.real_ip_from.get_or_insert_default().extend(real_ip_from(&d.args[0]).map_err(at)?);
+                    l.real_ip_from.get_or_insert_default().extend(real_ip_from(self.host, &d.args[0]).map_err(at)?);
                 }
                 _ => {}
             }

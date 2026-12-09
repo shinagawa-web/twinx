@@ -110,7 +110,7 @@ fn real_ip_settings() {
         let s = &c.servers[0];
         assert_eq!(s.locations.first().map_or(&s.level, |l| &l.level).real_ip_from.len(), 1, "{text}");
     }
-    assert_eq!(real_ip_from("1"), Ok(vec![crate::geo::net("0.0.0.1").unwrap()]));
+    assert_eq!(real_ip_from(&crate::host::Os, "1"), Ok(vec![crate::geo::net("0.0.0.1").unwrap()]));
 }
 
 #[test]
