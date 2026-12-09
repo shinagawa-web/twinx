@@ -431,7 +431,6 @@ pub type Implicit = Arc<Mutex<HashMap<String, Arc<Upstream>>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pass {
     pub module: PassModule,
@@ -1463,7 +1462,6 @@ impl Builder<'_> {
         Ok(proxy)
     }
 
-    #[allow(dead_code)]
     fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
         plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
     }

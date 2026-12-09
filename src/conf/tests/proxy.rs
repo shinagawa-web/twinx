@@ -186,3 +186,32 @@ fn runtime_proxy_field_keeps_its_type() {
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }
+
+#[test]
+fn passes_are_built_from_their_plain_values() {
+    let mut b = Builder { prefix: Path::new("/p"), host: &crate::host::Os, formats: HashMap::new(), logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: "/l/".into(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips: Skips::new(), geoip: None, journal: Vec::new(), thread_pools: Vec::new() };
+    b.upstreams.insert("grp".into(), Arc::new(Upstream::new(Vec::new())));
+    let plain = |module, target: &str| Some(Box::new(Pass { module, target: target.to_string() }));
+    let targets = [(PassModule::Proxy, "http://grp/a"), (PassModule::Proxy, "https://127.0.0.1:8081"), (PassModule::Proxy, "http://unix:/tmp/s:/x"), (PassModule::Proxy, "http://$host"), (PassModule::Grpc, "grpcs://127.0.0.1:8082"), (PassModule::Grpc, "$host"), (PassModule::Uwsgi, "suwsgi://127.0.0.1:8083"), (PassModule::Scgi, "127.0.0.1:8084"), (PassModule::Fastcgi, "127.0.0.1:9000"), (PassModule::Memcached, "127.0.0.1:11211")];
+    for (module, target) in targets {
+        let old = b.pass(module, target).map(|p| Some(Arc::new(p)));
+        let built = b.runtime_pass(&plain(module, target));
+        assert_eq!(format!("{built:?}"), format!("{old:?}"));
+        assert_eq!(built.unwrap().map(|p| b.default_redirect(&p)).map(|r| format!("{r:?}")), old.unwrap().map(|p| b.default_redirect(&p)).map(|r| format!("{r:?}")));
+    }
+    assert_eq!(format!("{:?}", b.runtime_pass(&None)), "Ok(None)");
+    let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix in \"ftp://x\""), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
+    for (module, target, error) in errors {
+        assert_eq!(b.pass(module, target).unwrap_err(), error);
+        assert_eq!(b.runtime_pass(&plain(module, target)).unwrap_err(), error);
+    }
+    assert_eq!(build_text("http { server { location / { proxy_pass ftp://x; } } }").unwrap_err(), "invalid URL prefix in \"ftp://x\" in t.conf:1");
+    assert!(build_text("http { server { location / { proxy_pass http://no-such-host.invalid; } } }").unwrap_err().starts_with("host not found in upstream \"no-such-host.invalid\" in t.conf:1"));
+    assert_eq!(build_text("http { server { location ~ x { proxy_pass http://127.0.0.1:8081/u; } } }").unwrap_err(), "\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block in t.conf:1");
+    let c = build_text("http { upstream grp { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; location /a/ { proxy_pass http://grp/b/; proxy_redirect default; } location /g { grpc_pass grpc://127.0.0.1:8082; } location /f { fastcgi_pass 127.0.0.1:9000; } location /m { memcached_pass 127.0.0.1:11211; } } }").unwrap();
+    let locations = &c.servers[0].locations;
+    assert!(locations.iter().any(|l| l.level.proxy.as_ref().is_some_and(|p| p.host == "grp" && p.uri.as_deref() == Some("/b/")) && l.level.proxy_redirect.as_ref().is_some_and(|r| r.len() == 1)));
+    assert!(locations.iter().any(|l| l.level.grpc && l.level.proxy.is_some()));
+    assert!(locations.iter().any(|l| l.level.fastcgi.is_some()));
+    assert!(locations.iter().any(|l| l.level.memcached.is_some()));
+}
