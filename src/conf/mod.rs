@@ -505,7 +505,7 @@ pub const COOKIE_FLAGS: [&str; 8] = ["secure", "httponly", "nosecure", "nohttpon
 #[derive(Debug, Clone)]
 pub enum CacheZone {
     Fixed(Arc<crate::cache::Zone>),
-    Named(Template, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
+    Named(Template, &'static str, Arc<HashMap<String, Arc<crate::cache::Zone>>>),
 }
 
 #[derive(Debug, Clone, Default)]

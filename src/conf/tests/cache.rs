@@ -10,7 +10,7 @@ fn proxy_cache_zones() {
     assert!(at("/").proxy_cache.is_some());
     assert!(at("/off").proxy_cache.is_none() && at("/off").proxy_cache_valid.len() == 1);
     let c = build_text("http { proxy_cache_path c keys_zone=Z:1m; server { proxy_cache $arg_c; } }").unwrap();
-    assert!(matches!(&c.servers[0].level.proxy_cache, Some(CacheZone::Named(_, zones)) if zones.contains_key("Z")));
+    assert!(matches!(&c.servers[0].level.proxy_cache, Some(CacheZone::Named(_, "proxy", zones)) if zones.contains_key("Z")));
     assert!(build_text("http { server { proxy_cache $nothing_known; } }").is_err());
     let c = build_text("http { proxy_cache_path c keys_zone=Z:1m; proxy_cache_lock on; server { listen 127.0.0.1:8080; location / { } location /off { proxy_cache_lock off; } } }").unwrap();
     assert_eq!(c.servers[0].locations.iter().map(|l| l.level.proxy_cache_lock).collect::<Vec<_>>(), [true, false]);
@@ -127,6 +127,9 @@ fn cache_zones_keep_the_module_that_declares_them() {
     let same = build_text("http {\nproxy_cache_path c keys_zone=Z:1m;\nfastcgi_cache_path c keys_zone=Z:1m;\n}").unwrap_err();
     assert!(same.starts_with("the same path name") && same.ends_with("in t.conf:3"), "{same}");
     assert!(build_text("http {\nproxy_cache Z;\nproxy_cache_path c keys_zone=Z:1m;\nfastcgi_cache_path d keys_zone=F:1m;\nserver {\nfastcgi_cache F;\nproxy_cache Z;\n}\n}").is_ok());
+    assert_eq!(build_text("http {\nserver {\nproxy_cache Z;\n}\nserver {\nscgi_cache Z;\n}\n}").unwrap_err(), format!("{used} in t.conf:6"));
+    assert_eq!(build_text("http {\nfastcgi_cache Z;\nproxy_cache Z;\nproxy_cache_path c keys_zone=Z:1m;\n}").unwrap_err(), format!("{used} in t.conf:3"));
+    assert!(build_text("http {\nproxy_cache_path c keys_zone=Z:1m;\nserver {\nuwsgi_cache $arg_z;\nfastcgi_cache off;\nproxy_cache Z;\n}\n}").is_ok());
 }
 
 #[test]
@@ -265,7 +268,7 @@ fn inheriting_levels_share_one_cache_zone() {
     for name in ["proxy_cache", "fastcgi_cache", "scgi_cache", "uwsgi_cache"] {
         let c = build_text(&format!("events {{ }} http {{ {name} $arg_z; server {{ listen 127.0.0.1:8080; location /a {{ if ($arg_x) {{ return 204; }} limit_except GET {{ deny all; }} location /a/b {{ }} }} location /c {{ {name} $arg_z; }} location /d {{ {name} Z; }} location /e {{ {name} off; }} }} server {{ listen 127.0.0.1:8081; {name} $arg_z; location /f {{ }} }} {name}_path c keys_zone=Z:1m; }}")).unwrap();
         let zone = |l: &Level| match name { "proxy_cache" => &l.proxy_cache, "fastcgi_cache" => &l.fastcgi_cache, "scgi_cache" => &l.scgi_cache, _ => &l.uwsgi_cache }.clone();
-        let zones = |l: &Level| match zone(l) { Some(CacheZone::Named(_, zones)) => zones, z => panic!("{name}: {z:?}") };
+        let zones = |l: &Level| match zone(l) { Some(CacheZone::Named(_, _, zones)) => zones, z => panic!("{name}: {z:?}") };
         let (s, t) = (&c.servers[0], &c.servers[1]);
         let http = zones(&s.level);
         assert!(http.contains_key("Z"));

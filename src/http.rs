@@ -2247,7 +2247,7 @@ fn header_params(headers: &[(String, String)], hidden: &[&str]) -> Vec<(String, 
 
 async fn fastcgi(f: &Proxy, level: &Level, r: &Request, client: Option<&mut Stream>) -> Response {
     let get = matches!(r.method.as_str(), "GET" | "HEAD") || r.method == "POST" && level.fastcgi_cache_post;
-    let zone = match level.fastcgi_cache.as_ref().filter(|_| get) { Some(crate::conf::CacheZone::Named(name, zones)) => zones.get(&name.render(r, &Sent::default())), Some(crate::conf::CacheZone::Fixed(z)) => Some(z), None => None };
+    let Ok(zone) = cache_zone(level.fastcgi_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
     let key = zone.map(|z| z.resolve(&level.fastcgi_cache_key.as_ref().map_or_else(String::new, |k| k.render(r, &Sent::default())), &r.headers)).unwrap_or_default();
     let any_set = |t: &[Template]| t.iter().any(|t| !matches!(t.render(r, &Sent::default()).as_str(), "" | "0"));
     let bypass = zone.is_some() && any_set(&level.fastcgi_cache_bypass);
@@ -3970,6 +3970,17 @@ pub(crate) fn os_error(err: &std::io::Error) -> String {
     format!("({}: {})", err.raw_os_error().unwrap_or(0), err.to_string().split(" (os error").next().unwrap_or_default())
 }
 
+fn cache_zone<'a>(zone: Option<&'a crate::conf::CacheZone>, level: &Level, r: &Request) -> Result<Option<&'a Arc<crate::cache::Zone>>, ()> {
+    match zone {
+        Some(crate::conf::CacheZone::Named(name, tag, zones)) => match name.render(r, &Sent::default()) {
+            n if n.is_empty() || n == "off" => Ok(None),
+            n => match zones.get(&n).filter(|z| z.tag == *tag) { Some(z) => Ok(Some(z)), None => { error_log(level, r, &format!("cache \"{n}\" not found")); Err(()) } },
+        },
+        Some(crate::conf::CacheZone::Fixed(z)) => Ok(Some(z)),
+        None => Ok(None),
+    }
+}
+
 fn error_log(level: &Level, r: &Request, msg: &str) {
     log_at(level, r, "error", msg, "")
 }
@@ -4187,14 +4198,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         },
     };
     let get = matches!(r.method.as_str(), "GET" | "HEAD") || r.method == "POST" && level.proxy_cache_post;
-    let cache = match level.proxy_cache.as_ref().filter(|_| get) {
-        Some(crate::conf::CacheZone::Named(name, zones)) => match name.render(r, &Sent::default()) {
-            n if n.is_empty() || n == "off" => None,
-            n => match zones.get(&n) { Some(z) => Some(z), None => { error_log(level, r, &format!("cache \"{n}\" not found")); return special(500) } },
-        },
-        Some(crate::conf::CacheZone::Fixed(z)) => Some(z),
-        None => None,
-    };
+    let Ok(cache) = cache_zone(level.proxy_cache.as_ref().filter(|_| get), level, r) else { return special(500) };
     let to_host = Sent { proxy_host: Some(host.clone()), ..Sent::default() };
     let main = if cache.is_some() { level.proxy_cache_key.as_ref().map_or_else(|| format!("{}://{host}{uri}", if p.ssl { "https" } else { "http" }), |k| k.render(r, &to_host)) } else { String::new() };
     let key = cache.map_or_else(String::new, |z| z.resolve(&main, &r.headers));
@@ -7027,9 +7031,9 @@ pub(crate) mod tests {
             s.write_all(&out).unwrap();
         });
         let dir = std::env::temp_dir().join(format!("twinx-fastcgi-cache-{}", std::process::id()));
-        let text = format!("http {{ fastcgi_cache_path {} keys_zone=F:1m; server {{ fastcgi_cache_key $uri; \
+        let text = format!("http {{ fastcgi_cache_path {} keys_zone=F:1m; proxy_cache_path {}-p keys_zone=P:1m; server {{ fastcgi_cache_key $uri; \
             location /c {{ fastcgi_cache F; fastcgi_cache_valid 302 1m; fastcgi_pass {addr}; }} location /n {{ fastcgi_cache F; fastcgi_cache_valid 200 1m; fastcgi_pass {addr}; }} \
-            location /v {{ fastcgi_cache $arg_z; fastcgi_cache_valid 1m; fastcgi_pass {addr}; }} location /o {{ fastcgi_cache off; fastcgi_pass {addr}; }} }} }}", dir.display());
+            location /v {{ fastcgi_cache $arg_z; fastcgi_cache_valid 1m; fastcgi_pass {addr}; }} location /o {{ fastcgi_cache off; fastcgi_pass {addr}; }} }} }}", dir.display(), dir.display());
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         crate::spool::make_dirs(&config.temp_paths, None).unwrap();
         let s = &config.servers[0];
@@ -7044,10 +7048,14 @@ pub(crate) mod tests {
         exchanged(s, "/v?z=F");
         exchanged(s, "/v?z=F");
         assert_eq!(*told.told.lock().unwrap(), 4);
+        let other = exchanged(s, "/v?z=P");
+        assert!(other.starts_with("HTTP/1.1 500 "), "{other}");
+        assert_eq!(*told.told.lock().unwrap(), 4);
         assert!(s.locations[3].level.fastcgi_cache.is_none());
         assert_eq!(s.locations[1].level.fastcgi_cache_valid, [(Some(200), Duration::from_secs(60))]);
         let unknown = crate::conf::build(&crate::config::parse("events { } http { server { fastcgi_cache X; } }", std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir());
         assert_eq!(unknown.err().as_deref(), Some("\"fastcgi_cache\" zone \"X\" is unknown in t:1"));
+        let _ = std::fs::remove_dir_all(format!("{}-p", dir.display()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

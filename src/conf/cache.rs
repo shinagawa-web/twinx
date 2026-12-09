@@ -243,7 +243,7 @@ pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>,
 
 pub(super) fn cache_zone(names: &crate::vars::Names, zones: &Arc<HashMap<String, Arc<crate::cache::Zone>>>, directive: &str, a: &str) -> Result<Option<CacheZone>, String> {
     match Template::parse_in(names, a)? {
-        t if t.fixed().is_none() => Ok(Some(CacheZone::Named(t, Arc::clone(zones)))),
+        t if t.fixed().is_none() => Ok(Some(CacheZone::Named(t, super::http_block::cache_tag(directive), Arc::clone(zones)))),
         _ => (a != "off").then(|| zones.get(a).cloned().map(CacheZone::Fixed).ok_or_else(|| format!("\"{directive}\" zone \"{a}\" is unknown"))).transpose(),
     }
 }
