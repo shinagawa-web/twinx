@@ -277,7 +277,7 @@ pub(super) fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
     Ok(Some((name.to_string(), size(n)?)))
 }
 
-pub(super) fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
+pub(super) fn certified(b: &Builder<'_>, servers: &[Server], at: &[&str]) -> Result<(), String> {
     let mut noted = std::collections::HashSet::new();
     let has = |s: &Server| !s.level.ssl_certificate.is_empty();
     for addr in servers.iter().flat_map(|s| &s.ssl) {
@@ -286,16 +286,16 @@ pub(super) fn certified(servers: &[Server], at: &[&str]) -> Result<(), String> {
         let missing = if has(&servers[default]) { None } else if !servers[default].level.ssl_reject_handshake { Some(default) } else { on.into_iter().find(|&i| !has(&servers[i]) && !servers[i].level.ssl_reject_handshake) };
         let Some(i) = missing else { continue };
         let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
-        if !crate::config::analyzing() { return Err(format!("{what} in {}", at[i])) }
-        if noted.insert(i) { crate::config::note(at[i], what.into()) }
+        if !b.analysis { return Err(format!("{what} in {}", at[i])) }
+        if noted.insert(i) { b.note(at[i], what.into()) }
     }
     Ok(())
 }
 
-pub(super) fn small_ssl_buffer(l: &Level) -> Result<(), String> {
+pub(super) fn small_ssl_buffer(b: &Builder<'_>, l: &Level) -> Result<(), String> {
     let Some((_, at)) = l.ssl_buffer_size.as_ref().filter(|b| b.0 == 0) else { return Ok(()) };
     let what = "\"ssl_buffer_size\" 0 is not implemented by twinx".to_string();
-    if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
+    if b.analysis { b.note(at, what) } else { return Err(format!("{what} in {at}")) }
     Ok(())
 }
 

@@ -111,7 +111,7 @@ fn a_mail_server_block_is_read_into_plain_data() {
     let block = parse("server {\nlisten 127.0.0.1:8993 ssl;\nlisten 127.0.0.1:8143 proxy_protocol backlog=10;\n}", Path::new("t.conf")).unwrap();
     let level = MailLevel { server_name: Some("mx".into()), auth_http: Some("127.0.0.1:80/auth".into()), protocol: Some(Protocol::Imap), starttls: Some((Starttls::Only, "t.conf:1".into())), max_errors: 3, imap_client_buffer: 8192, ..MailLevel::default() };
     let mut seen = Vec::new();
-    let (server, ssl_at) = mail_server(&crate::host::Os, &block[0], &level, &mut seen).unwrap();
+    let (server, ssl_at) = mail_server(&crate::host::Os, &block[0], &level, &mut seen, false).unwrap();
     let a: SocketAddr = "127.0.0.1:8993".parse().unwrap();
     let b: SocketAddr = "127.0.0.1:8143".parse().unwrap();
     assert_eq!((server.listen.clone(), server.ssl.clone(), server.proxy_protocol.clone(), server.binds.clone()), (vec![a, b], vec![a], vec![b], vec![b]));
@@ -119,5 +119,5 @@ fn a_mail_server_block_is_read_into_plain_data() {
     assert_eq!(ssl_at.as_deref(), Some("t.conf:2"));
     assert_eq!((server.protocol, server.name.as_str(), server.starttls, server.max_errors, server.imap_client_buffer), (Protocol::Imap, "mx", Starttls::Only, 3, 8192));
     assert_eq!(server.auth_http.map(|h| (h.addr.port(), h.uri)), Some((80, "/auth".to_string())));
-    assert_eq!(mail_server(&crate::host::Os, &block[0], &level, &mut seen).unwrap_err(), "duplicate \"127.0.0.1:8993\" address and port pair in t.conf:2");
+    assert_eq!(mail_server(&crate::host::Os, &block[0], &level, &mut seen, false).unwrap_err(), "duplicate \"127.0.0.1:8993\" address and port pair in t.conf:2");
 }
