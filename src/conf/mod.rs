@@ -596,9 +596,9 @@ pub mod kind {
         type ErrorLog = Vec<Vec<String>>;
         type QuicHostKey = Option<std::path::PathBuf>;
         type Resolver = Option<Vec<String>>;
-        type LogCache = bool;
-        type FileCache = bool;
-        type CacheZone = Option<crate::vars::Template>;
+        type LogCache = Option<Vec<String>>;
+        type FileCache = Option<Vec<String>>;
+        type CacheZone = Option<String>;
         type Proxy = Option<Box<super::Pass>>;
         type SslSessions = Vec<Vec<String>>;
         type CertCache = Option<Vec<String>>;
@@ -923,8 +923,9 @@ pub fn build_with(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<
 }
 
 pub fn build_refusing(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
-    let built = build_levels(main, prefix, host);
-    for name in crate::vars::take_unprovided() {
+    let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let built = build_levels(main, prefix, host, &unprovided);
+    for name in std::mem::take(&mut *unprovided.lock().unwrap()) {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
         crate::config::note(&at, format!("the value of ${name} is not known: twinx does not provide it"));
     }
@@ -940,14 +941,14 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
 }
 
-fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
+fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
     let skipped;
     let mut skips = Skips::new();
     let mut user = Vec::new();
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user)?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names::default(), COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, ..Default::default() }, set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), ..Default::default() }, set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     ssl::clear_built();
     let read = fill(main, prefix, &mut b, &mut config);
@@ -1449,6 +1450,21 @@ impl Builder<'_> {
     #[allow(dead_code)]
     fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
         plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
+    }
+
+    #[allow(dead_code)]
+    fn runtime_log_cache(&self, plain: &<kind::Plain as kind::Kind>::LogCache) -> Result<<kind::Runtime as kind::Kind>::LogCache, String> {
+        plain.as_deref().map(log_cache).transpose().map(Option::flatten)
+    }
+
+    #[allow(dead_code)]
+    fn runtime_file_cache(&self, plain: &<kind::Plain as kind::Kind>::FileCache) -> Result<<kind::Runtime as kind::Kind>::FileCache, String> {
+        plain.as_deref().map(cache::file_cache).transpose().map(Option::flatten)
+    }
+
+    #[allow(dead_code)]
+    fn runtime_cache_zone(&self, directive: &str, plain: &<kind::Plain as kind::Kind>::CacheZone) -> Result<<kind::Runtime as kind::Kind>::CacheZone, String> {
+        plain.as_deref().map(|a| self.cache_zone(directive, a)).transpose().map(Option::flatten)
     }
 
     fn proxy(&self, url: &str) -> Result<Proxy, String> {

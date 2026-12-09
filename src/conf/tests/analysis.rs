@@ -177,6 +177,20 @@ fn analysis_knows_the_variables_of_nginx_that_twinx_does_not_provide() {
 }
 
 #[test]
+fn unprovided_variables_are_noted_the_same_on_reload_and_in_parallel() {
+    let text = "http {\nlog_format f '$upstream_cache_etag';\nserver {\nlisten 127.0.0.1:8080;\nadd_header X $grpc_internal_trailers$upstream_cache_etag;\n}\n}\n";
+    let noted = move || analyzed(text).1;
+    let first = noted();
+    assert_eq!(first, [
+        "t.conf:2: the value of $upstream_cache_etag is not known: twinx does not provide it",
+        "t.conf:5: the value of $grpc_internal_trailers is not known: twinx does not provide it",
+    ]);
+    assert_eq!(noted(), first);
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(noted)).collect();
+    for t in threads { assert_eq!(t.join().unwrap(), first); }
+}
+
+#[test]
 fn analysis_still_stops_at_an_undefined_variable() {
     let text = "http { perl_set $skipped_defined 'sub { }'; server { listen 127.0.0.1:8080; location / { add_header X $skipped_undefined; } } }";
     let (built, _) = analyzed(text);
