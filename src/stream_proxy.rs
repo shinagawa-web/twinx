@@ -507,7 +507,7 @@ pub struct Server {
     pub next_upstream: bool,
     pub next_upstream_tries: usize,
     pub next_upstream_timeout: Duration,
-    pub proxy_ssl: Option<Arc<rustls::ClientConfig>>,
+    pub proxy_ssl: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>>,
     pub proxy_ssl_reuse: bool,
     pub proxy_ssl_files: (Option<Vec<Piece>>, Option<Vec<Piece>>, Option<std::path::PathBuf>),
     pub proxy_ssl_vars: Option<(Vec<Piece>, Vec<Piece>, std::path::PathBuf)>,
@@ -1040,7 +1040,7 @@ async fn session_with(servers: &[Arc<Server>], config: Option<&crate::conf::Conf
     let rates = (rate(&server.upload_rate), rate(&server.download_rate));
     let Some((mut up, started)) = connect(server, session).await else { if session.status.get() == 200 { session.status.set(502) } return (Some(client), End::Done) };
     if let Up::Tcp(s) = &up && server.nodelay { let _ = s.set_nodelay(true); }
-    up = match (up, &server.proxy_ssl) {
+    up = match (up, server.proxy_ssl.as_ref().and_then(|s| s.get())) {
         (up, None) | (up @ (Up::Unix(_) | Up::Tls(_) | Up::Udp(_)), _) => up,
         (Up::Tcp(mut s), Some(base)) => {
             if let Some(h) = head.take() && s.write_all(&h).await.is_err() { session.status.set(502); return (Some(client), End::Done) }
@@ -1688,7 +1688,7 @@ mod tests {
             let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (pass, local) = (backend.local_addr().unwrap(), front.local_addr().unwrap());
-            let proxy_ssl = Some(crate::tls::client((true, false, [true, true]), None, None).unwrap());
+            let proxy_ssl = Some(Arc::new(std::sync::OnceLock::from(crate::tls::client((true, false, [true, true]), None, None).unwrap())));
             let server = Arc::new(Server { listen: vec![local], pass: Some(pass), proxy_protocol: true, proxy_ssl, ..Server::default() });
             let mut client = TcpStream::connect(local).await.unwrap();
             let (accepted, peer) = front.accept().await.unwrap();

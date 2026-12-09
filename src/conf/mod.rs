@@ -32,7 +32,7 @@ mod proxy;
 use proxy::proxy_pass_slashes;
 #[macro_use]
 mod ssl;
-use ssl::{cert_cache, certified, conf_command_file, conf_commands, ocsp_cache, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
+use ssl::{cert_cache, certified, conf_command_file, conf_commands, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
 #[cfg(test)]
 use ssl::ssl_to;
 mod upstream;
@@ -790,7 +790,7 @@ struct Builder<'a> {
     thread_pools: Vec<String>,
     stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
     resolvers: HashMap<usize, Arc<Resolver>>,
-    geos: crate::geo::Declared,
+    names: crate::vars::Names,
     set: Vec<String>,
     skips: Skips,
     journal: Vec<journal::Event>,
@@ -881,18 +881,19 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips)?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), geos: Vec::new(), set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     ssl::clear_built();
     let read = fill(main, prefix, &mut b, &mut config);
     let filled = b.replay(read);
     ssl::install(&mut config.servers);
     ssl::install_mail(&mut config.mail);
-    crate::geo::install(std::mem::take(&mut b.geos));
+    ssl::install_stream(&mut config.stream);
+    crate::geo::install(std::mem::take(&mut b.names.geos));
     crate::vars::install_set(std::mem::take(&mut b.set));
     crate::geoip::install(std::mem::take(&mut b.geoip));
-    crate::map::install(crate::map::take());
-    crate::split::install(crate::split::take());
+    crate::map::install(std::mem::take(&mut b.names.maps));
+    crate::split::install(std::mem::take(&mut b.names.splits));
     match filled {
         Ok(()) => Ok(config),
         Err(e) => {
@@ -1313,6 +1314,10 @@ impl Builder<'_> {
         s.tls = Some(slot.clone());
         let load = ssl::Load::Client { load: Box::new(load), slot, after };
         if analyzing { load.run() } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))); Ok(()) }
+    }
+
+    fn template(&self, s: &str) -> Result<Template, String> {
+        Template::parse_in(&self.names, s)
     }
 
     fn path(&self, p: &str) -> PathBuf {

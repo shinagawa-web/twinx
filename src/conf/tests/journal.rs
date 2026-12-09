@@ -69,3 +69,9 @@ fn a_failing_mail_certificate_wins_over_a_later_reading_error() {
     let e = build_text("mail { auth_http 127.0.0.1:9000; server { listen 127.0.0.1:8993 ssl; protocol imap; ssl_certificate /nonexistent/twinx-journal/m.crt; ssl_certificate_key /nonexistent/twinx-journal/m.key; } server { listen 127.0.0.1:8143 ipv6only=bad; protocol imap; } }").unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/m.crt"), "{e}");
 }
+
+#[test]
+fn a_failing_stream_certificate_wins_over_a_later_reading_error() {
+    let e = build_text("stream { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; proxy_pass 127.0.0.1:8081; } server { listen 127.0.0.1:8082 ipv6only=bad; proxy_pass 127.0.0.1:8081; } }").unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
+}

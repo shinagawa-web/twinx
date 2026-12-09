@@ -44,25 +44,28 @@ pub fn find(name: &str) -> Option<Slot> {
     read.or_else(|| MAPS.lock().unwrap().iter().rfind(|m| m.0 == name).map(|m| m.1.clone())).map(Slot)
 }
 
-pub fn take() -> Declared {
-    READ.take()
+pub fn find_in(declared: &Declared, name: &str) -> Option<Slot> {
+    declared.iter().rfind(|m| m.0 == name).map(|m| Slot(m.1.clone())).or_else(|| find(name))
 }
 
 pub fn install(declared: Declared) {
+    READ.with_borrow_mut(Vec::clear);
     MAPS.lock().unwrap().extend(declared);
 }
 
-pub fn declare(block: &[Directive]) -> Result<(), String> {
+pub fn declare(names: &mut crate::vars::Names, block: &[Directive]) -> Result<(), String> {
     let maps: Vec<&Directive> = block.iter().filter(|d| d.name == "map").collect();
     let mut slots = Vec::new();
     for d in &maps {
         let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
         let slot = Arc::new(OnceLock::new());
+        names.maps.push((name.to_string(), slot.clone()));
         READ.with_borrow_mut(|read| read.push((name.to_string(), slot.clone())));
         slots.push(slot);
     }
+    let names = &*names;
     for (d, slot) in maps.into_iter().zip(slots) {
-        let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &Template::parse)?);
+        let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &|s: &str| Template::parse_in(names, s))?);
     }
     Ok(())
 }
@@ -143,7 +146,7 @@ mod tests {
     use super::*;
 
     fn maps(text: &str) -> Result<(), String> {
-        declare(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())
+        declare(&mut crate::vars::Names::default(), &crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())
     }
 
     fn get(name: &str, args: &str) -> String {

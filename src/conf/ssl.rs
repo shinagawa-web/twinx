@@ -270,13 +270,7 @@ pub(super) fn server_conf_commands(directive: &str, commands: &[(String, String)
     Ok(done.files)
 }
 
-pub(super) fn ocsp_cache(value: &str) -> Result<Option<String>, String> {
-    let zone = ocsp_zone(value)?;
-    if let Some((name, size)) = &zone { crate::ocsp::zone(name, *size)? }
-    Ok(zone.map(|z| z.0))
-}
-
-fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
+pub(super) fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
     if value == "off" { return Ok(None) }
     let zone = value.strip_prefix("shared:").and_then(|z| z.rsplit_once(':')).filter(|(name, n)| !name.is_empty() && size(n).is_ok());
     let (name, n) = zone.ok_or_else(|| format!("invalid value \"{value}\""))?;
@@ -388,6 +382,41 @@ pub(super) enum Load {
     Client { load: Box<ClientLoad>, slot: Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>, after: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>> },
     OcspZone { name: String, size: u64, at: String },
     Mail(Box<MailLoad>),
+    Stream(Box<StreamLoad>),
+    StreamClient(Box<StreamClientLoad>, Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>),
+}
+
+pub(super) struct StreamLoad {
+    pub(super) index: usize,
+    pub(super) alpn: Vec<Vec<u8>>,
+    pub(super) server: ServerLoad,
+}
+
+pub(super) struct StreamClientLoad {
+    pub(super) commands: Vec<(String, String)>,
+    pub(super) protocols: [bool; 2],
+    pub(super) fixed: Option<(PathBuf, PathBuf)>,
+    pub(super) password: Option<PathBuf>,
+    pub(super) verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
+    pub(super) ciphers: Option<String>,
+    pub(super) reuse: bool,
+    pub(super) server_name: bool,
+    pub(super) analyzing: bool,
+}
+
+fn stream_client(load: StreamClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
+    let StreamClientLoad { commands, mut protocols, fixed, password, verify: v, ciphers, reuse, server_name, analyzing } = load;
+    let done = conf_commands("proxy_ssl_conf_command", &commands, &mut protocols)?;
+    let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
+        (None, None) => fixed,
+        (c, k) => fixed.map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
+    };
+    let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), password.as_deref()));
+    let verify = (v.0 && !analyzing).then(|| crate::tls::verify(v.1.as_deref(), v.2.as_deref(), v.3)).transpose()?;
+    let suites = done.ciphers.as_deref().or(ciphers.as_deref()).map(crate::tls::ciphers).transpose().map_err(|e| e.replace("\"ssl_ciphers\"", "\"proxy_ssl_ciphers\""))?;
+    let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
+    let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false), ktls: done.ktls == Some(true) };
+    crate::tls::client_suites((reuse, server_name, protocols), commanded, cert, verify)
 }
 
 pub(super) struct MailLoad {
@@ -450,6 +479,7 @@ pub(super) struct ServerLoad {
 thread_local! {
     static BUILT: std::cell::RefCell<Vec<Option<crate::tls::ServerTls>>> = const { std::cell::RefCell::new(Vec::new()) };
     static MAIL: std::cell::RefCell<Vec<(usize, Arc<crate::tls::ServerTls>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static STREAM: std::cell::RefCell<Vec<(usize, Arc<crate::tls::ServerTls>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Load {
@@ -493,6 +523,20 @@ impl Load {
                 MAIL.with_borrow_mut(|m| m.push((index, Arc::new(tls))));
                 Ok(())
             }
+            Load::Stream(l) => {
+                let StreamLoad { index, alpn, server } = *l;
+                let ServerLoad { files, passwords, named, trust, options } = server;
+                let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
+                let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
+                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path()));
+                let tls = crate::tls::server((&files, passwords.as_deref()), named, &trust, options)?.with_alpns(alpn);
+                STREAM.with_borrow_mut(|m| m.push((index, Arc::new(tls))));
+                Ok(())
+            }
+            Load::StreamClient(load, slot) => {
+                let _ = slot.set(stream_client(*load)?);
+                Ok(())
+            }
         }
     }
 }
@@ -500,6 +544,13 @@ impl Load {
 pub(super) fn clear_built() {
     BUILT.with_borrow_mut(Vec::clear);
     MAIL.with_borrow_mut(Vec::clear);
+    STREAM.with_borrow_mut(Vec::clear);
+}
+
+pub(super) fn install_stream(servers: &mut [Arc<crate::stream_proxy::Server>]) {
+    for (index, tls) in STREAM.take() {
+        if let Some(server) = servers.get_mut(index).and_then(Arc::get_mut) { server.tls = Some(tls) }
+    }
 }
 
 pub(super) fn install_mail(servers: &mut [Arc<crate::mail::Server>]) {

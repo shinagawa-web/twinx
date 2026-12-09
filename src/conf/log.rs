@@ -123,7 +123,7 @@ impl Builder<'_> {
             "log_format" => {
                 if self.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
                 let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
-                let line = Template::parse(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
+                let line = self.template(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
                 self.formats.insert(d.args[0].clone(), Arc::new(Format { line, escape: escape.unwrap_or(Escape::Default) }));
             }
             "access_log" => logs.get_or_insert_default().extend(self.access_log(&d.args, &d.at).map_err(at)?),
@@ -211,8 +211,8 @@ impl Builder<'_> {
             None => return Err(format!("unknown log format \"{name}\"")),
         };
         let LogParameters { buffer, gzip, condition } = log_parameters(args)?;
-        let condition = condition.map(|c| Template::parse(&c)).transpose()?;
-        let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
+        let condition = condition.map(|c| self.template(&c)).transpose()?;
+        let path = self.template(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
         let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(self.syslog_log(params, true, at)?) } else if literal { Target::File(self.open(&args[0], at)) } else { Target::Path(path) };
         let file = match &target { Target::File(f) => Some(f.clone()), Target::Path(_) => None };
