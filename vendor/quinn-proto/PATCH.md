@@ -141,6 +141,7 @@ that sent GOAWAY close (`ngx_quic_shutdown_quic`). twinx waits on
 `Finished` and `Stopped` only, so for a stream twinx had reset it did not
 complete until the connection closed.
 
+## Tests in ci
 
 ci's unit job runs `cargo test` for twinx only; the tests under `src/tests/`
 here need dev-dependencies that are not in twinx's `Cargo.lock`, so they never
