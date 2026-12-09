@@ -215,7 +215,7 @@ fn runtime_cache_fields_keep_their_types() {
     let level = Level::default();
     let _: (&Option<CacheZone>, &Option<Arc<crate::log::Cache>>, &Option<Arc<crate::ofc::Cache>>) = (&level.proxy_cache, &level.log_cache, &level.open_file_cache);
     let _: (&Option<CacheZone>, &Option<CacheZone>, &Option<CacheZone>) = (&level.fastcgi_cache, &level.scgi_cache, &level.uwsgi_cache);
-    let _: (Option<(usize, Vec<String>)>, Option<(usize, Vec<String>)>, Option<String>) = (<kind::Plain as kind::Kind>::LogCache::default(), <kind::Plain as kind::Kind>::FileCache::default(), <kind::Plain as kind::Kind>::CacheZone::default());
+    let _: (Option<(usize, Vec<String>)>, Option<(usize, Vec<String>)>, Option<(usize, String)>) = (<kind::Plain as kind::Kind>::LogCache::default(), <kind::Plain as kind::Kind>::FileCache::default(), <kind::Plain as kind::Kind>::CacheZone::default());
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }
@@ -247,6 +247,37 @@ fn cache_zones_are_built_from_their_plain_values() {
     }
     let c = build_text("http { proxy_cache_path c keys_zone=Z:1m; server { listen 127.0.0.1:8080; proxy_cache off; } }").unwrap();
     assert!(c.servers[0].level.proxy_cache.is_none());
+}
+
+#[test]
+fn inheriting_levels_share_one_cache_zone() {
+    for name in ["proxy_cache", "fastcgi_cache", "scgi_cache", "uwsgi_cache"] {
+        let c = build_text(&format!("events {{ }} http {{ {name} $arg_z; server {{ listen 127.0.0.1:8080; location /a {{ if ($arg_x) {{ return 204; }} limit_except GET {{ deny all; }} location /a/b {{ }} }} location /c {{ {name} $arg_z; }} location /d {{ {name} Z; }} location /e {{ {name} off; }} }} server {{ listen 127.0.0.1:8081; {name} $arg_z; location /f {{ }} }} proxy_cache_path c keys_zone=Z:1m; }}")).unwrap();
+        let zone = |l: &Level| match name { "proxy_cache" => &l.proxy_cache, "fastcgi_cache" => &l.fastcgi_cache, "scgi_cache" => &l.scgi_cache, _ => &l.uwsgi_cache }.clone();
+        let zones = |l: &Level| match zone(l) { Some(CacheZone::Named(_, zones)) => zones, z => panic!("{name}: {z:?}") };
+        let (s, t) = (&c.servers[0], &c.servers[1]);
+        let http = zones(&s.level);
+        assert!(http.contains_key("Z"));
+        let Some(Op::If(_, _, inner, _)) = s.locations[0].level.script.first() else { panic!("no if") };
+        let limited = &s.locations[0].level.limit_except.as_ref().unwrap().1;
+        for l in [&s.locations[0].level, &s.locations[1].level, &**inner, &**limited] { assert!(Arc::ptr_eq(&http, &zones(l))) }
+        assert!(Arc::ptr_eq(&http, &zones(&s.locations[2].level)));
+        let Some(CacheZone::Fixed(fixed)) = zone(&s.locations[3].level) else { panic!("{name}: not fixed") };
+        assert!(Arc::ptr_eq(&fixed, &c.caches[0]) && Arc::ptr_eq(&fixed, &http["Z"]));
+        assert!(zone(&s.locations[4].level).is_none());
+        assert!(Arc::ptr_eq(&zones(&t.level), &zones(&t.locations[0].level)));
+    }
+}
+
+#[test]
+fn inheriting_levels_share_one_fixed_cache_zone() {
+    let c = build_text("events { } http { proxy_cache Z; server { listen 127.0.0.1:8080; location /a { if ($arg_x) { return 204; } limit_except GET { deny all; } } } proxy_cache_path c keys_zone=Z:1m; }").unwrap();
+    let fixed = |l: &Level| match &l.proxy_cache { Some(CacheZone::Fixed(z)) => z.clone(), z => panic!("{z:?}") };
+    let s = &c.servers[0];
+    let Some(Op::If(_, _, inner, _)) = s.locations[0].level.script.first() else { panic!("no if") };
+    let limited = &s.locations[0].level.limit_except.as_ref().unwrap().1;
+    for l in [&s.level, &s.locations[0].level, &**inner, &**limited] { assert!(Arc::ptr_eq(&c.caches[0], &fixed(l))) }
+    assert!(build_text("http { server { proxy_cache $nothing_known; } }").unwrap_err().starts_with("unknown \"nothing_known\" variable"));
 }
 
 #[test]
@@ -305,7 +336,7 @@ fn plain_levels_convert_to_the_runtime_levels() {
     let c = build_text(text).unwrap();
     let plain = plain::plain_servers(&main);
     assert_eq!(c.caches.len(), 1);
-    let zone = |p: &Option<String>| format!("{:?}", p.as_deref().filter(|a| *a != "off").map(|a| { assert_eq!(a, "Z"); CacheZone::Fixed(c.caches[0].clone()) }));
+    let zone = |p: &Option<(usize, String)>| format!("{:?}", p.as_ref().map(|p| p.1.as_str()).filter(|a| *a != "off").map(|a| { assert_eq!(a, "Z"); CacheZone::Fixed(c.caches[0].clone()) }));
     let resolver = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| crate::resolver::Resolver::parse(&p.1, "").map(Arc::new)).transpose().unwrap());
     let key = |p: &Option<(usize, std::path::PathBuf)>| format!("{:?}", p.as_ref().map(|(_, path)| { let key = crate::conf::quic::HostKey::default(); crate::conf::quic::Load { path: dir.join(path), at: String::new(), key: key.clone() }.run().unwrap(); key }));
     let certs = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(|a| crate::conf::ssl::cert_cache("ssl_certificate_cache", a)).transpose().map(Option::flatten).unwrap());
@@ -322,8 +353,8 @@ fn plain_levels_convert_to_the_runtime_levels() {
         }
     }
     assert_eq!(plain[0].locations[1].resolver.as_ref().map(|p| &p.1), Some(&vec!["127.0.0.3".to_string(), "ipv6=off".to_string()]));
-    assert_eq!(plain[0].locations[0].proxy_cache.as_deref(), Some("off"));
-    assert_eq!(plain[1].locations[0].fastcgi_cache.as_deref(), Some("off"));
+    assert_eq!(plain[0].locations[0].proxy_cache.as_ref().map(|p| p.1.as_str()), Some("off"));
+    assert_eq!(plain[1].locations[0].fastcgi_cache.as_ref().map(|p| p.1.as_str()), Some("off"));
     assert!(c.servers[0].locations[1].level.uwsgi_cache.is_some() && c.servers[1].level.quic_host_key.is_some());
     let text = "events { } error_log stderr warn; http { limit_req_zone $uri zone=r:1m rate=1r/s; limit_conn_zone $uri zone=k:1m; limit_conn_zone $uri zone=n:1m; limit_req zone=r; access_log off; server { listen 127.0.0.1:8080; limit_conn k 2; limit_conn n 3; access_log a.log; access_log b.log combined; error_log stderr error; location /a { limit_req zone=r burst=4; proxy_pass http://127.0.0.1:9000; location /a/b { fastcgi_pass 127.0.0.1:9001; access_log off; } location /a/g { grpc_pass 127.0.0.1:9002; } } location /c { memcached_pass 127.0.0.1:11211; error_log stderr info; error_log stderr crit; } } server { listen 127.0.0.1:8081; location /d { uwsgi_pass 127.0.0.1:9003; } location /e { scgi_pass 127.0.0.1:9004; } } }";
     let main = parse(text, Path::new("t.conf")).unwrap();

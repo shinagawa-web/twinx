@@ -599,7 +599,7 @@ pub mod kind {
         type Resolver = Option<(usize, Vec<String>)>;
         type LogCache = Option<(usize, Vec<String>)>;
         type FileCache = Option<(usize, Vec<String>)>;
-        type CacheZone = Option<String>;
+        type CacheZone = Option<(usize, String)>;
         type Proxy = Option<Box<super::Pass>>;
         type SslSessions = Vec<Vec<String>>;
         type CertCache = Option<Vec<String>>;
@@ -976,6 +976,7 @@ struct Read {
     error: Result<(), String>,
     plain: Vec<plain::PlainServer>,
     quic_keys: HashMap<usize, quic::HostKey>,
+    zones: HashMap<String, Arc<crate::cache::Zone>>,
 }
 
 fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, kept: Option<&mut Vec<crate::config::Note>>) -> Result<Read, Refused> {
@@ -1003,12 +1004,12 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), zones: std::mem::take(&mut b.zones) })
 }
 
 fn build_read(read: Read) -> Result<Config, Refused> {
-    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain, quic_keys } = read;
-    plain::install(&mut config.servers, &plain, &quic_keys, names.analyzing);
+    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain, quic_keys, zones } = read;
+    plain::install(&mut config.servers, &plain, &quic_keys, Arc::new(zones), &names);
     let (filled, built) = journal::replay_names(journal, error, &names);
     built.install(&mut config);
     match filled {
@@ -1457,10 +1458,6 @@ impl Builder<'_> {
 
     fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
         plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
-    }
-
-    fn runtime_cache_zone(&self, directive: &str, plain: &<kind::Plain as kind::Kind>::CacheZone) -> Result<<kind::Runtime as kind::Kind>::CacheZone, String> {
-        plain.as_deref().map(|a| self.cache_zone(directive, a)).transpose().map(Option::flatten)
     }
 
     fn proxy(&self, url: &str) -> Result<Proxy, String> {
