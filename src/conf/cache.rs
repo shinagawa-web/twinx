@@ -250,8 +250,12 @@ pub(super) fn cache_zone(names: &crate::vars::Names, zones: &Arc<HashMap<String,
 
 impl Builder<'_> {
     fn cache_zone_check(&self, directive: &str, a: &str) -> Result<(), String> {
-        if self.template(a)?.fixed().is_some() && a != "off" && !self.zones.contains_key(a) { return Err(format!("\"{directive}\" zone \"{a}\" is unknown")) }
-        Ok(())
+        if self.template(a)?.fixed().is_none() || a == "off" { return Ok(()) }
+        match self.zones.get(a) {
+            None => Err(format!("\"{directive}\" zone \"{a}\" is unknown")),
+            Some(z) if z.tag != super::http_block::cache_tag(directive) => Err(format!("the shared memory zone \"{a}\" is already declared for a different use")),
+            Some(_) => Ok(()),
+        }
     }
 
     pub(super) fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
