@@ -499,17 +499,19 @@ impl Load {
                 };
                 let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
                 let variable = |files: &[(PathBuf, PathBuf)]| files.iter().any(|(cert, key)| [cert, key].iter().any(|p| p.to_string_lossy().contains('$')));
-                if !extra.as_ref().is_ok_and(|e| e[0].is_empty()) && !files.is_empty() && !variable(&files) {
+                let later = !extra.as_ref().is_ok_and(|e| e[0].is_empty());
+                if later && !files.is_empty() && !variable(&files) {
                     let first: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
                     crate::tls::server((&first, passwords.as_deref()), None, &trust, plain)?;
                 }
-                if let Some(file) = dhparam { crate::tls::dhparam(&file)? }
+                if let Some(file) = dhparam.as_ref().filter(|_| later) { crate::tls::dhparam(file)? }
                 let extra = extra?;
                 files.extend(extra[0].iter().cloned().zip(extra[1].iter().cloned()));
                 let named = named.filter(|_| variable(&files));
                 let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
                 let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path()));
                 let built = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
+                if let Some(file) = dhparam.filter(|_| !later) { crate::tls::dhparam(&file)? }
                 BUILT.with_borrow_mut(|b| b.push(built));
                 Ok(())
             }
