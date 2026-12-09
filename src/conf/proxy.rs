@@ -111,23 +111,23 @@ pub(super) fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
-pub(super) fn cookie_flags(args: &[String]) -> Result<Option<CookieFlags>, String> {
+pub(super) fn cookie_flags(names: &crate::vars::Names, args: &[String]) -> Result<Option<CookieFlags>, String> {
     if args == ["off"] { return Ok(None); }
     let cookie = match args[0].strip_prefix('~') {
         Some(re) => CookiePattern::Regex(regex::Regex::new(&format!("(?i){}", pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?),
-        None => CookiePattern::Text(Template::parse(&args[0])?),
+        None => CookiePattern::Text(Template::parse_in(names, &args[0])?),
     };
-    let flag = |f: &String| Template::parse(f).and_then(|t| if t.0.iter().all(|p| matches!(p, Part::Text(_))) && !COOKIE_FLAGS.iter().any(|k| k.eq_ignore_ascii_case(f)) { Err(format!("invalid parameter \"{f}\"")) } else { Ok(t) });
+    let flag = |f: &String| Template::parse_in(names, f).and_then(|t| if t.0.iter().all(|p| matches!(p, Part::Text(_))) && !COOKIE_FLAGS.iter().any(|k| k.eq_ignore_ascii_case(f)) { Err(format!("invalid parameter \"{f}\"")) } else { Ok(t) });
     Ok(Some(CookieFlags { cookie, flags: args[1..].iter().map(flag).collect::<Result<_, _>>()? }))
 }
 
-pub(super) fn cookie_rewrite(args: &[String], domain: bool) -> Result<Option<CookieRewrite>, String> {
+pub(super) fn cookie_rewrite(names: &crate::vars::Names, args: &[String], domain: bool) -> Result<Option<CookieRewrite>, String> {
     if args.len() == 1 { return if args[0] == "off" { Ok(None) } else { Err(format!("invalid parameter \"{}\"", args[0])) }; }
-    let dot = |s: &str| Template::parse(if domain { s.strip_prefix('.').unwrap_or(s) } else { s });
+    let dot = |s: &str| Template::parse_in(names, if domain { s.strip_prefix('.').unwrap_or(s) } else { s });
     let Some(re) = args[0].strip_prefix('~') else { return Ok(Some(CookieRewrite { pattern: CookiePattern::Text(dot(&args[0])?), replacement: dot(&args[1])? })) };
     let (caseless, re) = if domain { (true, re) } else { re.strip_prefix('*').map_or((false, re), |re| (true, re)) };
     let regex = regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
-    Ok(Some(CookieRewrite { pattern: CookiePattern::Regex(regex), replacement: Template::parse(&args[1])? }))
+    Ok(Some(CookieRewrite { pattern: CookiePattern::Regex(regex), replacement: Template::parse_in(names, &args[1])? }))
 }
 
 impl Builder<'_> {
@@ -137,14 +137,14 @@ impl Builder<'_> {
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
             "proxy_cookie_domain" | "proxy_cookie_path" => {
-                let (i, rewrite) = (d.name.ends_with("path") as usize, cookie_rewrite(&d.args, d.name.ends_with("domain")).map_err(at)?);
+                let (i, rewrite) = (d.name.ends_with("path") as usize, cookie_rewrite(&self.names, &d.args, d.name.ends_with("domain")).map_err(at)?);
                 match (&mut cookies[i], rewrite) {
                     (None, rewrite) => cookies[i] = Some(rewrite.map(|r| vec![r])),
                     (Some(Some(list)), Some(rewrite)) => list.push(rewrite), _ => return Err(at(format!("\"{}\" directive is duplicate", d.name))),
                 }
             }
             "proxy_cookie_flags" => {
-                let rule = cookie_flags(&d.args).map_err(at)?;
+                let rule = cookie_flags(&self.names, &d.args).map_err(at)?;
                 if rule.is_none() && flags.is_some() || matches!(flags, Some(None)) { return Err(at("\"proxy_cookie_flags\" directive is duplicate".into())); }
                 *flags = Some(rule.map(|rule| flags.take().flatten().unwrap_or_default().into_iter().chain([rule]).collect()));
             }
@@ -166,7 +166,7 @@ impl Builder<'_> {
                     let proxy = level.proxy.as_ref().filter(|_| *own_proxy).ok_or_else(|| at("\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive".into()))?;
                     Some(self.default_redirect(proxy).ok_or_else(|| at("\"proxy_redirect default\" cannot be used with \"proxy_pass\" directive with variables".into()))?)
                 } else {
-                    cookie_rewrite(&d.args, false).map_err(at)?
+                    cookie_rewrite(&self.names, &d.args, false).map_err(at)?
                 };
                 match (&mut *redirects, rule) {
                     (None, rule) => *redirects = Some(rule.map(|r| vec![r])),
@@ -189,7 +189,7 @@ impl Builder<'_> {
                 (Ok(n @ 1..), Ok(size @ 1..)) => level.proxy_buffers = (n as usize, size as usize),
                 _ => return Err(invalid()),
             },
-            "proxy_set_header" => proxy_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
+            "proxy_set_header" => proxy_headers.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
             "proxy_connect_timeout" => level.proxy_connect_timeout = millis(&d.args[0]).map_err(at)?,
             "proxy_read_timeout" => level.proxy_read_timeout = millis(&d.args[0]).map_err(at)?,
             "proxy_send_timeout" => level.proxy_send_timeout = millis(&d.args[0]).map_err(at)?,
@@ -205,8 +205,8 @@ impl Builder<'_> {
             "proxy_next_upstream_timeout" => level.proxy_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
             "proxy_hide_header" => hidden.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
             "proxy_pass_header" => passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
-            "proxy_method" => level.proxy_method = Some(Template::parse(&d.args[0]).map_err(at)?),
-            "proxy_set_body" => level.proxy_set_body = Some(Template::parse(&d.args[0]).map_err(at)?),
+            "proxy_method" => level.proxy_method = Some(self.template(&d.args[0]).map_err(at)?),
+            "proxy_set_body" => level.proxy_set_body = Some(self.template(&d.args[0]).map_err(at)?),
             "proxy_limit_rate" => level.proxy_limit_rate = size_value(&d.args[0]).map_err(at)?,
             _ => return Ok(false),
         }
