@@ -146,3 +146,26 @@ fn auth_delay() {
     assert_eq!(build_text("http { server { listen 127.0.0.1:8080; } }").unwrap().servers[0].level.auth_delay, Duration::ZERO);
     assert!(build_text("http { auth_delay x; }").is_err());
 }
+
+#[test]
+fn limit_req_and_limit_conn_are_built_from_their_plain_values() {
+    let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let block = parse("limit_req_zone k zone=a:1m rate=1r/s; limit_req_zone k zone=b:1m rate=2r/s; limit_conn_zone k zone=c:1m; limit_conn_zone k zone=d:1m;", Path::new("t.conf")).unwrap();
+    let names = crate::vars::Names::default();
+    let req_zones = crate::limit::declare(&block, &names, 0, &mut |_: crate::limit::Load| {}).unwrap();
+    let conn_zones = crate::limit::declare_conn(&block, &names, 0, &mut |_: crate::limit::Load| {}).unwrap();
+    let req_plain = vec![strings(&["zone=a", "burst=5", "nodelay"]), strings(&["zone=b", "delay=2"])];
+    let mut old = Vec::new();
+    for a in &req_plain { old.push(crate::limit::limit(a, &old, &req_zones).unwrap()) }
+    assert_eq!(format!("{:?}", Builder::runtime_limit_req(&req_plain, &req_zones).unwrap()), format!("{old:?}"));
+    let conn_plain = vec![strings(&["c", "3"]), strings(&["d", "4"])];
+    let mut old = Vec::new();
+    for a in &conn_plain { old.push(crate::limit::conn_limit(a, &old, &conn_zones).unwrap()) }
+    assert_eq!(format!("{:?}", Builder::runtime_limit_conn(&conn_plain, &conn_zones).unwrap()), format!("{old:?}"));
+    let c = build_text("http { limit_req_zone $uri zone=plain_req_a:1m rate=1r/s; limit_req_zone $uri zone=plain_req_b:1m rate=2r/s; limit_conn_zone $uri zone=plain_conn_a:1m; limit_conn_zone $uri zone=plain_conn_b:1m; limit_req zone=plain_req_a burst=5 nodelay; limit_req zone=plain_req_b delay=2; limit_conn plain_conn_a 3; limit_conn plain_conn_b 4; server { listen 127.0.0.1:8080; } }").unwrap();
+    assert_eq!((c.servers[0].level.limit_req.len(), c.servers[0].level.limit_conn.len()), (2, 2));
+    assert!(build_text("http { limit_req_zone $uri zone=plain_req_c:1m rate=1r/s; limit_req zone=plain_req_c; limit_req zone=plain_req_c burst=2; }").unwrap_err().contains("\"limit_req\" directive is duplicate in t.conf:1"));
+    assert!(build_text("http { limit_req zone=plain_req_missing; }").unwrap_err().contains("zero size shared memory zone \"plain_req_missing\" in t.conf:1"));
+    assert!(build_text("http { limit_conn_zone $uri zone=plain_conn_c:1m; limit_conn plain_conn_c 1; limit_conn plain_conn_c 2; }").unwrap_err().contains("\"limit_conn\" directive is duplicate in t.conf:1"));
+    assert!(build_text("http { limit_conn plain_conn_missing 1; }").unwrap_err().contains("zero size shared memory zone \"plain_conn_missing\" in t.conf:1"));
+}
