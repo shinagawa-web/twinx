@@ -835,8 +835,8 @@ struct Builder<'a> {
     prefix: &'a Path,
     host: &'a dyn Host,
     analysis: bool,
+    unread: bool,
     notes: std::cell::RefCell<crate::config::Notes>,
-    mark: usize,
     formats: HashMap<String, Arc<Format>>,
     logs: HashMap<PathBuf, Arc<crate::log::Log>>,
     buffers: HashMap<usize, crate::log::Slot>,
@@ -927,26 +927,17 @@ pub fn build_with(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<
 }
 
 pub fn build_refusing(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
-    if !crate::config::analyzing() { return build_levels(main, prefix, host, &Default::default(), &mut Vec::new()) }
-    let (built, notes) = analyze(main, prefix, host, crate::config::pending(0));
-    crate::config::extend(notes);
-    built
+    build_levels(main, prefix, host, &Default::default(), None)
 }
 
 pub fn analyze(main: &[Directive], prefix: &Path, host: &dyn Host, read: Vec<crate::config::Note>) -> (Result<Config, Refused>, Vec<crate::config::Note>) {
-    let ((built, mut notes), rest) = crate::config::analysis(|| {
-        crate::config::extend(read);
-        let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-        let mut notes = Vec::new();
-        let built = build_levels(main, prefix, host, &unprovided, &mut notes);
-        notes.extend(crate::config::pending(0));
-        for name in std::mem::take(&mut *unprovided.lock().unwrap()) {
-            let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
-            notes.push(crate::config::Note { at, what: format!("the value of ${name} is not known: twinx does not provide it") });
-        }
-        (built, notes)
-    });
-    notes.extend(rest);
+    let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let mut notes = read;
+    let built = build_levels(main, prefix, host, &unprovided, Some(&mut notes));
+    for name in std::mem::take(&mut *unprovided.lock().unwrap()) {
+        let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
+        notes.push(crate::config::Note { at, what: format!("the value of ${name} is not known: twinx does not provide it") });
+    }
     (built, notes)
 }
 
@@ -959,10 +950,16 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
 }
 
-fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, notes: &mut Vec<crate::config::Note>) -> Result<Config, Refused> {
-    let mut read = read(main, prefix, host, unprovided)?;
-    notes.extend(crate::config::pending(0));
-    notes.extend(std::mem::take(&mut read.notes).into_vec());
+fn unread_includes(notes: &[crate::config::Note]) -> bool {
+    notes.iter().any(|n| n.what.starts_with("include \"") && n.what.contains("\" not read: "))
+}
+
+fn hand(kept: Option<&mut Vec<crate::config::Note>>, notes: crate::config::Notes) {
+    if let Some(kept) = kept { kept.extend(notes.into_vec()) }
+}
+
+fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, notes: Option<&mut Vec<crate::config::Note>>) -> Result<Config, Refused> {
+    let read = read(main, prefix, host, unprovided, notes)?;
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     build_read(read)
 }
@@ -975,40 +972,39 @@ struct Read {
     geoip: Option<Arc<crate::geoip::Conf>>,
     obsolete: Vec<String>,
     error: Result<(), String>,
-    notes: crate::config::Notes,
     plain: Vec<plain::PlainServer>,
 }
 
-fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Read, Refused> {
+fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, kept: Option<&mut Vec<crate::config::Note>>) -> Result<Read, Refused> {
     let skipped;
     let mut skips = Skips::new();
     let mut user = Vec::new();
-    let analysis = crate::config::analyzing();
-    let mark = crate::config::mark();
+    let analysis = kept.is_some();
+    let unread = kept.as_deref().is_some_and(|n| unread_includes(n));
     let mut notes = if analysis { crate::config::Notes::taking() } else { crate::config::Notes::default() };
     let main = if analysis {
         match skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user, &mut notes) {
             Ok(s) => { skipped = s; &skipped[..] }
-            Err(e) => { crate::config::restore(notes); return Err(e.into()) }
+            Err(e) => { hand(kept, notes); return Err(e.into()) }
         }
     } else { main };
     let thread_pools = match thread_pools(main) {
         Ok(t) => t,
-        Err(e) => { crate::config::restore(notes); return Err(e.into()) }
+        Err(e) => { hand(kept, notes); return Err(e.into()) }
     };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, notes: std::cell::RefCell::new(notes), mark, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
-    b.drain();
-    Ok(Read { notes: b.notes.take(), config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main) })
+    hand(kept, b.notes.take());
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main) })
 }
 
 fn build_read(read: Read) -> Result<Config, Refused> {
-    let Read { mut config, journal, names, set, geoip, mut obsolete, error, notes: _, plain } = read;
+    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain } = read;
     plain::install(&mut config.servers, &plain);
     let (filled, built) = journal::replay_names(journal, error, &names);
     built.install(&mut config);
@@ -1115,7 +1111,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
                 config.conflicts.extend(proxy_pass_slashes(block));
                 if b.analysis { config.conflicts.extend(location_order(block)) }
                 config.conflicts.extend(skipped_try_files(block));
-                if b.analysis { let mut notes = b.notes(); config.conflicts.extend(fastcgi_traps(block, &b.skips, crate::config::unread_includes(), &mut notes)); b.keep(notes) }
+                if b.analysis { let mut notes = b.notes(); config.conflicts.extend(fastcgi_traps(block, &b.skips, b.unread, &mut notes)); b.keep(notes) }
             }
             "mail" => {
                 config.mail = b.mail(d.block.as_deref().unwrap_or_default())?;
@@ -1436,13 +1432,7 @@ impl Builder<'_> {
     }
 
     fn note(&self, at: &str, what: String) {
-        self.drain();
         self.notes.borrow_mut().note(at, what)
-    }
-
-    fn drain(&self) {
-        let mut notes = self.notes.borrow_mut();
-        for n in crate::config::pending(self.mark) { notes.note(&n.at, n.what) }
     }
 
     fn notes(&self) -> crate::config::Notes {

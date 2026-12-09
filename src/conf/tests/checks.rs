@@ -47,7 +47,7 @@ fn directives_given_twice() {
         assert!(build_text(conf).is_ok(), "{conf}");
     }
     let conf = "http { server { listen 8080; listen 8080 quic; } }";
-    assert!(crate::config::analysis(|| build_text(conf)).0.is_ok(), "{conf}");
+    assert!(analyzed_text(conf).0.is_ok(), "{conf}");
     assert!(REPEATED.iter().all(|r| directives().any(|d| d.0 == *r)));
 }
 

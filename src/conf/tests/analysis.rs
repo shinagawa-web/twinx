@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn dropped_array_entries() {
-    let dropped = |text: &str| crate::config::analysis(|| build_text(text).unwrap().conflicts).0;
+    let dropped = |text: &str| analyzed_text(text).0.unwrap().conflicts;
     let warning = |kind: &str, name: &str, outer: &str, inner: &str| (format!("t.conf:{inner}"), format!("\"{kind} {name}\" of t.conf:{outer} is dropped by the \"{kind}\""));
     assert_eq!(dropped("http {\nadd_header X-A a;\nserver {\nadd_header X-B b;\n} }"), [warning("add_header", "X-A", "2", "4")]);
     assert_eq!(dropped("http {\nadd_header X-A a;\nadd_header X-C c always;\nserver {\nlocation / {\nadd_header X-B b always;\n} } }"),
@@ -23,7 +23,7 @@ fn dropped_array_entries() {
 
 #[test]
 fn proxy_pass_slash_mismatches() {
-    let found = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+    let found = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().conflicts;
     let warning = |pass: &str, loc: &str, request: &str, sent: &str| (String::from("t.conf:3"), format!("\"proxy_pass {pass}\" in location \"{loc}\" of t.conf:2 sends a request for \"{request}\" upstream as \"{sent}\", as the location and the URI part disagree about the trailing slash"));
     assert_eq!(found("location /api/ {\nproxy_pass http://127.0.0.1:8081/v1;\n}"), [warning("http://127.0.0.1:8081/v1", "/api/", "/api/x", "/v1x")]);
     assert_eq!(found("location /api {\nproxy_pass http://127.0.0.1:8081/;\n}"), [warning("http://127.0.0.1:8081/", "/api", "/api/x", "//x")]);
@@ -39,7 +39,7 @@ fn proxy_pass_slash_mismatches() {
 
 #[test]
 fn fastcgi_traps_same_on_reload_and_in_parallel() {
-    let warned = || crate::config::analysis(|| build_text("http { server {\nlocation /x { fastcgi_pass 127.0.0.1:9000; }\n} }").unwrap().conflicts).0;
+    let warned = || analyzed_text("http { server {\nlocation /x { fastcgi_pass 127.0.0.1:9000; }\n} }").0.unwrap().conflicts;
     let first = warned();
     assert_eq!(first.len(), 1);
     assert_eq!(warned(), first);
@@ -49,7 +49,7 @@ fn fastcgi_traps_same_on_reload_and_in_parallel() {
 
 #[test]
 fn fastcgi_traps_found() {
-    let warned = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+    let warned = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().conflicts;
     let script = "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;";
     let w = warned("location /x { fastcgi_pass 127.0.0.1:9000; }");
     assert_eq!(w.len(), 1);
@@ -81,7 +81,7 @@ fn fastcgi_unread_include_is_unknown() {
 
 #[test]
 fn location_order_traps() {
-    let warned = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
+    let warned = |text: &str| analyzed_text(&format!("http {{ server {{\n{text}\n}} }}")).0.unwrap().conflicts;
     let at = |line: u32| format!("t.conf:{line}");
     assert_eq!(warned("location /static/ { }\nlocation ~ \\.(js|css)$ { }"),
         [(at(2), "location \"~ \\.(js|css)$\" of t.conf:3 answers \"/static/a.js\" instead of location \"/static/\": nginx tries the regexes before a prefix without \"^~\"".to_string())]);
@@ -105,7 +105,7 @@ fn location_order_traps() {
 
 #[test]
 fn try_files_skipped_by_if() {
-    let warned = |text: &str| crate::config::analysis(|| build_text(text).unwrap().conflicts).0;
+    let warned = |text: &str| analyzed_text(text).0.unwrap().conflicts;
     let warning = |tf: &str, at: &str| (format!("t.conf:{at}"), format!("\"try_files\" of t.conf:{tf} is not run when the \"if\" matches"));
     assert_eq!(warned("http { server { location / {\ntry_files $uri /f;\nif ($arg_a) {\nset $x 1;\n} } } }"), [warning("2", "3")]);
     assert_eq!(warned("http { server { location / {\nif ($arg_a) { add_header X-A a; }\ntry_files $uri /f;\n}\nlocation /b { location /b/c {\ntry_files $uri /f;\nif ($arg_b) { rewrite ^ /x break; } } } } }"),
@@ -134,7 +134,7 @@ fn conflicting_server_names() {
     assert!(conflicts("server { listen 8080; server_name ~^a; }\nserver { listen 8080; server_name ~^a; }").is_empty());
     assert!(conflicts("server { listen 8080; server_name a a; }").is_empty());
     let tls = "ssl_certificate t.crt; ssl_certificate_key t.key;";
-    let quic = |servers: &str| crate::config::analysis(|| build_text(&format!("http {{ {tls}\n{servers}\n}}")).unwrap().conflicts).0;
+    let quic = |servers: &str| analyzed_text(&format!("http {{ {tls}\n{servers}\n}}")).0.unwrap().conflicts;
     assert!(quic("server { listen 443 ssl; server_name a; }\nserver { listen 443 quic; server_name a; }").is_empty());
     assert_eq!(quic("server { listen 443 quic; server_name a; }\nserver { listen 443 quic; server_name a; }"), [warning("3", "a", "0.0.0.0:443")]);
     assert_eq!(quic("server { listen 443 quic; }\nserver { listen 443 quic; }"), [warning("3", "", "0.0.0.0:443")]);
@@ -505,7 +505,7 @@ fn analysis_reads_to_the_end_and_creates_nothing() {
     let d = dir.display();
     let text = format!("user nobody;\nerror_log {d}/logs/error.log;\nhttp {{\ninclude {d}/conf.d/*.conf;\ninclude {d}/mime.types;\nresolver resolver.invalid;\nupstream app {{ server app.invalid:8080; }}\nserver {{\nlisten site.invalid:443 ssl;\nssl_certificate {d}/tls/site.crt;\nssl_certificate_key {d}/tls/site.key;\naccess_log {d}/logs/access.log main;\nlocation / {{ proxy_pass http://app; }}\nlocation /api {{ proxy_pass https://api.invalid:8443; proxy_ssl_verify on; proxy_ssl_trusted_certificate {d}/tls/ca.crt; }}\n}}\n}}\n");
     assert!(parse(&text, Path::new("t.conf")).unwrap_err().contains("mime.types\" failed"));
-    let (built, notes) = crate::config::analysis(|| build(&parse(&format!("events {{ }} {text}"), Path::new("t.conf"))?, &dir));
+    let (built, notes) = analyzed_in(&format!("events {{ }} {text}"), Path::new("t.conf"), &dir);
     let config = built.unwrap();
     assert_eq!(config.servers[0].listen, [SocketAddr::from(([0, 0, 0, 0], 443))]);
     assert!(!dir.exists(), "nothing is created");

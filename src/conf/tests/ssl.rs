@@ -391,7 +391,7 @@ fn quic_host_key_must_be_a_file_with_a_key() {
     let later = "missing.key; } server { quic_retry maybe";
     assert!(!built("host.key; } server { quic_retry maybe").unwrap_err().contains("open()"));
     assert_eq!(built(later).unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", missing.display()));
-    assert_eq!(crate::config::analysis(|| built(later)).0.unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", missing.display()));
+    assert_eq!(analyzed_in(&format!("events {{ }} http {{ server {{ quic_host_key {later}; }} }}"), Path::new("t.conf"), &dir).0.unwrap_err(), format!("open() \"{}\" failed (2: No such file or directory) in t.conf:1", missing.display()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

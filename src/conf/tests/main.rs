@@ -51,7 +51,7 @@ fn user() {
 
 #[test]
 fn user_when_analyzing() {
-    let c = crate::config::analysis(|| build_text("user nobody; http { }").unwrap()).0;
+    let c = analyzed_text("user nobody; http { }").0.unwrap();
     assert!(c.warnings.is_empty());
     assert!(c.user.is_none());
 }
