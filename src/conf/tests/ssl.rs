@@ -64,7 +64,7 @@ fn ssl_refused() {
 #[test]
 fn grpc_ssl_ciphers_set_the_suites_offered_to_the_backend() {
     let c = build_text("http { server { listen 127.0.0.1:8080; grpc_ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256; location / { grpc_pass grpcs://127.0.0.1:8081; } location /p/ { proxy_pass https://127.0.0.1:8081; } } }").unwrap();
-    let suites = |l: &Level, grpc: bool| { let ssl = if grpc { &l.grpc_ssl } else { &l.proxy_ssl }; ssl.tls.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).collect::<Vec<_>>() };
+    let suites = |l: &Level, grpc: bool| { let ssl = if grpc { &l.grpc_ssl } else { &l.proxy_ssl }; ssl.client().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).collect::<Vec<_>>() };
     let (g, p) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
     assert_eq!(suites(g, true).last(), Some(&rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256));
     assert_eq!(suites(g, true).iter().filter(|s| !format!("{s:?}").starts_with("TLS13")).count(), 1);
@@ -79,7 +79,7 @@ fn grpc_ssl_ciphers_set_the_suites_offered_to_the_backend() {
 #[test]
 fn uwsgi_ssl_ciphers_set_the_suites_offered_to_the_backend() {
     let c = build_text("http { server { listen 127.0.0.1:8080; uwsgi_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; location / { uwsgi_pass suwsgi://127.0.0.1:8081; } location /p/ { proxy_pass https://127.0.0.1:8081; } } }").unwrap();
-    let suites = |ssl: &SslTo| ssl.tls.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect::<Vec<_>>();
+    let suites = |ssl: &SslTo| ssl.client().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect::<Vec<_>>();
     let (u, p) = (&c.servers[0].locations[0].level, &c.servers[0].locations[1].level);
     assert_eq!(suites(&u.uwsgi_ssl), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
     assert!(suites(&p.proxy_ssl).len() > 1);
@@ -338,7 +338,7 @@ fn proxy_send_lowat_is_ignored_with_a_warning_and_proxy_ssl_ciphers_is_taken() {
     assert_eq!(c.warnings, ["\"proxy_send_lowat\" is not supported, ignored in t.conf:1"]);
     assert!(build_text("http { server { location / { proxy_send_lowat x; } } }").unwrap_err().contains("\"proxy_send_lowat\" directive invalid value"));
     let c = build_text("http { server { location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; } } }").unwrap();
-    let suites: Vec<_> = c.servers[0].locations[0].level.proxy_ssl.tls.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect();
+    let suites: Vec<_> = c.servers[0].locations[0].level.proxy_ssl.client().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect();
     assert_eq!(suites, [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
     let e = build_text("http { server { location / { proxy_pass https://127.0.0.1:8081; proxy_ssl_ciphers NOPE; } } }").unwrap_err();
     assert!(e.contains("SSL_CTX_set_cipher_list(\"NOPE\") failed"), "{e}");

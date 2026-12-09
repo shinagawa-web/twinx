@@ -234,9 +234,8 @@ impl Builder<'_> {
         if let Some(redirects) = redirects { level.proxy_redirect = redirects; }
         let ssl = level.proxy.as_ref().is_some_and(|p| p.ssl);
         let used = [ssl && !level.grpc && !level.uwsgi, ssl && level.grpc, ssl && level.uwsgi];
-        let unmade = [&level.proxy_ssl, &level.grpc_ssl, &level.uwsgi_ssl].map(|s| s.tls.is_none());
-        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0] || (used[m.0] && unmade[m.0])) {
-            self.ssl_to_tls([&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module], used[module], name)?;
+        for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0] || used[m.0]) {
+            self.ssl_to_tls([&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module], used[module], name, own_tls[module])?;
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
             level.proxy_redirect = level.proxy.as_ref().and_then(|p| self.default_redirect(p)).map(|r| vec![r]).or(Some(Vec::new()));
