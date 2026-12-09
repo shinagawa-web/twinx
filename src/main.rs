@@ -370,6 +370,7 @@ fn run(a: &Args) -> Result<(), String> {
         let replaced = std::mem::replace(&mut workers, spawn(&new, &open, &set)?);
         (config, listeners) = (new, open);
         (managing, loading) = (manager_start(&config), loader_start(&config));
+        std::thread::sleep(Duration::from_millis(100));
         replaced.iter().for_each(|&(w, _)| unsafe { libc::kill(w, SIGQUIT); });
         old.extend(replaced.into_iter().map(|(w, _)| w));
     };

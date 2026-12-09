@@ -15,7 +15,7 @@ macro_rules! quic_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub http3_stream_buffer_size: u64 = 64 << 10,
     pub quic_retry: bool,
     pub quic_gso: bool,
-    pub quic_host_key: Option<std::sync::Arc<[u8]>>,
+    pub quic_host_key: Option<std::sync::Arc<std::sync::OnceLock<Box<[u8]>>>>,
     pub http3: bool = true,
     pub http3_hq: bool,
     pub http3_max_concurrent_streams: u64 = 128,
@@ -33,10 +33,9 @@ impl Builder<'_> {
             "quic_active_connection_id_limit" => level.quic_active_connection_id_limit = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "quic_gso" => level.quic_gso = flag(d).map_err(at)?,
             "quic_host_key" => {
-                let path = self.path(&d.args[0]);
-                let key = std::fs::read(&path).map_err(|e| at(crate::spool::failed("open()", &path, &e)))?;
-                if key.is_empty() { return Err(at(format!("\"{}\" zero key size", path.display()))) }
-                level.quic_host_key = Some(key.into());
+                let key = HostKey::default();
+                self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(Load { path: self.path(&d.args[0]), at: d.at.clone(), key: key.clone() })));
+                level.quic_host_key = Some(key);
             }
             "http3_stream_buffer_size" => level.http3_stream_buffer_size = size(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
             _ => return Ok(false),
@@ -45,14 +44,19 @@ impl Builder<'_> {
     }
 }
 
-#[allow(dead_code)]
+pub(super) type HostKey = std::sync::Arc<std::sync::OnceLock<Box<[u8]>>>;
+
 pub(super) struct Load {
     pub(super) path: PathBuf,
     pub(super) at: String,
+    pub(super) key: HostKey,
 }
 
 impl Load {
     pub(super) fn run(self) -> Result<(), String> {
-        std::fs::read(&self.path).map(drop).map_err(|e| format!("{} in {}", crate::spool::failed("open()", &self.path, &e), self.at))
+        let key = std::fs::read(&self.path).map_err(|e| format!("{} in {}", crate::spool::failed("open()", &self.path, &e), self.at))?;
+        if key.is_empty() { return Err(format!("\"{}\" zero key size in {}", self.path.display(), self.at)) }
+        let _ = self.key.set(key.into());
+        Ok(())
     }
 }
