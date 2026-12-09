@@ -218,6 +218,10 @@ pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
 }
 
 pub(super) fn file_cache(args: &[String]) -> Result<Option<Arc<crate::ofc::Cache>>, String> {
+    Ok(file_cache_params(args)?.map(|(max, inactive)| Arc::new(crate::ofc::Cache::new(max, inactive))))
+}
+
+pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>, String> {
     let (mut off, mut max, mut inactive) = (false, 0, 60);
     for a in args {
         let bad = || format!("invalid \"open_file_cache\" parameter \"{a}\"");
@@ -234,7 +238,7 @@ pub(super) fn file_cache(args: &[String]) -> Result<Option<Arc<crate::ofc::Cache
     }
     if off { return Ok(None); }
     if max == 0 { return Err("\"open_file_cache\" must have the \"max\" parameter".into()); }
-    Ok(Some(Arc::new(crate::ofc::Cache::new(max as usize, inactive as u64))))
+    Ok(Some((max as usize, inactive as u64)))
 }
 
 impl Builder<'_> {
@@ -341,7 +345,7 @@ impl Builder<'_> {
             "scgi_max_temp_file_size" => level.scgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "uwsgi_temp_file_write_size" => level.uwsgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "uwsgi_max_temp_file_size" => level.uwsgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-            "open_file_cache" => level.open_file_cache = self.runtime_file_cache(&Some(d.args.clone())).map_err(at)?,
+            "open_file_cache" => _ = file_cache_params(&d.args).map_err(at)?,
             "open_file_cache_valid" => level.open_file_cache_use.valid = seconds(&d.args[0]).map_err(|_| invalid())?.as_secs(),
             "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
                 .ok_or_else(|| at("\"open_file_cache_min_uses\" directive invalid number".into()))? as u64,

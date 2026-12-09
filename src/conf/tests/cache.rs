@@ -215,7 +215,7 @@ fn runtime_cache_fields_keep_their_types() {
     let level = Level::default();
     let _: (&Option<CacheZone>, &Option<Arc<crate::log::Cache>>, &Option<Arc<crate::ofc::Cache>>) = (&level.proxy_cache, &level.log_cache, &level.open_file_cache);
     let _: (&Option<CacheZone>, &Option<CacheZone>, &Option<CacheZone>) = (&level.fastcgi_cache, &level.scgi_cache, &level.uwsgi_cache);
-    let _: (Option<Vec<String>>, Option<Vec<String>>, Option<String>) = (<kind::Plain as kind::Kind>::LogCache::default(), <kind::Plain as kind::Kind>::FileCache::default(), <kind::Plain as kind::Kind>::CacheZone::default());
+    let _: (Option<Vec<String>>, Option<(usize, Vec<String>)>, Option<String>) = (<kind::Plain as kind::Kind>::LogCache::default(), <kind::Plain as kind::Kind>::FileCache::default(), <kind::Plain as kind::Kind>::CacheZone::default());
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }
@@ -250,13 +250,28 @@ fn cache_zones_are_built_from_their_plain_values() {
 }
 
 #[test]
+fn inheriting_levels_share_one_open_file_cache() {
+    let c = build_text("events { } http { open_file_cache max=10; server { listen 127.0.0.1:8080; location /a { if ($arg_x) { return 204; } limit_except GET { deny all; } location /a/b { } } location /c { open_file_cache max=10; } location /d { open_file_cache off; } } server { listen 127.0.0.1:8081; open_file_cache max=10; location /e { } } }").unwrap();
+    let file_cache = |l: &Level| l.open_file_cache.clone().unwrap();
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    let http = file_cache(&s.level);
+    let Some(Op::If(_, _, inner, _)) = s.locations[0].level.script.first() else { panic!("no if") };
+    let limited = &s.locations[0].level.limit_except.as_ref().unwrap().1;
+    for l in [&s.locations[0].level, &s.locations[1].level, &**inner, &**limited] { assert!(Arc::ptr_eq(&http, &file_cache(l))) }
+    assert!(!Arc::ptr_eq(&http, &file_cache(&s.locations[2].level)));
+    assert!(s.locations[3].level.open_file_cache.is_none());
+    assert!(!Arc::ptr_eq(&http, &file_cache(&t.level)));
+    assert!(Arc::ptr_eq(&file_cache(&t.level), &file_cache(&t.locations[0].level)));
+}
+
+#[test]
 fn plain_levels_convert_to_the_runtime_levels() {
     let text = "events { } http { open_log_file_cache max=3 inactive=20s; server { listen 127.0.0.1:8080; open_file_cache max=10; location /a { open_log_file_cache off; location /a/b { open_file_cache max=5 inactive=30s; } } location /c { } } server { listen 127.0.0.1:8081; location /d { open_log_file_cache max=7; } } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let c = build_text(text).unwrap();
     let plain = plain::plain_servers(&main);
     let logs = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(log_cache).transpose().map(Option::flatten).unwrap());
-    let files = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(crate::conf::cache::file_cache).transpose().map(Option::flatten).unwrap());
+    let files = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| crate::conf::cache::file_cache(&p.1)).transpose().map(Option::flatten).unwrap());
     assert_eq!(plain.len(), c.servers.len());
     for (p, s) in plain.iter().zip(&c.servers) {
         assert_eq!(p.locations.len(), s.locations.len());
@@ -265,7 +280,7 @@ fn plain_levels_convert_to_the_runtime_levels() {
             assert_eq!(files(&p.open_file_cache), format!("{:?}", r.open_file_cache));
         }
     }
-    assert_eq!(plain[0].locations[1].open_file_cache, Some(vec!["max=5".to_string(), "inactive=30s".to_string()]));
+    assert_eq!(plain[0].locations[1].open_file_cache.as_ref().map(|p| &p.1), Some(&vec!["max=5".to_string(), "inactive=30s".to_string()]));
     assert_eq!(plain[1].locations[0].log_cache, Some(vec!["max=7".to_string()]));
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

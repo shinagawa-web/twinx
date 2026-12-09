@@ -597,7 +597,7 @@ pub mod kind {
         type QuicHostKey = Option<std::path::PathBuf>;
         type Resolver = Option<Vec<String>>;
         type LogCache = Option<Vec<String>>;
-        type FileCache = Option<Vec<String>>;
+        type FileCache = Option<(usize, Vec<String>)>;
         type CacheZone = Option<String>;
         type Proxy = Option<Box<super::Pass>>;
         type SslSessions = Vec<Vec<String>>;
@@ -972,7 +972,6 @@ struct Read {
     geoip: Option<Arc<crate::geoip::Conf>>,
     obsolete: Vec<String>,
     error: Result<(), String>,
-    #[allow(dead_code)]
     plain: Vec<plain::PlainServer>,
 }
 
@@ -1005,7 +1004,8 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
 }
 
 fn build_read(read: Read) -> Result<Config, Refused> {
-    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain: _ } = read;
+    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain } = read;
+    plain::install(&mut config.servers, &plain);
     let (filled, built) = journal::replay_names(journal, error, &names);
     built.install(&mut config);
     match filled {
@@ -1527,10 +1527,6 @@ impl Builder<'_> {
 
     fn runtime_resolver(&self, plain: &<kind::Plain as kind::Kind>::Resolver, at: &str) -> Result<<kind::Runtime as kind::Kind>::Resolver, String> {
         plain.as_deref().map(|a| self.resolver_noting(a, at).map(Arc::new)).transpose()
-    }
-
-    fn runtime_file_cache(&self, plain: &<kind::Plain as kind::Kind>::FileCache) -> Result<<kind::Runtime as kind::Kind>::FileCache, String> {
-        plain.as_deref().map(cache::file_cache).transpose().map(Option::flatten)
     }
 
     fn runtime_cache_zone(&self, directive: &str, plain: &<kind::Plain as kind::Kind>::CacheZone) -> Result<<kind::Runtime as kind::Kind>::CacheZone, String> {
