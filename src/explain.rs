@@ -422,7 +422,8 @@ fn fastcgi_lines(level: &Level, r: &crate::vars::Request) -> Vec<String> {
             "document_root" => return Some(document_root.clone()),
             _ => {}
         }
-        let Ok(t) = crate::vars::Template::parse(&format!("${{{name}}}")) else { return None };
+        let declared = crate::vars::Names { user: vec![name.to_string()], ..Default::default() };
+        let Ok(t) = crate::vars::Template::parse(&format!("${{{name}}}")).or_else(|_| crate::vars::Template::parse_in(&declared, &format!("${{{name}}}"))) else { return None };
         let [Part::Var(v)] = &t.0[..] else { return None };
         let request = matches!(v, Var::Uri | Var::RequestMethod | Var::Args | Var::IsArgs | Var::RequestUri | Var::Host | Var::Arg(_)
             | Var::ServerName | Var::ServerAddr | Var::ServerPort | Var::ServerProtocol | Var::Capture(_)

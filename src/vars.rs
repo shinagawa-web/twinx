@@ -218,6 +218,7 @@ pub struct Names {
     pub maps: crate::map::Declared,
     pub splits: crate::split::Names,
     pub captures: Vec<String>,
+    pub user: Vec<String>,
 }
 
 static CAPTURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -232,14 +233,18 @@ pub fn install_captures(names: Vec<String>) {
 
 static USER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-pub fn add_user(name: &str) {
-    USER.lock().unwrap().push(name.to_string());
+pub fn add_user(user: &mut Vec<String>, name: &str) {
+    if !user.iter().any(|u| u == name) { user.push(name.to_string()) }
+}
+
+pub fn install_user(names: Vec<String>) {
+    *USER.lock().unwrap() = names;
 }
 
 static SET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-pub fn add_set(set: &mut Vec<String>, captures: &[String], name: &str) {
-    let declared = USER.lock().unwrap().iter().chain(captures).any(|u| u == name);
+pub fn add_set(set: &mut Vec<String>, user: &[String], captures: &[String], name: &str) {
+    let declared = user.iter().chain(captures).any(|u| u == name);
     if !declared && !set.iter().any(|n| n == name) { set.push(name.to_string()); }
 }
 
@@ -497,11 +502,12 @@ impl Var {
         let found = prefixed.into_iter().find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
         let is_prefixed = found.is_some();
         let capture = || names.map_or_else(|| CAPTURES.lock().unwrap().iter().any(|c| c == name), |n| n.captures.iter().any(|c| c == name)).then(|| Var::Capture(name.to_string()));
-        let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
+        let declared = || names.map_or_else(|| USER.lock().unwrap().iter().any(|u| u == name), |n| n.user.iter().any(|u| u == name));
+        let user = || (name.bytes().all(|c| c.is_ascii_digit()) || declared()).then(|| Var::User(name.to_string()));
         let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.map_or_else(|| crate::geo::find(name), |n| crate::geo::find_in(&n.geos, name)).map(Var::Geo))
             .or_else(|| names.map_or_else(|| crate::map::find(name), |n| crate::map::find_in(&n.maps, name)).map(Var::Map))
             .or_else(|| names.map_or_else(|| crate::split::find(name), |n| crate::split::find_in(&n.splits, name)).map(Var::Split)).or_else(capture).or_else(user).or_else(|| (name == "uid_reset").then_some(Var::UidReset));
-        let var = var.map(|v| if (kept(&v) || is_prefixed) && USER.lock().unwrap().iter().any(|u| u == name) { Var::Set(name.to_string(), Box::new(v)) } else { v });
+        let var = var.map(|v| if (kept(&v) || is_prefixed) && declared() { Var::Set(name.to_string(), Box::new(v)) } else { v });
         if matches!(var, Some(Var::DocumentRoot | Var::RealpathRoot | Var::RequestFilename | Var::FastcgiScriptName | Var::FastcgiPathInfo)) { FILES.store(true, std::sync::atomic::Ordering::Relaxed); }
         var
     }
@@ -883,12 +889,13 @@ pub(crate) mod tests {
 
     #[test]
     fn prefixed_variables_that_set_assigns() {
-        add_user("http_x_set_test");
-        assert!(changeable(&Names::default(), "http_x_set_test"));
-        assert!(!changeable(&Names::default(), "http_x_unset_test") && !changeable(&Names::default(), "uri") && !changeable(&Names::default(), "content_type"));
+        let mut names = Names::default();
+        add_user(&mut names.user, "http_x_set_test");
+        assert!(changeable(&names, "http_x_set_test"));
+        assert!(!changeable(&names, "http_x_unset_test") && !changeable(&names, "uri") && !changeable(&names, "content_type"));
         let mut r = request();
         r.headers.push(("X-Set-Test".into(), "own".into()));
-        let t = Template::parse("[$http_x_set_test]").unwrap();
+        let t = Template::parse_in(&names, "[$http_x_set_test]").unwrap();
         assert_eq!(t.render(&r, &Sent::default()), "[own]");
         r.set_var("http_x_set_test", "set".into());
         assert_eq!(t.render(&r, &Sent::default()), "[set]");

@@ -143,7 +143,7 @@ fn servers_resolved_at_run_time() {
 
 #[test]
 fn every_mode_of_sticky_is_implemented() {
-    let (built, notes) = analyzed("http { upstream u { server 127.0.0.1:1 route=a; sticky learn create=$a lookup=$b zone=z:1m; } upstream v { server 127.0.0.1:1 route=a; sticky route $arg_r; } }");
+    let (built, notes) = analyzed("http { upstream u { server 127.0.0.1:1 route=a; sticky learn create=$cookie_a lookup=$cookie_b zone=z:1m; } upstream v { server 127.0.0.1:1 route=a; sticky route $arg_r; } }");
     assert!(built.is_ok(), "{built:?}");
     assert!(notes.is_empty(), "{notes:?}");
 }

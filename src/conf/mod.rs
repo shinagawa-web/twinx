@@ -932,10 +932,11 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
 fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
     let skipped;
     let mut skips = Skips::new();
-    let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips)?; &skipped } else { main };
+    let mut user = Vec::new();
+    let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user)?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names::default(), COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, ..Default::default() }, set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     ssl::clear_built();
     let read = fill(main, prefix, &mut b, &mut config);
@@ -943,6 +944,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     crate::map::install(std::mem::take(&mut b.names.maps));
     crate::split::install(std::mem::take(&mut b.names.splits));
     crate::vars::install_captures(std::mem::take(&mut b.names.captures));
+    crate::vars::install_user(std::mem::take(&mut b.names.user));
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     let filled = b.replay(read);
     ssl::install(&mut config.servers);
@@ -1093,7 +1095,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
 
 const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
 
-fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Skips) -> Result<Vec<Directive>, String> {
+fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Skips, user: &mut Vec<String>) -> Result<Vec<Directive>, String> {
     let mut out = Vec::with_capacity(block.len());
     let mut kept = Vec::new();
     let level = ctx.and_then(|c| Some(match c {
@@ -1121,7 +1123,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
             }
             crate::config::note(&d.at, unimplemented(name));
             if let Some(var) = defined_variable(d) {
-                crate::vars::add_user(var);
+                crate::vars::add_user(user, var);
                 crate::config::note(&d.at, format!("the value of ${var} (\"{name}\") is not known"));
             }
             if let (Some(inner), Some(inner_ctx)) = (d.block.as_deref(), ctx.and_then(|c| inner_context(c, name))) {
@@ -1133,7 +1135,7 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Ski
             continue;
         }
         let inner_ctx = ctx.and_then(|c| inner_context(c, &d.name));
-        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx, skips)).transpose()?;
+        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx, skips, user)).transpose()?;
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
     if !kept.is_empty() { skips.insert(out.as_ptr() as usize, kept); }
