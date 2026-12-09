@@ -121,3 +121,32 @@ fn a_mail_server_block_is_read_into_plain_data() {
     assert_eq!(server.auth_http.map(|h| (h.addr.port(), h.uri)), Some((80, "/auth".to_string())));
     assert_eq!(mail_server(&crate::host::Os, &block[0], &level, &mut seen, false).unwrap_err(), "duplicate \"127.0.0.1:8993\" address and port pair in t.conf:2");
 }
+
+#[test]
+fn mail_servers_are_built_from_the_read_plain_servers() {
+    use crate::mail::{Protocol, Starttls};
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mail-built.crt"), crate::http::tests::CERT).unwrap();
+    std::fs::write(dir.join("mail-built.key"), crate::http::tests::KEY).unwrap();
+    let text = "events { } mail { auth_http 127.0.0.1:80/auth; timeout 5s; resolver 127.0.0.1:5353; error_log stderr info; server { listen 127.0.0.1:8025; protocol smtp; proxy_timeout 7s; } server { listen 127.0.0.1:8993 ssl; listen 127.0.0.1:8143 proxy_protocol; protocol imap; timeout 6s; auth_http 127.0.0.1:81/other; auth_http_timeout 2s; resolver_timeout 3s; ssl_certificate mail-built.crt; ssl_certificate_key mail-built.key; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert!(read.config.mail.is_empty());
+    assert_eq!(read.mail.iter().map(|r| (r.server.listen.len(), r.server.ssl.len(), r.server.protocol)).collect::<Vec<_>>(), [(1, 0, Protocol::Smtp), (2, 1, Protocol::Imap)]);
+    assert_eq!(read.mail[0].server.resolver.as_ref().map(|r| r.1.clone()), Some(vec!["127.0.0.1:5353".to_string()]));
+    let logs: Vec<_> = read.mail.iter().map(|r| r.error_log[0].0.clone()).collect();
+    let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    let addr = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
+    assert_eq!(c.mail.len(), 2);
+    let (a, b) = (&c.mail[0], &c.mail[1]);
+    assert_eq!((&a.listen, &a.ssl, &a.proxy_protocol, a.protocol, a.starttls), (&vec![addr(8025)], &Vec::new(), &Vec::new(), Protocol::Smtp, Starttls::Off));
+    assert_eq!((&b.listen, &b.ssl, &b.proxy_protocol, b.protocol, b.starttls), (&vec![addr(8993), addr(8143)], &vec![addr(8993)], &vec![addr(8143)], Protocol::Imap, Starttls::Off));
+    assert!(a.tls.is_none() && b.tls.is_some());
+    let auth = |s: &crate::mail::Server| s.auth_http.as_ref().map(|h| (h.addr, h.uri.clone()));
+    assert_eq!((auth(a), auth(b)), (Some((addr(80), "/auth".to_string())), Some((addr(81), "/other".to_string()))));
+    let timeouts = |s: &crate::mail::Server| [s.timeout, s.proxy_timeout, s.auth_http_timeout, s.resolver.as_ref().unwrap().1].map(|t| t.as_secs());
+    assert_eq!((timeouts(a), timeouts(b)), ([5, 7, 60, 30], [6, 86400, 2, 3]));
+    assert!(Arc::ptr_eq(&a.resolver.as_ref().unwrap().0, &b.resolver.as_ref().unwrap().0));
+    assert!(Arc::ptr_eq(&a.error_log[0].0, &logs[0]) && Arc::ptr_eq(&b.error_log[0].0, &logs[1]));
+}
