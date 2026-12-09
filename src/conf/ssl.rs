@@ -519,6 +519,7 @@ pub(super) struct ServerLoad {
 #[derive(Default)]
 pub(super) struct Built {
     cert_caches: super::plain::BuiltCertCaches,
+    quic_keys: super::quic::BuiltKeys,
     servers: Vec<Option<crate::tls::ServerTls>>,
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
@@ -527,6 +528,14 @@ pub(super) struct Built {
 impl Built {
     pub(super) fn with_cert_caches(cert_caches: super::plain::BuiltCertCaches) -> Built {
         Built { cert_caches, ..Built::default() }
+    }
+
+    pub(super) fn with_quic_keys(self, quic_keys: super::quic::BuiltKeys) -> Built {
+        Built { quic_keys, ..self }
+    }
+
+    pub(super) fn quic_keys(&self) -> &super::quic::BuiltKeys {
+        &self.quic_keys
     }
 
     pub(super) fn install(self, config: &mut Config) {

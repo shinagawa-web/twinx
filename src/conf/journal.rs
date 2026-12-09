@@ -40,7 +40,7 @@ impl Load {
             Load::Tls(l) => l.run_into(names, built),
             Load::Shm(l) => l.run(),
             Load::Zone(l) => l.run(),
-            Load::File(l) => l.run(),
+            Load::File(l) => l.run_into(built.quic_keys()),
             Load::Module(l) => l.run(),
         }
     }

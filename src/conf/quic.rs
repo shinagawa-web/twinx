@@ -42,27 +42,43 @@ impl Builder<'_> {
 
 impl Builder<'_> {
     pub(super) fn quic_host_key(&mut self, d: &Directive) -> Result<(), String> {
-        let key = HostKey::default();
-        let load = Load { path: self.path(&d.args[0]), at: d.at.clone(), key: key.clone() };
-        if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))) } else { load.run()? }
-        self.quic_keys.insert(std::ptr::from_ref(d) as usize, key);
+        let id = std::ptr::from_ref(d) as usize;
+        let path = self.path(&d.args[0]);
+        let load = Load { path: path.clone(), at: d.at.clone(), id };
+        let key = if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))); None } else { Some(load.read()?) };
+        self.quic_keys.insert(id, (path, key));
         Ok(())
     }
 }
 
 pub(super) type HostKey = std::sync::Arc<std::sync::OnceLock<Box<[u8]>>>;
 
+pub(super) type PlainKeys = HashMap<usize, (PathBuf, Option<Box<[u8]>>)>;
+
+pub(super) type BuiltKeys = HashMap<usize, HostKey>;
+
+pub(super) fn host_key(key: Option<Box<[u8]>>) -> HostKey {
+    let built = HostKey::default();
+    if let Some(key) = key { let _ = built.set(key); }
+    built
+}
+
 pub(super) struct Load {
     pub(super) path: PathBuf,
     pub(super) at: String,
-    pub(super) key: HostKey,
+    pub(super) id: usize,
 }
 
 impl Load {
-    pub(super) fn run(self) -> Result<(), String> {
+    pub(super) fn read(&self) -> Result<Box<[u8]>, String> {
         let key = std::fs::read(&self.path).map_err(|e| format!("{} in {}", crate::spool::failed("open()", &self.path, &e), self.at))?;
         if key.is_empty() { return Err(format!("\"{}\" zero key size in {}", self.path.display(), self.at)) }
-        let _ = self.key.set(key.into());
+        Ok(key.into())
+    }
+
+    pub(super) fn run_into(self, keys: &BuiltKeys) -> Result<(), String> {
+        let key = self.read()?;
+        if let Some(built) = keys.get(&self.id) { let _ = built.set(key); }
         Ok(())
     }
 }
