@@ -18,7 +18,7 @@ pub struct Format {
 
 #[derive(Debug)]
 pub struct Log {
-    pub file: File,
+    pub file: std::sync::OnceLock<File>,
     pub syslog: Option<Syslog>,
 }
 
@@ -30,9 +30,10 @@ pub struct Syslog {
     pub hostname: Option<String>,
 }
 
+#[cfg(test)]
 impl Log {
     pub fn file(file: File) -> Log {
-        Log { file, syslog: None }
+        Log { file: file.into(), syslog: None }
     }
 }
 
@@ -49,9 +50,10 @@ impl Syslog {
 
 impl Log {
     pub fn write_all(&self, line: &[u8]) -> std::io::Result<()> {
+        let Some(mut file) = self.file.get() else { return Ok(()) };
         match &self.syslog {
-            Some(s) => (&self.file).write(&s.message(line)).map(drop),
-            None => (&self.file).write_all(line),
+            Some(s) => file.write(&s.message(line)).map(drop),
+            None => file.write_all(line),
         }
     }
 }
@@ -224,7 +226,7 @@ mod tests {
         let out = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         out.connect(socket.local_addr().unwrap()).unwrap();
         let syslog = |severity, hostname: Option<&str>| Syslog { facility: 1, severity, tag: "t".into(), hostname: hostname.map(str::to_string) };
-        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())), syslog: Some(syslog(None, Some("h"))) };
+        let log = Log { file: File::from(std::os::fd::OwnedFd::from(out.try_clone().unwrap())).into(), syslog: Some(syslog(None, Some("h"))) };
         let mut buf = [0u8; 512];
         for (line, pri) in [("2026/12/03 01:00:00 [warn] 1#0: x\n", "<12>"), ("2026/12/03 01:00:00 [bogus] 1#0: x\n", "<11>"), ("short", "<11>")] {
             log.write_all(line.as_bytes()).unwrap();

@@ -98,3 +98,17 @@ fn access_logs_to_one_file_share_one_buffer() {
     assert!(buffer(0).is_some_and(|b| Arc::ptr_eq(&b, &buffer(1).unwrap()) && Arc::ptr_eq(&b, &buffer(2).unwrap())));
     assert!(buffer(3).is_none());
 }
+
+#[test]
+fn a_failing_log_open_wins_over_a_later_reading_error() {
+    for (text, line) in [
+        ("http {\naccess_log /nonexistent/twinx-c1/a.log;\nlog_not_found bogus;\n}", 2),
+        ("error_log /nonexistent/twinx-c1/a.log;\nhttp {\nlog_not_found bogus;\n}", 1),
+        ("http {\nserver {\nerror_log /nonexistent/twinx-c1/a.log;\nlog_not_found bogus;\n}\n}", 3),
+    ] {
+        let e = build_text(text).unwrap_err();
+        assert!(e.starts_with("open() \"/nonexistent/twinx-c1/a.log\" failed (") && e.ends_with(&format!(" in t.conf:{line}")), "{e}");
+    }
+    let e = build_text("http {\nlog_not_found bogus;\naccess_log /nonexistent/twinx-c1/a.log;\n}").unwrap_err();
+    assert!(e.contains("log_not_found") && e.ends_with(" in t.conf:2"), "{e}");
+}
