@@ -6,6 +6,8 @@ pub trait Host {
     fn hostname(&self) -> Option<String>;
     fn user(&self, name: &str) -> std::io::Result<libc::uid_t>;
     fn group(&self, name: &str) -> std::io::Result<libc::gid_t>;
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>>;
+    fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr>;
 }
 
 pub struct Os;
@@ -48,5 +50,27 @@ impl Host for Os {
         let grp = unsafe { *libc::__errno_location() = 0; libc::getgrnam(name.as_ptr()) };
         if grp.is_null() { return Err(std::io::Error::last_os_error()) }
         Ok(unsafe { (*grp).gr_gid })
+    }
+
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
+    }
+
+    fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> {
+        use std::net::IpAddr;
+        let Ok(c) = std::ffi::CString::new(name) else { return Vec::new() };
+        let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+        (hints.ai_family, hints.ai_socktype, hints.ai_flags) = (libc::AF_UNSPEC, libc::SOCK_STREAM, libc::AI_ADDRCONFIG);
+        let (mut list, mut ips) = (std::ptr::null_mut(), Vec::<IpAddr>::new());
+        if unsafe { libc::getaddrinfo(c.as_ptr(), std::ptr::null(), &hints, &mut list) } != 0 { return Vec::new(); }
+        let mut at = list;
+        while let Some(ai) = unsafe { at.as_ref() } {
+            let v4 = || IpAddr::from(unsafe { *(ai.ai_addr as *const libc::sockaddr_in) }.sin_addr.s_addr.to_ne_bytes());
+            let v6 = || IpAddr::from(unsafe { *(ai.ai_addr as *const libc::sockaddr_in6) }.sin6_addr.s6_addr);
+            ips.extend(if ai.ai_family == libc::AF_INET { Some(v4()) } else { (ai.ai_family == libc::AF_INET6).then(v6) });
+            at = ai.ai_next;
+        }
+        unsafe { libc::freeaddrinfo(list) };
+        ips
     }
 }

@@ -8,7 +8,7 @@ import tempfile
 
 TAG = "release-1.30.6"
 REPO = "https://github.com/nginx/nginx"
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "nginx_variables.rs")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "engine", "src", "nginx_variables.rs")
 
 ARRAY = re.compile(r"ngx_(http|stream)_variable_t\s+\w+\[\]\s*=\s*\{")
 ENTRY = re.compile(r'\{\s*ngx_string\("([^"]+)"\)(.*?)\}', re.S)

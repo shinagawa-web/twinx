@@ -79,6 +79,12 @@ impl Host for Fake {
     fn group(&self, name: &str) -> std::io::Result<libc::gid_t> {
         match name { "www" => Ok(34), "nogroup" => Ok(65534), _ => Err(std::io::Error::from_raw_os_error(0)) }
     }
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        match host { "backend" => Ok(vec![SocketAddr::from(([10, 0, 0, 1], port)), SocketAddr::from(([10, 0, 0, 2], port))]), _ => Err(std::io::Error::from_raw_os_error(0)) }
+    }
+    fn addrinfo(&self, name: &str) -> Vec<IpAddr> {
+        match name { "backend" => vec!["::2".parse().unwrap(), "10.0.0.1".parse().unwrap()], _ => Vec::new() }
+    }
 }
 
 fn build_fake(text: &str) -> Result<Config, String> {
@@ -97,6 +103,22 @@ fn host_lookups() {
     assert_eq!((u.name.as_c_str(), u.uid, u.gid), (c"nobody", 65534, 65534));
     assert_eq!(build_fake("worker_processes auto;").unwrap().workers, 6);
     assert_eq!(build_fake("worker_cpu_affinity auto;").unwrap().worker_cpus(7), Some(vec![1]));
+}
+
+#[test]
+fn name_lookups_go_through_host() {
+    assert_eq!(addresses(&Fake, "backend", 81), ["10.0.0.1:81".parse::<SocketAddr>().unwrap(), "[::2]:81".parse().unwrap()]);
+    assert_eq!(addresses(&Fake, "missing", 81), []);
+    assert_eq!(listen(&Fake, "backend:82"), Ok("10.0.0.1:82".parse().unwrap()));
+    assert_eq!(listen(&Fake, "backend"), Ok("10.0.0.1:80".parse().unwrap()));
+    assert_eq!(listen(&Fake, "missing:82").unwrap_err(), "host not found in \"missing:82\" of the \"listen\" directive");
+    assert_eq!(stream_upstream(&Fake, "backend:83"), Ok("10.0.0.1:83".parse().unwrap()));
+    assert_eq!(stream_upstream(&Fake, "missing:83").unwrap_err(), "host not found in upstream \"missing:83\"");
+    assert_eq!(real_ip_from(&Fake, "backend"), Ok(vec![crate::geo::net("10.0.0.1").unwrap(), crate::geo::net("10.0.0.2").unwrap()]));
+    assert_eq!(real_ip_from(&Fake, "missing").unwrap_err(), "host not found in set_real_ip_from \"missing\"");
+    assert_eq!(build_fake("http { server { listen missing:80; } }").unwrap_err(), "host not found in \"missing:80\" of the \"listen\" directive in t.conf:1");
+    assert!(build_fake("http { server { listen 80; location / { proxy_pass http://missing; } } }").unwrap_err().starts_with("host not found in upstream \"missing\""));
+    assert!(build_fake("http { server { listen 80; location / { proxy_pass http://backend:8080; } } }").is_ok());
 }
 
 #[test]

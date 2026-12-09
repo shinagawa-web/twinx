@@ -55,13 +55,13 @@ macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$(
 } } }
 use super::rewrite::set;
 
-pub(super) fn real_ip_from(arg: &str) -> Result<Vec<crate::geo::Net>, String> {
+pub(super) fn real_ip_from(host: &dyn Host, arg: &str) -> Result<Vec<crate::geo::Net>, String> {
     if arg == "unix:" { return Ok(crate::geo::net(&crate::unix::PEER.ip().to_string()).into_iter().collect()) }
     if let Some(net) = crate::geo::net(arg) { return Ok(vec![net]) }
     let not_found = || format!("host not found in set_real_ip_from \"{arg}\"");
     if arg.contains('/') { return Err(not_found()) }
-    let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(arg, 0)).map_err(|_| not_found())?;
-    let nets: Vec<_> = addrs.filter_map(|a| crate::geo::net(&a.ip().to_string())).collect();
+    let addrs = host.resolve(arg, 0).map_err(|_| not_found())?;
+    let nets: Vec<_> = addrs.into_iter().filter_map(|a| crate::geo::net(&a.ip().to_string())).collect();
     if nets.is_empty() { Err(not_found()) } else { Ok(nets) }
 }
 
@@ -97,7 +97,7 @@ impl Builder<'_> {
                 access.get_or_insert_default().push((access_net(&d.args[0]).map_err(at)?, d.name == "allow"));
             }
             "satisfy" => level.satisfy_any = ["all", "any"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"satisfy\" directive, it must be \"all\" or \"any\"", d.args[0])))? == 1,
-            "set_real_ip_from" => real_from.get_or_insert_default().extend(real_ip_from(&d.args[0]).map_err(at)?),
+            "set_real_ip_from" => real_from.get_or_insert_default().extend(real_ip_from(self.host, &d.args[0]).map_err(at)?),
             "real_ip_header" => level.real_ip_header = d.args[0].clone(),
             "real_ip_recursive" => level.real_ip_recursive = flag(d).map_err(at)?,
             "auth_basic_user_file" => level.auth_basic_user_file = Some((Template::parse(&d.args[0]).map_err(at)?, self.prefix.to_path_buf())),
