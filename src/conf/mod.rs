@@ -873,7 +873,7 @@ struct Builder<'a> {
     stream_maps: Vec<String>,
     stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
     thread_pools: Vec<String>,
-    stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
+    stream_conn_zones: Vec<String>,
     resolvers: HashMap<usize, Arc<Resolver>>,
     quic_keys: quic::PlainKeys,
     passes: HashMap<usize, Arc<Proxy>>,

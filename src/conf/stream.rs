@@ -332,6 +332,14 @@ pub(super) fn stream_conn_limits(args: &[Vec<String>], zones: &[Arc<crate::limit
     Ok(limits)
 }
 
+pub(super) fn stream_conn_plain(args: &[Vec<String>], zones: &[String]) -> Result<Vec<crate::limit::ConnPlain>, String> {
+    args.iter().try_fold(Vec::new(), |mut limits, a| {
+        let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.as_str() == n))?;
+        limits.push(limit);
+        Ok(limits)
+    })
+}
+
 pub(super) fn stream_level_plain(p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
     let at = |m: String| format!("{m} in {}", d.at);
     match d.name.as_str() {
@@ -609,8 +617,8 @@ impl Builder<'_> {
         }
         let names = self.stream_maps.clone();
         let min = 8 * self.host.page_size();
-        let zones = crate::limit::declare_conn_with(block, min, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_shm())?;
-        self.stream_conn_zones = zones;
+        let conn_zones = crate::limit::declare_conn_with(block, min, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_shm())?;
+        self.stream_conn_zones = conn_zones.iter().map(|z| z.name().to_string()).collect();
         let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
@@ -697,7 +705,7 @@ impl Builder<'_> {
             if let Some(file) = level.tls.dhparam.as_ref().filter(|_| (!level.tls.certificates.is_empty() || level.tls.reject_handshake) && !self.analysis) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
-            servers.push(Arc::new(plain.build(level, StreamRuntime { level: server, tls: None, conn_zones: self.stream_conn_zones.clone() })));
+            servers.push(Arc::new(plain.build(level, StreamRuntime { level: server, tls: None, conn_zones: conn_zones.clone() })));
             ats.push(&d.at);
         }
         let ssl: Vec<SocketAddr> = servers.iter().flat_map(|s| s.ssl_listen.clone()).collect();
@@ -864,7 +872,7 @@ impl Builder<'_> {
                 "limit_conn" => {
                     let l = conns.get_or_insert_default();
                     l.push(d.args.clone());
-                    stream_conn_limits(l, &self.stream_conn_zones).map_err(at)?;
+                    stream_conn_plain(l, &self.stream_conn_zones).map_err(at)?;
                 }
                 "open_log_file_cache" => {
                     p.open_log_file_cache = Some(d.args.clone());
