@@ -216,6 +216,7 @@ pub struct Names {
     pub user: Vec<String>,
     pub unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub files: std::sync::atomic::AtomicBool,
+    pub analyzing: bool,
 }
 
 impl Names {
@@ -264,8 +265,8 @@ pub fn nginx_has(name: &str, protocol: &str) -> bool {
         .any(|v| if v.prefix { name.starts_with(v.name) } else { v.name == name })
 }
 
-fn unknown(names: Option<&Names>, name: &str) -> Result<Var, String> {
-    if !crate::config::analyzing() || !nginx_has(name, "http") { return Err(format!("unknown \"{name}\" variable")); }
+fn unknown(analyzing: bool, names: Option<&Names>, name: &str) -> Result<Var, String> {
+    if !analyzing || !nginx_has(name, "http") { return Err(format!("unknown \"{name}\" variable")); }
     if let Some(names) = names {
         let mut unprovided = names.unprovided.lock().unwrap();
         if !unprovided.iter().any(|n| n == name) { unprovided.push(name.to_string()) }
@@ -746,19 +747,19 @@ pub(crate) use crate::template::{escape_default, escape_json};
 
 impl Template {
     pub fn parse(s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(None, name), Ok))
+        Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(false, None, name), Ok))
     }
 
     pub fn parse_named(names: &Names, s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(None, name), Ok))
+        Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(names.analyzing, None, name), Ok))
     }
 
     pub fn requested(r: &Request, s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::requested(r, name).map_or_else(|| unknown(None, name), Ok))
+        Template::parse_with(s, |name| Var::requested(r, name).map_or_else(|| unknown(false, None, name), Ok))
     }
 
     pub fn parse_in(names: &Names, s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(Some(names), name), Ok))
+        Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(names.analyzing, Some(names), name), Ok))
     }
 
     pub fn value(&self, r: &Request, s: &Sent) -> Cow<'_, str> {
@@ -1076,10 +1077,10 @@ pub(crate) mod tests {
 
     #[test]
     fn variables_of_nginx_that_twinx_does_not_provide() {
-        let parse = |s: &str| crate::config::analysis(|| {
-            let names = Names::default();
+        let parse = |s: &str| {
+            let names = Names { analyzing: true, ..Default::default() };
             (Template::parse_in(&names, s), std::mem::take(&mut *names.unprovided.lock().unwrap()))
-        }).0;
+        };
         let (t, taken) = parse("$upstream_cache_last_modified $upstream_cache_etag $grpc_internal_trailers $upstream_cache_etag");
         assert_eq!(t.unwrap().render(&request(), &Sent::default()), "   ");
         assert_eq!(taken, ["upstream_cache_last_modified", "upstream_cache_etag", "grpc_internal_trailers"]);
@@ -1087,7 +1088,9 @@ pub(crate) mod tests {
         assert!(t.is_ok() && taken.is_empty(), "{taken:?}");
         assert_eq!(parse("$upstream_cache_last_modified$nope").0.unwrap_err(), "unknown \"nope\" variable");
         assert_eq!(Template::parse("$upstream_cache_last_modified").unwrap_err(), "unknown \"upstream_cache_last_modified\" variable");
-        assert!(crate::config::analysis(|| Template::parse("$upstream_cache_etag")).0.is_ok());
+        assert!(crate::config::analysis(|| Template::parse("$upstream_cache_etag")).0.is_err());
+        assert!(Template::parse_named(&Names { analyzing: true, ..Default::default() }, "$upstream_cache_etag").is_ok());
+        assert!(Template::parse_in(&Names::default(), "$upstream_cache_etag").is_err());
     }
 
     #[test]
