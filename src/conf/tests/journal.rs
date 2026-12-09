@@ -134,8 +134,34 @@ fn a_failing_stream_zone_is_mapped_with_its_own_error() {
 
 #[test]
 fn a_failing_server_conf_command_wins_over_a_reading_error_in_a_later_block() {
-    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; ssl_conf_command NumTickets 1; } } stream { server { listen 127.0.0.1:8082 ipv6only=bad; proxy_pass 127.0.0.1:8081; } }").unwrap_err();
+    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command NumTickets 1; } } stream { server { listen 127.0.0.1:8082 ipv6only=bad; proxy_pass 127.0.0.1:8081; } }").unwrap_err();
     assert_eq!(e, "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx");
     let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; ssl_conf_command NumTickets 1; } server { listen 127.0.0.1:8082; log_not_found bogus; } }").unwrap_err();
     assert_eq!(e, BOGUS);
+}
+
+#[test]
+fn a_failing_certificate_wins_over_a_failing_server_conf_command() {
+    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; ssl_conf_command NumTickets 1; } }").unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
+}
+
+#[test]
+fn a_failing_dhparam_wins_over_a_failing_server_conf_command() {
+    let e = build_text("http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command NumTickets 1; ssl_dhparam /nonexistent/twinx-journal/dh.pem; } }").unwrap_err();
+    assert!(e.contains("/nonexistent/twinx-journal/dh.pem"), "{e}");
+}
+
+#[test]
+fn a_failing_directive_load_stops_reading() {
+    let later = "server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; location / { send_lowat 1k; } }";
+    for (text, error) in [
+        (format!("http {{ server {{ access_log syslog:server=host.invalid; }} {later} }}"), "host not found in syslog server \"host.invalid\" in t.conf:1"),
+        (format!("http {{ server {{ quic_host_key /nonexistent/twinx-journal/host.key; }} {later} }}"), "/nonexistent/twinx-journal/host.key"),
+        (format!("load_module /nonexistent/twinx-journal/m.so; events {{ }} http {{ {later} }}"), "dlopen() \"/nonexistent/twinx-journal/m.so\" failed"),
+    ] {
+        let refused = refuse_text(&text);
+        assert!(refused.error.contains(error) && !refused.error.contains("a.crt"), "{refused:?}");
+        assert!(refused.warnings.is_empty(), "{refused:?}");
+    }
 }

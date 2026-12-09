@@ -15,7 +15,7 @@ select STDOUT; $| = 1;
 
 use POSIX qw/ WNOHANG /;
 
-my $t = Test::Nginx->new()->has(qw/http http_ssl proxy stream stream_ssl limit_req/)->plan(14);
+my $t = Test::Nginx->new()->has(qw/http http_ssl proxy stream stream_ssl limit_req/)->plan(22);
 
 $t->write_file_expand('later.conf', <<'END');
 
@@ -165,6 +165,101 @@ stream {
 }
 END
 
+$t->write_file_expand('tls_command.conf', <<'END');
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen 127.0.0.1:8443 ssl;
+        ssl_reject_handshake on;
+        ssl_conf_command LoadOrderBogus 1;
+        ssl_dhparam /nonexistent/twinx-load-order/dh.pem;
+    }
+}
+END
+
+$t->write_file_expand('syslog.conf', <<'END');
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen 127.0.0.1:8080;
+        access_log syslog:server=twinx-load-order.invalid;
+    }
+
+    server {
+        listen 127.0.0.1:8081;
+        ssl_certificate /nonexistent/twinx-load-order/a.crt;
+        ssl_certificate_key /nonexistent/twinx-load-order/a.key;
+
+        location / {
+            send_lowat 1k;
+        }
+    }
+}
+END
+
+$t->write_file_expand('module.conf', <<'END');
+
+load_module /nonexistent/twinx-load-order/m.so;
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen 127.0.0.1:8080;
+
+        location / {
+            send_lowat 1k;
+        }
+    }
+}
+END
+
+$t->write_file_expand('host_key.conf', <<'END');
+
+%%TEST_GLOBALS%%
+
+events {
+}
+
+http {
+    %%TEST_GLOBALS_HTTP%%
+
+    server {
+        listen 127.0.0.1:8080;
+        quic_host_key /nonexistent/twinx-load-order/host.key;
+    }
+
+    server {
+        listen 127.0.0.1:8443 ssl;
+        ssl_certificate /nonexistent/twinx-load-order/a.crt;
+        ssl_certificate_key /nonexistent/twinx-load-order/a.key;
+
+        location / {
+            send_lowat 1k;
+        }
+    }
+}
+END
+
 $t->write_file('error.log', '');
 
 my $d = $t->testdir();
@@ -203,6 +298,31 @@ unlike($err, qr/ca\.crt/, 'the proxy certificate is not loaded');
 like($err, qr/\[emerg\] .*"\/nonexistent\/twinx-load-order\/sca\.crt"/m,
 	'stream proxy certificates load before stream server certificates');
 unlike($err, qr/s\.crt"/, 'the stream server certificate is not loaded');
+
+($code, $out, $err) = nginx('-c', 'tls_command.conf', '-t');
+like($err, qr/\[emerg\] .*\/nonexistent\/twinx-load-order\/dh\.pem/m,
+	'dhparam loads before ssl_conf_command');
+unlike($err, qr/LoadOrderBogus/, 'ssl_conf_command is not applied');
+
+($code, $out, $err) = nginx('-c', 'syslog.conf', '-t');
+like($err, qr/\[emerg\] host not found in syslog server "twinx-load-order\.invalid" in \Q$d\E\/syslog\.conf:\d+$/m,
+	'a syslog host fails at its directive');
+unlike($err, qr/send_lowat|a\.crt/, 'reading stops at the syslog directive');
+
+($code, $out, $err) = nginx('-c', 'module.conf', '-t');
+like($err, qr/\[emerg\] dlopen\(\) "\/nonexistent\/twinx-load-order\/m\.so" failed .* in \Q$d\E\/module\.conf:\d+$/m,
+	'a module fails at its directive');
+unlike($err, qr/send_lowat/, 'reading stops at load_module');
+
+SKIP: {
+skip 'no http_v3', 2 unless $t->has_module('http_v3');
+
+($code, $out, $err) = nginx('-c', 'host_key.conf', '-t');
+like($err, qr/\[emerg\] .*"\/nonexistent\/twinx-load-order\/host\.key" failed .* in \Q$d\E\/host_key\.conf:\d+$/m,
+	'a quic host key fails at its directive');
+unlike($err, qr/send_lowat|a\.crt/, 'reading stops at quic_host_key');
+
+}
 
 sub nginx {
 	my (@args) = @_;

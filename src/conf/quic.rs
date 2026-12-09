@@ -34,7 +34,8 @@ impl Builder<'_> {
             "quic_gso" => level.quic_gso = flag(d).map_err(at)?,
             "quic_host_key" => {
                 let key = HostKey::default();
-                self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(Load { path: self.path(&d.args[0]), at: d.at.clone(), key: key.clone() })));
+                let load = Load { path: self.path(&d.args[0]), at: d.at.clone(), key: key.clone() };
+                if crate::config::analyzing() { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))) } else { load.run()? }
                 level.quic_host_key = Some(key);
             }
             "http3_stream_buffer_size" => level.http3_stream_buffer_size = size(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,

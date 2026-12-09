@@ -72,7 +72,8 @@ pub(super) fn load_module(before: &[Directive], d: &Directive, prefix: &Path, jo
     if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
         return Err(format!("\"load_module\" directive is specified too late in {}", d.at));
     }
-    journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Module(Load { path: prefix.join(&d.args[0]), at: d.at.clone() })));
+    let load = Load { path: prefix.join(&d.args[0]), at: d.at.clone() };
+    if crate::config::analyzing() { journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Module(load))) } else { load.run()? }
     if before.iter().any(|b| b.name == "load_module" && file(&b.args[0]) == name) {
         return Err(format!("module \"{}\" is already loaded in {}", name.trim_end_matches(".so"), d.at));
     }

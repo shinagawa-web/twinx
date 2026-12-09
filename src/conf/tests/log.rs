@@ -47,7 +47,7 @@ fn error_log_targets() {
     assert_eq!((syslog.facility, syslog.severity, syslog.tag.as_str(), syslog.hostname.is_some()), (1, None, "t_1", true));
     let Target::File(log) = &c.servers[0].level.access_log[0].target else { panic!() };
     assert_eq!(log.syslog, Some(crate::log::Syslog { facility: 23, severity: Some(1), tag: "nginx".into(), hostname: None }));
-    for (params, e) in [("", "no syslog server specified"), ("server=a,b", "unknown syslog parameter \"b\""), ("server=a,facility=x", "unknown syslog facility \"x\""), ("server=a,severity=x", "unknown syslog severity \"x\""), ("server=a,tag=a-b", "syslog \"tag\" only allows alphanumeric characters and underscore"), (&format!("server=a,tag={}", "a".repeat(33)), "syslog \"tag\" length exceeds 32"), ("server=host.invalid", "host not found in \"host.invalid\"")] {
+    for (params, e) in [("", "no syslog server specified"), ("server=a,b", "unknown syslog parameter \"b\""), ("server=a,facility=x", "unknown syslog facility \"x\""), ("server=a,severity=x", "unknown syslog severity \"x\""), ("server=a,tag=a-b", "syslog \"tag\" only allows alphanumeric characters and underscore"), (&format!("server=a,tag={}", "a".repeat(33)), "syslog \"tag\" length exceeds 32"), ("server=host.invalid", "host not found in syslog server \"host.invalid\"")] {
         assert_eq!(build_text(&format!("error_log syslog:{params};")).unwrap_err(), format!("{e} in t.conf:1"));
     }
     let (built, notes) = analyzed("error_log syslog:server=host.invalid;");

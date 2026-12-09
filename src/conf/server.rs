@@ -116,11 +116,8 @@ impl Builder<'_> {
         } else {
             let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();
             let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some((l.ssl_certificate_cache.clone(), self.prefix.to_path_buf())), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
-            let load = ssl::Load::Server { load: Box::new(load), commands: l.ssl_conf_command.clone(), strict };
+            let load = ssl::Load::Server { load: Box::new(load), commands: l.ssl_conf_command.clone(), strict, dhparam: l.ssl_dhparam.clone().filter(|_| strict) };
             self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load)));
-        }
-        if let Some(file) = l.ssl_dhparam.as_ref().filter(|_| strict && !crate::config::analyzing()) {
-            self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
         }
         let level = s.level.clone();
         s.children = self.locations(block, None, &level, &mut s.locations)?;
