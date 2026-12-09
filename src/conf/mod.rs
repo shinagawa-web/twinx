@@ -577,6 +577,9 @@ pub mod kind {
         type FileCache: Debug + Clone + Default;
         type CacheZone: Debug + Clone + Default;
         type Proxy: Debug + Clone + Default;
+        type SslSessions: Debug + Clone + Default;
+        type CertCache: Debug + Clone + Default;
+        type SslTo: Debug + Clone + Default;
     }
 
     #[allow(dead_code)]
@@ -597,6 +600,9 @@ pub mod kind {
         type FileCache = bool;
         type CacheZone = Option<crate::vars::Template>;
         type Proxy = Option<Box<super::Pass>>;
+        type SslSessions = Vec<Vec<String>>;
+        type CertCache = Option<Vec<String>>;
+        type SslTo = Vec<Vec<String>>;
     }
 
     impl Kind for Runtime {
@@ -610,6 +616,9 @@ pub mod kind {
         type FileCache = Option<Arc<crate::ofc::Cache>>;
         type CacheZone = Option<super::CacheZone>;
         type Proxy = Option<Arc<super::Proxy>>;
+        type SslSessions = crate::tls::Sessions;
+        type CertCache = Option<Arc<crate::tls::CertCache>>;
+        type SslTo = super::SslTo;
     }
 
     const _: fn(Vec<crate::limit::Limit>) -> <Runtime as Kind>::LimitReq = |v| v;
