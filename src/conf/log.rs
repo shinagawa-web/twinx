@@ -137,3 +137,78 @@ impl Builder<'_> {
         Ok(true)
     }
 }
+
+impl Builder<'_> {
+    pub(super) fn open(&mut self, p: &str) -> Result<Arc<crate::log::Log>, String> {
+        let path = self.path(p);
+        if let Some(f) = self.logs.get(&path) { return Ok(f.clone()); }
+        let target = if crate::config::analyzing() { Path::new("/dev/null") } else { path.as_path() };
+        let file = OpenOptions::new().create(true).append(true).open(target);
+        let file = Arc::new(crate::log::Log::file(file.map_err(|e| format!("open() \"{}\" failed ({e})", path.display()))?));
+        self.logs.insert(path, file.clone());
+        Ok(file)
+    }
+
+    pub(super) fn error_log_file(&mut self, d: &Directive) -> Result<Arc<crate::log::Log>, String> {
+        let p = &d.args[0];
+        if p == "stderr" {
+            use std::os::fd::AsFd;
+            let fd = std::io::stderr().as_fd().try_clone_to_owned().map_err(|e| format!("dup() failed ({e}) in {}", d.at))?;
+            return Ok(Arc::new(crate::log::Log::file(File::from(fd))));
+        }
+        if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {}", d.at)); }
+        if let Some(params) = p.strip_prefix("syslog:") { return syslog(self.host, params, false).map_err(|e| format!("{e} in {}", d.at)); }
+        self.open(p).map_err(|e| format!("{e} in {}", d.at))
+    }
+
+    pub(super) fn error_log(&mut self, d: &Directive) -> Result<(Arc<crate::log::Log>, usize), String> {
+        let level = log_level(d)?;
+        let file = self.error_log_file(d)?;
+        Ok((file, level.unwrap_or(4)))
+    }
+
+    pub(super) fn stream_access_log(&mut self, args: &[String]) -> Result<Option<Arc<crate::stream_proxy::AccessLog>>, Result<String, String>> {
+        if args[0] == "off" { return Ok(None) }
+        let Some(name) = args.get(1) else { return Err(Err("invalid number of arguments in \"access_log\" directive".into())) };
+        let format = match self.stream_formats.get(name) {
+            Some(format) => format.clone(),
+            None if crate::config::analyzing() => return Ok(None),
+            None => return Err(Err(format!("unknown log format \"{name}\""))),
+        };
+        let LogParameters { buffer, gzip, condition } = log_parameters(args).map_err(Err)?;
+        let template = |v: &str| crate::stream_proxy::template_with(v, &self.stream_maps).map_err(Ok);
+        let condition = condition.map(|c| template(&c)).transpose()?;
+        let path = template(&self.path(&args[0]).to_string_lossy())?;
+        let literal = path.iter().all(|p| matches!(p, crate::stream_proxy::Piece::Text(_)));
+        let target = if let Some(params) = args[0].strip_prefix("syslog:") {
+            crate::stream_proxy::Target::File(syslog(self.host, params, true).map_err(Err)?)
+        } else if literal {
+            crate::stream_proxy::Target::File(self.open(&args[0]).map_err(Err)?)
+        } else {
+            crate::stream_proxy::Target::Path(path)
+        };
+        let buffer = log_buffer(&mut self.buffers, &args[0], &target_file(&target), buffer, gzip).map_err(Err)?;
+        Ok(Some(Arc::new(crate::stream_proxy::AccessLog { target, format, condition, gzip, buffer })))
+    }
+
+    pub(super) fn access_log(&mut self, args: &[String], at: &str) -> Result<Option<Arc<AccessLog>>, String> {
+        if args[0] == "off" { return Ok(None); }
+        let name = args.get(1).map_or("combined", |n| n.as_str());
+        let format = match self.formats.get(name) {
+            Some(format) => format.clone(),
+            None if crate::config::analyzing() => {
+                crate::config::note(at, format!("unknown log format \"{name}\", read as \"combined\""));
+                self.formats["combined"].clone()
+            }
+            None => return Err(format!("unknown log format \"{name}\"")),
+        };
+        let LogParameters { buffer, gzip, condition } = log_parameters(args)?;
+        let condition = condition.map(|c| Template::parse(&c)).transpose()?;
+        let path = Template::parse(&self.path(&args[0]).to_string_lossy())?;
+        let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
+        let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(syslog(self.host, params, true)?) } else if literal { Target::File(self.open(&args[0])?) } else { Target::Path(path) };
+        let file = match &target { Target::File(f) => Some(f.clone()), Target::Path(_) => None };
+        let buffer = log_buffer(&mut self.buffers, &args[0], &file, buffer, gzip)?;
+        Ok(Some(Arc::new(AccessLog { target, format, condition, gzip, buffer })))
+    }
+}
