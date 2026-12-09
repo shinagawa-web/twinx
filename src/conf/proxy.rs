@@ -151,7 +151,7 @@ impl Builder<'_> {
             "proxy_pass" => {
                 let proxy = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Proxy, target: d.args[0].clone() }))).map_err(at)?;
                 if let Some(proxy) = proxy.as_deref() {
-                    let implicit = !self.upstreams.contains_key(&proxy.host);
+                    let implicit = !self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&proxy.host));
                     if let Some(Addr::Name(name, _)) = proxy.upstream.peers.first().map(|p| &p.addr).filter(|_| implicit) {
                         self.note(&d.at, format!("host \"{name}\" not resolved"));
                     }

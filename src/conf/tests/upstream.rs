@@ -197,3 +197,16 @@ fn sticky_and_hash_are_read_into_plain_data() {
     before.balance = Balance::Consistent(Template::parse_in(&names, "$request_uri").unwrap(), points);
     assert_eq!(format!("{built:?}"), format!("{before:?}"));
 }
+
+#[test]
+fn upstream_names_ignore_case_and_refuse_ports() {
+    let conf = build_text("http { upstream Upstream-X.invalid { server 127.0.0.1:8081; } server { listen 127.0.0.1:8080; location / { proxy_pass http://UPSTREAM-x.invalid/; } } }").unwrap();
+    assert!(matches!(conf.servers[0].locations[0].level.proxy.as_ref().unwrap().upstream.peers[0].addr, Addr::Inet(a) if a.port() == 8081));
+    let err = |t: &str| build_text(t).unwrap_err();
+    assert_eq!(err("http { upstream u { server 127.0.0.1:8081; }\nserver { location / {\nproxy_pass http://U:80; } } }"), "upstream \"U\" may not have port 80 in t.conf:3");
+    assert_eq!(err("http { server { location / {\nproxy_pass http://u:8080/x; } }\nupstream u { server 127.0.0.1:8081; } }"), "upstream \"u\" may not have port 8080 in t.conf:2");
+    for (pass, port) in [("fastcgi_pass u:9000", 9000), ("grpc_pass grpc://u:50051", 50051), ("uwsgi_pass u:9001", 9001), ("scgi_pass u:9002", 9002), ("memcached_pass u:11211", 11211)] {
+        assert_eq!(err(&format!("http {{ upstream u {{ server 127.0.0.1:8081; }} server {{ location / {{ {pass}; }} }} }}")), format!("upstream \"u\" may not have port {port} in t.conf:1"));
+    }
+    assert_eq!(err("stream { upstream u { server 127.0.0.1:1; }\nserver { listen 127.0.0.1:9000;\nproxy_pass U:81; } }"), "upstream \"U\" may not have port 81 in t.conf:3");
+}

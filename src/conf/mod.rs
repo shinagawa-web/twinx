@@ -1418,10 +1418,23 @@ impl Builder<'_> {
             implicit.insert(key, up.clone());
             Ok(up)
         };
-        let upstream = self.upstreams.get(host).cloned().map_or_else(implicit, Ok);
+        let upstream = self.group(host)?.map_or_else(implicit, Ok);
         let upstream = upstream.map_err(|_| format!("host not found in upstream \"{host}\""))?;
         Ok(Proxy { host: host.to_string(), ssl, upstream, uri, url: None, grpc: false, groups: HashMap::new(), implicit: Implicit::default() })
     }
+
+    fn group(&self, host: &str) -> Result<Option<Arc<Upstream>>, String> {
+        let named = |name: &str| self.upstreams.iter().find(|u| u.0.eq_ignore_ascii_case(name)).map(|u| u.1.clone());
+        if let Some(up) = named(host) { return Ok(Some(up)) }
+        match host.rsplit_once(':') {
+            Some((name, port)) if named(name).is_some() => Err(port_refused(name, port)),
+            _ => Ok(None),
+        }
+    }
+}
+
+pub(crate) fn port_refused(name: &str, port: &str) -> String {
+    format!("upstream \"{name}\" may not have port {}", port.parse::<u16>().map_or_else(|_| port.to_string(), |p| p.to_string()))
 }
 
 impl Config {
