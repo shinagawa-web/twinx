@@ -209,3 +209,11 @@ fn file_variables_are_flagged_per_config() {
     assert!(a.servers[0].tables.names.files_used());
     assert!(!b.servers[0].tables.names.files_used());
 }
+
+#[test]
+fn resolver_is_built_from_its_plain_value() {
+    let args = ["127.0.0.1", "valid=30s", "ipv6=off"].map(String::from);
+    let c = build_text("http { resolver 127.0.0.1 valid=30s ipv6=off; server { listen 127.0.0.1:8080; } }").unwrap();
+    assert_eq!(format!("{:?}", c.servers[0].level.resolver), format!("{:?}", Some(crate::resolver::Resolver::parse(&args, "t.conf:1").unwrap())));
+    assert!(build_text("http { resolver 127.0.0.1 ipv4=maybe; }").unwrap_err().contains("invalid parameter: ipv4=maybe in t.conf:1"));
+}
