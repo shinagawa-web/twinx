@@ -85,7 +85,7 @@ fn set_names_same_on_reload_and_in_parallel() {
     for t in threads { assert_eq!(t.join().unwrap(), first); }
     assert!(crate::vars::set_used());
     let mut set = Vec::new();
-    ["set_once", "set_once"].into_iter().for_each(|n| crate::vars::add_set(&mut set, &[], n));
+    ["set_once", "set_once"].into_iter().for_each(|n| crate::vars::add_set(&mut set, &[], &[], n));
     assert_eq!(set, ["set_once"]);
 }
 
@@ -99,4 +99,18 @@ fn capture_names_same_on_reload_and_in_parallel_and_gone_without_the_regex() {
     for t in threads { assert_eq!(t.join().unwrap(), first); }
     let without = build_text("http { server {\nlocation /x { return 200 $sn_capture_once; }\n} }").map(|_| ());
     assert!(without.unwrap_err().contains("unknown \"sn_capture_once\" variable"));
+}
+
+#[test]
+fn user_names_same_on_reload_and_in_parallel_and_gone_without_the_set() {
+    let built = || build_text("http { server {\nlocation /x { set $user_set_once $uri; return 200 $user_set_once; }\nlocation /y { auth_request_set $user_auth_once $uri; return 200 $user_auth_once; }\n} }").map(|_| ());
+    let first = built();
+    assert_eq!(first, Ok(()));
+    assert_eq!(built(), first);
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(built)).collect();
+    for t in threads { assert_eq!(t.join().unwrap(), first); }
+    for name in ["user_set_once", "user_auth_once"] {
+        let without = build_text(&format!("http {{ server {{\nlocation /x {{ return 200 ${name}; }}\n}} }}")).map(|_| ());
+        assert!(without.unwrap_err().contains(&format!("unknown \"{name}\" variable")));
+    }
 }

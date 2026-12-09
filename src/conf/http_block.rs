@@ -74,16 +74,16 @@ impl Builder<'_> {
         }
         let names = block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "server_name");
         for found in names.flat_map(|d| d.args.iter()).filter(|n| n.starts_with('~')).filter_map(|n| server_name(n).ok()) { super::location::regex_captures(&mut self.names, &found) }
-        fn declare(block: &[Directive], set: &mut Vec<String>, captures: &[String]) {
+        fn declare(block: &[Directive], set: &mut Vec<String>, names: &mut crate::vars::Names) {
             const REGEXES: &[&str] = &["location", "if", "rewrite", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path", "proxy_cookie_flags"];
             for d in block {
                 if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set" || d.name == "auth_request_set") {
-                    if d.name == "set" { crate::vars::add_set(set, captures, name); }
-                    crate::vars::add_user(name);
+                    if d.name == "set" { crate::vars::add_set(set, &names.user, &names.captures, name); }
+                    crate::vars::add_user(&mut names.user, name);
                 }
-                if REGEXES.contains(&d.name.as_str()) { d.args.iter().flat_map(|a| capture_names(a)).for_each(crate::vars::add_user); }
-                if d.name == "map" { d.block.iter().flatten().filter(|e| e.name.starts_with('~')).flat_map(|e| capture_names(&e.name)).for_each(crate::vars::add_user); }
-                declare(d.block.as_deref().unwrap_or_default(), set, captures);
+                if REGEXES.contains(&d.name.as_str()) { d.args.iter().flat_map(|a| capture_names(a)).for_each(|n| crate::vars::add_user(&mut names.user, n)); }
+                if d.name == "map" { d.block.iter().flatten().filter(|e| e.name.starts_with('~')).flat_map(|e| capture_names(&e.name)).for_each(|n| crate::vars::add_user(&mut names.user, n)); }
+                declare(d.block.as_deref().unwrap_or_default(), set, names);
             }
         }
         crate::geoip::configure(&mut self.geoip, block)?;
@@ -91,7 +91,7 @@ impl Builder<'_> {
             let (name, geo) = crate::geo::parse_in(&self.names, &d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
             crate::geo::declare(&mut self.names.geos, name, geo);
         }
-        declare(block, &mut self.set, &self.names.captures);
+        declare(block, &mut self.set, &mut self.names);
         let splits = crate::split::declare(&mut self.names, block)?;
         crate::map::declare(&mut self.names, block)?;
         crate::split::define(&self.names, splits)?;

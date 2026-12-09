@@ -142,7 +142,11 @@ mod tests {
     use super::*;
 
     fn maps(text: &str) -> Result<(), String> {
-        let mut names = crate::vars::Names::default();
+        maps_with(&[], text)
+    }
+
+    fn maps_with(user: &[&str], text: &str) -> Result<(), String> {
+        let mut names = crate::vars::Names { user: user.iter().map(|u| u.to_string()).collect(), ..Default::default() };
         declare(&mut names, &crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())?;
         install(names.maps);
         Ok(())
@@ -177,8 +181,7 @@ mod tests {
 
     #[test]
     fn a_matched_regex_sets_its_captures_for_the_value() {
-        crate::vars::add_user("map_tail");
-        maps(r"map $args $map_captured { ~^(?P<map_tail>\w)(.*)$ $map_tail-$2; }").unwrap();
+        maps_with(&["map_tail"], r"map $args $map_captured { ~^(?P<map_tail>\w)(.*)$ $map_tail-$2; }").unwrap();
         let mut r = crate::vars::tests::request();
         r.target = "/?xyz".into();
         assert_eq!(find("map_captured").unwrap().value(&r, &Sent::default()), Some("x-yz".into()));
