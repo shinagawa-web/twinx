@@ -246,7 +246,7 @@ fn quic_host_key_reads_its_path_and_checked_bytes() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("host.key"), "k".repeat(32)).unwrap();
     let main = parse("events { } http { server { quic_host_key host.key; } }", Path::new("t.conf")).unwrap();
-    let keys = |kept: Option<&mut Vec<crate::config::Note>>| match super::super::read(&main, &dir, &crate::host::Os, &Default::default(), kept) {
+    let keys = |kept: Option<&mut Vec<crate::config::Note>>| match super::super::read(&main, &dir, &crate::host::Os, kept) {
         Ok(r) => r.quic_keys.into_values().collect::<Vec<_>>(),
         Err(r) => panic!("{}", r.error),
     };

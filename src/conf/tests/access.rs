@@ -152,16 +152,17 @@ fn limit_req_and_limit_conn_are_built_from_their_plain_values() {
     let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let block = parse("limit_req_zone k zone=a:1m rate=1r/s; limit_req_zone k zone=b:1m rate=2r/s; limit_conn_zone k zone=c:1m; limit_conn_zone k zone=d:1m;", Path::new("t.conf")).unwrap();
     let names = crate::vars::Names::default();
-    let req_zones = crate::limit::declare(&block, &names, 0, &mut |_: crate::limit::Load| {}).unwrap();
-    let conn_zones = crate::limit::declare_conn(&block, &names, 0, &mut |_: crate::limit::Load| {}).unwrap();
-    let req_plain = vec![strings(&["zone=a", "burst=5", "nodelay"]), strings(&["zone=b", "delay=2"])];
-    let mut old = Vec::new();
-    for a in &req_plain { old.push(crate::limit::limit(a, &old, &req_zones).unwrap()) }
-    assert_eq!(format!("{:?}", Builder::runtime_limit_req(&req_plain, &req_zones).unwrap()), format!("{old:?}"));
-    let conn_plain = vec![strings(&["c", "3"]), strings(&["d", "4"])];
-    let mut old = Vec::new();
-    for a in &conn_plain { old.push(crate::limit::conn_limit(a, &old, &conn_zones).unwrap()) }
-    assert_eq!(format!("{:?}", Builder::runtime_limit_conn(&conn_plain, &conn_zones).unwrap()), format!("{old:?}"));
+    let req_zones = crate::limit::declare_plain(&block, &names, 0, &mut |_: crate::limit::Load| {}).unwrap();
+    let conn_zones = crate::limit::declare_conn_plain(&block, &names, 0, &mut |_: crate::limit::Load| {}).unwrap();
+    let req = Builder::plain_limit_req(&[strings(&["zone=a", "burst=5", "nodelay"]), strings(&["zone=b", "delay=2"])], &req_zones).unwrap();
+    let conn = Builder::plain_limit_conn(&[strings(&["c", "3"]), strings(&["d", "4"])], &conn_zones).unwrap();
+    let (reqs, conns) = crate::conf::plain::build_limits((std::collections::HashMap::from([(7, req)]), std::collections::HashMap::from([(7, conn)])), (req_zones, conn_zones));
+    assert_eq!(reqs[&7].iter().map(|l| l.zone().name()).collect::<Vec<_>>(), ["a", "b"]);
+    let req_text = format!("{:?}", reqs[&7]);
+    assert!(req_text.contains("rate: 1000, ") && req_text.contains("}, burst: 5000, delay: 18446744073709551615 }") && req_text.contains("rate: 2000, ") && req_text.contains("}, burst: 0, delay: 2000 }"), "{req_text}");
+    assert_eq!(conns[&7].iter().map(|l| l.zone().name()).collect::<Vec<_>>(), ["c", "d"]);
+    let conn_text = format!("{:?}", conns[&7]);
+    assert!(conn_text.contains("}, max: 3 }") && conn_text.contains("}, max: 4 }"), "{conn_text}");
     let c = build_text("http { limit_req_zone $uri zone=plain_req_a:1m rate=1r/s; limit_req_zone $uri zone=plain_req_b:1m rate=2r/s; limit_conn_zone $uri zone=plain_conn_a:1m; limit_conn_zone $uri zone=plain_conn_b:1m; limit_req zone=plain_req_a burst=5 nodelay; limit_req zone=plain_req_b delay=2; limit_conn plain_conn_a 3; limit_conn plain_conn_b 4; server { listen 127.0.0.1:8080; } }").unwrap();
     assert_eq!((c.servers[0].level.limit_req.len(), c.servers[0].level.limit_conn.len()), (2, 2));
     assert!(build_text("http { limit_req_zone $uri zone=plain_req_c:1m rate=1r/s; limit_req zone=plain_req_c; limit_req zone=plain_req_c burst=2; }").unwrap_err().contains("\"limit_req\" directive is duplicate in t.conf:1"));

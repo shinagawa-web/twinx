@@ -74,24 +74,6 @@ pub(super) fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 impl Builder<'_> {
-    #[cfg(test)]
-    pub(super) fn runtime_limit_req(plain: &<kind::Plain as kind::Kind>::LimitReq, zones: &[Arc<crate::limit::Zone>]) -> Result<<kind::Runtime as kind::Kind>::LimitReq, String> {
-        plain.iter().try_fold(Vec::new(), |mut limits, args| {
-            let limit = crate::limit::limit(args, &limits, zones)?;
-            limits.push(limit);
-            Ok(limits)
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) fn runtime_limit_conn(plain: &<kind::Plain as kind::Kind>::LimitConn, zones: &[Arc<crate::limit::ConnZone>]) -> Result<<kind::Runtime as kind::Kind>::LimitConn, String> {
-        plain.iter().try_fold(Vec::new(), |mut limits, args| {
-            let limit = crate::limit::conn_limit(args, &limits, zones)?;
-            limits.push(limit);
-            Ok(limits)
-        })
-    }
-
     pub(super) fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::Zone]) -> Result<Vec<crate::limit::ReqPlain>, String> {
         args.iter().try_fold(Vec::new(), |mut limits, a| {
             let limit = crate::limit::req_plain(a, &limits, |n| zones.iter().any(|z| z.name() == n))?;
