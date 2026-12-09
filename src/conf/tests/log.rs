@@ -185,3 +185,28 @@ fn installed_access_logs_follow_http_server_locations_ifs_and_limit_except() {
     assert!(t_ifs.len() == 1 && same_access(&t.level, t_ifs[0]) && same_access(&t.level, d));
     assert!(build_text("http { server { if ($arg_x) { access_log x.log; } } }").unwrap_err().contains("\"access_log\" directive is not allowed here"));
 }
+
+#[test]
+fn installed_error_logs_follow_main_http_server_and_locations() {
+    let text = "error_log m.log; error_log m2.log warn; http { \
+        server { listen 127.0.0.1:8080; error_log s.log; \
+            location /a { error_log a.log info; error_log a2.log; if ($arg_x) { return 204; } limit_except GET { } location /a/n { } } location /b { } } \
+        server { listen 127.0.0.1:8081; if ($arg_q) { return 204; } location /c { limit_except GET { } } } }";
+    let c = build_text(text).unwrap();
+    let errors = |level: &Level| level.error_log.iter().map(|(l, n)| (log_name(&c, l), *n)).collect::<Vec<_>>();
+    let same = |a: &Level, b: &Level| a.error_log.len() == b.error_log.len() && a.error_log.iter().zip(&b.error_log).all(|(x, y)| Arc::ptr_eq(&x.0, &y.0) && x.1 == y.1);
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    let (a, n, b, cl) = (&s.locations[0].level, &s.locations[1].level, &s.locations[2].level, &t.locations[0].level);
+    assert_eq!(errors(&s.level), [("s.log".to_string(), 4)]);
+    assert_eq!(errors(a), [("a.log".to_string(), 1), ("a2.log".to_string(), 4)]);
+    assert_eq!(errors(&t.level), [("m.log".to_string(), 4), ("m2.log".to_string(), 3)]);
+    let ifs = if_levels(a);
+    assert!(ifs.len() == 1 && same(a, ifs[0]) && same(a, &*a.limit_except.as_ref().unwrap().1) && same(a, n) && same(&s.level, b));
+    let t_ifs = if_levels(&t.level);
+    assert!(t_ifs.len() == 1 && same(&t.level, t_ifs[0]) && same(&t.level, cl) && same(cl, &*cl.limit_except.as_ref().unwrap().1));
+    assert!(Arc::ptr_eq(&t.level.error_log[1].0, &c.warn_logs[0]));
+    let c = build_text("error_log m.log; http { error_log h.log warn; server { listen 127.0.0.1:8080; location / { } } }").unwrap();
+    let errors = |level: &Level| level.error_log.iter().map(|(l, n)| (log_name(&c, l), *n)).collect::<Vec<_>>();
+    assert_eq!((errors(&c.servers[0].level), errors(&c.servers[0].locations[0].level)), (vec![("h.log".to_string(), 3)], vec![("h.log".to_string(), 3)]));
+    assert!(build_text("http { server { location / { if ($arg_x) { error_log x.log; } } } }").unwrap_err().contains("\"error_log\" directive is not allowed here"));
+}

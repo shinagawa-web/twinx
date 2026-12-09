@@ -137,7 +137,11 @@ impl Builder<'_> {
                 self.access_logs.insert(std::ptr::from_ref(d) as usize, logs.clone());
             }
             "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
-            "error_log" => errors.get_or_insert_default().extend(self.runtime_error_log(&vec![d.args.clone()], &d.at)?),
+            "error_log" => {
+                let errors = errors.get_or_insert_default();
+                errors.extend(self.runtime_error_log(&vec![d.args.clone()], &d.at)?);
+                self.error_logs.insert(std::ptr::from_ref(d) as usize, errors.clone());
+            }
             "log_subrequest" => level.log_subrequest = flag(d).map_err(at)?,
             _ => return Ok(false),
         }

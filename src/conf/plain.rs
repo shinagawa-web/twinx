@@ -19,11 +19,13 @@ pub(super) struct Inner {
 
 pub(super) type Ids = [Option<usize>; 3];
 
-const NEAREST: [&str; 3] = ["limit_req", "limit_conn", "access_log"];
+const NEAREST: [&str; 4] = ["limit_req", "limit_conn", "access_log", "error_log"];
 
-pub(super) type NearestIds = [Option<usize>; 3];
+pub(super) type NearestIds = [Option<usize>; 4];
 
 pub(super) type AccessLogs = HashMap<usize, Vec<Arc<AccessLog>>>;
+
+pub(super) type ErrorLogs = HashMap<usize, Vec<(Arc<crate::log::Log>, usize)>>;
 
 pub(super) type Limits = (HashMap<usize, Vec<crate::limit::Limit>>, HashMap<usize, Vec<crate::limit::ConnLimit>>);
 
@@ -33,7 +35,7 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
         let block = http.block.as_deref().unwrap_or_default();
         let mut level = LevelOf::<kind::Plain> { error_log: main.iter().filter(|d| d.name == "error_log").map(|d| d.args.clone()).collect(), ..Default::default() };
         plain_level(block, &mut level);
-        let http_ids = nearest_ids(block, [None; 3]);
+        let http_ids = nearest_ids(block, [None, None, None, main.iter().rfind(|d| d.name == "error_log").map(|d| std::ptr::from_ref(d) as usize)]);
         for s in block.iter().filter(|d| d.name == "server") {
             let inner = s.block.as_deref().unwrap_or_default();
             let mut server = PlainServer { level: level.clone(), locations: Vec::new(), inner: Vec::new(), nearest: nearest_ids(inner, http_ids), location_nearest: Vec::new() };
@@ -49,23 +51,23 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 
 type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4]);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: &HashMap<usize, quic::HostKey>, (passes, limits, access_logs): (&HashMap<usize, Arc<Proxy>>, &Limits, &AccessLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: &HashMap<usize, quic::HostKey>, (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &Limits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
     let (mut files, mut logs, mut resolvers, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let resolver: fn(&[String]) -> Result<Option<Arc<Resolver>>, String> = if names.analyzing { analyzed_resolver } else { resolver };
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
     let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), built(&mut resolvers, &p.resolver, resolver), [zone(&p.proxy_cache, "proxy_cache"), zone(&p.fastcgi_cache, "fastcgi_cache"), zone(&p.scgi_cache, "scgi_cache"), zone(&p.uwsgi_cache, "uwsgi_cache")]);
     for (s, p) in servers.iter_mut().zip(plain) {
         set_shared(&mut s.level, &shared(&p.level));
-        set_nearest(&mut s.level, p.nearest, (limits, access_logs));
+        set_nearest(&mut s.level, p.nearest, (limits, access_logs, error_logs));
         for (((l, p), i), ids) in s.locations.iter_mut().zip(&p.locations).zip(&p.inner).zip(&p.location_nearest) {
             let value = shared(p);
             set_shared(&mut l.level, &value);
             set_passes(&mut l.level, i.own, passes);
-            set_nearest(&mut l.level, *ids, (limits, access_logs));
+            set_nearest(&mut l.level, *ids, (limits, access_logs, error_logs));
             for ((pass, level), access) in inner_levels(&mut l.level, i).into_iter().zip(&i.access_logs) {
                 set_shared(level, &value);
                 set_passes(level, std::array::from_fn(|k| pass[k].or(i.own[k])), passes);
-                set_nearest(level, [ids[0], ids[1], access.or(ids[2])], (limits, access_logs));
+                set_nearest(level, [ids[0], ids[1], access.or(ids[2]), ids[3]], (limits, access_logs, error_logs));
             }
         }
     }
@@ -95,16 +97,17 @@ fn set_passes(level: &mut Level, ids: Ids, passes: &HashMap<usize, Arc<Proxy>>) 
     [level.proxy, level.fastcgi, level.memcached] = ids.map(|id| id.and_then(|id| passes.get(&id).cloned()));
 }
 
-fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&Limits, &AccessLogs)) {
+fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&Limits, &AccessLogs, &ErrorLogs)) {
     for op in &mut level.script {
         if let Op::If(_, _, inner, _) = op { set_nearest(Arc::make_mut(inner), ids, lists) }
     }
     if let Some((_, inner, _)) = &mut level.limit_except { set_nearest(Arc::make_mut(inner), ids, lists) }
-    let [req, conn, access] = ids;
-    let ((reqs, conns), access_logs) = lists;
+    let [req, conn, access, error] = ids;
+    let ((reqs, conns), access_logs, error_logs) = lists;
     level.limit_req = req.and_then(|id| reqs.get(&id).cloned()).unwrap_or_default();
     level.limit_conn = conn.and_then(|id| conns.get(&id).cloned()).unwrap_or_default();
     level.access_log = access.and_then(|id| access_logs.get(&id).cloned()).unwrap_or_default();
+    level.error_log = error.and_then(|id| error_logs.get(&id).cloned()).unwrap_or_default();
 }
 
 fn nearest_ids(block: &[Directive], parent: NearestIds) -> NearestIds {
