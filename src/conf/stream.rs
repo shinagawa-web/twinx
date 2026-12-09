@@ -863,7 +863,7 @@ impl Builder<'_> {
                 }
                 "open_log_file_cache" => {
                     p.open_log_file_cache = Some(d.args.clone());
-                    s.log_cache = self.runtime_log_cache(&p.open_log_file_cache).map_err(at)?;
+                    s.log_cache = log_cache(&d.args).map_err(at)?;
                 }
                 "log_format" => {
                     if self.stream_formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }

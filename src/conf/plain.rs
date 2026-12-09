@@ -24,23 +24,29 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     servers
 }
 
+type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache);
+
 pub(super) fn install(servers: &mut [Server], plain: &[PlainServer]) {
-    let mut built: HashMap<usize, <kind::Runtime as kind::Kind>::FileCache> = HashMap::new();
-    let mut file_cache = |p: &<kind::Plain as kind::Kind>::FileCache| p.as_ref().and_then(|(id, args)| built.entry(*id).or_insert_with(|| cache::file_cache(args).ok().flatten()).clone());
+    let (mut files, mut logs) = (HashMap::new(), HashMap::new());
+    let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache));
     for (s, p) in servers.iter_mut().zip(plain) {
-        set_file_cache(&mut s.level, file_cache(&p.level.open_file_cache));
+        set_shared(&mut s.level, &shared(&p.level));
         for (l, p) in s.locations.iter_mut().zip(&p.locations) {
-            set_file_cache(&mut l.level, file_cache(&p.open_file_cache));
+            set_shared(&mut l.level, &shared(p));
         }
     }
 }
 
-fn set_file_cache(level: &mut Level, value: <kind::Runtime as kind::Kind>::FileCache) {
+fn built<T: Clone>(values: &mut HashMap<usize, Option<T>>, plain: &Option<(usize, Vec<String>)>, make: fn(&[String]) -> Result<Option<T>, String>) -> Option<T> {
+    plain.as_ref().and_then(|(id, args)| values.entry(*id).or_insert_with(|| make(args).ok().flatten()).clone())
+}
+
+fn set_shared(level: &mut Level, value: &Shared) {
     for op in &mut level.script {
-        if let Op::If(_, _, inner, _) = op { set_file_cache(Arc::make_mut(inner), value.clone()) }
+        if let Op::If(_, _, inner, _) = op { set_shared(Arc::make_mut(inner), value) }
     }
-    if let Some((_, inner, _)) = &mut level.limit_except { set_file_cache(Arc::make_mut(inner), value.clone()) }
-    level.open_file_cache = value;
+    if let Some((_, inner, _)) = &mut level.limit_except { set_shared(Arc::make_mut(inner), value) }
+    (level.open_file_cache, level.log_cache) = value.clone();
 }
 
 fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>) {
@@ -68,7 +74,7 @@ fn plain_level(block: &[Directive], level: &mut LevelOf<kind::Plain>) {
             "scgi_pass" => level.proxy = pass(PassModule::Scgi, d),
             "fastcgi_pass" => level.fastcgi = pass(PassModule::Fastcgi, d),
             "memcached_pass" => level.memcached = pass(PassModule::Memcached, d),
-            "open_log_file_cache" => level.log_cache = Some(d.args.clone()),
+            "open_log_file_cache" => level.log_cache = Some((std::ptr::from_ref(d) as usize, d.args.clone())),
             "open_file_cache" => level.open_file_cache = Some((std::ptr::from_ref(d) as usize, d.args.clone())),
             "proxy_cache" => level.proxy_cache = Some(d.args[0].clone()),
             "fastcgi_cache" => level.fastcgi_cache = Some(d.args[0].clone()),
