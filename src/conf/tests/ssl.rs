@@ -231,8 +231,8 @@ fn ssl_ocsp() {
     let c = build_text("http { ssl_ocsp leaf; ssl_ocsp_responder http://127.0.0.1:8080/x; ssl_ocsp_cache shared:OCSP:1m; ssl_verify_client optional_no_ca; server { listen 127.0.0.1:8080; ssl_ocsp_cache off; } }").unwrap();
     let level = &c.servers[0].level;
     assert_eq!((level.ssl_ocsp, level.ssl_ocsp_responder.as_deref(), level.ssl_ocsp_cache.as_deref(), level.ssl_verify_client), (Some(true), Some("http://127.0.0.1:8080/x"), None, 3));
-    assert_eq!(ocsp_cache("shared:OCSP:1m"), Ok(Some("OCSP".to_string())));
-    assert_eq!(ocsp_cache("shared::1m"), Err("invalid value \"shared::1m\"".to_string()));
+    assert_eq!(crate::conf::ssl::ocsp_zone("shared:OCSP:1m"), Ok(Some(("OCSP".to_string(), 1 << 20))));
+    assert_eq!(crate::conf::ssl::ocsp_zone("shared::1m"), Err("invalid value \"shared::1m\"".to_string()));
     assert!(build_text("http { ssl_ocsp yes; }").unwrap_err().starts_with("invalid value \"yes\" in \"ssl_ocsp\" directive"));
     for text in ["http { ssl_ocsp_responder 1; }", "http { server { listen 127.0.0.1:8080; ssl_ocsp_responder 1; } }", "http { ssl_ocsp on; ssl_ocsp_responder 1; server { listen 127.0.0.1:8080; } }"] { assert!(build_text(text).is_ok(), "{text}") }
     let text = "http { ssl_ocsp on; ssl_ocsp_responder https://a; server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; } }";

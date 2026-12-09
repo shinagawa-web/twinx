@@ -32,7 +32,7 @@ mod proxy;
 use proxy::proxy_pass_slashes;
 #[macro_use]
 mod ssl;
-use ssl::{cert_cache, certified, conf_command_file, conf_commands, ocsp_cache, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
+use ssl::{cert_cache, certified, conf_command_file, conf_commands, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
 #[cfg(test)]
 use ssl::ssl_to;
 mod upstream;
@@ -890,6 +890,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     };
     ssl::install(&mut config.servers);
     ssl::install_mail(&mut config.mail);
+    ssl::install_stream(&mut config.stream);
     crate::geo::install(std::mem::take(&mut b.names.geos));
     crate::vars::install_set(std::mem::take(&mut b.set));
     crate::geoip::install(std::mem::take(&mut b.geoip));
