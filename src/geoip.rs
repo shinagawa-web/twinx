@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::config::Directive;
 use crate::geo::Net;
@@ -147,9 +147,6 @@ fn v4(addr: u128) -> u32 {
 #[derive(Default)]
 pub struct Conf { country: Option<Db>, city: Option<Db>, org: Option<Db>, proxies: Vec<Net>, recursive: bool }
 
-static CONF: Mutex<Option<Arc<Conf>>> = Mutex::new(None);
-static STREAM_CONF: Mutex<Option<Arc<Conf>>> = Mutex::new(None);
-
 fn open(d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
     let path = &d.args[0];
     let data = std::fs::read(Path::new(path)).map_err(|_| format!("GeoIP_open(\"{path}\") failed in {}", d.at))?;
@@ -159,22 +156,8 @@ fn open(d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
     Ok(db)
 }
 
-#[derive(Default)]
-pub struct Configured { http: Option<Arc<Conf>>, stream: Option<Arc<Conf>> }
-
-pub fn configure(configured: &mut Configured, block: &[Directive]) -> Result<(), String> {
-    configured.http = Some(Arc::new(parse(block)?));
-    Ok(())
-}
-
-pub fn configure_stream(configured: &mut Configured, block: &[Directive]) -> Result<(), String> {
-    configured.stream = Some(Arc::new(parse(block)?));
-    Ok(())
-}
-
-pub fn install(configured: Configured) {
-    if let Some(conf) = configured.http { *CONF.lock().unwrap() = Some(conf) }
-    if let Some(conf) = configured.stream { *STREAM_CONF.lock().unwrap() = Some(conf) }
+pub fn configure(block: &[Directive]) -> Result<Arc<Conf>, String> {
+    Ok(Arc::new(parse(block)?))
 }
 
 fn parse(block: &[Directive]) -> Result<Conf, String> {
@@ -205,15 +188,14 @@ fn float(v: f32) -> Vec<u8> {
 }
 
 pub fn value(name: &str, r: &Request) -> Option<Vec<u8>> {
-    let conf = CONF.lock().unwrap().clone()?;
+    let conf = r.shared.tables.lock().unwrap().as_ref()?.geoip.clone()?;
     let peer = crate::geo::mapped(r.peer.ip());
     let addr = match crate::vars::header(r, "x-forwarded-for") { Some(xff) if !conf.proxies.is_empty() => crate::geo::forwarded(peer, &xff, &conf.proxies, conf.recursive), _ => peer };
     lookup(&conf, name, addr)
 }
 
-pub fn stream_value(name: &str, addr: u128) -> Option<Vec<u8>> {
-    let conf = STREAM_CONF.lock().unwrap().clone()?;
-    lookup(&conf, name, addr)
+pub fn stream_value(conf: Option<&Conf>, name: &str, addr: u128) -> Option<Vec<u8>> {
+    lookup(conf?, name, addr)
 }
 
 fn lookup(conf: &Conf, name: &str, addr: u128) -> Option<Vec<u8>> {
@@ -252,6 +234,10 @@ mod tests {
     }
 
     fn city() -> Db {
+        Db::new(city_data(), false)
+    }
+
+    fn city_data() -> Vec<u8> {
         let mut data = Vec::new();
         for i in 0..32 {
             let (l, r) = match i { 4 | 6 => (32, i + 1), 31 => (32, i + 2), _ => (i + 1, 32) };
@@ -263,7 +249,7 @@ mod tests {
         data.extend(node(((37.6202 + 180.0) * 10000.0) as u32));
         data.extend([0, 0, 0, 255, 255, 255, 2]);
         data.extend(node(32));
-        Db::new(data, false)
+        data
     }
 
     #[test]
@@ -293,18 +279,35 @@ mod tests {
     }
 
     #[test]
-    fn configuration_is_collected_and_kept_on_failure() {
+    fn each_built_config_owns_its_geoip_databases() {
+        let runs: Vec<_> = (0..4).map(|n| std::thread::spawn(move || {
+            let dir = std::env::temp_dir().join(format!("twinx-geoip-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("city.dat");
+            std::fs::write(&path, city_data()).unwrap();
+            let build = |text: &str| crate::conf::build(&crate::config::parse(&format!("events {{ }} {text}"), Path::new("t.conf"), &crate::disk::Disk).unwrap(), &dir);
+            let (server, stream) = ("server { listen 127.0.0.1:8080; }", "server { listen 9000; return $geoip_city; }");
+            let a = build(&format!("http {{ geoip_city {0}; {server} }} stream {{ geoip_city {0}; {stream} }}", path.display())).unwrap();
+            let b = build(&format!("http {{ {server} }} stream {{ {stream} }}")).unwrap();
+            let addr = crate::geo::mapped(std::net::IpAddr::from([10, 0, 0, 1]));
+            let http = |c: &crate::conf::Config| c.servers[0].tables.geoip.as_deref().and_then(|g| lookup(g, "geoip_city", addr));
+            let stream = |c: &crate::conf::Config| stream_value(c.stream[0].maps.3.as_deref(), "geoip_city", addr);
+            assert_eq!((http(&b), stream(&b)), (None, None));
+            assert_eq!((http(&a).as_deref(), stream(&a).as_deref()), (Some(&b"Moscow"[..]), Some(&b"Moscow"[..])));
+            std::fs::remove_dir_all(&dir).unwrap();
+        })).collect();
+        runs.into_iter().for_each(|r| r.join().unwrap());
+    }
+
+    #[test]
+    fn configuration_is_parsed_into_its_own_conf() {
         let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string() };
-        let mut configured = Configured::default();
-        configure(&mut configured, &[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
-        configure_stream(&mut configured, &[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
-        assert!(configure(&mut configured, &[at("geoip_proxy", &["bad"])]).is_err());
-        assert!(configure_stream(&mut configured, &[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
-        let http = configured.http.as_ref().unwrap();
+        let http = configure(&[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
         assert_eq!((http.proxies.len(), http.recursive), (1, true));
-        let stream = configured.stream.as_ref().unwrap();
+        let stream = configure(&[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
         assert_eq!((stream.proxies.len(), stream.recursive), (1, false));
-        assert!(Configured::default().http.is_none() && Configured::default().stream.is_none());
+        assert!(configure(&[at("geoip_proxy", &["bad"])]).is_err());
+        assert!(configure(&[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
     }
 
     #[test]
