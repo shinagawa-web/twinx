@@ -218,9 +218,55 @@ jobs:
             ${{ runner.temp }}/ci/out/unit-status
           if-no-files-found: ignore
 
+  engine-wasm32:
+    name: engine wasm32
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Look for engine changes in the pull request
+        id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files" --jq '.[] | .filename, (.previous_filename // empty)')
+          if grep -qE '^(crates/engine/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)' <<< "$files"; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "the pull request does not change the engine crate or the Cargo files; not built"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.changed.outputs.build == 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Refuse the server's system crates in the engine
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          if grep -rnE 'std::fs|std::net|std::process|libc|tokio|rustls' crates/engine/src crates/engine/Cargo.toml; then
+            echo "ci: twinx-engine must not use the file system, sockets, processes, libc, tokio or rustls" >&2
+            exit 1
+          fi
+
+      - name: Build twinx-engine for wasm32-unknown-unknown
+        if: steps.changed.outputs.build == 'true'
+        run: |
+          rustup toolchain install --profile minimal
+          rustup target add wasm32-unknown-unknown
+          rustup show active-toolchain
+          cargo build -p twinx-engine --target wasm32-unknown-unknown --release --locked
+          ls -l target/wasm32-unknown-unknown/release/libtwinx_engine.rlib
+
   ci:
     name: ci
-    needs: [shard, unit]
+    needs: [shard, unit, engine-wasm32]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -258,6 +304,7 @@ jobs:
         env:
           SHARD_RESULT: ${{ needs.shard.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
+          WASM_RESULT: ${{ needs.engine-wasm32.result }}
         run: |
           CI_DIR=$RUNNER_TEMP/ci PARTS=$RUNNER_TEMP/parts
           printf 'CI_DIR=%s\nPARTS=%s\n' "$CI_DIR" "$PARTS" >> "$GITHUB_ENV"
@@ -265,6 +312,7 @@ jobs:
           problem=
           [ "$SHARD_RESULT" = success ] || problem="the nginx-tests shards did not finish ($SHARD_RESULT)"
           [ "$UNIT_RESULT" = success ] || problem="${problem:+$problem; }the unit-test job did not finish ($UNIT_RESULT)"
+          [ "$WASM_RESULT" = success ] || problem="${problem:+$problem; }the twinx-engine wasm32 build did not pass ($WASM_RESULT)"
           for i in 1 2; do
             d="$RUNNER_TEMP/parts-download/ci-part-shard-$i-$PR_NUMBER"
             [ -d "$d" ] && cp -r "$d" "$PARTS/shard-$i" || problem="${problem:+$problem; }no results from shard $i"

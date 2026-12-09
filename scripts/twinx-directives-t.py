@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-TABLE = REPO / "src" / "nginx_directives.rs"
+TABLE = REPO / "crates" / "engine" / "src" / "nginx_directives.rs"
 CONF = REPO / "src" / "conf" / "mod.rs"
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_directives.t"
 
