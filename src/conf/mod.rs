@@ -559,6 +559,7 @@ pub mod kind {
         type AccessLog: std::fmt::Debug + Clone + Default;
         type ErrorLog: std::fmt::Debug + Clone + Default;
         type QuicHostKey: std::fmt::Debug + Clone + Default;
+        type Resolver: std::fmt::Debug + Clone + Default;
     }
 
     #[allow(dead_code)]
@@ -574,6 +575,7 @@ pub mod kind {
         type AccessLog = Vec<Vec<String>>;
         type ErrorLog = Vec<Vec<String>>;
         type QuicHostKey = Option<std::path::PathBuf>;
+        type Resolver = Option<Vec<String>>;
     }
 
     impl Kind for Runtime {
@@ -582,6 +584,7 @@ pub mod kind {
         type AccessLog = Vec<std::sync::Arc<crate::log::AccessLog>>;
         type ErrorLog = Vec<(std::sync::Arc<crate::log::Log>, usize)>;
         type QuicHostKey = Option<std::sync::Arc<std::sync::OnceLock<Box<[u8]>>>>;
+        type Resolver = Option<std::sync::Arc<crate::resolver::Resolver>>;
     }
 
     const _: fn(Vec<crate::limit::Limit>) -> <Runtime as Kind>::LimitReq = |v| v;
@@ -589,6 +592,7 @@ pub mod kind {
     const _: fn(Vec<std::sync::Arc<crate::log::AccessLog>>) -> <Runtime as Kind>::AccessLog = |v| v;
     const _: fn(Vec<(std::sync::Arc<crate::log::Log>, usize)>) -> <Runtime as Kind>::ErrorLog = |v| v;
     const _: fn(Option<std::sync::Arc<std::sync::OnceLock<Box<[u8]>>>>) -> <Runtime as Kind>::QuicHostKey = |v| v;
+    const _: fn(Option<std::sync::Arc<crate::resolver::Resolver>>) -> <Runtime as Kind>::Resolver = |v| v;
 }
 
 pub type Level = LevelOf<kind::Runtime>;
