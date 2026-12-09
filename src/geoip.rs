@@ -160,7 +160,7 @@ pub fn configure(block: &[Directive]) -> Result<Arc<Conf>, String> {
     Ok(Arc::new(parse(block)?))
 }
 
-fn parse(block: &[Directive]) -> Result<Conf, String> {
+pub fn parse(block: &[Directive]) -> Result<Conf, String> {
     let mut conf = Conf::default();
     for d in block {
         match d.name.as_str() {
