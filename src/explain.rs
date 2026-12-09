@@ -767,12 +767,13 @@ mod tests {
     }
 
     #[test]
-    fn says_a_variable_no_set_declares_is_unevaluated() {
-        let conf = "location / {\nfastcgi_param X $nope;\nfastcgi_param Y $x;\nfastcgi_pass 127.0.0.1:9000;\n}";
-        assert_eq!(fastcgi_of(conf, "http://a:8080/", &[]), ["fastcgi t:7 127.0.0.1:9000", "fastcgi_param t:5 unevaluated X: $nope", "fastcgi_param t:6 unevaluated Y: $x"]);
-        let text = "events { }\nhttp {\nserver { listen 127.0.0.1:8080;\nlocation / {\nadd_header X $nope;\n}\n}\n}";
-        let (built, _) = crate::config::analysis(|| crate::conf::build(&crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()));
-        assert!(built.unwrap_err().starts_with("unknown \"nope\" variable"));
+    fn refuses_a_variable_nothing_declares_as_nginx_does() {
+        let refused = |conf: &str| {
+            let text = format!("events {{ }}\nhttp {{\nserver {{ listen 127.0.0.1:8080;\n{conf}\n}}\n}}");
+            crate::config::analysis(|| crate::conf::build(&crate::config::parse(&text, std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir())).0.unwrap_err()
+        };
+        assert_eq!(refused("location / {\nfastcgi_param X $nope;\nfastcgi_pass 127.0.0.1:9000;\n}"), "unknown \"nope\" variable in t:5");
+        assert!(refused("location / {\nadd_header X $nope;\n}").starts_with("unknown \"nope\" variable"));
     }
 
     #[test]
