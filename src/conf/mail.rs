@@ -24,6 +24,7 @@ pub(super) struct MailServer {
     pub smtp_auth: bool,
     pub xclient: bool,
     pub auth_http_headers: String,
+    pub resolver: Option<(usize, Vec<String>)>,
     pub resolver_timeout: Duration,
     pub client_buffer: usize,
     pub imap_client_buffer: usize,
@@ -32,14 +33,21 @@ pub(super) struct MailServer {
     pub greeting_delay: Duration,
 }
 
-pub(super) struct MailRuntime {
-    error_log: Vec<(Arc<crate::log::Log>, usize)>,
-    resolver: Option<Arc<Resolver>>,
-    tls: Option<Arc<crate::tls::ServerTls>>,
+pub(super) struct MailRead {
+    pub server: MailServer,
+    pub error_log: Vec<(Arc<crate::log::Log>, usize)>,
+}
+
+pub(super) fn build_servers(read: Vec<MailRead>, analyzing: bool) -> Vec<Arc<crate::mail::Server>> {
+    let mut resolvers = HashMap::new();
+    read.into_iter().map(|MailRead { server, error_log }| {
+        let resolver = plain::built(&mut resolvers, &server.resolver, plain::resolver_for(analyzing));
+        Arc::new(server.build(error_log, resolver))
+    }).collect()
 }
 
 impl MailServer {
-    fn build(self, runtime: MailRuntime) -> crate::mail::Server {
+    fn build(self, error_log: Vec<(Arc<crate::log::Log>, usize)>, resolver: Option<Arc<Resolver>>) -> crate::mail::Server {
         let mut server = crate::mail::Server::new(self.listen, self.protocol, self.name, &self.capabilities, self.auth);
         (server.sockets, server.binds) = (self.sockets, self.binds);
         server.timeout = self.timeout;
@@ -49,15 +57,14 @@ impl MailServer {
         (server.proxy_protocol, server.send_proxy_protocol, server.smtp_auth, server.xclient) = (self.proxy_protocol, self.send_proxy_protocol, self.smtp_auth, self.xclient);
         server.auth_http_headers = self.auth_http_headers;
         server.real_ip_from = self.real_ip_from;
-        server.resolver = runtime.resolver.map(|r| (r, self.resolver_timeout));
+        server.resolver = resolver.map(|r| (r, self.resolver_timeout));
         server.client_buffer = self.client_buffer;
         (server.imap_client_buffer, server.proxy_buffer, server.auth_http_timeout) = (self.imap_client_buffer, self.proxy_buffer, self.auth_http_timeout);
         server.greeting_delay = self.greeting_delay;
         server.auth_http = self.auth_http;
-        server.error_log = runtime.error_log;
+        server.error_log = error_log;
         server.starttls = self.starttls;
         (server.ssl, server.verify, server.pass_client_cert) = (self.ssl, self.verify, self.pass_client_cert);
-        server.tls = runtime.tls;
         server
     }
 }
@@ -97,7 +104,7 @@ pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &
         timeout: l.timeout, proxy_timeout: l.proxy_timeout, auth_http, pass_error_message: l.pass_error_message,
         proxy_protocol, real_ip_from: l.real_ip_from.clone().unwrap_or_default(),
         send_proxy_protocol: l.proxy_protocol, smtp_auth: l.smtp_auth, xclient: l.xclient,
-        auth_http_headers: l.auth_http_headers.clone().unwrap_or_default(), resolver_timeout: l.resolver_timeout,
+        auth_http_headers: l.auth_http_headers.clone().unwrap_or_default(), resolver: l.resolver.clone(), resolver_timeout: l.resolver_timeout,
         client_buffer: l.client_buffer, imap_client_buffer: l.imap_client_buffer, proxy_buffer: l.proxy_buffer,
         auth_http_timeout: l.auth_http_timeout, greeting_delay: l.greeting_delay,
     };
@@ -105,7 +112,7 @@ pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &
 }
 
 impl Builder<'_> {
-    pub(super) fn mail(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::mail::Server>>, String> {
+    pub(super) fn mail(&mut self, block: &[Directive]) -> Result<Vec<MailRead>, String> {
         use crate::mail::Starttls;
         let top = self.mail_level(block, MAIL, MailLevel::default())?;
         let mut servers = Vec::new();
@@ -135,8 +142,7 @@ impl Builder<'_> {
             if let Some(file) = l.dhparam.as_ref().filter(|_| ssl_at.is_some() || starttls.is_some()).filter(|_| !self.analysis) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
-            let runtime = MailRuntime { error_log, resolver: l.resolver.clone(), tls: None };
-            servers.push(Arc::new(server.build(runtime)));
+            servers.push(MailRead { server, error_log });
         }
         Ok(servers)
     }
@@ -217,7 +223,10 @@ impl Builder<'_> {
                 "proxy_protocol" => l.proxy_protocol = flag(d).map_err(at)?,
                 "proxy_smtp_auth" => l.smtp_auth = flag(d).map_err(at)?,
                 "resolver" if d.args == ["off"] => l.resolver = None,
-                "resolver" => l.resolver = Some(Arc::new(self.resolver_noting(&d.args, &d.at).map_err(at)?)),
+                "resolver" => {
+                    self.resolver_noting(&d.args, &d.at).map_err(at)?;
+                    l.resolver = Some((std::ptr::from_ref(d) as usize, d.args.clone()));
+                }
                 "resolver_timeout" => l.resolver_timeout = millis(&d.args[0]).map_err(at)?,
                 "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
                 "imap_client_buffer" => l.imap_client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
