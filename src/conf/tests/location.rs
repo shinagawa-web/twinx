@@ -270,7 +270,6 @@ fn hash_init_as_nginx() {
     assert_eq!(build_text("stream { variables_hash_max_size 249; }").unwrap().warnings, [optimal(249, 64)]);
     assert!(build_text("stream { variables_hash_max_size 250; }").unwrap().warnings.is_empty());
     let sets: String = (1..=300).map(|i| format!("set $v{i:03}{} 1; ", "v".repeat(196))).collect();
-    let e = build_text(&format!("http {{ variables_hash_bucket_size 256; variables_hash_max_size 1; server {{ {sets}}} }}")).unwrap_err();
-    assert_eq!(e, "could not build variables_hash, you should increase variables_hash_max_size: 1");
-    assert_eq!(refused_warnings(), [optimal(1, 256)]);
+    let refused = refuse_text(&format!("http {{ variables_hash_bucket_size 256; variables_hash_max_size 1; server {{ {sets}}} }}"));
+    assert_eq!(refused, Refused { error: "could not build variables_hash, you should increase variables_hash_max_size: 1".to_string(), warnings: vec![optimal(1, 256)] });
 }
