@@ -24,6 +24,25 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     servers
 }
 
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer]) {
+    let mut built: HashMap<usize, <kind::Runtime as kind::Kind>::FileCache> = HashMap::new();
+    let mut file_cache = |p: &<kind::Plain as kind::Kind>::FileCache| p.as_ref().and_then(|(id, args)| built.entry(*id).or_insert_with(|| cache::file_cache(args).ok().flatten()).clone());
+    for (s, p) in servers.iter_mut().zip(plain) {
+        set_file_cache(&mut s.level, file_cache(&p.level.open_file_cache));
+        for (l, p) in s.locations.iter_mut().zip(&p.locations) {
+            set_file_cache(&mut l.level, file_cache(&p.open_file_cache));
+        }
+    }
+}
+
+fn set_file_cache(level: &mut Level, value: <kind::Runtime as kind::Kind>::FileCache) {
+    for op in &mut level.script {
+        if let Op::If(_, _, inner, _) = op { set_file_cache(Arc::make_mut(inner), value.clone()) }
+    }
+    if let Some((_, inner, _)) = &mut level.limit_except { set_file_cache(Arc::make_mut(inner), value.clone()) }
+    level.open_file_cache = value;
+}
+
 fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>) {
     for d in block.iter().filter(|d| d.name == "location") {
         let inner = d.block.as_deref().unwrap_or_default();
@@ -50,7 +69,7 @@ fn plain_level(block: &[Directive], level: &mut LevelOf<kind::Plain>) {
             "fastcgi_pass" => level.fastcgi = pass(PassModule::Fastcgi, d),
             "memcached_pass" => level.memcached = pass(PassModule::Memcached, d),
             "open_log_file_cache" => level.log_cache = Some(d.args.clone()),
-            "open_file_cache" => level.open_file_cache = Some(d.args.clone()),
+            "open_file_cache" => level.open_file_cache = Some((std::ptr::from_ref(d) as usize, d.args.clone())),
             "proxy_cache" => level.proxy_cache = Some(d.args[0].clone()),
             "fastcgi_cache" => level.fastcgi_cache = Some(d.args[0].clone()),
             "scgi_cache" => level.scgi_cache = Some(d.args[0].clone()),
