@@ -140,7 +140,7 @@ impl Builder<'_> {
 impl Builder<'_> {
     fn load(&mut self, open: Open, log: &Arc<crate::log::Log>, at: &str) {
         let phase = if matches!(open, Open::Syslog(..)) { super::journal::Phase::Directive } else { super::journal::Phase::CycleEnd };
-        self.journal.push(super::journal::Event::Load(phase, super::journal::Load::Log(Load { log: log.clone(), open, at: at.to_string() })));
+        self.journal.push(super::journal::Event::Load(phase, super::journal::Load::Log(Load { log: log.clone(), open, at: at.to_string(), analysis: self.analysis })));
     }
 
     pub(super) fn open(&mut self, p: &str, at: &str) -> Arc<crate::log::Log> {
@@ -244,11 +244,12 @@ pub(super) struct Load {
     pub(super) log: Arc<crate::log::Log>,
     pub(super) open: Open,
     pub(super) at: String,
+    pub(super) analysis: bool,
 }
 
 impl Load {
     pub(super) fn run(self) -> Result<(), String> {
-        let analyzing = crate::config::analyzing();
+        let analyzing = self.analysis;
         let file = match self.open {
             Open::Stderr => {
                 use std::os::fd::AsFd;

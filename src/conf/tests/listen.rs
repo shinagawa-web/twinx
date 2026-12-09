@@ -81,7 +81,7 @@ fn resolves_names_ipv4_first() {
 
 #[test]
 fn listen_port_ranges() {
-    let addrs = |a: &str| listen_ports(&crate::host::Os, a).map(|v| v.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    let addrs = |a: &str| listen_ports(&crate::host::Os, a, false).map(|v| v.iter().map(|a| a.to_string()).collect::<Vec<_>>());
     assert_eq!(addrs("127.0.0.1:81-83").unwrap(), ["127.0.0.1:81", "127.0.0.1:82", "127.0.0.1:83"]);
     assert_eq!(addrs("[::1]:81-82").unwrap(), ["[::1]:81", "[::1]:82"]);
     assert_eq!(addrs("81-81").unwrap(), ["0.0.0.0:81"]);
@@ -131,7 +131,7 @@ fn unix_sockets_are_listened_on_and_passed_to() {
 
 #[test]
 fn listen_star_is_any_address() {
-    let addrs = |a: &str| listen_ports(&crate::host::Os, a).map(|v| v.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+    let addrs = |a: &str| listen_ports(&crate::host::Os, a, false).map(|v| v.iter().map(|a| a.to_string()).collect::<Vec<_>>());
     assert_eq!(addrs("*:8080").unwrap(), ["0.0.0.0:8080"]);
     assert_eq!(addrs("*").unwrap(), ["0.0.0.0:80"]);
     assert_eq!(addrs("*:81-82").unwrap(), ["0.0.0.0:81", "0.0.0.0:82"]);

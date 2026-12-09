@@ -39,24 +39,24 @@ pub(super) fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<L
     Ok(l)
 }
 
-pub(super) fn listen_ports(host: &dyn Host, arg: &str) -> Result<Vec<SocketAddr>, String> {
+pub(super) fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<SocketAddr>, String> {
     if let Some(path) = arg.strip_prefix("unix:") { return Ok(vec![crate::unix::addr(Path::new(path))]) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
     let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
-        let addr = listen_addr(host, arg)?;
+        let addr = listen_addr(host, arg, analysis)?;
         return if addr.port() == 0 { Err(format!("invalid port in \"{arg}\" of the \"listen\" directive")) } else { Ok(vec![addr]) };
     };
     let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
     let (from, to) = port(from).zip(port(to)).ok_or_else(|| format!("invalid port in \"{arg}\" of the \"listen\" directive"))?;
     let name = arg[..at].strip_suffix(':').unwrap_or(&arg[..at]);
     (from <= to).then_some(()).ok_or_else(|| format!("invalid port range in \"{arg}\" of the \"listen\" directive"))?;
-    (from..=to).map(|p| listen_addr(host, &if name.is_empty() { p.to_string() } else { format!("{name}:{p}") })).collect()
+    (from..=to).map(|p| listen_addr(host, &if name.is_empty() { p.to_string() } else { format!("{name}:{p}") }, analysis)).collect()
 }
 
-pub(super) fn listen_addr(host: &dyn Host, arg: &str) -> Result<SocketAddr, String> {
+pub(super) fn listen_addr(host: &dyn Host, arg: &str, analysis: bool) -> Result<SocketAddr, String> {
     let any = arg.strip_prefix('*').filter(|rest| rest.is_empty() || rest.starts_with(':'));
     let addr = any.map_or_else(|| arg.to_string(), |rest| format!("0.0.0.0{rest}"));
-    if let Some((_, port)) = host_port(&addr, 80).filter(|_| crate::config::analyzing() && listen_name(&addr).is_some()) {
+    if let Some((_, port)) = host_port(&addr, 80).filter(|_| analysis && listen_name(&addr).is_some()) {
         return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
     }
     listen(host, &addr).map_err(|_| format!("host not found in \"{arg}\" of the \"listen\" directive"))
