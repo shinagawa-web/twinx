@@ -534,8 +534,22 @@ impl Level {
 
 type Skips = HashMap<usize, Vec<Skipped>>;
 
-thread_local! {
-    static REFUSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+#[derive(Debug, PartialEq)]
+pub struct Refused {
+    pub error: String,
+    pub warnings: Vec<String>,
+}
+
+impl From<String> for Refused {
+    fn from(error: String) -> Self {
+        Refused { error, warnings: Vec::new() }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
 }
 
 pub mod kind {
@@ -777,6 +791,7 @@ struct Builder<'a> {
     stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
     resolvers: HashMap<usize, Arc<Resolver>>,
     geos: crate::geo::Declared,
+    set: Vec<String>,
     skips: Skips,
     journal: Vec<journal::Event>,
     geoip: crate::geoip::Configured,
@@ -839,6 +854,10 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
 }
 
 pub fn build_with(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
+    build_refusing(main, prefix, host).map_err(|r| r.error)
+}
+
+pub fn build_refusing(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
     let built = build_levels(main, prefix, host);
     for name in crate::vars::take_unprovided() {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
@@ -856,14 +875,13 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
 }
 
-fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
-    REFUSED.with_borrow_mut(Vec::clear);
+fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, Refused> {
     let skipped;
     let mut skips = Skips::new();
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips)?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), geos: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), geos: Vec::new(), set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     ssl::clear_built();
     let filled = match fill(main, prefix, &mut b, &mut config) {
@@ -871,7 +889,9 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
         Err(e) => b.replay().and(Err(e)),
     };
     ssl::install(&mut config.servers);
+    ssl::install_mail(&mut config.mail);
     crate::geo::install(std::mem::take(&mut b.geos));
+    crate::vars::install_set(std::mem::take(&mut b.set));
     crate::geoip::install(std::mem::take(&mut b.geoip));
     crate::map::install(crate::map::take());
     crate::split::install(crate::split::take());
@@ -879,14 +899,9 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
         Ok(()) => Ok(config),
         Err(e) => {
             config.warnings.append(&mut b.obsolete);
-            REFUSED.with_borrow_mut(|w| *w = std::mem::take(&mut config.warnings));
-            Err(e)
+            Err(Refused { error: e, warnings: config.warnings })
         }
     }
-}
-
-pub fn refused_warnings() -> Vec<String> {
-    REFUSED.take()
 }
 
 fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Config) -> Result<(), String> {
