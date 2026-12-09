@@ -369,11 +369,49 @@ mod tests {
     }
 }
 
-#[allow(dead_code)]
-pub(super) struct Load;
+pub(super) enum Load {
+    Dhparam(PathBuf),
+    Ciphers { list: String, protocols: [bool; 2], at: String },
+    Server(Box<ServerLoad>),
+}
+
+pub(super) struct ServerLoad {
+    pub(super) files: Vec<(PathBuf, PathBuf)>,
+    pub(super) passwords: Option<PathBuf>,
+    pub(super) named: Option<(Option<Arc<crate::tls::CertCache>>, PathBuf)>,
+    pub(super) trust: Vec<PathBuf>,
+    pub(super) options: crate::tls::Options,
+}
+
+thread_local! {
+    static BUILT: std::cell::RefCell<Vec<Option<crate::tls::ServerTls>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 impl Load {
     pub(super) fn run(self) -> Result<(), String> {
-        Ok(())
+        match self {
+            Load::Dhparam(file) => crate::tls::dhparam(&file),
+            Load::Ciphers { list, protocols, at } => match crate::tls::server_ciphers(&list, protocols) {
+                Err(e) if e.ends_with("is not implemented by twinx") => Err(format!("{e} in {at}")),
+                _ => Ok(()),
+            },
+            Load::Server(l) => {
+                let ServerLoad { files, passwords, named, trust, options } = *l;
+                let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
+                let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
+                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path()));
+                let built = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
+                BUILT.with_borrow_mut(|b| b.push(built));
+                Ok(())
+            }
+        }
     }
+}
+
+pub(super) fn clear_built() {
+    BUILT.with_borrow_mut(Vec::clear);
+}
+
+pub(super) fn install(servers: &mut [Server]) {
+    for (server, tls) in servers.iter_mut().zip(BUILT.take()) { server.tls = tls; }
 }

@@ -588,17 +588,22 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         let last = closing(index, requests, crate::clock::since(connected), time);
         active.count.set(active.count.get() + 1);
         let (config, addrs, session, active) = (config.clone(), session_for(&addrs, conn.remote_address()), session.clone(), active.clone());
+        let stopped = send.stopped();
         crate::clock::spawn_local(async move {
             request(config, (send, recv), addrs, &session, (connected, number)).await;
+            let _ = stopped.await;
             active.count.set(active.count.get() - 1);
             active.done.notify_one();
         });
         if last { break }
     }
+    let sent = conn.stats().frame_tx.stream;
     let _ = control.write_all(&goaway(next)).await;
     while active.count.get() > 0 { active.done.notified().await; }
     let grace = conn.rtt() * 3 + std::time::Duration::from_millis(100);
-    let _ = tokio::time::timeout(grace, conn.closed()).await;
+    let _ = tokio::time::timeout(grace, async {
+        while conn.stats().frame_tx.stream == sent { tokio::time::sleep(std::time::Duration::from_millis(1)).await; }
+    }).await;
     conn.close(NO_ERROR.into(), b"");
 }
 
