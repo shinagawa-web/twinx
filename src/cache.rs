@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -128,7 +128,7 @@ pub struct Zone {
     pending: Mutex<Option<Vec<std::fs::ReadDir>>>,
     pub use_temp: bool,
     entries: Mutex<HashMap<String, Entry>>,
-    keys: Keys,
+    keys: OnceLock<Keys>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -303,12 +303,28 @@ pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Zone {
     pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64), (manager, loader, use_temp): (Manager, Manager, bool)) -> Result<Zone, String> {
-        Ok(Zone { keys: Keys::shared(&dir, name, size)?, dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, entries: Mutex::default() })
+        let zone = Zone::unshared(dir, levels, inactive, limits, (manager, loader, use_temp));
+        zone.share(name, size)?;
+        Ok(zone)
+    }
+
+    pub fn unshared(dir: std::path::PathBuf, levels: &[usize], inactive: i64, limits: (u64, u64), (manager, loader, use_temp): (Manager, Manager, bool)) -> Zone {
+        Zone { keys: OnceLock::new(), dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, entries: Mutex::default() }
+    }
+
+    pub fn share(&self, name: &str, size: u64) -> Result<(), String> {
+        let keys = Keys::shared(self.dir.as_deref().unwrap_or(std::path::Path::new("")), name, size)?;
+        let _ = self.keys.set(keys);
+        Ok(())
+    }
+
+    fn keys(&self) -> Keys {
+        *self.keys.get().expect("a cache zone is used before it is shared")
     }
 
     pub fn load(&self) -> Option<Duration> {
         let dir = self.dir.as_ref()?;
-        if self.keys.locked(|t| t.head.warm) { return None }
+        if self.keys().locked(|t| t.head.warm) { return None }
         let mut pending = self.pending.lock().unwrap();
         let dirs = pending.get_or_insert_with(|| std::fs::read_dir(dir).into_iter().collect());
         let (start, mut n) = (Instant::now(), 0);
@@ -318,7 +334,7 @@ impl Zone {
             if n >= self.loader.files || start.elapsed() >= self.loader.threshold { return Some(self.loader.sleep) }
         }
         *pending = None;
-        self.keys.locked(|t| t.head.warm = true);
+        self.keys().locked(|t| t.head.warm = true);
         None
     }
 
@@ -326,7 +342,7 @@ impl Zone {
         let Some(md5) = loaded_key(file) else { return };
         let Ok(meta) = std::fs::symlink_metadata(file) else { return };
         let bsize = self.dir.as_deref().and_then(fs).map_or(512, |f| f.0);
-        let added = md5.filter(|_| meta.len() >= 8).is_some_and(|md5| self.keys.locked(|t| {
+        let added = md5.filter(|_| meta.len() >= 8).is_some_and(|md5| self.keys().locked(|t| {
             let now = crate::clock::seconds();
             if let Some(i) = t.find(&md5) { t.slots[i].accessed = now; t.push(i); return true }
             if t.head.count >= t.capacity { t.head.watermark = t.head.count - t.head.count / 8; return false }
@@ -342,7 +358,7 @@ impl Zone {
 
     fn with<R>(&self, key: &str, f: impl FnOnce(&mut Table, usize) -> R) -> R {
         let md5 = digest(key);
-        self.keys.locked(|t| {
+        self.keys().locked(|t| {
             let i = match t.find(&md5) {
                 Some(i) => i,
                 None => {
@@ -383,7 +399,7 @@ impl Zone {
         let mut paced = || { files += 1; files >= self.manager.files || start.elapsed() >= self.manager.threshold };
         let now = crate::clock::seconds();
         let wait = loop {
-            let wait = self.keys.locked(|t| {
+            let wait = self.keys().locked(|t| {
                 let Some(i) = t.head.oldest.checked_sub(1) else { return Some(10) };
                 let left = t.slots[i].accessed.saturating_add(self.inactive).saturating_sub(now);
                 if left > 0 { return Some(left.min(10) as u64) }
@@ -396,12 +412,12 @@ impl Zone {
         if wait == 0 { return self.manager.sleep }
         let bsize = self.dir.as_deref().and_then(fs).map_or(512, |f| f.0);
         loop {
-            let (size, count, watermark) = self.keys.locked(|t| (t.head.size, t.head.count, t.head.watermark));
+            let (size, count, watermark) = self.keys().locked(|t| (t.head.size, t.head.count, t.head.watermark));
             if size < self.limits.0 / bsize && (watermark == 0 || count < watermark) {
                 let free = self.dir.as_deref().and_then(fs).map(|f| f.1);
                 if self.limits.1 == 0 || free.is_none_or(|free| free > self.limits.1) { break }
             }
-            let wait = self.keys.locked(|t| self.forced(t));
+            let wait = self.keys().locked(|t| self.forced(t));
             if wait > 0 { return Duration::from_secs(wait) }
             if paced() { return self.manager.sleep }
         }
@@ -428,7 +444,7 @@ impl Zone {
         self.touched(key);
         let Some(dir) = &self.dir else { return entries.get(key) };
         let md5 = digest(key);
-        if !self.keys.locked(|t| !t.head.warm || t.find(&md5).is_some_and(|i| t.slots[i].exists)) { entries.remove(key); return None }
+        if !self.keys().locked(|t| !t.head.warm || t.find(&md5).is_some_and(|i| t.slots[i].exists)) { entries.remove(key); return None }
         let file = std::fs::File::open(self.file(dir, key)).ok();
         let stamp = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| (m.ino(), m.mtime(), m.mtime_nsec(), m.len()));
         if stamp.is_none() || entries.get(key).and_then(|e| e.stamp) != stamp {
@@ -478,7 +494,7 @@ impl Zone {
     }
 
     pub fn release(&self, key: &str) {
-        self.keys.existing(key, |s| s.refreshing = false);
+        self.keys().existing(key, |s| s.refreshing = false);
     }
 
     pub fn used(&self, key: &str) -> u64 {
@@ -531,7 +547,7 @@ impl Zone {
                 (took, s.since)
             });
             match took {
-                Some(true) => return Some(Some(Held(self.keys, key.to_string()))),
+                Some(true) => return Some(Some(Held(self.keys(), key.to_string()))),
                 Some(false) => return Some(None),
                 None if Instant::now() >= deadline => return None,
                 None => {}
@@ -668,7 +684,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, entries: Mutex::default(), keys: Keys::new(1 << 20).unwrap() }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, entries: Mutex::default(), keys: OnceLock::from(Keys::new(1 << 20).unwrap()) }
         }
     }
 
@@ -1002,7 +1018,7 @@ mod tests {
         assert_eq!(again.load(), Some(Duration::from_secs(5)));
         assert_eq!(again.load(), None);
         assert!(!dir.join("junk").exists() && !z.file(&dir, "d").with_extension("tmp").exists() && crashed.exists());
-        assert_eq!(again.keys.locked(|t| (t.head.count, t.head.warm, t.head.size > 0)), (3, true, true));
+        assert_eq!(again.keys().locked(|t| (t.head.count, t.head.warm, t.head.size > 0)), (3, true, true));
         assert!(again.get("b").is_some() && again.get("c").is_some());
         store(&z, "e");
         assert!(z.get("e").is_some() && again.get("e").is_none());
@@ -1056,7 +1072,7 @@ mod tests {
         assert_eq!(z.load(), None);
         assert!(temp.join("0000000001").exists() && nginx_temp.exists());
         assert!(!dir.join("ab").join("junk").exists());
-        assert_eq!(z.keys.locked(|t| t.head.count), 0);
+        assert_eq!(z.keys().locked(|t| t.head.count), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1072,14 +1088,14 @@ mod tests {
         let loader = Manager { files: 2, sleep: Duration::from_secs(5), threshold: Duration::from_secs(10) };
         let paced = Zone::at(dir.clone(), &[], ("pace2", 1 << 20), 600, (u64::MAX, 0), (Manager::default(), loader, false)).unwrap();
         assert_eq!(paced.load(), Some(Duration::from_secs(5)));
-        assert_eq!(paced.keys.locked(|t| t.head.count), 2);
-        let first = if paced.keys.locked(|t| t.find(&md5(1, 0)).is_some() || t.find(&md5(1, 1)).is_some()) { 1 } else { 2 };
+        assert_eq!(paced.keys().locked(|t| t.head.count), 2);
+        let first = if paced.keys().locked(|t| t.find(&md5(1, 0)).is_some() || t.find(&md5(1, 1)).is_some()) { 1 } else { 2 };
         let (rest, sub) = if first == 1 { (2, "y") } else { (1, "x") };
         std::fs::write(path(sub, &md5(rest, 9)), b"12345678").unwrap();
         let mut runs = 1;
         while paced.load().is_some() { runs += 1; assert!(runs < 10) }
-        assert_eq!(paced.keys.locked(|t| (t.head.count, t.head.warm)), (7, true));
-        assert!(paced.keys.locked(|t| t.find(&md5(rest, 9)).is_some()));
+        assert_eq!(paced.keys().locked(|t| (t.head.count, t.head.warm)), (7, true));
+        assert!(paced.keys().locked(|t| t.find(&md5(rest, 9)).is_some()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1091,8 +1107,8 @@ mod tests {
         let path = |m: &[u8; 16]| dir.join(m.iter().map(|b| format!("{b:02x}")).collect::<String>());
         for i in 0..=64 { std::fs::write(path(&md5(i)), b"12345678").unwrap() }
         assert_eq!(z.load(), None);
-        assert_eq!(z.keys.locked(|t| t.head.count), 65);
-        assert!(z.keys.locked(|t| t.find(&md5(64)).is_some()));
+        assert_eq!(z.keys().locked(|t| t.head.count), 65);
+        assert!(z.keys().locked(|t| t.find(&md5(64)).is_some()));
         assert!((0..=64).all(|i| path(&md5(i)).is_file()));
         let _ = std::fs::remove_dir_all(&dir);
     }

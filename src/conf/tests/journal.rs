@@ -19,12 +19,18 @@ fn replay_stops_at_the_first_failing_load() {
 #[test]
 fn replay_runs_every_load_and_returns_a_refusal_at_its_place() {
     let journal = vec![
-        Event::Load(Phase::Directive, Load::Shm(shm::Load)),
-        Event::Load(Phase::BlockEnd(Block::Stream), Load::Zone(zone::Load)),
+        Event::Load(Phase::Directive, Load::Shm(shm::Load(Box::new(|| Ok(()))))),
+        Event::Load(Phase::BlockEnd(Block::Stream), Load::Zone(zone::Load(Box::new(|| Ok(()))))),
         Event::Load(Phase::BlockEnd(Block::Mail), Load::Module(main::Load)),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
         Event::Load(Phase::Directive, Load::File(quic::Load { path: PathBuf::from("/nonexistent/twinx-journal/x"), at: "a.conf:6".to_string() })),
     ];
     assert_eq!(replay(journal).unwrap_err(), "refused in a.conf:5");
     assert_eq!(replay(Vec::new()), Ok(()));
+}
+
+#[test]
+fn a_failing_zone_wins_over_a_later_reading_error() {
+    let e = build_text("http { limit_req_zone $uri zone=huge:1000000000m; limit_req_zone $uri zone=x; }").unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:1"), "{e}");
 }

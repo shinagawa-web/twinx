@@ -86,8 +86,10 @@ impl Builder<'_> {
             let path = self.path(d.args[0].strip_suffix('/').unwrap_or(&d.args[0]));
             if let Some((_, first)) = cache_paths.iter().find(|p| p.0 == path) { return Err(format!("the same path name \"{}\" used in {first} and in {at} in {at}", path.display(), at = d.at)); }
             cache_paths.push((path.clone(), d.at.clone()));
-            let zone = crate::cache::Zone::at(path, &levels, (&name, size), inactive, limits, manager)?;
-            self.zones.insert(name, Arc::new(zone));
+            let zone = Arc::new(crate::cache::Zone::unshared(path, &levels, inactive, limits, manager));
+            let (shared, named) = (Arc::clone(&zone), name.clone());
+            self.record_zone(Box::new(move || shared.share(&named, size)));
+            self.zones.insert(name, zone);
         }
         let names = block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "server_name");
         names.flat_map(|d| d.args.iter()).filter(|n| n.starts_with('~')).for_each(|n| drop(server_name(n)));
@@ -138,8 +140,11 @@ impl Builder<'_> {
                 None => Balance::Hash(key),
             };
         }
-        self.limit_zones = crate::limit::declare(block, 8 * self.host.page_size())?;
-        self.conn_zones = crate::limit::declare_conn(block, 8 * self.host.page_size())?;
+        let min = 8 * self.host.page_size();
+        let zones = crate::limit::declare(block, min, &mut self.record_shm())?;
+        self.limit_zones = zones;
+        let zones = crate::limit::declare_conn(block, min, &mut self.record_shm())?;
+        self.conn_zones = zones;
         self.level(block, HTTP, &mut level)?;
         let servers = block.iter().filter(|d| d.name == "server");
         let servers: Vec<Server> = servers.map(|d| self.server(d.block.as_deref().unwrap_or_default(), &level, &d.at).map(|s| Server { at: d.at.clone(), ..s })).collect::<Result<_, _>>()?;

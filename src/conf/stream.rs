@@ -225,7 +225,9 @@ impl Builder<'_> {
             if let Err(n) = crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) { stream_unimplemented(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))? }
         }
         let names = self.stream_maps.clone();
-        self.stream_conn_zones = crate::limit::declare_conn_with(block, 8 * self.host.page_size(), "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()))?;
+        let min = 8 * self.host.page_size();
+        let zones = crate::limit::declare_conn_with(block, min, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_shm())?;
+        self.stream_conn_zones = zones;
         let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
