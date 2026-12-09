@@ -128,7 +128,9 @@ mod tests {
         let block = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let mut names = crate::vars::Names::default();
         let declared = declare(&mut names, &block)?;
-        define(&names, declared)
+        define(&names, declared)?;
+        install(names.splits);
+        Ok(())
     }
 
     #[test]

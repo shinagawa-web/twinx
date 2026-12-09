@@ -142,7 +142,10 @@ mod tests {
     use super::*;
 
     fn maps(text: &str) -> Result<(), String> {
-        declare(&mut crate::vars::Names::default(), &crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())
+        let mut names = crate::vars::Names::default();
+        declare(&mut names, &crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())?;
+        install(names.maps);
+        Ok(())
     }
 
     fn get(name: &str, args: &str) -> String {
