@@ -65,11 +65,17 @@ impl Builder<'_> {
         fn walk<'a>(block: &'a [Directive], out: &mut Vec<&'a Directive>) { for d in block { out.push(d); walk(d.block.as_deref().unwrap_or_default(), out) } }
         let mut order = Vec::new();
         walk(block, &mut order);
-        let mut declared: HashMap<&str, &str> = HashMap::new();
+        let (mut declared, mut paths): (HashMap<&str, &str>, Vec<PathBuf>) = (HashMap::new(), Vec::new());
         for u in &order {
             let tag = cache_tag(&u.name);
             let name = match u.name.strip_prefix(tag).filter(|_| !tag.is_empty()) {
-                Some("_cache_path") => u.args.iter().find_map(|a| a.strip_prefix("keys_zone=")).and_then(|z| z.split(':').next()),
+                Some("_cache_path") => {
+                    if let Some(path) = u.args.first().map(|a| self.path(a.strip_suffix('/').unwrap_or(a))) {
+                        if paths.contains(&path) { break }
+                        paths.push(path);
+                    }
+                    u.args.iter().find_map(|a| a.strip_prefix("keys_zone=")).and_then(|z| z.split(':').next())
+                }
                 Some("_cache") => u.args.first().map(String::as_str).filter(|a| *a != "off" && self.template(a).is_ok_and(|t| t.fixed().is_some())),
                 _ => None,
             };
