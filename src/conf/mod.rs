@@ -32,7 +32,7 @@ mod proxy;
 use proxy::proxy_pass_slashes;
 #[macro_use]
 mod ssl;
-use ssl::{cert_cache, certified, conf_command_file, conf_commands, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
+use ssl::{certified, conf_command_file, conf_commands, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
 #[cfg(test)]
 use ssl::ssl_to;
 mod upstream;
@@ -1384,7 +1384,7 @@ impl Builder<'_> {
             "session_reuse" => s.session_reuse = flag(d)?,
             "certificate" => s.certificate = Some(self.template(a)?),
             "certificate_key" => s.certificate_key = Some(self.template(a)?),
-            "certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args)?,
+            "certificate_cache" => s.certificate_cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone()))?,
             "password_file" => s.password_file = Some(self.path(a)),
             "verify" => s.verify = flag(d)?,
             "trusted_certificate" => s.trusted_certificate = Some(self.path(a)),

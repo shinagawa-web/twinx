@@ -772,7 +772,7 @@ impl Builder<'_> {
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
                 "proxy_ssl_password_file" => { p.proxy_tls.files.2 = Some(self.path(&d.args[0])); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
-                "proxy_ssl_certificate_cache" => p.proxy_tls.cache = cert_cache(&d.name, &d.args).map_err(at)?,
+                "proxy_ssl_certificate_cache" => p.proxy_tls.cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone())).map_err(at)?,
                 "proxy_ssl_server_name" => { p.proxy_tls.server_name = flag(d).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "proxy_ssl_protocols" => { p.proxy_tls.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "proxy_ssl_ciphers" => { p.proxy_tls.ciphers = Some(d.args[0].clone()); proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
@@ -813,7 +813,7 @@ impl Builder<'_> {
                 "ssl_dhparam" => p.tls.dhparam = Some(self.path(&d.args[0])),
                 "ssl_ecdh_curve" => p.tls.curves = Some(d.args[0].clone()),
                 "ssl_password_file" => p.tls.password_file = Some(self.path(&d.args[0])),
-                "ssl_certificate_cache" => p.tls.certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
+                "ssl_certificate_cache" => p.tls.certificate_cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone())).map_err(at)?,
                 "ssl_protocols" => p.tls.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
                 "ssl_ciphers" => p.tls.ciphers = Some((d.args[0].clone(), d.at.clone())),
                 "ssl_prefer_server_ciphers" => p.tls.prefer = flag(d).map_err(at)?,

@@ -316,6 +316,10 @@ impl Builder<'_> {
         Ok(sessions)
     }
 
+    pub(super) fn runtime_cert_cache(&self, directive: &str, plain: &<kind::Plain as kind::Kind>::CertCache) -> Result<<kind::Runtime as kind::Kind>::CertCache, String> {
+        plain.as_deref().map(|a| cert_cache(directive, a)).transpose().map(Option::flatten)
+    }
+
     pub(super) fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
         let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
@@ -358,7 +362,7 @@ impl Builder<'_> {
             "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
             "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
             "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
-            "ssl_certificate_cache" => level.ssl_certificate_cache = cert_cache(&d.name, &d.args).map_err(at)?,
+            "ssl_certificate_cache" => level.ssl_certificate_cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone())).map_err(at)?,
             n if ssl_to(n).is_some() => {
                 let (module, rest) = ssl_to(n).unwrap_or_default();
                 if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }
