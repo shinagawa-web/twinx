@@ -100,16 +100,16 @@ impl Builder<'_> {
         }
         let names = block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "server_name");
         names.flat_map(|d| d.args.iter()).filter(|n| n.starts_with('~')).for_each(|n| drop(server_name(n)));
-        fn declare(block: &[Directive]) {
+        fn declare(block: &[Directive], set: &mut Vec<String>) {
             const REGEXES: &[&str] = &["location", "if", "rewrite", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path", "proxy_cookie_flags"];
             for d in block {
                 if let Some(name) = d.args.first().and_then(|a| a.strip_prefix('$')).filter(|_| d.name == "set" || d.name == "auth_request_set") {
-                    if d.name == "set" { crate::vars::add_set(name); }
+                    if d.name == "set" { crate::vars::add_set(set, name); }
                     crate::vars::add_user(name);
                 }
                 if REGEXES.contains(&d.name.as_str()) { d.args.iter().flat_map(|a| capture_names(a)).for_each(crate::vars::add_user); }
                 if d.name == "map" { d.block.iter().flatten().filter(|e| e.name.starts_with('~')).flat_map(|e| capture_names(&e.name)).for_each(crate::vars::add_user); }
-                declare(d.block.as_deref().unwrap_or_default());
+                declare(d.block.as_deref().unwrap_or_default(), set);
             }
         }
         crate::geoip::configure(&mut self.geoip, block)?;
@@ -117,7 +117,7 @@ impl Builder<'_> {
             let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
             crate::geo::declare(&mut self.geos, name, geo);
         }
-        declare(block);
+        declare(block, &mut self.set);
         let splits = crate::split::declare(block)?;
         crate::map::declare(block)?;
         crate::split::define(splits)?;
