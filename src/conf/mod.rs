@@ -898,16 +898,16 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     ssl::clear_built();
     let read = fill(main, prefix, &mut b, &mut config);
+    crate::geo::install(std::mem::take(&mut b.names.geos));
+    crate::map::install(std::mem::take(&mut b.names.maps));
+    crate::split::install(std::mem::take(&mut b.names.splits));
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
     let filled = b.replay(read);
     ssl::install(&mut config.servers);
     ssl::install_mail(&mut config.mail);
     ssl::install_stream(&mut config.stream);
-    crate::geo::install(std::mem::take(&mut b.names.geos));
     crate::vars::install_set(std::mem::take(&mut b.set));
     crate::geoip::install(std::mem::take(&mut b.geoip));
-    crate::map::install(std::mem::take(&mut b.names.maps));
-    crate::split::install(std::mem::take(&mut b.names.splits));
     match filled {
         Ok(()) => Ok(config),
         Err(e) => {
