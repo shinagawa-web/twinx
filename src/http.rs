@@ -283,14 +283,23 @@ impl Drop for Seat {
     }
 }
 
+pub(crate) fn mark(event: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/tmp/h3marks") {
+        let _ = std::io::Write::write_all(&mut f, format!("MARK {}.{:03} pid={} {event}\n", now / 1000, now % 1000, std::process::id()).as_bytes());
+    }
+}
+
 pub async fn shut_down(accepting: Vec<JoinHandle<()>>, timeout: Option<Duration>) {
     let start = Instant::now();
+    mark(&format!("exit-start busy={}", BUSY.load(Ordering::SeqCst)));
     SHUTTING.store(true, Ordering::SeqCst);
     SHUTDOWN.notify_waiters();
     crate::upstream::close_idle();
     accepting.iter().for_each(JoinHandle::abort);
     for task in accepting { let _ = task.await; }
     while BUSY.load(Ordering::SeqCst) > 0 && timeout.is_none_or(|t| start.elapsed() < t) { tokio::time::sleep(Duration::from_millis(10)).await; }
+    mark("worker-exit");
     if BUSY.load(Ordering::SeqCst) == 0 { return }
     HALTED.store(true, Ordering::SeqCst);
     HALT.notify_waiters();

@@ -711,6 +711,9 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
         command += ["-v", f"{workdir}:/testdir", "-e", "TMPDIR=/testdir", "-e", "TEST_NGINX_LEAVE=1"]
         run = ["sh", "-c", '"$@"; s=$?; if [ $s -eq 0 ]; then rm -rf /testdir/*; else ' + " ".join(OPEN_TESTDIR) + '; fi; '
                'exit $s', "sh"] + run
+    if name in ("h3_bpf.t", "h3_bpf_upgrade.t") and keep is not None:
+        run = ["sh", "-c", 'touch /tmp/h3marks; chmod 666 /tmp/h3marks; for i in 1 2 3 4; do echo "MARK run $i"; timeout 60 perl tap.pl "$0" 2>/dev/null; '
+               'cat /tmp/h3marks; : > /tmp/h3marks; rm -rf /testdir/*; done >&2; "$@"; s=$?; echo "MARK run judged" >&2; cat /tmp/h3marks >&2; exit $s', name] + run
     command += [tag] + run
     started = time.monotonic()
     try:
@@ -723,6 +726,8 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
         stderr = stderr if isinstance(stderr, str) else stderr.decode(errors="replace")
     seconds = time.monotonic() - started
     timed_out = status is None or (status == TIMEOUT_STATUS and seconds >= TIMEOUT)
+    if name in ("h3_bpf.t", "h3_bpf_upgrade.t"):
+        print(f"MARKS {name}\n{stderr}", file=sys.stderr, flush=True)
     tests, planned, skip_all = parse_tap(stdout)
     result = {
         "file": name,
@@ -731,7 +736,7 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
         "tests": tests,
         "exit": None if timed_out else status,
         "seconds": round(seconds, 1),
-        "stderr": stderr[-4000:],
+        "stderr": stderr[-400000:] if name.startswith("h3_bpf") else stderr[-4000:],
     }
     if timed_out:
         result["timed_out"] = True

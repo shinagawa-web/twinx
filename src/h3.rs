@@ -510,7 +510,8 @@ async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr
             () = crate::http::SHUTDOWN.notified(), if !crate::http::shutting() => continue,
             () = endpoint.wait_idle(), if crate::http::shutting() => None,
         };
-        let Some(incoming) = incoming else { break };
+        let Some(incoming) = incoming else { crate::http::mark(&format!("endpoint-idle {addr}")); break };
+        if crate::http::shutting() { crate::http::mark(&format!("initial-while-exiting {addr}")); }
         let Some(incoming) = admitted(incoming, retry, crate::http::shutting()) else { continue };
         crate::shm::count(crate::shm::Stat::Accepted);
         crate::shm::count(crate::shm::Stat::Handled);
@@ -589,22 +590,28 @@ async fn connection(config: Arc<Config>, incoming: quinn::Incoming, listen: Sock
         active.count.set(active.count.get() + 1);
         let (config, addrs, session, active) = (config.clone(), session_for(&addrs, conn.remote_address()), session.clone(), active.clone());
         let stopped = send.stopped();
+        let measured = conn.clone();
         crate::clock::spawn_local(async move {
             request(config, (send, recv), addrs, &session, (connected, number)).await;
+            crate::http::mark(&format!("request-sent conn={} n={number} rtt={:?}", measured.stable_id(), measured.rtt()));
             let _ = stopped.await;
+            crate::http::mark(&format!("request-done conn={} n={number} rtt={:?}", measured.stable_id(), measured.rtt()));
             active.count.set(active.count.get() - 1);
             active.done.notify_one();
         });
         if last { break }
     }
+    crate::http::mark(&format!("goaway conn={} active={} rtt={:?}", conn.stable_id(), active.count.get(), conn.rtt()));
     let sent = conn.stats().frame_tx.stream;
     let _ = control.write_all(&goaway(next)).await;
     while active.count.get() > 0 { active.done.notified().await; }
+    crate::http::mark(&format!("no-active conn={} rtt={:?}", conn.stable_id(), conn.rtt()));
     let grace = conn.rtt() * 3 + std::time::Duration::from_millis(100);
     let _ = tokio::time::timeout(grace, async {
         while conn.stats().frame_tx.stream == sent { tokio::time::sleep(std::time::Duration::from_millis(1)).await; }
     }).await;
     conn.close(NO_ERROR.into(), b"");
+    crate::http::mark(&format!("close conn={} rtt={:?} sent={} acks={}", conn.stable_id(), conn.rtt(), conn.stats().frame_tx.stream - sent, conn.stats().frame_rx.acks));
 }
 
 async fn hq(config: Arc<Config>, conn: Connection, addrs: crate::h2::Addrs) {
