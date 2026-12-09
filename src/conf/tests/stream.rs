@@ -507,7 +507,7 @@ fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() 
     let block = parse("limit_conn_zone $remote_addr zone=c:1m;", Path::new("t.conf")).unwrap();
     let zones = crate::limit::declare_conn_with(&block, 0, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::Load| {}).unwrap();
     let args = vec!["c".to_string(), "2".to_string()];
-    let top = StreamLevel { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![args.clone()], ..StreamLevel::default() };
+    let top = StreamLevel { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::ConnPlain { zone: "c".into(), max: 2 }], ..StreamLevel::default() };
     let level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..top.clone() };
     let mut after = crate::stream_proxy::Server::default();
     level.apply(&mut after, &zones);
@@ -559,4 +559,18 @@ fn stream_servers_are_built_from_the_read_plain_servers_and_levels() {
     assert_eq!((a.pass_name.as_deref(), a.group.as_ref().map(|g| g.name.as_str()), b.pass_name.as_deref()), (Some("u"), Some("u"), None));
     assert!(b.ret.is_some() && a.ret.is_none());
     assert!(Arc::ptr_eq(&a.maps, &b.maps) && a.maps.0.iter().map(|m| m.0.as_str()).eq(["m"]));
+}
+
+#[test]
+fn stream_conn_zones_and_limit_conn_are_read_plain_and_built_once() {
+    let text = "events { } stream { limit_conn_zone $remote_addr zone=c:1m; limit_conn_zone $remote_addr zone=d:1m; limit_conn c 1; server { listen 127.0.0.1:9000; return a; } server { listen 127.0.0.1:9001; limit_conn d 2; limit_conn c 3; return a; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.stream_conn_zones.iter().map(|z| z.name()).collect::<Vec<_>>(), ["c", "d"]);
+    let plain = |zone: &str, max: u32| crate::limit::ConnPlain { zone: zone.into(), max };
+    assert_eq!(read.stream.iter().map(|r| r.level.conn_limits.clone()).collect::<Vec<_>>(), [vec![plain("c", 1)], vec![plain("d", 2), plain("c", 3)]]);
+    let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    let (a, b) = (&c.stream[0].conn_limits, &c.stream[1].conn_limits);
+    assert_eq!((a.len(), b.len()), (1, 2));
+    assert!(Arc::ptr_eq(a[0].zone(), b[1].zone()) && !Arc::ptr_eq(b[0].zone(), b[1].zone()));
 }

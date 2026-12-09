@@ -901,7 +901,7 @@ struct Builder<'a> {
     stream_maps: Vec<String>,
     stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
     thread_pools: Vec<String>,
-    stream_conn_zones: Vec<String>,
+    stream_conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>,
     streams: Vec<stream::StreamRead>,
     resolvers: HashMap<usize, Arc<Resolver>>,
     quic_keys: quic::PlainKeys,
@@ -1037,6 +1037,7 @@ struct Read {
     cert_caches: plain::CertCaches,
     zones: cache::CacheZones,
     stream: Vec<stream::StreamRead>,
+    stream_conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>,
 }
 
 fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Vec<crate::config::Note>>) -> Result<Read, Refused> {
@@ -1065,11 +1066,11 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), groups: std::mem::take(&mut b.upstreams), implicit: b.implicit.clone(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), groups: std::mem::take(&mut b.upstreams), implicit: b.implicit.clone(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, groups, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream } = read;
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, groups, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream, stream_conn_zones } = read;
     let passes = build_passes(passes, &groups, &implicit);
     {
         let mut kept = unprovided.lock().unwrap();
@@ -1081,7 +1082,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
-    config.stream = stream::build_servers(stream);
+    config.stream = stream::build_servers(stream, stream_conn_zones);
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
     let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones);
     built.install(&mut config);

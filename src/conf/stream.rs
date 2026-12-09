@@ -217,7 +217,7 @@ pub(super) struct StreamLevel {
     pub sets: Vec<(String, Vec<crate::stream_proxy::Piece>)>,
     pub real_ip_from: Vec<crate::geo::Net>,
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
-    pub conn_limits: Vec<Vec<String>>,
+    pub conn_limits: Vec<crate::limit::ConnPlain>,
     #[allow(dead_code)]
     pub error_log: Vec<Vec<String>>,
     #[allow(dead_code)]
@@ -307,7 +307,7 @@ impl Default for StreamLevel {
 impl StreamLevel {
     pub(super) fn apply(self, s: &mut crate::stream_proxy::Server, zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>]) {
         (s.sets, s.real_ip_from, s.access) = (self.sets, self.real_ip_from, self.access);
-        s.conn_limits = stream_conn_limits(&self.conn_limits, zones).unwrap_or_default();
+        s.conn_limits = crate::limit::built_conn(&self.conn_limits, zones);
         (s.requests, s.responses, s.pass, s.pass_name, s.pass_var, s.pass_to, s.ret, s.bind) = (self.requests, self.responses, self.pass, self.pass_name, self.pass_var, self.pass_to, self.ret, self.bind);
         (s.connect_timeout, s.timeout, s.preread_timeout, s.proxy_protocol_timeout, s.ssl_handshake_timeout, s.resolver_timeout) = (self.connect_timeout, self.timeout, self.preread_timeout, self.proxy_protocol_timeout, self.ssl_handshake_timeout, self.resolver_timeout);
         (s.proxy_protocol, s.download_rate, s.upload_rate, s.conn_dry_run, s.conn_log_level) = (self.proxy_protocol, self.download_rate, self.upload_rate, self.conn_dry_run, self.conn_log_level);
@@ -326,15 +326,9 @@ impl StreamLevel {
     }
 }
 
-pub(super) fn stream_conn_limits(args: &[Vec<String>], zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>]) -> Result<Vec<crate::limit::ConnLimit<Vec<crate::stream_proxy::Piece>>>, String> {
-    let mut limits = Vec::new();
-    for a in args { limits.push(crate::limit::conn_limit(a, &limits, zones)?) }
-    Ok(limits)
-}
-
-pub(super) fn stream_conn_plain(args: &[Vec<String>], zones: &[String]) -> Result<Vec<crate::limit::ConnPlain>, String> {
+pub(super) fn stream_conn_plain<Z: AsRef<str>>(args: &[Vec<String>], zones: &[Z]) -> Result<Vec<crate::limit::ConnPlain>, String> {
     args.iter().try_fold(Vec::new(), |mut limits, a| {
-        let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.as_str() == n))?;
+        let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.as_ref() == n))?;
         limits.push(limit);
         Ok(limits)
     })
@@ -418,7 +412,6 @@ pub(super) fn stream_level_plain(p: &mut StreamLevel, d: &Directive, maps: &[Str
 pub(super) struct StreamRuntime {
     pub level: crate::stream_proxy::Server,
     pub tls: Option<Arc<crate::tls::ServerTls>>,
-    pub conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
 }
 
 pub(super) struct StreamRead {
@@ -427,20 +420,21 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>) -> Vec<Arc<crate::stream_proxy::Server>> {
+    let conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>> = conn_zones.into_iter().map(Arc::new).collect();
     let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
     let proxied: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
     read.into_iter().map(|StreamRead { mut server, level, runtime }| {
         server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
         server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
-        Arc::new(server.build(level, runtime))
+        Arc::new(server.build(level, runtime, &conn_zones))
     }).collect()
 }
 
 impl StreamServer {
-    pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime) -> crate::stream_proxy::Server {
+    pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>]) -> crate::stream_proxy::Server {
         let mut server = runtime.level;
-        plain.apply(&mut server, &runtime.conn_zones);
+        plain.apply(&mut server, conn_zones);
         (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (self.listen, self.sockets, self.udp_listen, self.udp_sockets);
         (server.binds, server.proxy_protocol_listen, server.ssl_listen, server.defaults) = (self.binds, self.proxy_protocol_listen, self.ssl_listen, self.defaults);
         server.tls = runtime.tls;
@@ -633,8 +627,8 @@ impl Builder<'_> {
         }
         let names = self.stream_maps.clone();
         let min = 8 * self.host.page_size();
-        let conn_zones = crate::limit::declare_conn_with(block, min, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_shm())?;
-        self.stream_conn_zones = conn_zones.iter().map(|z| z.name().to_string()).collect();
+        let conn_zones = crate::limit::declare_conn_plain_with(block, min, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_shm())?;
+        self.stream_conn_zones = conn_zones;
         let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
@@ -721,7 +715,7 @@ impl Builder<'_> {
             if let Some(file) = level.tls.dhparam.as_ref().filter(|_| (!level.tls.certificates.is_empty() || level.tls.reject_handshake) && !self.analysis) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
-            servers.push(StreamRead { server: plain, level, runtime: StreamRuntime { level: server, tls: None, conn_zones: conn_zones.clone() } });
+            servers.push(StreamRead { server: plain, level, runtime: StreamRuntime { level: server, tls: None } });
             ats.push(&d.at);
         }
         let ssl: Vec<SocketAddr> = servers.iter().flat_map(|s| s.server.ssl_listen.clone()).collect();
@@ -741,7 +735,7 @@ impl Builder<'_> {
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
         let mut logs: Option<(Vec<Arc<crate::stream_proxy::AccessLog>>, Vec<Vec<String>>)> = None;
         let mut errors: Option<(Vec<(Arc<crate::log::Log>, usize)>, Vec<Vec<String>>)> = None;
-        let mut conns: Option<Vec<Vec<String>>> = None;
+        let mut conns: Option<(Vec<Vec<String>>, Vec<crate::limit::ConnPlain>)> = None;
         let (mut certificates, mut keys): (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>) = (None, None);
         let mut proxy_ssl = None;
         let mut commands: Option<Vec<(String, String)>> = None;
@@ -881,8 +875,9 @@ impl Builder<'_> {
                 "map" | "geo" | "limit_conn_zone" => {}
                 "limit_conn" => {
                     let l = conns.get_or_insert_default();
-                    l.push(d.args.clone());
-                    stream_conn_plain(l, &self.stream_conn_zones).map_err(at)?;
+                    l.0.push(d.args.clone());
+                    let names: Vec<&str> = self.stream_conn_zones.iter().map(|z| z.name()).collect();
+                    l.1 = stream_conn_plain(&l.0, &names).map_err(at)?;
                 }
                 "open_log_file_cache" => {
                     p.open_log_file_cache = Some(d.args.clone());
@@ -910,7 +905,7 @@ impl Builder<'_> {
             }
         }
         if let Some(access) = access { p.access = access }
-        if let Some(conns) = conns { p.conn_limits = conns }
+        if let Some((_, conns)) = conns { p.conn_limits = conns }
         if let Some(logs) = logs { (s.logs, p.access_log) = logs }
         if let Some(errors) = errors { (s.error_log, p.error_log) = errors }
         if let Some(certificates) = certificates { p.tls.certificates = certificates }

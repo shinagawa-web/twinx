@@ -134,8 +134,13 @@ pub fn declare_conn_plain(block: &[Directive], names: &crate::vars::Names, min_s
     conn_zones(block, min_size, "limit_conn", |k| Template::parse_in(names, k), record)
 }
 
+#[cfg(test)]
 pub fn declare_conn_with<K>(block: &[Directive], min_size: u64, tag: &str, key: impl Fn(&str) -> Result<K, String>, record: &mut dyn FnMut(Load)) -> Result<Vec<Arc<ConnZone<K>>>, String> {
     Ok(conn_zones(block, min_size, tag, key, record)?.into_iter().map(Arc::new).collect())
+}
+
+pub fn declare_conn_plain_with<K>(block: &[Directive], min_size: u64, tag: &str, key: impl Fn(&str) -> Result<K, String>, record: &mut dyn FnMut(Load)) -> Result<Vec<ConnZone<K>>, String> {
+    conn_zones(block, min_size, tag, key, record)
 }
 
 fn conn_zones<K>(block: &[Directive], min_size: u64, tag: &str, key: impl Fn(&str) -> Result<K, String>, record: &mut dyn FnMut(Load)) -> Result<Vec<ConnZone<K>>, String> {
@@ -156,6 +161,7 @@ fn sized(a: &str, zone: &str, min_size: u64) -> Result<(String, u64), String> {
     Some((name.to_string(), size)).filter(|_| size >= min_size).ok_or_else(|| format!("zone \"{a}\" is too small"))
 }
 
+#[cfg(test)]
 pub fn conn_limit<K>(args: &[String], limits: &[ConnLimit<K>], zones: &[Arc<ConnZone<K>>]) -> Result<ConnLimit<K>, String> {
     let plain: Vec<ConnPlain> = limits.iter().map(|l| ConnPlain { zone: l.zone.name.clone(), max: l.max }).collect();
     let checked = conn_plain(args, &plain, |n| zones.iter().any(|z| z.name == n))?;
