@@ -522,3 +522,17 @@ fn stream_open_log_file_cache_is_built_from_its_plain_value() {
     assert_eq!(format!("{:?}", c.stream[0].log_cache), format!("{:?}", log_cache(&args).unwrap()));
     assert!(build_text("stream { open_log_file_cache max=0; }").unwrap_err().contains("\"open_log_file_cache\" must have \"max\" parameter in t.conf:1"));
 }
+
+#[test]
+fn stream_limit_conn_is_checked_against_zone_names() {
+    use crate::conf::stream::stream_conn_plain;
+    let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let zones = strings(&["c", "d"]);
+    assert_eq!(stream_conn_plain(&[strings(&["c", "2"]), strings(&["d", "3"])], &zones).unwrap(), [crate::limit::ConnPlain { zone: "c".into(), max: 2 }, crate::limit::ConnPlain { zone: "d".into(), max: 3 }]);
+    assert_eq!(stream_conn_plain(&[strings(&["c", "1"]), strings(&["c", "2"])], &zones).unwrap_err(), "\"limit_conn\" directive is duplicate");
+    assert_eq!(stream_conn_plain(&[strings(&["e", "1"])], &zones).unwrap_err(), "zero size shared memory zone \"e\"");
+    assert_eq!(stream_conn_plain(&[strings(&["c", "0"])], &zones).unwrap_err(), "invalid number of connections \"0\"");
+    assert!(build_text("stream { limit_conn_zone $remote_addr zone=c:1m; server { listen 9000; limit_conn x 1; return a; } }").unwrap_err().contains("zero size shared memory zone \"x\""));
+    let c = build_text("stream { limit_conn_zone $remote_addr zone=c:1m; limit_conn c 1; server { listen 9000; return a; } server { listen 9001; limit_conn c 2; return a; } }").unwrap();
+    assert!(Arc::ptr_eq(c.stream[0].conn_limits[0].zone(), c.stream[1].conn_limits[0].zone()));
+}
