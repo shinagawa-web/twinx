@@ -447,3 +447,25 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     let clash = parse("upstream v {\nserver 127.0.0.1:1;\nzone z 2m;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(stream_upstream_block(&crate::host::Os, &clash[0], &[], &mut zones, &mut |_| Ok(())).unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:3");
 }
+
+#[test]
+fn stream_plain_level_values_are_inherited_by_servers_and_applied_as_before() {
+    use crate::conf::stream::{stream_level_plain, StreamLevel};
+    let block = parse("proxy_timeout 5s;\nproxy_connect_timeout 2s;\ntcp_nodelay off;\nserver {\nlisten 9000;\nproxy_timeout 7s;\nreturn a;\n}\nserver {\nlisten 9001;\nreturn b;\n}", Path::new("t.conf")).unwrap();
+    let mut obsolete = Vec::new();
+    let mut top = StreamLevel::default();
+    for d in block.iter().filter(|d| d.name != "server") { assert!(stream_level_plain(&mut top, d, &[], &mut obsolete).unwrap()) }
+    let levels: Vec<StreamLevel> = block.iter().filter(|d| d.name == "server").map(|d| {
+        let mut level = top.clone();
+        for e in d.block.as_deref().unwrap_or_default().iter().filter(|e| e.name != "listen") { assert!(stream_level_plain(&mut level, e, &[], &mut obsolete).unwrap()) }
+        level
+    }).collect();
+    assert_eq!(levels.iter().map(|l| (l.timeout, l.connect_timeout, l.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);
+    let mut after = crate::stream_proxy::Server::default();
+    levels[0].clone().apply(&mut after);
+    let before = crate::stream_proxy::Server { timeout: Duration::from_secs(7), connect_timeout: Duration::from_secs(2), nodelay: false, ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+    assert_eq!(format!("{:?}", { let mut s = crate::stream_proxy::Server::default(); StreamLevel::default().apply(&mut s); s }), format!("{:?}", crate::stream_proxy::Server::default()));
+    let c = build_text("stream { proxy_timeout 5s; proxy_connect_timeout 2s; tcp_nodelay off; server { listen 9000; proxy_timeout 7s; return a; } server { listen 9001; return b; } }").unwrap();
+    assert_eq!(c.stream.iter().map(|s| (s.timeout, s.connect_timeout, s.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);
+}
