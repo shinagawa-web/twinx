@@ -396,10 +396,11 @@ impl Load {
                 _ => Ok(()),
             },
             Load::Server(l) => {
-                let files: Vec<(&Path, &Path)> = l.files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
-                let trust: Vec<&Path> = l.trust.iter().map(PathBuf::as_path).collect();
-                let named = l.named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path()));
-                let built = (!files.is_empty()).then(|| crate::tls::server((&files, l.passwords.as_deref()), named, &trust, l.options)).transpose()?;
+                let ServerLoad { files, passwords, named, trust, options } = *l;
+                let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
+                let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
+                let named = named.as_ref().map(|(cache, prefix)| (cache.clone(), prefix.as_path()));
+                let built = (!files.is_empty()).then(|| crate::tls::server((&files, passwords.as_deref()), named, &trust, options)).transpose()?;
                 BUILT.with_borrow_mut(|b| b.push(built));
                 Ok(())
             }
