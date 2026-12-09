@@ -172,3 +172,14 @@ fn keepalive_time_millis() {
 fn resolver_timeout_millis() {
     assert_eq!(build_text("http { server { resolver_timeout 200ms; } }").unwrap().servers[0].level.resolver_timeout, Duration::from_millis(200));
 }
+
+#[test]
+fn geo_declared_again_on_reload() {
+    let conf = |v: &str| format!("http {{ geo $geo_reload {{ default {v}; 10.0.0.0/8 net; }} server {{ location / {{ return 200 $geo_reload; }} }} }}");
+    build_text(&conf("first")).unwrap();
+    assert_eq!(crate::geo::find("geo_reload").unwrap().lookup(crate::geo::addr("192.0.2.1")), "first");
+    build_text(&conf("second")).unwrap();
+    let geo = crate::geo::find("geo_reload").unwrap();
+    assert_eq!(geo.lookup(crate::geo::addr("192.0.2.1")), "second");
+    assert_eq!(geo.lookup(crate::geo::addr("10.1.2.3")), "net");
+}
