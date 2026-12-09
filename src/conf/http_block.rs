@@ -73,7 +73,7 @@ impl Builder<'_> {
             self.zones.insert(name, zone);
         }
         let names = block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|d| d.name == "server_name");
-        for found in names.flat_map(|d| d.args.iter()).filter(|n| n.starts_with('~')).filter_map(|n| server_name(n).ok()) { regex_captures(&mut self.names, &found) }
+        for found in names.flat_map(|d| d.args.iter()).filter(|n| n.starts_with('~')).filter_map(|n| server_name(n).ok()) { super::location::regex_captures(&mut self.names, &found) }
         fn declare(block: &[Directive], set: &mut Vec<String>, captures: &[String]) {
             const REGEXES: &[&str] = &["location", "if", "rewrite", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path", "proxy_cookie_flags"];
             for d in block {
