@@ -1470,7 +1470,6 @@ impl Builder<'_> {
         plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
     }
 
-    #[allow(dead_code)]
     fn runtime_log_cache(&self, plain: &<kind::Plain as kind::Kind>::LogCache) -> Result<<kind::Runtime as kind::Kind>::LogCache, String> {
         plain.as_deref().map(log_cache).transpose().map(Option::flatten)
     }
