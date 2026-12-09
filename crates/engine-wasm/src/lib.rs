@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use twinx_engine::check;
 use twinx_engine::config::{self, Directive, Files};
 use twinx_engine::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
 use twinx_engine::nginx_variables::NGINX_VARIABLES;
@@ -20,6 +21,12 @@ extern "C" {
 pub fn parse(files: JsValue, main: &str) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
     json_parse(&parse_json(&text, main))
+}
+
+#[wasm_bindgen]
+pub fn check(files: JsValue, main: &str) -> JsValue {
+    let text = json_stringify(&files).as_string().unwrap_or_default();
+    json_parse(&check_json(&text, main))
 }
 
 #[wasm_bindgen]
@@ -238,7 +245,7 @@ fn list_json(list: &[Directive], out: &mut String) {
     out.push(']');
 }
 
-fn error_json(message: &str) -> String {
+fn error_body(message: &str) -> String {
     let (msg, file, line) = match message.rsplit_once(" in ") {
         Some((msg, at)) => match split_at(at) {
             (file, Some(line)) => (msg, file, Some(line)),
@@ -246,19 +253,38 @@ fn error_json(message: &str) -> String {
         },
         None => (message, None, None),
     };
-    format!("{{\"error\":{{\"message\":{},{}}}}}", quote(msg), at_json(file, line))
+    format!("{{\"message\":{},{}}}", quote(msg), at_json(file, line))
+}
+
+fn error_json(message: &str) -> String {
+    format!("{{\"error\":{}}}", error_body(message))
+}
+
+fn parse_files(files_json: &str, main: &str) -> Result<Vec<Directive>, String> {
+    let map = read_files(files_json).ok_or("files must be an object that maps paths to text")?;
+    let files = MapFiles(map);
+    let (text, _) = files.read(Path::new(main))?;
+    config::parse(&text, Path::new(main), &files)
+}
+
+pub fn check_json(files_json: &str, main: &str) -> String {
+    let checked = match parse_files(files_json, main) {
+        Ok(list) => check::check(&list),
+        Err(e) => check::Checked { error: Some(e), notes: Vec::new() },
+    };
+    let notes: Vec<String> = checked
+        .notes
+        .iter()
+        .map(|(at, note)| {
+            let (file, line) = split_at(at);
+            format!("{{\"message\":{},{}}}", quote(note), at_json(file, line))
+        })
+        .collect();
+    format!("{{\"error\":{},\"notes\":[{}]}}", checked.error.as_deref().map_or("null".into(), error_body), notes.join(","))
 }
 
 pub fn parse_json(files_json: &str, main: &str) -> String {
-    let Some(map) = read_files(files_json) else {
-        return error_json("files must be an object that maps paths to text");
-    };
-    let files = MapFiles(map);
-    let text = match files.read(Path::new(main)) {
-        Ok((text, _)) => text,
-        Err(e) => return error_json(&e),
-    };
-    match config::parse(&text, Path::new(main), &files) {
+    match parse_files(files_json, main) {
         Ok(list) => {
             let mut out = String::from("{\"directives\":");
             list_json(&list, &mut out);
@@ -432,6 +458,63 @@ mod tests {
         assert_eq!(
             parse_json("{}", "nginx.conf"),
             r#"{"error":{"message":"open() \"nginx.conf\" failed (2: No such file or directory)","file":null,"line":null}}"#
+        );
+    }
+
+    fn checked(text: &str) -> String {
+        check_json(&format!("{{\"t.conf\":{}}}", quote(text)), "t.conf")
+    }
+
+    #[test]
+    fn check_gives_the_first_refusal_twinx_check_gives() {
+        assert_eq!(
+            checked("events { }\nhttp {\nproxy_timeout 1s;\n}"),
+            r#"{"error":{"message":"\"proxy_timeout\" directive is not allowed here","file":"t.conf","line":3},"notes":[]}"#
+        );
+        assert_eq!(
+            checked("events { }\nstream {\nserver {\nlisten 1;\nuserid_p3p x;\n}\n}"),
+            r#"{"error":{"message":"\"userid_p3p\" directive is not allowed here","file":"t.conf","line":5},"notes":[]}"#
+        );
+        assert_eq!(
+            checked("events { }\nmail {\nserver {\nlisten 1;\nprotocol;\n}\n}"),
+            r#"{"error":{"message":"invalid number of arguments in \"protocol\" directive","file":"t.conf","line":5},"notes":[]}"#
+        );
+        assert_eq!(
+            checked("events { }\nstream {\nserver {\nlisten 1;\nproxy_timeout;\n}\n}"),
+            r#"{"error":{"message":"invalid number of arguments in \"proxy_timeout\" directive","file":"t.conf","line":5},"notes":[]}"#
+        );
+        assert_eq!(
+            checked("events { }\nhttp {\nserver {\nlocation / {\nmap $a $b { }\n}\n}\n}"),
+            r#"{"error":{"message":"\"map\" directive is not allowed here","file":"t.conf","line":5},"notes":[]}"#
+        );
+    }
+
+    #[test]
+    fn check_notes_what_twinx_does_not_implement_in_order() {
+        let text = "http {\nmore_set_headers \"X: y\";\nserver {\nlisten 127.0.0.1:8080;\nmodsecurity on;\nlocation / {\ncontent_by_lua_block { ngx.say(\"}\") }\naccess_by_lua_file x.lua;\n}\nlocation /p { proxy_pass http://late.invalid; }\n}\n}\n";
+        assert_eq!(
+            checked(text),
+            concat!(
+                r#"{"error":null,"notes":["#,
+                r#"{"message":"unknown directive \"more_set_headers\", perhaps from a third-party module","file":"t.conf","line":2},"#,
+                r#"{"message":"unknown directive \"modsecurity\", perhaps from a third-party module","file":"t.conf","line":5},"#,
+                r#"{"message":"\"content_by_lua_block\" is Lua (lua-nginx-module), which twinx does not run","file":"t.conf","line":7},"#,
+                r#"{"message":"\"access_by_lua_file\" is Lua (lua-nginx-module), which twinx does not run","file":"t.conf","line":8}"#,
+                r#"]}"#
+            )
+        );
+        let text = "events { }\nstream {\nssl_ech_file x;\nserver {\nlisten 127.0.0.1:9000;\nproxy_pass 127.0.0.1:9001;\n}\n}\nmail {\nauth_http 127.0.0.1:9002;\nserver {\nlisten 127.0.0.1:2525;\nprotocol smtp;\n}\n}\nhttp { server { listen 127.0.0.1:8080; } }\n";
+        assert_eq!(
+            checked(text),
+            r#"{"error":null,"notes":[{"message":"\"ssl_ech_file\" directive is not supported by twinx: it needs ECH keys","file":"t.conf","line":3}]}"#
+        );
+    }
+
+    #[test]
+    fn check_passes_parse_errors_through() {
+        assert_eq!(
+            check_json(r#"{"nginx.conf":"events {}\ninclude missing.conf;\n"}"#, "nginx.conf"),
+            r#"{"error":{"message":"open() \"missing.conf\" failed (2: No such file or directory)","file":"nginx.conf","line":2},"notes":[]}"#
         );
     }
 

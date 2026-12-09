@@ -49,6 +49,27 @@ assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error,
   line: 1,
 });
 
+assert.deepEqual(engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"), {
+  error: { message: "\"proxy_timeout\" directive is not allowed here", file: "t.conf", line: 3 },
+  notes: [],
+});
+assert.deepEqual(
+  engine.check(
+    {
+      "nginx.conf": "http {\n    include conf.d/*.conf;\n}\n",
+      "conf.d/site.conf": "more_set_headers \"X: y\";\nserver {\n    listen 127.0.0.1:8080;\n    location / {\n        access_by_lua_file x.lua;\n    }\n}\n",
+    },
+    "nginx.conf",
+  ),
+  {
+    error: null,
+    notes: [
+      { message: "unknown directive \"more_set_headers\", perhaps from a third-party module", file: "conf.d/site.conf", line: 1 },
+      { message: "\"access_by_lua_file\" is Lua (lua-nginx-module), which twinx does not run", file: "conf.d/site.conf", line: 5 },
+    ],
+  },
+);
+
 const directives = engine.directives();
 const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;
 assert.deepEqual(contexts("proxy_pass", "ngx_http_proxy_module"), ["location", "if in location", "limit_except"]);

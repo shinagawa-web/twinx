@@ -189,3 +189,14 @@ fn a_wrong_argument_count_is_refused_as_nginx_refuses_it() {
     let (built, _) = analyzed("events { } http { log_format f '$uri' '$host' '$status'; server { listen 127.0.0.1:8080; location / { proxy_set_header A b; } } }");
     assert!(built.is_ok(), "{built:?}");
 }
+
+#[test]
+fn the_engine_table_of_twinx_directives_is_the_spec_table() {
+    use super::super::{EVENTS, HTTP, LIF, LMT, LOC, MAIL, MAIN, MSRV, SIF, SRV, SSRV, STREAM, SUPS, UPS, directives, engine_context};
+    let bits = [MAIN, EVENTS, HTTP, SRV, LOC, UPS, LIF, SIF, LMT, MAIL, MSRV, STREAM, SSRV, SUPS];
+    let specs: Vec<_> = directives()
+        .map(|&(name, ctx, min, max, block)| (name, bits.iter().filter(|&&b| ctx & b != 0).filter_map(|&b| engine_context(b)).collect::<Vec<_>>(), min, max, block))
+        .collect();
+    let engine: Vec<_> = twinx_engine::twinx_directives::TWINX_DIRECTIVES.iter().map(|&(name, ctx, min, max, block)| (name, ctx.to_vec(), min, max, block)).collect();
+    assert_eq!(specs, engine);
+}
