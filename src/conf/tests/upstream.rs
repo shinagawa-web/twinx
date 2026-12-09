@@ -210,3 +210,11 @@ fn upstream_names_ignore_case_and_refuse_ports() {
     }
     assert_eq!(err("stream { upstream u { server 127.0.0.1:1; }\nserver { listen 127.0.0.1:9000;\nproxy_pass U:81; } }"), "upstream \"U\" may not have port 81 in t.conf:3");
 }
+
+#[test]
+fn a_port_refused_before_the_upstream_names_the_block_as_written() {
+    let err = |t: &str| build_text(t).unwrap_err();
+    assert_eq!(err("http { server { location / {\nproxy_pass http://U:8080/x; } }\nupstream u { server 127.0.0.1:8081; } }"), "upstream \"u\" may not have port 8080 in t.conf:2");
+    assert_eq!(err("http { upstream u { server 127.0.0.1:8081; }\nserver { location / {\nfastcgi_pass U:9000; } } }"), "upstream \"U\" may not have port 9000 in t.conf:3");
+    assert_eq!(err("stream { server { listen 127.0.0.1:9000;\nproxy_pass U:81; }\nupstream u { server 127.0.0.1:1; } }"), "upstream \"u\" may not have port 81 in t.conf:2");
+}
