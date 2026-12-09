@@ -952,22 +952,27 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: 
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     ssl::clear_built();
     let read = fill(main, prefix, &mut b, &mut config);
-    crate::geo::install(std::mem::take(&mut b.names.geos));
-    crate::map::install(std::mem::take(&mut b.names.maps));
-    crate::split::install(std::mem::take(&mut b.names.splits));
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
-    crate::vars::install_captures(std::mem::take(&mut b.names.captures));
-    crate::vars::install_user(std::mem::take(&mut b.names.user));
     if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
-    let filled = b.replay(read);
-    ssl::install(&mut config.servers);
-    ssl::install_mail(&mut config.mail);
-    ssl::install_stream(&mut config.stream);
-    crate::vars::install_set(std::mem::take(&mut b.set));
-    crate::geoip::install(std::mem::take(&mut b.geoip));
+    let (filled, names) = crate::vars::staged(std::mem::take(&mut b.names), || {
+        let filled = b.replay(read);
+        ssl::install(&mut config.servers);
+        ssl::install_mail(&mut config.mail);
+        ssl::install_stream(&mut config.stream);
+        filled
+    });
     match filled {
-        Ok(()) => Ok(config),
+        Ok(()) => {
+            crate::geo::install(names.geos);
+            crate::map::install(names.maps);
+            crate::split::install(names.splits);
+            crate::vars::install_captures(names.captures);
+            crate::vars::install_user(names.user);
+            crate::vars::install_set(std::mem::take(&mut b.set));
+            crate::geoip::install(std::mem::take(&mut b.geoip));
+            Ok(config)
+        }
         Err(e) => {
             config.warnings.append(&mut b.obsolete);
             Err(Refused { error: e, warnings: config.warnings })

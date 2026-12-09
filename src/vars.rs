@@ -222,6 +222,16 @@ pub struct Names {
     pub unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+thread_local! {
+    static STAGED: std::cell::RefCell<Option<Names>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn staged<T>(names: Names, f: impl FnOnce() -> T) -> (T, Names) {
+    STAGED.set(Some(names));
+    let done = f();
+    (done, STAGED.take().unwrap_or_default())
+}
+
 static CAPTURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn add_captures(names: &mut Names, re: &regex::Regex) {
@@ -252,6 +262,11 @@ pub fn add_set(set: &mut Vec<String>, user: &[String], captures: &[String], name
 pub fn install_set(names: Vec<String>) {
     let mut set = SET.lock().unwrap();
     for name in names { if !set.contains(&name) { set.push(name) } }
+}
+
+#[cfg(test)]
+pub fn set_has(name: &str) -> bool {
+    SET.lock().unwrap().iter().any(|n| n == name)
 }
 
 pub fn set_used() -> bool {
@@ -752,7 +767,10 @@ pub(crate) use crate::template::{escape_default, escape_json};
 
 impl Template {
     pub fn parse(s: &str) -> Result<Template, String> {
-        Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(None, name), Ok))
+        STAGED.with_borrow(|staged| match staged {
+            Some(names) => Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(None, name), Ok)),
+            None => Template::parse_with(s, |name| Var::named(name).map_or_else(|| unknown(None, name), Ok)),
+        })
     }
 
     pub fn parse_in(names: &Names, s: &str) -> Result<Template, String> {
