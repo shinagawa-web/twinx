@@ -36,30 +36,32 @@ pub fn find(name: &str) -> Option<Slot> {
     read.or_else(|| SPLITS.lock().unwrap().iter().rfind(|s| s.0 == name).map(|s| s.1.clone())).map(Slot)
 }
 
-pub fn take() -> Names {
-    READ.take()
+pub fn find_in(names: &Names, name: &str) -> Option<Slot> {
+    names.iter().rfind(|s| s.0 == name).map(|s| Slot(s.1.clone())).or_else(|| find(name))
 }
 
 pub fn install(names: Names) {
+    READ.with_borrow_mut(Vec::clear);
     SPLITS.lock().unwrap().extend(names);
 }
 
 pub type Declared<'a> = Vec<(&'a Directive, Arc<OnceLock<Split>>)>;
 
-pub fn declare(block: &[Directive]) -> Result<Declared<'_>, String> {
+pub fn declare<'a>(names: &mut crate::vars::Names, block: &'a [Directive]) -> Result<Declared<'a>, String> {
     let mut declared = Vec::new();
     for d in block.iter().filter(|d| d.name == "split_clients") {
         let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
         let slot = Arc::new(OnceLock::new());
+        names.splits.push((name.to_string(), slot.clone()));
         READ.with_borrow_mut(|read| read.push((name.to_string(), slot.clone())));
         declared.push((d, slot));
     }
     Ok(declared)
 }
 
-pub fn define(declared: Declared) -> Result<(), String> {
+pub fn define(names: &crate::vars::Names, declared: Declared) -> Result<(), String> {
     for (d, slot) in declared {
-        let _ = slot.set(parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &d.at)?);
+        let _ = slot.set(parse(names, &d.args[0], d.block.as_deref().unwrap_or_default(), &d.at)?);
     }
     Ok(())
 }
@@ -73,8 +75,8 @@ fn percent(s: &str) -> Option<u32> {
     Some(value as u32)
 }
 
-fn parse(source: &str, block: &[Directive], at: &str) -> Result<Split, String> {
-    let source = Template::parse(source).map_err(|e| format!("{e} in {at}"))?;
+fn parse(names: &crate::vars::Names, source: &str, block: &[Directive], at: &str) -> Result<Split, String> {
+    let source = Template::parse_in(names, source).map_err(|e| format!("{e} in {at}"))?;
     Ok(Split { source, parts: parts(block, at)? })
 }
 
@@ -131,7 +133,9 @@ mod tests {
 
     fn splits(text: &str) -> Result<(), String> {
         let block = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
-        define(declare(&block)?)
+        let mut names = crate::vars::Names::default();
+        let declared = declare(&mut names, &block)?;
+        define(&names, declared)
     }
 
     #[test]

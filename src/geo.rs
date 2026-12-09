@@ -45,6 +45,10 @@ pub fn find(name: &str) -> Option<Arc<Geo>> {
     read.or_else(|| GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone()))
 }
 
+pub fn find_in(declared: &Declared, name: &str) -> Option<Arc<Geo>> {
+    declared.iter().find(|g| g.0 == name).map(|g| g.1.clone()).or_else(|| find(name))
+}
+
 pub fn unix() -> Net {
     Net { addr: mapped(crate::unix::PEER.ip()), len: 64 }
 }

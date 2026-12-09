@@ -20,8 +20,8 @@ impl Builder<'_> {
     pub(super) fn charset_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {
-            "charset" => level.charset = (d.args[0] != "off").then(|| Template::parse(&d.args[0])).transpose().map_err(at)?,
-            "source_charset" => level.source_charset = Some(Template::parse(&d.args[0]).map_err(at)?),
+            "charset" => level.charset = (d.args[0] != "off").then(|| self.template(&d.args[0])).transpose().map_err(at)?,
+            "source_charset" => level.source_charset = Some(self.template(&d.args[0]).map_err(at)?),
             "override_charset" => level.override_charset = flag(d).map_err(at)?,
             "charset_types" => level.charset_types = Some(d.args.iter().map(|t| t.to_ascii_lowercase()).collect()),
             "charset_map" => match crate::charset::map(&d.args, d.block.as_deref().unwrap_or_default(), &level.charset_maps) {
