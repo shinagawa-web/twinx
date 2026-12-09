@@ -125,3 +125,19 @@ fn access_log_is_built_from_its_plain_value() {
     assert!(build_text("http { access_log off; server { listen 127.0.0.1:8080; } }").unwrap().servers[0].level.access_log.is_empty());
     assert!(build_text("http { access_log logs/a.log nope; }").unwrap_err().contains("unknown log format \"nope\" in t.conf:1"));
 }
+
+#[test]
+fn error_log_is_built_from_its_plain_value() {
+    let c = build_text("error_log m.log notice; http { error_log a.log info; error_log syslog:server=127.0.0.1:5140,tag=t warn; error_log stderr; server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8081; error_log a.log debug_http; location / { } } }").unwrap();
+    let (http, server) = (&c.servers[0].level.error_log, &c.servers[1].locations[0].level.error_log);
+    assert_eq!((http.iter().map(|e| e.1).collect::<Vec<_>>(), server.iter().map(|e| e.1).collect::<Vec<_>>()), (vec![1, 3, 4], vec![0]));
+    assert!(Arc::ptr_eq(&http[0].0, &server[0].0) && !Arc::ptr_eq(&http[0].0, &http[2].0));
+    let syslog = http[1].0.syslog.as_ref().unwrap();
+    assert_eq!((syslog.severity, syslog.tag.as_str(), syslog.hostname.is_some()), (None, "t", true));
+    assert!(http[0].0.syslog.is_none() && http[2].0.syslog.is_none());
+    assert_eq!((c.notice_logs.len(), c.warn_logs.len()), (1, 1));
+    assert_eq!(build_text("http { server { error_log a.log bogus; } }").unwrap_err(), "invalid log level \"bogus\" in t.conf:1");
+    assert_eq!(build_text("stream { error_log a.log warn error; }").unwrap_err(), "duplicate log level \"error\" in t.conf:1");
+    assert_eq!(build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; error_log memory:1m; } }").unwrap_err(), "nginx was built without debug support in t.conf:1");
+    assert_eq!(build_text("error_log syslog:server=a,facility=x;").unwrap_err(), "unknown syslog facility \"x\" in t.conf:1");
+}

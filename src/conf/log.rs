@@ -49,17 +49,17 @@ fn connect(addr: SocketAddr) -> Option<File> {
     Some(File::from(std::os::fd::OwnedFd::from(socket)))
 }
 
-pub(super) fn log_level(d: &Directive) -> Result<Option<usize>, String> {
+pub(super) fn log_level(args: &[String], at: &str) -> Result<Option<usize>, String> {
     const DEBUG: &[&str] = &["debug_core", "debug_alloc", "debug_mutex", "debug_event", "debug_http", "debug_mail", "debug_stream"];
     let (mut level, mut debug) = (None, false);
-    for a in &d.args[1..] {
+    for a in &args[1..] {
         if let Some(l) = LEVELS.iter().position(|v| v == a) {
-            if level.is_some() || debug { return Err(format!("duplicate log level \"{a}\" in {}", d.at)); }
+            if level.is_some() || debug { return Err(format!("duplicate log level \"{a}\" in {at}")); }
             level = Some(l);
         } else if DEBUG.contains(&a.as_str()) && level.is_none() {
             debug = true;
         } else {
-            return Err(format!("invalid log level \"{a}\" in {}", d.at));
+            return Err(format!("invalid log level \"{a}\" in {at}"));
         }
     }
     Ok(level.or(debug.then_some(0)))
@@ -129,7 +129,7 @@ impl Builder<'_> {
             }
             "access_log" => logs.get_or_insert_default().extend(self.runtime_access_log(&vec![d.args.clone()], &d.at).map_err(at)?),
             "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
-            "error_log" => errors.get_or_insert_default().push(self.error_log(d)?),
+            "error_log" => errors.get_or_insert_default().extend(self.runtime_error_log(&vec![d.args.clone()], &d.at)?),
             "log_subrequest" => level.log_subrequest = flag(d).map_err(at)?,
             _ => return Ok(false),
         }
@@ -158,22 +158,28 @@ impl Builder<'_> {
         Ok(file)
     }
 
-    pub(super) fn error_log_file(&mut self, d: &Directive) -> Result<Arc<crate::log::Log>, String> {
-        let p = &d.args[0];
+    fn error_log_file(&mut self, args: &[String], at: &str) -> Result<Arc<crate::log::Log>, String> {
+        let p = &args[0];
         if p == "stderr" {
             let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog: None });
-            self.load(Open::Stderr, &file, &d.at);
+            self.load(Open::Stderr, &file, at);
             return Ok(file);
         }
-        if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {}", d.at)); }
-        if let Some(params) = p.strip_prefix("syslog:") { return self.syslog_log(params, false, &d.at).map_err(|e| format!("{e} in {}", d.at)); }
-        Ok(self.open(p, &d.at))
+        if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {at}")); }
+        if let Some(params) = p.strip_prefix("syslog:") { return self.syslog_log(params, false, at).map_err(|e| format!("{e} in {at}")); }
+        Ok(self.open(p, at))
     }
 
-    pub(super) fn error_log(&mut self, d: &Directive) -> Result<(Arc<crate::log::Log>, usize), String> {
-        let level = log_level(d)?;
-        let file = self.error_log_file(d)?;
+    fn error_log(&mut self, args: &[String], at: &str) -> Result<(Arc<crate::log::Log>, usize), String> {
+        let level = log_level(args, at)?;
+        let file = self.error_log_file(args, at)?;
         Ok((file, level.unwrap_or(4)))
+    }
+
+    pub(super) fn runtime_error_log(&mut self, plain: &<kind::Plain as kind::Kind>::ErrorLog, at: &str) -> Result<<kind::Runtime as kind::Kind>::ErrorLog, String> {
+        let mut logs = Vec::new();
+        for args in plain { logs.push(self.error_log(args, at)?); }
+        Ok(logs)
     }
 
     pub(super) fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<Arc<crate::stream_proxy::AccessLog>>, Result<String, String>> {
