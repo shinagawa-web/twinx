@@ -10,7 +10,7 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     let mut servers = Vec::new();
     for http in main.iter().filter(|d| d.name == "http") {
         let block = http.block.as_deref().unwrap_or_default();
-        let mut level = LevelOf::<kind::Plain>::default();
+        let mut level = LevelOf::<kind::Plain> { error_log: main.iter().filter(|d| d.name == "error_log").map(|d| d.args.clone()).collect(), ..Default::default() };
         plain_level(block, &mut level);
         for s in block.iter().filter(|d| d.name == "server") {
             let inner = s.block.as_deref().unwrap_or_default();
@@ -27,7 +27,7 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>) {
     for d in block.iter().filter(|d| d.name == "location") {
         let inner = d.block.as_deref().unwrap_or_default();
-        let mut level = parent.clone();
+        let mut level = LevelOf::<kind::Plain> { proxy: None, fastcgi: None, memcached: None, ..parent.clone() };
         plain_level(inner, &mut level);
         out.push(level.clone());
         plain_locations(inner, &level, out);
@@ -35,8 +35,20 @@ fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut
 }
 
 fn plain_level(block: &[Directive], level: &mut LevelOf<kind::Plain>) {
+    let listed = |name: &str| block.iter().filter(|d| d.name == name).map(|d| d.args.clone()).collect::<Vec<_>>();
+    for (name, field) in [("limit_req", &mut level.limit_req), ("limit_conn", &mut level.limit_conn), ("access_log", &mut level.access_log), ("error_log", &mut level.error_log)] {
+        let own = listed(name);
+        if !own.is_empty() { *field = own }
+    }
+    let pass = |module, d: &Directive| Some(Box::new(Pass { module, target: d.args[0].clone() }));
     for d in block {
         match d.name.as_str() {
+            "proxy_pass" => level.proxy = pass(PassModule::Proxy, d),
+            "grpc_pass" => level.proxy = pass(PassModule::Grpc, d),
+            "uwsgi_pass" => level.proxy = pass(PassModule::Uwsgi, d),
+            "scgi_pass" => level.proxy = pass(PassModule::Scgi, d),
+            "fastcgi_pass" => level.fastcgi = pass(PassModule::Fastcgi, d),
+            "memcached_pass" => level.memcached = pass(PassModule::Memcached, d),
             "open_log_file_cache" => level.log_cache = Some(d.args.clone()),
             "open_file_cache" => level.open_file_cache = Some(d.args.clone()),
             "proxy_cache" => level.proxy_cache = Some(d.args[0].clone()),
