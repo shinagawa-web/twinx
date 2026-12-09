@@ -331,7 +331,7 @@ impl Builder<'_> {
             "random_index" => level.random_index = flag(d).map_err(at)?,
             "slice" => level.slice = size(&d.args[0]).map_err(at)?,
             "userid" | "userid_service" | "userid_name" | "userid_domain" | "userid_path" | "userid_expires" | "userid_flags" | "userid_p3p" | "userid_mark" => Arc::make_mut(&mut level.userid).directive(&d.name, &d.args).map_err(at)?,
-            "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&d.args).map_err(at)?)),
+            "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&mut self.names, &d.args).map_err(at)?)),
             "referer_hash_max_size" | "referer_hash_bucket_size" => {}
             "msie_refresh" => level.msie_refresh = flag(d).map_err(at)?,
             "subrequest_output_buffer_size" => level.subrequest_output_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,

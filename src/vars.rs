@@ -217,12 +217,17 @@ pub struct Names {
     pub geos: crate::geo::Declared,
     pub maps: crate::map::Declared,
     pub splits: crate::split::Names,
+    pub captures: Vec<String>,
 }
 
 static CAPTURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-pub fn add_captures<'a>(names: impl Iterator<Item = &'a str>) {
-    CAPTURES.lock().unwrap().extend(names.map(String::from));
+pub fn add_captures(names: &mut Names, re: &regex::Regex) {
+    for name in re.capture_names().flatten() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
+}
+
+pub fn install_captures(names: Vec<String>) {
+    *CAPTURES.lock().unwrap() = names;
 }
 
 static USER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -233,8 +238,8 @@ pub fn add_user(name: &str) {
 
 static SET: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-pub fn add_set(set: &mut Vec<String>, name: &str) {
-    let declared = USER.lock().unwrap().iter().chain(CAPTURES.lock().unwrap().iter()).any(|u| u == name);
+pub fn add_set(set: &mut Vec<String>, captures: &[String], name: &str) {
+    let declared = USER.lock().unwrap().iter().chain(captures).any(|u| u == name);
     if !declared && !set.iter().any(|n| n == name) { set.push(name.to_string()); }
 }
 
@@ -491,7 +496,7 @@ impl Var {
         ];
         let found = prefixed.into_iter().find_map(|(p, var, dashes)| name.strip_prefix(p).map(|n| var(if dashes { n.replace('_', "-") } else { n.to_string() })));
         let is_prefixed = found.is_some();
-        let capture = || CAPTURES.lock().unwrap().iter().any(|c| c == name).then(|| Var::Capture(name.to_string()));
+        let capture = || names.map_or_else(|| CAPTURES.lock().unwrap().iter().any(|c| c == name), |n| n.captures.iter().any(|c| c == name)).then(|| Var::Capture(name.to_string()));
         let user = || (name.bytes().all(|c| c.is_ascii_digit()) || USER.lock().unwrap().iter().any(|u| u == name)).then(|| Var::User(name.to_string()));
         let var = found.or_else(|| known.into_iter().find(|(n, _)| *n == name).map(|(_, v)| v)).or_else(|| crate::geoip::VARIABLES.into_iter().find(|v| *v == name).map(Var::Geoip)).or_else(|| names.map_or_else(|| crate::geo::find(name), |n| crate::geo::find_in(&n.geos, name)).map(Var::Geo))
             .or_else(|| names.map_or_else(|| crate::map::find(name), |n| crate::map::find_in(&n.maps, name)).map(Var::Map))

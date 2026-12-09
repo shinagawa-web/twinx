@@ -76,6 +76,10 @@ pub(super) fn location(args: &[String]) -> Result<(Match, String), String> {
     Ok((kind, path.clone()))
 }
 
+pub(super) fn regex_captures(names: &mut crate::vars::Names, found: &[ServerName]) {
+    for n in found { if let ServerName::Regex(re) = n { crate::vars::add_captures(names, re) } }
+}
+
 pub(crate) fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     if n.starts_with('*') && (n.len() < 3 || !n[1..].starts_with('.')) || n == "." { return Err(format!("server name \"{n}\" is invalid")); }
     if n == "~" { return Err(format!("empty regex in server name \"{n}\"")); }
@@ -84,7 +88,6 @@ pub(crate) fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     let lower = n.to_lowercase();
     if let Some(re) = n.strip_prefix('~') {
         let re = regex::Regex::new(&format!("(?i){}", pcre(re))).map_err(|e| format!("invalid regular expression \"{re}\": {e}"))?;
-        crate::vars::add_captures(re.capture_names().flatten());
         return Ok(vec![ServerName::Regex(re)]);
     }
     Ok(match (lower.strip_prefix('*'), lower.strip_suffix('*'), lower.strip_prefix('.')) {

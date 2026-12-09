@@ -10053,10 +10053,11 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(captures, [("0", "xyz.h"), ("1", "xyz"), ("n1", "xyz")].map(|(n, v)| (n.to_string(), v.to_string())));
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
         name_captures(&mut r, captures);
-        assert_eq!(Template::parse("$0 $1 $n1").unwrap().render(&r, &Sent::default()), "xyz.h xyz xyz");
+        let names = crate::vars::Names { captures: vec!["n1".into()], ..Default::default() };
+        assert_eq!(Template::parse_in(&names, "$0 $1 $n1").unwrap().render(&r, &Sent::default()), "xyz.h xyz xyz");
         let (_, mut r) = request("GET / HTTP/1.0\n\n");
         r.captures = vec![("n1".into(), "v".into())];
-        assert_eq!(Template::parse("[$n1]").unwrap().render(&r, &Sent::default()), "[v]");
+        assert_eq!(Template::parse_in(&names, "[$n1]").unwrap().render(&r, &Sent::default()), "[v]");
     }
 
     #[test]
