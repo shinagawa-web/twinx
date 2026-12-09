@@ -4,6 +4,13 @@ use super::*;
 pub(super) struct PlainServer {
     pub(super) level: LevelOf<kind::Plain>,
     pub(super) locations: Vec<LevelOf<kind::Plain>>,
+    pub(super) inner: Vec<Inner>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Inner {
+    pub(super) ifs: Vec<Option<usize>>,
+    pub(super) limit_except: Option<Option<usize>>,
 }
 
 pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
@@ -14,10 +21,10 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
         plain_level(block, &mut level);
         for s in block.iter().filter(|d| d.name == "server") {
             let inner = s.block.as_deref().unwrap_or_default();
-            let mut server = PlainServer { level: level.clone(), locations: Vec::new() };
+            let mut server = PlainServer { level: level.clone(), locations: Vec::new(), inner: Vec::new() };
             plain_level(inner, &mut server.level);
             let parent = server.level.clone();
-            plain_locations(inner, &parent, &mut server.locations);
+            plain_locations(inner, &parent, &mut server.locations, &mut server.inner);
             servers.push(server);
         }
     }
@@ -33,8 +40,10 @@ pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: 
     let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), built(&mut resolvers, &p.resolver, resolver), [zone(&p.proxy_cache), zone(&p.fastcgi_cache), zone(&p.scgi_cache), zone(&p.uwsgi_cache)]);
     for (s, p) in servers.iter_mut().zip(plain) {
         set_shared(&mut s.level, &shared(&p.level));
-        for (l, p) in s.locations.iter_mut().zip(&p.locations) {
-            set_shared(&mut l.level, &shared(p));
+        for ((l, p), i) in s.locations.iter_mut().zip(&p.locations).zip(&p.inner) {
+            let value = shared(p);
+            set_shared(&mut l.level, &value);
+            for (_, level) in inner_levels(&mut l.level, i) { set_shared(level, &value) }
         }
     }
 }
@@ -59,13 +68,29 @@ fn set_shared(level: &mut Level, value: &Shared) {
     (level.open_file_cache, level.log_cache, level.quic_host_key, level.resolver, [level.proxy_cache, level.fastcgi_cache, level.scgi_cache, level.uwsgi_cache]) = value.clone();
 }
 
-fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>) {
+pub(super) fn inner_levels<'a>(level: &'a mut Level, inner: &Inner) -> Vec<(Option<usize>, &'a mut Level)> {
+    let ifs = level.script.iter_mut().filter_map(|op| if let Op::If(_, _, l, _) = op { Some(Arc::make_mut(l)) } else { None });
+    let limit = inner.limit_except.zip(level.limit_except.as_mut().map(|(_, l, _)| Arc::make_mut(l)));
+    inner.ifs.iter().copied().zip(ifs).chain(limit).collect()
+}
+
+fn pass_id(block: &[Directive]) -> Option<usize> {
+    block.iter().rfind(|d| matches!(d.name.as_str(), "proxy_pass" | "grpc_pass" | "uwsgi_pass" | "scgi_pass")).map(|d| std::ptr::from_ref(d) as usize)
+}
+
+fn inner_passes(block: &[Directive]) -> Inner {
+    let body = |d: &Directive| pass_id(d.block.as_deref().unwrap_or_default());
+    Inner { ifs: block.iter().filter(|d| d.name == "if").map(body).collect(), limit_except: block.iter().rfind(|d| d.name == "limit_except").map(body) }
+}
+
+fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>, inner_out: &mut Vec<Inner>) {
     for d in block.iter().filter(|d| d.name == "location") {
         let inner = d.block.as_deref().unwrap_or_default();
         let mut level = LevelOf::<kind::Plain> { proxy: None, fastcgi: None, memcached: None, ..parent.clone() };
         plain_level(inner, &mut level);
         out.push(level.clone());
-        plain_locations(inner, &level, out);
+        inner_out.push(inner_passes(inner));
+        plain_locations(inner, &level, out, inner_out);
     }
 }
 
