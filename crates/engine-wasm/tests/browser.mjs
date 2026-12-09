@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const pkg = new URL("../pkg/", import.meta.url);
 const chrome =
@@ -104,6 +105,21 @@ const timer = setTimeout(
   timeoutMs,
 );
 
+const removeProfile = async () => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(profile, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (attempt === 50) {
+        console.warn(`browser: cannot remove the Chrome profile: ${error.message}`);
+        return;
+      }
+      await sleep(100);
+    }
+  }
+};
+
 let report;
 try {
   report = await reported.promise;
@@ -115,7 +131,7 @@ try {
   clearTimeout(force);
   server.closeAllConnections();
   server.close();
-  rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await removeProfile();
 }
 assert.equal(report.error, undefined, `the page failed to load the package: ${report.error}`);
 
