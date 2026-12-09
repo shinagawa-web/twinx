@@ -346,7 +346,7 @@ fn plain_levels_convert_to_the_runtime_levels() {
     let main = parse(text, Path::new("t.conf")).unwrap();
     let c = build_text(text).unwrap();
     let plain = plain::plain_servers(&main);
-    assert_eq!(c.caches.len(), 1);
+    assert_eq!(c.caches.len(), 4);
     let zone = |p: &Option<(usize, String)>| format!("{:?}", p.as_ref().map(|p| p.1.as_str()).filter(|a| *a != "off").map(|a| { let tag = match a { "Z" => "proxy", "F" => "fastcgi", "S" => "scgi", _ => "uwsgi" }; CacheZone::Fixed(c.caches.iter().find(|z| z.tag == tag).unwrap().clone()) }));
     let resolver = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| crate::resolver::Resolver::parse(&p.1, "").map(Arc::new)).transpose().unwrap());
     let key = |p: &Option<(usize, std::path::PathBuf)>| format!("{:?}", p.as_ref().map(|(_, path)| { let key = crate::conf::quic::HostKey::default(); crate::conf::quic::Load { path: dir.join(path), at: String::new(), key: key.clone() }.run().unwrap(); key }));
