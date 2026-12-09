@@ -194,3 +194,28 @@ fn each_built_config_owns_its_variable_tables() {
     })).collect();
     runs.into_iter().for_each(|r| r.join().unwrap());
 }
+
+struct Unasked;
+
+impl Host for Unasked {
+    fn root(&self) -> bool { panic!("root") }
+    fn cpus(&self) -> usize { panic!("cpus") }
+    fn page_size(&self) -> u64 { panic!("page_size") }
+    fn cacheline(&self) -> u64 { panic!("cacheline") }
+    fn hostname(&self) -> Option<String> { panic!("hostname") }
+    fn user(&self, _: &str) -> std::io::Result<libc::uid_t> { panic!("user") }
+    fn group(&self, _: &str) -> std::io::Result<libc::gid_t> { panic!("group") }
+    fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { panic!("resolve") }
+    fn addrinfo(&self, _: &str) -> Vec<std::net::IpAddr> { panic!("addrinfo") }
+}
+
+#[test]
+fn reading_asks_the_host_nothing() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = parse("events { worker_connections 64; } worker_processes 2; pid logs/a.pid; error_log stderr;", Path::new("t.conf")).unwrap();
+    let (read, _) = crate::config::analysis(|| super::super::read(&main, &dir, &Unasked, &Default::default()));
+    let read = read.unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    assert_eq!((read.config.workers, read.config.connections), (2, 64));
+}

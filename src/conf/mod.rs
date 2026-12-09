@@ -943,6 +943,22 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
 }
 
 fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
+    let read = read(main, prefix, host, unprovided)?;
+    if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
+    build_read(read)
+}
+
+struct Read {
+    config: Config,
+    journal: Vec<journal::Event>,
+    names: crate::vars::Names,
+    set: Vec<String>,
+    geoip: crate::geoip::Configured,
+    obsolete: Vec<String>,
+    error: Result<(), String>,
+}
+
+fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Read, Refused> {
     let skipped;
     let mut skips = Skips::new();
     let mut user = Vec::new();
@@ -952,23 +968,27 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: 
     let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), ..Default::default() }, set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     ssl::clear_built();
-    let read = fill(main, prefix, &mut b, &mut config);
+    let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
-    if let Ok(inheritable) = inheritable(main) { crate::tls::new_configuration(inheritable) }
-    let filled = b.replay(read);
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error })
+}
+
+fn build_read(read: Read) -> Result<Config, Refused> {
+    let Read { mut config, journal, names, set, geoip, mut obsolete, error } = read;
+    let filled = journal::replay_names(journal, error, &names);
     ssl::install(&mut config.servers);
     ssl::install_mail(&mut config.mail);
     ssl::install_stream(&mut config.stream);
     match filled {
         Ok(()) => {
-            crate::geoip::install(std::mem::take(&mut b.geoip));
-            let tables = Arc::new(crate::vars::Tables { names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set) });
+            crate::geoip::install(geoip);
+            let tables = Arc::new(crate::vars::Tables { names, set });
             for server in &mut config.servers { server.tables = tables.clone() }
             Ok(config)
         }
         Err(e) => {
-            config.warnings.append(&mut b.obsolete);
+            config.warnings.append(&mut obsolete);
             Err(Refused { error: e, warnings: config.warnings })
         }
     }
@@ -985,10 +1005,9 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
         let log = b.error_log(d)?;
         b.errors.push(log);
     }
-    let root = b.host.root();
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
-        if d.name == "user" && !root {
+        if d.name == "user" && !b.host.root() {
             if !crate::config::analyzing() { config.warnings.push(format!("the \"user\" directive makes sense only if the master process runs with super-user privileges, ignored in {}", d.at)) }
             continue;
         }
@@ -1089,7 +1108,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
         }
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
-    if root && config.user.is_none() && !crate::config::analyzing() { config.user = Some(default_user(b.host)?) }
+    if config.user.is_none() && !crate::config::analyzing() && b.host.root() { config.user = Some(default_user(b.host)?) }
     let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(config.mail.iter().flat_map(|s| &s.listen)).chain(config.stream.iter().flat_map(|s| &s.listen)).collect();
     listening.sort();
     listening.dedup();
