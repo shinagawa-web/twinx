@@ -92,3 +92,12 @@ pub(super) fn load_module(before: &[Directive], d: &Directive, prefix: &Path) ->
     }
     Ok(())
 }
+
+#[allow(dead_code)]
+pub(super) struct Load;
+
+impl Load {
+    pub(super) fn run(self) -> Result<(), String> {
+        Ok(())
+    }
+}

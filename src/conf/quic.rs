@@ -44,3 +44,15 @@ impl Builder<'_> {
         Ok(true)
     }
 }
+
+#[allow(dead_code)]
+pub(super) struct Load {
+    pub(super) path: PathBuf,
+    pub(super) at: String,
+}
+
+impl Load {
+    pub(super) fn run(self) -> Result<(), String> {
+        std::fs::read(&self.path).map(drop).map_err(|e| format!("{} in {}", crate::spool::failed("open()", &self.path, &e), self.at))
+    }
+}

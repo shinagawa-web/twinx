@@ -211,3 +211,12 @@ impl Builder<'_> {
         Ok(Some(Arc::new(AccessLog { target, format, condition, gzip, buffer })))
     }
 }
+
+#[allow(dead_code)]
+pub(super) struct Load;
+
+impl Load {
+    pub(super) fn run(self) -> Result<(), String> {
+        Ok(())
+    }
+}
