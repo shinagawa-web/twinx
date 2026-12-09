@@ -205,22 +205,22 @@ macro_rules! backends_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [
     pub uwsgi_modifier: [u8; 2],
 } } }
 
-pub(super) fn fastcgi_traps(block: &[Directive]) -> Vec<(String, String)> {
-    fn kept(block: &[Directive], name: &str) -> Vec<Skipped> {
-        SKIPPED.with_borrow(|t| t.get(&(block.as_ptr() as usize)).map(|k| k.iter().filter(|s| s.name == name).cloned().collect()).unwrap_or_default())
+pub(super) fn fastcgi_traps(block: &[Directive], skips: &Skips) -> Vec<(String, String)> {
+    fn kept(skips: &Skips, block: &[Directive], name: &str) -> Vec<Skipped> {
+        skips.get(&(block.as_ptr() as usize)).map(|k| k.iter().filter(|s| s.name == name).cloned().collect()).unwrap_or_default()
     }
     fn checks(d: &Directive) -> bool {
         d.name == "try_files" || d.name == "if" && d.args.iter().any(|a| matches!(a.trim_start_matches('('), "-f" | "!-f" | "-e" | "!-e"))
     }
-    fn walk(block: &[Directive], params: &[Skipped], php: Option<&Directive>, unread: bool, out: &mut Vec<(String, String)>) {
+    fn walk(skips: &Skips, block: &[Directive], params: &[Skipped], php: Option<&Directive>, unread: bool, out: &mut Vec<(String, String)>) {
         for d in block.iter().filter(|d| matches!(d.name.as_str(), "server" | "location" | "if")) {
             let inner = d.block.as_deref().unwrap_or_default();
-            let own = kept(inner, "fastcgi_param");
+            let own = kept(skips, inner, "fastcgi_param");
             let params = if own.is_empty() { params } else { &own };
             let regex = d.name == "location" && matches!(d.args.first().map(String::as_str), Some("~" | "~*"))
                 && d.args.get(1).is_some_and(|r| r.to_ascii_lowercase().contains("\\.php"));
             let php = if regex && !inner.iter().any(checks) { Some(d) } else if d.name == "if" { php } else { None };
-            if let Some(pass) = kept(inner, "fastcgi_pass").first() {
+            if let Some(pass) = kept(skips, inner, "fastcgi_pass").first() {
                 let at = format!("{}:{}", pass.file, pass.line);
                 if params.iter().any(|p| p.args.first().is_some_and(|n| n == "SCRIPT_FILENAME")) {
                 } else if unread {
@@ -232,11 +232,11 @@ pub(super) fn fastcgi_traps(block: &[Directive]) -> Vec<(String, String)> {
                     out.push((at, format!("location \"{}\" of {} passes to FastCGI without checking that the script exists, as \"try_files $uri =404\" does: with cgi.fix_pathinfo, \"/uploads/x.jpg/a.php\" runs \"/uploads/x.jpg\" as PHP", l.args.join(" "), l.at)));
                 }
             }
-            walk(inner, params, php, unread, out);
+            walk(skips, inner, params, php, unread, out);
         }
     }
     let mut out = Vec::new();
-    walk(block, &kept(block, "fastcgi_param"), None, crate::config::unread_includes(), &mut out);
+    walk(skips, block, &kept(skips, block, "fastcgi_param"), None, crate::config::unread_includes(), &mut out);
     out
 }
 
@@ -337,7 +337,7 @@ impl Builder<'_> {
                 fastcgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
-                SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
+                self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
                 level.skipped.push(kept);
                 level.skipped_own += 1;
             }
@@ -352,7 +352,7 @@ impl Builder<'_> {
                 }
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
-                SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
+                self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
                 level.skipped.push(kept);
                 level.skipped_own += 1;
             }
@@ -360,7 +360,7 @@ impl Builder<'_> {
                 level.fastcgi = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?));
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == LIF { "if" } else { "location" } };
-                SKIPPED.with_borrow_mut(|t| t.entry(block.as_ptr() as usize).or_default().push(kept.clone()));
+                self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
                 level.skipped.push(kept);
                 level.skipped_own += 1;
             }

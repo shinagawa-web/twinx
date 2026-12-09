@@ -157,7 +157,7 @@ impl Builder<'_> {
     }
 
     pub(super) fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
-        if crate::config::analyzing() { level.take_skipped(block) }
+        if crate::config::analyzing() { level.take_skipped(block, &self.skips) }
         let mut limit = None;
         let mut p = Pending::default();
         for (i, d) in block.iter().enumerate() {

@@ -524,16 +524,17 @@ impl Level {
         self.skipped.iter().filter(move |s| s.name == name)
     }
 
-    fn take_skipped(&mut self, block: &[Directive]) {
-        let own = SKIPPED.with_borrow(|t| t.get(&(block.as_ptr() as usize)).cloned()).unwrap_or_default();
+    fn take_skipped(&mut self, block: &[Directive], table: &Skips) {
+        let own = table.get(&(block.as_ptr() as usize)).cloned().unwrap_or_default();
         self.skipped.retain(|s| !own.iter().any(|o| o.name == s.name));
         self.skipped_own = own.len();
         self.skipped.extend(own);
     }
 }
 
+type Skips = HashMap<usize, Vec<Skipped>>;
+
 thread_local! {
-    static SKIPPED: std::cell::RefCell<HashMap<usize, Vec<Skipped>>> = std::cell::RefCell::new(HashMap::new());
     static REFUSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -776,6 +777,7 @@ struct Builder<'a> {
     stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
     resolvers: HashMap<usize, Arc<Resolver>>,
     geos: crate::geo::Declared,
+    skips: Skips,
     journal: Vec<journal::Event>,
     geoip: crate::geoip::Configured,
 }
@@ -837,7 +839,7 @@ pub fn build(main: &[Directive], prefix: &Path) -> Result<Config, String> {
 }
 
 pub fn build_with(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
-    let built = build_main(main, prefix, host);
+    let built = build_levels(main, prefix, host);
     for name in crate::vars::take_unprovided() {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
         crate::config::note(&at, format!("the value of ${name} is not known: twinx does not provide it"));
@@ -854,19 +856,14 @@ fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
     block.iter().find_map(|d| if d.args.iter().any(|a| uses(a)) { Some(d.at.as_str()) } else { d.block.as_deref().and_then(|b| first_use(b, name)) })
 }
 
-fn build_main(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
-    let built = build_levels(main, prefix, host);
-    SKIPPED.with_borrow_mut(HashMap::clear);
-    built
-}
-
 fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Config, String> {
     REFUSED.with_borrow_mut(Vec::clear);
     let skipped;
-    let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main))?; &skipped } else { main };
+    let mut skips = Skips::new();
+    let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips)?; &skipped } else { main };
     let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), geos: Vec::new(), geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
+    let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), geos: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
     ssl::clear_built();
     let filled = match fill(main, prefix, &mut b, &mut config) {
@@ -979,7 +976,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
                 config.conflicts.extend(proxy_pass_slashes(block));
                 if crate::config::analyzing() { config.conflicts.extend(location_order(block)) }
                 config.conflicts.extend(skipped_try_files(block));
-                if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block)) }
+                if crate::config::analyzing() { config.conflicts.extend(fastcgi_traps(block, &b.skips)) }
             }
             "mail" => {
                 config.mail = b.mail(d.block.as_deref().unwrap_or_default())?;
@@ -1020,7 +1017,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
 
 const DATA_BLOCKS: [&str; 5] = ["types", "map", "geo", "split_clients", "charset_map"];
 
-fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<Directive>, String> {
+fn skip_unimplemented(block: &[Directive], ctx: Option<Context>, skips: &mut Skips) -> Result<Vec<Directive>, String> {
     let mut out = Vec::with_capacity(block.len());
     let mut kept = Vec::new();
     let level = ctx.and_then(|c| Some(match c {
@@ -1060,10 +1057,10 @@ fn skip_unimplemented(block: &[Directive], ctx: Option<Context>) -> Result<Vec<D
             continue;
         }
         let inner_ctx = ctx.and_then(|c| inner_context(c, &d.name));
-        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx)).transpose()?;
+        let inner = d.block.as_deref().filter(|_| !DATA_BLOCKS.contains(&d.name.as_str())).map(|b| skip_unimplemented(b, inner_ctx, skips)).transpose()?;
         out.push(Directive { name: d.name.clone(), args: d.args.clone(), block: inner.or_else(|| d.block.clone()), at: d.at.clone() });
     }
-    if !kept.is_empty() { SKIPPED.with_borrow_mut(|t| t.insert(out.as_ptr() as usize, kept)); }
+    if !kept.is_empty() { skips.insert(out.as_ptr() as usize, kept); }
     Ok(out)
 }
 
