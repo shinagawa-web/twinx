@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1335,7 +1335,7 @@ impl Builder<'_> {
             if let Some(up) = implicit.get(&key) { return Ok(up.clone()); }
             let peers = match unresolved(name) {
                 Some(name) => vec![Peer::new(Addr::Name(name.into(), port))],
-                None => addresses(name, port).into_iter().map(Peer::new).collect(),
+                None => addresses(self.host, name, port).into_iter().map(Peer::new).collect(),
             };
             let mut up = Upstream::new(peers);
             up.name = name.to_string();
@@ -1383,23 +1383,18 @@ pub fn host_port(host: &str, default: u16) -> Option<(&str, u16)> {
     Some((name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(name), port))
 }
 
-pub fn addresses(name: &str, port: u16) -> Vec<SocketAddr> {
+pub fn addresses(host: &dyn Host, name: &str, port: u16) -> Vec<SocketAddr> {
     if let Ok(ip) = name.parse::<IpAddr>() { return vec![SocketAddr::new(ip, port)]; }
-    let Ok(c) = std::ffi::CString::new(name) else { return Vec::new() };
-    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    (hints.ai_family, hints.ai_socktype, hints.ai_flags) = (libc::AF_UNSPEC, libc::SOCK_STREAM, libc::AI_ADDRCONFIG);
-    let (mut list, mut ips) = (std::ptr::null_mut(), Vec::<IpAddr>::new());
-    if unsafe { libc::getaddrinfo(c.as_ptr(), std::ptr::null(), &hints, &mut list) } != 0 { return Vec::new(); }
-    let mut at = list;
-    while let Some(ai) = unsafe { at.as_ref() } {
-        let v4 = || IpAddr::from(unsafe { *(ai.ai_addr as *const libc::sockaddr_in) }.sin_addr.s_addr.to_ne_bytes());
-        let v6 = || IpAddr::from(unsafe { *(ai.ai_addr as *const libc::sockaddr_in6) }.sin6_addr.s6_addr);
-        ips.extend(if ai.ai_family == libc::AF_INET { Some(v4()) } else { (ai.ai_family == libc::AF_INET6).then(v6) });
-        at = ai.ai_next;
-    }
-    unsafe { libc::freeaddrinfo(list) };
+    let mut ips = host.addrinfo(name);
     ips.sort_by_key(|ip| ip.is_ipv6());
     ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
+}
+
+pub(super) fn socket_addrs(host: &dyn Host, s: &str) -> std::io::Result<Vec<SocketAddr>> {
+    if let Ok(addr) = s.parse::<SocketAddr>() { return Ok(vec![addr]) }
+    let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, m.to_string());
+    let (name, port) = s.rsplit_once(':').ok_or_else(|| invalid("invalid socket address"))?;
+    host.resolve(name, port.parse().map_err(|_| invalid("invalid port value"))?)
 }
 
 fn proxy_bind(args: &[String]) -> Result<Option<(Template, bool)>, String> {

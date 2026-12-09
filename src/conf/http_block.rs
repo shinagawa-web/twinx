@@ -17,7 +17,7 @@ impl Builder<'_> {
             }
             let (mut peers, mut resolving) = (Vec::new(), Vec::new());
             for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
-                let (found, p) = http_peer(&s.args).map_err(|e| format!("{e} in {}", s.at))?;
+                let (found, p) = http_peer(self.host, &s.args).map_err(|e| format!("{e} in {}", s.at))?;
                 if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
                 match found {
                     Some((host, port, service)) => resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
