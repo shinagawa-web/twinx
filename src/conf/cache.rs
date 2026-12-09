@@ -241,12 +241,17 @@ pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>,
     Ok(Some((max as usize, inactive as u64)))
 }
 
+pub(super) fn cache_zone(names: &crate::vars::Names, zones: &Arc<HashMap<String, Arc<crate::cache::Zone>>>, directive: &str, a: &str) -> Result<Option<CacheZone>, String> {
+    match Template::parse_in(names, a)? {
+        t if t.fixed().is_none() => Ok(Some(CacheZone::Named(t, Arc::clone(zones)))),
+        _ => (a != "off").then(|| zones.get(a).cloned().map(CacheZone::Fixed).ok_or_else(|| format!("\"{directive}\" zone \"{a}\" is unknown"))).transpose(),
+    }
+}
+
 impl Builder<'_> {
-    pub(super) fn cache_zone(&self, directive: &str, a: &str) -> Result<Option<CacheZone>, String> {
-        match self.template(a)? {
-            t if t.fixed().is_none() => Ok(Some(CacheZone::Named(t, Arc::new(self.zones.clone())))),
-            _ => (a != "off").then(|| self.zones.get(a).cloned().map(CacheZone::Fixed).ok_or_else(|| format!("\"{directive}\" zone \"{a}\" is unknown"))).transpose(),
-        }
+    fn cache_zone_check(&self, directive: &str, a: &str) -> Result<(), String> {
+        if self.template(a)?.fixed().is_some() && a != "off" && !self.zones.contains_key(a) { return Err(format!("\"{directive}\" zone \"{a}\" is unknown")) }
+        Ok(())
     }
 
     pub(super) fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
@@ -265,10 +270,7 @@ impl Builder<'_> {
                 self.temp_path(&d.args[0], &level.uwsgi_temp_levels, Some(&d.at))?;
             }
             "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-            "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
-                let zone = self.runtime_cache_zone(&d.name, &Some(d.args[0].clone())).map_err(at)?;
-                match d.name.as_str() { "proxy_cache" => level.proxy_cache = zone, "scgi_cache" => level.scgi_cache = zone, "uwsgi_cache" => level.uwsgi_cache = zone, _ => level.fastcgi_cache = zone }
-            }
+            "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => self.cache_zone_check(&d.name, &d.args[0]).map_err(at)?,
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {
                 let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
                 let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
