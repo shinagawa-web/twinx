@@ -632,7 +632,7 @@ impl Builder<'_> {
             }
             let shared = plain.zone.is_some();
             let mut group = plain.build();
-            if shared && !crate::config::analyzing() {
+            if shared && !self.analysis {
                 let (load, at) = (group.sharing(), d.at.clone());
                 self.record_shm()(Box::new(move || load().map_err(|m| format!("{m} in {at}"))));
             }
@@ -640,7 +640,7 @@ impl Builder<'_> {
             self.stream_groups.push(Arc::new(group));
         }
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
-        let remembering: Vec<_> = self.stream_groups.iter().filter(|_| !crate::config::analyzing()).filter_map(|g| g.zone.as_ref().and_then(|z| zones.get_key_value(z)).map(|(name, size)| (Arc::clone(&g.memory), name.clone(), *size))).collect();
+        let remembering: Vec<_> = self.stream_groups.iter().filter(|_| !self.analysis).filter_map(|g| g.zone.as_ref().and_then(|z| zones.get_key_value(z)).map(|(name, size)| (Arc::clone(&g.memory), name.clone(), *size))).collect();
         for (slot, name, size) in remembering {
             self.record_shm()(Box::new(move || {
                 let _ = slot.set(crate::shm::zone(&format!("stream upstream {name}"), size).map_err(|m| format!("{m} for zone \"{name}\""))?);
@@ -668,7 +668,7 @@ impl Builder<'_> {
             if !level.tls.certificates.is_empty() || level.tls.reject_handshake {
                 if level.tls.stapling.0 && level.tls.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
             }
-            if !level.tls.certificates.is_empty() && !crate::config::analyzing() {
+            if !level.tls.certificates.is_empty() && !self.analysis {
                 if level.tls.keys.len() < level.tls.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", level.tls.certificates[level.tls.keys.len()].display())) }
                 let ocsp = level.tls.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
                 let mut options = crate::tls::Options { verify: level.tls.verify > 0, sessions: crate::tls::Sessions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, timeout: level.tls.session_timeout, ..server.sessions }, compress: level.tls.compress, ciphers: None, protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone(), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone(), tls13: None, ktls: false };
@@ -690,7 +690,7 @@ impl Builder<'_> {
                 let load = ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), server: ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named, trust, options } };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Stream(Box::new(load)))));
             }
-            if let Some(file) = level.tls.dhparam.as_ref().filter(|_| (!level.tls.certificates.is_empty() || level.tls.reject_handshake) && !crate::config::analyzing()) {
+            if let Some(file) = level.tls.dhparam.as_ref().filter(|_| (!level.tls.certificates.is_empty() || level.tls.reject_handshake) && !self.analysis) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
             servers.push(Arc::new(plain.build(level, StreamRuntime { level: server, tls: None, conn_zones: self.stream_conn_zones.clone() })));
@@ -728,7 +728,7 @@ impl Builder<'_> {
         for (i, d) in block.iter().enumerate() {
             if !stream_reads(d, ctx) {
                 check_unread(std::slice::from_ref(d), Some(context))?;
-                if !crate::config::analyzing() { return Err(format!("{} in {}", not_implemented(&d.name), d.at)) }
+                if !self.analysis { return Err(format!("{} in {}", not_implemented(&d.name), d.at)) }
                 continue;
             }
             self.check(d, ctx)?;
@@ -828,7 +828,7 @@ impl Builder<'_> {
                     let zone = ssl::ocsp_zone(&d.args[0]).map_err(at)?;
                     if let Some((name, size)) = zone.clone() {
                         let load = ssl::Load::OcspZone { name, size, at: d.at.clone() };
-                        if crate::config::analyzing() { load.run(&self.names)? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
+                        if self.analysis { load.run(&self.names)? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
                     }
                     p.tls.ocsp_cache = zone.map(|z| z.0);
                 }
@@ -892,7 +892,7 @@ impl Builder<'_> {
             let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
             p.proxy_tls.vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
             if on {
-                let load = ssl::StreamClientLoad { commands: p.proxy_tls.commands.clone(), protocols: p.proxy_tls.protocols, fixed, password: p.proxy_tls.files.2.clone(), verify: p.proxy_tls.verify.clone(), ciphers: p.proxy_tls.ciphers.clone(), reuse: p.proxy_tls.reuse, server_name: p.proxy_tls.server_name, analyzing: crate::config::analyzing() };
+                let load = ssl::StreamClientLoad { commands: p.proxy_tls.commands.clone(), protocols: p.proxy_tls.protocols, fixed, password: p.proxy_tls.files.2.clone(), verify: p.proxy_tls.verify.clone(), ciphers: p.proxy_tls.ciphers.clone(), reuse: p.proxy_tls.reuse, server_name: p.proxy_tls.server_name, analyzing: self.analysis };
                 let slot = Arc::new(std::sync::OnceLock::new());
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::StreamClient(Box::new(load), slot.clone()))));
                 p.proxy_tls.slot = Some(slot);

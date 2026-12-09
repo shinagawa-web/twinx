@@ -25,7 +25,7 @@ impl Builder<'_> {
                 if *declared == 0 { *declared = size }
                 if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{zone}\" conflicts with already declared size {declared} in {at}")) }
             }
-            if block.iter().any(|z| z.name == "zone") && !crate::config::analyzing() {
+            if block.iter().any(|z| z.name == "zone") && !self.analysis {
                 let (load, at) = (upstream.sharing(), d.at.clone());
                 self.record_shm()(Box::new(move || load().map_err(|m| format!("{m} in {at}"))));
             }
@@ -50,7 +50,8 @@ impl Builder<'_> {
             self.upstreams.insert(d.args[0].clone(), Arc::new(upstream));
         }
         if let Some(name) = upstream_zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
-        for (name, zone) in remembering.into_iter().filter(|_| !crate::config::analyzing()) {
+        let analysis = self.analysis;
+        for (name, zone) in remembering.into_iter().filter(|_| !analysis) {
             let (slot, size) = (Arc::clone(&self.upstreams.get(&name).ok_or("an upstream is shared before it is read")?.memory), upstream_zones[&zone]);
             self.record_shm()(Box::new(move || {
                 let _ = slot.set(crate::shm::zone(&format!("http upstream {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""))?);
@@ -101,7 +102,7 @@ impl Builder<'_> {
             if let Some(other) = learned.iter().find(|(_, zone)| *zone == learn.zone.0).map(|u| &u.0) { return Err(format!("sticky zone \"{}\" is already used in upstream \"{other}\" in {at}", learn.zone.0)) }
             learned.push((name.clone(), learn.zone.0.clone()));
             let (slot, named, size) = (Arc::clone(&learn.memory), format!("http sticky {}", learn.zone.0), learn.zone.1);
-            if !crate::config::analyzing() {
+            if !self.analysis {
                 self.record_shm()(Box::new(move || {
                     let _ = slot.set(crate::shm::zone(&named, size).map_err(|m| format!("{m} in {at}"))?);
                     Ok(())
