@@ -114,7 +114,7 @@ pub(super) fn stream_reads(d: &Directive, ctx: u16) -> bool {
     directives().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
 
-pub(super) fn stream_peer(args: &[String]) -> Result<Result<(crate::stream_proxy::Peer, Resolving), String>, String> {
+pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::stream_proxy::Peer, Resolving), String>, String> {
     let mut peer = crate::stream_proxy::Peer { name: args[0].clone(), addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
     let (mut resolve, mut service) = (false, None);
     for a in &args[1..] {
@@ -148,7 +148,7 @@ pub(super) fn stream_peer(args: &[String]) -> Result<Result<(crate::stream_proxy
         let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{}\"", args[0]))?;
         return Ok(Ok((peer, Some((host.to_string(), port, None)))))
     }
-    match stream_upstream(&args[0]) {
+    match stream_upstream(host, &args[0]) {
         Ok(addr) => peer.addr = addr,
         Err(m) if m.contains("not implemented") => return Err(format!("no port in upstream \"{}\"", args[0])),
         Err(m) => return Err(m),
@@ -156,12 +156,12 @@ pub(super) fn stream_peer(args: &[String]) -> Result<Result<(crate::stream_proxy
     Ok(Ok((peer, None)))
 }
 
-pub(super) fn stream_upstream(arg: &str) -> Result<SocketAddr, String> {
+pub(super) fn stream_upstream(host: &dyn Host, arg: &str) -> Result<SocketAddr, String> {
     if let Some(path) = arg.strip_prefix("unix:").filter(|p| !p.contains('$')) { return Ok(crate::unix::addr(Path::new(path))) }
     if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
     match port {
-        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => arg.to_socket_addrs().ok().and_then(|mut a| a.next()).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
+        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
         Some(_) => Err(format!("invalid port in upstream \"{arg}\"")),
         None => Err(format!("\"proxy_pass\" to the upstream \"{arg}\" is not implemented by twinx")),
     }
@@ -299,7 +299,7 @@ impl Builder<'_> {
                     continue
                 }
                 self.check(e, SUPS)?;
-                match stream_peer(&e.args) {
+                match stream_peer(self.host, &e.args) {
                     Ok(Ok((p, None))) => peers.push(p),
                     Ok(Ok((peer, Some((host, port, service))))) => resolving.push((crate::stream_proxy::Resolving { peer, host, port, service }, e.at.clone())),
                     Ok(Err(m)) => stream_unimplemented(&e.at, m)?,
@@ -344,7 +344,7 @@ impl Builder<'_> {
                 let udp = e.args[1..].iter().any(|p| p == "udp");
                 let addr = match e.args[0].strip_prefix("unix:") {
                     Some(path) => crate::unix::addr(Path::new(path)),
-                    None => listen_addr(&e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
+                    None => listen_addr(self.host, &e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
                 };
                 let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
                 let has = |w: &str| e.args[1..].iter().any(|a| a == w);
@@ -444,7 +444,7 @@ impl Builder<'_> {
                     s.pass_name = Some(d.args[0].clone());
                     match self.stream_groups.iter().find(|g| g.name.eq_ignore_ascii_case(&d.args[0])) {
                         Some(group) => s.group = Some(group.clone()),
-                        None => match stream_upstream(&d.args[0]) {
+                        None => match stream_upstream(self.host, &d.args[0]) {
                             Ok(addr) => s.pass = Some(addr),
                             Err(m) => stream_unimplemented(&d.at, m)?,
                         },
@@ -581,7 +581,7 @@ impl Builder<'_> {
                     Ok(pieces) => s.ret = Some(pieces),
                     Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
-                "set_real_ip_from" => s.real_ip_from.extend(real_ip_from(&d.args[0]).map_err(at)?),
+                "set_real_ip_from" => s.real_ip_from.extend(real_ip_from(self.host, &d.args[0]).map_err(at)?),
                 "proxy_protocol" => s.proxy_protocol = flag(d).map_err(at)?,
                 "proxy_timeout" => s.timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_requests" => s.requests = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
