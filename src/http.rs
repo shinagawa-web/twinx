@@ -1976,7 +1976,7 @@ fn replacement(rw: &Rewrite, r: &Request) -> (String, Option<String>) {
                 None => t.clone(),
             },
             Part::Var(v) => {
-                let value = Template(vec![part.clone()]).render(r, &Sent::default());
+                let value = Template::new(vec![part.clone()]).render(r, &Sent::default());
                 let capture = matches!(v, crate::vars::Var::User(n) if n.bytes().all(|c| c.is_ascii_digit()));
                 if capture && quoted && (args.is_some() || rw.redirect) { escape_args(&value) } else { value }
             }
@@ -2162,7 +2162,7 @@ fn grpc_level<'a>(level: &'a Level, r: &Request) -> Cow<'a, Level> {
     if !level.grpc { return Cow::Borrowed(level) }
     let mut headers = level.grpc_set_header.clone();
     let trailers = header(r, "te").is_some_and(|te| te.split(',').any(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("trailers")));
-    if trailers && !headers.iter().any(|h| h.0.eq_ignore_ascii_case("te")) { headers.push(("TE".into(), Template(vec![Part::Text("trailers".into())]), crate::conf::Written::default())) }
+    if trailers && !headers.iter().any(|h| h.0.eq_ignore_ascii_case("te")) { headers.push(("TE".into(), Template::new(vec![Part::Text("trailers".into())]), crate::conf::Written::default())) }
     let [connect, read, send] = level.grpc_timeouts;
     Cow::Owned(Level {
         proxy_h2: true, proxy_http_11: true, proxy_set_header: headers, proxy_buffer_size: level.grpc_buffer_size, proxy_buffering: false, proxy_request_buffering: false,
@@ -9794,7 +9794,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     }
 
     async fn resolved_url(url: &str, p: &Proxy, level: &Level, r: &Request) -> Result<(String, String, Arc<Upstream>), u16> {
-        let p = Proxy { url: Some(crate::vars::Template(vec![crate::vars::Part::Text(url.into())])), ..p.clone() };
+        let p = Proxy { url: Some(crate::vars::Template::new(vec![crate::vars::Part::Text(url.into())])), ..p.clone() };
         let (host, uri, _) = upstream_uri(&p, r, "").map_err(|_| 500u16)?;
         resolved(&host, uri, &p, level).await
     }
@@ -9818,7 +9818,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(block_on(resolved_url("http://example.net/x", &p, &Level::default(), &r)).err(), Some(502));
         let (_, _, up) = block_on(resolved_url("http://[::1]:82/x", &p, &Level::default(), &r)).unwrap();
         assert_eq!(up.peers[0].addr.to_string(), "[::1]:82");
-        let target = |p: &Proxy, url: &str| upstream_uri(&Proxy { url: Some(crate::vars::Template(vec![crate::vars::Part::Text(url.into())])), ..p.clone() }, &r, "");
+        let target = |p: &Proxy, url: &str| upstream_uri(&Proxy { url: Some(crate::vars::Template::new(vec![crate::vars::Part::Text(url.into())])), ..p.clone() }, &r, "");
         assert_eq!(target(&p, "HTTPS://u/y"), Ok(("u".into(), "/y".into(), true)));
         assert!(target(&p, "grpc://u").is_err());
         let grpc = Proxy { grpc: true, ..p.clone() };
@@ -9833,7 +9833,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn grpc_urls_with_variables() {
         let (_, r) = request("GET /a?b HTTP/1.0\n\n");
         let group = Arc::new(Upstream::new(Vec::new()));
-        let p = |url: &str| Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: Some(Template(vec![Part::Text(url.into())])), grpc: true, groups: [("u".to_string(), group.clone())].into(), implicit: Default::default() };
+        let p = |url: &str| Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: Some(Template::new(vec![Part::Text(url.into())])), grpc: true, groups: [("u".to_string(), group.clone())].into(), implicit: Default::default() };
         let to = |url: &str| upstream_uri(&p(url), &r, "").unwrap();
         assert_eq!(to("grpc://u"), ("u".into(), "/a?b".into(), false));
         assert_eq!(to("GRPCS://127.0.0.1:1"), ("127.0.0.1:1".into(), "/a?b".into(), true));
