@@ -711,6 +711,9 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
         command += ["-v", f"{workdir}:/testdir", "-e", "TMPDIR=/testdir", "-e", "TEST_NGINX_LEAVE=1"]
         run = ["sh", "-c", '"$@"; s=$?; if [ $s -eq 0 ]; then rm -rf /testdir/*; else ' + " ".join(OPEN_TESTDIR) + '; fi; '
                'exit $s', "sh"] + run
+    if name in ("h3_bpf.t", "h3_bpf_upgrade.t"):
+        command += ["-v", f"{Path(__file__).resolve().parent / 'h3trace'}:/trace:ro"]
+        run = ["sh", "/trace/run.sh", name] + run
     command += [tag] + run
     started = time.monotonic()
     try:
@@ -723,6 +726,8 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
         stderr = stderr if isinstance(stderr, str) else stderr.decode(errors="replace")
     seconds = time.monotonic() - started
     timed_out = status is None or (status == TIMEOUT_STATUS and seconds >= TIMEOUT)
+    if name in ("h3_bpf.t", "h3_bpf_upgrade.t"):
+        print(f"MARKS {name}\n" + "\n".join(x for x in stderr.splitlines() if x.startswith("MARK")), file=sys.stderr, flush=True)
     tests, planned, skip_all = parse_tap(stdout)
     result = {
         "file": name,

@@ -72,6 +72,11 @@ pub fn sockets() -> Vec<(std::os::fd::RawFd, SocketAddr)> {
     SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|s| (std::os::fd::AsRawFd::as_raw_fd(&s.0), s.1)).collect()
 }
 
+fn ident(fd: std::os::fd::RawFd) -> String {
+    let ino = std::fs::read_link(format!("/proc/self/fd/{fd}")).map(|p| p.display().to_string()).unwrap_or_default();
+    format!("fd={fd} {ino} cookie={:x}", socket_key(fd).and_then(Result::ok).unwrap_or(0))
+}
+
 pub fn bind(config: &Config) -> Result<(), String> {
     let mut key = [0; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key).map_err(|_| "RAND_bytes() failed".to_string())?;
@@ -79,6 +84,8 @@ pub fn bind(config: &Config) -> Result<(), String> {
     let mut sockets = SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let fresh = crate::bpf::grouped();
     let bound = open(config, &sockets, &fresh)?;
+    for (s, a) in sockets.iter() { crate::http::mark(&format!("master-closes {a} {}", ident(std::os::fd::AsRawFd::as_raw_fd(s)))); }
+    for (s, a) in &bound { crate::http::mark(&format!("master-opens {a} {}", ident(std::os::fd::AsRawFd::as_raw_fd(s)))); }
     *sockets = bound;
     Ok(())
 }
@@ -113,7 +120,9 @@ fn udp(addr: SocketAddr, reuseport: bool) -> std::io::Result<UdpSocket> {
 
 pub fn serve(config: &Arc<Config>, worker: usize) {
     let sockets = own(&SOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), worker);
+    for (fd, a) in self::sockets() { crate::http::mark(&format!("worker={worker} holds {a} {}", ident(fd))); }
     for (socket, addr) in sockets {
+        crate::http::mark(&format!("worker={worker} reads {addr} {}", ident(std::os::fd::AsRawFd::as_raw_fd(&socket))));
         let Some(endpoint) = endpoint(config, socket, addr) else { continue };
         let retry = crate::http::default_server(config, addr).level.quic_retry;
         crate::clock::spawn_local(accept(config.clone(), endpoint, addr, retry));
@@ -144,6 +153,7 @@ fn endpoint(config: &Arc<Config>, socket: UdpSocket, addr: SocketAddr) -> Option
     socket.set_nonblocking(true).ok()?;
     let ids = ServerIds { fd: std::os::fd::AsRawFd::as_raw_fd(&socket), logs: level.error_log.clone() };
     let socket = segmenting(quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket).ok()?, level.quic_gso);
+    let socket: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(Traced { name: format!("{addr} {}", ident(ids.fd)), inner: socket });
     let mut ends = quinn::EndpointConfig::new(reset);
     ends.cid_generator(move || Box::new(ids.clone()));
     quinn::Endpoint::new_with_abstract_socket(ends, Some(server), socket, Arc::new(quinn::TokioRuntime)).ok()
@@ -198,6 +208,54 @@ impl quinn_proto::ConnectionIdGenerator for ServerIds {
 
 fn segmenting(socket: Arc<dyn quinn::AsyncUdpSocket>, gso: bool) -> Arc<dyn quinn::AsyncUdpSocket> {
     if gso { socket } else { Arc::new(NoGso(socket)) }
+}
+
+#[derive(Debug)]
+struct Traced { inner: Arc<dyn quinn::AsyncUdpSocket>, name: String }
+
+impl Drop for Traced {
+    fn drop(&mut self) { crate::http::mark(&format!("endpoint-closed {}", self.name)); }
+}
+
+impl quinn::AsyncUdpSocket for Traced {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(&self, cx: &mut std::task::Context, bufs: &mut [std::io::IoSliceMut<'_>], meta: &mut [quinn::udp::RecvMeta]) -> std::task::Poll<std::io::Result<usize>> {
+        let got = self.inner.poll_recv(cx, bufs, meta);
+        if let std::task::Poll::Ready(Ok(n)) = &got {
+            for (buf, m) in bufs.iter().zip(meta.iter()).take(*n) {
+                for b in buf[..m.len].chunks(m.stride.max(1)) {
+                    let long = b[0] & 0x80 != 0;
+                    let id: String = b.iter().skip(if long { 6 } else { 1 }).take(8).map(|c| format!("{c:02x}")).collect();
+                    let kind = if long { ["initial", "0rtt", "handshake", "retry"][usize::from(b[0] >> 4 & 3)] } else { "short" };
+                    crate::http::mark(&format!("rx {} from={} {kind} dcid={id} len={} exiting={}", self.name, m.addr.port(), b.len(), crate::http::shutting()));
+                }
+            }
+        }
+        got
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 #[derive(Debug)]
@@ -510,7 +568,8 @@ async fn accept(config: Arc<Config>, endpoint: quinn::Endpoint, addr: SocketAddr
             () = crate::http::SHUTDOWN.notified(), if !crate::http::shutting() => continue,
             () = endpoint.wait_idle(), if crate::http::shutting() => None,
         };
-        let Some(incoming) = incoming else { break };
+        let Some(incoming) = incoming else { crate::http::mark(&format!("accept-loop-ends {addr}")); break };
+        crate::http::mark(&format!("incoming {addr} from={} exiting={}", incoming.remote_address().port(), crate::http::shutting()));
         let Some(incoming) = admitted(incoming, retry, crate::http::shutting()) else { continue };
         crate::shm::count(crate::shm::Stat::Accepted);
         crate::shm::count(crate::shm::Stat::Handled);
