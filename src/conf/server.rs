@@ -175,7 +175,7 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, logs, errors, pages, types, ifs, auth_sets, limits, conns, real_from, access, secure_link, headers, trailers, mirrors, browser, subs, disables, .. } = p;
+        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, logs, errors, pages, types, ifs, auth_sets, real_from, access, secure_link, headers, trailers, mirrors, browser, subs, disables, .. } = p;
         if let Some(logs) = logs { level.access_log = logs; }
         if let Some(errors) = errors { level.error_log = errors; }
         level.add_header = inherited(level.add_inherit[0], std::mem::take(&mut level.add_header), headers);
@@ -197,8 +197,6 @@ impl Builder<'_> {
         if let Some(sets) = auth_sets { level.auth_request_set = sets; }
         if let Some(subs) = subs { level.sub_filter = subs; }
         if let Some(d) = disables { level.gzip_disable = d; }
-        if let Some(limits) = limits { level.limit_req = limits; }
-        if let Some(conns) = conns { level.limit_conn = conns; }
         if let Some(from) = real_from { level.real_ip_from = from; }
         if let Some(access) = access { level.access = access; }
         if let Some(types) = types { level.types = Some(Arc::new(types)); }
