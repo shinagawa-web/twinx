@@ -156,3 +156,24 @@ fn resolver_timeout_millis() {
     let own = up("http { resolver 127.0.0.1:5353; upstream u { zone z 1m; server example.net:80 resolve; resolver 127.0.0.1:5354; resolver_timeout 200ms; } }").unwrap();
     assert_eq!(own.resolver.as_ref().unwrap().1, Duration::from_millis(200));
 }
+
+#[test]
+fn an_http_upstream_block_is_read_into_plain_data() {
+    use crate::conf::upstream::http_upstream;
+    let block = parse("upstream u {\nzone z 1m;\nleast_conn;\nkeepalive 4;\nserver 127.0.0.1:8081 weight=2;\nserver 127.0.0.1:8082 backup;\nserver example.net:80 resolve;\n}", Path::new("t.conf")).unwrap();
+    let plain = http_upstream(&crate::host::Os, &block[0]).unwrap();
+    assert_eq!(plain.name, "u");
+    assert_eq!(plain.peers.iter().map(|p| (p.addr.to_string(), p.weight, p.backup)).collect::<Vec<_>>(), [("127.0.0.1:8081".to_string(), 2, false), ("127.0.0.1:8082".to_string(), 1, true)]);
+    assert_eq!(plain.resolving.iter().map(|(r, at)| (r.host.as_str(), r.port, at.as_str())).collect::<Vec<_>>(), [("example.net", 80, "t.conf:7")]);
+    assert_eq!(plain.keepalive.as_ref().map(|k| k.max), Some(4));
+    assert_eq!(plain.balance, Balance::LeastConn);
+    assert_eq!(plain.zones, [("z".to_string(), 1 << 20, "t.conf:2".to_string())]);
+    let mut before = Upstream::new(plain.peers.clone());
+    (before.name, before.keepalive, before.balance) = ("u".into(), plain.keepalive.clone(), Balance::LeastConn);
+    before.resolving = plain.resolving.iter().map(|(r, _)| r.clone()).collect();
+    assert_eq!(format!("{:?}", plain.build()), format!("{before:?}"));
+    let empty = parse("upstream u {\nzone z;\n}", Path::new("t.conf")).unwrap();
+    assert_eq!(http_upstream(&crate::host::Os, &empty[0]).unwrap_err(), "no servers are inside upstream in t.conf:1");
+    let small = parse("upstream u {\nserver 127.0.0.1:1;\nzone z 1k;\n}", Path::new("t.conf")).unwrap();
+    assert_eq!(http_upstream(&crate::host::Os, &small[0]).unwrap_err(), "zone \"z\" is too small in t.conf:3");
+}
