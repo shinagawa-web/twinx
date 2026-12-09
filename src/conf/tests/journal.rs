@@ -165,3 +165,26 @@ fn a_failing_directive_load_stops_reading() {
         assert!(refused.warnings.is_empty(), "{refused:?}");
     }
 }
+
+fn names_config(tag: &str, n: usize, tail: &str) -> String {
+    format!("http {{ map $uri $tw1577{tag}_map{n} {{ default 1; }} geo $tw1577{tag}_geo{n} {{ default 1; }} split_clients $uri $tw1577{tag}_split{n} {{ * a; }} server {{ listen 127.0.0.1:8080; set $tw1577{tag}_set{n} 1; location ~ (?<tw1577{tag}_cap{n}>.+) {{ }} }} {tail} }}")
+}
+
+fn tables_show(tag: &str, n: usize) -> [bool; 4] {
+    [crate::map::find(&format!("tw1577{tag}_map{n}")).is_some(), crate::geo::find(&format!("tw1577{tag}_geo{n}")).is_some(), crate::split::find(&format!("tw1577{tag}_split{n}")).is_some(), crate::vars::set_has(&format!("tw1577{tag}_set{n}"))]
+}
+
+#[test]
+fn a_failed_build_leaves_the_installed_variable_tables_alone() {
+    let runs: Vec<_> = (0..4).map(|n| std::thread::spawn(move || {
+        build_text(&names_config("a", n, "")).unwrap();
+        build_text(&names_config("b", n, "server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/a.crt; ssl_certificate_key /nonexistent/twinx-journal/a.key; }")).unwrap_err();
+        build_text(&names_config("c", n, "server { listen 127.0.0.1:8081; log_not_found bogus; }")).unwrap_err();
+        assert_eq!(tables_show("a", n), [true; 4]);
+        for tag in ["b", "c"] {
+            assert_eq!(tables_show(tag, n), [false; 4]);
+            for name in ["set", "cap"] { assert!(crate::vars::Var::named(&format!("tw1577{tag}_{name}{n}")).is_none()) }
+        }
+    })).collect();
+    runs.into_iter().for_each(|r| r.join().unwrap());
+}
