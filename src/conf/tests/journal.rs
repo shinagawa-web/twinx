@@ -214,7 +214,7 @@ fn reading_asks_the_host_nothing() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let main = parse("events { worker_connections 64; } worker_processes 2; pid logs/a.pid; error_log stderr;", Path::new("t.conf")).unwrap();
-    let (read, _) = crate::config::analysis(|| super::super::read(&main, &dir, &Unasked, &Default::default()));
+    let read = super::super::read(&main, &dir, &Unasked, &Default::default(), Some(&mut Vec::new()));
     let read = read.unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(read.error, Ok(()));
     assert_eq!((read.config.workers, read.config.connections), (2, 64));
