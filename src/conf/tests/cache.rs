@@ -119,6 +119,17 @@ fn proxy_cache_zones() {
 }
 
 #[test]
+fn cache_zones_keep_the_module_that_declares_them() {
+    let used = "the shared memory zone \"Z\" is already declared for a different use";
+    assert_eq!(build_text("http {\nfastcgi_cache_path c keys_zone=Z:1m;\nserver {\nproxy_cache Z;\n}\n}").unwrap_err(), format!("{used} in t.conf:4"));
+    assert_eq!(build_text("http {\nproxy_cache_path c keys_zone=Z:1m;\nfastcgi_cache_path d keys_zone=Z:1m;\n}").unwrap_err(), format!("{used} in t.conf:3"));
+    assert_eq!(build_text("http {\nproxy_cache Z;\nfastcgi_cache_path d keys_zone=Z:1m;\n}").unwrap_err(), format!("{used} in t.conf:3"));
+    let same = build_text("http {\nproxy_cache_path c keys_zone=Z:1m;\nfastcgi_cache_path c keys_zone=Z:1m;\n}").unwrap_err();
+    assert!(same.starts_with("the same path name") && same.ends_with("in t.conf:3"), "{same}");
+    assert!(build_text("http {\nproxy_cache Z;\nproxy_cache_path c keys_zone=Z:1m;\nfastcgi_cache_path d keys_zone=F:1m;\nserver {\nfastcgi_cache F;\nproxy_cache Z;\n}\n}").is_ok());
+}
+
+#[test]
 fn proxy_temp_files() {
     let c = build_text("http { server { location / { } } server { proxy_temp_path /t; proxy_max_temp_file_size 0; proxy_temp_file_write_size 8k; location / { } location /b { proxy_temp_path u 2 1; } } }").unwrap();
     let settings = |l: &Level| (l.proxy_temp_path.clone(), l.proxy_temp_levels.clone(), l.proxy_max_temp_file_size, l.proxy_temp_file_write_size);

@@ -127,6 +127,7 @@ pub struct Zone {
     loader: Manager,
     pending: Mutex<Option<Vec<std::fs::ReadDir>>>,
     pub use_temp: bool,
+    pub tag: &'static str,
     entries: Mutex<HashMap<String, Entry>>,
     keys: OnceLock<Keys>,
 }
@@ -309,7 +310,7 @@ impl Zone {
     }
 
     pub fn unshared(dir: std::path::PathBuf, levels: &[usize], inactive: i64, limits: (u64, u64), (manager, loader, use_temp): (Manager, Manager, bool)) -> Zone {
-        Zone { keys: OnceLock::new(), dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, entries: Mutex::default() }
+        Zone { keys: OnceLock::new(), dir: Some(dir), levels: levels.to_vec(), inactive, limits, manager, loader, pending: Mutex::default(), use_temp, tag: "", entries: Mutex::default() }
     }
 
     pub fn share(&self, name: &str, size: u64) -> Result<(), String> {
@@ -684,7 +685,7 @@ mod tests {
 
     impl Default for Zone {
         fn default() -> Zone {
-            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, entries: Mutex::default(), keys: OnceLock::from(Keys::new(1 << 20).unwrap()) }
+            Zone { dir: None, levels: Vec::new(), inactive: 600, limits: (u64::MAX, 0), manager: Manager::default(), loader: Manager::default(), pending: Mutex::default(), use_temp: false, tag: "", entries: Mutex::default(), keys: OnceLock::from(Keys::new(1 << 20).unwrap()) }
         }
     }
 
