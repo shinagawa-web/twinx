@@ -184,7 +184,7 @@ impl Builder<'_> {
                 let version = ["1.0", "1.1", "2"].iter().position(|v| *v == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"proxy_http_version\" directive, it must be \"1.0\", \"1.1\" or \"2\"", d.args[0])))?;
                 (level.proxy_http_11, level.proxy_h2) = (version > 0, version == 2);
             }
-            "proxy_bind" => level.proxy_bind = proxy_bind(&d.args).map_err(at)?,
+            "proxy_bind" => level.proxy_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "proxy_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
                 (Ok(n @ 1..), Ok(size @ 1..)) => level.proxy_buffers = (n as usize, size as usize),
                 _ => return Err(invalid()),
@@ -207,7 +207,7 @@ impl Builder<'_> {
             "proxy_pass_header" => passed.get_or_insert_default().push(d.args[0].to_ascii_lowercase()),
             "proxy_method" => level.proxy_method = Some(self.template(&d.args[0]).map_err(at)?),
             "proxy_set_body" => level.proxy_set_body = Some(self.template(&d.args[0]).map_err(at)?),
-            "proxy_limit_rate" => level.proxy_limit_rate = size_value(&d.args[0]).map_err(at)?,
+            "proxy_limit_rate" => level.proxy_limit_rate = size_value(&self.names, &d.args[0]).map_err(at)?,
             _ => return Ok(false),
         }
         Ok(true)
