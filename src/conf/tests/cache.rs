@@ -409,7 +409,7 @@ fn cache_paths_read_plain_zone_specs() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let main = parse("events { } http { proxy_cache_path c/ levels=1:2 keys_zone=Z:1m inactive=30s max_size=5m use_temp_path=off; fastcgi_cache_path f keys_zone=F:2m; }", Path::new("t.conf")).unwrap();
-    let read = super::super::read(&main, &dir, &crate::host::Os, &Default::default(), None).unwrap_or_else(|r| panic!("{}", r.error));
+    let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
     let manager = crate::cache::Manager::default();
     assert_eq!(read.zones["Z"], super::super::cache::CacheZonePlain { path: dir.join("c"), levels: vec![1, 2], size: 1 << 20, inactive: 30, limits: (5 << 20, 0), manager: (manager, manager, false), tag: "proxy" });
     assert_eq!(read.zones["F"], super::super::cache::CacheZonePlain { path: dir.join("f"), levels: Vec::new(), size: 2 << 20, inactive: 600, limits: (u64::MAX, 0), manager: (manager, manager, true), tag: "fastcgi" });

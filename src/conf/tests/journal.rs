@@ -214,8 +214,22 @@ fn reading_asks_the_host_nothing() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let main = parse("events { worker_connections 64; } worker_processes 2; pid logs/a.pid; error_log stderr;", Path::new("t.conf")).unwrap();
-    let read = super::super::read(&main, &dir, &Unasked, &Default::default(), Some(&mut Vec::new()));
+    let read = super::super::read(&main, &dir, &Unasked, Some(&mut Vec::new()));
     let read = read.unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(read.error, Ok(()));
     assert_eq!((read.config.workers, read.config.connections), (2, 64));
+}
+
+#[test]
+fn reading_keeps_unprovided_names_plain_and_building_hands_them_to_the_caller() {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = parse("events { } http { server { return 200 \"$upstream_cache_etag $upstream_cache_etag $grpc_internal_trailers\"; } }", Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, Some(&mut Vec::new())).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.unprovided, ["upstream_cache_etag", "grpc_internal_trailers"]);
+    assert!(read.names.unprovided.lock().unwrap().is_empty());
+    let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let config = super::super::build_read(read, &unprovided).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(*unprovided.lock().unwrap(), ["upstream_cache_etag", "grpc_internal_trailers"]);
+    assert!(std::sync::Arc::ptr_eq(&config.servers[0].tables.names.unprovided, &unprovided));
 }
