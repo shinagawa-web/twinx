@@ -850,7 +850,10 @@ impl Builder<'_> {
                     l.push(d.args.clone());
                     stream_conn_limits(l, &self.stream_conn_zones).map_err(at)?;
                 }
-                "open_log_file_cache" => (s.log_cache, p.open_log_file_cache) = (log_cache(&d.args).map_err(at)?, Some(d.args.clone())),
+                "open_log_file_cache" => {
+                    p.open_log_file_cache = Some(d.args.clone());
+                    s.log_cache = self.runtime_log_cache(&p.open_log_file_cache).map_err(at)?;
+                }
                 "log_format" => {
                     if self.stream_formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
                     let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;

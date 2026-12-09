@@ -514,3 +514,11 @@ fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() 
     let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::conn_limit(&args, &[], &zones).unwrap()], ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
+
+#[test]
+fn stream_open_log_file_cache_is_built_from_its_plain_value() {
+    let args = ["max=3", "inactive=20s", "min_uses=2", "valid=1m"].map(String::from);
+    let c = build_text("stream { open_log_file_cache max=3 inactive=20s min_uses=2 valid=1m; server { listen 9000; return 1; } }").unwrap();
+    assert_eq!(format!("{:?}", c.stream[0].log_cache), format!("{:?}", log_cache(&args).unwrap()));
+    assert!(build_text("stream { open_log_file_cache max=0; }").unwrap_err().contains("\"open_log_file_cache\" must have \"max\" parameter in t.conf:1"));
+}
