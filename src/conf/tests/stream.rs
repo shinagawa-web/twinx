@@ -462,10 +462,10 @@ fn stream_plain_level_values_are_inherited_by_servers_and_applied_as_before() {
     }).collect();
     assert_eq!(levels.iter().map(|l| (l.timeout, l.connect_timeout, l.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);
     let mut after = crate::stream_proxy::Server::default();
-    levels[0].clone().apply(&mut after);
+    levels[0].clone().apply(&mut after, &[]);
     let before = crate::stream_proxy::Server { timeout: Duration::from_secs(7), connect_timeout: Duration::from_secs(2), nodelay: false, ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
-    assert_eq!(format!("{:?}", { let mut s = crate::stream_proxy::Server::default(); StreamLevel::default().apply(&mut s); s }), format!("{:?}", crate::stream_proxy::Server::default()));
+    assert_eq!(format!("{:?}", { let mut s = crate::stream_proxy::Server::default(); StreamLevel::default().apply(&mut s, &[]); s }), format!("{:?}", crate::stream_proxy::Server::default()));
     let c = build_text("stream { proxy_timeout 5s; proxy_connect_timeout 2s; tcp_nodelay off; server { listen 9000; proxy_timeout 7s; return a; } server { listen 9001; return b; } }").unwrap();
     assert_eq!(c.stream.iter().map(|s| (s.timeout, s.connect_timeout, s.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);
 }
@@ -478,7 +478,7 @@ fn stream_tls_and_proxy_tls_level_values_are_inherited_by_servers_and_applied_as
     let mut level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..StreamLevel::default() };
     (level.tls.prefer, level.proxy_tls.ciphers) = (true, Some("HIGH".into()));
     let mut after = crate::stream_proxy::Server::default();
-    level.apply(&mut after);
+    level.apply(&mut after, &[]);
     let before = crate::stream_proxy::Server { prefer: true, proxy_ssl_ciphers: Some("HIGH".into()), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
@@ -493,8 +493,24 @@ fn stream_session_timeout_and_shared_session_cache_are_inherited_by_servers_and_
     let mut level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..StreamLevel::default() };
     (level.tls.session_timeout, level.tls.session_cache, level.tls.stapling.1.verify) = (120, StreamSessionCache { on: true, builtin: 100, shared: Some(("ST".into(), 1 << 20)) }, true);
     let mut after = crate::stream_proxy::Server::default();
-    level.apply(&mut after);
+    level.apply(&mut after, &[]);
     let mut before = crate::stream_proxy::Server { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     (before.sessions.cache, before.sessions.builtin, before.sessions.timeout, before.stapling.1.verify) = (true, 100, 120, true);
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+}
+
+#[test]
+fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() {
+    use crate::conf::stream::StreamLevel;
+    let c = build_text("stream { limit_conn_zone $remote_addr zone=c:1m; allow 127.0.0.1; limit_conn c 2; server { listen 9000; return a; } }").unwrap();
+    assert_eq!((c.stream[0].access.len(), c.stream[0].conn_limits.len()), (1, 1));
+    let block = parse("limit_conn_zone $remote_addr zone=c:1m;", Path::new("t.conf")).unwrap();
+    let zones = crate::limit::declare_conn_with(&block, 0, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::Load| {}).unwrap();
+    let args = vec!["c".to_string(), "2".to_string()];
+    let top = StreamLevel { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![args.clone()], ..StreamLevel::default() };
+    let level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..top.clone() };
+    let mut after = crate::stream_proxy::Server::default();
+    level.apply(&mut after, &zones);
+    let before = crate::stream_proxy::Server { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::conn_limit(&args, &[], &zones).unwrap()], ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
