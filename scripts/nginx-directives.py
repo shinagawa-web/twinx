@@ -10,7 +10,7 @@ import tempfile
 TAG = "release-1.30.6"
 REPO = "https://github.com/nginx/nginx"
 DIRS = ["core", "event", "http", "stream", "mail"]
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "nginx_directives.rs")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "engine", "src", "nginx_directives.rs")
 
 CONTEXTS = {
     "NGX_MAIN_CONF": "Main",

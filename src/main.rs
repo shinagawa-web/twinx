@@ -1,3 +1,5 @@
+use twinx_engine::{config, nginx_directives, nginx_variables};
+
 mod auth;
 mod autoindex;
 mod charset;
@@ -28,7 +30,6 @@ mod sub;
 mod ssi;
 mod limit;
 mod proxy_protocol;
-mod config;
 mod h2;
 mod h3;
 mod http;
@@ -39,13 +40,9 @@ mod lua_directives;
 mod mail;
 mod stream_proxy;
 mod mp4;
-#[allow(dead_code)]
-mod nginx_directives;
 mod ofc;
 #[allow(dead_code)]
 mod pkcs11;
-#[allow(dead_code)]
-mod nginx_variables;
 mod ocsp;
 #[allow(dead_code)]
 mod openssl_conf;
