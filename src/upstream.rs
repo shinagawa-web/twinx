@@ -787,12 +787,16 @@ mod tests {
         assert!((0..50).all(|k| { let a = addr(&three, k); a == three.peers[2].addr || a == addr(&two, k) }));
     }
 
+    fn declared() -> crate::vars::Names {
+        crate::vars::Names { user: ["a", "b", "x", "y"].map(String::from).to_vec(), ..Default::default() }
+    }
+
     #[test]
     fn a_drained_server_takes_only_sticky_requests() {
         let mut u = peers(3, 1);
         for (i, p) in u.peers.iter_mut().enumerate() { p.route = Some(i.to_string()) }
         (u.peers[0].down, u.peers[0].drain) = (true, true);
-        u.sticky_route = vec![Template::parse("$x").unwrap()];
+        u.sticky_route = vec![Template::parse_in(&declared(), "$x").unwrap()];
         let pick = |u: &Upstream, route: &str| u.choose(&mut [false; 3], &mut u.hashed([127, 0, 0, 1].into(), &[], |_| route.into()));
         assert!((0..6).all(|_| pick(&u, "") != Some(0)));
         assert_eq!([(); 3].map(|_| pick(&u, "0")), [Some(0); 3]);
@@ -863,7 +867,7 @@ mod tests {
         u.learn(0, None, Some("s"), &mut held);
         drop(held);
         assert_eq!(u.sticky_learn.as_ref().unwrap().server("s"), Some(u.peers[0].sticky_id()));
-        let err = |a: &str| Learn::parse(&crate::vars::Names::default(), &args(a)).unwrap_err();
+        let err = |a: &str| Learn::parse(&declared(), &args(a)).unwrap_err();
         assert_eq!(err("create=$a zone=z:1m"), "\"sticky\" directive \"lookup\" parameter is not specified");
         assert_eq!(err("lookup=$a zone=z:1m"), "\"sticky\" directive \"create\" parameter is not specified");
         assert_eq!(err("lookup=$a create=$b"), "\"sticky\" directive \"zone\" parameter is not specified");
@@ -881,8 +885,8 @@ mod tests {
     #[test]
     fn a_sticky_cookie_is_read_and_written_as_nginx_does() {
         let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
-        let c = StickyCookie::parse(&crate::vars::Names::default(), &["s".into(), "domain=$x".into(), "path=/".into(), "expires=1h 3m".into(), "secure".into(), "httponly".into(), "samesite=$y".into()]).unwrap();
-        let header = |x: &str, y: &str| c.header("id", |t| if t == &Template::parse("$x").unwrap() { x.into() } else { y.into() }, 0);
+        let c = StickyCookie::parse(&declared(), &["s".into(), "domain=$x".into(), "path=/".into(), "expires=1h 3m".into(), "secure".into(), "httponly".into(), "samesite=$y".into()]).unwrap();
+        let header = |x: &str, y: &str| c.header("id", |t| if t == &Template::parse_in(&declared(), "$x").unwrap() { x.into() } else { y.into() }, 0);
         assert_eq!(header("a.b", "LAX"), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; domain=a.b; httponly; secure; samesite=LAX; path=/");
         assert_eq!(header("", "bogus"), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; httponly; secure; samesite=strict; path=/");
         assert_eq!(header("", ""), "s=id; expires=Thu, 01-Jan-70 01:03:00 GMT; max-age=3780; httponly; secure; path=/");
@@ -902,7 +906,7 @@ mod tests {
     fn a_sticky_route_picks_its_server_while_it_can_take_the_request() {
         let mut u = peers(3, 1);
         (u.peers[1].route, u.peers[2].route, u.peers[2].max_conns) = (Some("b".into()), Some("c".into()), 1);
-        u.sticky_route = vec![Template::parse("$x").unwrap(), Template::parse("$y").unwrap()];
+        u.sticky_route = vec![Template::parse_in(&declared(), "$x").unwrap(), Template::parse_in(&declared(), "$y").unwrap()];
         let pick = |u: &Upstream, values: [&str; 2], tried: &mut [bool]| u.choose(tried, &mut u.hashed([127, 0, 0, 1].into(), &[], |t| values[(t != &u.sticky_route[0]) as usize].into()));
         assert_eq!([(); 3].map(|_| pick(&u, ["", "b"], &mut [false; 3])), [Some(1); 3]);
         assert_eq!(pick(&u, ["c", "b"], &mut [false; 3]), Some(2));
@@ -917,7 +921,7 @@ mod tests {
         let mut u = peers(4, 1);
         (u.peers[2].backup, u.peers[3].backup) = (true, true);
         (u.peers[0].route, u.peers[2].route, u.peers[3].route) = (Some("a".into()), Some("b".into()), Some("a".into()));
-        u.sticky_route = vec![Template::parse("$x").unwrap()];
+        u.sticky_route = vec![Template::parse_in(&declared(), "$x").unwrap()];
         let mut h = u.hashed([127, 0, 0, 1].into(), &[], |_| "b".into());
         let mut tried = [false; 4];
         let first = u.choose(&mut tried, &mut h).unwrap();
