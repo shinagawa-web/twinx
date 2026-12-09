@@ -118,7 +118,7 @@ fetch() {
 }
 
 manifests() {
-  (cd "$1" && for f in Cargo.lock Cargo.toml vendor/*/Cargo.toml; do
+  (cd "$1" && for f in Cargo.lock Cargo.toml crates/*/Cargo.toml vendor/*/Cargo.toml; do
     if [ -L "$f" ] || { [ "$f" != "${f#vendor/}" ] && { [ -L vendor ] || [ -L "${f%/Cargo.toml}" ]; }; }; then
       echo "link $f"
     elif [ -f "$f" ]; then

@@ -1437,7 +1437,7 @@ class TestStates(unittest.TestCase):
         for path in (".github/workflows/ci.yml", "harness/ci.sh"):
             self.assertNotIn("HEAD^", (run_tests.REPO / path).read_text(), path)
         checkouts = text.split("uses: actions/checkout@v7")[1:]
-        self.assertEqual(len(checkouts), 3)
+        self.assertEqual(len(checkouts), 4)
         for checkout in checkouts:
             self.assertIn("ref: ${{ github.event.pull_request.head.sha }}", checkout.split("- ", 1)[0])
         self.assertEqual(text.count("harness/ci.sh merge_base"), 2)
