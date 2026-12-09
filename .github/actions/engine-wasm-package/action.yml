@@ -1,5 +1,5 @@
 name: Package twinx-engine-wasm
-description: Runs the pinned wasm-bindgen over the built twinx_engine_wasm.wasm, writes package.json into crates/engine-wasm/pkg and smoke-tests it in node
+description: Runs the pinned wasm-bindgen over the built twinx_engine_wasm.wasm, writes package.json into crates/engine-wasm/pkg and tests it in node and in Chrome
 outputs:
   version:
     description: the twinx-engine-wasm version written into package.json
@@ -38,7 +38,7 @@ runs:
         mkdir -p "$RUNNER_TEMP/wasm-bindgen"
         tar -xzf "$tgz" -C "$RUNNER_TEMP/wasm-bindgen" --strip-components=1 "wasm-bindgen-$V-x86_64-unknown-linux-musl/wasm-bindgen"
 
-    - name: Package twinx-engine-wasm and smoke-test it in node
+    - name: Package twinx-engine-wasm and test it in node and Chrome
       id: package
       shell: bash
       run: |
@@ -49,4 +49,5 @@ runs:
         node -e 'const [src, out, v] = process.argv.slice(1); const p = JSON.parse(require("fs").readFileSync(src, "utf8")); require("fs").writeFileSync(out, JSON.stringify({ name: p.name, version: v, ...p }, null, 2) + "\n")' crates/engine-wasm/package.json "$pkg/package.json" "$v"
         ls -l "$pkg"
         node crates/engine-wasm/tests/smoke.mjs
+        node crates/engine-wasm/tests/browser.mjs
         echo "version=$v" >> "$GITHUB_OUTPUT"
