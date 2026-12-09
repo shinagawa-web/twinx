@@ -402,3 +402,21 @@ fn resolver_timeout_millis() {
     let c = build_text("stream { upstream u { zone z 1m; resolver 127.0.0.1; resolver_timeout 200ms; server example.net:80 resolve; } server { listen 127.0.0.1:9000; proxy_pass u; } }").unwrap();
     assert_eq!(c.stream[0].group.as_ref().unwrap().resolver.as_ref().unwrap().1, Duration::from_millis(200));
 }
+
+#[test]
+fn a_stream_server_block_is_read_into_plain_data() {
+    use crate::conf::stream::stream_server;
+    let block = parse("server {\nlisten 127.0.0.1:9000 ssl default_server;\nlisten 127.0.0.1:9001 udp reuseport;\nlisten 127.0.0.1:9002 proxy_protocol accept_filter=dataready;\nreturn 1;\n}", Path::new("t.conf")).unwrap();
+    let mut ignored = Vec::new();
+    let server = stream_server(&crate::host::Os, &block[0], &[], &mut ignored).unwrap();
+    let a: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let b: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+    let c: SocketAddr = "127.0.0.1:9002".parse().unwrap();
+    assert_eq!((server.listen.clone(), server.udp_listen.clone(), server.ssl_listen.clone(), server.proxy_protocol_listen.clone(), server.defaults.clone()), (vec![a, c], vec![b], vec![a], vec![c], vec![a]));
+    assert_eq!(server.binds, [(b, true), (c, false)]);
+    assert_eq!((server.sockets.len(), server.udp_sockets.len()), (0, 1));
+    assert_eq!(ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:4"]);
+    assert_eq!(stream_server(&crate::host::Os, &block[0], &[a], &mut ignored).unwrap_err(), "a duplicate default server for 127.0.0.1:9000 in t.conf:2");
+    let empty = parse("server {\nreturn 1;\n}", Path::new("t.conf")).unwrap();
+    assert_eq!(stream_server(&crate::host::Os, &empty[0], &[], &mut ignored).unwrap_err(), "no \"listen\" is defined for server in t.conf:1");
+}

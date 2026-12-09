@@ -38,6 +38,16 @@ fn proxy_pass_slash_mismatches() {
 }
 
 #[test]
+fn fastcgi_traps_same_on_reload_and_in_parallel() {
+    let warned = || crate::config::analysis(|| build_text("http { server {\nlocation /x { fastcgi_pass 127.0.0.1:9000; }\n} }").unwrap().conflicts).0;
+    let first = warned();
+    assert_eq!(first.len(), 1);
+    assert_eq!(warned(), first);
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(warned)).collect();
+    for t in threads { assert_eq!(t.join().unwrap(), first); }
+}
+
+#[test]
 fn fastcgi_traps_found() {
     let warned = |text: &str| crate::config::analysis(|| build_text(&format!("http {{ server {{\n{text}\n}} }}")).unwrap().conflicts).0;
     let script = "fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;";

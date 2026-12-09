@@ -167,6 +167,64 @@ pub(super) fn stream_upstream(host: &dyn Host, arg: &str) -> Result<SocketAddr, 
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct StreamServer {
+    pub listen: Vec<SocketAddr>,
+    pub sockets: Vec<(SocketAddr, Listening)>,
+    pub udp_listen: Vec<SocketAddr>,
+    pub udp_sockets: Vec<(SocketAddr, Listening)>,
+    pub binds: Vec<(SocketAddr, bool)>,
+    pub proxy_protocol_listen: Vec<SocketAddr>,
+    pub ssl_listen: Vec<SocketAddr>,
+    pub defaults: Vec<SocketAddr>,
+}
+
+pub(super) struct StreamRuntime {
+    level: crate::stream_proxy::Server,
+    tls: Option<Arc<crate::tls::ServerTls>>,
+}
+
+impl StreamServer {
+    fn build(self, runtime: StreamRuntime) -> crate::stream_proxy::Server {
+        let mut server = runtime.level;
+        (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (self.listen, self.sockets, self.udp_listen, self.udp_sockets);
+        (server.binds, server.proxy_protocol_listen, server.ssl_listen, server.defaults) = (self.binds, self.proxy_protocol_listen, self.ssl_listen, self.defaults);
+        server.tls = runtime.tls;
+        server
+    }
+}
+
+pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[SocketAddr], ignored: &mut Vec<String>) -> Result<StreamServer, String> {
+    let inner = d.block.as_deref().unwrap_or_default();
+    let mut server = StreamServer::default();
+    let mut seen: Vec<(SocketAddr, bool)> = Vec::new();
+    for e in inner.iter().filter(|e| e.name == "listen") {
+        let udp = e.args[1..].iter().any(|p| p == "udp");
+        let addr = match e.args[0].strip_prefix("unix:") {
+            Some(path) => crate::unix::addr(Path::new(path)),
+            None => listen_addr(host, &e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
+        };
+        let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
+        let has = |w: &str| e.args[1..].iter().any(|a| a == w);
+        let clashes = [("fastopen", params.opts.fastopen.is_some()), ("backlog", params.backlog.is_some()), ("deferred", params.opts.deferred), ("multipath", params.opts.multipath), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
+        if let Some((p, _)) = clashes.iter().find(|c| udp && c.1) { return Err(format!("\"listen\" directive \"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
+        for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
+        if params != Listening::default() { if udp { server.udp_sockets.push((addr, params)) } else { server.sockets.push((addr, params)) } }
+        if seen.contains(&(addr, udp)) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
+        seen.push((addr, udp));
+        if udp { server.udp_listen.push(addr) } else { server.listen.push(addr) }
+        if e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str())) { server.binds.push((addr, udp)) }
+        if has("proxy_protocol") { server.proxy_protocol_listen.push(addr) }
+        if has("ssl") { server.ssl_listen.push(addr) }
+        if has("default_server") {
+            if defaults.contains(&addr) { return Err(format!("a duplicate default server for {} in {}", crate::unix::show(&addr), e.at)) }
+            server.defaults.push(addr);
+        }
+    }
+    if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
+    Ok(server)
+}
+
 impl Builder<'_> {
     pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::stream_proxy::Server>>, String> {
         check_stream_variables(block)?;
@@ -341,32 +399,9 @@ impl Builder<'_> {
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
             let inner = d.block.as_deref().unwrap_or_default();
             let mut server = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
-            let mut seen: Vec<(SocketAddr, bool)> = Vec::new();
-            for e in inner.iter().filter(|e| e.name == "listen") {
-                let udp = e.args[1..].iter().any(|p| p == "udp");
-                let addr = match e.args[0].strip_prefix("unix:") {
-                    Some(path) => crate::unix::addr(Path::new(path)),
-                    None => listen_addr(self.host, &e.args[0]).map_err(|m| format!("{m} in {}", e.at))?,
-                };
-                let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
-                let has = |w: &str| e.args[1..].iter().any(|a| a == w);
-                let clashes = [("fastopen", params.opts.fastopen.is_some()), ("backlog", params.backlog.is_some()), ("deferred", params.opts.deferred), ("multipath", params.opts.multipath), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
-                if let Some((p, _)) = clashes.iter().find(|c| udp && c.1) { return Err(format!("\"listen\" directive \"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
-                for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { self.ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
-                if params != crate::conf::Listening::default() { if udp { server.udp_sockets.push((addr, params)) } else { server.sockets.push((addr, params)) } }
-                if seen.contains(&(addr, udp)) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
-                seen.push((addr, udp));
-                if udp { server.udp_listen.push(addr) } else { server.listen.push(addr) }
-                if e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str())) { server.binds.push((addr, udp)) }
-                if e.args[1..].iter().any(|p| p == "proxy_protocol") { server.proxy_protocol_listen.push(addr) }
-                if e.args[1..].iter().any(|p| p == "ssl") { server.ssl_listen.push(addr) }
-                if e.args[1..].iter().any(|p| p == "default_server") {
-                    if servers.iter().any(|s| s.defaults.contains(&addr)) { return Err(format!("a duplicate default server for {} in {}", crate::unix::show(&addr), e.at)) }
-                    server.defaults.push(addr);
-                }
-            }
-            if !inner.iter().any(|e| e.name == "listen") { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
-            if server.listen.is_empty() && server.udp_listen.is_empty() { continue }
+            let defaults: Vec<SocketAddr> = servers.iter().flat_map(|s| s.defaults.iter().copied()).collect();
+            let plain = stream_server(self.host, d, &defaults, &mut self.ignored)?;
+            if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             if !server.certificates.is_empty() {
                 if [1, 2].contains(&server.verify) && server.client_certificate.is_none() && server.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
                 if server.ocsp.is_some() && server.verify == 3 { return Err("\"ssl_ocsp\" is incompatible with \"ssl_verify_client optional_no_ca\"".into()) }
@@ -376,6 +411,7 @@ impl Builder<'_> {
                 if let Some(file) = server.dhparam.as_ref().filter(|_| !crate::config::analyzing()) { crate::tls::dhparam(file)?; }
                 if server.stapling.0 && server.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
             }
+            let mut tls = None;
             if !server.certificates.is_empty() && !crate::config::analyzing() {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let ocsp = server.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: server.ocsp_responder.clone(), cache: server.ocsp_cache.clone() });
@@ -394,9 +430,9 @@ impl Builder<'_> {
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                server.tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| (server.certificate_cache.clone(), self.prefix)), &trust, options)?.with_alpns(server.alpn.clone())));
+                tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| (server.certificate_cache.clone(), self.prefix)), &trust, options)?.with_alpns(server.alpn.clone())));
             }
-            servers.push(Arc::new(server));
+            servers.push(Arc::new(plain.build(StreamRuntime { level: server, tls })));
             ats.push(&d.at);
         }
         let ssl: Vec<SocketAddr> = servers.iter().flat_map(|s| s.ssl_listen.clone()).collect();
