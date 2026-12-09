@@ -1,54 +1,121 @@
 use super::*;
 
+#[derive(Debug, Clone)]
+pub(super) struct MailServer {
+    pub listen: Vec<SocketAddr>,
+    pub sockets: Vec<(SocketAddr, Listening)>,
+    pub binds: Vec<SocketAddr>,
+    pub protocol: crate::mail::Protocol,
+    pub name: String,
+    pub capabilities: Vec<String>,
+    pub auth: u8,
+    pub starttls: crate::mail::Starttls,
+    pub ssl: Vec<SocketAddr>,
+    pub verify: u8,
+    pub pass_client_cert: bool,
+    pub max_errors: u32,
+    pub timeout: Duration,
+    pub proxy_timeout: Duration,
+    pub auth_http: Option<crate::mail::AuthHttp>,
+    pub pass_error_message: bool,
+    pub proxy_protocol: Vec<SocketAddr>,
+    pub real_ip_from: Vec<crate::geo::Net>,
+    pub send_proxy_protocol: bool,
+    pub smtp_auth: bool,
+    pub xclient: bool,
+    pub auth_http_headers: String,
+    pub resolver_timeout: Duration,
+    pub client_buffer: usize,
+    pub imap_client_buffer: usize,
+    pub proxy_buffer: usize,
+    pub auth_http_timeout: Duration,
+    pub greeting_delay: Duration,
+}
+
+pub(super) struct MailRuntime {
+    error_log: Vec<(Arc<crate::log::Log>, usize)>,
+    resolver: Option<Arc<Resolver>>,
+    tls: Option<Arc<crate::tls::ServerTls>>,
+}
+
+impl MailServer {
+    fn build(self, runtime: MailRuntime) -> crate::mail::Server {
+        let mut server = crate::mail::Server::new(self.listen, self.protocol, self.name, &self.capabilities, self.auth);
+        (server.sockets, server.binds) = (self.sockets, self.binds);
+        server.timeout = self.timeout;
+        server.proxy_timeout = self.proxy_timeout;
+        server.pass_error_message = self.pass_error_message;
+        server.max_errors = self.max_errors;
+        (server.proxy_protocol, server.send_proxy_protocol, server.smtp_auth, server.xclient) = (self.proxy_protocol, self.send_proxy_protocol, self.smtp_auth, self.xclient);
+        server.auth_http_headers = self.auth_http_headers;
+        server.real_ip_from = self.real_ip_from;
+        server.resolver = runtime.resolver.map(|r| (r, self.resolver_timeout));
+        server.client_buffer = self.client_buffer;
+        (server.imap_client_buffer, server.proxy_buffer, server.auth_http_timeout) = (self.imap_client_buffer, self.proxy_buffer, self.auth_http_timeout);
+        server.greeting_delay = self.greeting_delay;
+        server.auth_http = self.auth_http;
+        server.error_log = runtime.error_log;
+        server.starttls = self.starttls;
+        (server.ssl, server.verify, server.pass_client_cert) = (self.ssl, self.verify, self.pass_client_cert);
+        server.tls = runtime.tls;
+        server
+    }
+}
+
+pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<SocketAddr>) -> Result<(MailServer, Option<String>), String> {
+    use crate::mail::{Protocol, Starttls};
+    let inner = d.block.as_deref().unwrap_or_default();
+    let mut listen = Vec::new();
+    let mut guessed = None;
+    let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
+    let (mut sockets, mut binds) = (Vec::new(), Vec::new());
+    for e in inner.iter().filter(|e| e.name == "listen") {
+        let addr = listen_addr(host, &e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
+        let params = listening(&e.args[1..], &e.at, &["bind", "ssl", "proxy_protocol", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "multipath", "so_keepalive="])?;
+        if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
+        seen.push(addr);
+        if params != Listening::default() { sockets.push((addr, params)) }
+        if e.args[1..].iter().any(|p| p != "ssl" && p != "proxy_protocol") { binds.push(addr) }
+        listen.push(addr);
+        if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
+        if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
+        if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
+    }
+    if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
+    let protocol = l.protocol.or(guessed).ok_or_else(|| format!("unknown mail protocol for server in {}", d.at))?;
+    if l.auth_http.is_none() { return Err(format!("no \"auth_http\" is defined for server in {}", d.at)) }
+    let i = protocol as usize;
+    let capabilities = l.capabilities[i].clone().unwrap_or_else(|| protocol.default_capabilities());
+    let name = l.server_name.clone().unwrap_or_else(|| crate::vars::hostname().to_lowercase());
+    let auth = l.auth[i].unwrap_or_else(|| protocol.default_auth());
+    let auth_http = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing())
+        .and_then(|(host_name, uri)| self::listen(host, &host_name).ok().map(|addr| crate::mail::AuthHttp { addr, host: host_name, uri }));
+    let server = MailServer {
+        listen, sockets, binds, protocol, name, capabilities, auth,
+        starttls: l.starttls.as_ref().map_or(Starttls::Off, |s| s.0),
+        ssl, verify: l.verify, pass_client_cert: l.pass_client_cert, max_errors: l.max_errors,
+        timeout: l.timeout, proxy_timeout: l.proxy_timeout, auth_http, pass_error_message: l.pass_error_message,
+        proxy_protocol, real_ip_from: l.real_ip_from.clone().unwrap_or_default(),
+        send_proxy_protocol: l.proxy_protocol, smtp_auth: l.smtp_auth, xclient: l.xclient,
+        auth_http_headers: l.auth_http_headers.clone().unwrap_or_default(), resolver_timeout: l.resolver_timeout,
+        client_buffer: l.client_buffer, imap_client_buffer: l.imap_client_buffer, proxy_buffer: l.proxy_buffer,
+        auth_http_timeout: l.auth_http_timeout, greeting_delay: l.greeting_delay,
+    };
+    Ok((server, ssl_at))
+}
+
 impl Builder<'_> {
     pub(super) fn mail(&mut self, block: &[Directive]) -> Result<Vec<Arc<crate::mail::Server>>, String> {
-        use crate::mail::{Protocol, Starttls};
+        use crate::mail::Starttls;
         let top = self.mail_level(block, MAIL, MailLevel::default())?;
         let mut servers = Vec::new();
         let mut seen: Vec<SocketAddr> = Vec::new();
         for d in block.iter().filter(|d| d.name == "server") {
             let inner = d.block.as_deref().unwrap_or_default();
             let l = self.mail_level(inner, MSRV, top.clone())?;
-            let mut listen = Vec::new();
-            let mut guessed = None;
-            let (mut ssl, mut ssl_at, mut proxy_protocol) = (Vec::new(), None, Vec::new());
-            let (mut sockets, mut binds) = (Vec::new(), Vec::new());
-            for e in inner.iter().filter(|e| e.name == "listen") {
-                let addr = listen_addr(self.host, &e.args[0]).map_err(|m| format!("{m} in {}", e.at))?;
-                let params = listening(&e.args[1..], &e.at, &["bind", "ssl", "proxy_protocol", "backlog=", "rcvbuf=", "sndbuf=", "ipv6only=", "multipath", "so_keepalive="])?;
-                if seen.contains(&addr) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
-                seen.push(addr);
-                if params != Listening::default() { sockets.push((addr, params)) }
-                if e.args[1..].iter().any(|p| p != "ssl" && p != "proxy_protocol") { binds.push(addr) }
-                listen.push(addr);
-                if e.args[1..].iter().any(|p| p == "ssl") { ssl.push(addr); ssl_at.get_or_insert_with(|| e.at.clone()); }
-                if e.args[1..].iter().any(|p| p == "proxy_protocol") { proxy_protocol.push(addr) }
-                if guessed.is_none() { guessed = Protocol::by_port(addr.port()) }
-            }
-            if listen.is_empty() { return Err(format!("no \"listen\" is defined for server in {}", d.at)) }
-            let protocol = l.protocol.or(guessed).ok_or_else(|| format!("unknown mail protocol for server in {}", d.at))?;
-            if l.auth_http.is_none() { return Err(format!("no \"auth_http\" is defined for server in {}", d.at)) }
-            let i = protocol as usize;
-            let caps = l.capabilities[i].clone().unwrap_or_else(|| protocol.default_capabilities());
-            let name = l.server_name.clone().unwrap_or_else(|| crate::vars::hostname().to_lowercase());
-            let mut server = crate::mail::Server::new(listen, protocol, name, &caps, l.auth[i].unwrap_or_else(|| protocol.default_auth()));
-            (server.sockets, server.binds) = (sockets, binds);
-            server.timeout = l.timeout;
-            server.proxy_timeout = l.proxy_timeout;
-            server.pass_error_message = l.pass_error_message;
-            server.max_errors = l.max_errors;
-            (server.proxy_protocol, server.send_proxy_protocol, server.smtp_auth, server.xclient) = (proxy_protocol, l.proxy_protocol, l.smtp_auth, l.xclient);
-            server.auth_http_headers = l.auth_http_headers.clone().unwrap_or_default();
-            server.real_ip_from = l.real_ip_from.clone().unwrap_or_default();
-            server.resolver = l.resolver.clone().map(|r| (r, l.resolver_timeout));
-            server.client_buffer = l.client_buffer;
-            (server.imap_client_buffer, server.proxy_buffer, server.auth_http_timeout) = (l.imap_client_buffer, l.proxy_buffer, l.auth_http_timeout);
-            server.greeting_delay = l.greeting_delay;
-            if let Some((host, uri)) = l.auth_http.as_deref().and_then(crate::mail::AuthHttp::parse).filter(|_| !crate::config::analyzing()) {
-                server.auth_http = self::listen(self.host, &host).ok().map(|addr| crate::mail::AuthHttp { addr, host, uri });
-            }
-            server.error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
-            server.starttls = l.starttls.as_ref().map_or(Starttls::Off, |s| s.0);
+            let (server, ssl_at) = mail_server(self.host, d, &l, &mut seen)?;
+            let protocol = server.protocol;
+            let error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
             if let Some((mode, at)) = ssl_at.as_ref().map(|at| ("listen ... ssl", at)).or(starttls) {
                 if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")) }
@@ -57,7 +124,7 @@ impl Builder<'_> {
                     crate::tls::dhparam(file)?;
                 }
             }
-            (server.ssl, server.verify, server.pass_client_cert) = (ssl, l.verify, l.pass_client_cert);
+            let mut tls = None;
             if !l.certificates.is_empty() && !crate::config::analyzing() {
                 let keys = &l.keys;
                 if keys.len() < l.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" in {}", l.certificates[keys.len()].0.display(), l.certificates[keys.len()].1)) }
@@ -71,9 +138,10 @@ impl Builder<'_> {
                 }
                 let extra = server_conf_commands("ssl_conf_command", &l.conf_commands, &mut options)?;
                 let files: Vec<(&Path, &Path)> = files.into_iter().chain(extra[0].iter().zip(&extra[1]).map(|(c, k)| (c.as_path(), k.as_path()))).collect();
-                server.tls = Some(Arc::new(crate::tls::server((&files, l.password_file.as_deref()), None, &trust, options)?.with_alpn(protocol.alpn())));
+                tls = Some(Arc::new(crate::tls::server((&files, l.password_file.as_deref()), None, &trust, options)?.with_alpn(protocol.alpn())));
             }
-            servers.push(Arc::new(server));
+            let runtime = MailRuntime { error_log, resolver: l.resolver.clone(), tls };
+            servers.push(Arc::new(server.build(runtime)));
         }
         Ok(servers)
     }
