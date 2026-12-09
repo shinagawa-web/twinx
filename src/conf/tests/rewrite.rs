@@ -71,7 +71,7 @@ fn map_and_split_variables_resolve_in_later_directives_across_a_reload() {
     assert_eq!(body(&first), "m1s1");
     let second = build_text(&text("2")).unwrap();
     assert_eq!((body(&first), body(&second)), ("m1s1".to_string(), "m2s2".to_string()));
-    assert_eq!(Template::parse("$read_map$read_split").unwrap().render(&crate::vars::tests::request(), &crate::vars::Sent::default()), "m2s2");
+    assert_eq!(Template::parse_named(&second.servers[0].tables.names, "$read_map$read_split").unwrap().render(&crate::vars::tests::request(), &crate::vars::Sent::default()), "m2s2");
     assert!(build_text("http { server { location / { return 200 $read_missing_map; } } }").unwrap_err().starts_with("unknown \"read_missing_map\" variable"));
 }
 

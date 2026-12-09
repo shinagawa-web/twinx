@@ -271,10 +271,6 @@ fn unknown(names: Option<&Names>, name: &str) -> Result<Var, String> {
     Ok(Var::Unprovided(name.to_string()))
 }
 
-pub fn builtin(name: &str) -> bool {
-    !matches!(Var::named(name), None | Some(Var::User(_)))
-}
-
 pub fn builtin_in(names: &Names, name: &str) -> bool {
     !matches!(Var::named_in(names, name), None | Some(Var::User(_)))
 }
