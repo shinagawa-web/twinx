@@ -203,6 +203,14 @@ fn variables_read_the_same_on_every_build_and_thread() {
 }
 
 #[test]
+fn file_variables_are_flagged_per_config() {
+    let a = build_text("http { server { listen 127.0.0.1:8080; location / { return 200 $request_filename; } } }").unwrap();
+    let b = build_text("http { server { listen 127.0.0.1:8080; location / { return 200 $uri; } } }").unwrap();
+    assert!(a.servers[0].tables.names.files_used());
+    assert!(!b.servers[0].tables.names.files_used());
+}
+
+#[test]
 fn resolver_is_built_from_its_plain_value() {
     let args = ["127.0.0.1", "valid=30s", "ipv6=off"].map(String::from);
     let c = build_text("http { resolver 127.0.0.1 valid=30s ipv6=off; server { listen 127.0.0.1:8080; } }").unwrap();

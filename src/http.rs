@@ -1505,7 +1505,7 @@ async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (
     uninitialized_warn(r, server, level);
     r.shared.secure_link.lock().unwrap().clone_from(&level.secure_link);
     *r.shared.userid.lock().unwrap() = Some(level.userid.clone());
-    if crate::vars::files_used() {
+    if server.tables.names.files_used() {
         let files = crate::vars::Files {
             root: level.root.clone(), root_vars: level.root_vars.clone(), alias: level.alias.clone(), alias_vars: level.alias_vars.clone(),
             alias_len: level.alias_len, prefix: prefix.to_string(),

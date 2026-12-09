@@ -416,3 +416,32 @@ fn runtime_ssl_fields_keep_their_types() {
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }
+
+#[test]
+fn configs_built_at_once_keep_their_own_certificates() {
+    use rustls::pki_types::pem::PemObject;
+    let dir = std::env::temp_dir().join(format!("twinx-built-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pairs = [("a", crate::tls::tests::CERT, crate::tls::tests::KEY), ("b", crate::http::tests::CERT, crate::http::tests::KEY)];
+    for (name, cert, key) in pairs {
+        std::fs::write(dir.join(format!("{name}.crt")), cert).unwrap();
+        std::fs::write(dir.join(format!("{name}.key")), key).unwrap();
+    }
+    let der = |cert: &str| format!("{:?}", rustls::pki_types::CertificateDer::from_pem_slice(cert.as_bytes()).unwrap());
+    let threads: Vec<_> = (0..4).map(|t| {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            for round in 0..8 {
+                let (name, cert, _) = pairs[(t + round) % 2];
+                let path = dir.join(name).display().to_string();
+                let c = build_text(&format!("http {{ server {{ listen 127.0.0.1:8443 ssl; ssl_certificate {path}.crt; ssl_certificate_key {path}.key; }} }}")).unwrap();
+                let resolver = format!("{:?}", c.servers[0].tls.as_ref().unwrap().config.cert_resolver);
+                assert!(resolver.contains(&der(cert)), "{name} {t} {round}");
+                let other = pairs[(t + round + 1) % 2].1;
+                assert!(!resolver.contains(&der(other)), "{name} {t} {round}");
+            }
+        })
+    }).collect();
+    for thread in threads { thread.join().unwrap() }
+    std::fs::remove_dir_all(dir).unwrap();
+}
