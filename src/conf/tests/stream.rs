@@ -482,3 +482,19 @@ fn stream_tls_and_proxy_tls_level_values_are_inherited_by_servers_and_applied_as
     let before = crate::stream_proxy::Server { prefer: true, proxy_ssl_ciphers: Some("HIGH".into()), ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
     assert_eq!(format!("{after:?}"), format!("{before:?}"));
 }
+
+#[test]
+fn stream_session_timeout_and_shared_session_cache_are_inherited_by_servers_and_applied_as_before() {
+    use crate::conf::stream::{StreamLevel, StreamSessionCache};
+    let c = build_text("stream { ssl_session_timeout 2m; ssl_session_cache builtin:100 shared:ST:1m; ssl_stapling_verify on; server { listen 9000; return a; } }").unwrap();
+    let sessions = c.stream[0].sessions;
+    assert_eq!((sessions.cache, sessions.builtin, sessions.timeout, sessions.zone.is_some()), (true, 100, 120, true));
+    assert!(!c.stream[0].stapling.0 && c.stream[0].stapling.1.verify);
+    let mut level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..StreamLevel::default() };
+    (level.tls.session_timeout, level.tls.session_cache, level.tls.stapling.1.verify) = (120, StreamSessionCache { on: true, builtin: 100, shared: Some(("ST".into(), 1 << 20)) }, true);
+    let mut after = crate::stream_proxy::Server::default();
+    level.apply(&mut after);
+    let mut before = crate::stream_proxy::Server { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..crate::stream_proxy::Server::default() };
+    (before.sessions.cache, before.sessions.builtin, before.sessions.timeout, before.stapling.1.verify) = (true, 100, 120, true);
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+}
