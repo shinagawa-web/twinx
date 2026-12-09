@@ -70,6 +70,12 @@ assert.deepEqual(
   },
 );
 
+const looping = { "nginx.conf": "\ninclude nginx.conf;\ninclude nginx.conf;\n" };
+const tooMany = { message: "open() \"nginx.conf\" failed (24: Too many open files)", file: "nginx.conf", line: 2 };
+assert.deepEqual(engine.parse(looping, "nginx.conf"), { error: tooMany });
+assert.deepEqual(engine.check(looping, "nginx.conf"), { error: tooMany, notes: [] });
+assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), { error: null, notes: [] });
+
 const directives = engine.directives();
 const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;
 assert.deepEqual(contexts("proxy_pass", "ngx_http_proxy_module"), ["location", "if in location", "limit_except"]);
