@@ -38,7 +38,7 @@ use ssl::{certified, conf_command_file, conf_commands, protocols, protocols_at, 
 #[cfg(test)]
 use ssl::ssl_to;
 mod upstream;
-use upstream::http_upstream;
+use upstream::{build_upstreams, http_upstream};
 #[cfg(test)]
 use upstream::peer;
 mod main;
@@ -895,7 +895,7 @@ struct Builder<'a> {
     formats: HashMap<String, Arc<Format>>,
     logs: HashMap<PathBuf, Arc<crate::log::Log>>,
     buffers: HashMap<usize, crate::log::Slot>,
-    upstreams: HashMap<String, Arc<Upstream>>,
+    upstreams: HashMap<String, upstream::HttpUpstream>,
     zones: cache::CacheZones,
     implicit: std::cell::RefCell<Resolved>,
     errors: Vec<(Arc<crate::log::Log>, usize)>,
@@ -1039,7 +1039,7 @@ struct Read {
     plain: Vec<plain::PlainServer>,
     quic_keys: quic::PlainKeys,
     passes: HashMap<usize, PlainPass>,
-    groups: HashMap<String, Arc<Upstream>>,
+    upstreams: HashMap<String, upstream::HttpUpstream>,
     implicit: Resolved,
     limits: plain::Limits,
     limit_zones: plain::LimitZones,
@@ -1078,11 +1078,13 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), groups: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, groups, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream, stream_conn_zones, stream_logs } = read;
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, upstreams, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, zones, stream, stream_conn_zones, stream_logs } = read;
+    let groups = build_upstreams(upstreams);
+    config.upstreams = groups.values().cloned().collect();
     let passes = build_passes(passes, &groups, &build_implicit(implicit));
     {
         let mut kept = unprovided.lock().unwrap();
@@ -1096,7 +1098,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     config.caches = zones.values().cloned().collect();
     config.stream = stream::build_servers(stream, stream_conn_zones, stream_logs, &cert_caches);
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
-    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones);
+    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones, &groups);
     built.install(&mut config);
     match filled {
         Ok(()) => {
@@ -1187,7 +1189,6 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
                 let block = d.block.as_deref().unwrap_or_default();
                 config.servers = b.http(block).map_err(|e| hash_error_first(b.host, block, e))?;
                 b.journal.push(journal::Event::End(journal::Block::Http));
-                config.upstreams = b.upstreams.values().cloned().collect();
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);

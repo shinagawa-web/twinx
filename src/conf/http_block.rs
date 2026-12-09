@@ -19,26 +19,22 @@ impl Builder<'_> {
             let mut notes = self.notes();
             let plain = http_upstream(self.host, d, &mut notes);
             self.keep(notes);
-            let plain = plain?;
+            let mut plain = plain?;
             let resolving_at = plain.resolving.first().map(|r| r.1.clone());
             let (zones, sticky, hash) = (plain.zones.clone(), plain.sticky.clone(), plain.hash.clone());
-            let mut upstream = plain.build();
             for (zone, size, at) in zones {
                 let declared = upstream_zones.entry(zone.clone()).or_insert(size);
                 if *declared == 0 { *declared = size }
                 if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{zone}\" conflicts with already declared size {declared} in {at}")) }
             }
-            if block.iter().any(|z| z.name == "zone") && !self.analysis {
-                let (load, at) = (upstream.sharing(), d.at.clone());
-                self.record_shm()(Box::new(move || load().map_err(|m| format!("{m} in {at}"))));
-            }
+            if block.iter().any(|z| z.name == "zone") { self.record_upstream(super::upstream::Load::Zone { group: d.args[0].clone(), at: d.at.clone() }) }
             if let Some(at) = resolving_at {
                 let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) };
                 let resolver = block.iter().rfind(|r| r.name == "resolver").or_else(|| http.iter().rfind(|r| r.name == "resolver")).filter(|r| r.args != ["off"]);
                 let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
                 let timeout = timeout.map_or(Ok(Duration::from_secs(30)), |t| millis(&t.args[0]).map_err(|m| format!("{m} in {}", t.at)))?;
                 let Some(resolver) = resolver else { return Err(format!("no resolver defined to resolve names at run time in upstream \"{}\" in {at}", d.args[0])) };
-                upstream.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
+                plain.resolver = Some((self.resolver(resolver).map_err(|m| format!("{m} in {}", resolver.at))?, timeout));
                 remembering.push((d.args[0].clone(), zone.args[0].clone()));
             }
             if let Some((_, again)) = sticky.get(1) { return Err(format!("\"sticky\" directive is duplicate in {again}")) }
@@ -50,16 +46,12 @@ impl Builder<'_> {
                 if let Some(a) = args.get(1).filter(|a| *a != "consistent") { return Err(format!("invalid parameter \"{a}\" in {at}")) }
                 hashes.push((d.args[0].clone(), args, at, used));
             }
-            self.upstreams.insert(d.args[0].clone(), Arc::new(upstream));
+            self.upstreams.insert(d.args[0].clone(), plain);
         }
         if let Some(name) = upstream_zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
-        let analysis = self.analysis;
-        for (name, zone) in remembering.into_iter().filter(|_| !analysis) {
-            let (slot, size) = (Arc::clone(&self.upstreams.get(&name).ok_or("an upstream is shared before it is read")?.memory), upstream_zones[&zone]);
-            self.record_shm()(Box::new(move || {
-                let _ = slot.set(crate::shm::zone(&format!("http upstream {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""))?);
-                Ok(())
-            }));
+        for (group, zone) in remembering {
+            let size = upstream_zones[&zone];
+            self.record_upstream(super::upstream::Load::Resolve { group, zone, size });
         }
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
         fn walk<'a>(block: &'a [Directive], out: &mut Vec<&'a Directive>) { for d in block { out.push(d); walk(d.block.as_deref().unwrap_or_default(), out) } }
@@ -118,21 +110,15 @@ impl Builder<'_> {
         crate::split::define(&self.names, splits)?;
         let mut learned: Vec<(String, String)> = Vec::new();
         for (name, args, at) in stickies {
-            let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
+            let Some(up) = self.upstreams.get_mut(&name) else { continue };
             super::upstream::apply_sticky(up, &self.names, &args, &at)?;
             let Some(learn) = up.sticky_learn.as_ref().filter(|_| args[0] == "learn") else { continue };
             if let Some(other) = learned.iter().find(|(_, zone)| *zone == learn.zone.0).map(|u| &u.0) { return Err(format!("sticky zone \"{}\" is already used in upstream \"{other}\" in {at}", learn.zone.0)) }
             learned.push((name.clone(), learn.zone.0.clone()));
-            let (slot, named, size) = (Arc::clone(&learn.memory), format!("http sticky {}", learn.zone.0), learn.zone.1);
-            if !self.analysis {
-                self.record_shm()(Box::new(move || {
-                    let _ = slot.set(crate::shm::zone(&named, size).map_err(|m| format!("{m} in {at}"))?);
-                    Ok(())
-                }));
-            }
+            self.record_upstream(super::upstream::Load::Learn { group: name, at });
         }
         for (name, args, at, used) in hashes {
-            let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
+            let Some(up) = self.upstreams.get_mut(&name) else { continue };
             super::upstream::apply_hash(up, &self.names, &args, &at, used)?;
         }
         let min = 8 * self.host.page_size();

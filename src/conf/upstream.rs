@@ -75,6 +75,10 @@ pub(super) struct HttpUpstream {
     pub zones: Vec<(String, u64, String)>,
     pub sticky: Vec<(Vec<String>, String)>,
     pub hash: Vec<(Vec<String>, String, bool)>,
+    pub resolver: Option<(Arc<Resolver>, Duration)>,
+    pub sticky_route: Vec<Template>,
+    pub sticky_cookie: Option<crate::upstream::StickyCookie>,
+    pub sticky_learn: Option<crate::upstream::Learn>,
 }
 
 impl HttpUpstream {
@@ -82,20 +86,60 @@ impl HttpUpstream {
         let mut upstream = Upstream::new(self.peers);
         (upstream.name, upstream.keepalive, upstream.balance) = (self.name, self.keepalive, self.balance);
         upstream.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
+        upstream.resolver = self.resolver;
+        (upstream.sticky_route, upstream.sticky_cookie, upstream.sticky_learn) = (self.sticky_route, self.sticky_cookie, self.sticky_learn.map(Arc::new));
         upstream
     }
 }
 
-pub(super) fn apply_sticky(up: &mut Upstream, names: &crate::vars::Names, args: &[String], at: &str) -> Result<(), String> {
+pub(super) type BuiltUpstreams = HashMap<String, Arc<Upstream>>;
+
+pub(super) fn build_upstreams(upstreams: HashMap<String, HttpUpstream>) -> BuiltUpstreams {
+    upstreams.into_iter().map(|(name, plain)| (name, Arc::new(plain.build()))).collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Load {
+    Zone { group: String, at: String },
+    Resolve { group: String, zone: String, size: u64 },
+    Learn { group: String, at: String },
+}
+
+impl Load {
+    pub(super) fn run(self, groups: &BuiltUpstreams) -> Result<(), String> {
+        match self {
+            Load::Zone { group, at } => groups.get(&group).map_or(Ok(()), |up| up.share().map_err(|m| format!("{m} in {at}"))),
+            Load::Resolve { group, zone, size } => {
+                let Some(up) = groups.get(&group) else { return Ok(()) };
+                let _ = up.memory.set(crate::shm::zone(&format!("http upstream {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""))?);
+                Ok(())
+            }
+            Load::Learn { group, at } => {
+                let Some(learn) = groups.get(&group).and_then(|up| up.sticky_learn.as_ref()) else { return Ok(()) };
+                let _ = learn.memory.set(crate::shm::zone(&format!("http sticky {}", learn.zone.0), learn.zone.1).map_err(|m| format!("{m} in {at}"))?);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Builder<'_> {
+    pub(super) fn record_upstream(&mut self, load: Load) {
+        if self.analysis { return }
+        self.journal.push(super::journal::Event::Load(super::journal::Phase::CycleEnd, super::journal::Load::Upstream(load)));
+    }
+}
+
+pub(super) fn apply_sticky(up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str) -> Result<(), String> {
     match args[0].as_str() {
-        "learn" => up.sticky_learn = Some(Arc::new(crate::upstream::Learn::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?)),
+        "learn" => up.sticky_learn = Some(crate::upstream::Learn::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
         "cookie" => up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
         _ => up.sticky_route = args[1..].iter().map(|a| Template::parse_in(names, a).map_err(|e| format!("{e} in {at}"))).collect::<Result<_, _>>()?,
     }
     Ok(())
 }
 
-pub(super) fn apply_hash(up: &mut Upstream, names: &crate::vars::Names, args: &[String], at: &str, used: bool) -> Result<(), String> {
+pub(super) fn apply_hash(up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str, used: bool) -> Result<(), String> {
     let key = Template::parse_in(names, &args[0]).map_err(|e| format!("{e} in {at}"))?;
     if !used { return Ok(()) }
     up.balance = match args.get(1) {

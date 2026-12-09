@@ -1,6 +1,6 @@
 use super::*;
 use super::super::journal::{replay, Block, Event, Load, Phase};
-use super::super::{log, main, quic, shm, ssl};
+use super::super::{log, main, quic, shm, ssl, upstream};
 
 #[test]
 fn replay_stops_at_the_first_failing_load() {
@@ -232,4 +232,65 @@ fn reading_keeps_unprovided_names_plain_and_building_hands_them_to_the_caller() 
     let config = super::super::build_read(read, &unprovided).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(*unprovided.lock().unwrap(), ["upstream_cache_etag", "grpc_internal_trailers"]);
     assert!(std::sync::Arc::ptr_eq(&config.servers[0].tables.names.unprovided, &unprovided));
+}
+
+const GROUP: &str = "events { }\nhttp {\nresolver 127.0.0.1:5353;\nupstream u {\nzone d7a_u 1m;\nserver 127.0.0.1:8081;\nserver example.net:80 resolve;\nsticky learn create=$cookie_a lookup=$cookie_b zone=d7a_s:1m;\n}\nserver { listen 127.0.0.1:8080; location /a { proxy_pass http://u; } location /b { proxy_pass http://U/b; } location /v { proxy_pass http://$host; } }\n}";
+
+fn read_group(notes: Option<&mut Vec<crate::config::Note>>) -> super::super::Read {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = parse(GROUP, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, notes).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    read
+}
+
+fn upstream_loads(journal: Vec<Event>) -> Vec<upstream::Load> {
+    journal.into_iter().filter_map(|e| match e { Event::Load(Phase::CycleEnd, Load::Upstream(l)) => Some(l), _ => None }).collect()
+}
+
+#[test]
+fn http_upstream_loads_name_their_group() {
+    let expected = [
+        upstream::Load::Zone { group: "u".into(), at: "t.conf:4".into() },
+        upstream::Load::Resolve { group: "u".into(), zone: "d7a_u".into(), size: 1 << 20 },
+        upstream::Load::Learn { group: "u".into(), at: "t.conf:8".into() },
+    ];
+    assert_eq!(upstream_loads(read_group(None).journal), expected);
+    assert!(upstream_loads(read_group(Some(&mut Vec::new())).journal).is_empty());
+}
+
+#[test]
+fn an_http_upstream_load_fills_only_the_group_it_names() {
+    let plain = read_group(None).upstreams.remove("u").unwrap();
+    let groups = super::super::build_upstreams(HashMap::from([("u".to_string(), plain.clone()), ("v".to_string(), plain)]));
+    let filled = |name: &str| (format!("{:?}", groups[name]).contains("zone: OnceLock(Zone("), groups[name].memory.get().is_some(), groups[name].sticky_learn.as_ref().unwrap().memory.get().is_some());
+    assert_eq!((filled("u"), filled("v")), ((false, false, false), (false, false, false)));
+    upstream::Load::Zone { group: "u".into(), at: "t.conf:4".into() }.run(&groups).unwrap();
+    assert_eq!(filled("u"), (true, false, false));
+    upstream::Load::Resolve { group: "u".into(), zone: "d7a_u".into(), size: 1 << 20 }.run(&groups).unwrap();
+    assert_eq!(filled("u"), (true, true, false));
+    upstream::Load::Learn { group: "u".into(), at: "t.conf:8".into() }.run(&groups).unwrap();
+    assert_eq!((filled("u"), filled("v")), ((true, true, true), (false, false, false)));
+    assert_eq!(upstream::Load::Zone { group: "none".into(), at: "t.conf:4".into() }.run(&groups), Ok(()));
+}
+
+#[test]
+fn the_config_passes_and_loads_share_one_http_upstream() {
+    let config = super::super::build_read(read_group(None), &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(config.upstreams.len(), 1);
+    let up = &config.upstreams[0];
+    let passes: Vec<_> = config.servers[0].locations.iter().map(|l| l.level.proxy.clone().unwrap()).collect();
+    assert_eq!(passes.len(), 3);
+    assert!(Arc::ptr_eq(&passes[0].upstream, up) && Arc::ptr_eq(&passes[1].upstream, up) && Arc::ptr_eq(&passes[2].groups["u"], up));
+    assert!(format!("{up:?}").contains("zone: OnceLock(Zone("));
+    assert!(up.memory.get().is_some() && up.sticky_learn.as_ref().unwrap().memory.get().is_some());
+}
+
+#[test]
+fn failing_http_upstream_zones_keep_their_errors_and_order() {
+    let e = build_text("http {\nresolver 127.0.0.1:5353;\nupstream u {\nzone huge 1000000000m;\nserver example.net:80 resolve;\nsticky learn create=$cookie_a lookup=$cookie_b zone=big:1000000000m;\n}\n}").unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" for zone \"huge\""), "{e}");
+    let e = build_text("http {\nupstream u {\nserver 127.0.0.1:1;\nsticky learn create=$cookie_a lookup=$cookie_b zone=big:1000000000m;\n}\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}").unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:4"), "{e}");
 }

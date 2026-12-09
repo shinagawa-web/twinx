@@ -187,9 +187,10 @@ fn sticky_and_hash_are_read_into_plain_data() {
     assert_eq!(plain.hash, [(args(&["$request_uri", "consistent"]), "t.conf:4".to_string(), true)]);
     assert_eq!(plain.sticky, [(args(&["cookie", "srv", "expires=max"]), "t.conf:5".to_string())]);
     let names = crate::vars::Names::default();
-    let mut built = plain.clone().build();
-    apply_sticky(&mut built, &names, &plain.sticky[0].0, &plain.sticky[0].1).unwrap();
-    apply_hash(&mut built, &names, &plain.hash[0].0, &plain.hash[0].1, plain.hash[0].2).unwrap();
+    let mut applied = plain.clone();
+    apply_sticky(&mut applied, &names, &plain.sticky[0].0, &plain.sticky[0].1).unwrap();
+    apply_hash(&mut applied, &names, &plain.hash[0].0, &plain.hash[0].1, plain.hash[0].2).unwrap();
+    let built = applied.build();
     let mut before = Upstream::new(plain.peers.clone());
     (before.name, before.keepalive) = ("u".into(), plain.keepalive.clone());
     before.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&names, &args(&["srv", "expires=max"])).unwrap());
