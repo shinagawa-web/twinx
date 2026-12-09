@@ -80,8 +80,6 @@ fn merged(load: &Load) -> u8 {
     }
 }
 
-impl Builder<'_> {
-    pub(super) fn replay(&mut self, read: Result<(), String>) -> Result<(), String> {
-        replay_in(std::mem::take(&mut self.journal), read, &self.names)
-    }
+pub(super) fn replay_names(journal: Vec<Event>, read: Result<(), String>, names: &crate::vars::Names) -> Result<(), String> {
+    replay_in(journal, read, names)
 }
