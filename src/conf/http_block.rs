@@ -51,7 +51,10 @@ impl Builder<'_> {
                 if *declared == 0 { *declared = size }
                 if size != 0 && *declared != size { return Err(format!("the size {size} of shared memory zone \"{}\" conflicts with already declared size {declared} in {}", z.args[0], z.at)) }
             }
-            if block.iter().any(|z| z.name == "zone") && !crate::config::analyzing() { upstream.share().map_err(|m| format!("{m} in {}", d.at))? }
+            if block.iter().any(|z| z.name == "zone") && !crate::config::analyzing() {
+                let (load, at) = (upstream.sharing(), d.at.clone());
+                self.record_shm()(Box::new(move || load().map_err(|m| format!("{m} in {at}"))));
+            }
             if let Some((_, at)) = resolving.first() {
                 let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) };
                 let resolver = block.iter().rfind(|r| r.name == "resolver").or_else(|| http.iter().rfind(|r| r.name == "resolver")).filter(|r| r.args != ["off"]);
@@ -76,8 +79,11 @@ impl Builder<'_> {
         }
         if let Some(name) = upstream_zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
         for (name, zone) in remembering.into_iter().filter(|_| !crate::config::analyzing()) {
-            let memory = crate::shm::zone(&format!("http upstream {zone}"), upstream_zones[&zone]).map_err(|m| format!("{m} for zone \"{zone}\""))?;
-            self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?.memory = Some(memory);
+            let (slot, size) = (Arc::clone(&self.upstreams.get(&name).ok_or("an upstream is shared before it is read")?.memory), upstream_zones[&zone]);
+            self.record_shm()(Box::new(move || {
+                let _ = slot.set(crate::shm::zone(&format!("http upstream {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""))?);
+                Ok(())
+            }));
         }
         let mut cache_paths: Vec<(PathBuf, String)> = Vec::new();
         for d in block.iter().filter(|d| ["proxy_cache_path", "fastcgi_cache_path", "scgi_cache_path", "uwsgi_cache_path"].contains(&d.name.as_str())) {
@@ -119,11 +125,17 @@ impl Builder<'_> {
         for (name, st) in stickies {
             let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
             if st.args[0] == "learn" {
-                let mut learn = crate::upstream::Learn::parse(&st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?;
+                let learn = crate::upstream::Learn::parse(&st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?;
                 if let Some(other) = learned.iter().find(|(_, zone)| *zone == learn.zone.0).map(|u| &u.0) { return Err(format!("sticky zone \"{}\" is already used in upstream \"{other}\" in {}", learn.zone.0, st.at)) }
                 learned.push((name.clone(), learn.zone.0.clone()));
-                if !crate::config::analyzing() { learn.memory = Some(crate::shm::zone(&format!("http sticky {}", learn.zone.0), learn.zone.1).map_err(|m| format!("{m} in {}", st.at))?) }
+                let (slot, named, size, at) = (Arc::clone(&learn.memory), format!("http sticky {}", learn.zone.0), learn.zone.1, st.at.clone());
                 up.sticky_learn = Some(Arc::new(learn));
+                if !crate::config::analyzing() {
+                    self.record_shm()(Box::new(move || {
+                        let _ = slot.set(crate::shm::zone(&named, size).map_err(|m| format!("{m} in {at}"))?);
+                        Ok(())
+                    }));
+                }
                 continue
             }
             if st.args[0] == "cookie" {
