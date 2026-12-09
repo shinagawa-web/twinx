@@ -647,9 +647,11 @@ impl Builder<'_> {
                 Ok(())
             }));
         }
+        let geoip = crate::geoip::configure(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
+        parsed.3 = geoip.as_ref().ok().cloned();
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let (top, top_plain) = self.stream_level(block, STREAM, Context::Stream, top, StreamLevel::default())?;
-        crate::geoip::configure_stream(&mut self.geoip, &block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>())?;
+        geoip?;
         let mut servers: Vec<Arc<crate::stream_proxy::Server>> = Vec::new();
         let mut ats = Vec::new();
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
