@@ -151,17 +151,25 @@ fn args(list: &[String]) -> Result<Args, String> {
 }
 
 fn load(a: &Args) -> Result<conf::Config, String> {
+    load_read(a).map(|(config, _)| config)
+}
+
+fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, String)>), String> {
     let file = a.prefix.join(&a.conf);
     let text = std::fs::read_to_string(&file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
-    let mut main = config::parse_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")), &disk::Disk)?;
-    main.extend(config::parse(&text, &file, &disk::Disk)?);
+    let globals = config::read_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")), &disk::Disk)?;
+    let parsed = config::read(&text, &file, &disk::Disk)?;
+    let mut read = vec![(file.clone(), text)];
+    read.extend(globals.read.into_iter().chain(parsed.read));
+    let mut main = globals.directives;
+    main.extend(parsed.directives);
     if !main.iter().any(|d| d.name == "error_log") { main.extend(config::parse(&format!("error_log \"{}\" error;", a.error_log.display()), &file, &disk::Disk)?); }
     let config = conf::build_refusing(&main, &a.prefix, &host::Os).map_err(|r| { r.warnings.iter().for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log)))); r.error })?;
     config.ignored.iter().for_each(|w| report("emerg", w, Some(&a.prefix.join(&a.error_log))));
     let warnings = config.warnings.iter().chain(config.conflicts.iter().map(|(_, w)| w));
     warnings.for_each(|w| report("warn", w, Some(&a.prefix.join(&a.error_log))));
     spool::make_dirs(&config.temp_paths, config.user.as_ref().map(|u| u.uid))?;
-    Ok(config)
+    Ok((config, read))
 }
 
 fn signal_set() -> sigset_t {
@@ -726,10 +734,9 @@ fn explain(list: &[String]) -> i32 {
 
 fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), conf::Refused> {
     let text = std::fs::read_to_string(file).map_err(|e| spool::failed("open()", file, &e))?;
-    config::DUMP.set(Some(Vec::new()));
-    let parsed = config::parse(&text, file, &disk::Disk);
-    let files = 1 + config::DUMP.take().map_or(0, |d| d.len());
-    let mut main = parsed?;
+    let parsed = config::read(&text, file, &disk::Disk)?;
+    let files = 1 + parsed.read.len();
+    let mut main = parsed.directives;
     let wrapped = !main.iter().any(|d| d.name == "http" || d.name == "events");
     if wrapped {
         let at = format!("{}:1", file.display());
@@ -742,20 +749,21 @@ fn analyze(file: &Path) -> Result<(usize, bool, conf::Config), conf::Refused> {
 
 fn test(a: &Args) -> i32 {
     let file = a.prefix.join(&a.conf);
-    if a.dump { config::DUMP.set(Some(Vec::new())) }
-    let checked = load(a).and_then(|config| {
+    let checked = load_read(a).and_then(|(config, read)| {
         if !a.quiet { eprintln!("twinx: the configuration file {} syntax is ok", file.display()) }
-        OpenOptions::new().create(true).write(true).open(&config.pid).map_err(|e| spool::failed("open()", &config.pid, &e))
+        OpenOptions::new().create(true).write(true).open(&config.pid).map_err(|e| spool::failed("open()", &config.pid, &e))?;
+        Ok(read)
     });
-    if let Err(e) = checked {
-        emerg(&e, Some(&a.prefix.join(&a.error_log)));
-        eprintln!("twinx: configuration file {} test failed", file.display());
-        return 1
-    }
+    let files = match checked {
+        Ok(files) => files,
+        Err(e) => {
+            emerg(&e, Some(&a.prefix.join(&a.error_log)));
+            eprintln!("twinx: configuration file {} test failed", file.display());
+            return 1
+        }
+    };
     if !a.quiet { eprintln!("twinx: configuration file {} test is successful", file.display()) }
     if a.dump {
-        let mut files = vec![(file.clone(), std::fs::read_to_string(&file).unwrap_or_default())];
-        files.extend(config::DUMP.take().unwrap_or_default());
         let mut out = std::io::stdout().lock();
         let mut seen = std::collections::HashSet::new();
         for (name, text) in files.iter().filter(|(name, _)| seen.insert(name.clone())) {
