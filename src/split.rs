@@ -115,12 +115,15 @@ mod tests {
     use super::*;
 
     fn splits(text: &str) -> Result<(), String> {
+        declared(text).map(drop)
+    }
+
+    fn declared(text: &str) -> Result<Names, String> {
         let block = crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let mut names = crate::vars::Names::default();
         let declared = declare(&mut names, &block)?;
         define(&names, declared)?;
-        install(names.splits);
-        Ok(())
+        Ok(names.splits)
     }
 
     #[test]
@@ -137,11 +140,11 @@ mod tests {
 
     #[test]
     fn splits_by_hash() {
-        splits("split_clients $args $split_a { 50% one; 25% two; * three; } split_clients $args $split_b { 10% one; }").unwrap();
+        let names = declared("split_clients $args $split_a { 50% one; 25% two; * three; } split_clients $args $split_b { 10% one; }").unwrap();
         let get = |name: &str, args: &str| {
             let mut r = crate::vars::tests::request();
             r.target = format!("/?{args}");
-            find(name).unwrap().value(&r, &Sent::default()).unwrap()
+            find_in(&names, name).unwrap().value(&r, &Sent::default()).unwrap()
         };
         let hashes = ["a", "b", "c", "d", "e", "f"].map(|a| murmur2(a.as_bytes()));
         let expected = hashes.map(|h| if h < 0x7fff_ffff { "one" } else if h < 0xbfff_fffe { "two" } else { "three" });

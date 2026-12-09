@@ -2357,12 +2357,12 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let names = [(&*dir.join("$ssl_server_name"), &*dir.join("k.pem"))];
         let files = (&names[..], None);
         let options = Options { verify: false, sessions: Sessions::default(), compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None, tls13: None, ktls: false };
-        let tls = server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""))), &[], options.clone()).unwrap();
+        let tls = server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""), &crate::vars::Names::default())), &[], options.clone()).unwrap();
         let addrs = ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap());
         assert!(matches!(tls.for_connection(addrs, "c.pem"), Some(Ok(_))));
         assert!(matches!(tls.for_connection(addrs, "none"), Some(Err(_))));
         assert!(server(files, None, &[], options.clone()).is_err());
-        assert!(server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""))), &[], Options { protocols: [false, false], ..options }).is_ok());
+        assert!(server(files, Some((Some(Arc::new(CertCache::new(4, 60, 10))), Path::new(""), &crate::vars::Names::default())), &[], Options { protocols: [false, false], ..options }).is_ok());
     }
 
     #[test]

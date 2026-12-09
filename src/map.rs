@@ -132,30 +132,29 @@ mod tests {
     use super::*;
 
     fn maps(text: &str) -> Result<(), String> {
-        maps_with(&[], text)
+        maps_with(&[], text).map(drop)
     }
 
-    fn maps_with(user: &[&str], text: &str) -> Result<(), String> {
+    fn maps_with(user: &[&str], text: &str) -> Result<Declared, String> {
         let mut names = crate::vars::Names { user: user.iter().map(|u| u.to_string()).collect(), ..Default::default() };
         declare(&mut names, &crate::config::parse(text, std::path::Path::new("t"), &crate::disk::Disk).unwrap())?;
-        install(names.maps);
-        Ok(())
+        Ok(names.maps)
     }
 
-    fn get(name: &str, args: &str) -> String {
+    fn get(maps: &Declared, name: &str, args: &str) -> String {
         let mut r = crate::vars::tests::request();
         r.target = format!("/?{args}");
-        find(name).unwrap().value(&r, &Sent::default()).unwrap()
+        find_in(maps, name).unwrap().value(&r, &Sent::default()).unwrap()
     }
 
     #[test]
     fn values() {
-        maps("map $args $map_a { default 0; foo bar; ~^RE$ re; ~*^ci$ ci; \\default d; v $map_b:$args; c $map_c; }
+        let maps = maps_with(&[], "map $args $map_a { default 0; foo bar; ~^RE$ re; ~*^ci$ ci; \\default d; v $map_b:$args; c $map_c; }
               map $args $map_b { hostnames; example.com e; example.* tail; *.example.com head; .dot.example.com dot; *.a.example.com longer; }
               map $map_c $map_c { }").unwrap();
-        let got = ["x", "FOO", "RE", "re", "CI", "default", "v", "c"].map(|a| get("map_a", a));
+        let got = ["x", "FOO", "RE", "re", "CI", "default", "v", "c"].map(|a| get(&maps, "map_a", a));
         assert_eq!(got, ["0", "bar", "re", "0", "ci", "d", ":v", ""]);
-        let got = ["example.com.", "EXAMPLE.org", "x.example.com", "dot.example.com", "x.dot.example.com", "y.a.example.com", "a.example.com", "example."].map(|a| get("map_b", a));
+        let got = ["example.com.", "EXAMPLE.org", "x.example.com", "dot.example.com", "x.dot.example.com", "y.a.example.com", "a.example.com", "example."].map(|a| get(&maps, "map_b", a));
         assert_eq!(got, ["e", "tail", "head", "dot", "dot", "longer", "head", ""]);
     }
 
@@ -171,18 +170,18 @@ mod tests {
 
     #[test]
     fn a_matched_regex_sets_its_captures_for_the_value() {
-        maps_with(&["map_tail"], r"map $args $map_captured { ~^(?P<map_tail>\w)(.*)$ $map_tail-$2; }").unwrap();
+        let maps = maps_with(&["map_tail"], r"map $args $map_captured { ~^(?P<map_tail>\w)(.*)$ $map_tail-$2; }").unwrap();
         let mut r = crate::vars::tests::request();
         r.target = "/?xyz".into();
-        assert_eq!(find("map_captured").unwrap().value(&r, &Sent::default()), Some("x-yz".into()));
+        assert_eq!(find_in(&maps, "map_captured").unwrap().value(&r, &Sent::default()), Some("x-yz".into()));
     }
 
     #[test]
     fn cached_unless_volatile() {
-        maps("map $args $map_cached { 1 one; } map $args $map_volatile { volatile; 1 one; }").unwrap();
+        let maps = maps_with(&[], "map $args $map_cached { 1 one; } map $args $map_volatile { volatile; 1 one; }").unwrap();
         let mut r = crate::vars::tests::request();
         r.target = "/?1".into();
-        let (cached, volatile) = (find("map_cached").unwrap(), find("map_volatile").unwrap());
+        let (cached, volatile) = (find_in(&maps, "map_cached").unwrap(), find_in(&maps, "map_volatile").unwrap());
         assert_eq!((cached.value(&r, &Sent::default()), volatile.value(&r, &Sent::default())), (Some("one".into()), Some("one".into())));
         r.target = "/?2".into();
         assert_eq!((cached.value(&r, &Sent::default()), volatile.value(&r, &Sent::default())), (Some("one".into()), Some(String::new())));

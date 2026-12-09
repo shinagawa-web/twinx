@@ -1394,7 +1394,7 @@ impl Builder<'_> {
         let slot = Arc::new(std::sync::OnceLock::new());
         s.tls = Some(slot.clone());
         let load = ssl::Load::Client { load: Box::new(load), slot, after };
-        if analyzing { load.run() } else { self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load))); Ok(()) }
+        if analyzing { load.run(&self.names) } else { self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load))); Ok(()) }
     }
 
     fn template(&self, s: &str) -> Result<Template, String> {
