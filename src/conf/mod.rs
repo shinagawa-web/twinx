@@ -1474,7 +1474,6 @@ impl Builder<'_> {
         plain.as_deref().map(log_cache).transpose().map(Option::flatten)
     }
 
-    #[allow(dead_code)]
     fn runtime_file_cache(&self, plain: &<kind::Plain as kind::Kind>::FileCache) -> Result<<kind::Runtime as kind::Kind>::FileCache, String> {
         plain.as_deref().map(cache::file_cache).transpose().map(Option::flatten)
     }
