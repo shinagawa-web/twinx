@@ -155,9 +155,9 @@ impl Builder<'_> {
                 "proxy_timeout" => l.proxy_timeout = millis(&d.args[0]).map_err(at)?,
                 "proxy_pass_error_message" => l.pass_error_message = flag(d).map_err(at)?,
                 "error_log" => {
-                    let log = self.error_log(d)?;
+                    let logs = self.runtime_error_log(&vec![d.args.clone()], &d.at)?;
                     if !logs_set { l.error_log = Some(Vec::new()); logs_set = true; }
-                    l.error_log.get_or_insert_default().push(log);
+                    l.error_log.get_or_insert_default().extend(logs);
                 }
                 "auth_http" => {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);

@@ -32,7 +32,7 @@ mod proxy;
 use proxy::proxy_pass_slashes;
 #[macro_use]
 mod ssl;
-use ssl::{cert_cache, certified, conf_command_file, conf_commands, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
+use ssl::{certified, conf_command_file, conf_commands, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
 #[cfg(test)]
 use ssl::ssl_to;
 mod upstream;
@@ -997,8 +997,8 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
     inheritable(main)?;
     for d in main.iter().filter(|d| d.name == "error_log") {
         b.check(d, MAIN)?;
-        let log = b.error_log(d)?;
-        b.errors.push(log);
+        let logs = b.runtime_error_log(&vec![d.args.clone()], &d.at)?;
+        b.errors.extend(logs);
     }
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
@@ -1034,7 +1034,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "user" if crate::config::analyzing() => {}
             "user" => config.user = Some(user(b.host, d)?),
             "error_log" => {
-                let level = log_level(d)?;
+                let level = log_level(&d.args, &d.at)?;
                 let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
                 config.emerg_logs.push(file.clone());
                 if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
@@ -1384,7 +1384,7 @@ impl Builder<'_> {
             "session_reuse" => s.session_reuse = flag(d)?,
             "certificate" => s.certificate = Some(self.template(a)?),
             "certificate_key" => s.certificate_key = Some(self.template(a)?),
-            "certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args)?,
+            "certificate_cache" => s.certificate_cache = self.runtime_cert_cache(&d.name, &Some(d.args.clone()))?,
             "password_file" => s.password_file = Some(self.path(a)),
             "verify" => s.verify = flag(d)?,
             "trusted_certificate" => s.trusted_certificate = Some(self.path(a)),
