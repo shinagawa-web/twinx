@@ -194,14 +194,13 @@ impl Builder<'_> {
         Ok(logs)
     }
 
-    pub(super) fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<Arc<crate::stream_proxy::AccessLog>>, Result<String, String>> {
+    pub(super) fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
         if args[0] == "off" { return Ok(None) }
         let Some(name) = args.get(1) else { return Err(Err("invalid number of arguments in \"access_log\" directive".into())) };
-        let format = match self.stream_formats.get(name) {
-            Some(format) => format.clone(),
-            None if self.analysis => return Ok(None),
-            None => return Err(Err(format!("unknown log format \"{name}\""))),
-        };
+        if !self.stream_logs.formats.contains_key(name) {
+            if self.analysis { return Ok(None) }
+            return Err(Err(format!("unknown log format \"{name}\"")));
+        }
         let LogParameters { buffer, gzip, condition } = log_parameters(args).map_err(Err)?;
         let template = |v: &str| crate::stream_proxy::template_with(v, &self.stream_maps).map_err(Ok);
         let condition = condition.map(|c| template(&c)).transpose()?;
@@ -215,7 +214,8 @@ impl Builder<'_> {
             crate::stream_proxy::Target::Path(path)
         };
         let buffer = log_buffer(&mut self.buffers, &args[0], &target_file(&target), buffer, gzip).map_err(Err)?;
-        Ok(Some(Arc::new(crate::stream_proxy::AccessLog { target, format, condition, gzip, buffer })))
+        self.stream_logs.access.push(super::stream::StreamAccessLog { target, format: name.clone(), condition, gzip, buffer });
+        Ok(Some(self.stream_logs.access.len() - 1))
     }
 
     pub(super) fn runtime_access_log(&mut self, plain: &<kind::Plain as kind::Kind>::AccessLog, at: &str) -> Result<<kind::Runtime as kind::Kind>::AccessLog, String> {
