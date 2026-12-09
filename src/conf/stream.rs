@@ -380,16 +380,22 @@ impl Builder<'_> {
             if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&peers) }
             let mut group = crate::stream_proxy::Group::new(d.args[0].clone(), peers);
             group.balance = balance;
-            if shared && !crate::config::analyzing() { group.share().map_err(|m| format!("{m} in {}", d.at))? }
+            if shared && !crate::config::analyzing() {
+                let (load, at) = (group.sharing(), d.at.clone());
+                self.record_shm()(Box::new(move || load().map_err(|m| format!("{m} in {at}"))));
+            }
             group.resolving = resolving.into_iter().map(|(r, _)| r).collect();
             group.resolver = stream_resolver;
             group.zone = zone.filter(|_| !group.resolving.is_empty());
             self.stream_groups.push(Arc::new(group));
         }
         if let Some(name) = zones.iter().find(|(_, size)| **size == 0).map(|z| z.0) { return Err(format!("zero size shared memory zone \"{name}\"")) }
-        for g in self.stream_groups.iter().filter(|_| !crate::config::analyzing()) {
-            let Some((name, size)) = g.zone.as_ref().and_then(|z| zones.get_key_value(z)) else { continue };
-            let _ = g.memory.set(crate::shm::zone(&format!("stream upstream {name}"), *size).map_err(|m| format!("{m} for zone \"{name}\""))?);
+        let remembering: Vec<_> = self.stream_groups.iter().filter(|_| !crate::config::analyzing()).filter_map(|g| g.zone.as_ref().and_then(|z| zones.get_key_value(z)).map(|(name, size)| (Arc::clone(&g.memory), name.clone(), *size))).collect();
+        for (slot, name, size) in remembering {
+            self.record_shm()(Box::new(move || {
+                let _ = slot.set(crate::shm::zone(&format!("stream upstream {name}"), size).map_err(|m| format!("{m} for zone \"{name}\""))?);
+                Ok(())
+            }));
         }
         let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let top = self.stream_level(block, STREAM, Context::Stream, top)?;
@@ -691,7 +697,7 @@ impl Builder<'_> {
         Ok(s)
     }
 
-    pub(super) fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<&'static crate::shm::Zone>), String> {
+    pub(super) fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<crate::tls::SessionZone>), String> {
         let at = |m: String| format!("{m} in {}", d.at);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;
@@ -700,7 +706,13 @@ impl Builder<'_> {
             if n < 8 * self.host.page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
             let declared = *self.ssl_zones.entry(name.to_string()).or_insert(n);
             if declared != n { return Err(at(format!("the size {n} of shared memory zone \"{name}\" conflicts with already declared size {declared}"))); }
-            zone = Some(crate::shm::zone(name, n).map_err(at)?);
+            let slot: crate::tls::SessionZone = Box::leak(Box::new(std::sync::OnceLock::<&'static crate::shm::Zone>::new()));
+            let (named, located) = (name.to_string(), d.at.clone());
+            self.record_shm()(Box::new(move || {
+                let _ = slot.set(crate::shm::zone(&named, n).map_err(|m| format!("{m} in {located}"))?);
+                Ok(())
+            }));
+            zone = Some(slot);
         }
         let cache = d.args.iter().all(|a| a != "off" && a != "none");
         let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(crate::tls::BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });

@@ -97,7 +97,7 @@ pub struct Group {
     pub resolving: Vec<Resolving>,
     pub resolver: Option<(Arc<crate::resolver::Resolver>, Duration)>,
     pub zone: Option<String>,
-    pub memory: std::sync::OnceLock<&'static crate::shm::Zone>,
+    pub memory: Arc<std::sync::OnceLock<&'static crate::shm::Zone>>,
     resolved: std::sync::RwLock<Option<Arc<Group>>>,
     sessions: Box<[Arc<rustls::client::ClientSessionMemoryCache>]>,
     current: std::sync::Mutex<Vec<i64>>,
@@ -106,15 +106,12 @@ pub struct Group {
 }
 
 #[derive(Debug)]
-enum Conns {
-    Local(Box<[AtomicU64]>),
-    Shared(&'static [AtomicU64]),
-}
+struct Conns(Box<[AtomicU64]>, Arc<std::sync::OnceLock<&'static [AtomicU64]>>);
 
 impl std::ops::Deref for Conns {
     type Target = [AtomicU64];
     fn deref(&self) -> &[AtomicU64] {
-        match self { Conns::Local(c) => c, Conns::Shared(c) => c }
+        self.1.get().copied().unwrap_or(&*self.0)
     }
 }
 
@@ -180,9 +177,9 @@ impl Group {
     pub fn new(name: String, peers: Vec<Peer>) -> Group {
         let current = std::sync::Mutex::new(vec![0; peers.len()]);
         let failed = std::sync::Mutex::new(vec![Failed::default(); peers.len()]);
-        let conns = Conns::Local(peers.iter().map(|_| AtomicU64::new(0)).collect());
+        let conns = Conns(peers.iter().map(|_| AtomicU64::new(0)).collect(), Arc::default());
         let sessions = peers.iter().map(|_| Arc::new(rustls::client::ClientSessionMemoryCache::new(1))).collect();
-        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, zone: None, memory: std::sync::OnceLock::new(), resolved: std::sync::RwLock::default(), sessions, current, conns, failed }
+        Group { name, peers, balance: Balance::RoundRobin, resolving: Vec::new(), resolver: None, zone: None, memory: Arc::default(), resolved: std::sync::RwLock::default(), sessions, current, conns, failed }
     }
 
     pub fn now(self: &Arc<Self>) -> Arc<Group> {
@@ -260,10 +257,17 @@ impl Group {
         memory.put(&self.memory_key(r), value.as_bytes(), u64::MAX);
     }
 
-    pub fn share(&mut self) -> Result<(), String> {
-        let p = crate::shm::zeroed(self.peers.len() * size_of::<AtomicU64>())?;
-        self.conns = Conns::Shared(unsafe { std::slice::from_raw_parts(p.cast::<AtomicU64>(), self.peers.len()) });
-        Ok(())
+    pub fn share(&self) -> Result<(), String> {
+        (self.sharing())()
+    }
+
+    pub fn sharing(&self) -> crate::limit::Load {
+        let (slot, len) = (Arc::clone(&self.conns.1), self.peers.len());
+        Box::new(move || {
+            let p = crate::shm::zeroed(len * size_of::<AtomicU64>())?;
+            let _ = slot.set(unsafe { std::slice::from_raw_parts(p.cast::<AtomicU64>(), len) });
+            Ok(())
+        })
     }
 
     fn counts(&self) -> Vec<u64> {
@@ -1884,7 +1888,7 @@ mod tests {
         let g = Arc::new(g);
         let _held = g.hold(0);
         assert!([(); 20].iter().all(|_| g.choose(&[], Some(&mut g.hashing(Vec::new()))) == Some(1)));
-        let mut z = Group::new("z".into(), vec![peer(1, false), peer(2, false)]);
+        let z = Group::new("z".into(), vec![peer(1, false), peer(2, false)]);
         z.share().unwrap();
         let z = Arc::new(z);
         let held = z.hold(1);

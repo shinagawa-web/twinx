@@ -67,3 +67,11 @@ fn a_failing_stream_certificate_wins_over_a_later_reading_error() {
     let e = build_text("stream { server { listen 127.0.0.1:8443 ssl; ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key; proxy_pass 127.0.0.1:8081; } server { listen 127.0.0.1:8082 ipv6only=bad; proxy_pass 127.0.0.1:8081; } }").unwrap_err();
     assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
 }
+
+#[test]
+fn a_failing_stream_zone_is_mapped_with_its_own_error() {
+    let e = build_text("stream {\nresolver 127.0.0.1:5353;\nupstream u { zone huge 1000000000m; server example.net:80 resolve; }\nserver { listen 127.0.0.1:9000; proxy_pass u; }\n}").unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" for zone \"huge\""), "{e}");
+    let e = build_text("stream {\nssl_session_cache shared:huge:1000000000m;\nserver { listen 127.0.0.1:9000; proxy_pass 127.0.0.1:1; }\n}").unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:2"), "{e}");
+}
