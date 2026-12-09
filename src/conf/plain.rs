@@ -9,9 +9,12 @@ pub(super) struct PlainServer {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Inner {
-    pub(super) ifs: Vec<Option<usize>>,
-    pub(super) limit_except: Option<Option<usize>>,
+    pub(super) own: Ids,
+    pub(super) ifs: Vec<Ids>,
+    pub(super) limit_except: Option<Ids>,
 }
+
+pub(super) type Ids = [Option<usize>; 3];
 
 pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     let mut servers = Vec::new();
@@ -33,7 +36,7 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 
 type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4]);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: &HashMap<usize, quic::HostKey>, zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: &HashMap<usize, quic::HostKey>, passes: &HashMap<usize, Arc<Proxy>>, zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
     let (mut files, mut logs, mut resolvers, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let resolver: fn(&[String]) -> Result<Option<Arc<Resolver>>, String> = if names.analyzing { analyzed_resolver } else { resolver };
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
@@ -43,7 +46,11 @@ pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: 
         for ((l, p), i) in s.locations.iter_mut().zip(&p.locations).zip(&p.inner) {
             let value = shared(p);
             set_shared(&mut l.level, &value);
-            for (_, level) in inner_levels(&mut l.level, i) { set_shared(level, &value) }
+            set_passes(&mut l.level, i.own, passes);
+            for (ids, level) in inner_levels(&mut l.level, i) {
+                set_shared(level, &value);
+                set_passes(level, std::array::from_fn(|k| ids[k].or(i.own[k])), passes);
+            }
         }
     }
 }
@@ -68,19 +75,24 @@ fn set_shared(level: &mut Level, value: &Shared) {
     (level.open_file_cache, level.log_cache, level.quic_host_key, level.resolver, [level.proxy_cache, level.fastcgi_cache, level.scgi_cache, level.uwsgi_cache]) = value.clone();
 }
 
-pub(super) fn inner_levels<'a>(level: &'a mut Level, inner: &Inner) -> Vec<(Option<usize>, &'a mut Level)> {
+fn set_passes(level: &mut Level, ids: Ids, passes: &HashMap<usize, Arc<Proxy>>) {
+    [level.proxy, level.fastcgi, level.memcached] = ids.map(|id| id.and_then(|id| passes.get(&id).cloned()));
+}
+
+pub(super) fn inner_levels<'a>(level: &'a mut Level, inner: &Inner) -> Vec<(Ids, &'a mut Level)> {
     let ifs = level.script.iter_mut().filter_map(|op| if let Op::If(_, _, l, _) = op { Some(Arc::make_mut(l)) } else { None });
     let limit = inner.limit_except.zip(level.limit_except.as_mut().map(|(_, l, _)| Arc::make_mut(l)));
     inner.ifs.iter().copied().zip(ifs).chain(limit).collect()
 }
 
-fn pass_id(block: &[Directive]) -> Option<usize> {
-    block.iter().rfind(|d| matches!(d.name.as_str(), "proxy_pass" | "grpc_pass" | "uwsgi_pass" | "scgi_pass")).map(|d| std::ptr::from_ref(d) as usize)
+fn pass_ids(block: &[Directive]) -> Ids {
+    let id = |names: &[&str]| block.iter().rfind(|d| names.contains(&d.name.as_str())).map(|d| std::ptr::from_ref(d) as usize);
+    [id(&["proxy_pass", "grpc_pass", "uwsgi_pass", "scgi_pass"]), id(&["fastcgi_pass"]), id(&["memcached_pass"])]
 }
 
 fn inner_passes(block: &[Directive]) -> Inner {
-    let body = |d: &Directive| pass_id(d.block.as_deref().unwrap_or_default());
-    Inner { ifs: block.iter().filter(|d| d.name == "if").map(body).collect(), limit_except: block.iter().rfind(|d| d.name == "limit_except").map(body) }
+    let body = |d: &Directive| pass_ids(d.block.as_deref().unwrap_or_default());
+    Inner { own: pass_ids(block), ifs: block.iter().filter(|d| d.name == "if").map(body).collect(), limit_except: block.iter().rfind(|d| d.name == "limit_except").map(body) }
 }
 
 fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>, inner_out: &mut Vec<Inner>) {

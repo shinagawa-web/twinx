@@ -150,18 +150,16 @@ impl Builder<'_> {
                 *flags = Some(rule.map(|rule| flags.take().flatten().unwrap_or_default().into_iter().chain([rule]).collect()));
             }
             "proxy_pass" => {
-                let proxy = self.runtime_pass(&Some(Box::new(Pass { module: PassModule::Proxy, target: d.args[0].clone() }))).map_err(at)?;
-                if let Some(proxy) = proxy.as_deref() {
-                    let implicit = !self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&proxy.host));
-                    if let Some(Addr::Name(name, _)) = proxy.upstream.peers.first().map(|p| &p.addr).filter(|_| implicit) {
-                        self.note(&d.at, format!("host \"{name}\" not resolved"));
-                    }
-                    if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
-                        return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
-                    }
+                let proxy = self.record_pass(PassModule::Proxy, d).map_err(at)?;
+                let implicit = !self.upstreams.keys().any(|u| u.eq_ignore_ascii_case(&proxy.host));
+                if let Some(Addr::Name(name, _)) = proxy.upstream.peers.first().map(|p| &p.addr).filter(|_| implicit) {
+                    self.note(&d.at, format!("host \"{name}\" not resolved"));
                 }
-                level.pass_facts = proxy.as_deref().map(PassFacts::of);
-                (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (proxy, true, false, false, false);
+                if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
+                    return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
+                }
+                level.pass_facts = Some(PassFacts::of(&proxy));
+                (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, false, false);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "proxy_pass_trailers" => level.proxy_pass_trailers = flag(d).map_err(at)?,

@@ -876,6 +876,7 @@ struct Builder<'a> {
     stream_conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>>,
     resolvers: HashMap<usize, Arc<Resolver>>,
     quic_keys: HashMap<usize, quic::HostKey>,
+    passes: HashMap<usize, Arc<Proxy>>,
     names: crate::vars::Names,
     set: Vec<String>,
     skips: Skips,
@@ -992,6 +993,7 @@ struct Read {
     error: Result<(), String>,
     plain: Vec<plain::PlainServer>,
     quic_keys: HashMap<usize, quic::HostKey>,
+    passes: HashMap<usize, Arc<Proxy>>,
     zones: HashMap<String, Arc<crate::cache::Zone>>,
 }
 
@@ -1014,18 +1016,18 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
     };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), names: crate::vars::Names { user, unprovided: unprovided.clone(), analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), zones: std::mem::take(&mut b.zones) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), zones: std::mem::take(&mut b.zones) })
 }
 
 fn build_read(read: Read) -> Result<Config, Refused> {
-    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain, quic_keys, zones } = read;
-    plain::install(&mut config.servers, &plain, &quic_keys, Arc::new(zones), &names);
+    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain, quic_keys, passes, zones } = read;
+    plain::install(&mut config.servers, &plain, &quic_keys, &passes, Arc::new(zones), &names);
     let (filled, built) = journal::replay_names(journal, error, &names);
     built.install(&mut config);
     match filled {
@@ -1401,8 +1403,10 @@ impl Builder<'_> {
         Ok(proxy)
     }
 
-    fn runtime_pass(&self, plain: &<kind::Plain as kind::Kind>::Proxy) -> Result<<kind::Runtime as kind::Kind>::Proxy, String> {
-        plain.as_ref().map(|p| self.pass(p.module, &p.target).map(Arc::new)).transpose()
+    fn record_pass(&mut self, module: PassModule, d: &Directive) -> Result<Arc<Proxy>, String> {
+        let proxy = Arc::new(self.pass(module, &d.args[0])?);
+        self.passes.insert(std::ptr::from_ref(d) as usize, proxy.clone());
+        Ok(proxy)
     }
 
     fn proxy(&self, url: &str) -> Result<Proxy, String> {
