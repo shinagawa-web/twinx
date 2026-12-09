@@ -42,7 +42,7 @@ impl Load {
             Load::Shm(l) => l.run(),
             Load::Zone(l) => l.run(),
             Load::Cache(l) => l.run(zones),
-            Load::File(l) => l.run(),
+            Load::File(l) => l.run_into(built.quic_keys()),
             Load::Module(l) => l.run(),
         }
     }
