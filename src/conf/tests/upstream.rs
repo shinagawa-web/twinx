@@ -177,3 +177,23 @@ fn an_http_upstream_block_is_read_into_plain_data() {
     let small = parse("upstream u {\nserver 127.0.0.1:1;\nzone z 1k;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(http_upstream(&crate::host::Os, &small[0]).unwrap_err(), "zone \"z\" is too small in t.conf:3");
 }
+
+#[test]
+fn sticky_and_hash_are_read_into_plain_data() {
+    use crate::conf::upstream::{apply_hash, apply_sticky, http_upstream};
+    let block = parse("upstream u {\nserver 127.0.0.1:8081;\nserver 127.0.0.1:8082 weight=3;\nhash $request_uri consistent;\nsticky cookie srv expires=max;\n}", Path::new("t.conf")).unwrap();
+    let plain = http_upstream(&crate::host::Os, &block[0]).unwrap();
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(plain.hash, [(args(&["$request_uri", "consistent"]), "t.conf:4".to_string(), true)]);
+    assert_eq!(plain.sticky, [(args(&["cookie", "srv", "expires=max"]), "t.conf:5".to_string())]);
+    let names = crate::vars::Names::default();
+    let mut built = plain.clone().build();
+    apply_sticky(&mut built, &names, &plain.sticky[0].0, &plain.sticky[0].1).unwrap();
+    apply_hash(&mut built, &names, &plain.hash[0].0, &plain.hash[0].1, plain.hash[0].2).unwrap();
+    let mut before = Upstream::new(plain.peers.clone());
+    (before.name, before.keepalive) = ("u".into(), plain.keepalive.clone());
+    before.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&names, &args(&["srv", "expires=max"])).unwrap());
+    let points = crate::stream_proxy::chash_points(before.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, p.weight as u64)));
+    before.balance = Balance::Consistent(Template::parse_in(&names, "$request_uri").unwrap(), points);
+    assert_eq!(format!("{built:?}"), format!("{before:?}"));
+}

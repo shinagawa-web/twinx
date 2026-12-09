@@ -73,6 +73,8 @@ pub(super) struct HttpUpstream {
     pub keepalive: Option<Keepalive>,
     pub balance: Balance,
     pub zones: Vec<(String, u64, String)>,
+    pub sticky: Vec<(Vec<String>, String)>,
+    pub hash: Vec<(Vec<String>, String, bool)>,
 }
 
 impl HttpUpstream {
@@ -82,6 +84,25 @@ impl HttpUpstream {
         upstream.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
         upstream
     }
+}
+
+pub(super) fn apply_sticky(up: &mut Upstream, names: &crate::vars::Names, args: &[String], at: &str) -> Result<(), String> {
+    match args[0].as_str() {
+        "learn" => up.sticky_learn = Some(Arc::new(crate::upstream::Learn::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?)),
+        "cookie" => up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
+        _ => up.sticky_route = args[1..].iter().map(|a| Template::parse_in(names, a).map_err(|e| format!("{e} in {at}"))).collect::<Result<_, _>>()?,
+    }
+    Ok(())
+}
+
+pub(super) fn apply_hash(up: &mut Upstream, names: &crate::vars::Names, args: &[String], at: &str, used: bool) -> Result<(), String> {
+    let key = Template::parse_in(names, &args[0]).map_err(|e| format!("{e} in {at}"))?;
+    if !used { return Ok(()) }
+    up.balance = match args.get(1) {
+        Some(_) => Balance::Consistent(key, crate::stream_proxy::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)))),
+        None => Balance::Hash(key),
+    };
+    Ok(())
 }
 
 pub(super) fn http_upstream(host: &dyn Host, d: &Directive) -> Result<HttpUpstream, String> {
@@ -117,5 +138,7 @@ pub(super) fn http_upstream(host: &dyn Host, d: &Directive) -> Result<HttpUpstre
         };
         upstream.zones.push((z.args[0].clone(), size, z.at.clone()));
     }
+    upstream.sticky = block.iter().filter(|st| st.name == "sticky").map(|st| (st.args.clone(), st.at.clone())).collect();
+    upstream.hash = block.iter().filter(|h| h.name == "hash").map(|h| (h.args.clone(), h.at.clone(), balancing.is_some_and(|b| std::ptr::eq(b, h)))).collect();
     Ok(upstream)
 }
