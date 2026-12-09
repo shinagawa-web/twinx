@@ -34,8 +34,15 @@ pub struct Geo {
 
 static GEOS: Mutex<Vec<(String, Arc<Geo>)>> = Mutex::new(Vec::new());
 
+thread_local! {
+    static READING: std::cell::RefCell<Vec<(String, Arc<Geo>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub type Declared = Vec<(String, Arc<Geo>)>;
+
 pub fn find(name: &str) -> Option<Arc<Geo>> {
-    GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone())
+    let read = READING.with_borrow(|r| r.iter().find(|g| g.0 == name).map(|g| g.1.clone()));
+    read.or_else(|| GEOS.lock().unwrap().iter().find(|g| g.0 == name).map(|g| g.1.clone()))
 }
 
 pub fn unix() -> Net {
@@ -100,10 +107,19 @@ pub fn addr(text: &str) -> u128 {
     ip(text).unwrap_or(mapped(IpAddr::V4(std::net::Ipv4Addr::BROADCAST)))
 }
 
-pub fn declare(name: String, geo: Geo) {
+pub fn declare(declared: &mut Declared, name: String, geo: Geo) {
+    declared.retain(|g| g.0 != name);
+    declared.push((name, Arc::new(geo)));
+    READING.with_borrow_mut(|r| r.clone_from(declared));
+}
+
+pub fn install(declared: Declared) {
+    READING.with_borrow_mut(Vec::clear);
     let mut geos = GEOS.lock().unwrap();
-    geos.retain(|g| g.0 != name);
-    geos.push((name, Arc::new(geo)));
+    for (name, geo) in declared {
+        geos.retain(|g| g.0 != name);
+        geos.push((name, geo));
+    }
 }
 
 pub fn forwarded(mut addr: u128, mut xff: &str, proxies: &[Net], recursive: bool) -> u128 {

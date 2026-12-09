@@ -106,7 +106,7 @@ impl Builder<'_> {
         crate::geoip::configure(block)?;
         for d in block.iter().filter(|d| d.name == "geo") {
             let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
-            crate::geo::declare(name, geo);
+            crate::geo::declare(&mut self.geos, name, geo);
         }
         declare(block);
         let splits = crate::split::declare(block)?;
