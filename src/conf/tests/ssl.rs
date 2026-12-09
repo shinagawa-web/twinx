@@ -445,3 +445,15 @@ fn configs_built_at_once_keep_their_own_certificates() {
     for thread in threads { thread.join().unwrap() }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ssl_sessions_are_built_from_their_plain_value() {
+    let c = build_text("http { ssl_session_cache builtin:1000 shared:PLAIN:1m; ssl_session_tickets off; ssl_session_timeout 10m; ssl_early_data on; server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8081; ssl_session_cache off; } }").unwrap();
+    let s = c.servers[0].level.ssl_sessions;
+    assert!(s.zone.is_some());
+    assert_eq!(format!("{s:?}"), format!("{:?}", crate::tls::Sessions { tickets: false, cache: true, builtin: 1000, zone: s.zone, timeout: 600, early_data: true }));
+    assert_eq!(format!("{:?}", c.servers[1].level.ssl_sessions), format!("{:?}", crate::tls::Sessions { cache: false, builtin: crate::tls::BUILTIN, zone: None, ..s }));
+    assert_eq!(build_text("http { ssl_session_tickets maybe; }").unwrap_err(), "invalid value \"maybe\" in \"ssl_session_tickets\" directive, it must be \"on\" or \"off\" in t.conf:1");
+    assert_eq!(build_text("http { ssl_session_timeout x; }").unwrap_err(), "\"ssl_session_timeout\" directive invalid value in t.conf:1");
+    assert_eq!(build_text("http { ssl_session_cache shared:x; }").unwrap_err(), "invalid session cache \"shared:x\" in t.conf:1");
+}
