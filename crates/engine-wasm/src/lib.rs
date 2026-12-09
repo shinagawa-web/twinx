@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use twinx_engine::config::{self, Directive, Files};
-use twinx_engine::nginx_directives::{Args, NGINX_DIRECTIVES};
+use twinx_engine::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
 use twinx_engine::nginx_variables::NGINX_VARIABLES;
 use wasm_bindgen::prelude::*;
 
@@ -279,11 +279,31 @@ fn args_name(args: Args) -> String {
     }
 }
 
+pub fn context_name(context: Context) -> &'static str {
+    match context {
+        Context::Main => "main",
+        Context::Any => "any",
+        Context::Events => "events",
+        Context::Http => "http",
+        Context::HttpServer => "server",
+        Context::HttpLocation => "location",
+        Context::HttpUpstream => "upstream",
+        Context::HttpServerIf => "if in server",
+        Context::HttpLocationIf => "if in location",
+        Context::HttpLimitExcept => "limit_except",
+        Context::Stream => "stream",
+        Context::StreamServer => "server",
+        Context::StreamUpstream => "upstream",
+        Context::Mail => "mail",
+        Context::MailServer => "server",
+    }
+}
+
 pub fn directives_json() -> String {
     let rows: Vec<String> = NGINX_DIRECTIVES
         .iter()
         .map(|d| {
-            let contexts: Vec<String> = d.contexts.iter().map(|c| quote(&format!("{c:?}"))).collect();
+            let contexts: Vec<String> = d.contexts.iter().map(|&c| quote(context_name(c))).collect();
             format!(
                 "{{\"name\":{},\"module\":{},\"contexts\":[{}],\"args\":{},\"block\":{}}}",
                 quote(d.name),
@@ -314,10 +334,7 @@ pub fn variables_json() -> String {
 }
 
 pub fn engine_version() -> &'static str {
-    include_str!("../../../Cargo.toml")
-        .lines()
-        .find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"'))
-        .unwrap_or("")
+    env!("CARGO_PKG_VERSION")
 }
 
 pub fn version_json() -> String {
@@ -420,7 +437,19 @@ mod tests {
 
     #[test]
     fn the_version_is_the_workspace_version_and_nginx() {
-        assert!(!engine_version().is_empty());
+        let root = include_str!("../../../Cargo.toml");
+        let workspace = root.split("[workspace.package]").nth(1).and_then(|s| s.lines().find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"')));
+        assert_eq!(Some(engine_version()), workspace);
         assert!(version_json().ends_with(r#","nginx":"1.30.6"}"#));
+    }
+
+    #[test]
+    fn contexts_are_nginx_context_names() {
+        let json = directives_json();
+        assert!(json.contains(r#"{"name":"proxy_pass","module":"ngx_http_proxy_module","contexts":["location","if in location","limit_except"],"#));
+        assert!(json.contains(r#"{"name":"proxy_pass","module":"ngx_stream_proxy_module","contexts":["server"],"#));
+        assert!(json.contains(r#"{"name":"worker_processes","module":"ngx_core_module","contexts":["main"],"#));
+        assert!(json.contains(r#"{"name":"include","module":"ngx_conf_module","contexts":["any"],"#));
+        assert!(!json.contains("Http"));
     }
 }
