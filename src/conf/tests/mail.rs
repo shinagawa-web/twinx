@@ -103,3 +103,21 @@ fn resolver_timeout_millis() {
     let built = build_text("mail { auth_http 127.0.0.1:80; resolver 127.0.0.1:5353; resolver_timeout 200ms; server { listen 127.0.0.1:25; } }").unwrap();
     assert_eq!(built.mail[0].resolver.as_ref().unwrap().1, Duration::from_millis(200));
 }
+
+#[test]
+fn a_mail_server_block_is_read_into_plain_data() {
+    use crate::conf::mail::mail_server;
+    use crate::mail::{Protocol, Starttls};
+    let block = parse("server {\nlisten 127.0.0.1:8993 ssl;\nlisten 127.0.0.1:8143 proxy_protocol backlog=10;\n}", Path::new("t.conf")).unwrap();
+    let level = MailLevel { server_name: Some("mx".into()), auth_http: Some("127.0.0.1:80/auth".into()), protocol: Some(Protocol::Imap), starttls: Some((Starttls::Only, "t.conf:1".into())), max_errors: 3, imap_client_buffer: 8192, ..MailLevel::default() };
+    let mut seen = Vec::new();
+    let (server, ssl_at) = mail_server(&crate::host::Os, &block[0], &level, &mut seen).unwrap();
+    let a: SocketAddr = "127.0.0.1:8993".parse().unwrap();
+    let b: SocketAddr = "127.0.0.1:8143".parse().unwrap();
+    assert_eq!((server.listen.clone(), server.ssl.clone(), server.proxy_protocol.clone(), server.binds.clone()), (vec![a, b], vec![a], vec![b], vec![b]));
+    assert_eq!(seen, [a, b]);
+    assert_eq!(ssl_at.as_deref(), Some("t.conf:2"));
+    assert_eq!((server.protocol, server.name.as_str(), server.starttls, server.max_errors, server.imap_client_buffer), (Protocol::Imap, "mx", Starttls::Only, 3, 8192));
+    assert_eq!(server.auth_http.map(|h| (h.addr.port(), h.uri)), Some((80, "/auth".to_string())));
+    assert_eq!(mail_server(&crate::host::Os, &block[0], &level, &mut seen).unwrap_err(), "duplicate \"127.0.0.1:8993\" address and port pair in t.conf:2");
+}
