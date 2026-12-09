@@ -103,7 +103,7 @@ impl Builder<'_> {
                 declare(d.block.as_deref().unwrap_or_default());
             }
         }
-        crate::geoip::configure(block)?;
+        crate::geoip::configure(&mut self.geoip, block)?;
         for d in block.iter().filter(|d| d.name == "geo") {
             let (name, geo) = crate::geo::parse(&d.args, d.block.as_deref().unwrap_or_default(), &d.at, false)?;
             crate::geo::declare(&mut self.geos, name, geo);
