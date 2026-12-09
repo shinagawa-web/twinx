@@ -250,7 +250,7 @@ fn open_file_cache_is_built_from_its_plain_value() {
 #[test]
 fn cache_zones_are_built_from_their_plain_values() {
     for name in ["proxy_cache", "fastcgi_cache", "scgi_cache", "uwsgi_cache"] {
-        let c = build_text(&format!("http {{ proxy_cache_path c keys_zone=Z:1m; server {{ listen 127.0.0.1:8080; {name} Z; }} }}")).unwrap();
+        let c = build_text(&format!("http {{ {name}_path c keys_zone=Z:1m; server {{ listen 127.0.0.1:8080; {name} Z; }} }}")).unwrap();
         let l = &c.servers[0].level;
         let got = match name { "proxy_cache" => &l.proxy_cache, "fastcgi_cache" => &l.fastcgi_cache, "scgi_cache" => &l.scgi_cache, _ => &l.uwsgi_cache };
         assert!(matches!(got, Some(CacheZone::Fixed(_))));
@@ -263,7 +263,7 @@ fn cache_zones_are_built_from_their_plain_values() {
 #[test]
 fn inheriting_levels_share_one_cache_zone() {
     for name in ["proxy_cache", "fastcgi_cache", "scgi_cache", "uwsgi_cache"] {
-        let c = build_text(&format!("events {{ }} http {{ {name} $arg_z; server {{ listen 127.0.0.1:8080; location /a {{ if ($arg_x) {{ return 204; }} limit_except GET {{ deny all; }} location /a/b {{ }} }} location /c {{ {name} $arg_z; }} location /d {{ {name} Z; }} location /e {{ {name} off; }} }} server {{ listen 127.0.0.1:8081; {name} $arg_z; location /f {{ }} }} proxy_cache_path c keys_zone=Z:1m; }}")).unwrap();
+        let c = build_text(&format!("events {{ }} http {{ {name} $arg_z; server {{ listen 127.0.0.1:8080; location /a {{ if ($arg_x) {{ return 204; }} limit_except GET {{ deny all; }} location /a/b {{ }} }} location /c {{ {name} $arg_z; }} location /d {{ {name} Z; }} location /e {{ {name} off; }} }} server {{ listen 127.0.0.1:8081; {name} $arg_z; location /f {{ }} }} {name}_path c keys_zone=Z:1m; }}")).unwrap();
         let zone = |l: &Level| match name { "proxy_cache" => &l.proxy_cache, "fastcgi_cache" => &l.fastcgi_cache, "scgi_cache" => &l.scgi_cache, _ => &l.uwsgi_cache }.clone();
         let zones = |l: &Level| match zone(l) { Some(CacheZone::Named(_, zones)) => zones, z => panic!("{name}: {z:?}") };
         let (s, t) = (&c.servers[0], &c.servers[1]);
@@ -342,12 +342,12 @@ fn plain_levels_convert_to_the_runtime_levels() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("plain-host.key"), "k".repeat(32)).unwrap();
-    let text = "events { } http { proxy_cache_path c keys_zone=Z:1m; resolver 127.0.0.1 valid=5s; quic_host_key plain-host.key; ssl_certificate_cache max=4; fastcgi_cache Z; server { listen 127.0.0.1:8080; proxy_cache Z; resolver 127.0.0.2; ssl_certificate_cache off; location /a { proxy_cache off; scgi_cache Z; location /a/b { uwsgi_cache Z; resolver 127.0.0.3 ipv6=off; } } location /c { } } server { listen 127.0.0.1:8081; quic_host_key plain-host.key; ssl_certificate_cache max=9 valid=1m; location /d { fastcgi_cache off; } } }";
+    let text = "events { } http { proxy_cache_path c keys_zone=Z:1m; fastcgi_cache_path f keys_zone=F:1m; scgi_cache_path s keys_zone=S:1m; uwsgi_cache_path u keys_zone=U:1m; resolver 127.0.0.1 valid=5s; quic_host_key plain-host.key; ssl_certificate_cache max=4; fastcgi_cache F; server { listen 127.0.0.1:8080; proxy_cache Z; resolver 127.0.0.2; ssl_certificate_cache off; location /a { proxy_cache off; scgi_cache S; location /a/b { uwsgi_cache U; resolver 127.0.0.3 ipv6=off; } } location /c { } } server { listen 127.0.0.1:8081; quic_host_key plain-host.key; ssl_certificate_cache max=9 valid=1m; location /d { fastcgi_cache off; } } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let c = build_text(text).unwrap();
     let plain = plain::plain_servers(&main);
     assert_eq!(c.caches.len(), 1);
-    let zone = |p: &Option<(usize, String)>| format!("{:?}", p.as_ref().map(|p| p.1.as_str()).filter(|a| *a != "off").map(|a| { assert_eq!(a, "Z"); CacheZone::Fixed(c.caches[0].clone()) }));
+    let zone = |p: &Option<(usize, String)>| format!("{:?}", p.as_ref().map(|p| p.1.as_str()).filter(|a| *a != "off").map(|a| { let tag = match a { "Z" => "proxy", "F" => "fastcgi", "S" => "scgi", _ => "uwsgi" }; CacheZone::Fixed(c.caches.iter().find(|z| z.tag == tag).unwrap().clone()) }));
     let resolver = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| crate::resolver::Resolver::parse(&p.1, "").map(Arc::new)).transpose().unwrap());
     let key = |p: &Option<(usize, std::path::PathBuf)>| format!("{:?}", p.as_ref().map(|(_, path)| { let key = crate::conf::quic::HostKey::default(); crate::conf::quic::Load { path: dir.join(path), at: String::new(), key: key.clone() }.run().unwrap(); key }));
     let certs = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(|a| crate::conf::ssl::cert_cache("ssl_certificate_cache", a)).transpose().map(Option::flatten).unwrap());
