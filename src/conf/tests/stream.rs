@@ -427,7 +427,7 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     let block = parse("upstream u {\nzone z 1m;\nhash $remote_addr consistent;\nresolver 127.0.0.1;\nresolver_timeout 2s;\nserver 127.0.0.1:8081 weight=2;\nserver 127.0.0.1:8082 down;\nserver example.net:80 resolve;\n}", Path::new("t.conf")).unwrap();
     let mut zones = std::collections::HashMap::new();
     let mut resolvers = Vec::new();
-    let plain = stream_upstream_block(&crate::host::Os, &block[0], &[], &mut zones, &mut |r| { resolvers.push(r.at.clone()); Ok(()) }).unwrap();
+    let plain = stream_upstream_block(&crate::host::Os, &block[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |r| { resolvers.push(r.at.clone()); Ok(()) }).unwrap();
     assert_eq!(resolvers, ["t.conf:4"]);
     assert_eq!(plain.name, "u");
     assert_eq!(plain.peers.iter().map(|p| (p.addr.to_string(), p.weight, p.down)).collect::<Vec<_>>(), [("127.0.0.1:8081".to_string(), 2, false), ("127.0.0.1:8082".to_string(), 1, true)]);
@@ -443,9 +443,9 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     before.zone = Some("z".into());
     assert_eq!(format!("{:?}", plain.build()), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z 1m;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:1");
+    assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:1");
     let clash = parse("upstream v {\nserver 127.0.0.1:1;\nzone z 2m;\n}", Path::new("t.conf")).unwrap();
-    assert_eq!(stream_upstream_block(&crate::host::Os, &clash[0], &[], &mut zones, &mut |_| Ok(())).unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:3");
+    assert_eq!(stream_upstream_block(&crate::host::Os, &clash[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "the size 2097152 of shared memory zone \"z\" conflicts with already declared size 1048576 in t.conf:3");
 }
 
 #[test]
@@ -454,10 +454,10 @@ fn stream_plain_level_values_are_inherited_by_servers_and_applied_as_before() {
     let block = parse("proxy_timeout 5s;\nproxy_connect_timeout 2s;\ntcp_nodelay off;\nserver {\nlisten 9000;\nproxy_timeout 7s;\nreturn a;\n}\nserver {\nlisten 9001;\nreturn b;\n}", Path::new("t.conf")).unwrap();
     let mut obsolete = Vec::new();
     let mut top = StreamLevel::default();
-    for d in block.iter().filter(|d| d.name != "server") { assert!(stream_level_plain(&mut top, d, &[], &mut obsolete).unwrap()) }
+    for d in block.iter().filter(|d| d.name != "server") { assert!(stream_level_plain(&mut top, d, &[], &mut obsolete, &mut crate::config::Notes::default()).unwrap()) }
     let levels: Vec<StreamLevel> = block.iter().filter(|d| d.name == "server").map(|d| {
         let mut level = top.clone();
-        for e in d.block.as_deref().unwrap_or_default().iter().filter(|e| e.name != "listen") { assert!(stream_level_plain(&mut level, e, &[], &mut obsolete).unwrap()) }
+        for e in d.block.as_deref().unwrap_or_default().iter().filter(|e| e.name != "listen") { assert!(stream_level_plain(&mut level, e, &[], &mut obsolete, &mut crate::config::Notes::default()).unwrap()) }
         level
     }).collect();
     assert_eq!(levels.iter().map(|l| (l.timeout, l.connect_timeout, l.nodelay)).collect::<Vec<_>>(), [(Duration::from_secs(7), Duration::from_secs(2), false), (Duration::from_secs(5), Duration::from_secs(2), false)]);

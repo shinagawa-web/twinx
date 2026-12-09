@@ -1408,6 +1408,18 @@ impl Builder<'_> {
         crate::config::note(at, what)
     }
 
+    fn notes(&self) -> crate::config::Notes {
+        if self.analysis { crate::config::Notes::taking() } else { crate::config::Notes::default() }
+    }
+
+    fn keep(&self, notes: crate::config::Notes) {
+        for n in notes.into_vec() { self.note(&n.at, n.what) }
+    }
+
+    fn unimplemented_stream(&self, at: &str, what: String) -> Result<(), String> {
+        if self.analysis { self.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
+    }
+
     fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) -> Result<(), String> {
         let after = if own { None } else { s.tls.clone() };
         if after.as_ref().is_some_and(|t| t.get().is_some()) { return Ok(()) }

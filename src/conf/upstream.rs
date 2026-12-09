@@ -105,7 +105,7 @@ pub(super) fn apply_hash(up: &mut Upstream, names: &crate::vars::Names, args: &[
     Ok(())
 }
 
-pub(super) fn http_upstream(host: &dyn Host, d: &Directive) -> Result<HttpUpstream, String> {
+pub(super) fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::Notes) -> Result<HttpUpstream, String> {
     let block = d.block.as_deref().unwrap_or_default();
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
     for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
@@ -114,7 +114,7 @@ pub(super) fn http_upstream(host: &dyn Host, d: &Directive) -> Result<HttpUpstre
         match found {
             Some((host, port, service)) => upstream.resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
             None => {
-                if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
+                if let Addr::Name(name, _) = &p.addr { notes.note(&s.at, format!("host \"{name}\" not resolved")) }
                 upstream.peers.push(p)
             }
         }
