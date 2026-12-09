@@ -752,7 +752,7 @@ impl Builder<'_> {
                 }
                 "error_log" => {
                     let e = errors.get_or_insert_default();
-                    e.0.push(self.error_log(d)?);
+                    e.0.extend(self.runtime_error_log(&vec![d.args.clone()], &d.at)?);
                     e.1.push(d.args.clone());
                 }
                 "upstream" => {}

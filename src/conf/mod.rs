@@ -997,8 +997,8 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
     inheritable(main)?;
     for d in main.iter().filter(|d| d.name == "error_log") {
         b.check(d, MAIN)?;
-        let log = b.error_log(d)?;
-        b.errors.push(log);
+        let logs = b.runtime_error_log(&vec![d.args.clone()], &d.at)?;
+        b.errors.extend(logs);
     }
     for (i, d) in main.iter().enumerate() {
         b.check(d, MAIN)?;
@@ -1034,7 +1034,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "user" if crate::config::analyzing() => {}
             "user" => config.user = Some(user(b.host, d)?),
             "error_log" => {
-                let level = log_level(d)?;
+                let level = log_level(&d.args, &d.at)?;
                 let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
                 config.emerg_logs.push(file.clone());
                 if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
