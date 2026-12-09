@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use crate::config::Directive;
 use crate::geo::Net;
@@ -156,10 +156,6 @@ fn open(d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
     Ok(db)
 }
 
-pub fn configure(block: &[Directive]) -> Result<Arc<Conf>, String> {
-    Ok(Arc::new(parse(block)?))
-}
-
 pub fn parse(block: &[Directive]) -> Result<Conf, String> {
     let mut conf = Conf::default();
     for d in block {
@@ -291,7 +287,7 @@ mod tests {
             let b = build(&format!("http {{ {server} }} stream {{ {stream} }}")).unwrap();
             let addr = crate::geo::mapped(std::net::IpAddr::from([10, 0, 0, 1]));
             let http = |c: &crate::conf::Config| c.servers[0].tables.geoip.as_deref().and_then(|g| lookup(g, "geoip_city", addr));
-            let stream = |c: &crate::conf::Config| stream_value(c.stream[0].maps.3.as_deref(), "geoip_city", addr);
+            let stream = |c: &crate::conf::Config| stream_value(c.stream[0].maps.3.as_ref(), "geoip_city", addr);
             assert_eq!((http(&b), stream(&b)), (None, None));
             assert_eq!((http(&a).as_deref(), stream(&a).as_deref()), (Some(&b"Moscow"[..]), Some(&b"Moscow"[..])));
             std::fs::remove_dir_all(&dir).unwrap();
@@ -302,12 +298,12 @@ mod tests {
     #[test]
     fn configuration_is_parsed_into_its_own_conf() {
         let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string() };
-        let http = configure(&[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
+        let http = parse(&[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
         assert_eq!((http.proxies.len(), http.recursive), (1, true));
-        let stream = configure(&[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
+        let stream = parse(&[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
         assert_eq!((stream.proxies.len(), stream.recursive), (1, false));
-        assert!(configure(&[at("geoip_proxy", &["bad"])]).is_err());
-        assert!(configure(&[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
+        assert!(parse(&[at("geoip_proxy", &["bad"])]).is_err());
+        assert!(parse(&[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
     }
 
     #[test]

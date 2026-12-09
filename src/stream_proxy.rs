@@ -21,7 +21,7 @@ pub enum Piece {
 }
 
 #[derive(Default)]
-pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>, pub Vec<(String, Vec<Piece>, Vec<(u32, String)>)>, pub Option<Arc<crate::geoip::Conf>>);
+pub struct Maps(pub Vec<(String, crate::map::Map<Vec<Piece>>)>, pub Vec<(String, Option<Vec<Piece>>, crate::geo::Geo)>, pub Vec<(String, Vec<Piece>, Vec<(u32, String)>)>, pub Option<crate::geoip::Conf>);
 
 impl std::fmt::Debug for Maps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -703,7 +703,7 @@ impl Session<'_> {
             "server_name" => self.server_name.borrow().clone(),
             _ if crate::geoip::VARIABLES.iter().any(|v| *v == name) => {
                 drop(up);
-                return crate::geoip::stream_value(self.maps.3.as_deref(), name, if crate::unix::is(&self.remote) { 0 } else { crate::geo::mapped(self.remote.ip()) })
+                return crate::geoip::stream_value(self.maps.3.as_ref(), name, if crate::unix::is(&self.remote) { 0 } else { crate::geo::mapped(self.remote.ip()) })
             }
             _ if name.starts_with("proxy_protocol_tlv_") => { drop(up); return pp?.tlv(&name["proxy_protocol_tlv_".len()..]) }
             _ => {

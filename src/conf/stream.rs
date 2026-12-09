@@ -441,13 +441,15 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, logs: StreamLogs, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, logs: StreamLogs, maps: crate::stream_proxy::Maps, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
     let conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>> = conn_zones.into_iter().map(Arc::new).collect();
     let logs = logs.build();
+    let maps = Arc::new(maps);
     let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
     let proxied: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
     read.into_iter().map(|StreamRead { mut server, level, mut runtime }| {
         runtime.level.logs = level.access_log.iter().map(|&i| Arc::clone(&logs[i])).collect();
+        runtime.level.maps = Arc::clone(&maps);
         server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
         server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
         Arc::new(server.build(level, runtime, (&conn_zones, cert_caches)))
@@ -693,11 +695,11 @@ impl Builder<'_> {
                 Ok(())
             }));
         }
-        let geoip = crate::geoip::configure(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
-        parsed.3 = geoip.as_ref().ok().cloned();
-        let top = crate::stream_proxy::Server { maps: Arc::new(parsed), error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
+        let geoip = crate::geoip::parse(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
+        let top = crate::stream_proxy::Server { error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
         let (top, top_plain) = self.stream_level(block, STREAM, Context::Stream, top, StreamLevel::default())?;
-        geoip?;
+        parsed.3 = Some(geoip?);
+        self.stream_tables = parsed;
         let mut servers: Vec<StreamRead> = Vec::new();
         let mut ats = Vec::new();
         for d in block.iter().filter(|d| d.name == "server" && stream_reads(d, STREAM)) {
