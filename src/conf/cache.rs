@@ -212,6 +212,31 @@ pub(super) fn cache_path(host: &dyn Host, args: &[String]) -> Result<CachePath, 
     Ok((zone.ok_or("\"proxy_cache_path\" must have \"keys_zone\" parameter")?, levels, inactive, limits, (manager, loader, use_temp)))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CacheZonePlain {
+    pub(super) path: PathBuf,
+    pub(super) levels: Vec<usize>,
+    pub(super) size: u64,
+    pub(super) inactive: i64,
+    pub(super) limits: (u64, u64),
+    pub(super) manager: (crate::cache::Manager, crate::cache::Manager, bool),
+    pub(super) tag: &'static str,
+}
+
+pub(super) type CacheZones = HashMap<String, CacheZonePlain>;
+
+pub(super) type BuiltCacheZones = HashMap<String, Arc<crate::cache::Zone>>;
+
+pub(super) fn cache_zone_of(p: &CacheZonePlain) -> Arc<crate::cache::Zone> {
+    let mut zone = crate::cache::Zone::unshared(p.path.clone(), &p.levels, p.inactive, p.limits, p.manager);
+    zone.tag = p.tag;
+    Arc::new(zone)
+}
+
+pub(super) fn cache_zones_of(zones: &CacheZones) -> BuiltCacheZones {
+    zones.iter().map(|(name, p)| (name.clone(), cache_zone_of(p))).collect()
+}
+
 pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
     let levels: Vec<usize> = args.iter().map(|a| a.parse().ok().filter(|&n| n > 0 && a.bytes().all(|c| c.is_ascii_digit()))).collect::<Option<_>>()?;
     (levels.iter().sum::<usize>() <= 10).then_some(levels)

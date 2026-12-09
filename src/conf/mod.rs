@@ -857,7 +857,7 @@ struct Builder<'a> {
     logs: HashMap<PathBuf, Arc<crate::log::Log>>,
     buffers: HashMap<usize, crate::log::Slot>,
     upstreams: HashMap<String, Arc<Upstream>>,
-    zones: HashMap<String, Arc<crate::cache::Zone>>,
+    zones: cache::CacheZones,
     implicit: Implicit,
     errors: Vec<(Arc<crate::log::Log>, usize)>,
     temp_paths: Vec<(PathBuf, Vec<usize>, Option<String>)>,
@@ -1003,7 +1003,7 @@ struct Read {
     access_logs: plain::AccessLogs,
     error_logs: plain::ErrorLogs,
     cert_caches: plain::CertCaches,
-    zones: HashMap<String, Arc<crate::cache::Zone>>,
+    zones: cache::CacheZones,
 }
 
 fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, kept: Option<&mut Vec<crate::config::Note>>) -> Result<Read, Refused> {
@@ -1039,8 +1039,10 @@ fn build_read(read: Read) -> Result<Config, Refused> {
     let limits = plain::build_limits(limits, limit_zones);
     let cert_caches: plain::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
-    plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::new(zones), &names);
-    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys));
+    let zones = Arc::new(cache::cache_zones_of(&zones));
+    config.caches = zones.values().cloned().collect();
+    plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
+    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones);
     built.install(&mut config);
     match filled {
         Ok(()) => {
@@ -1132,7 +1134,6 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
                 config.servers = b.http(block).map_err(|e| hash_error_first(b.host, block, e))?;
                 b.journal.push(journal::Event::End(journal::Block::Http));
                 config.upstreams = b.upstreams.values().cloned().collect();
-                config.caches = b.zones.values().cloned().collect();
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);
                 config.conflicts = conflicting_names(block, &config.servers);
