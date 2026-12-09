@@ -131,7 +131,11 @@ impl Builder<'_> {
                 let line = self.template(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
                 self.formats.insert(d.args[0].clone(), Arc::new(Format { line, escape: escape.unwrap_or(Escape::Default) }));
             }
-            "access_log" => logs.get_or_insert_default().extend(self.runtime_access_log(&vec![d.args.clone()], &d.at).map_err(at)?),
+            "access_log" => {
+                let logs = logs.get_or_insert_default();
+                logs.extend(self.runtime_access_log(&vec![d.args.clone()], &d.at).map_err(at)?);
+                self.access_logs.insert(std::ptr::from_ref(d) as usize, logs.clone());
+            }
             "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
             "error_log" => errors.get_or_insert_default().extend(self.runtime_error_log(&vec![d.args.clone()], &d.at)?),
             "log_subrequest" => level.log_subrequest = flag(d).map_err(at)?,

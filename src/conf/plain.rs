@@ -5,8 +5,8 @@ pub(super) struct PlainServer {
     pub(super) level: LevelOf<kind::Plain>,
     pub(super) locations: Vec<LevelOf<kind::Plain>>,
     pub(super) inner: Vec<Inner>,
-    pub(super) limit_ids: LimitIds,
-    pub(super) location_limit_ids: Vec<LimitIds>,
+    pub(super) nearest: NearestIds,
+    pub(super) location_nearest: Vec<NearestIds>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -14,11 +14,16 @@ pub(super) struct Inner {
     pub(super) own: Ids,
     pub(super) ifs: Vec<Ids>,
     pub(super) limit_except: Option<Ids>,
+    pub(super) access_logs: Vec<Option<usize>>,
 }
 
 pub(super) type Ids = [Option<usize>; 3];
 
-pub(super) type LimitIds = [Option<usize>; 2];
+const NEAREST: [&str; 3] = ["limit_req", "limit_conn", "access_log"];
+
+pub(super) type NearestIds = [Option<usize>; 3];
+
+pub(super) type AccessLogs = HashMap<usize, Vec<Arc<AccessLog>>>;
 
 pub(super) type Limits = (HashMap<usize, Vec<crate::limit::Limit>>, HashMap<usize, Vec<crate::limit::ConnLimit>>);
 
@@ -28,14 +33,14 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
         let block = http.block.as_deref().unwrap_or_default();
         let mut level = LevelOf::<kind::Plain> { error_log: main.iter().filter(|d| d.name == "error_log").map(|d| d.args.clone()).collect(), ..Default::default() };
         plain_level(block, &mut level);
-        let http_ids = limit_ids(block, [None, None]);
+        let http_ids = nearest_ids(block, [None; 3]);
         for s in block.iter().filter(|d| d.name == "server") {
             let inner = s.block.as_deref().unwrap_or_default();
-            let mut server = PlainServer { level: level.clone(), locations: Vec::new(), inner: Vec::new(), limit_ids: limit_ids(inner, http_ids), location_limit_ids: Vec::new() };
+            let mut server = PlainServer { level: level.clone(), locations: Vec::new(), inner: Vec::new(), nearest: nearest_ids(inner, http_ids), location_nearest: Vec::new() };
             plain_level(inner, &mut server.level);
             let parent = server.level.clone();
             plain_locations(inner, &parent, &mut server.locations, &mut server.inner);
-            location_limit_ids(inner, server.limit_ids, &mut server.location_limit_ids);
+            location_nearest_ids(inner, server.nearest, &mut server.location_nearest);
             servers.push(server);
         }
     }
@@ -44,23 +49,23 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 
 type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4]);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: &HashMap<usize, quic::HostKey>, (passes, limits): (&HashMap<usize, Arc<Proxy>>, &Limits), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], quic_keys: &HashMap<usize, quic::HostKey>, (passes, limits, access_logs): (&HashMap<usize, Arc<Proxy>>, &Limits, &AccessLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
     let (mut files, mut logs, mut resolvers, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let resolver: fn(&[String]) -> Result<Option<Arc<Resolver>>, String> = if names.analyzing { analyzed_resolver } else { resolver };
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
     let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), built(&mut resolvers, &p.resolver, resolver), [zone(&p.proxy_cache, "proxy_cache"), zone(&p.fastcgi_cache, "fastcgi_cache"), zone(&p.scgi_cache, "scgi_cache"), zone(&p.uwsgi_cache, "uwsgi_cache")]);
     for (s, p) in servers.iter_mut().zip(plain) {
         set_shared(&mut s.level, &shared(&p.level));
-        set_limits(&mut s.level, p.limit_ids, limits);
-        for (((l, p), i), ids) in s.locations.iter_mut().zip(&p.locations).zip(&p.inner).zip(&p.location_limit_ids) {
+        set_nearest(&mut s.level, p.nearest, (limits, access_logs));
+        for (((l, p), i), ids) in s.locations.iter_mut().zip(&p.locations).zip(&p.inner).zip(&p.location_nearest) {
             let value = shared(p);
             set_shared(&mut l.level, &value);
             set_passes(&mut l.level, i.own, passes);
-            set_limits(&mut l.level, *ids, limits);
-            for (pass, level) in inner_levels(&mut l.level, i) {
+            set_nearest(&mut l.level, *ids, (limits, access_logs));
+            for ((pass, level), access) in inner_levels(&mut l.level, i).into_iter().zip(&i.access_logs) {
                 set_shared(level, &value);
                 set_passes(level, std::array::from_fn(|k| pass[k].or(i.own[k])), passes);
-                set_limits(level, *ids, limits);
+                set_nearest(level, [ids[0], ids[1], access.or(ids[2])], (limits, access_logs));
             }
         }
     }
@@ -90,23 +95,33 @@ fn set_passes(level: &mut Level, ids: Ids, passes: &HashMap<usize, Arc<Proxy>>) 
     [level.proxy, level.fastcgi, level.memcached] = ids.map(|id| id.and_then(|id| passes.get(&id).cloned()));
 }
 
-fn set_limits(level: &mut Level, [req, conn]: LimitIds, (reqs, conns): &Limits) {
+fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&Limits, &AccessLogs)) {
+    for op in &mut level.script {
+        if let Op::If(_, _, inner, _) = op { set_nearest(Arc::make_mut(inner), ids, lists) }
+    }
+    if let Some((_, inner, _)) = &mut level.limit_except { set_nearest(Arc::make_mut(inner), ids, lists) }
+    let [req, conn, access] = ids;
+    let ((reqs, conns), access_logs) = lists;
     level.limit_req = req.and_then(|id| reqs.get(&id).cloned()).unwrap_or_default();
     level.limit_conn = conn.and_then(|id| conns.get(&id).cloned()).unwrap_or_default();
+    level.access_log = access.and_then(|id| access_logs.get(&id).cloned()).unwrap_or_default();
 }
 
-fn limit_ids(block: &[Directive], parent: LimitIds) -> LimitIds {
-    let id = |name: &str| block.iter().rfind(|d| d.name == name).map(|d| std::ptr::from_ref(d) as usize);
-    [id("limit_req").or(parent[0]), id("limit_conn").or(parent[1])]
+fn nearest_ids(block: &[Directive], parent: NearestIds) -> NearestIds {
+    std::array::from_fn(|k| block.iter().rfind(|d| d.name == NEAREST[k]).map(|d| std::ptr::from_ref(d) as usize).or(parent[k]))
 }
 
-fn location_limit_ids(block: &[Directive], parent: LimitIds, out: &mut Vec<LimitIds>) {
+fn location_nearest_ids(block: &[Directive], parent: NearestIds, out: &mut Vec<NearestIds>) {
     for d in block.iter().filter(|d| d.name == "location") {
         let inner = d.block.as_deref().unwrap_or_default();
-        let ids = limit_ids(inner, parent);
+        let ids = nearest_ids(inner, parent);
         out.push(ids);
-        location_limit_ids(inner, ids, out);
+        location_nearest_ids(inner, ids, out);
     }
+}
+
+fn access_log_id(block: &[Directive]) -> Option<usize> {
+    block.iter().rfind(|d| d.name == "access_log").map(|d| std::ptr::from_ref(d) as usize)
 }
 
 pub(super) fn inner_levels<'a>(level: &'a mut Level, inner: &Inner) -> Vec<(Ids, &'a mut Level)> {
@@ -122,7 +137,10 @@ fn pass_ids(block: &[Directive]) -> Ids {
 
 fn inner_passes(block: &[Directive]) -> Inner {
     let body = |d: &Directive| pass_ids(d.block.as_deref().unwrap_or_default());
-    Inner { own: pass_ids(block), ifs: block.iter().filter(|d| d.name == "if").map(body).collect(), limit_except: block.iter().rfind(|d| d.name == "limit_except").map(body) }
+    let inner = |d: &Directive| d.block.as_deref().unwrap_or_default();
+    let (ifs, limit_except) = (block.iter().filter(|d| d.name == "if"), block.iter().rfind(|d| d.name == "limit_except"));
+    let access_logs = ifs.clone().chain(limit_except).map(|d| access_log_id(inner(d))).collect();
+    Inner { own: pass_ids(block), ifs: ifs.map(body).collect(), limit_except: limit_except.map(body), access_logs }
 }
 
 fn plain_locations(block: &[Directive], parent: &LevelOf<kind::Plain>, out: &mut Vec<LevelOf<kind::Plain>>, inner_out: &mut Vec<Inner>) {

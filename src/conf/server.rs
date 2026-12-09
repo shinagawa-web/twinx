@@ -175,8 +175,7 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, logs, errors, pages, types, ifs, auth_sets, real_from, access, secure_link, headers, trailers, mirrors, browser, subs, disables, .. } = p;
-        if let Some(logs) = logs { level.access_log = logs; }
+        let Pending { certs, commands, ticket_keys, proxy_headers, grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, hidden, passed, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, cookies, flags, redirects, own_proxy, own_tls, errors, pages, types, ifs, auth_sets, real_from, access, secure_link, headers, trailers, mirrors, browser, subs, disables, .. } = p;
         if let Some(errors) = errors { level.error_log = errors; }
         level.add_header = inherited(level.add_inherit[0], std::mem::take(&mut level.add_header), headers);
         level.add_trailer = inherited(level.add_inherit[1], std::mem::take(&mut level.add_trailer), trailers);

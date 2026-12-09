@@ -141,3 +141,47 @@ fn error_log_is_built_from_its_plain_value() {
     assert_eq!(build_text("mail { auth_http 127.0.0.1:80; server { listen 127.0.0.1:25; error_log memory:1m; } }").unwrap_err(), "nginx was built without debug support in t.conf:1");
     assert_eq!(build_text("error_log syslog:server=a,facility=x;").unwrap_err(), "unknown syslog facility \"x\" in t.conf:1");
 }
+
+fn log_name(c: &Config, log: &Arc<crate::log::Log>) -> String {
+    c.logs.iter().find(|(_, l)| Arc::ptr_eq(l, log)).map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).unwrap()
+}
+
+fn access_names(c: &Config, level: &Level) -> Vec<String> {
+    level.access_log.iter().map(|l| match &l.target { Target::File(f) => log_name(c, f), Target::Path(_) => "path".into() }).collect()
+}
+
+fn if_levels(level: &Level) -> Vec<&Level> {
+    level.script.iter().filter_map(|op| if let Op::If(_, _, l, _) = op { Some(&**l) } else { None }).collect()
+}
+
+fn same_access(a: &Level, b: &Level) -> bool {
+    a.access_log.len() == b.access_log.len() && a.access_log.iter().zip(&b.access_log).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+#[test]
+fn installed_access_logs_follow_http_server_locations_ifs_and_limit_except() {
+    let text = "http { log_format f $uri; access_log h.log; \
+        server { listen 127.0.0.1:8080; access_log s.log f; access_log s2.log; \
+            location /a { access_log a.log; if ($arg_x) { access_log i.log; } if ($arg_y) { } limit_except GET { access_log off; } location /a/n { } } \
+            location /b { limit_except GET { } } \
+            location /c { access_log off; if ($arg_z) { access_log z.log f; } } } \
+        server { listen 127.0.0.1:8081; if ($arg_q) { return 204; } location /d { limit_except GET { access_log l.log; } } } }";
+    let c = build_text(text).unwrap();
+    let (s, t) = (&c.servers[0], &c.servers[1]);
+    let l = &s.locations;
+    let (a, n, b, cl, d) = (&l[0].level, &l[1].level, &l[2].level, &l[3].level, &t.locations[0].level);
+    let names = |level: &Level| access_names(&c, level);
+    assert_eq!(names(&s.level), ["s.log", "s2.log"]);
+    assert_eq!((s.level.access_log[0].format.line.0.len(), s.level.access_log[1].format.line.0.len()), (1, 16));
+    assert_eq!((names(a), names(n), names(b), names(cl)), (vec!["a.log".to_string()], vec!["a.log".to_string()], vec!["s.log".to_string(), "s2.log".to_string()], vec![]));
+    let a_ifs = if_levels(a);
+    assert_eq!((a_ifs.len(), names(a_ifs[0]), names(a_ifs[1])), (2, vec!["i.log".to_string()], vec!["a.log".to_string()]));
+    assert!(names(&*a.limit_except.as_ref().unwrap().1).is_empty());
+    assert!(same_access(a, n) && same_access(a, a_ifs[1]) && same_access(&s.level, b) && same_access(b, &b.limit_except.as_ref().unwrap().1));
+    let c_ifs = if_levels(cl);
+    assert_eq!((names(c_ifs[0]), c_ifs[0].access_log[0].format.line.0.len()), (vec!["z.log".to_string()], 1));
+    assert_eq!((names(&t.level), names(d), names(&*d.limit_except.as_ref().unwrap().1)), (vec!["h.log".to_string()], vec!["h.log".to_string()], vec!["l.log".to_string()]));
+    let t_ifs = if_levels(&t.level);
+    assert!(t_ifs.len() == 1 && same_access(&t.level, t_ifs[0]) && same_access(&t.level, d));
+    assert!(build_text("http { server { if ($arg_x) { access_log x.log; } } }").unwrap_err().contains("\"access_log\" directive is not allowed here"));
+}
