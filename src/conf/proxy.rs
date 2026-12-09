@@ -48,6 +48,7 @@ macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_cookie_flags: Option<Vec<CookieFlags>>,
     pub proxy_redirect: Option<Vec<CookieRewrite>> = Some(Vec::new()),
     pub proxy: K::Proxy,
+    pub pass_facts: Option<PassFacts>,
     pub proxy_pass: Option<Written>,
     pub proxy_set_header: Vec<(String, Template, Written)>,
     pub proxy_hide_header: Vec<String>,
@@ -159,13 +160,14 @@ impl Builder<'_> {
                         return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
                     }
                 }
+                level.pass_facts = proxy.as_deref().map(PassFacts::of);
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (proxy, true, false, false, false);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
             "proxy_pass_trailers" => level.proxy_pass_trailers = flag(d).map_err(at)?,
             "proxy_redirect" => {
                 let rule = if d.args == ["default"] {
-                    let proxy = level.proxy.as_ref().filter(|_| *own_proxy).ok_or_else(|| at("\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive".into()))?;
+                    let proxy = level.pass_facts.as_ref().filter(|_| *own_proxy).ok_or_else(|| at("\"proxy_redirect default\" should be placed after the \"proxy_pass\" directive".into()))?;
                     Some(self.default_redirect(proxy).ok_or_else(|| at("\"proxy_redirect default\" cannot be used with \"proxy_pass\" directive with variables".into()))?)
                 } else {
                     cookie_rewrite(&self.names, &d.args, false).map_err(at)?

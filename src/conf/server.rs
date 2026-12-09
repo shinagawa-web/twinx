@@ -132,14 +132,14 @@ impl Builder<'_> {
     pub(super) fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &Level, out: &mut Vec<Location>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
-            let mut level = Level { proxy: None, grpc: false, scgi: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
+            let mut level = Level { proxy: None, pass_facts: None, grpc: false, scgi: false, fastcgi: None, memcached: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
             let inner = d.block.as_deref().unwrap_or_default();
             let (kind, path) = location(&d.args).map_err(|e| format!("{e} in {}", d.at))?;
             nested(&kind, &path, around).map_err(|e| format!("{e} in {}", d.at))?;
             self.location = d.args.last().cloned().unwrap_or_default();
             self.location_no_uri = matches!(kind, Match::Regex(_) | Match::Named);
             self.level(inner, LOC, &mut level)?;
-            let auto_redirect = level.proxy.is_some() && path.ends_with('/') && !matches!(kind, Match::Regex(_));
+            let auto_redirect = level.pass_facts.is_some() && path.ends_with('/') && !matches!(kind, Match::Regex(_));
             if inner.iter().any(|d| d.name == "alias") { level.alias_len = (!matches!(kind, Match::Regex(_))).then_some(path.len()); }
             let name = path.clone();
             let around = match &kind { Match::Exact => Kind::Exact, Match::Named => Kind::Named, Match::Regex(_) => Kind::Regex, _ => Kind::Prefix };
@@ -227,13 +227,13 @@ impl Builder<'_> {
         }
         if let Some(flags) = flags { level.proxy_cookie_flags = flags; }
         if let Some(redirects) = redirects { level.proxy_redirect = redirects; }
-        let ssl = level.proxy.as_ref().is_some_and(|p| p.ssl);
+        let ssl = level.pass_facts.as_ref().is_some_and(|p| p.ssl);
         let used = [ssl && !level.grpc && !level.uwsgi, ssl && level.grpc, ssl && level.uwsgi];
         for (module, name) in ["proxy", "grpc", "uwsgi"].into_iter().enumerate().filter(|m| own_tls[m.0] || used[m.0]) {
             self.ssl_to_tls([&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module], used[module], name, own_tls[module])?;
         }
         if level.proxy_redirect.as_ref().is_some_and(Vec::is_empty) && own_proxy {
-            level.proxy_redirect = level.proxy.as_ref().and_then(|p| self.default_redirect(p)).map(|r| vec![r]).or(Some(Vec::new()));
+            level.proxy_redirect = level.pass_facts.as_ref().and_then(|p| self.default_redirect(p)).map(|r| vec![r]).or(Some(Vec::new()));
         }
         for (i, d) in ifs {
             let mut inner = Level { script: Vec::new(), ..level.clone() };

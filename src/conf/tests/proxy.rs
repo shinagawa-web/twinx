@@ -197,7 +197,7 @@ fn passes_are_built_from_their_plain_values() {
         let old = b.pass(module, target).map(|p| Some(Arc::new(p)));
         let built = b.runtime_pass(&plain(module, target));
         assert_eq!(format!("{built:?}"), format!("{old:?}"));
-        assert_eq!(built.unwrap().map(|p| b.default_redirect(&p)).map(|r| format!("{r:?}")), old.unwrap().map(|p| b.default_redirect(&p)).map(|r| format!("{r:?}")));
+        assert_eq!(built.unwrap().map(|p| b.default_redirect(&PassFacts::of(&p))).map(|r| format!("{r:?}")), old.unwrap().map(|p| b.default_redirect(&PassFacts::of(&p))).map(|r| format!("{r:?}")));
     }
     assert_eq!(format!("{:?}", b.runtime_pass(&None)), "Ok(None)");
     let errors = [(PassModule::Proxy, "ftp://x", "invalid URL prefix in \"ftp://x\""), (PassModule::Proxy, "http://127.0.0.1:0", "invalid port in upstream \"127.0.0.1:0\""), (PassModule::Grpc, "127.0.0.1:1/x", "invalid host in upstream \"127.0.0.1:1/x\"")];
