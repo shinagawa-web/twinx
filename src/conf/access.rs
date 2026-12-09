@@ -84,7 +84,7 @@ impl Builder<'_> {
             "auth_basic" => level.auth_basic = Some(self.template(&d.args[0]).map_err(at)?),
             "auth_delay" => level.auth_delay = millis(&d.args[0]).map_err(at)?,
             "auth_request" => level.auth_request = Some(d.args[0].clone()).filter(|u| u != "off"),
-            "auth_request_set" => auth_sets.get_or_insert_default().push(set(&d.args, &d.at).map_err(at)?),
+            "auth_request_set" => auth_sets.get_or_insert_default().push(set(&self.names, &d.args, &d.at).map_err(at)?),
             "limit_req" => { let l = limits.get_or_insert_default(); l.push(crate::limit::limit(&d.args, l, &self.limit_zones).map_err(at)?) }
             "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
             "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,

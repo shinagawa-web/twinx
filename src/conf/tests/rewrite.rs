@@ -15,9 +15,9 @@ fn wildcards_and_empty_strings_as_nginx_takes_them() {
     }
     for (args, value) in [(&["($arg_a", "=", "", ")"][..], ""), (&["(", "$arg_a", "!=", "x", ")"][..], "x"), (&["($arg_a", "=", "x)"][..], "x")] {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        assert!(matches!(condition(&args), Ok(Condition::Equal(_, v, _)) if v.0.iter().map(|p| match p { Part::Text(t) => t.as_str(), _ => "?" }).collect::<String>() == value), "{args:?}");
+        assert!(matches!(condition(&Default::default(), &args), Ok(Condition::Equal(_, v, _)) if v.0.iter().map(|p| match p { Part::Text(t) => t.as_str(), _ => "?" }).collect::<String>() == value), "{args:?}");
     }
-    assert!(condition(&["($arg_a".to_string(), "=)".to_string()]).is_err());
+    assert!(condition(&Default::default(), &["($arg_a".to_string(), "=)".to_string()]).is_err());
 }
 
 #[test]
@@ -37,15 +37,15 @@ fn post_action_inherits_and_turns_off() {
 
 #[test]
 fn rewrites() {
-    let r = rewrite(&["^/a".into(), "http://e/?".into(), "permanent".into()]).unwrap();
+    let r = rewrite(&Default::default(), &["^/a".into(), "http://e/?".into(), "permanent".into()]).unwrap();
     assert_eq!((r.status, r.add_args, r.regex.is_match("/ab")), (301, false, true));
-    let r = rewrite(&["^".into(), "/x".into(), "redirect".into()]).unwrap();
+    let r = rewrite(&Default::default(), &["^".into(), "/x".into(), "redirect".into()]).unwrap();
     assert_eq!((r.status, r.add_args), (302, true));
-    let r = rewrite(&["^".into(), "/x".into()]).unwrap();
+    let r = rewrite(&Default::default(), &["^".into(), "/x".into()]).unwrap();
     assert_eq!((r.redirect, r.flag), (false, Flag::Next));
-    assert_eq!(rewrite(&["^".into(), "/x".into(), "last".into()]).unwrap().flag, Flag::Last);
-    assert_eq!(rewrite(&["^".into(), "http://e/".into(), "x".into()]).unwrap_err(), "invalid parameter \"x\"");
-    assert!(rewrite(&["(".into(), "http://e/".into()]).is_err());
+    assert_eq!(rewrite(&Default::default(), &["^".into(), "/x".into(), "last".into()]).unwrap().flag, Flag::Last);
+    assert_eq!(rewrite(&Default::default(), &["^".into(), "http://e/".into(), "x".into()]).unwrap_err(), "invalid parameter \"x\"");
+    assert!(rewrite(&Default::default(), &["(".into(), "http://e/".into()]).is_err());
     let c = build_text("http { server { rewrite ^/s http://s/; set $a 1; location / { rewrite ^/l http://l/; if ($a) { set $a 2; } break; return 204; } } }").unwrap();
     assert!(matches!(c.servers[0].level.script[..], [Op::Rewrite(_), Op::Set(..)]));
     let ops = &c.servers[0].locations[0].level.script;

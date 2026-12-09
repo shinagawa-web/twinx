@@ -8,14 +8,14 @@ fn sizes_and_error_pages() {
     assert_eq!(size("1x"), Err("\"1x\" is invalid".into()));
     assert_eq!((size("1g"), offset("1g"), offset("2G")), (Err("\"1g\" is invalid".into()), Ok(1 << 30), Ok(2 << 30)));
     assert_eq!(offset("8589934592g"), Err("\"8589934592g\" is invalid".into()));
-    assert_eq!(error_page(&["200".into(), "http://e/".into()]).unwrap_err(), "value \"200\" must be between 300 and 599");
-    assert!(error_page(&["404".into(), "@named".into()]).is_ok());
+    assert_eq!(error_page(&Default::default(), &["200".into(), "http://e/".into()]).unwrap_err(), "value \"200\" must be between 300 and 599");
+    assert!(error_page(&Default::default(), &["404".into(), "@named".into()]).is_ok());
     assert!(matches!(location(&["@named".into()]).unwrap().0, Match::Named));
-    let r = rewrite(&["^".into(), "/x?".into(), "break".into()]).unwrap();
+    let r = rewrite(&Default::default(), &["^".into(), "/x?".into(), "break".into()]).unwrap();
     assert_eq!((r.redirect, r.add_args, r.flag), (false, false, Flag::Break));
-    assert_eq!(error_page(&["404".into(), "/local".into()]).unwrap().status, None);
-    assert_eq!(error_page(&["404".into(), "=".into(), "/local".into()]).unwrap().status, Some(0));
-    assert_eq!(error_page(&["404".into(), "500".into(), "http://e/".into()]).unwrap().codes, vec![404, 500]);
+    assert_eq!(error_page(&Default::default(), &["404".into(), "/local".into()]).unwrap().status, None);
+    assert_eq!(error_page(&Default::default(), &["404".into(), "=".into(), "/local".into()]).unwrap().status, Some(0));
+    assert_eq!(error_page(&Default::default(), &["404".into(), "500".into(), "http://e/".into()]).unwrap().codes, vec![404, 500]);
 }
 
 #[test]
@@ -41,8 +41,8 @@ fn redirect_settings_and_alias() {
     assert_eq!((tf.files.len(), tf.files[0].1, tf.files[1].1, &tf.fallback), (2, false, true, &Fallback::Status(404)));
     let alias_len = |i: usize| (s.locations[i].level.alias_len, s.locations[i].level.try_files.is_none());
     assert_eq!((alias_len(0), alias_len(1), alias_len(2)), ((Some(3), true), (Some(3), true), (None, true)));
-    assert!(matches!(try_files(&["a".into(), "/b".into()]).unwrap().fallback, Fallback::Uri(_)));
-    assert_eq!(try_files(&["a".into(), "=1000".into()]).unwrap_err(), "invalid code \"=1000\"");
+    assert!(matches!(try_files(&Default::default(), &["a".into(), "/b".into()]).unwrap().fallback, Fallback::Uri(_)));
+    assert_eq!(try_files(&Default::default(), &["a".into(), "=1000".into()]).unwrap_err(), "invalid code \"=1000\"");
     let e = build_text("http { absolute_redirect yes; }").unwrap_err();
     assert_eq!(e, "invalid value \"yes\" in \"absolute_redirect\" directive, it must be \"on\" or \"off\" in t.conf:1");
 }

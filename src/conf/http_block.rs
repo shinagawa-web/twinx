@@ -5,7 +5,7 @@ impl Builder<'_> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"), self.path("uwsgi_temp"));
         let mut ssl = SslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], ..SslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true)?;
-        let mut level = Level { error_log: self.errors.clone(), root: self.path("html"), proxy_temp_path: proxy_temp, index: vec![Template::parse("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, ..Level::nginx() };
+        let mut level = Level { error_log: self.errors.clone(), root: self.path("html"), proxy_temp_path: proxy_temp, index: vec![self.template("index.html")?], body_temp_path: temp, proxy_ssl: ssl.clone(), grpc_ssl: ssl.clone(), uwsgi_ssl: ssl, fastcgi_temp_path: fastcgi_temp, scgi_temp_path: scgi_temp, uwsgi_temp_path: uwsgi_temp, ..Level::nginx() };
         let (mut hashes, mut stickies) = (Vec::new(), Vec::new());
         let (mut upstream_zones, mut remembering): (HashMap<String, u64>, Vec<(String, String)>) = (HashMap::new(), Vec::new());
         let http = block;
@@ -116,10 +116,10 @@ impl Builder<'_> {
                 up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&st.args[1..]).map_err(|e| format!("{e} in {}", st.at))?);
                 continue
             }
-            up.sticky_route = st.args[1..].iter().map(|a| Template::parse(a).map_err(|e| format!("{e} in {}", st.at))).collect::<Result<_, _>>()?;
+            up.sticky_route = st.args[1..].iter().map(|a| Template::parse_in(&self.names, a).map_err(|e| format!("{e} in {}", st.at))).collect::<Result<_, _>>()?;
         }
         for (name, h, used) in hashes {
-            let key = Template::parse(&h.args[0]).map_err(|e| format!("{e} in {}", h.at))?;
+            let key = self.template(&h.args[0]).map_err(|e| format!("{e} in {}", h.at))?;
             if !used { continue }
             let up = self.upstreams.get_mut(&name).and_then(Arc::get_mut).ok_or("an upstream is shared before it is read")?;
             up.balance = match h.args.get(1) {

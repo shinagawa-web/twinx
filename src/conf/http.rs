@@ -208,17 +208,17 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub if_modified_since: Option<bool> = Some(false),
 } } }
 
-pub(super) fn expires(args: &[String]) -> Result<Template, String> {
-    let (value, t) = (args.join(" "), Template::parse(&args.join(" "))?);
+pub(super) fn expires(names: &crate::vars::Names, args: &[String]) -> Result<Template, String> {
+    let (value, t) = (args.join(" "), Template::parse_in(names, &args.join(" "))?);
     let literal = t.0.iter().all(|p| matches!(p, crate::vars::Part::Text(_)));
     if literal && crate::expires::parse(&value).is_none() { return Err(format!("invalid value \"{value}\"")); }
     Ok(t)
 }
 
-pub(super) fn add_header(args: &[String], at: &str) -> Result<(String, Template, bool, Written), String> {
+pub(super) fn add_header(names: &crate::vars::Names, args: &[String], at: &str) -> Result<(String, Template, bool, Written), String> {
     if let Some(a) = args.get(2).filter(|a| *a != "always") { return Err(format!("invalid parameter \"{a}\"")); }
     let always = args.len() > 2;
-    Ok((args[0].clone(), Template::parse(&args[1])?, always, Written { value: args[1].clone(), at: at.to_string() }))
+    Ok((args[0].clone(), Template::parse_in(names, &args[1])?, always, Written { value: args[1].clone(), at: at.to_string() }))
 }
 
 impl Builder<'_> {
@@ -236,8 +236,8 @@ impl Builder<'_> {
             "msie_padding" => level.msie_padding = flag(d).map_err(at)?,
             "server_name_in_redirect" => level.server_name_in_redirect = flag(d).map_err(at)?,
             "port_in_redirect" => level.port_in_redirect = flag(d).map_err(at)?,
-            "add_header" => headers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
-            "add_trailer" => trailers.get_or_insert_default().push(add_header(&d.args, &d.at).map_err(at)?),
+            "add_header" => headers.get_or_insert_default().push(add_header(&self.names, &d.args, &d.at).map_err(at)?),
+            "add_trailer" => trailers.get_or_insert_default().push(add_header(&self.names, &d.args, &d.at).map_err(at)?),
             "add_header_inherit" | "add_trailer_inherit" => {
                 const VALUES: [(&str, Inherit); 3] = [("on", Inherit::On), ("off", Inherit::Off), ("merge", Inherit::Merge)];
                 let value = VALUES.iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"{}\" directive, it must be \"on\", \"off\" or \"merge\"", d.args[0], d.name)))?.1;
@@ -274,7 +274,7 @@ impl Builder<'_> {
                 let mut set = (None, None);
                 for a in &d.args {
                     match (a.strip_prefix("from="), VALUES.iter().find(|v| v.0 == a)) {
-                        (Some(f), _) if set.1.is_none() => set.1 = Some(Template::parse(f).map_err(at)?),
+                        (Some(f), _) if set.1.is_none() => set.1 = Some(self.template(f).map_err(at)?),
                         (None, Some(v)) if set.0.is_none() => set.0 = Some(v.1),
                         _ => return Err(at(format!("invalid parameter \"{a}\""))),
                     }
@@ -310,7 +310,7 @@ impl Builder<'_> {
             }
             "aio" => match d.args[0].as_str() {
                 "on" | "off" | "threads" | "threads=default" => level.aio_pool = None,
-                a if a.starts_with("threads=") && a[8..].contains('$') => level.aio_pool = Some((Template::parse(&a[8..]).map_err(at)?, self.thread_pools.clone().into())),
+                a if a.starts_with("threads=") && a[8..].contains('$') => level.aio_pool = Some((self.template(&a[8..]).map_err(at)?, self.thread_pools.clone().into())),
                 a if a.starts_with("threads=") && self.thread_pools.iter().any(|p| *p == a[8..]) => level.aio_pool = None,
                 a if a.starts_with("threads=") => return Err(at(format!("unknown thread pool \"{}\"", &a[8..]))),
                 _ => return Err(invalid()),
@@ -321,10 +321,10 @@ impl Builder<'_> {
             "postpone_output" => level.postpone_output = size(&d.args[0]).map_err(|_| invalid())?,
             "tcp_nodelay" => level.tcp_nodelay = flag(d).map_err(at)?,
             "post_action" => level.post_action = Some(d.args[0].clone()).filter(|a| a != "off"),
-            "expires" => level.expires = Some(expires(&d.args).map_err(at)?),
-            "limit_rate" => level.limit_rate = size_value(&d.args[0]).map_err(at)?,
-            "limit_rate_after" => level.limit_rate_after = size_value(&d.args[0]).map_err(at)?,
-            "early_hints" => level.early_hints = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?,
+            "expires" => level.expires = Some(expires(&self.names, &d.args).map_err(at)?),
+            "limit_rate" => level.limit_rate = size_value(&self.names, &d.args[0]).map_err(at)?,
+            "limit_rate_after" => level.limit_rate_after = size_value(&self.names, &d.args[0]).map_err(at)?,
+            "early_hints" => level.early_hints = d.args.iter().map(|a| self.template(a)).collect::<Result<_, _>>().map_err(at)?,
             "autoindex" => level.autoindex = flag(d).map_err(at)?,
             "stub_status" => level.stub_status = true,
             "empty_gif" => level.empty_gif = true,

@@ -50,15 +50,15 @@ pub(super) fn same_locations(block: &[Directive]) -> Result<(), String> {
     block.iter().filter(|d| d.name == "location").try_for_each(|d| same_locations(d.block.as_deref().unwrap_or_default()))
 }
 
-pub(super) fn try_files(args: &[String]) -> Result<TryFiles, String> {
+pub(super) fn try_files(names: &crate::vars::Names, args: &[String]) -> Result<TryFiles, String> {
     let (last, files) = args.split_last().unwrap_or((&args[0], &[]));
     let files = files.iter().map(|f| {
         let dir = f.ends_with('/');
-        Template::parse(&f[..f.len() - dir as usize]).map(|t| (t, dir))
+        Template::parse_in(names, &f[..f.len() - dir as usize]).map(|t| (t, dir))
     });
     let fallback = match last.strip_prefix('=') {
         Some(code) => Fallback::Status(code.parse().ok().filter(|c| *c <= 999).ok_or_else(|| format!("invalid code \"{last}\""))?),
-        None => Fallback::Uri(Template::parse(last)?),
+        None => Fallback::Uri(Template::parse_in(names, last)?),
     };
     Ok(TryFiles { files: files.collect::<Result<_, _>>()?, fallback, at: String::new(), written: String::new() })
 }
@@ -95,7 +95,7 @@ pub(crate) fn server_name(n: &str) -> Result<Vec<ServerName>, String> {
     })
 }
 
-pub(super) fn error_page(args: &[String]) -> Result<ErrorPage, String> {
+pub(super) fn error_page(names: &crate::vars::Names, args: &[String]) -> Result<ErrorPage, String> {
     let (url, rest) = args.split_last().unwrap();
     let (status, codes) = match rest.split_last() {
         Some((last, codes)) if last.starts_with('=') => {
@@ -106,7 +106,7 @@ pub(super) fn error_page(args: &[String]) -> Result<ErrorPage, String> {
     };
     let codes = codes.iter().map(|c| c.parse::<u16>().ok().filter(|c| (300..=599).contains(c) && *c != 499).ok_or_else(|| format!("value \"{c}\" must be between 300 and 599")));
     let codes = codes.collect::<Result<Vec<u16>, String>>()?;
-    Ok(ErrorPage { codes, status, url: Template::parse(url)? })
+    Ok(ErrorPage { codes, status, url: Template::parse_in(names, url)? })
 }
 
 impl Builder<'_> {
@@ -116,22 +116,22 @@ impl Builder<'_> {
         match d.name.as_str() {
             "root" => {
                 let path = self.path(&d.args[0]);
-                let vars = Template::parse(&path.to_string_lossy()).map_err(at)?;
+                let vars = self.template(&path.to_string_lossy()).map_err(at)?;
                 (level.root, level.root_vars, level.alias, level.alias_vars) = (path, vars.0.iter().any(|p| matches!(p, Part::Var(_))).then_some(vars), None, None);
                 level.root_written = Some(("root", Written { value: d.args[0].clone(), at: d.at.clone() }));
             }
             "alias" => {
                 let path = self.path(&d.args[0]);
-                level.alias_vars = d.args[0].contains('$').then(|| Template::parse(&path.to_string_lossy())).transpose().map_err(at)?;
+                level.alias_vars = d.args[0].contains('$').then(|| self.template(&path.to_string_lossy())).transpose().map_err(at)?;
                 level.alias = Some(path);
                 level.root_written = Some(("alias", Written { value: d.args[0].clone(), at: d.at.clone() }));
             }
-            "try_files" => level.try_files = Some(Arc::new(TryFiles { at: d.at.clone(), written: d.args.join(" "), ..try_files(&d.args).map_err(at)? })),
+            "try_files" => level.try_files = Some(Arc::new(TryFiles { at: d.at.clone(), written: d.args.join(" "), ..try_files(&self.names, &d.args).map_err(at)? })),
             "internal" => level.internal = true,
             "recursive_error_pages" => level.recursive_error_pages = flag(d).map_err(at)?,
-            "error_page" => pages.get_or_insert_default().push(error_page(&d.args).map_err(at)?),
+            "error_page" => pages.get_or_insert_default().push(error_page(&self.names, &d.args).map_err(at)?),
             "index" => {
-                level.index = d.args.iter().map(|a| Template::parse(a)).collect::<Result<_, _>>().map_err(at)?;
+                level.index = d.args.iter().map(|a| self.template(a)).collect::<Result<_, _>>().map_err(at)?;
                 level.index_written = Some(Written { value: d.args.join(" "), at: d.at.clone() });
             }
             "default_type" => level.default_type = d.args[0].clone(),

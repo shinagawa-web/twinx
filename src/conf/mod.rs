@@ -879,7 +879,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host) -> Result<Co
     let skipped;
     let mut skips = Skips::new();
     let main = if crate::config::analyzing() { skipped = skip_unimplemented(main, Some(Context::Main), &mut skips)?; &skipped } else { main };
-    let combined = Arc::new(Format { line: Template::parse(COMBINED)?, escape: Escape::Default });
+    let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names::default(), COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, host, formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Implicit::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_formats: HashMap::new(), stream_maps: Vec::new(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), resolvers: HashMap::new(), names: crate::vars::Names::default(), set: Vec::new(), skips, geoip: crate::geoip::Configured::default(), journal: Vec::new(), thread_pools: thread_pools(main)? };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new() };
@@ -1285,8 +1285,8 @@ impl Builder<'_> {
         let a = &d.args[0];
         match rest {
             "session_reuse" => s.session_reuse = flag(d)?,
-            "certificate" => s.certificate = Some(Template::parse(a)?),
-            "certificate_key" => s.certificate_key = Some(Template::parse(a)?),
+            "certificate" => s.certificate = Some(self.template(a)?),
+            "certificate_key" => s.certificate_key = Some(self.template(a)?),
             "certificate_cache" => s.certificate_cache = cert_cache(&d.name, &d.args)?,
             "password_file" => s.password_file = Some(self.path(a)),
             "verify" => s.verify = flag(d)?,
@@ -1297,7 +1297,7 @@ impl Builder<'_> {
             "protocols" => s.protocols = protocols(&d.args)?,
             "ciphers" => s.ciphers = Some(a.clone()),
             "conf_command" => s.conf_commands.push((a.clone(), if conf_command_file(a) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
-            _ => s.name = Some(Template::parse(a)?),
+            _ => s.name = Some(self.template(a)?),
         }
         Ok(())
     }
@@ -1351,7 +1351,7 @@ impl Builder<'_> {
     }
 
     fn proxy(&self, url: &str) -> Result<Proxy, String> {
-        let template = Template::parse(url)?;
+        let template = self.template(url)?;
         if template.0.iter().any(|p| matches!(p, Part::Var(_))) {
             return Ok(Proxy { host: String::new(), ssl: false, upstream: Arc::new(Upstream::new(Vec::new())), uri: None, url: Some(template), grpc: false, groups: self.upstreams.clone(), implicit: self.implicit.clone() });
         }
@@ -1431,10 +1431,10 @@ pub(super) fn socket_addrs(host: &dyn Host, s: &str) -> std::io::Result<Vec<Sock
     host.resolve(name, port.parse().map_err(|_| invalid("invalid port value"))?)
 }
 
-fn proxy_bind(args: &[String]) -> Result<Option<(Template, bool)>, String> {
+fn proxy_bind(names: &crate::vars::Names, args: &[String]) -> Result<Option<(Template, bool)>, String> {
     if args.len() == 1 && args[0] == "off" { return Ok(None); }
     if let Some(a) = args.get(1).filter(|a| *a != "transparent") { return Err(format!("invalid parameter \"{a}\"")); }
-    let address = Template::parse(&args[0])?;
+    let address = Template::parse_in(names, &args[0])?;
     let literal = address.0.iter().all(|p| matches!(p, Part::Text(_)));
     if literal && local_addr(&args[0]).is_none() { return Err(format!("invalid address \"{}\"", args[0])); }
     Ok(Some((address, args.len() == 2)))
@@ -1574,8 +1574,8 @@ pub(crate) fn flag(d: &Directive) -> Result<bool, String> {
     found.ok_or_else(|| format!("invalid value \"{value}\" in \"{name}\" directive, it must be \"on\" or \"off\""))
 }
 
-fn size_value(s: &str) -> Result<Template, String> {
-    let t = Template::parse(s)?;
+fn size_value(names: &crate::vars::Names, s: &str) -> Result<Template, String> {
+    let t = Template::parse_in(names, s)?;
     if t.0.iter().all(|p| matches!(p, Part::Text(_))) { size(s)?; }
     Ok(t)
 }

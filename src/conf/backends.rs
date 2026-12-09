@@ -250,7 +250,7 @@ impl Builder<'_> {
                 let a = &d.args[0];
                 let url = match (a.strip_prefix("grpc://"), a.strip_prefix("grpcs://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
                 let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(Template::parse(a).map_err(at)?), true); }
+                if proxy.url.is_some() { (proxy.url, proxy.grpc) = (Some(self.template(a).map_err(at)?), true); }
                 if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, true, false, false);
             }
@@ -258,7 +258,7 @@ impl Builder<'_> {
                 let a = &d.args[0];
                 let url = match (a.strip_prefix("uwsgi://"), a.strip_prefix("suwsgi://")) { (Some(r), _) => format!("http://{r}"), (_, Some(r)) => format!("https://{r}"), _ => format!("http://{a}") };
                 let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
+                if proxy.url.is_some() { proxy.url = Some(self.template(&url).map_err(at)?); }
                 if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, true, false);
             }
@@ -266,13 +266,13 @@ impl Builder<'_> {
                 let a = &d.args[0];
                 let url = format!("http://{a}");
                 let mut proxy = self.proxy(&url).map_err(|e| at(e.replace(&url, a)))?;
-                if proxy.url.is_some() { proxy.url = Some(Template::parse(&url).map_err(at)?); }
+                if proxy.url.is_some() { proxy.url = Some(self.template(&url).map_err(at)?); }
                 if proxy.uri.is_some() { return Err(at(format!("invalid host in upstream \"{a}\""))); }
                 (level.proxy, *own_proxy, level.grpc, level.uwsgi, level.scgi) = (Some(Arc::new(proxy)), true, false, false, true);
             }
             "scgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                scgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                scgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
             }
             "scgi_pass_request_headers" => level.scgi_pass_request_headers = flag(d).map_err(at)?,
             "scgi_pass_request_body" => level.scgi_pass_request_body = flag(d).map_err(at)?,
@@ -280,7 +280,7 @@ impl Builder<'_> {
             "scgi_request_buffering" => level.scgi_request_buffering = flag(d).map_err(at)?,
             "uwsgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
-                uwsgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                uwsgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
             }
             "uwsgi_pass_request_headers" => level.uwsgi_pass_request_headers = flag(d).map_err(at)?,
             "uwsgi_pass_request_body" => level.uwsgi_pass_request_body = flag(d).map_err(at)?,
@@ -288,27 +288,27 @@ impl Builder<'_> {
             "uwsgi_buffering" => level.uwsgi_buffering = flag(d).map_err(at)?,
             "uwsgi_request_buffering" => level.uwsgi_request_buffering = flag(d).map_err(at)?,
             "fastcgi_ignore_client_abort" => level.fastcgi_ignore_client_abort = flag(d).map_err(at)?,
-            "fastcgi_bind" => level.fastcgi_bind = proxy_bind(&d.args).map_err(at)?,
-            "grpc_bind" => level.grpc_bind = proxy_bind(&d.args).map_err(at)?,
+            "fastcgi_bind" => level.fastcgi_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
+            "grpc_bind" => level.grpc_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "fastcgi_next_upstream_tries" => level.fastcgi_next_upstream_tries = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "fastcgi_next_upstream_timeout" => level.fastcgi_next_upstream_timeout = millis(&d.args[0]).map_err(at)?,
             "fastcgi_send_timeout" => level.fastcgi_send_timeout = millis(&d.args[0]).map_err(at)?,
             "fastcgi_connect_timeout" => level.fastcgi_connect_timeout = millis(&d.args[0]).map_err(at)?,
             "fastcgi_socket_keepalive" => level.fastcgi_socket_keepalive = flag(d).map_err(at)?,
             "grpc_socket_keepalive" => level.grpc_socket_keepalive = flag(d).map_err(at)?,
-            "grpc_set_header" => grpc_headers.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
+            "grpc_set_header" => grpc_headers.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
             "grpc_buffer_size" => level.grpc_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "grpc_connect_timeout" | "grpc_read_timeout" | "grpc_send_timeout" => level.grpc_timeouts[["grpc_connect_timeout", "grpc_read_timeout", "grpc_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
             "fastcgi_read_timeout" => level.fastcgi_read_timeout = millis(&d.args[0]).map_err(at)?,
             "fastcgi_buffer_size" => level.fastcgi_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "fastcgi_busy_buffers_size" => level.fastcgi_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-            "fastcgi_limit_rate" => level.fastcgi_limit_rate = size_value(&d.args[0]).map_err(|_| invalid())?,
+            "fastcgi_limit_rate" => level.fastcgi_limit_rate = size_value(&self.names, &d.args[0]).map_err(|_| invalid())?,
             "scgi_buffer_size" => level.scgi_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "scgi_busy_buffers_size" => level.scgi_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-            "scgi_limit_rate" => level.scgi_limit_rate = size_value(&d.args[0]).map_err(|_| invalid())?,
+            "scgi_limit_rate" => level.scgi_limit_rate = size_value(&self.names, &d.args[0]).map_err(|_| invalid())?,
             "uwsgi_buffer_size" => level.uwsgi_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "uwsgi_busy_buffers_size" => level.uwsgi_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-            "uwsgi_limit_rate" => level.uwsgi_limit_rate = size_value(&d.args[0]).map_err(|_| invalid())?,
+            "uwsgi_limit_rate" => level.uwsgi_limit_rate = size_value(&self.names, &d.args[0]).map_err(|_| invalid())?,
             "uwsgi_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
                 (Ok(n @ 1..), Ok(size @ 1..)) => level.uwsgi_buffers = (n as usize, size as usize),
                 _ => return Err(invalid()),
@@ -334,7 +334,7 @@ impl Builder<'_> {
             "fastcgi_param" => {
                 if let Some(a) = d.args.get(2).filter(|a| *a != "if_not_empty") { return Err(format!("invalid parameter \"{a}\" in {}", d.at)); }
                 if fastcgi_params.is_none() { level.skipped.retain(|s| s.name != "fastcgi_param"); }
-                fastcgi_params.get_or_insert_default().push((d.args[0].clone(), Template::parse(&d.args[1]).map_err(at)?, d.args.len() == 3));
+                fastcgi_params.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, d.args.len() == 3));
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
                 let kept = Skipped { name: d.name.clone(), args: d.args.clone(), file: file.into(), line, level: if ctx == HTTP { "http" } else if ctx == SRV { "server" } else { "location" } };
                 self.skips.entry(block.as_ptr() as usize).or_default().push(kept.clone());
@@ -365,7 +365,7 @@ impl Builder<'_> {
                 level.skipped_own += 1;
             }
             "memcached_pass" => level.memcached = Some(Arc::new(self.proxy(&format!("http://{}", d.args[0])).map_err(at)?)),
-            "memcached_bind" => level.memcached_bind = proxy_bind(&d.args).map_err(at)?,
+            "memcached_bind" => level.memcached_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "memcached_socket_keepalive" => level.memcached_socket_keepalive = flag(d).map_err(at)?,
             "memcached_buffer_size" => level.memcached_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "memcached_connect_timeout" => level.memcached_timeouts[0] = millis(&d.args[0]).map_err(at)?,
@@ -391,12 +391,12 @@ impl Builder<'_> {
             }
             "uwsgi_next_upstream_tries" => level.uwsgi_next_upstream.1 = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "uwsgi_next_upstream_timeout" => level.uwsgi_next_upstream.2 = millis(&d.args[0]).map_err(at)?,
-            "uwsgi_bind" => level.uwsgi_bind = proxy_bind(&d.args).map_err(at)?,
+            "uwsgi_bind" => level.uwsgi_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "uwsgi_socket_keepalive" => level.uwsgi_socket_keepalive = flag(d).map_err(at)?,
             "uwsgi_connect_timeout" | "uwsgi_read_timeout" | "uwsgi_send_timeout" => level.uwsgi_timeouts[["uwsgi_connect_timeout", "uwsgi_read_timeout", "uwsgi_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
             "scgi_next_upstream_tries" => level.scgi_next_upstream.1 = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "scgi_next_upstream_timeout" => level.scgi_next_upstream.2 = millis(&d.args[0]).map_err(at)?,
-            "scgi_bind" => level.scgi_bind = proxy_bind(&d.args).map_err(at)?,
+            "scgi_bind" => level.scgi_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "scgi_socket_keepalive" => level.scgi_socket_keepalive = flag(d).map_err(at)?,
             "scgi_connect_timeout" | "scgi_read_timeout" | "scgi_send_timeout" => level.scgi_timeouts[["scgi_connect_timeout", "scgi_read_timeout", "scgi_send_timeout"].iter().position(|n| *n == d.name).unwrap_or(0)] = millis(&d.args[0]).map_err(at)?,
             "grpc_next_upstream_tries" => level.grpc_next_upstream.1 = d.args[0].parse().map_err(|_| at("invalid number".into()))?,

@@ -281,8 +281,12 @@ pub fn builtin(name: &str) -> bool {
     !matches!(Var::named(name), None | Some(Var::User(_)))
 }
 
-pub fn changeable(name: &str) -> bool {
-    Var::named(name).is_some_and(|v| matches!(v, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::Set(..)) || kept(&v))
+pub fn builtin_in(names: &Names, name: &str) -> bool {
+    !matches!(Var::named_in(names, name), None | Some(Var::User(_)))
+}
+
+pub fn changeable(names: &Names, name: &str) -> bool {
+    Var::named_in(names, name).is_some_and(|v| matches!(v, Var::Args | Var::LimitRate | Var::ProxyHost | Var::ProxyPort | Var::Set(..)) || kept(&v))
 }
 
 fn kept(var: &Var) -> bool {
@@ -875,8 +879,8 @@ pub(crate) mod tests {
     #[test]
     fn prefixed_variables_that_set_assigns() {
         add_user("http_x_set_test");
-        assert!(changeable("http_x_set_test"));
-        assert!(!changeable("http_x_unset_test") && !changeable("uri") && !changeable("content_type"));
+        assert!(changeable(&Names::default(), "http_x_set_test"));
+        assert!(!changeable(&Names::default(), "http_x_unset_test") && !changeable(&Names::default(), "uri") && !changeable(&Names::default(), "content_type"));
         let mut r = request();
         r.headers.push(("X-Set-Test".into(), "own".into()));
         let t = Template::parse("[$http_x_set_test]").unwrap();
