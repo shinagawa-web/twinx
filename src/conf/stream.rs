@@ -489,7 +489,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
             continue
         }
         if e.name == "hash" {
-            if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"hash\" directive in {}", e.at)) }
+            if !nginx_takes(&e.name, Some(Context::StreamUpstream), e.args.len()) { return Err(format!("{} in {}", Refusal::Arguments.text("hash"), e.at)) }
             let consistent = match e.args.get(1).map(String::as_str) {
                 None => false,
                 Some("consistent") => true,
@@ -504,14 +504,14 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
             continue
         }
         if e.name == "random" {
-            if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"random\" directive in {}", e.at)) }
+            if !nginx_takes(&e.name, Some(Context::StreamUpstream), e.args.len()) { return Err(format!("{} in {}", Refusal::Arguments.text("random"), e.at)) }
             if let Some(a) = e.args.first().filter(|a| *a != "two").or_else(|| e.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", e.at)) }
             upstream.balance = crate::stream_proxy::Balance::Random(!e.args.is_empty());
             hashed = true;
             continue
         }
         if e.name == "zone" {
-            if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"zone\" directive in {}", e.at)) }
+            if !nginx_takes(&e.name, Some(Context::StreamUpstream), e.args.len()) { return Err(format!("{} in {}", Refusal::Arguments.text("zone"), e.at)) }
             let size = match e.args.get(1) {
                 None => 0,
                 Some(a) => {
@@ -527,7 +527,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
             continue
         }
         if e.name == "least_conn" {
-            if !nginx_takes(&e.name, e.args.len()) { return Err(format!("invalid number of arguments in \"least_conn\" directive in {}", e.at)) }
+            if !nginx_takes(&e.name, Some(Context::StreamUpstream), e.args.len()) { return Err(format!("{} in {}", Refusal::Arguments.text("least_conn"), e.at)) }
             upstream.balance = crate::stream_proxy::Balance::LeastConn;
             hashed = false;
             continue
