@@ -70,21 +70,21 @@ fn stream_ssl_server_options_are_read_and_checked_as_nginx_does() {
 fn stream_proxy_ssl_ciphers_protocols_and_socket_keepalive_are_read_as_nginx_does() {
     let versions = |c: &rustls::ClientConfig| { let d = format!("{c:?}"); let v = &d[d.find("versions: [").unwrap()..]; let v = &v[..v.find(']').unwrap()]; (v.contains("TLSv1_2"), v.contains("TLSv1_3")) };
     let build = |stream: &str, server: &str| build_text(&format!("stream {{ {stream} server {{ listen 127.0.0.1:9000; proxy_pass 127.0.0.1:9001; {server} }} }}"));
-    let tls12 = |c: &Config| c.stream[0].proxy_ssl.as_ref().unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect::<Vec<_>>();
+    let tls12 = |c: &Config| c.stream[0].proxy_ssl.as_ref().and_then(|s| s.get()).unwrap().crypto_provider().cipher_suites.iter().map(|s| s.suite()).filter(|s| !format!("{s:?}").starts_with("TLS13")).collect::<Vec<_>>();
     let all = "proxy_ssl on; proxy_ssl_protocols TLSv1.2; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; proxy_socket_keepalive on;";
     for c in [build(all, "").unwrap(), build("", all).unwrap(), build("proxy_ssl_protocols TLSv1.2; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384; proxy_socket_keepalive on;", "proxy_ssl on;").unwrap()] {
         let s = &c.stream[0];
         assert!(s.socket_keepalive);
-        let client = s.proxy_ssl.as_ref().unwrap();
+        let client = s.proxy_ssl.as_ref().and_then(|s| s.get()).unwrap();
         assert_eq!(versions(client), (true, false));
         assert_eq!(tls12(&c), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
     }
     let c = build("proxy_ssl on; proxy_ssl_ciphers ECDHE-RSA-AES256-GCM-SHA384;", "proxy_ssl_protocols TLSv1.3;").unwrap();
-    let client = c.stream[0].proxy_ssl.as_ref().unwrap();
+    let client = c.stream[0].proxy_ssl.as_ref().and_then(|s| s.get()).unwrap();
     assert_eq!(versions(client), (false, true));
     assert_eq!(tls12(&c), [rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384]);
     let c = build("proxy_ssl on;", "").unwrap();
-    let client = c.stream[0].proxy_ssl.as_ref().unwrap();
+    let client = c.stream[0].proxy_ssl.as_ref().and_then(|s| s.get()).unwrap();
     assert!(versions(client) == (true, true) && !c.stream[0].socket_keepalive);
     assert_eq!(tls12(&c).len(), 6);
     assert!(build("proxy_ssl_ciphers NOPE;", "").is_ok());
@@ -221,7 +221,7 @@ fn stream_next_upstream_is_on_by_default_and_set_per_server() {
     let c = build_text("stream { proxy_ssl on; proxy_ssl_session_reuse off; ssl_session_cache builtin; server { listen 9000; proxy_pass 127.0.0.1:1; } server { listen 9001; proxy_pass 127.0.0.1:1; proxy_ssl_session_reuse on; ssl_session_cache off; } }").unwrap();
     let ssl = |i: usize| (c.stream[i].proxy_ssl.is_some(), c.stream[i].proxy_ssl_reuse, c.stream[i].sessions.cache);
     assert_eq!((ssl(0), ssl(1)), ((true, false, true), (true, true, false)));
-    assert!(!Arc::ptr_eq(c.stream[0].proxy_ssl.as_ref().unwrap(), c.stream[1].proxy_ssl.as_ref().unwrap()));
+    assert!(!Arc::ptr_eq(c.stream[0].proxy_ssl.as_ref().and_then(|s| s.get()).unwrap(), c.stream[1].proxy_ssl.as_ref().and_then(|s| s.get()).unwrap()));
     let c = build_text("stream { proxy_ssl_certificate c.crt; server { listen 9000; proxy_pass 127.0.0.1:1; proxy_ssl_password_file p; } }").unwrap();
     assert!(c.stream[0].proxy_ssl.is_none() && c.stream[0].proxy_ssl_files.0 == Some(vec![crate::stream_proxy::Piece::Text("c.crt".into())]) && c.stream[0].proxy_ssl_files.2.is_some());
     let c = build_text("stream { proxy_ssl on; server { listen 9000; proxy_pass 127.0.0.1:1; proxy_ssl_server_name on; proxy_ssl_name x${server_port}x; } server { listen 9001; proxy_pass 127.0.0.1:1; } }").unwrap();

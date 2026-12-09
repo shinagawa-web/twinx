@@ -408,31 +408,32 @@ impl Builder<'_> {
                 if let Some(url) = server.ocsp_responder.as_ref().filter(|u| server.ocsp.is_some() && !u.starts_with("http://")) { return Err(format!("invalid URL prefix in OCSP responder \"{url}\" in resolver")) }
             }
             if !server.certificates.is_empty() || server.reject_handshake {
-                if let Some(file) = server.dhparam.as_ref().filter(|_| !crate::config::analyzing()) { crate::tls::dhparam(file)?; }
+                if let Some(file) = server.dhparam.as_ref().filter(|_| !crate::config::analyzing()) { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Dhparam(file.clone())))); }
                 if server.stapling.0 && server.compress { return Err("\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()) }
             }
-            let mut tls = None;
             if !server.certificates.is_empty() && !crate::config::analyzing() {
                 if server.keys.len() < server.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", server.certificates[server.keys.len()].display())) }
                 let ocsp = server.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: server.ocsp_responder.clone(), cache: server.ocsp_cache.clone() });
                 let mut options = crate::tls::Options { verify: server.verify > 0, sessions: server.sessions, compress: server.compress, ciphers: None, protocols: server.protocols, prefer: server.prefer, curves: server.curves.clone(), crl: server.crl.clone(), depth: server.verify_depth, ocsp, ticket_keys: server.ticket_keys.clone(), stapling: server.stapling.0.then(|| server.stapling.1.clone()), client_ca: server.client_certificate.clone(), tls13: None, ktls: false };
                 let client_ca = server.client_certificate.as_ref().filter(|_| server.verify > 0);
-                let trust: Vec<&Path> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
+                let trust: Vec<PathBuf> = [server.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
                 if let Some((list, at)) = &server.ciphers {
                     crate::tls::server_ciphers(list, server.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list.clone());
                 }
                 let extra = server_conf_commands("ssl_conf_command", &server.conf_commands, &mut options)?;
-                let files: Vec<(&Path, &Path)> = server.certificates.iter().zip(&server.keys).chain(extra[0].iter().zip(&extra[1])).map(|(c, k)| (c.as_path(), k.as_path())).collect();
+                let files: Vec<(PathBuf, PathBuf)> = server.certificates.iter().zip(&server.keys).chain(extra[0].iter().zip(&extra[1])).map(|(c, k)| (c.clone(), k.clone())).collect();
                 let variable = files.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$')));
                 if variable {
                     let template = |p: &Path| crate::stream_proxy::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                tls = Some(Arc::new(crate::tls::server((&files, server.password_file.as_deref()), variable.then(|| (server.certificate_cache.clone(), self.prefix)), &trust, options)?.with_alpns(server.alpn.clone())));
+                let named = variable.then(|| (server.certificate_cache.clone(), self.prefix.to_path_buf()));
+                let load = ssl::StreamLoad { index: servers.len(), alpn: server.alpn.clone(), server: ssl::ServerLoad { files, passwords: server.password_file.clone(), named, trust, options } };
+                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Stream(Box::new(load)))));
             }
-            servers.push(Arc::new(plain.build(StreamRuntime { level: server, tls })));
+            servers.push(Arc::new(plain.build(StreamRuntime { level: server, tls: None })));
             ats.push(&d.at);
         }
         let ssl: Vec<SocketAddr> = servers.iter().flat_map(|s| s.ssl_listen.clone()).collect();
@@ -602,7 +603,14 @@ impl Builder<'_> {
                 "ssl_crl" => s.crl = Some(self.path(&d.args[0])),
                 "ssl_ocsp" => s.ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
                 "ssl_ocsp_responder" => s.ocsp_responder = Some(d.args[0].clone()),
-                "ssl_ocsp_cache" => s.ocsp_cache = ocsp_cache(&d.args[0]).map_err(at)?,
+                "ssl_ocsp_cache" => {
+                    let zone = ssl::ocsp_zone(&d.args[0]).map_err(at)?;
+                    if let Some((name, size)) = zone.clone() {
+                        let load = ssl::Load::OcspZone { name, size, at: d.at.clone() };
+                        if crate::config::analyzing() { load.run()? } else { self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(load))) }
+                    }
+                    s.ocsp_cache = zone.map(|z| z.0);
+                }
                 "ssl_conf_command" => {
                     let value = if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() };
                     ssl_commands.get_or_insert_default().push((d.args[0].clone(), value));
@@ -670,19 +678,14 @@ impl Builder<'_> {
             let names = s.proxy_ssl_files.0.clone().zip(s.proxy_ssl_files.1.clone()).filter(|(c, _)| !c.is_empty());
             let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
             s.proxy_ssl_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-            let mut protocols = s.proxy_ssl_protocols;
-            let done = if on { conf_commands("proxy_ssl_conf_command", &s.proxy_ssl_commands, &mut protocols)? } else { Commanded::default() };
-            let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
-                (None, None) => fixed,
-                (c, k) => fixed.map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
-            };
-            let cert = fixed.as_ref().filter(|_| !crate::config::analyzing()).map(|(c, k)| (c.as_path(), k.as_path(), s.proxy_ssl_files.2.as_deref()));
-            let v = &s.proxy_ssl_verify;
-            let verify = (on && v.0 && !crate::config::analyzing()).then(|| crate::tls::verify(v.1.as_deref(), v.2.as_deref(), v.3)).transpose()?;
-            let suites = done.ciphers.as_deref().or(s.proxy_ssl_ciphers.as_deref()).filter(|_| on).map(crate::tls::ciphers).transpose().map_err(|e| e.replace("\"ssl_ciphers\"", "\"proxy_ssl_ciphers\""))?;
-            let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
-            let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false), ktls: done.ktls == Some(true) };
-            s.proxy_ssl = if on { Some(crate::tls::client_suites((s.proxy_ssl_reuse, s.proxy_ssl_server_name, protocols), commanded, cert, verify)?) } else { None };
+            if on {
+                let load = ssl::StreamClientLoad { commands: s.proxy_ssl_commands.clone(), protocols: s.proxy_ssl_protocols, fixed, password: s.proxy_ssl_files.2.clone(), verify: s.proxy_ssl_verify.clone(), ciphers: s.proxy_ssl_ciphers.clone(), reuse: s.proxy_ssl_reuse, server_name: s.proxy_ssl_server_name, analyzing: crate::config::analyzing() };
+                let slot = Arc::new(std::sync::OnceLock::new());
+                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::StreamClient(Box::new(load), slot.clone()))));
+                s.proxy_ssl = Some(slot);
+            } else {
+                s.proxy_ssl = None;
+            }
         }
         if ctx == SSRV && s.proxy_ssl.is_some() && s.proxy_ssl_verify.0 && s.proxy_ssl_verify.1.is_none() { return Err("no proxy_ssl_trusted_certificate for proxy_ssl_verify".into()) }
         Ok(s)
