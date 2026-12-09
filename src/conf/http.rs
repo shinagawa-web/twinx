@@ -176,7 +176,7 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub disable_symlinks: (u8, Option<Template>),
     pub max_ranges: Option<usize>,
     pub etag: bool = true,
-    pub resolver: Option<Arc<Resolver>>,
+    pub resolver: K::Resolver,
     pub resolver_timeout: Duration = Duration::from_secs(30),
     pub send_timeout: Duration = Duration::from_secs(60),
     pub sendfile: bool,
