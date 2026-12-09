@@ -45,18 +45,22 @@ impl Load {
     }
 }
 
-pub(super) fn replay(journal: Vec<Event>) -> Result<(), String> {
+pub(super) fn replay(journal: Vec<Event>, read: Result<(), String>) -> Result<(), String> {
+    let mut last = Vec::new();
     for event in journal {
         match event {
+            Event::Load(Phase::CycleEnd, load) => last.push(load),
             Event::Load(_, load) => load.run()?,
             Event::Refused { at, message } => return Err(format!("{message} in {at}")),
         }
     }
-    Ok(())
+    read?;
+    last.sort_by_key(|load| !matches!(load, Load::Log(_)));
+    last.into_iter().try_for_each(Load::run)
 }
 
 impl Builder<'_> {
-    pub(super) fn replay(&mut self) -> Result<(), String> {
-        replay(std::mem::take(&mut self.journal))
+    pub(super) fn replay(&mut self, read: Result<(), String>) -> Result<(), String> {
+        replay(std::mem::take(&mut self.journal), read)
     }
 }

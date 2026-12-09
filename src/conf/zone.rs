@@ -10,6 +10,6 @@ impl Load {
 
 impl Builder<'_> {
     pub(super) fn record_zone(&mut self, load: crate::limit::Load) {
-        self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Zone(Load(load))));
+        self.journal.push(super::journal::Event::Load(super::journal::Phase::CycleEnd, super::journal::Load::Zone(Load(load))));
     }
 }

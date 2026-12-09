@@ -10,6 +10,6 @@ impl Load {
 
 impl Builder<'_> {
     pub(super) fn record_shm(&mut self) -> impl FnMut(crate::limit::Load) + '_ {
-        move |load| self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::Shm(Load(load))))
+        move |load| self.journal.push(super::journal::Event::Load(super::journal::Phase::CycleEnd, super::journal::Load::Shm(Load(load))))
     }
 }
