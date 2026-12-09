@@ -1,4 +1,4 @@
-use twinx_engine::{config, nginx_directives, nginx_variables};
+use twinx_engine::{nginx_directives, nginx_variables};
 
 mod auth;
 mod autoindex;
@@ -10,6 +10,7 @@ mod bpf;
 mod cache;
 mod clock;
 mod coding;
+mod config;
 mod conf;
 mod dav;
 mod disk;

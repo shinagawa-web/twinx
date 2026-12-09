@@ -150,12 +150,16 @@ pub fn read(text: &str, file: &Path, files: &impl Files) -> Result<Parsed, Strin
 }
 
 pub fn read_in(text: &str, file: &Path, dir: &Path, files: &impl Files) -> Result<Parsed, String> {
+    read_noting(text, file, dir, files, &mut Notes::default())
+}
+
+pub fn read_noting(text: &str, file: &Path, dir: &Path, files: &impl Files, notes: &mut Notes) -> Result<Parsed, String> {
     let mut read = Vec::new();
-    let directives = walk(text, file, dir, files, &mut read)?;
+    let directives = walk(text, file, dir, files, &mut read, notes)?;
     Ok(Parsed { directives, read })
 }
 
-fn walk(text: &str, file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<(PathBuf, String)>) -> Result<Vec<Directive>, String> {
+fn walk(text: &str, file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<(PathBuf, String)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
     let at = |line: usize| format!("{}:{}", file.display(), line);
     let toks = tokenize(text).map_err(|(msg, line)| format!("{msg} in {}", at(line)))?;
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
@@ -170,7 +174,7 @@ fn walk(text: &str, file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<
                 if first.0 == "include" {
                     if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {}", at(first.1))); }
                     if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {}", at(first.1))); }
-                    let included = include(&words.pop().unwrap().0, dir, &at(first.1), files, read)?;
+                    let included = include(&words.pop().unwrap().0, dir, &at(first.1), files, read, notes)?;
                     stack.last_mut().unwrap().extend(included);
                     continue;
                 }
@@ -195,10 +199,6 @@ fn walk(text: &str, file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<
     Ok(stack.pop().unwrap())
 }
 
-thread_local! {
-    static NOTES: std::cell::RefCell<Option<Vec<Note>>> = const { std::cell::RefCell::new(None) };
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note {
     pub at: String,
@@ -211,31 +211,33 @@ impl std::fmt::Display for Note {
     }
 }
 
-pub fn analysis<T>(f: impl FnOnce() -> T) -> (T, Vec<Note>) {
-    let old = NOTES.replace(Some(Vec::new()));
-    let out = f();
-    let notes = NOTES.replace(old).unwrap_or_default();
-    (out, notes)
+#[derive(Debug, Default)]
+pub struct Notes(Option<Vec<Note>>);
+
+impl Notes {
+    pub fn taking() -> Notes {
+        Notes(Some(Vec::new()))
+    }
+
+    pub fn analyzing(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn note(&mut self, at: &str, what: String) {
+        if let Some(n) = &mut self.0 { n.push(Note { at: at.to_string(), what }) }
+    }
+
+    pub fn into_vec(self) -> Vec<Note> {
+        self.0.unwrap_or_default()
+    }
 }
 
-pub fn analyzing() -> bool {
-    NOTES.with_borrow(Option::is_some)
-}
-
-pub fn note(at: &str, what: String) {
-    NOTES.with_borrow_mut(|n| if let Some(n) = n { n.push(Note { at: at.to_string(), what }) });
-}
-
-pub fn unread_includes() -> bool {
-    NOTES.with_borrow(|n| n.iter().flatten().any(|n| n.what.starts_with("include \"") && n.what.contains("\" not read: ")))
-}
-
-fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec<(PathBuf, String)>) -> Result<Vec<Directive>, String> {
+fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec<(PathBuf, String)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
         match source.glob(&path) {
             Some(files) => files,
-            None if analyzing() => { note(at, format!("include \"{}\" not read: glob() failed", path.display())); Vec::new() }
+            None if notes.analyzing() => { notes.note(at, format!("include \"{}\" not read: glob() failed", path.display())); Vec::new() }
             None => return Err(format!("glob() \"{}\" failed in {at}", path.display())),
         }
     } else { vec![path] };
@@ -243,11 +245,11 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec
     for file in files {
         let (text, _open) = match source.read(&file) {
             Ok(read) => read,
-            Err(e) if analyzing() => { note(at, format!("include \"{}\" not read: {e}", file.display())); continue }
+            Err(e) if notes.analyzing() => { notes.note(at, format!("include \"{}\" not read: {e}", file.display())); continue }
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));
-        out.extend(walk(&text, &file, dir, source, read)?);
+        out.extend(walk(&text, &file, dir, source, read, notes)?);
     }
     Ok(out)
 }
@@ -285,8 +287,9 @@ mod tests {
         assert_eq!(got, [("a", "/c/conf.d/a.conf:1"), ("one", "/c/one.conf:1"), ("b", "/c/conf.d/b.conf:1")]);
         let missing = parse("a;\n\ninclude missing.conf;\n", Path::new("/c/main.conf"), &files).unwrap_err();
         assert_eq!(missing, "open() \"/c/missing.conf\" failed (2: No such file or directory) in /c/main.conf:3");
-        let (read, notes) = analysis(|| parse("include missing.conf;\n", Path::new("/c/main.conf"), &files));
-        assert_eq!((read.unwrap(), notes.iter().map(Note::to_string).collect::<Vec<_>>()), (Vec::new(), vec!["/c/main.conf:1: include \"/c/missing.conf\" not read: open() \"/c/missing.conf\" failed (2: No such file or directory)".to_string()]));
+        let mut notes = Notes::taking();
+        let read = read_noting("include missing.conf;\n", Path::new("/c/main.conf"), Path::new("/c"), &files, &mut notes).map(|p| p.directives);
+        assert_eq!((read.unwrap(), notes.into_vec().iter().map(Note::to_string).collect::<Vec<_>>()), (Vec::new(), vec!["/c/main.conf:1: include \"/c/missing.conf\" not read: open() \"/c/missing.conf\" failed (2: No such file or directory)".to_string()]));
     }
 
     #[test]
