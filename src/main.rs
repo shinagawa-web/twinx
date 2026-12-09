@@ -620,7 +620,7 @@ fn reopen(config: &conf::Config, owner: Option<libc::uid_t>) {
             });
             if let Err(e) = owned { log(&config.emerg_logs, "emerg", &e); continue }
         }
-        unsafe { libc::dup3(new.as_raw_fd(), file.file.as_raw_fd(), libc::O_CLOEXEC) };
+        if let Some(old) = file.file.get() { unsafe { libc::dup3(new.as_raw_fd(), old.as_raw_fd(), libc::O_CLOEXEC) }; }
     }
 }
 

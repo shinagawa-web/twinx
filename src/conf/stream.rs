@@ -612,7 +612,7 @@ impl Builder<'_> {
                         Err(name) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     }
                 }
-                "access_log" => match self.stream_access_log(&d.args) {
+                "access_log" => match self.stream_access_log(&d.args, &d.at) {
                     Ok(log) => logs.get_or_insert_default().extend(log),
                     Err(Ok(name)) => stream_unimplemented(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     Err(Err(m)) => return Err(at(m)),

@@ -6,7 +6,7 @@ use super::super::{log, main, quic, shm, ssl, zone};
 fn replay_stops_at_the_first_failing_load() {
     let file = |name: &str, at: &str| Load::File(quic::Load { path: PathBuf::from(format!("/nonexistent/twinx-journal/{name}")), at: at.to_string(), key: Default::default() });
     let journal = vec![
-        Event::Load(Phase::Directive, Load::Log(log::Load)),
+        Event::Load(Phase::Directive, Load::Log(log::Load { log: Arc::new(crate::log::Log { file: Default::default(), syslog: None }), open: log::Open::Stderr, at: "a.conf:2".to_string() })),
         Event::Load(Phase::BlockEnd(Block::Http), Load::Tls(ssl::Load::Ciphers { list: "HIGH:!aNULL:!MD5".to_string(), protocols: [true, true], at: "a.conf:2".to_string() })),
         Event::Load(Phase::Directive, file("first", "a.conf:3")),
         Event::Load(Phase::CycleEnd, file("second", "a.conf:4")),
