@@ -153,7 +153,7 @@ impl Builder<'_> {
                 if let Some(proxy) = proxy.as_deref() {
                     let implicit = !self.upstreams.contains_key(&proxy.host);
                     if let Some(Addr::Name(name, _)) = proxy.upstream.peers.first().map(|p| &p.addr).filter(|_| implicit) {
-                        crate::config::note(&d.at, format!("host \"{name}\" not resolved"));
+                        self.note(&d.at, format!("host \"{name}\" not resolved"));
                     }
                     if proxy.uri.is_some() && (self.location_no_uri || ctx == LIF || ctx == LMT) {
                         return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));

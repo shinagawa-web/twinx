@@ -121,7 +121,7 @@ impl Builder<'_> {
                 if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")) }
                 if [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
             }
-            if !l.certificates.is_empty() && !crate::config::analyzing() {
+            if !l.certificates.is_empty() && !self.analysis {
                 let keys = &l.keys;
                 if keys.len() < l.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" in {}", l.certificates[keys.len()].0.display(), l.certificates[keys.len()].1)) }
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
@@ -132,7 +132,7 @@ impl Builder<'_> {
                 let load = ssl::MailLoad { index: servers.len(), ciphers: l.ciphers.clone(), commands: l.conf_commands.clone(), alpn: protocol.alpn(), server };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Mail(Box::new(load)))));
             }
-            if let Some(file) = l.dhparam.as_ref().filter(|_| ssl_at.is_some() || starttls.is_some()).filter(|_| !crate::config::analyzing()) {
+            if let Some(file) = l.dhparam.as_ref().filter(|_| ssl_at.is_some() || starttls.is_some()).filter(|_| !self.analysis) {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
             }
             let runtime = MailRuntime { error_log, resolver: l.resolver.clone(), tls: None };
@@ -162,7 +162,7 @@ impl Builder<'_> {
                 "auth_http" => {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
                     let host = url.split('/').next().unwrap_or_default();
-                    if !crate::config::analyzing() && unresolved(host).is_none() && listen(self.host, host).is_err() {
+                    if !self.analysis && unresolved(host).is_none() && listen(self.host, host).is_err() {
                         return Err(at(format!("host not found in auth_http \"{}\"", d.args[0])));
                     }
                     l.auth_http = Some(d.args[0].clone());

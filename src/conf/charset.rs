@@ -25,7 +25,7 @@ impl Builder<'_> {
             "override_charset" => level.override_charset = flag(d).map_err(at)?,
             "charset_types" => level.charset_types = Some(d.args.iter().map(|t| t.to_ascii_lowercase()).collect()),
             "charset_map" => match crate::charset::map(&d.args, d.block.as_deref().unwrap_or_default(), &level.charset_maps) {
-                Err(e) if crate::config::analyzing() && e.ends_with("is not implemented by twinx") => crate::config::note(&d.at, e),
+                Err(e) if self.analysis && e.ends_with("is not implemented by twinx") => self.note(&d.at, e),
                 map => { let map = map.map_err(at)?; Arc::make_mut(&mut level.charset_maps).push(map); }
             },
             _ => return Ok(false),

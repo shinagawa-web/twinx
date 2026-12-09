@@ -9,8 +9,8 @@ impl Builder<'_> {
             match d.name.as_str() {
                 "listen" => {
                     let addrs = listen_ports(self.host, &d.args[0]).map_err(|e| format!("{e} in {}", d.at))?;
-                    if let Some(name) = listen_name(&d.args[0]).filter(|_| crate::config::analyzing()) {
-                        crate::config::note(&d.at, format!("host \"{name}\" not resolved"));
+                    if let Some(name) = listen_name(&d.args[0]).filter(|_| self.analysis) {
+                        self.note(&d.at, format!("host \"{name}\" not resolved"));
                     }
                     let quic = d.args[1..].iter().any(|a| a == "quic");
                     let valued = |a: &String| a.split_once('=').is_some_and(|(name, _)| LISTEN_VALUES.contains(&name));
@@ -97,21 +97,21 @@ impl Builder<'_> {
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
-            if !crate::config::analyzing() {
+            if !self.analysis {
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Ciphers { list: list.clone(), protocols: l.ssl_protocols, at: at.clone() })));
             } else if let Err(e) = crate::tls::server_ciphers(list, l.ssl_protocols) {
-                if e.ends_with("is not implemented by twinx") { crate::config::note(at, e) }
+                if e.ends_with("is not implemented by twinx") { self.note(at, e) }
             }
         }
         let sessions = &l.ssl_sessions;
         if sessions.early_data && sessions.tickets && !l.ssl_session_ticket_key.is_empty() && (!l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
             let what = "\"ssl_session_ticket_key\" with \"ssl_early_data on\" is not implemented by twinx".to_string();
             let at = block.iter().rev().find(|d| d.name == "ssl_early_data" || d.name == "ssl_session_ticket_key").map_or(at, |d| d.at.as_str());
-            if crate::config::analyzing() { crate::config::note(at, what) } else { return Err(format!("{what} in {at}")) }
+            if self.analysis { self.note(at, what) } else { return Err(format!("{what} in {at}")) }
         }
         let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone(), tls13: None, ktls: false };
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
-        if crate::config::analyzing() {
+        if self.analysis {
             if let Err(e) = server_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut options) { if strict { return Err(e) } }
         } else {
             let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();
@@ -152,16 +152,16 @@ impl Builder<'_> {
     }
 
     pub(super) fn level(&mut self, block: &[Directive], ctx: u16, level: &mut Level) -> Result<(), String> {
-        if crate::config::analyzing() { level.take_skipped(block, &self.skips) }
+        if self.analysis { level.take_skipped(block, &self.skips) }
         let mut limit = None;
         let mut p = Pending::default();
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
             once(&block[..i], d)?;
-            if crate::config::analyzing() {
+            if self.analysis {
                 let named = |name: &str| conf_command_file(name);
                 let file = if d.name.ends_with("ssl_conf_command") { d.args.get(1).filter(|_| named(&d.args[0])) } else { d.args.first().filter(|_| TLS_FILES.contains(&d.name.as_str())) };
-                if let Some(file) = file.filter(|f| !f.contains('$')) { crate::config::note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
+                if let Some(file) = file.filter(|f| !f.contains('$')) { self.note(&d.at, format!("{} \"{file}\" not loaded", d.name)) }
             }
             let at = |e: String| format!("{e} in {}", d.at);
             if self.ssl_directive(block, i, d, ctx, level, &mut p)? || self.proxy_directive(block, i, d, ctx, level, &mut p)? || self.backends_directive(block, i, d, ctx, level, &mut p)? || self.cache_directive(block, i, d, ctx, level, &mut p)? || self.rewrite_directive(block, i, d, ctx, level, &mut p)? || self.location_directive(block, i, d, ctx, level, &mut p)? || self.access_directive(block, i, d, ctx, level, &mut p)? || self.log_directive(block, i, d, ctx, level, &mut p)? || self.gzip_directive(block, i, d, ctx, level, &mut p)? || self.http2_directive(block, i, d, ctx, level, &mut p)? || self.quic_directive(block, i, d, ctx, level, &mut p)? || self.ssi_directive(block, i, d, ctx, level, &mut p)? || self.filter_directive(block, i, d, ctx, level, &mut p)? || self.charset_directive(block, i, d, ctx, level, &mut p)? || self.dav_directive(block, i, d, ctx, level, &mut p)? || self.mirror_directive(block, i, d, ctx, level, &mut p)? || self.media_directive(block, i, d, ctx, level, &mut p)? || self.http_directive(block, i, d, ctx, level, &mut p)? { continue; }
