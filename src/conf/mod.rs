@@ -88,6 +88,7 @@ mod server;
 mod journal;
 mod shm;
 mod zone;
+mod plain;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
@@ -955,6 +956,8 @@ struct Read {
     geoip: Option<Arc<crate::geoip::Conf>>,
     obsolete: Vec<String>,
     error: Result<(), String>,
+    #[allow(dead_code)]
+    plain: Vec<plain::PlainServer>,
 }
 
 fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Read, Refused> {
@@ -969,11 +972,11 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: &std::sy
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main) })
 }
 
 fn build_read(read: Read) -> Result<Config, Refused> {
-    let Read { mut config, journal, names, set, geoip, mut obsolete, error } = read;
+    let Read { mut config, journal, names, set, geoip, mut obsolete, error, plain: _ } = read;
     let (filled, built) = journal::replay_names(journal, error, &names);
     built.install(&mut config);
     match filled {

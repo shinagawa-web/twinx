@@ -248,3 +248,23 @@ fn cache_zones_are_built_from_their_plain_values() {
     let c = build_text("http { proxy_cache_path c keys_zone=Z:1m; server { listen 127.0.0.1:8080; proxy_cache off; } }").unwrap();
     assert!(c.servers[0].level.proxy_cache.is_none());
 }
+
+#[test]
+fn plain_levels_convert_to_the_runtime_levels() {
+    let text = "events { } http { open_log_file_cache max=3 inactive=20s; server { listen 127.0.0.1:8080; open_file_cache max=10; location /a { open_log_file_cache off; location /a/b { open_file_cache max=5 inactive=30s; } } location /c { } } server { listen 127.0.0.1:8081; location /d { open_log_file_cache max=7; } } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let c = build_text(text).unwrap();
+    let plain = plain::plain_servers(&main);
+    let logs = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(log_cache).transpose().map(Option::flatten).unwrap());
+    let files = |p: &Option<Vec<String>>| format!("{:?}", p.as_deref().map(crate::conf::cache::file_cache).transpose().map(Option::flatten).unwrap());
+    assert_eq!(plain.len(), c.servers.len());
+    for (p, s) in plain.iter().zip(&c.servers) {
+        assert_eq!(p.locations.len(), s.locations.len());
+        for (p, r) in std::iter::once(&p.level).chain(&p.locations).zip(std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))) {
+            assert_eq!(logs(&p.log_cache), format!("{:?}", r.log_cache));
+            assert_eq!(files(&p.open_file_cache), format!("{:?}", r.open_file_cache));
+        }
+    }
+    assert_eq!(plain[0].locations[1].open_file_cache, Some(vec!["max=5".to_string(), "inactive=30s".to_string()]));
+    assert_eq!(plain[1].locations[0].log_cache, Some(vec!["max=7".to_string()]));
+}
