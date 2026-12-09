@@ -121,26 +121,21 @@ impl Builder<'_> {
                 if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")) }
                 if [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
                 if let Some(file) = l.dhparam.as_ref().filter(|_| !crate::config::analyzing()) {
-                    crate::tls::dhparam(file)?;
+                    self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Dhparam(file.clone()))));
                 }
             }
-            let mut tls = None;
             if !l.certificates.is_empty() && !crate::config::analyzing() {
                 let keys = &l.keys;
                 if keys.len() < l.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" in {}", l.certificates[keys.len()].0.display(), l.certificates[keys.len()].1)) }
-                let files: Vec<(&Path, &Path)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.as_path(), k.as_path())).collect();
+                let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
-                let trust: Vec<&Path> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
-                let mut options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone(), tls13: None, ktls: false };
-                if let Some((list, at)) = &l.ciphers {
-                    crate::tls::server_ciphers(list, l.protocols).map_err(|e| format!("{e} in {at}"))?;
-                    options.ciphers = Some(list.clone());
-                }
-                let extra = server_conf_commands("ssl_conf_command", &l.conf_commands, &mut options)?;
-                let files: Vec<(&Path, &Path)> = files.into_iter().chain(extra[0].iter().zip(&extra[1]).map(|(c, k)| (c.as_path(), k.as_path()))).collect();
-                tls = Some(Arc::new(crate::tls::server((&files, l.password_file.as_deref()), None, &trust, options)?.with_alpn(protocol.alpn())));
+                let trust: Vec<PathBuf> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
+                let options = crate::tls::Options { verify: l.verify > 0, sessions: l.sessions.clone(), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone(), tls13: None, ktls: false };
+                let server = ssl::ServerLoad { files, passwords: l.password_file.clone(), named: None, trust, options };
+                let load = ssl::MailLoad { index: servers.len(), ciphers: l.ciphers.clone(), commands: l.conf_commands.clone(), alpn: protocol.alpn(), server };
+                self.journal.push(journal::Event::Load(journal::Phase::Directive, journal::Load::Tls(ssl::Load::Mail(Box::new(load)))));
             }
-            let runtime = MailRuntime { error_log, resolver: l.resolver.clone(), tls };
+            let runtime = MailRuntime { error_log, resolver: l.resolver.clone(), tls: None };
             servers.push(Arc::new(server.build(runtime)));
         }
         Ok(servers)
