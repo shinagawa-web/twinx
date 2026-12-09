@@ -64,3 +64,58 @@ pub(super) fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive
     }
     Ok((k.max > 0).then_some(k))
 }
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct HttpUpstream {
+    pub name: String,
+    pub peers: Vec<Peer>,
+    pub resolving: Vec<(crate::upstream::Resolving, String)>,
+    pub keepalive: Option<Keepalive>,
+    pub balance: Balance,
+    pub zones: Vec<(String, u64, String)>,
+}
+
+impl HttpUpstream {
+    pub(super) fn build(self) -> Upstream {
+        let mut upstream = Upstream::new(self.peers);
+        (upstream.name, upstream.keepalive, upstream.balance) = (self.name, self.keepalive, self.balance);
+        upstream.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
+        upstream
+    }
+}
+
+pub(super) fn http_upstream(host: &dyn Host, d: &Directive) -> Result<HttpUpstream, String> {
+    let block = d.block.as_deref().unwrap_or_default();
+    let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
+    for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {
+        let (found, p) = http_peer(host, &s.args).map_err(|e| format!("{e} in {}", s.at))?;
+        if p.backup && block[..i].iter().any(|b| b.name == "hash" || b.name == "random") { return Err(format!("balancing method does not support parameter \"backup\" in {}", s.at)) }
+        match found {
+            Some((host, port, service)) => upstream.resolving.push((crate::upstream::Resolving { peer: p, host, port, service }, s.at.clone())),
+            None => {
+                if let Addr::Name(name, _) = &p.addr { crate::config::note(&s.at, format!("host \"{name}\" not resolved")) }
+                upstream.peers.push(p)
+            }
+        }
+    }
+    if upstream.peers.is_empty() && upstream.resolving.is_empty() { return Err(format!("no servers are inside upstream in {}", d.at)); }
+    if upstream.resolving.is_empty() && upstream.peers.iter().all(|p| p.backup) { return Err(format!("no servers in upstream \"{}\" in {}", d.args[0], d.at)); }
+    upstream.keepalive = upstream_keepalive(block)?;
+    let balancing = block.iter().rfind(|d| matches!(d.name.as_str(), "ip_hash" | "hash" | "least_conn" | "random"));
+    upstream.balance = match balancing.map(|d| (d.name.as_str(), d)) { Some(("ip_hash", _)) => Balance::IpHash, Some(("least_conn", _)) => Balance::LeastConn, Some(("random", r)) => Balance::Random(!r.args.is_empty()), _ => Balance::RoundRobin };
+    for r in block.iter().filter(|r| r.name == "random") {
+        if let Some(a) = r.args.first().filter(|a| *a != "two").or_else(|| r.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", r.at)) }
+    }
+    for z in block.iter().filter(|z| z.name == "zone") {
+        let size = match z.args.get(1) {
+            None => 0,
+            Some(a) => {
+                let n = size(a).map_err(|_| format!("invalid zone size \"{a}\" in {}", z.at))?;
+                if n < 8 * host.page_size() { return Err(format!("zone \"{}\" is too small in {}", z.args[0], z.at)) }
+                n
+            }
+        };
+        upstream.zones.push((z.args[0].clone(), size, z.at.clone()));
+    }
+    Ok(upstream)
+}
