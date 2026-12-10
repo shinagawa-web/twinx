@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use crate::config::Directive;
@@ -55,6 +56,7 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
     let source = template(source)?;
     let hostnames = block.iter().any(|d| d.name == "hostnames" && d.args.is_empty());
     let mut map = Map { source, volatile: false, hostnames, default: None, exact: Vec::new(), heads: Vec::new(), tails: Vec::new(), regexes: Vec::new() };
+    let mut seen: [HashSet<String>; 3] = Default::default();
     for d in block {
         let at = &d.at;
         if d.args.is_empty() && matches!(d.name.as_str(), "hostnames" | "volatile") { map.volatile |= d.name == "volatile"; continue }
@@ -71,12 +73,12 @@ pub fn parse<T>(source: &str, block: &[Directive], template: &dyn Fn(&str) -> Re
         let key = key.to_ascii_lowercase();
         let star = hostnames.then(|| key.strip_prefix("*.").map(|k| (k, false)).or_else(|| key.strip_prefix('.').map(|k| (k, true)))).flatten();
         let tail = hostnames.then(|| key.strip_suffix('*').filter(|k| k.ends_with('.'))).flatten();
-        let taken = map.exact.iter().any(|e| e.0 == key) || map.heads.iter().any(|h| star.is_some_and(|s| s.0 == h.0)) || map.tails.iter().any(|t| tail == Some(t.0.as_str()));
+        let taken = seen[0].contains(&key) || star.is_some_and(|s| seen[1].contains(s.0)) || tail.is_some_and(|t| seen[2].contains(t));
         if taken { return Err(format!("conflicting parameter \"{key}\" in {at}")) }
         match (star, tail) {
-            (Some((head, bare)), _) => map.heads.push((head.to_string(), bare, value)),
-            (None, Some(tail)) => map.tails.push((tail.to_string(), value)),
-            (None, None) => map.exact.push((key, value)),
+            (Some((head, bare)), _) => { seen[1].insert(head.to_string()); map.heads.push((head.to_string(), bare, value)) }
+            (None, Some(tail)) => { seen[2].insert(tail.to_string()); map.tails.push((tail.to_string(), value)) }
+            (None, None) => { seen[0].insert(key.clone()); map.exact.push((key, value)) }
         }
     }
     Ok(map)
