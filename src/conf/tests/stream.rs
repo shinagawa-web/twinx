@@ -519,7 +519,7 @@ fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() 
 fn stream_open_log_file_cache_is_built_from_its_plain_value() {
     let args = ["max=3", "inactive=20s", "min_uses=2", "valid=1m"].map(String::from);
     let c = build_text("stream { open_log_file_cache max=3 inactive=20s min_uses=2 valid=1m; server { listen 9000; return 1; } }").unwrap();
-    assert_eq!(format!("{:?}", c.stream[0].log_cache), format!("{:?}", log_cache(&args).unwrap()));
+    assert_eq!(format!("{:?}", c.stream[0].log_cache), format!("{:?}", log_cache_params(&args).unwrap().map(crate::conf::log::log_cache_of)));
     assert!(build_text("stream { open_log_file_cache max=0; }").unwrap_err().contains("\"open_log_file_cache\" must have \"max\" parameter in t.conf:1"));
 }
 

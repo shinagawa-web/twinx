@@ -75,40 +75,61 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     servers
 }
 
-type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4], <kind::Runtime as kind::Kind>::CertCache, Option<crate::tls::SessionZone>);
+pub(super) struct Shared<'a> {
+    pub(super) quic_keys: &'a quic::BuiltKeys,
+    pub(super) cert_caches: &'a BuiltCertCaches,
+    pub(super) session_zones: &'a BuiltSessionZones,
+    pub(super) resolvers: &'a BuiltResolvers,
+    pub(super) zones: &'a Arc<cache::BuiltCacheZones>,
+    pub(super) names: &'a crate::vars::Names,
+    pub(super) files: HashMap<usize, Arc<crate::ofc::Cache>>,
+    pub(super) logs: HashMap<usize, Arc<Cache>>,
+    pub(super) caches: HashMap<usize, Option<CacheZone>>,
+}
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches, session_zones, resolvers): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches, &BuiltSessionZones, &BuiltResolvers), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &BuiltAccessLogs, &BuiltErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
-    let (mut files, mut logs, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new());
-    let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
-    let mut shared = |p: &LevelOf<kind::Plain>, session: &Option<crate::tls::SessionZone>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), p.resolver.as_ref().and_then(|(id, _)| resolvers.get(id).cloned()), [zone(&p.proxy_cache, "proxy_cache"), zone(&p.fastcgi_cache, "fastcgi_cache"), zone(&p.scgi_cache, "scgi_cache"), zone(&p.uwsgi_cache, "uwsgi_cache")], p.ssl_certificate_cache.as_ref().and_then(|(id, _)| cert_caches.get(id).cloned().flatten()), session.clone());
+impl Shared<'_> {
+    fn zone(&mut self, name: &Option<(usize, String)>, directive: &str) -> Option<CacheZone> {
+        let (id, name) = name.as_ref()?;
+        let (names, zones) = (self.names, self.zones);
+        self.caches.entry(*id).or_insert_with(|| cache::cache_zone(names, zones, directive, name).ok().flatten()).clone()
+    }
+
+    fn set(&mut self, level: &mut Level) {
+        level.open_file_cache = level.open_file_cache_params.map(|(id, params)| Arc::clone(self.files.entry(id).or_insert_with(|| cache::file_cache_of(params))));
+        level.log_cache = level.open_log_file_cache.map(|(id, params)| Arc::clone(self.logs.entry(id).or_insert_with(|| log::log_cache_of(params))));
+        level.quic_host_key = level.quic_host_key_id.and_then(|id| self.quic_keys.get(&id).cloned());
+        level.resolver = level.resolver_id.and_then(|id| self.resolvers.get(&id).cloned());
+        level.proxy_cache = self.zone(&level.proxy_cache_name, "proxy_cache");
+        level.fastcgi_cache = self.zone(&level.fastcgi_cache_name, "fastcgi_cache");
+        level.scgi_cache = self.zone(&level.scgi_cache_name, "scgi_cache");
+        level.uwsgi_cache = self.zone(&level.uwsgi_cache_name, "uwsgi_cache");
+        level.ssl_certificate_cache = level.ssl_certificate_cache_id.and_then(|id| self.cert_caches.get(&id).cloned().flatten());
+        level.ssl_sessions.zone = level.ssl_session_zone.as_ref().and_then(|name| self.session_zones.get(name).cloned());
+        for op in &mut level.script {
+            if let Op::If(_, _, inner, _) = op { self.set(Arc::make_mut(inner)) }
+        }
+        if let Some((_, inner, _)) = &mut level.limit_except { self.set(Arc::make_mut(inner)) }
+    }
+}
+
+pub(super) fn install_shared(servers: &mut [Server], mut shared: Shared<'_>) {
+    for s in servers {
+        for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) { shared.set(level) }
+    }
+}
+
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &BuiltAccessLogs, &BuiltErrorLogs)) {
     for (s, p) in servers.iter_mut().zip(plain) {
-        let session = s.level.ssl_session_zone.as_ref().and_then(|name| session_zones.get(name).cloned());
-        set_shared(&mut s.level, &shared(&p.level, &session));
         set_nearest(&mut s.level, p.nearest, (limits, access_logs, error_logs));
-        for (((l, p), i), ids) in s.locations.iter_mut().zip(&p.locations).zip(&p.inner).zip(&p.location_nearest) {
-            let value = shared(p, &session);
-            set_shared(&mut l.level, &value);
+        for ((l, i), ids) in s.locations.iter_mut().zip(&p.inner).zip(&p.location_nearest) {
             set_passes(&mut l.level, i.own, passes);
             set_nearest(&mut l.level, *ids, (limits, access_logs, error_logs));
             for ((pass, level), access) in inner_levels(&mut l.level, i).into_iter().zip(&i.access_logs) {
-                set_shared(level, &value);
                 set_passes(level, std::array::from_fn(|k| pass[k].or(i.own[k])), passes);
                 set_nearest(level, [ids[0], ids[1], access.or(ids[2]), ids[3]], (limits, access_logs, error_logs));
             }
         }
     }
-}
-
-fn built<T: Clone>(values: &mut HashMap<usize, Option<T>>, plain: &Option<(usize, Vec<String>)>, make: fn(&[String]) -> Result<Option<T>, String>) -> Option<T> {
-    plain.as_ref().and_then(|(id, args)| values.entry(*id).or_insert_with(|| make(args).ok().flatten()).clone())
-}
-
-fn set_shared(level: &mut Level, value: &Shared) {
-    for op in &mut level.script {
-        if let Op::If(_, _, inner, _) = op { set_shared(Arc::make_mut(inner), value) }
-    }
-    if let Some((_, inner, _)) = &mut level.limit_except { set_shared(Arc::make_mut(inner), value) }
-    (level.open_file_cache, level.log_cache, level.quic_host_key, level.resolver, [level.proxy_cache, level.fastcgi_cache, level.scgi_cache, level.uwsgi_cache], level.ssl_certificate_cache, level.ssl_sessions.zone) = value.clone();
 }
 
 pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl::ClientSlot], cert_caches: &BuiltCertCaches) {
@@ -206,15 +227,6 @@ fn plain_level(block: &[Directive], level: &mut LevelOf<kind::Plain>) {
             "scgi_pass" => level.proxy = pass(PassModule::Scgi, d),
             "fastcgi_pass" => level.fastcgi = pass(PassModule::Fastcgi, d),
             "memcached_pass" => level.memcached = pass(PassModule::Memcached, d),
-            "open_log_file_cache" => level.log_cache = Some((std::ptr::from_ref(d) as usize, d.args.clone())),
-            "open_file_cache" => level.open_file_cache = Some((std::ptr::from_ref(d) as usize, d.args.clone())),
-            "proxy_cache" => level.proxy_cache = Some((std::ptr::from_ref(d) as usize, d.args[0].clone())),
-            "fastcgi_cache" => level.fastcgi_cache = Some((std::ptr::from_ref(d) as usize, d.args[0].clone())),
-            "scgi_cache" => level.scgi_cache = Some((std::ptr::from_ref(d) as usize, d.args[0].clone())),
-            "uwsgi_cache" => level.uwsgi_cache = Some((std::ptr::from_ref(d) as usize, d.args[0].clone())),
-            "resolver" => level.resolver = Some((std::ptr::from_ref(d) as usize, d.args.clone())),
-            "quic_host_key" => level.quic_host_key = Some((std::ptr::from_ref(d) as usize, std::path::PathBuf::from(&d.args[0]))),
-            "ssl_certificate_cache" => level.ssl_certificate_cache = Some((std::ptr::from_ref(d) as usize, d.args.clone())),
             _ => {}
         }
     }

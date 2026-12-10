@@ -249,7 +249,7 @@ fn resolvers_are_read_as_parameters_and_built_once_per_directive() {
     let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(read.error, Ok(()));
     let params = |args: &[&str]| crate::resolver::Params::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), "", &mut crate::config::Notes::default()).unwrap();
-    let level = read.plain[0].level.resolver.as_ref().unwrap().0;
+    let level = read.config.servers[0].level.resolver_id.unwrap();
     let group = |name: &str| read.upstreams[name].resolver.unwrap().0;
     assert_eq!(group("u"), level);
     assert_ne!(group("own"), level);

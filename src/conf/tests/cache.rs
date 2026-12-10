@@ -238,7 +238,7 @@ fn runtime_cache_fields_keep_their_types() {
 fn open_log_file_cache_is_built_from_its_plain_value() {
     let args = ["max=3", "inactive=20s", "min_uses=2", "valid=1m"].map(String::from);
     let c = build_text("http { open_log_file_cache max=3 inactive=20s min_uses=2 valid=1m; server { listen 127.0.0.1:8080; } }").unwrap();
-    assert_eq!(format!("{:?}", c.servers[0].level.log_cache), format!("{:?}", log_cache(&args).unwrap()));
+    assert_eq!(format!("{:?}", c.servers[0].level.log_cache), format!("{:?}", log_cache_params(&args).unwrap().map(crate::conf::log::log_cache_of)));
     assert!(build_text("http { open_log_file_cache max=0; }").unwrap_err().contains("\"open_log_file_cache\" must have \"max\" parameter in t.conf:1"));
 }
 
@@ -246,7 +246,7 @@ fn open_log_file_cache_is_built_from_its_plain_value() {
 fn open_file_cache_is_built_from_its_plain_value() {
     let args = ["max=10", "inactive=30s"].map(String::from);
     let c = build_text("http { open_file_cache max=10 inactive=30s; server { listen 127.0.0.1:8080; } }").unwrap();
-    assert_eq!(format!("{:?}", c.servers[0].level.open_file_cache), format!("{:?}", crate::conf::cache::file_cache(&args).unwrap()));
+    assert_eq!(format!("{:?}", c.servers[0].level.open_file_cache), format!("{:?}", crate::conf::cache::file_cache_params(&args).unwrap().map(crate::conf::cache::file_cache_of)));
     assert!(build_text("http { open_file_cache inactive=10s; }").unwrap_err().contains("\"open_file_cache\" must have the \"max\" parameter in t.conf:1"));
 }
 
@@ -324,52 +324,80 @@ fn inheriting_levels_share_one_open_log_file_cache() {
     assert!(Arc::ptr_eq(&log_cache(&t.level), &log_cache(&t.locations[0].level)));
 }
 
-#[test]
-fn plain_levels_convert_to_the_runtime_levels() {
-    let text = "events { } http { open_log_file_cache max=3 inactive=20s; server { listen 127.0.0.1:8080; open_file_cache max=10; location /a { open_log_file_cache off; location /a/b { open_file_cache max=5 inactive=30s; } } location /c { } } server { listen 127.0.0.1:8081; location /d { open_log_file_cache max=7; } } }";
-    let main = parse(text, Path::new("t.conf")).unwrap();
-    let c = build_text(text).unwrap();
-    let plain = plain::plain_servers(&main);
-    let logs = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| log_cache(&p.1)).transpose().map(Option::flatten).unwrap());
-    let files = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| crate::conf::cache::file_cache(&p.1)).transpose().map(Option::flatten).unwrap());
-    assert_eq!(plain.len(), c.servers.len());
-    for (p, s) in plain.iter().zip(&c.servers) {
-        assert_eq!(p.locations.len(), s.locations.len());
-        for (p, r) in std::iter::once(&p.level).chain(&p.locations).zip(std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))) {
-            assert_eq!(logs(&p.log_cache), format!("{:?}", r.log_cache));
-            assert_eq!(files(&p.open_file_cache), format!("{:?}", r.open_file_cache));
+type Id = fn(&Level) -> Option<usize>;
+
+fn with_inner_levels(servers: &[Server]) -> Vec<&Level> {
+    fn add<'a>(level: &'a Level, out: &mut Vec<&'a Level>) {
+        out.push(level);
+        for op in &level.script {
+            if let Op::If(_, _, inner, _) = op { add(inner, out) }
         }
+        if let Some((_, inner, _)) = &level.limit_except { add(inner, out) }
     }
-    assert_eq!(plain[0].locations[1].open_file_cache.as_ref().map(|p| &p.1), Some(&vec!["max=5".to_string(), "inactive=30s".to_string()]));
-    assert_eq!(plain[1].locations[0].log_cache.as_ref().map(|p| &p.1), Some(&vec!["max=7".to_string()]));
+    let mut out = Vec::new();
+    for s in servers {
+        add(&s.level, &mut out);
+        for l in &s.locations { add(&l.level, &mut out) }
+    }
+    out
+}
+
+fn numbered(servers: &[Server], id: Id) -> Vec<Option<usize>> {
+    let mut seen = Vec::new();
+    with_inner_levels(servers).into_iter().map(|l| id(l).map(|id| seen.iter().position(|s| *s == id).unwrap_or_else(|| { seen.push(id); seen.len() - 1 }))).collect()
+}
+
+fn zone_address(zone: &Option<CacheZone>) -> Option<usize> {
+    zone.as_ref().map(|z| match z { CacheZone::Fixed(z) => Arc::as_ptr(z) as usize, z => panic!("{z:?}") })
+}
+
+fn zone_id(name: &Option<(usize, String)>) -> Option<usize> {
+    name.as_ref().filter(|n| n.1 != "off").map(|n| n.0)
+}
+
+#[test]
+fn shared_values_are_read_into_every_level_and_built_from_there() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("plain-host.key"), "k".repeat(32)).unwrap();
-    let text = "events { } http { proxy_cache_path c keys_zone=Z:1m; fastcgi_cache_path f keys_zone=F:1m; scgi_cache_path s keys_zone=S:1m; uwsgi_cache_path u keys_zone=U:1m; resolver 127.0.0.1 valid=5s; quic_host_key plain-host.key; ssl_certificate_cache max=4; fastcgi_cache F; server { listen 127.0.0.1:8080; proxy_cache Z; resolver 127.0.0.2; ssl_certificate_cache off; location /a { proxy_cache off; scgi_cache S; location /a/b { uwsgi_cache U; resolver 127.0.0.3 ipv6=off; } } location /c { } } server { listen 127.0.0.1:8081; quic_host_key plain-host.key; ssl_certificate_cache max=9 valid=1m; location /d { fastcgi_cache off; } } }";
-    let main = parse(text, Path::new("t.conf")).unwrap();
-    let c = build_text(text).unwrap();
-    let plain = plain::plain_servers(&main);
-    assert_eq!(c.caches.len(), 4);
-    let zone = |p: &Option<(usize, String)>| format!("{:?}", p.as_ref().map(|p| p.1.as_str()).filter(|a| *a != "off").map(|a| { let tag = match a { "Z" => "proxy", "F" => "fastcgi", "S" => "scgi", _ => "uwsgi" }; CacheZone::Fixed(c.caches.iter().find(|z| z.tag == tag).unwrap().clone()) }));
-    let resolver = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().map(|p| crate::resolver::Params::parse(&p.1, "", &mut crate::config::Notes::default()).map(|p| Arc::new(crate::resolver::Resolver::new(p)))).transpose().unwrap());
-    let key = |p: &Option<(usize, std::path::PathBuf)>| format!("{:?}", p.as_ref().map(|(_, path)| crate::conf::quic::host_key(Some(crate::conf::quic::Load { path: dir.join(path), at: String::new(), id: 0 }.read().unwrap()))));
-    let certs = |p: &Option<(usize, Vec<String>)>| format!("{:?}", p.as_ref().and_then(|p| crate::conf::ssl::cert_cache_params("ssl_certificate_cache", &p.1).unwrap()).map(crate::conf::ssl::cert_cache_of));
-    assert_eq!(plain.len(), c.servers.len());
-    for (p, s) in plain.iter().zip(&c.servers) {
-        assert_eq!(p.locations.len(), s.locations.len());
-        for (p, r) in std::iter::once(&p.level).chain(&p.locations).zip(std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))) {
-            for (p, r) in [(&p.proxy_cache, &r.proxy_cache), (&p.fastcgi_cache, &r.fastcgi_cache), (&p.scgi_cache, &r.scgi_cache), (&p.uwsgi_cache, &r.uwsgi_cache)] {
-                assert_eq!(zone(p), format!("{r:?}"));
-            }
-            assert_eq!(resolver(&p.resolver), format!("{:?}", r.resolver));
-            assert_eq!(key(&p.quic_host_key), format!("{:?}", r.quic_host_key));
-            assert_eq!(certs(&p.ssl_certificate_cache), format!("{:?}", r.ssl_certificate_cache));
+    std::fs::write(dir.join("level-host.key"), "k".repeat(32)).unwrap();
+    let paths = |m: &str| ["a", "b", "c"].map(|z| format!("{m}_cache_path level_{m}_{z} keys_zone=level_{m}_{z}:1m;")).concat();
+    let zones = |m: &str| [format!("{m}_cache level_{m}_a;"), format!("{m}_cache level_{m}_b;"), format!("{m}_cache off;"), format!("{m}_cache level_{m}_c;")];
+    let same = |d: &str, off: &str| [d, d, off, d].map(String::from);
+    let server_only = |d: &str| [d, "", "", d].map(String::from);
+    let fields: [(String, [String; 4], Id, Id); 9] = [
+        (paths("proxy"), zones("proxy"), |l| zone_id(&l.proxy_cache_name), |l| zone_address(&l.proxy_cache)),
+        (paths("fastcgi"), zones("fastcgi"), |l| zone_id(&l.fastcgi_cache_name), |l| zone_address(&l.fastcgi_cache)),
+        (paths("scgi"), zones("scgi"), |l| zone_id(&l.scgi_cache_name), |l| zone_address(&l.scgi_cache)),
+        (paths("uwsgi"), zones("uwsgi"), |l| zone_id(&l.uwsgi_cache_name), |l| zone_address(&l.uwsgi_cache)),
+        (String::new(), same("open_file_cache max=4;", "open_file_cache off;"), |l| l.open_file_cache_params.map(|p| p.0), |l| l.open_file_cache.as_ref().map(|c| Arc::as_ptr(c) as usize)),
+        (String::new(), same("open_log_file_cache max=4;", "open_log_file_cache off;"), |l| l.open_log_file_cache.map(|p| p.0), |l| l.log_cache.as_ref().map(|c| Arc::as_ptr(c) as usize)),
+        (String::new(), same("resolver 127.0.0.1;", ""), |l| l.resolver_id, |l| l.resolver.as_ref().map(|r| Arc::as_ptr(r) as usize)),
+        (String::new(), server_only("quic_host_key level-host.key;"), |l| l.quic_host_key_id, |l| l.quic_host_key.as_ref().map(|k| Arc::as_ptr(k) as usize)),
+        (String::new(), server_only("ssl_certificate_cache max=4;"), |l| l.ssl_certificate_cache_id, |l| l.ssl_certificate_cache.as_ref().map(|c| Arc::as_ptr(c) as usize)),
+    ];
+    for (before, [http, location, off, server], id, address) in fields {
+        let inner = "if ($arg_x) { return 204; } limit_except GET { deny all; }";
+        let text = format!("events {{ }} http {{ {before} server {{ listen 127.0.0.1:8080; if ($arg_s) {{ return 204; }} location /a {{ {inner} location /a/b {{ }} }} \
+            location /c {{ location /c/d {{ {inner} }} {location} }} location /e {{ {inner} {off} location /e/f {{ }} }} location = /g {{ }} location ~ ^/h {{ }} location @i {{ }} }} \
+            server {{ listen 127.0.0.1:8081; location /j {{ }} {server} }} server {{ listen 127.0.0.1:8082; }} {http} }}");
+        let main = parse(&text, Path::new("t.conf")).unwrap();
+        let own = usize::from(!location.is_empty());
+        let off = if off.is_empty() { Some(0) } else { None };
+        let want = [vec![Some(0); 6], vec![Some(own); 4], vec![off; 4], vec![Some(0); 3], vec![Some(own + 1); 2], vec![Some(0)]].concat();
+        for analysis in [false, true] {
+            let mut notes = Vec::new();
+            let read = super::super::read(&main, &dir, &crate::host::Os, analysis.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+            assert_eq!(read.error, Ok(()), "{http}");
+            assert_eq!(numbered(&read.config.servers, id), want, "{http} analysis {analysis}");
+            assert!(with_inner_levels(&read.config.servers).into_iter().all(|l| address(l).is_none()));
+            let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+            assert_eq!(numbered(&c.servers, address), want, "{http} analysis {analysis}");
         }
     }
-    assert_eq!(plain[0].locations[1].resolver.as_ref().map(|p| &p.1), Some(&vec!["127.0.0.3".to_string(), "ipv6=off".to_string()]));
-    assert_eq!(plain[0].locations[0].proxy_cache.as_ref().map(|p| p.1.as_str()), Some("off"));
-    assert_eq!(plain[1].locations[0].fastcgi_cache.as_ref().map(|p| p.1.as_str()), Some("off"));
-    assert!(c.servers[0].locations[1].level.uwsgi_cache.is_some() && c.servers[1].level.quic_host_key.is_some());
+}
+
+#[test]
+fn plain_levels_convert_to_the_runtime_levels() {
     let text = "events { } error_log stderr warn; http { limit_req_zone $uri zone=r:1m rate=1r/s; limit_conn_zone $uri zone=k:1m; limit_conn_zone $uri zone=n:1m; limit_req zone=r; access_log off; server { listen 127.0.0.1:8080; limit_conn k 2; limit_conn n 3; access_log a.log; access_log b.log combined; error_log stderr error; location /a { limit_req zone=r burst=4; proxy_pass http://127.0.0.1:9000; location /a/b { fastcgi_pass 127.0.0.1:9001; access_log off; } location /a/g { grpc_pass 127.0.0.1:9002; } } location /c { memcached_pass 127.0.0.1:11211; error_log stderr info; error_log stderr crit; } } server { listen 127.0.0.1:8081; location /d { uwsgi_pass 127.0.0.1:9003; } location /e { scgi_pass 127.0.0.1:9004; } } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let c = build_text(text).unwrap();

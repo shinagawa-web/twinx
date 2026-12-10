@@ -182,10 +182,6 @@ pub(super) fn log_escape(e: &str) -> Result<Escape, String> {
     modes.into_iter().find(|m| m.0 == e).map(|m| m.1).ok_or_else(|| format!("unknown log format escaping \"{e}\""))
 }
 
-pub(super) fn log_cache(args: &[String]) -> Result<Option<Arc<Cache>>, String> {
-    Ok(log_cache_params(args)?.map(log_cache_of))
-}
-
 pub(super) type LogCachePlain = (usize, Duration, u32, Duration);
 
 pub(super) fn log_cache_of((max, inactive, min_uses, valid): LogCachePlain) -> Arc<Cache> {
