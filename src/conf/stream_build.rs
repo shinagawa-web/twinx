@@ -75,7 +75,7 @@ impl StreamServer {
 impl StreamUpstream {
     pub(super) fn build(self, resolvers: &super::plain_build::BuiltResolvers) -> crate::stream_proxy::Group {
         let mut balance = self.balance;
-        if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&self.peers) }
+        if let (Some(_), crate::stream_proxy::Balance::Consistent(_, points)) = (&self.zone, &mut balance) { *points = crate::stream_proxy::points(&self.peers).unwrap_or_default() }
         let mut group = crate::stream_proxy::Group::new(self.name, self.peers.into_iter().map(crate::stream_proxy::built).collect());
         group.balance = balance;
         group.resolving = self.resolving.into_iter().map(|(r, _)| crate::stream_proxy::built_resolving(r)).collect();
