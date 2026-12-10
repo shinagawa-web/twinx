@@ -101,6 +101,7 @@ mod journal;
 mod zone;
 mod plain;
 mod build;
+mod zone_build;
 mod cache_build;
 mod upstream_build;
 use upstream_build::build_upstreams;
