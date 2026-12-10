@@ -29,6 +29,7 @@ impl Builder<'_> {
             }
             if block.iter().any(|z| z.name == "zone") { self.record_upstream(super::upstream::Load::Zone { group: d.args[0].clone(), at: d.at.clone() }) }
             if let Some(at) = resolving_at {
+                http.iter().filter(|r| ["resolver", "resolver_timeout"].contains(&r.name.as_str())).try_for_each(|r| self.check(r, HTTP))?;
                 let Some(zone) = block.iter().rfind(|z| z.name == "zone") else { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) };
                 let resolver = block.iter().rfind(|r| r.name == "resolver").or_else(|| http.iter().rfind(|r| r.name == "resolver")).filter(|r| r.args != ["off"]);
                 let timeout = block.iter().rfind(|r| r.name == "resolver_timeout").or_else(|| http.iter().rfind(|r| r.name == "resolver_timeout"));
@@ -121,6 +122,7 @@ impl Builder<'_> {
             let Some(up) = self.upstreams.get_mut(&name) else { continue };
             super::upstream::apply_hash(up, &self.names, &args, &at, used)?;
         }
+        block.iter().filter(|d| ["limit_req_zone", "limit_conn_zone"].contains(&d.name.as_str())).try_for_each(|d| self.check(d, HTTP))?;
         let min = 8 * self.host.page_size();
         let names = std::mem::take(&mut self.names);
         let req = crate::limit::declare_plain(block, &names, min, &mut self.record_limit_zone());

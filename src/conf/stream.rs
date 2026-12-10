@@ -716,6 +716,7 @@ impl Builder<'_> {
             self.keep(notes);
             let mut plain = plain?;
             if let Some((_, at)) = plain.resolving.first() {
+                block.iter().filter(|r| ["resolver", "resolver_timeout"].contains(&r.name.as_str())).try_for_each(|r| self.check(r, STREAM))?;
                 if plain.zone.is_none() { return Err(format!("resolving names at run time requires upstream \"{}\" in {at} to be in shared memory", d.args[0])) }
                 let resolver = match resolver {
                     Some(r) => Some(r),
