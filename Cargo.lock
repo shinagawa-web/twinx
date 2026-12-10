@@ -1418,6 +1418,9 @@ dependencies = [
 [[package]]
 name = "twinx-engine"
 version = "0.1.0"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "twinx-engine-wasm"

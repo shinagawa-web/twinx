@@ -44,7 +44,7 @@ pub fn temp_number(add: u64) -> u64 {
     counters().temp_numbers.fetch_add(add, Ordering::Relaxed) + add
 }
 
-pub use crate::plain::vars::Stat;
+pub use twinx_engine::vars::Stat;
 
 pub fn stat(s: Stat) -> u64 {
     counters().stats[s as usize].load(Ordering::Relaxed)
