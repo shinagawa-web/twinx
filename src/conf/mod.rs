@@ -111,7 +111,11 @@ pub use building::{CacheZone, Config, Implicit, Level, Location, Op, Proxy, Serv
 pub(crate) use building::page_size;
 pub use methods::{ConfigMethods, LevelMethods, SslToMethods};
 #[cfg(test)]
+use building::{Target, Upstream, build_implicit, build_passes, build_read};
+#[cfg(test)]
 use ssl_build::server_conf_commands;
+#[cfg(test)]
+use upstream_build::build_upstreams;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;

@@ -20,7 +20,7 @@ pub struct Proxy {
 
 pub type Implicit = Arc<Mutex<HashMap<String, Arc<Upstream>>>>;
 
-fn build_implicit(resolved: Resolved) -> Implicit {
+pub(super) fn build_implicit(resolved: Resolved) -> Implicit {
     let groups = resolved.into_iter().map(|(key, (name, addrs))| {
         let mut up = Upstream::new(addrs.into_iter().map(Peer::new).collect());
         up.name = name;
@@ -29,7 +29,7 @@ fn build_implicit(resolved: Resolved) -> Implicit {
     Arc::new(Mutex::new(groups))
 }
 
-fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<String, Arc<Upstream>>, implicit: &Implicit) -> HashMap<usize, Arc<Proxy>> {
+pub(super) fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<String, Arc<Upstream>>, implicit: &Implicit) -> HashMap<usize, Arc<Proxy>> {
     let implicit_groups = implicit.lock().unwrap().clone();
     passes.into_iter().map(|(id, p)| {
         let upstream = match &p.group {
