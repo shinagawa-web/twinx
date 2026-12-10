@@ -112,6 +112,7 @@ http {
 
 EOC
 
+unlink "$d/nginx.pid";
 $t->run();
 
 (my $hash = md5_base64('/a')) =~ tr{+/}{-_};
