@@ -6,7 +6,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 TABLE = REPO / "crates" / "engine" / "src" / "nginx_directives.rs"
-CONF = REPO / "src" / "conf" / "mod.rs"
+NOTES = REPO / "crates" / "engine" / "src" / "directive_notes.rs"
 OUT = REPO / "harness" / "nginx-tests" / "extra" / "twinx_directives.t"
 
 SAMPLES = {
@@ -446,7 +446,7 @@ def geoip_files():
 
 
 def lacks():
-    text = re.search(r"^const LACKS: [^=]+= &\[\n(.*?)^\];", CONF.read_text(), re.M | re.S).group(1)
+    text = re.search(r"^const LACKS: [^=]+= &\[\n(.*?)^\];", NOTES.read_text(), re.M | re.S).group(1)
     return [(n, needs) for names, needs in re.findall(r'\(&\[([^\]]*)\], "([^"]+)"\)', text)
             for n in re.findall(r'"([^"]+)"', names)]
 
