@@ -48,7 +48,7 @@ macro_rules! gzip_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
 } } }
 
 impl Builder<'_> {
-    pub(super) fn gzip_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn gzip_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { disables, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));

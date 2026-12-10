@@ -92,7 +92,7 @@ impl Builder<'_> {
         })
     }
 
-    pub(super) fn access_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut Level, p: &mut Pending<'d>) -> Result<bool, String> {
+    pub(super) fn access_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending<'d>) -> Result<bool, String> {
         let Pending { auth_sets, limit_args, conn_args, real_from, access, secure_link, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

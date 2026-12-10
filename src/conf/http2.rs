@@ -50,7 +50,7 @@ macro_rules! http2_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
 } } }
 
 impl Builder<'_> {
-    pub(super) fn http2_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut Level, _p: &mut Pending) -> Result<bool, String> {
+    pub(super) fn http2_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
