@@ -649,7 +649,7 @@ fn stream_log_formats_and_access_logs_are_read_plain_and_built_once() {
     assert!(Arc::ptr_eq(&file(&a[0]), &file(&own[0])) && Arc::ptr_eq(&file(&a[0]), http));
     assert!(!Arc::ptr_eq(&file(&own[2]), &file(&own[3])) && target(&own[1]).is_none());
     assert!([&a[0], &own[0], &own[2], &own[3]].iter().all(|l| file(l).file.get().is_some()));
-    assert!(Arc::ptr_eq(a[0].buffer.as_ref().unwrap(), own[0].buffer.as_ref().unwrap()) && a[0].buffer.as_ref().unwrap().get().is_some());
+    assert!(Arc::ptr_eq(a[0].buffer.as_ref().unwrap(), own[0].buffer.as_ref().unwrap()));
     let _ = std::fs::remove_dir_all(&dir);
     let clash = "http { access_log all.log combined buffer=4k; server { listen 127.0.0.1:8080; } } stream { log_format a $remote_addr; access_log all.log a buffer=8k; }";
     assert!(build_text(clash).unwrap_err().contains("access_log \"all.log\" already defined with conflicting parameters in t.conf:1"));

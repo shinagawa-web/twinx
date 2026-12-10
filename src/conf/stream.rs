@@ -414,7 +414,7 @@ impl StreamLogs {
         use crate::stream_proxy::Target;
         let formats: HashMap<String, Arc<crate::stream_proxy::Format>> = self.formats.into_iter().map(|(name, format)| (name, Arc::new(format))).collect();
         self.access.into_iter().map(|AccessPlain { target, format, condition, gzip }| {
-            let buffer = logs.slot(&target);
+            let buffer = logs.buffer(&target);
             let target = match target { TargetPlain::Log(i) => Target::File(Arc::clone(&logs.files[i])), TargetPlain::Path(path) => Target::Path(path) };
             Arc::new(crate::stream_proxy::AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer })
         }).collect()

@@ -70,10 +70,8 @@ pub struct AccessLog {
     pub format: Arc<Format>,
     pub condition: Option<Template>,
     pub gzip: Option<u32>,
-    pub buffer: Option<Slot>,
+    pub buffer: Option<Arc<Buffer>>,
 }
-
-pub type Slot = Arc<std::sync::OnceLock<Arc<Buffer>>>;
 
 #[derive(Debug)]
 pub struct Buffer {
@@ -155,7 +153,7 @@ impl AccessLog {
         if skip { return; }
         let mut line = self.format.line.log_line(r, s, self.format.escape);
         line.push(b'\n');
-        let buffer = self.buffer.as_ref().and_then(|b| b.get());
+        let buffer = self.buffer.as_ref();
         if let (None, Some(level)) = (buffer, self.gzip) { line = gzip(&line, level) }
         match (&self.target, buffer) {
             (Target::File(_), Some(buffer)) => buffer.write(&line),

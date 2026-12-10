@@ -94,9 +94,9 @@ fn access_log_parameters_and_cache() {
 fn access_logs_to_one_file_share_one_buffer() {
     let c = build_text("http { server { access_log a.log; access_log a.log combined buffer=4k; access_log a.log combined buffer=4k; access_log b.log; } }").unwrap();
     let logs = &c.servers[0].level.access_log;
-    let buffer = |i: usize| logs[i].buffer.as_ref().and_then(|b| b.get()).cloned();
-    assert!(buffer(0).is_some_and(|b| Arc::ptr_eq(&b, &buffer(1).unwrap()) && Arc::ptr_eq(&b, &buffer(2).unwrap())));
-    assert!(buffer(3).is_none());
+    let buffer = |i: usize| logs[i].buffer.as_ref().unwrap();
+    assert!(Arc::ptr_eq(buffer(0), buffer(1)) && Arc::ptr_eq(buffer(0), buffer(2)));
+    assert!(logs[3].buffer.is_none());
 }
 
 #[test]
@@ -265,8 +265,7 @@ server { listen 127.0.0.1:8026; protocol smtp; } }";
         for log in [&c.emerg_logs[0], access, stream, &http.error_log[0].0, &location.error_log[1].0, &c.stream[0].error_log[0].0, &c.stream[1].error_log[0].0, &c.mail[0].error_log[0].0, &c.mail[1].error_log[0].0] { assert!(Arc::ptr_eq(log, all)) }
         for log in [&http.error_log[1].0, &c.stream[0].error_log[1].0, &c.mail[1].error_log[1].0] { assert!(Arc::ptr_eq(log, stderr)) }
         assert!([all, stderr, &location.error_log[0].0].iter().all(|l| l.file.get().is_some()));
-        let buffer = |slot: &Option<crate::log::Slot>| slot.as_ref().and_then(|s| s.get()).cloned().unwrap();
-        assert!(Arc::ptr_eq(&buffer(&http.access_log[0].buffer), &buffer(&c.stream[0].logs[0].buffer)));
+        assert!(Arc::ptr_eq(http.access_log[0].buffer.as_ref().unwrap(), c.stream[0].logs[0].buffer.as_ref().unwrap()));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
