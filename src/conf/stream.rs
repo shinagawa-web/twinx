@@ -102,10 +102,6 @@ fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a
     }
 }
 
-pub(super) fn target_file(target: &crate::stream_proxy::Target) -> Option<Arc<crate::log::Log>> {
-    match target { crate::stream_proxy::Target::File(f) => Some(f.clone()), crate::stream_proxy::Target::Path(_) => None }
-}
-
 pub(super) fn stream_unimplemented(notes: &mut crate::config::Notes, at: &str, what: String) -> Result<(), String> {
     if notes.analyzing() { notes.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
 }
@@ -219,8 +215,7 @@ pub(super) struct StreamLevel {
     pub real_ip_from: Vec<crate::geo::Net>,
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
     pub conn_limits: Vec<crate::limit::ConnPlain>,
-    #[allow(dead_code)]
-    pub error_log: Vec<Vec<String>>,
+    pub error_log: Vec<super::log::ErrorPlain>,
     pub access_log: Vec<usize>,
     #[allow(dead_code)]
     pub open_log_file_cache: Option<Vec<String>>,
@@ -413,25 +408,22 @@ pub(super) struct StreamRuntime {
     pub tls: Option<Arc<crate::tls::ServerTls>>,
 }
 
-#[derive(Debug)]
-pub(super) struct StreamAccessLog {
-    pub target: crate::stream_proxy::Target,
-    pub format: String,
-    pub condition: Option<Vec<crate::stream_proxy::Piece>>,
-    pub gzip: Option<u32>,
-    pub buffer: Option<crate::log::Slot>,
-}
-
 #[derive(Debug, Default)]
 pub(super) struct StreamLogs {
     pub formats: HashMap<String, crate::stream_proxy::Format>,
-    pub access: Vec<StreamAccessLog>,
+    pub access: Vec<super::log::AccessPlain<Vec<crate::stream_proxy::Piece>>>,
 }
 
 impl StreamLogs {
-    fn build(self) -> Vec<Arc<crate::stream_proxy::AccessLog>> {
+    fn build(self, logs: &super::log::BuiltLogs) -> Vec<Arc<crate::stream_proxy::AccessLog>> {
+        use super::log::{AccessPlain, TargetPlain};
+        use crate::stream_proxy::Target;
         let formats: HashMap<String, Arc<crate::stream_proxy::Format>> = self.formats.into_iter().map(|(name, format)| (name, Arc::new(format))).collect();
-        self.access.into_iter().map(|StreamAccessLog { target, format, condition, gzip, buffer }| Arc::new(crate::stream_proxy::AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer })).collect()
+        self.access.into_iter().map(|AccessPlain { target, format, condition, gzip }| {
+            let buffer = logs.slot(&target);
+            let target = match target { TargetPlain::Log(i) => Target::File(Arc::clone(&logs.files[i])), TargetPlain::Path(path) => Target::Path(path) };
+            Arc::new(crate::stream_proxy::AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer })
+        }).collect()
     }
 }
 
@@ -441,13 +433,14 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], logs: StreamLogs, maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, session_zones): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones)) -> Vec<Arc<crate::stream_proxy::Server>> {
-    let logs = logs.build();
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log::BuiltLogs), maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, session_zones): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones)) -> Vec<Arc<crate::stream_proxy::Server>> {
+    let logs = logs.build(files);
     let maps = Arc::new(maps);
     let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
     let proxied: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
     read.into_iter().map(|StreamRead { mut server, level, mut runtime }| {
         runtime.level.logs = level.access_log.iter().map(|&i| Arc::clone(&logs[i])).collect();
+        runtime.level.error_log = files.errors(&level.error_log);
         runtime.level.maps = Arc::clone(&maps);
         runtime.level.group = level.pass_group.as_deref().and_then(|name| named_group(groups, name)).cloned();
         if level.pass_var.is_some() { runtime.level.groups = Arc::clone(groups) }
@@ -721,8 +714,8 @@ impl Builder<'_> {
         let remembering: Vec<_> = self.stream_groups.iter().filter(|g| !g.resolving.is_empty()).filter_map(|g| g.zone.as_ref().map(|(zone, _)| GroupLoad::Resolve { group: g.name.clone(), zone: zone.clone(), size: zones[zone] })).collect();
         for load in remembering { self.record_stream_group(load) }
         let geoip = crate::geoip::parse(&block.iter().filter(|d| d.name.starts_with("geoip_") && stream_reads(d, STREAM)).cloned().collect::<Vec<_>>());
-        let top = crate::stream_proxy::Server { error_log: self.errors.clone(), ..crate::stream_proxy::Server::default() };
-        let (top, top_plain) = self.stream_level(block, STREAM, Context::Stream, top, StreamLevel::default())?;
+        let plain = StreamLevel { error_log: self.errors.clone(), ..StreamLevel::default() };
+        let (top, top_plain) = self.stream_level(block, STREAM, Context::Stream, crate::stream_proxy::Server::default(), plain)?;
         parsed.3 = Some(geoip?);
         self.stream_tables = parsed;
         let mut servers: Vec<StreamRead> = Vec::new();
@@ -786,7 +779,7 @@ impl Builder<'_> {
     pub(super) fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut s: crate::stream_proxy::Server, mut p: StreamLevel) -> Result<(crate::stream_proxy::Server, StreamLevel), String> {
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
         let mut logs: Option<Vec<usize>> = None;
-        let mut errors: Option<(Vec<(Arc<crate::log::Log>, usize)>, Vec<Vec<String>>)> = None;
+        let mut errors: Option<Vec<super::log::ErrorPlain>> = None;
         let mut conns: Option<(Vec<Vec<String>>, Vec<crate::limit::ConnPlain>)> = None;
         let (mut certificates, mut keys): (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>) = (None, None);
         let mut proxy_ssl = None;
@@ -828,11 +821,7 @@ impl Builder<'_> {
                         },
                     }
                 }
-                "error_log" => {
-                    let e = errors.get_or_insert_default();
-                    e.0.extend(self.runtime_error_log(&vec![d.args.clone()], &d.at)?);
-                    e.1.push(d.args.clone());
-                }
+                "error_log" => errors.get_or_insert_default().push(self.error_log(&d.args, &d.at)?),
                 "upstream" => {}
                 "ssl_reject_handshake" => p.tls.reject_handshake = flag(d).map_err(at)?,
                 "ssl_stapling" => p.tls.stapling.0 = flag(d).map_err(at)?,
@@ -963,7 +952,7 @@ impl Builder<'_> {
         if let Some(access) = access { p.access = access }
         if let Some((_, conns)) = conns { p.conn_limits = conns }
         if let Some(logs) = logs { p.access_log = logs }
-        if let Some(errors) = errors { (s.error_log, p.error_log) = errors }
+        if let Some(errors) = errors { p.error_log = errors }
         if let Some(certificates) = certificates { p.tls.certificates = certificates }
         if let Some(keys) = keys { p.tls.keys = keys }
         if let Some(commands) = commands { p.proxy_tls.commands = commands }

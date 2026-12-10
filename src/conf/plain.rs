@@ -23,9 +23,13 @@ const NEAREST: [&str; 4] = ["limit_req", "limit_conn", "access_log", "error_log"
 
 pub(super) type NearestIds = [Option<usize>; 4];
 
-pub(super) type AccessLogs = HashMap<usize, Vec<Arc<AccessLog>>>;
+pub(super) type AccessLogs = HashMap<usize, Vec<usize>>;
 
-pub(super) type ErrorLogs = HashMap<usize, Vec<(Arc<crate::log::Log>, usize)>>;
+pub(super) type BuiltAccessLogs = HashMap<usize, Vec<Arc<AccessLog>>>;
+
+pub(super) type ErrorLogs = HashMap<usize, Vec<log::ErrorPlain>>;
+
+pub(super) type BuiltErrorLogs = HashMap<usize, Vec<(Arc<crate::log::Log>, usize)>>;
 
 pub(super) type CertCaches = HashMap<usize, Option<[u64; 3]>>;
 
@@ -65,7 +69,7 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
 
 type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4], <kind::Runtime as kind::Kind>::CertCache, Option<crate::tls::SessionZone>);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches, session_zones): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches, &BuiltSessionZones), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches, session_zones): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches, &BuiltSessionZones), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &BuiltAccessLogs, &BuiltErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
     let (mut files, mut logs, mut resolvers, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let resolver = resolver_for(names.analyzing);
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
@@ -116,7 +120,7 @@ fn set_passes(level: &mut Level, ids: Ids, passes: &HashMap<usize, Arc<Proxy>>) 
     [level.proxy, level.fastcgi, level.memcached] = ids.map(|id| id.and_then(|id| passes.get(&id).cloned()));
 }
 
-fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&BuiltLimits, &AccessLogs, &ErrorLogs)) {
+fn set_nearest(level: &mut Level, ids: NearestIds, lists: (&BuiltLimits, &BuiltAccessLogs, &BuiltErrorLogs)) {
     for op in &mut level.script {
         if let Op::If(_, _, inner, _) = op { set_nearest(Arc::make_mut(inner), ids, lists) }
     }
