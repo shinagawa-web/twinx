@@ -97,7 +97,7 @@ impl Builder<'_> {
         let client_ca = l.ssl_client_certificate.as_ref().filter(|_| l.ssl_verify_client > 0);
         let trust: Vec<&Path> = [l.ssl_trusted_certificate.as_ref(), client_ca].into_iter().flatten().map(PathBuf::as_path).collect();
         if let Some((list, at)) = l.ssl_ciphers.as_ref().filter(|_| !l.ssl_certificate.is_empty() || l.ssl_reject_handshake) {
-            match self.analysis.then(|| crate::tls::unimplemented_ciphers(list, l.ssl_protocols)).flatten() {
+            match self.analysis.then(|| crate::tls_names::unimplemented_ciphers(list, l.ssl_protocols)).flatten() {
                 Some(e) => self.note(at, e),
                 None => self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(ssl::Load::Ciphers { list: list.clone(), protocols: l.ssl_protocols, at: at.clone() }))),
             }

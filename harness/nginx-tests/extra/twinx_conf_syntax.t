@@ -25,6 +25,7 @@ $t->write_file('error.log', '');
 
 foreach my $row (@rows) {
 	my ($name, $line, $message, $input) = split /\t/, $row;
+	$input =~ s/<([^*]+)\*(\d+)>/$1 x $2/ge;
 	$input =~ s/\\n/\n/g;
 	$input =~ s/\\r/\r/g;
 

@@ -1,0 +1,14 @@
+use core::net::{IpAddr, SocketAddr};
+
+pub trait Host {
+    fn root(&self) -> bool;
+    fn cpus(&self) -> usize;
+    fn page_size(&self) -> u64;
+    fn cacheline(&self) -> u64;
+    fn hostname(&self) -> Option<String>;
+    fn user(&self, name: &str) -> std::io::Result<u32>;
+    fn group(&self, name: &str) -> std::io::Result<u32>;
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>>;
+    fn addrinfo(&self, name: &str) -> Vec<IpAddr>;
+    fn files(&self) -> &dyn crate::config::Files;
+}

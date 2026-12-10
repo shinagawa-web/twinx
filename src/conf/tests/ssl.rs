@@ -322,8 +322,8 @@ fn ssl_conf_commands() {
     let mut o = fresh();
     run(&[("CipherString", "ECDHE-RSA-AES128-GCM-SHA256"), ("Groups", "X25519:P-256"), ("Ciphersuites", "TLS_CHACHA20_POLY1305_SHA256:TLS_NOTHING:TLS_AES_256_GCM_SHA384")], &mut o).unwrap();
     assert_eq!((o.ciphers.as_deref(), o.curves.as_deref()), (Some("ECDHE-RSA-AES128-GCM-SHA256"), Some("X25519:P-256")));
-    let names: Vec<_> = o.tls13.unwrap().iter().map(|s| format!("{:?}", s.suite())).collect();
-    assert_eq!(names, ["TLS13_CHACHA20_POLY1305_SHA256", "TLS13_AES_256_GCM_SHA384"]);
+    let names: Vec<_> = o.tls13.unwrap().iter().map(|&id| crate::tls_names::cipher(id)).collect();
+    assert_eq!(names, ["TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_256_GCM_SHA384"]);
     let text = "http { server { listen 127.0.0.1:8443 ssl; ssl_reject_handshake on; ssl_conf_command RecordPadding 16; } }";
     assert_eq!(build_text(text).unwrap_err(), refused("\"RecordPadding\""));
     let c = build_text("http { ssl_conf_command Options SessionTicket; server { listen 127.0.0.1:8080; ssl_conf_command Certificate c.crt; } }").unwrap();

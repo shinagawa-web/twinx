@@ -46,7 +46,7 @@ impl Builder<'_> {
         let id = std::ptr::from_ref(d) as usize;
         let path = self.path(&d.args[0]);
         let load = Load { path: path.clone(), at: d.at.clone(), id };
-        let key = if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))); None } else { Some(load.read()?) };
+        let key = if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))); None } else { Some(load.read(self.host.files())?) };
         self.quic_keys.insert(id, (path, key));
         Ok(id)
     }
@@ -71,14 +71,17 @@ pub(super) struct Load {
 }
 
 impl Load {
-    pub(super) fn read(&self) -> Result<Box<[u8]>, String> {
-        let key = std::fs::read(&self.path).map_err(|e| format!("{} in {}", crate::spool::failed("open()", &self.path, &e), self.at))?;
+    pub(super) fn read(&self, files: &dyn crate::config::Files) -> Result<Box<[u8]>, String> {
+        let key = files.bytes(&self.path, None).map_err(|e| {
+            let (crate::config::Unread::Open(code, text) | crate::config::Unread::Read(code, text)) = e;
+            format!("open() \"{}\" failed ({code}: {text}) in {}", self.path.display(), self.at)
+        })?;
         if key.is_empty() { return Err(format!("\"{}\" zero key size in {}", self.path.display(), self.at)) }
         Ok(key.into())
     }
 
-    pub(super) fn run_into(self, keys: &BuiltKeys) -> Result<(), String> {
-        let key = self.read()?;
+    pub(super) fn run_into(self, files: &dyn crate::config::Files, keys: &BuiltKeys) -> Result<(), String> {
+        let key = self.read(files)?;
         if let Some(built) = keys.get(&self.id) { let _ = built.set(key); }
         Ok(())
     }

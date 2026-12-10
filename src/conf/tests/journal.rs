@@ -203,10 +203,11 @@ impl Host for Unasked {
     fn page_size(&self) -> u64 { panic!("page_size") }
     fn cacheline(&self) -> u64 { panic!("cacheline") }
     fn hostname(&self) -> Option<String> { panic!("hostname") }
-    fn user(&self, _: &str) -> std::io::Result<libc::uid_t> { panic!("user") }
-    fn group(&self, _: &str) -> std::io::Result<libc::gid_t> { panic!("group") }
+    fn user(&self, _: &str) -> std::io::Result<u32> { panic!("user") }
+    fn group(&self, _: &str) -> std::io::Result<u32> { panic!("group") }
     fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { panic!("resolve") }
     fn addrinfo(&self, _: &str) -> Vec<std::net::IpAddr> { panic!("addrinfo") }
+    fn files(&self) -> &dyn crate::config::Files { panic!("files") }
 }
 
 #[test]
@@ -517,16 +518,17 @@ fn client_tls_loads_name_the_slot_they_fill_and_the_one_they_follow() {
 
 #[test]
 fn levels_share_the_client_tls_they_inherit() {
-    for config in [build_text(CLIENTS).unwrap(), analyzed(CLIENTS).0.unwrap()] {
-        let (server, locations) = (&config.servers[0].level, &config.servers[0].locations);
-        let shared = server.proxy_ssl.client().unwrap();
-        for to in [&server.grpc_ssl, &server.uwsgi_ssl, &locations[0].level.proxy_ssl, &locations[1].level.grpc_ssl, &locations[2].level.grpc_ssl, &locations[3].level.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), shared)) }
-        let level = &locations[1].level;
-        let own = level.proxy_ssl.client().unwrap();
-        assert!(!Arc::ptr_eq(own, shared) && own.enable_sni && !shared.enable_sni);
-        let inner = level.script.iter().find_map(|op| if let Op::If(_, _, inner, _) = op { Some(inner) } else { None }).unwrap();
-        for to in [&inner.proxy_ssl, &level.limit_except.as_ref().unwrap().1.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), own)) }
-    }
+    let config = build_text(CLIENTS).unwrap();
+    let (server, locations) = (&config.servers[0].level, &config.servers[0].locations);
+    let shared = server.proxy_ssl.client().unwrap();
+    for to in [&server.grpc_ssl, &server.uwsgi_ssl, &locations[0].level.proxy_ssl, &locations[1].level.grpc_ssl, &locations[2].level.grpc_ssl, &locations[3].level.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), shared)) }
+    let level = &locations[1].level;
+    let own = level.proxy_ssl.client().unwrap();
+    assert!(!Arc::ptr_eq(own, shared) && own.enable_sni && !shared.enable_sni);
+    let inner = level.script.iter().find_map(|op| if let Op::If(_, _, inner, _) = op { Some(inner) } else { None }).unwrap();
+    for to in [&inner.proxy_ssl, &level.limit_except.as_ref().unwrap().1.proxy_ssl] { assert!(Arc::ptr_eq(to.client().unwrap(), own)) }
+    let config = analyzed(CLIENTS).0.unwrap();
+    assert!(config.servers[0].level.proxy_ssl.client().is_none() && config.servers[0].locations.iter().all(|l| l.level.proxy_ssl.client().is_none()));
 }
 
 #[test]
@@ -570,11 +572,12 @@ fn stream_client_tls_loads_name_the_slot_they_fill() {
 
 #[test]
 fn stream_servers_share_the_client_tls_they_inherit() {
-    for config in [build_text(STREAM_CLIENTS).unwrap(), analyzed(STREAM_CLIENTS).0.unwrap()] {
-        let client = |i: usize| config.stream[i].proxy_ssl.as_ref().map(|s| s.get().unwrap());
-        assert!(Arc::ptr_eq(client(0).unwrap(), client(1).unwrap()) && !Arc::ptr_eq(client(0).unwrap(), client(2).unwrap()));
-        assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
-    }
+    let config = build_text(STREAM_CLIENTS).unwrap();
+    let client = |i: usize| config.stream[i].proxy_ssl.as_ref().map(|s| s.get().unwrap());
+    assert!(Arc::ptr_eq(client(0).unwrap(), client(1).unwrap()) && !Arc::ptr_eq(client(0).unwrap(), client(2).unwrap()));
+    assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
+    let config = analyzed(STREAM_CLIENTS).0.unwrap();
+    assert!(config.stream.iter().all(|s| s.proxy_ssl.as_ref().is_none_or(|s| s.get().is_none())));
 }
 
 const SERVER_TLS: &str = "ssl_certificate c.crt; ssl_certificate_key c.key; ssl_password_file p; ssl_protocols TLSv1.2; ssl_ciphers HIGH; ssl_prefer_server_ciphers on; ssl_ecdh_curve X25519; ssl_session_cache shared:d10d:1m; ssl_session_timeout 7s; ssl_session_tickets off; ssl_session_ticket_key t.key; ssl_verify_client on; ssl_verify_depth 3; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256; ssl_conf_command Options KTLS; ssl_conf_command Certificate d.crt; ssl_conf_command PrivateKey d.key;";
@@ -741,6 +744,27 @@ fn client_tls_settings_are_checked_in_the_order_of_nginx_in_both_modes() {
                 assert_eq!((&build_text(&text).unwrap_err(), &analyzed(&text).0.unwrap_err()), (error, error), "{text}");
             }
             let off = proxied(text, place, &settings, module).replace(on, off);
+            assert!(build_text(&off).is_ok() && analyzed(&off).0.is_ok(), "{off}");
+        }
+    }
+}
+
+#[test]
+fn client_tls_names_are_checked_alike_in_both_modes() {
+    for (module, text, [on, off]) in PROXIED {
+        let refused = |what: &str| format!("\"{what}\" in \"{module}_ssl_conf_command\" is not implemented by twinx");
+        for (setting, error) in [
+            ("protocols TLSv1", "unexpected error: no usable cipher suites configured".to_string()),
+            ("conf_command MaxProtocol TLSv1.1", "unexpected error: no usable cipher suites configured".to_string()),
+            ("ciphers AES128-SHA", format!("\"{module}_ssl_ciphers\" value \"AES128-SHA\" is not implemented by twinx")),
+            ("conf_command Groups X448", "SSL_CONF_cmd(\"Groups\", \"X448\") failed".to_string()),
+            ("conf_command Ciphersuites TLS_NOTHING", "SSL_CONF_cmd(\"Ciphersuites\", \"TLS_NOTHING\") failed".to_string()),
+            ("conf_command Ciphersuites TLS_AES_128_CCM_SHA256", refused("Ciphersuites TLS_AES_128_CCM_SHA256")),
+            ("conf_command CipherString AES128-SHA", refused("CipherString AES128-SHA")),
+        ] {
+            let text = proxied(text, "@inner", &[setting], module);
+            assert_eq!((&build_text(&text).unwrap_err(), &analyzed(&text).0.unwrap_err()), (&error, &error), "{text}");
+            let off = text.replace(on, off);
             assert!(build_text(&off).is_ok() && analyzed(&off).0.is_ok(), "{off}");
         }
     }

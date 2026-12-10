@@ -2,9 +2,23 @@ use std::path::{Path, PathBuf};
 
 pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
 
+const FILE_BUFFER: usize = 4096;
+
 pub trait Files {
-    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String>;
+    fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> where Self: Sized;
+    fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread>;
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unread {
+    Open(i32, String),
+    Read(i32, String),
+}
+
+pub fn first(mut bytes: Vec<u8>, limit: Option<u64>) -> Vec<u8> {
+    if let Some(limit) = limit.and_then(|n| usize::try_from(n).ok()) { bytes.truncate(limit) }
+    bytes
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,7 +37,7 @@ pub struct Directive {
     pub at: String,
 }
 
-fn tokenize(b: &[u8], out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)> {
+fn tokenize(b: &[u8], limit: usize, out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)> {
     let (mut i, mut line, mut stmt) = (0, 1, 0);
     while i < b.len() {
         let c = b[i];
@@ -40,17 +54,24 @@ fn tokenize(b: &[u8], out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)
             }
             b'{' => out.push((Tok::Open, line)),
             b'}' => out.push((Tok::Close, line)),
-            b'#' => i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n) - 1,
+            b'#' => {
+                let end = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n);
+                too_long(b, i, end, limit, None).map_err(|e| (e, line))?;
+                i = end - 1;
+            }
             b'"' | b'\'' => {
                 let (start, mut raw) = (line, Vec::new());
                 i += 1;
+                let from = i;
                 while i < b.len() && b[i] != c {
                     if b[i] == b'\\' && i + 1 < b.len() { raw.push(b[i]); i += 1; }
                     line += (b[i] == b'\n') as usize;
                     raw.push(b[i]);
                     i += 1;
                 }
+                too_long(b, from, i, limit, Some(c)).map_err(|e| (e, start))?;
                 if i >= b.len() { return Err(("unexpected end of file, expecting \";\" or \"}\"".into(), line)); }
+                too_long(b, from, i + 1 + blank(b, i + 1), limit, None).map_err(|e| (e, start))?;
                 let next = b.get(i + 1).copied().unwrap_or(b' ');
                 if !b" \t\r\n;{})".contains(&next) { return Err((format!("unexpected \"{}\"", next as char), line)); }
                 out.push((Tok::Word(unescape(utf8(&raw, start)?)), start));
@@ -58,14 +79,14 @@ fn tokenize(b: &[u8], out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)
             _ => {
                 let (start, first, mut raw, mut var) = (i, line, Vec::new(), false);
                 while i < b.len() && !b" \t\r\n;".contains(&b[i]) {
-                    let opens = b[i] == b'{' && i > start && b[i - 1] == b'$';
-                    if !var && !opens && b[i] == b'{' { break; }
+                    if b[i] == b'{' && !var { break; }
+                    var = matches!(b[i], b'$' | b'{');
                     if b[i] == b'\\' && i + 1 < b.len() { raw.push(b[i]); i += 1; }
                     line += (b[i] == b'\n') as usize;
-                    var = (var && b[i] != b'}') || opens;
                     raw.push(b[i]);
                     i += 1;
                 }
+                too_long(b, start, i + blank(b, i), limit, None).map_err(|e| (e, first))?;
                 out.push((Tok::Word(unescape(utf8(&raw, first)?)), first));
                 continue;
             }
@@ -74,6 +95,18 @@ fn tokenize(b: &[u8], out: &mut Vec<(Tok, usize)>) -> Result<(), (String, usize)
         i += 1;
     }
     Ok(())
+}
+
+fn blank(b: &[u8], i: usize) -> usize {
+    matches!(b.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) as usize
+}
+
+fn too_long(b: &[u8], start: usize, end: usize, limit: usize, quote: Option<u8>) -> Result<(), String> {
+    if end - start < limit || b.len() - start <= limit { return Ok(()); }
+    Err(match quote {
+        Some(q) => format!("too long parameter, probably missing terminating \"{}\" character", q as char),
+        None => format!("too long parameter \"{}...\" started", String::from_utf8_lossy(&b[start..start + 10])),
+    })
 }
 
 fn lua_block(b: &[u8], mut i: usize, line: &mut usize) -> Result<usize, (String, usize)> {
@@ -183,14 +216,20 @@ enum LineOf {
 
 fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> (Parsed, Option<String>) {
     let mut parsed = Parsed::default();
-    let error = walk(text, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
+    let error = walk(text, FILE_BUFFER, file, dir, files, line_of, &mut parsed.directives, &mut parsed.read, notes).err();
+    (parsed, error)
+}
+
+pub fn read_parameter(text: &str, dir: &Path, files: &impl Files) -> (Parsed, Option<String>) {
+    let mut parsed = Parsed::default();
+    let error = walk(text.as_bytes(), usize::MAX, Path::new("command line"), dir, files, LineOf::LastToken, &mut parsed.directives, &mut parsed.read, &mut Notes::default()).err();
     (parsed, error)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn walk(text: &[u8], limit: usize, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, out: &mut Vec<Directive>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
-    let result = fill(text, file, dir, files, line_of, &mut stack, read, notes);
+    let result = fill(text, limit, file, dir, files, line_of, &mut stack, read, notes);
     while let Some(inner) = stack.pop() {
         match stack.last_mut() {
             Some(outer) => outer.last_mut().unwrap().block = Some(inner),
@@ -201,10 +240,10 @@ fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineO
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
+fn fill(text: &[u8], limit: usize, file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, stack: &mut Vec<Vec<Directive>>, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<(), String> {
     let at = |line: usize| format!("{}:{}", file.display(), line);
     let mut toks = Vec::new();
-    let split = tokenize(text, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
+    let split = tokenize(text, limit, &mut toks).map_err(|(msg, line)| format!("{msg} in {}", at(line)));
     if line_of == LineOf::FirstWord { split.clone()?; }
     let mut words: Vec<(String, usize)> = Vec::new();
     for (tok, line) in toks {
@@ -294,7 +333,7 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineO
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));
-        walk(&text, &file, dir, source, line_of, out, read, notes)?;
+        walk(&text, FILE_BUFFER, &file, dir, source, line_of, out, read, notes)?;
     }
     Ok(())
 }
@@ -309,6 +348,10 @@ mod tests {
         fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {
             let text = self.0.iter().find(|(p, _)| Path::new(p) == path).map(|(_, t)| t.as_bytes().to_vec());
             text.map(|t| (t, ())).ok_or_else(|| format!("open() \"{}\" failed (2: No such file or directory)", path.display()))
+        }
+
+        fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread> {
+            self.read(path).map(|(text, _)| first(text, limit)).map_err(|_| Unread::Open(2, "No such file or directory".into()))
         }
 
         fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
@@ -362,6 +405,10 @@ mod tests {
             if std::rc::Rc::strong_count(&self.open) > self.limit { return Err(format!("open() \"{}\" failed (24: Too many open files)", path.display())) }
             let (text, _) = self.files.read(path)?;
             Ok((text, self.open.clone()))
+        }
+
+        fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, Unread> {
+            self.files.bytes(path, limit)
         }
 
         fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
@@ -460,9 +507,36 @@ mod tests {
         assert!(!table.is_empty());
         for row in table.lines() {
             let [name, line, message, input] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("not four columns: {row}") };
-            let input = input.replace("\\n", "\n").replace("\\r", "\r");
+            let input = repeats(input).replace("\\n", "\n").replace("\\r", "\r");
             assert_eq!(p(&input), Err(format!("{message} in t.conf:{line}")), "{name}");
         }
+    }
+
+    fn repeats(input: &str) -> String {
+        let mut parts = input.split('<');
+        let mut out = parts.next().unwrap().to_string();
+        for part in parts {
+            let (repeat, rest) = part.split_once('>').unwrap();
+            let (text, times) = repeat.split_once('*').unwrap();
+            out += &text.repeat(times.parse().unwrap());
+            out += rest;
+        }
+        out
+    }
+
+    #[test]
+    fn long_words_are_refused_in_files_and_not_on_the_command_line() {
+        let (fits, long) = ("x".repeat(4095), "x".repeat(4096));
+        for text in [format!("a {fits};"), format!("a {fits}{{ }}"), format!("a \"{}\";", &fits[1..])] {
+            assert_eq!(args(&text).len(), 1);
+        }
+        let refused = "too long parameter \"xxxxxxxxxx...\" started in /c/long.conf:2";
+        let text: &'static str = format!("\na {long};").leak();
+        let files = Mem(vec![("/c/long.conf", text)]);
+        assert_eq!(parse("include long.conf;", Path::new("/c/main.conf"), &files).unwrap_err(), refused);
+        let (parsed, error) = read_parameter(&format!("a {long} '{long}'; #{long}"), Path::new("/c"), &files);
+        assert_eq!((parsed.directives[0].args.clone(), error), (vec![long.clone(), long.clone()], None));
+        assert_eq!(read_parameter("include long.conf;", Path::new("/c"), &files).1.as_deref(), Some(refused));
     }
 
     fn args(text: &str) -> Vec<String> {
@@ -537,6 +611,21 @@ mod tests {
         let d = p("a {b c};}\nd;").unwrap();
         assert_eq!(d[0].block.as_ref().unwrap()[0].args, ["c}"]);
         assert_eq!((d[1].name.as_str(), d[1].at.as_str()), ("d", "t.conf:2"));
+    }
+
+    #[test]
+    fn an_opening_brace_stays_in_an_unquoted_word_only_right_after_a_dollar() {
+        for word in ["${v}", "x${v}y", "${v}${w}", "$${v}", "${", "x${", "${{", "x${{v}", r"$\{", r"${v\{w}", r"x\{2}"] {
+            assert_eq!(args(&format!("a {word};")), [word]);
+            assert_eq!(args(&format!("a {word} {{ }}")), [word]);
+        }
+        assert_eq!(args(r"a x\\${v};"), [r"x\${v}"]);
+        for word in ["$v", "${v}", "${v", "x${v", "${{v", r"\$", r"x\$", r"$\{", r"^/\d"] {
+            assert_eq!(args(&format!("a {word}{{ }}")), [word]);
+        }
+        for word in ["${v{w}", r"\${v}", r"^/\d{2}$", "$", "${{"] {
+            assert_eq!(args(&format!("a \"{word}\" '{word}'{{ }}")), [word, word]);
+        }
     }
 
     #[test]
