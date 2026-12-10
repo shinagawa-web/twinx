@@ -503,6 +503,7 @@ const SENDING_PASSWORD: &str = "sending password to upstream";
 const HTTP_AUTH: &str = "in http auth state";
 const SENDING_AUTH: &str = "sending AUTH to upstream";
 const LOG_LINE: usize = 2048;
+const AUTH_ANSWER: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Context<'a> {
@@ -727,11 +728,17 @@ async fn auth_ask(server: &Server, c: &Credentials, (salt, attempt, client): (&s
         let mut tcp = TcpStream::connect(a.addr).await.map_err(|e| of.unconnected(a.addr, &e, HTTP_AUTH, ("recv()", HTTP_AUTH))).ok()?;
         tcp.write_all(&auth_request(server, a, c, (salt, attempt, client), ssl, smtp)).await.map_err(lost).ok()?;
         let mut head = Vec::new();
-        let mut chunk = [0u8; BUFFER];
+        let mut chunk = [0u8; AUTH_ANSWER];
         loop {
-            let n = tcp.read(&mut chunk).await.map_err(lost).ok()?;
-            head.extend_from_slice(&chunk[..n]);
-            if n == 0 || head.len() > 4 * BUFFER { return None }
+            if head.len() == AUTH_ANSWER {
+                while matches!(tcp.try_read(&mut chunk), Ok(1..)) {}
+                let _ = tcp.read(&mut chunk).await;
+                return None
+            }
+            let n = tcp.read(&mut chunk[head.len()..]).await.map_err(lost).ok()?;
+            if n == 0 { return None }
+            let start = head.len();
+            head.extend_from_slice(&chunk[start..start + n]);
             if let Some(answered) = auth_answer(&head, c, server.protocol == Protocol::Smtp, waiting) { return Some(answered) }
         }
     };
