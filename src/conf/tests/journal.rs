@@ -277,7 +277,7 @@ fn an_http_upstream_load_fills_only_the_group_it_names() {
 
 #[test]
 fn the_config_passes_and_loads_share_one_http_upstream() {
-    let config = super::super::build_read(read_group(None), &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    let Ok(config) = super::super::build_read(read_group(None), &Default::default()) else { panic!("the group is refused") };
     assert_eq!(config.upstreams.len(), 1);
     let up = &config.upstreams[0];
     let passes: Vec<_> = config.servers[0].locations.iter().map(|l| l.level.proxy.clone().unwrap()).collect();
@@ -293,4 +293,20 @@ fn failing_http_upstream_zones_keep_their_errors_and_order() {
     assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" for zone \"huge\""), "{e}");
     let e = build_text("http {\nupstream u {\nserver 127.0.0.1:1;\nsticky learn create=$cookie_a lookup=$cookie_b zone=big:1000000000m;\n}\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}").unwrap_err();
     assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:4"), "{e}");
+}
+
+#[test]
+fn an_http_upstream_defined_after_its_use_is_shared_and_keeps_its_zones_on_a_reload() {
+    let text = "http { resolver 127.0.0.1:5353; server { listen 127.0.0.1:8080; location /a { proxy_pass http://late; } location /v { proxy_pass http://$host; } } upstream Late { zone d7a_late 1m; hash $uri consistent; server 127.0.0.1:8081; server example.net:80 resolve; sticky learn create=$cookie_a lookup=$cookie_b zone=d7a_late_s:1m; } }";
+    let (first, second) = (build_text(text).unwrap(), build_text(text).unwrap());
+    for config in [&first, &second] {
+        let (up, locations) = (&config.upstreams[0], &config.servers[0].locations);
+        assert!(Arc::ptr_eq(&locations[0].level.proxy.as_ref().unwrap().upstream, up));
+        assert!(Arc::ptr_eq(&locations[1].level.proxy.as_ref().unwrap().groups["Late"], up));
+        assert!(matches!(up.balance, crate::upstream::Balance::Consistent(..)));
+    }
+    let (a, b) = (&first.upstreams[0], &second.upstreams[0]);
+    assert!(!Arc::ptr_eq(a, b));
+    assert!(std::ptr::eq(*a.memory.get().unwrap(), *b.memory.get().unwrap()));
+    assert!(std::ptr::eq(*a.sticky_learn.as_ref().unwrap().memory.get().unwrap(), *b.sticky_learn.as_ref().unwrap().memory.get().unwrap()));
 }
