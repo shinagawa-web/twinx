@@ -712,6 +712,7 @@ level! {
 pub struct SslTo {
     pub session_reuse: bool,
     pub certificate: Option<Template>,
+    pub certificate_text: String,
     pub certificate_key: Option<Template>,
     pub password_file: Option<PathBuf>,
     pub certificate_vars: Option<(Template, Template, PathBuf)>,
@@ -1384,12 +1385,12 @@ impl Builder<'_> {
         let a = &d.args[0];
         match rest {
             "session_reuse" => s.session_reuse = flag(d)?,
-            "certificate" => s.certificate = Some(self.template(a)?),
+            "certificate" => (s.certificate, s.certificate_text) = (Some(self.template(a)?), a.clone()),
             "certificate_key" => s.certificate_key = Some(self.template(a)?),
             "password_file" => s.password_file = Some(self.path(a)),
             "verify" => s.verify = flag(d)?,
-            "trusted_certificate" => s.trusted_certificate = Some(self.path(a)),
-            "crl" => s.crl = Some(self.path(a)),
+            "trusted_certificate" => s.trusted_certificate = (!a.is_empty()).then(|| self.path(a)),
+            "crl" => s.crl = (!a.is_empty()).then(|| self.path(a)),
             "verify_depth" => s.verify_depth = a.parse().map_err(|_| format!("invalid value \"{a}\" in \"{}\" directive", d.name))?,
             "server_name" => s.server_name = flag(d)?,
             "protocols" => s.protocols = protocols(&d.args)?,
@@ -1424,19 +1425,20 @@ impl Builder<'_> {
         if self.analysis { self.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
     }
 
-    fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) -> Result<(), String> {
+    fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) {
         let after = s.tls_id.filter(|_| !own);
-        if after.is_some_and(|id| self.clients[id]) { return Ok(()) }
+        if after.is_some_and(|id| self.clients[id]) { return }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
         let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-        let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis };
+        let keyless = s.certificate.as_ref().filter(|c| !c.0.is_empty() && s.certificate_key.is_none()).map(|_| s.certificate_text.clone());
+        let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, keyless, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis };
         let id = self.clients.len();
-        self.clients.push(self.analysis && ssl::client(&load)?.is_some());
+        let checked = self.analysis.then(|| ssl::client(&load));
+        self.clients.push(matches!(checked, Some(Ok(Some(_)))));
         s.tls_id = Some(id);
-        let phase = if self.analysis { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
+        let phase = if matches!(checked, Some(Ok(_))) { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
         self.journal.push(journal::Event::Load(phase, journal::Load::Tls(ssl::Load::Client { load: Box::new(load), id, after })));
-        Ok(())
     }
 
     fn template(&self, s: &str) -> Result<Template, String> {
