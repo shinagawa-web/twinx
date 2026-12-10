@@ -87,8 +87,6 @@ impl Drop for Held {
     }
 }
 
-pub type Load = Box<dyn FnOnce() -> Result<(), String>>;
-
 type Shm = OnceLock<&'static crate::shm::Zone>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

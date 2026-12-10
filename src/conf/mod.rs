@@ -88,7 +88,6 @@ mod mail;
 mod http_block;
 mod server;
 mod journal;
-mod shm;
 mod zone;
 mod plain;
 

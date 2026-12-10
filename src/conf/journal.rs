@@ -20,7 +20,6 @@ pub(super) enum Phase {
 pub(super) enum Load {
     Log(log::Load),
     Tls(ssl::Load),
-    Shm(shm::Load),
     Cache(zone::CacheLoad),
     Limit(crate::limit::ZoneLoad),
     Session(zone::SessionLoad),
@@ -44,7 +43,6 @@ impl Load {
         match self {
             Load::Log(l) => l.run(),
             Load::Tls(l) => l.run_into(names, built),
-            Load::Shm(l) => l.run(),
             Load::Cache(l) => l.run(zones),
             Load::Limit(l) => l.run(built.limit_zones()),
             Load::Session(l) => l.run(built.session_zones()),

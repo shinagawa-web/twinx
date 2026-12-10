@@ -1,6 +1,6 @@
 use super::*;
 use super::super::journal::{replay, Block, Event, Load, Phase};
-use super::super::{log, main, quic, shm, ssl, stream, upstream, zone};
+use super::super::{log, main, quic, ssl, stream, upstream, zone};
 
 #[test]
 fn replay_stops_at_the_first_failing_load() {
@@ -22,8 +22,8 @@ fn replay_runs_every_load_and_returns_a_refusal_at_its_place() {
     let module = std::env::temp_dir().join(format!("twinx-journal-{}.so", std::process::id()));
     std::fs::write(&module, [b"\x7fELF".as_slice(), &[0; 60]].concat()).unwrap();
     let journal = vec![
-        Event::Load(Phase::Directive, Load::Shm(shm::Load(Box::new(|| Ok(()))))),
-        Event::Load(Phase::BlockEnd(Block::Stream), Load::Shm(shm::Load(Box::new(|| Ok(()))))),
+        Event::Load(Phase::Directive, Load::Session(zone::SessionLoad { name: "d7b_replay".to_string(), size: 1 << 16, at: "a.conf:2".to_string() })),
+        Event::Load(Phase::BlockEnd(Block::Stream), Load::Session(zone::SessionLoad { name: "d7b_replay".to_string(), size: 1 << 16, at: "a.conf:2".to_string() })),
         Event::Load(Phase::BlockEnd(Block::Mail), Load::Module(main::Load { path: module.clone(), at: "a.conf:4".to_string() })),
         Event::Refused { at: "a.conf:5".to_string(), message: "refused".to_string() },
         Event::Load(Phase::Directive, Load::File(quic::Load { path: PathBuf::from("/nonexistent/twinx-journal/x"), at: "a.conf:6".to_string(), id: 0 })),
