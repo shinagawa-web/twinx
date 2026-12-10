@@ -16,9 +16,47 @@ select STDOUT; $| = 1;
 eval { require IO::Socket::UNIX; };
 plan(skip_all => 'IO::Socket::UNIX not installed') if $@;
 
-my $t = Test::Nginx->new()->has(qw/http proxy rewrite unix/)->plan(25);
+my $t = Test::Nginx->new()->has(qw/http http_ssl http_v2 proxy fastcgi scgi/)
+	->has(qw/uwsgi grpc memcached rewrite unix/);
 
 my $sock = $t->testdir() . '/unix.sock';
+my $none = 'unix:' . $t->testdir() . '/none.sock';
+my $mute = 'unix:' . $t->testdir() . '/mute.sock';
+my $closed = '127.0.0.1:' . port(8083);
+
+my @logged = (
+	[ '/proxy?a=b', "proxy_pass http://$none;", "http://$none:/proxy?a=b" ],
+	[ '/proxy_uri/a?b=c', "proxy_pass http://$none:/new/;", "http://$none:/new/a?b=c" ],
+	[ '/proxy_group', 'proxy_pass http://none;', "http://$none:/proxy_group" ],
+	[ '/proxy_group_uri/a', 'proxy_pass http://none/new/;', "http://$none:/new/a" ],
+	[ '/proxy_var', 'proxy_pass http://$none;', "http://$none:/proxy_var" ],
+	[ '/proxy_var_uri', 'proxy_pass http://$none:/new;', "http://$none:/new" ],
+	[ '/proxy_var_group', 'proxy_pass http://$group;', "http://$none:/proxy_var_group" ],
+	[ '/proxy_https', "proxy_pass https://$none;", "https://$none:/proxy_https" ],
+	[ '/proxy_2', "proxy_pass http://$none; proxy_http_version 2;", "http://$none:" ],
+	[ '/proxy_tcp', "proxy_pass http://$closed;", "http://$closed/proxy_tcp" ],
+	[ '/proxy_cut', "proxy_pass http://unix:$sock:/cut;", "http://unix:$sock:/cut" ],
+	[ '/proxy_mute', "proxy_pass http://$mute;", "http://$mute/proxy_mute" ],
+
+	[ '/memcached', "memcached_pass $none;", "memcached://$none:" ],
+	[ '/memcached_group', 'memcached_pass none;', "memcached://$none:" ],
+	[ '/memcached_tcp', "memcached_pass $closed;", "memcached://$closed" ],
+	[ '/memcached_mute', "memcached_pass $mute;", "memcached://$mute" ],
+
+	[ '/uwsgi_ssl', "uwsgi_pass suwsgi://$none;", "suwsgi://$none:" ],
+	[ '/grpc_ssl', "grpc_pass grpcs://$none;", "grpcs://$none:" ],
+	[ '/grpc_scheme', "grpc_pass grpc://$none;", "grpc://$none:" ],
+	map {
+		[ "/$_", "${_}_pass $none;", "$_://$none:" ],
+		[ "/${_}_group", "${_}_pass none;", "$_://$none:" ],
+		[ "/${_}_var", "${_}_pass \$none;", "$_://$none:" ],
+		[ "/${_}_var_group", "${_}_pass \$group;", "$_://$none:" ],
+		[ "/${_}_tcp", "${_}_pass $closed;", "$_://$closed" ],
+		[ "/${_}_mute", "${_}_pass $mute;", "$_://$mute" ],
+	} qw/fastcgi scgi uwsgi grpc/
+);
+
+$t->plan(27 + @logged);
 
 $t->run_daemon(\&http_daemon, $t, 'unix', IO::Socket::UNIX->new(
 	Local => $sock, Listen => 5) || die "Can't create listening socket: $!\n");
@@ -173,6 +211,66 @@ release($t, $s);
 is(join(' ', sort map { http_get('/two/') =~ /(808\d) \// } 1 .. 2), '8081 8082',
 	'max_conns, both servers again');
 
+my $listening = IO::Socket::UNIX->new(Local => $t->testdir() . '/mute.sock', Listen => 32)
+	|| die "Can't create listening socket: $!\n";
+
+start($t, <<'END' . join('', map { location(@$_) } @logged) . "    }\n");
+
+    proxy_read_timeout      1s;
+    fastcgi_read_timeout    1s;
+    scgi_read_timeout       1s;
+    uwsgi_read_timeout      1s;
+    grpc_read_timeout       1s;
+    grpc_send_timeout       1s;
+    memcached_read_timeout  1s;
+
+    upstream none {
+        server unix:%%TESTDIR%%/none.sock;
+    }
+
+    upstream two {
+        server unix:%%TESTDIR%%/none.sock;
+        server unix:%%TESTDIR%%/none2.sock;
+    }
+
+    server {
+        listen       127.0.0.1:8080;
+        server_name  localhost;
+
+        set $none           unix:%%TESTDIR%%/none.sock;
+        set $group          none;
+        set $memcached_key  a;
+
+        location /two {
+            proxy_pass http://two;
+        }
+END
+
+my @started = map { http_get($_->[0], start => 1) } @logged;
+http_end($_) for @started;
+
+http_get("/two?$_") for 1 .. 2;
+
+is(logged($t, $_->[0]), $_->[2], "error_log, upstream of $_->[0]") for @logged;
+
+(my $other = $none) =~ s/none/none2/;
+is(logged($t, '/two?1'), "http://$none:/two?1 http://$other:/two?1",
+	'error_log, both unix sockets');
+is(logged($t, '/two?2'), 'http://two/two?2', 'error_log, no live unix sockets');
+
+sub location {
+	my ($uri, $pass) = @_;
+	my ($path) = $uri =~ m!^(/\w+/?)!;
+	return '        location ' . ($path =~ m!/$! ? '' : '= ') . "$path {\n            $pass\n        }\n";
+}
+
+sub logged {
+	my ($t, $uri) = @_;
+	my %seen;
+	return join ' ', grep { !$seen{$_}++ }
+		$t->read_file('error.log') =~ /request: "GET \Q$uri\E HTTP[^"]*", upstream: "([^"]*)"/g;
+}
+
 sub start {
 	my ($t, $conf) = @_;
 
@@ -243,7 +341,7 @@ sub http_daemon {
 
 		my $body = "$name $uri $host";
 		print $client "HTTP/1.1 200 OK\r\nConnection: close\r\n"
-			. 'Content-Length: ' . length($body) . "\r\n\r\n$body";
+			. 'Content-Length: ' . (length($body) + ($uri eq '/cut')) . "\r\n\r\n$body";
 		close $client;
 	}
 }
