@@ -36,6 +36,7 @@ pub mod refused;
 pub mod report;
 pub mod resolver;
 pub mod rewrite;
+pub mod route;
 pub mod secure_link;
 pub mod server_name;
 pub mod split;

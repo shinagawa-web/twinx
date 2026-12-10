@@ -15,7 +15,11 @@ use tokio::task::JoinHandle;
 
 use crate::body::{Body, Buffers, Came, Sizes};
 use crate::coding::Coder;
-use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Rewrite, Server, ServerName, SslToMethods, TryFiles};
+use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, Fallback, Flag, Level, LevelMethods, Match, Op, Proxy, Rewrite, Server, SslToMethods, TryFiles};
+use crate::conf::kind::{Kind, Plain, Runtime};
+use twinx_engine::conf::{ConfigOf, LevelOf, OpOf, ServerOf};
+use twinx_engine::pass::PlainPass;
+use twinx_engine::route;
 use crate::vars::{Evaluate, Part, Render, Template};
 use crate::expires;
 use crate::shm::{Counted, Phase, Stat};
@@ -1427,17 +1431,38 @@ fn redirect(status: u16, location: String) -> Response {
     resp
 }
 
-pub(crate) struct Script<'a> {
-    pub level: &'a Level,
+pub(crate) trait Run: Kind + Sized {
+    fn passes(level: &LevelOf<Self>) -> bool;
+    fn log_at(level: &LevelOf<Self>, r: &Request, severity: &str, msg: &str);
+    fn tested(level: &LevelOf<Self>, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata>;
+}
+
+impl Run for Runtime {
+    fn passes(level: &Level) -> bool { level.proxy.is_some() }
+    fn log_at(level: &Level, r: &Request, severity: &str, msg: &str) { log_at(level, r, severity, msg, "") }
+    fn tested(level: &Level, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> { tested(level, r, p) }
+}
+
+impl Run for Plain {
+    fn passes(level: &LevelOf<Plain>) -> bool { level.proxy_id.is_some() }
+    fn log_at(_: &LevelOf<Plain>, _: &Request, _: &str, _: &str) {}
+    fn tested(level: &LevelOf<Plain>, r: &Request, p: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+        unlinked(level, r, p, libc::O_PATH)?;
+        std::fs::metadata(p)
+    }
+}
+
+pub(crate) struct Script<'a, K: Kind> {
+    pub level: &'a LevelOf<K>,
     pub changed: bool,
     pub moved: bool,
     pub proxied: bool,
     pub said: Option<Vec<String>>,
 }
 
-impl<'a> Script<'a> {
-    pub fn new(level: &'a Level, said: bool) -> Self {
-        Script { level, changed: false, moved: false, proxied: level.proxy.is_some(), said: said.then(Vec::new) }
+impl<'a, K: Run> Script<'a, K> {
+    pub fn new(level: &'a LevelOf<K>, said: bool) -> Self {
+        Script { level, changed: false, moved: false, proxied: K::passes(level), said: said.then(Vec::new) }
     }
 }
 
@@ -1460,31 +1485,31 @@ fn assign(to: &mut Cow<'_, Request>, name: &str, value: String) {
     }
 }
 
-pub(crate) fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Script<'a>) -> Stop<'a> {
+pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], s: &mut Script<'a, K>) -> Stop<'a> {
     for op in ops {
         let rw = match op {
-            Op::Set(name, value) => { let value = value.render(to, &Sent::default()); assign(to, name, value); continue }
-            Op::If(cond, body, level, written) => {
+            OpOf::Set(name, value) => { let value = value.render(to, &Sent::default()); assign(to, name, value); continue }
+            OpOf::If(cond, body, level, written) => {
                 if let Some(said) = &mut s.said {
                     if crate::explain::unknown(cond, to) { said.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
                 }
                 if !holds(to, cond, s.level) { continue }
                 if let Some(said) = &mut s.said { said.push(format!("if {} {}", written.at, written.value)) }
                 s.level = level;
-                s.proxied |= level.proxy.is_some();
+                s.proxied |= K::passes(level);
                 match script(to, body, s) { Stop::No => continue, stop => return stop }
             }
-            Op::Return(code, text, at) => {
+            OpOf::Return(code, text, at) => {
                 if let Some(said) = &mut s.said {
                     let shown = text.render(to, &Sent::default());
                     said.push(format!("return {at} {code}{}{shown}", if shown.is_empty() { "" } else { " " }));
                 }
                 return Stop::Return(*code, text);
             }
-            Op::Break => { s.changed = false; return Stop::Yes }
-            Op::Rewrite(rw) => rw,
+            OpOf::Break => { s.changed = false; return Stop::Yes }
+            OpOf::Rewrite(rw) => rw,
         };
-        let notice = |to: &Request, msg: String| if s.level.rewrite_log { log_at(s.level, to, "notice", &msg, "") };
+        let notice = |to: &Request, msg: String| if s.level.rewrite_log { K::log_at(s.level, to, "notice", &msg) };
         let Some(caps) = rw.regex.captures(&to.uri) else {
             notice(to, format!("\"{}\" does not match \"{}\"", rw.regex.as_str(), to.uri));
             to.clear_captures();
@@ -1514,7 +1539,7 @@ pub(crate) fn script<'a>(to: &mut Cow<'_, Request>, ops: &'a [Op], s: &mut Scrip
             return Stop::Answer(Box::new(redirect(rw.status, format!("{uri}{args}"))));
         }
         notice(to, format!("rewritten data: \"{uri}\", args: \"{}\"", args.get(1..).unwrap_or_default()));
-        if uri.is_empty() { error_log(s.level, to, "the rewritten URI has a zero length"); return Stop::Answer(Box::new(special(500))); }
+        if uri.is_empty() { K::log_at(s.level, to, "error", "the rewritten URI has a zero length"); return Stop::Answer(Box::new(special(500))); }
         let target = format!("{uri}{args}");
         to.to_mut().redirect(uri, target);
         to.shared.rewritten.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1638,7 +1663,7 @@ async fn delayed(delay: Duration, client: Option<&Stream>) -> bool {
     }
 }
 
-pub fn denied(level: &Level, ip: std::net::IpAddr) -> bool {
+pub fn denied<K: Kind>(level: &LevelOf<K>, ip: std::net::IpAddr) -> bool {
     let ip = crate::geo::mapped(ip);
     level.access.iter().find(|(net, _)| crate::geo::takes(net.as_ref(), ip)).is_some_and(|(_, allow)| !*allow)
 }
@@ -2408,7 +2433,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
     let tag = level as *const Level as usize;
     let up = match &f.url {
         None => f.upstream.now(),
-        Some(_) => match async { let (host, uri, _) = upstream_uri(f, r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
+        Some(_) => match async { let (host, uri, _) = upstream_uri(f.into(), r, "").map_err(|_| 500u16)?; resolved(&host, uri, f, level).await }.await { Ok(t) => t.2, Err(status) => return special(status) },
     };
     let bind = level.fastcgi_bind.as_ref().map(|(a, t)| (a.render(r, &Sent::default()), *t)).filter(|(a, _)| !a.is_empty());
     let Some(bind) = bind.map(|(a, t)| crate::conf::local_addr(&a).map(|a| (a, t))).map_or(Some(None), |b| b.map(Some)) else { return special(500) };
@@ -2767,16 +2792,16 @@ async fn try_files(tf: &TryFiles, level: &Level, r: &Request, prefix: &str, clie
     }
 }
 
-pub(crate) fn try_files_dir(level: &Level, r: &Request) -> PathBuf {
+pub(crate) fn try_files_dir<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
     level.alias.clone().unwrap_or_else(|| root(level, r))
 }
 
-pub(crate) fn tried_file(tf: &TryFiles, level: &Level, r: &Request) -> Option<(String, PathBuf)> {
+pub(crate) fn tried_file<K: Run>(tf: &TryFiles, level: &LevelOf<K>, r: &Request) -> Option<(String, PathBuf)> {
     tf.files.iter().find_map(|(name, dir)| {
         let name = name.render(r, &Sent::default());
         let rest = level.alias.as_ref().and(level.alias_len).and_then(|n| name.strip_prefix(r.uri.get(..n)?)).unwrap_or(&name);
         let path = os_path(&format!("{}{rest}", try_files_dir(level, r).display()));
-        tested(level, r, &path).is_ok_and(|m| m.is_dir() == *dir).then(|| (name.to_string(), path))
+        K::tested(level, r, &path).is_ok_and(|m| m.is_dir() == *dir).then(|| (name.to_string(), path))
     })
 }
 
@@ -2800,7 +2825,7 @@ pub(crate) fn tested(level: &Level, r: &Request, p: &std::path::Path) -> std::io
     }
 }
 
-fn unlinked(level: &Level, r: &Request, p: &std::path::Path, last: i32) -> std::io::Result<()> {
+fn unlinked<K: Kind>(level: &LevelOf<K>, r: &Request, p: &std::path::Path, last: i32) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let (mode, from) = &level.disable_symlinks;
     if *mode == crate::symlinks::OFF { return Ok(()) }
@@ -3751,7 +3776,7 @@ async fn ended(to: &Request, level: &Level, prefix: &str, stop: Stop<'_>, client
     }
 }
 
-pub fn holds(r: &Request, cond: &Condition, level: &Level) -> bool {
+pub fn holds<K: Kind>(r: &Request, cond: &Condition, level: &LevelOf<K>) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let value = |t: &Template| t.render(r, &Sent::default());
     match cond {
@@ -3775,7 +3800,7 @@ fn os_path(name: &str) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(crate::vars::bytes(name)))
 }
 
-fn root(level: &Level, r: &Request) -> PathBuf {
+fn root<K: Kind>(level: &LevelOf<K>, r: &Request) -> PathBuf {
     level.root_vars.as_ref().map_or_else(|| level.root.clone(), |t| PathBuf::from(t.render(r, &Sent::default())))
 }
 
@@ -4070,7 +4095,7 @@ fn flv(level: &Level, r: &Request, prefix: &str) -> Option<Response> {
     Some(Response { status: 200, ctype: Some(ctype), headers, body, file, ranges: true, ..Response::default() })
 }
 
-pub(crate) fn file_path(level: &Level, r: &Request, prefix: &str) -> PathBuf {
+pub(crate) fn file_path<K: Kind>(level: &LevelOf<K>, r: &Request, prefix: &str) -> PathBuf {
     match &level.alias {
         Some(alias) if level.alias_len.is_none() => level.alias_vars.as_ref().map_or_else(|| alias.clone(), |t| os_path(&t.render(r, &Sent::default()))),
         Some(alias) => os_path(&format!("{}{}", alias.display(), r.uri.get(level.alias_len.unwrap_or(prefix.len())..).unwrap_or_default())),
@@ -4078,8 +4103,8 @@ pub(crate) fn file_path(level: &Level, r: &Request, prefix: &str) -> PathBuf {
     }
 }
 
-pub(crate) fn index_target(level: &Level, r: &Request, dir: &std::path::Path) -> Option<String> {
-    let name = level.index.iter().map(|t| t.render(r, &Sent::default())).find(|n| n.starts_with('/') || tested(level, r, &dir.join(n)).is_ok())?;
+pub(crate) fn index_target<K: Run>(level: &LevelOf<K>, r: &Request, dir: &std::path::Path) -> Option<String> {
+    let name = level.index.iter().map(|t| t.render(r, &Sent::default())).find(|n| n.starts_with('/') || K::tested(level, r, &dir.join(n)).is_ok())?;
     Some(if name.starts_with('/') { format!("{name}{}", args(r)) } else { format!("{}{name}{}", r.uri, args(r)) })
 }
 
@@ -4375,7 +4400,7 @@ fn body_read(r: &Request) {
 
 async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: Option<&mut Stream>) -> Response {
     body_read(r);
-    let (host, uri, ssl) = match upstream_uri(p, r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
+    let (host, uri, ssl) = match upstream_uri(p.into(), r, prefix) { Ok(t) => t, Err(e) => { error_log(level, r, &e); return special(500) } };
     let secured = (ssl != p.ssl).then(|| Proxy { ssl, ..p.clone() });
     let p = secured.as_ref().unwrap_or(p);
     let (host, mut uri, up) = match &p.url {
@@ -4808,14 +4833,35 @@ fn cookie_value(r: &Request, rw: &CookieRewrite, value: &str, domain: bool) -> O
 
 pub const PROXY_DROPPED: &[&str] = &["host", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "expect", "upgrade"];
 
-pub fn proxy_set_headers<'a>(level: &'a Level, r: &Request, sent: &Sent) -> Vec<(&'a String, String)> {
+pub fn proxy_set_headers<'a, K: Kind>(level: &'a LevelOf<K>, r: &Request, sent: &Sent) -> Vec<(&'a String, String)> {
     level.proxy_set_header.iter().map(|(n, v, _)| (n, v.render(r, sent))).collect()
 }
 
-pub fn upstream_uri(p: &Proxy, r: &Request, prefix: &str) -> Result<(String, String, bool), String> {
-    let Some(url) = &p.url else {
+#[derive(Clone, Copy)]
+pub struct Pass<'a> {
+    pub host: &'a str,
+    pub ssl: bool,
+    pub uri: Option<&'a str>,
+    pub url: Option<&'a Template>,
+    pub grpc: bool,
+}
+
+impl<'a> From<&'a Proxy> for Pass<'a> {
+    fn from(p: &'a Proxy) -> Pass<'a> {
+        Pass { host: &p.host, ssl: p.ssl, uri: p.uri.as_deref(), url: p.url.as_ref(), grpc: p.grpc }
+    }
+}
+
+impl<'a> From<&'a PlainPass> for Pass<'a> {
+    fn from(p: &'a PlainPass) -> Pass<'a> {
+        Pass { host: &p.host, ssl: p.ssl, uri: p.uri.as_deref(), url: p.url.as_ref(), grpc: p.grpc }
+    }
+}
+
+pub fn upstream_uri(p: Pass<'_>, r: &Request, prefix: &str) -> Result<(String, String, bool), String> {
+    let Some(url) = p.url else {
         let rest = escape_uri(r.uri.get(prefix.len()..).unwrap_or_default());
-        return Ok((p.host.clone(), p.uri.as_ref().map_or_else(|| passed(r), |u| format!("{u}{rest}{}", args(r))), p.ssl));
+        return Ok((p.host.to_string(), p.uri.map_or_else(|| passed(r), |u| format!("{u}{rest}{}", args(r))), p.ssl));
     };
     let url = url.render(r, &Sent::default());
     let schemes: &[(&str, bool)] = if p.grpc { &[("grpc://", false), ("grpcs://", true), ("", false)] } else { &[("http://", false), ("https://", true)] };
@@ -5268,7 +5314,7 @@ fn http11(line: &str) -> bool {
     line.rsplit(' ').next().and_then(|v| http_version(v).ok()).is_some_and(|v| v.1 >= 1)
 }
 
-fn parse(r: &mut Request, head: &[u8], level: &Level, h2: bool) -> Result<(), u16> {
+fn parse<K: Kind>(r: &mut Request, head: &[u8], level: &LevelOf<K>, h2: bool) -> Result<(), u16> {
     let text = std::str::from_utf8(head).map_or_else(|_| Cow::Owned(crate::vars::text(head)), Cow::Borrowed);
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     r.line = lines.next().unwrap_or_default().to_string();
@@ -5319,7 +5365,7 @@ fn parse(r: &mut Request, head: &[u8], level: &Level, h2: bool) -> Result<(), u1
     Ok(())
 }
 
-fn header_line<'a>(line: &'a str, level: &Level) -> Result<Option<(&'a str, &'a str)>, u16> {
+fn header_line<'a, K: Kind>(line: &'a str, level: &LevelOf<K>) -> Result<Option<(&'a str, &'a str)>, u16> {
     let (name, value) = line.split_once(':').ok_or(400u16)?;
     if name.is_empty() || name.bytes().any(|c| c <= 0x20 || c == 0x7f) || value.bytes().any(|c| c == b'\r' || c == 0) { return Err(400); }
     let valid = name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && level.underscores_in_headers));
@@ -5376,61 +5422,35 @@ fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
 }
 
 pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> (&'a Server, Vec<(String, String)>) {
-    named(config, listen, host).map_or_else(|| (default_server(config, listen), Vec::new()), |(s, _, c)| (s, c))
+    route::server(config, &listen, host)
 }
 
-pub fn named<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> Option<(&'a Server, &'a ServerName, Vec<(String, String)>)> {
-    name_search(config.servers.iter().filter(|s| s.listen.contains(&listen)).map(|s| (s, &s.names[..])), host)
-}
-
-pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> + Clone, host: Option<&str>) -> Option<(T, &'a ServerName, Vec<(String, String)>)> {
-    let on = || on.clone();
-    let host = host.unwrap_or_default();
-    let mut best: Option<(u8, std::cmp::Reverse<usize>, T, &ServerName)> = None;
-    for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))) {
-        let found = match n {
-            ServerName::Exact(name) => (name == host).then_some((0, 0)),
-            ServerName::Leading(suffix) => (host.len() > suffix.len() && host.ends_with(suffix.as_str())).then_some((1, suffix.len())),
-            ServerName::Trailing(prefix) => (host.len() > prefix.len() && host.starts_with(prefix.as_str())).then_some((2, prefix.len())),
-            ServerName::Regex(_) => None,
-        };
-        let found = found.map(|(rank, len)| (rank, std::cmp::Reverse(len), s, n));
-        if found.as_ref().is_some_and(|f| best.as_ref().is_none_or(|b| (f.0, f.1) < (b.0, b.1))) { best = found; }
-    }
-    if let Some((_, _, s, n)) = best { return Some((s, n, Vec::new())); }
-    on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
-        ServerName::Regex(re) => re.captures(host).map(|c| (s, n, re.capture_names().enumerate().flat_map(|(i, name)| { let v = c.get(i).map_or("", |m| m.as_str()); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect())),
-        _ => None,
-    })
-}
-
-pub fn route<'a>(config: &'a Config, listen: SocketAddr, head: &str) -> Result<(&'a Server, Option<usize>, Request), u16> {
-    let default = default_server(config, listen);
+pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: SocketAddr, head: &str) -> Result<(&'a ServerOf<K>, Option<usize>, Request), u16> {
+    let default = route::default_server(config, listen);
     let mut r = Request {
         method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
-        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local: listen, started: crate::clock::Stamp::now(),
+        server_name: default.name.clone(), peer: SocketAddr::from(([127, 0, 0, 1], 1)), local, started: crate::clock::Stamp::now(),
         pipelined: false, connected: Instant::now(), requests: 1, length: head.len(), body: Vec::new(), body_file: None,
         upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     };
     parse(&mut r, head.as_bytes(), &default.level, false)?;
-    let (server, captures) = server(config, listen, r.host.as_deref());
+    let (server, captures) = route::server(config, listen, r.host.as_deref());
     name_captures(&mut r, captures);
     r.server_name = server.name.clone();
-    let mut search = Search { found: None, regex: None };
-    search.level(&server.locations, &server.children, &r.uri);
-    if let Some(Match::Regex(re)) = search.regex.map(|i| &server.locations[i].kind) {
-        if let Some(caps) = re.captures(&crate::vars::bytes(&r.uri)) { r.set_byte_captures(re, &caps); }
-    }
-    Ok((server, search.found, r))
+    let found = relocated(server, &r);
+    Ok((server, found, r))
 }
 
-pub fn relocated(server: &Server, r: &Request) -> Option<usize> {
-    let mut search = Search { found: None, regex: None };
-    search.level(&server.locations, &server.children, &r.uri);
-    if let Some(Match::Regex(re)) = search.regex.map(|i| &server.locations[i].kind) {
-        if let Some(caps) = re.captures(&crate::vars::bytes(&r.uri)) { r.set_byte_captures(re, &caps); }
+pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Option<usize> {
+    let (_, found, regex) = route::search(server, &r.uri);
+    location_captures(server, regex, r, &r.uri);
+    found
+}
+
+fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<usize>, r: &Request, uri: &str) {
+    if let Some(Match::Regex(re)) = regex.map(|i| &server.locations[i].kind) {
+        if let Some(caps) = re.captures(&crate::vars::bytes(uri)) { r.set_byte_captures(re, &caps); }
     }
-    search.found
 }
 
 pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
@@ -5438,8 +5458,7 @@ pub fn http2(config: &Config, listen: SocketAddr, server: &Server) -> bool {
 }
 
 pub fn default_server(config: &Config, listen: SocketAddr) -> &Server {
-    let on = || config.servers.iter().filter(|s| s.listen.contains(&listen));
-    on().find(|s| s.defaults.contains(&listen)).or_else(|| on().next()).unwrap_or(&config.servers[0])
+    route::default_server(config, &listen)
 }
 
 fn head_from(config: &Config, listen: SocketAddr, number: u64, connected: Instant) -> Instant {
@@ -5471,70 +5490,17 @@ fn keepalive(r: &Request) -> bool {
     said.unwrap_or(http11)
 }
 
-type Found<'a> = (&'a str, &'a Level, bool);
+type Found<'a> = route::Found<'a, Runtime>;
 
 fn located<'a>(server: &'a Server, r: &Request, uri: &str) -> Found<'a> {
-    let (found, regex) = search(server, uri);
-    if let Some(Match::Regex(re)) = regex.map(|i| &server.locations[i].kind) {
-        if let Some(caps) = re.captures(&crate::vars::bytes(uri)) { r.set_byte_captures(re, &caps); }
-    }
-    (found.0, limited(found.1, r).unwrap_or(found.1), found.2)
-}
-
-pub fn limited<'a>(level: &'a Level, r: &Request) -> Option<&'a Level> {
-    level.limit_except.as_ref().filter(|(methods, ..)| !methods.contains(&r.method)).map(|(_, l, _)| &**l)
+    let (found, _, regex) = route::search(server, uri);
+    location_captures(server, regex, r, uri);
+    (found.0, route::limited(found.1, &r.method).unwrap_or(found.1), found.2)
 }
 
 #[cfg(test)]
 fn location<'a>(server: &'a Server, uri: &str) -> Found<'a> {
-    search(server, uri).0
-}
-
-fn search<'a>(server: &'a Server, uri: &str) -> (Found<'a>, Option<usize>) {
-    let mut search = Search { found: None, regex: None };
-    let redirect = search.level(&server.locations, &server.children, uri) == Ended::Redirect;
-    let found = search.found.map_or(("", &server.level, false), |i| (server.locations[i].path.as_str(), &server.locations[i].level, redirect));
-    (found, search.regex)
-}
-
-#[derive(PartialEq)]
-enum Ended { Exact, Redirect, Other }
-
-struct Search { found: Option<usize>, regex: Option<usize> }
-
-impl Search {
-    fn level(&mut self, locs: &[crate::conf::Location], inside: &[usize], uri: &str) -> Ended {
-        let (mut equal, mut redirect, mut longest) = (false, None, None::<usize>);
-        for &i in inside {
-            let l = &locs[i];
-            if l.path == uri {
-                if matches!(l.kind, Match::Exact) {
-                    self.found = Some(i);
-                    return Ended::Exact;
-                }
-                equal |= !matches!(l.kind, Match::Regex(_));
-            }
-            if redirect.is_none() && l.auto_redirect && !uri.is_empty() && l.path.strip_prefix(uri) == Some("/") { redirect = Some(i); }
-            let prefix = matches!(l.kind, Match::Prefix | Match::NoRegex) && uri.starts_with(l.path.as_str());
-            if prefix && longest.is_none_or(|j| l.path.len() >= locs[j].path.len()) { longest = Some(i); }
-        }
-        if let Some(i) = redirect.filter(|_| !equal) {
-            self.found = Some(i);
-            return Ended::Redirect;
-        }
-        let mut noregex = false;
-        if let Some(i) = longest {
-            self.found = Some(i);
-            noregex = matches!(locs[i].kind, Match::NoRegex);
-            let step = self.level(locs, &locs[i].children, uri);
-            if step != Ended::Other { return step; }
-        }
-        if noregex { return Ended::Other; }
-        let Some(&i) = inside.iter().find(|&&i| matches!(&locs[i].kind, Match::Regex(re) if re.is_match(&crate::vars::bytes(uri)))) else { return Ended::Other };
-        (self.found, self.regex) = (Some(i), Some(i));
-        self.level(locs, &locs[i].children, uri);
-        Ended::Exact
-    }
+    route::search(server, uri).0
 }
 
 fn page(status: u16) -> String {
@@ -10036,7 +10002,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
 
     async fn resolved_url(url: &str, p: &Proxy, level: &Level, r: &Request) -> Result<(String, String, Arc<Upstream>), u16> {
         let p = Proxy { url: Some(crate::vars::Template::new(vec![crate::vars::Part::Text(url.into())])), ..p.clone() };
-        let (host, uri, _) = upstream_uri(&p, r, "").map_err(|_| 500u16)?;
+        let (host, uri, _) = upstream_uri((&p).into(), r, "").map_err(|_| 500u16)?;
         resolved(&host, uri, &p, level).await
     }
 
@@ -10059,7 +10025,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(block_on(resolved_url("http://example.net/x", &p, &Level::default(), &r)).err(), Some(502));
         let (_, _, up) = block_on(resolved_url("http://[::1]:82/x", &p, &Level::default(), &r)).unwrap();
         assert_eq!(up.peers[0].addr.to_string(), "[::1]:82");
-        let target = |p: &Proxy, url: &str| upstream_uri(&Proxy { url: Some(crate::vars::Template::new(vec![crate::vars::Part::Text(url.into())])), ..p.clone() }, &r, "");
+        let target = |p: &Proxy, url: &str| upstream_uri((&Proxy { url: Some(crate::vars::Template::new(vec![crate::vars::Part::Text(url.into())])), ..p.clone() }).into(), &r, "");
         assert_eq!(target(&p, "HTTPS://u/y"), Ok(("u".into(), "/y".into(), true)));
         assert!(target(&p, "grpc://u").is_err());
         let grpc = Proxy { grpc: true, ..p.clone() };
@@ -10075,13 +10041,13 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let (_, r) = request("GET /a?b HTTP/1.0\n\n");
         let group = Arc::new(Upstream::new(Vec::new()));
         let p = |url: &str| Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: Some(Template::new(vec![Part::Text(url.into())])), grpc: true, groups: Arc::new([("u".to_string(), group.clone())].into()), implicit: Default::default() };
-        let to = |url: &str| upstream_uri(&p(url), &r, "").unwrap();
+        let to = |url: &str| upstream_uri((&p(url)).into(), &r, "").unwrap();
         assert_eq!(to("grpc://u"), ("u".into(), "/a?b".into(), false));
         assert_eq!(to("GRPCS://127.0.0.1:1"), ("127.0.0.1:1".into(), "/a?b".into(), true));
         assert_eq!(to("127.0.0.1:2"), ("127.0.0.1:2".into(), "/a?b".into(), false));
         assert_eq!(to("grpc://unix:/s.sock").0, "unix:/s.sock");
         let ssl = Proxy { ssl: true, ..p("grpcs://127.0.0.2") };
-        let (host, uri, _) = upstream_uri(&ssl, &r, "").unwrap();
+        let (host, uri, _) = upstream_uri((&ssl).into(), &r, "").unwrap();
         assert_eq!(block_on(resolved(&host, uri, &ssl, &Level::default())).unwrap().2.peers[0].addr.to_string(), "127.0.0.2:443");
         assert_eq!(block_on(resolved("u", "/".into(), &p("u"), &Level::default())).unwrap().0, "u");
     }

@@ -1,0 +1,137 @@
+use std::cmp::Reverse;
+
+use crate::conf::kind::Kind;
+use crate::conf::{ConfigOf, LevelOf, LocationOf, ServerOf};
+use crate::location::Match;
+use crate::server_name::ServerName;
+use crate::vars::bytes;
+
+pub type Captures = Vec<(String, String)>;
+
+pub type Found<'a, K> = (&'a str, &'a LevelOf<K>, bool);
+
+pub fn server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>) -> (&'a ServerOf<K>, Captures) {
+    named(config, listen, host).map_or_else(|| (default_server(config, listen), Vec::new()), |(s, _, c)| (s, c))
+}
+
+pub fn named<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, host: Option<&str>) -> Option<(&'a ServerOf<K>, &'a ServerName, Captures)> {
+    name_search(config.servers.iter().filter(|s| s.listen.contains(listen)).map(|s| (s, &s.names[..])), host)
+}
+
+pub fn name_search<'a, T: Copy>(on: impl Iterator<Item = (T, &'a [ServerName])> + Clone, host: Option<&str>) -> Option<(T, &'a ServerName, Captures)> {
+    let on = || on.clone();
+    let host = host.unwrap_or_default();
+    let mut best: Option<(u8, Reverse<usize>, T, &ServerName)> = None;
+    for (s, n) in on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))) {
+        let found = match n {
+            ServerName::Exact(name) => (name == host).then_some((0, 0)),
+            ServerName::Leading(suffix) => (host.len() > suffix.len() && host.ends_with(suffix.as_str())).then_some((1, suffix.len())),
+            ServerName::Trailing(prefix) => (host.len() > prefix.len() && host.starts_with(prefix.as_str())).then_some((2, prefix.len())),
+            ServerName::Regex(_) => None,
+        };
+        let found = found.map(|(rank, len)| (rank, Reverse(len), s, n));
+        if found.as_ref().is_some_and(|f| best.as_ref().is_none_or(|b| (f.0, f.1) < (b.0, b.1))) { best = found; }
+    }
+    if let Some((_, _, s, n)) = best { return Some((s, n, Vec::new())); }
+    on().flat_map(|(s, names)| names.iter().map(move |n| (s, n))).find_map(|(s, n)| match n {
+        ServerName::Regex(re) => re.captures(host).map(|c| (s, n, re.capture_names().enumerate().flat_map(|(i, name)| { let v = c.get(i).map_or("", |m| m.as_str()); [Some(i.to_string()), name.map(String::from)].into_iter().flatten().map(move |n| (n, v.to_string())) }).collect())),
+        _ => None,
+    })
+}
+
+pub fn default_server<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr) -> &'a ServerOf<K> {
+    let on = || config.servers.iter().filter(|s| s.listen.contains(listen));
+    on().find(|s| s.defaults.contains(listen)).or_else(|| on().next()).unwrap_or(&config.servers[0])
+}
+
+pub fn limited<'a, K: Kind>(level: &'a LevelOf<K>, method: &str) -> Option<&'a LevelOf<K>> {
+    level.limit_except.as_ref().filter(|(methods, ..)| !methods.iter().any(|m| m == method)).map(|(_, l, _)| &**l)
+}
+
+pub fn search<'a, K: Kind>(server: &'a ServerOf<K>, uri: &str) -> (Found<'a, K>, Option<usize>, Option<usize>) {
+    let mut search = Search { found: None, regex: None };
+    let redirect = search.level(&server.locations, &server.children, uri) == Ended::Redirect;
+    let found = search.found.map_or(("", &server.level, false), |i| (server.locations[i].path.as_str(), &server.locations[i].level, redirect));
+    (found, search.found, search.regex)
+}
+
+#[derive(PartialEq)]
+enum Ended { Exact, Redirect, Other }
+
+struct Search { found: Option<usize>, regex: Option<usize> }
+
+impl Search {
+    fn level<K: Kind>(&mut self, locs: &[LocationOf<K>], inside: &[usize], uri: &str) -> Ended {
+        let (mut equal, mut redirect, mut longest) = (false, None, None::<usize>);
+        for &i in inside {
+            let l = &locs[i];
+            if l.path == uri {
+                if matches!(l.kind, Match::Exact) {
+                    self.found = Some(i);
+                    return Ended::Exact;
+                }
+                equal |= !matches!(l.kind, Match::Regex(_));
+            }
+            if redirect.is_none() && l.auto_redirect && !uri.is_empty() && l.path.strip_prefix(uri) == Some("/") { redirect = Some(i); }
+            let prefix = matches!(l.kind, Match::Prefix | Match::NoRegex) && uri.starts_with(l.path.as_str());
+            if prefix && longest.is_none_or(|j| l.path.len() >= locs[j].path.len()) { longest = Some(i); }
+        }
+        if let Some(i) = redirect.filter(|_| !equal) {
+            self.found = Some(i);
+            return Ended::Redirect;
+        }
+        let mut noregex = false;
+        if let Some(i) = longest {
+            self.found = Some(i);
+            noregex = matches!(locs[i].kind, Match::NoRegex);
+            let step = self.level(locs, &locs[i].children, uri);
+            if step != Ended::Other { return step; }
+        }
+        if noregex { return Ended::Other; }
+        let Some(&i) = inside.iter().find(|&&i| matches!(&locs[i].kind, Match::Regex(re) if re.is_match(&bytes(uri)))) else { return Ended::Other };
+        (self.found, self.regex) = (Some(i), Some(i));
+        self.level(locs, &locs[i].children, uri);
+        Ended::Exact
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::addr::Socket;
+    use crate::conf::ReadConfig;
+    use std::path::Path;
+
+    fn read(servers: &str) -> ReadConfig {
+        let text = format!("events {{ }}\nhttp {{\n{servers}\n}}");
+        let main = crate::config::parse(&text, Path::new("t"), &crate::config::tests::Mem(Vec::new())).unwrap();
+        let read = crate::conf::read(&main, Path::new("/p"), &crate::conf::tests::Literals, None).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(read.error, Ok(()));
+        read.config
+    }
+
+    #[test]
+    fn a_server_is_chosen_from_what_was_read() {
+        let config = read("server { listen 127.0.0.1:80; listen unix:/a.sock; server_name a *.b; }\nserver { listen 127.0.0.1:80 default_server; server_name b.* ~^(?<n>c)\\d$; }");
+        let (inet, unix) = (Socket::Inet("127.0.0.1:80".parse().unwrap()), Socket::unix("unix:/a.sock").unwrap());
+        let at = |on: &Socket, host: &str| server(&config, on, Some(host)).0.at.clone();
+        assert_eq!(["a", "x.b", "b.x", "c1", "other"].map(|h| at(&inet, h)), ["t:3", "t:3", "t:4", "t:4", "t:4"]);
+        assert_eq!(at(&unix, "b.x"), "t:3");
+        assert_eq!(server(&config, &inet, Some("c1")).1, [("0", "c1"), ("1", "c"), ("n", "c")].map(|(n, v)| (n.to_string(), v.to_string())));
+        assert!(named(&config, &inet, None).is_none());
+    }
+
+    #[test]
+    fn a_location_is_chosen_from_what_was_read() {
+        let config = read("server {\nlisten 127.0.0.1:80;\nlocation = /x { }\nlocation /p/ { proxy_pass http://127.0.0.1:81; }\nlocation ^~ /n/ { limit_except GET { deny all; } }\nlocation ~ \\.php$ { }\n}");
+        let s = &config.servers[0];
+        let found = |uri: &str| { let ((path, _, redirect), i, regex) = search(s, uri); (path, redirect, i.is_some(), regex.is_some()) };
+        assert_eq!(found("/x"), ("/x", false, true, false));
+        assert_eq!(found("/p"), ("/p/", true, true, false));
+        assert_eq!(found("/p/a.php"), ("\\.php$", false, true, true));
+        assert_eq!(found("/n/a.php"), ("/n/", false, true, false));
+        assert_eq!(found("/y"), ("", false, false, false));
+        let level = search(s, "/n/").0.1;
+        assert!(limited(level, "POST").is_some() && limited(level, "GET").is_none() && limited(level, "HEAD").is_none());
+    }
+}
