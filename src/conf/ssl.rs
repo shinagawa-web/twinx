@@ -145,10 +145,6 @@ pub(super) fn ssl_to(name: &str) -> Option<(usize, &str)> {
     NAMES.contains(&rest).then_some((module, rest))
 }
 
-pub(super) fn cert_cache(name: &str, args: &[String]) -> Result<Option<Arc<crate::tls::CertCache>>, String> {
-    Ok(cert_cache_params(name, args)?.map(cert_cache_of))
-}
-
 pub(super) fn cert_cache_of([max, inactive, valid]: [u64; 3]) -> Arc<crate::tls::CertCache> {
     Arc::new(crate::tls::CertCache::new(max as usize, valid, inactive))
 }
@@ -327,8 +323,10 @@ impl Builder<'_> {
         Ok(())
     }
 
-    pub(super) fn runtime_cert_cache(&self, directive: &str, plain: &Option<Vec<String>>) -> Result<<kind::Runtime as kind::Kind>::CertCache, String> {
-        plain.as_deref().map(|a| cert_cache(directive, a)).transpose().map(Option::flatten)
+    fn record_cert_cache(&mut self, d: &Directive) -> Result<usize, String> {
+        let id = std::ptr::from_ref(d) as usize;
+        self.cert_caches.insert(id, cert_cache_params(&d.name, &d.args)?);
+        Ok(id)
     }
 
     pub(super) fn runtime_ssl_to(&self, plain: &<kind::Plain as kind::Kind>::SslTo, at: &str, mut to: <kind::Runtime as kind::Kind>::SslTo) -> Result<<kind::Runtime as kind::Kind>::SslTo, String> {
@@ -383,16 +381,16 @@ impl Builder<'_> {
             "ssl_client_certificate" => level.ssl_client_certificate = Some(self.path(&d.args[0])),
             "ssl_crl" => level.ssl_crl = Some(self.path(&d.args[0])),
             "ssl_verify_depth" => level.ssl_verify_depth = d.args[0].parse().map_err(|_| at(format!("invalid value \"{}\" in \"ssl_verify_depth\" directive", d.args[0])))?,
-            "ssl_certificate_cache" => {
-                let id = std::ptr::from_ref(d) as usize;
-                self.cert_caches.insert(id, cert_cache_params(&d.name, &d.args).map_err(at)?);
-                level.ssl_certificate_cache_id = Some(id);
-            }
+            "ssl_certificate_cache" => level.ssl_certificate_cache_id = Some(self.record_cert_cache(d).map_err(at)?),
             n if ssl_to(n).is_some() => {
                 let (module, rest) = ssl_to(n).unwrap_or_default();
                 if rest == "conf_command" && !own_commands[module] { [&mut level.proxy_ssl, &mut level.grpc_ssl, &mut level.uwsgi_ssl][module].conf_commands.clear(); own_commands[module] = true; }
                 let to = match module { 0 => &mut level.proxy_ssl, 1 => &mut level.grpc_ssl, _ => &mut level.uwsgi_ssl };
-                if rest == "protocols" { to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?; } else { *to = self.runtime_ssl_to(&vec![std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, to.clone())?; }
+                match rest {
+                    "protocols" => to.protocols = protocols_at(&block[..i], d, &mut self.obsolete).map_err(at)?,
+                    "certificate_cache" => to.certificate_cache_id = Some(self.record_cert_cache(d).map_err(at)?),
+                    _ => *to = self.runtime_ssl_to(&vec![std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, to.clone())?,
+                }
                 own_tls[module] = true;
             }
             _ => return Ok(false),

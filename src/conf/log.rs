@@ -133,16 +133,14 @@ impl Logs {
 #[derive(Default)]
 pub(super) struct BuiltLogs {
     pub(super) files: Vec<Arc<crate::log::Log>>,
-    slots: Vec<Option<crate::log::Slot>>,
+    buffers: Vec<Option<Arc<crate::log::Buffer>>>,
 }
 
 pub(super) fn build_logs(list: Vec<LogPlain>) -> BuiltLogs {
     let mut built = BuiltLogs::default();
     for LogPlain { syslog, buffer } in list {
         let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog });
-        let slot = crate::log::Slot::default();
-        if let Some((size, flush, gzip)) = buffer { let _ = slot.set(Arc::new(crate::log::Buffer::new(file.clone(), size, flush, gzip))); }
-        built.slots.push(file.syslog.is_none().then_some(slot));
+        built.buffers.push(buffer.map(|(size, flush, gzip)| Arc::new(crate::log::Buffer::new(file.clone(), size, flush, gzip))));
         built.files.push(file);
     }
     built
@@ -153,14 +151,14 @@ impl BuiltLogs {
         plain.iter().map(|&(log, level)| (Arc::clone(&self.files[log]), level)).collect()
     }
 
-    pub(super) fn slot<T>(&self, target: &TargetPlain<T>) -> Option<crate::log::Slot> {
-        target.log().and_then(|i| self.slots[i].clone())
+    pub(super) fn buffer<T>(&self, target: &TargetPlain<T>) -> Option<Arc<crate::log::Buffer>> {
+        target.log().and_then(|i| self.buffers[i].clone())
     }
 
     pub(super) fn access(&self, plain: Vec<AccessPlain<Template>>, formats: HashMap<String, Format>) -> Vec<Arc<AccessLog>> {
         let formats: HashMap<String, Arc<Format>> = formats.into_iter().map(|(name, format)| (name, Arc::new(format))).collect();
         plain.into_iter().map(|AccessPlain { target, format, condition, gzip }| {
-            let buffer = self.slot(&target);
+            let buffer = self.buffer(&target);
             let target = match target { TargetPlain::Log(i) => Target::File(Arc::clone(&self.files[i])), TargetPlain::Path(path) => Target::Path(path) };
             Arc::new(AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer })
         }).collect()
@@ -185,10 +183,16 @@ pub(super) fn log_escape(e: &str) -> Result<Escape, String> {
 }
 
 pub(super) fn log_cache(args: &[String]) -> Result<Option<Arc<Cache>>, String> {
-    Ok(log_cache_params(args)?.map(|(max, inactive, min_uses, valid)| Arc::new(Cache::new(max, inactive, min_uses, valid))))
+    Ok(log_cache_params(args)?.map(log_cache_of))
 }
 
-pub(super) fn log_cache_params(args: &[String]) -> Result<Option<(usize, Duration, u32, Duration)>, String> {
+pub(super) type LogCachePlain = (usize, Duration, u32, Duration);
+
+pub(super) fn log_cache_of((max, inactive, min_uses, valid): LogCachePlain) -> Arc<Cache> {
+    Arc::new(Cache::new(max, inactive, min_uses, valid))
+}
+
+pub(super) fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String> {
     if args[0] == "off" { return Ok(None); }
     let mut values = [("max", 0), ("inactive", 10), ("min_uses", 1), ("valid", 60)];
     for a in args {
