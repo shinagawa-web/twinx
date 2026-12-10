@@ -17,7 +17,7 @@ use IO::Select;
 use POSIX ();
 
 my $t = Test::Nginx->new()->has(qw/http proxy http_ssl/)
-	->has_daemon('openssl')->plan(15)
+	->has_daemon('openssl')->plan(18)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -37,6 +37,11 @@ http {
 
     upstream uo {
         server 127.0.0.1:8083;
+        server 127.0.0.1:8081;
+    }
+
+    upstream ue {
+        server 127.0.0.1:8084;
         server 127.0.0.1:8081;
     }
 
@@ -74,6 +79,11 @@ http {
             error_log %%TESTDIR%%/open.log;
         }
 
+        location /early {
+            proxy_pass https://127.0.0.1:8084;
+            proxy_connect_timeout 3s;
+        }
+
         location /group {
             proxy_pass https://u;
             proxy_next_upstream error;
@@ -81,6 +91,12 @@ http {
 
         location /group_open {
             proxy_pass https://uo;
+            proxy_next_upstream error;
+            proxy_connect_timeout 3s;
+        }
+
+        location /group_early {
+            proxy_pass https://ue;
             proxy_next_upstream error;
             proxy_connect_timeout 3s;
         }
@@ -116,9 +132,11 @@ $t->write_file('accepted', '');
 
 $t->run_daemon(\&plain_daemon, port(8082));
 $t->run_daemon(\&plain_daemon, port(8083));
+$t->run_daemon(\&plain_daemon, port(8084));
 $t->run();
 $t->waitforsocket('127.0.0.1:' . port(8082));
 $t->waitforsocket('127.0.0.1:' . port(8083));
+$t->waitforsocket('127.0.0.1:' . port(8084));
 
 my $r = http_get('/plain');
 like($r, qr/^HTTP\/1\.1 200 .*\x0d\x0a\x0d\x0ahi$/s, 'http, plain upstream, answer');
@@ -136,6 +154,12 @@ like($t->read_file('open.log'),
 	qr/\[error\] .*SSL_do_handshake\(\) failed .*while SSL handshaking to upstream/,
 	'https, upstream answers and stays open, error_log');
 
+$r = http_get('/early');
+like($r, qr/^HTTP\/1\.1 502 /,
+	'https, upstream answers at once and stays open, status');
+unlike($r, qr/\x0d\x0a\x0d\x0ahi$/,
+	'https, upstream answers at once and stays open, body');
+
 my $before = accepted();
 
 like(http_get('/group'), qr/\x0d\x0a\x0d\x0atls$/, 'group, first request, answer');
@@ -146,6 +170,9 @@ is(accepted() - $before, 1, 'group, connections to the plain upstream');
 like(http_get('/group_open'), qr/\x0d\x0a\x0d\x0atls$/,
 	'group, upstream stays open, answer');
 is(seen(), '16 closed', 'group, upstream stays open, handshake received');
+
+like(http_get('/group_early'), qr/\x0d\x0a\x0d\x0atls$/,
+	'group, upstream answers at once and stays open, answer');
 
 like(http_get('/group_off'), qr/^HTTP\/1\.1 502 /, 'group, next upstream off');
 
@@ -184,7 +211,7 @@ sub plain_daemon {
 	local $SIG{CHLD} = 'IGNORE';
 
 	while (my $client = $server->accept()) {
-		$client->syswrite("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+		answer($client) if $port != port(8083);
 
 		if ($port == port(8082)) {
 			open my $fh, '>>', "$d/accepted";
@@ -199,7 +226,7 @@ sub plain_daemon {
 
 		if ($pid == 0) {
 			close $server;
-			stay_open($client);
+			stay_open($client, $port);
 			POSIX::_exit(0);
 		}
 
@@ -207,16 +234,23 @@ sub plain_daemon {
 	}
 }
 
-sub stay_open {
+sub answer {
 	my ($client) = @_;
+	$client->syswrite("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+}
+
+sub stay_open {
+	my ($client, $port) = @_;
 	my ($got, $state) = ('', 'open');
 
 	while ($state eq 'open' && IO::Select->new($client)->can_read(2)) {
+		my $first = $got eq '';
 		$client->sysread(my $buf, 4096) or $state = 'closed';
 		$got .= $buf if defined $buf;
+		answer($client) if $port == port(8083) && $first && $got ne '';
 	}
 
-	return if $got eq '';
+	return if $port != port(8083) || $got eq '';
 
 	open my $fh, '>', "$d/seen.new";
 	printf $fh "%02x %s\n", ord($got), $state;
