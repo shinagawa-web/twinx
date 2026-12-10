@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::addr::{Socket, socket_addrs, url_error};
 pub use crate::addr::{addresses, host_port, local_addr, unix_url};
 use crate::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
-use crate::config::Directive;
+use crate::config::{Directive, Note, NoteKind};
 use crate::cookie::{cookie_flags, cookie_rewrite};
 pub use crate::cookie::{COOKIE_FLAGS, CookieFlags, CookiePattern, CookieRewrite};
 use crate::directive_checks::{Refusal, nginx_has, nginx_takes};
@@ -596,9 +596,10 @@ pub struct Builder<'a> {
     prefix: &'a Path,
     host: &'a dyn Host,
     analysis: bool,
-    unread: bool,
+    unread: Vec<Option<Context>>,
     notes: std::cell::RefCell<crate::config::Notes>,
     formats: HashMap<String, Format>,
+    format_names: HashMap<String, String>,
     logs: log::Logs,
     upstreams: HashMap<String, upstream::HttpUpstream>,
     upstream_names: HashMap<String, String>,
@@ -731,7 +732,7 @@ pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec
 pub fn note_unprovided(main: &[Directive], names: Vec<String>, notes: &mut Vec<crate::config::Note>) {
     for name in names {
         let at = first_use(main, &name).or_else(|| main.first().map(|d| d.at.as_str())).unwrap_or_default().to_string();
-        notes.push(crate::config::Note { at, what: format!("the value of ${name} is not known: twinx does not provide it") });
+        notes.push(crate::config::Note::new(at, format!("the value of ${name} is not known: twinx does not provide it")));
     }
 }
 
@@ -745,7 +746,7 @@ pub fn first_use<'a>(block: &'a [Directive], name: &str) -> Option<&'a str> {
 }
 
 pub fn unread_includes(notes: &[crate::config::Note]) -> bool {
-    notes.iter().any(|n| n.what.starts_with("include \"") && n.what.contains("\" not read: "))
+    notes.iter().any(|n| matches!(n.kind, NoteKind::Unread { .. }))
 }
 
 pub fn hand(kept: Option<&mut Vec<crate::config::Note>>, notes: crate::config::Notes) {
@@ -790,7 +791,10 @@ pub fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mu
     let mut skips = Skips::new();
     let mut user = Vec::new();
     let analysis = kept.is_some();
-    let unread = kept.as_deref().is_some_and(|n| unread_includes(n));
+    let mut unread = Vec::new();
+    for n in kept.as_deref().into_iter().flatten() {
+        if let NoteKind::Unread { inside } = n.kind && !unread.contains(&inside) { unread.push(inside) }
+    }
     let mut notes = if analysis { crate::config::Notes::taking() } else { crate::config::Notes::default() };
     let main = if analysis {
         match skip_unimplemented(main, Some(Context::Main), &mut skips, &mut user, &mut notes) {
@@ -804,7 +808,7 @@ pub fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mu
     };
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, format_names: HashMap::from([("combined".to_string(), "combined".to_string())]), logs: Default::default(), upstreams: HashMap::new(), upstream_names: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_group_names: HashMap::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Later::default(), raised_at_http_end: None, unknown_zones: Vec::new() };
     let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
@@ -909,7 +913,7 @@ pub fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut
                 config.conflicts.extend(proxy_pass_slashes(block));
                 if b.analysis { config.conflicts.extend(location_order(block)) }
                 config.conflicts.extend(skipped_try_files(block));
-                if b.analysis { let mut notes = b.notes(); config.conflicts.extend(fastcgi_traps(block, &b.skips, b.unread, &mut notes)); b.keep(notes) }
+                if b.analysis { let mut notes = b.notes(); config.conflicts.extend(fastcgi_traps(block, &b.skips, !b.unread.is_empty(), &mut notes)); b.keep(notes) }
             }
             "mail" => {
                 b.mails = b.mail(d.block.as_deref().unwrap_or_default())?;
@@ -1106,7 +1110,16 @@ impl Builder<'_> {
     }
 
     fn keep(&self, notes: crate::config::Notes) {
-        for n in notes.into_vec() { self.note(&n.at, n.what) }
+        for n in notes.into_vec() { self.notes.borrow_mut().push(n) }
+    }
+
+    fn all_read(&self, blocks: &[Context]) -> bool {
+        !blocks.iter().any(|&b| self.unread.contains(&Some(b)))
+    }
+
+    fn note_refusal(&self, at: &str, what: String, error: String, certain: bool) {
+        let kind = if certain { NoteKind::Refused { error } } else { NoteKind::Plain };
+        self.notes.borrow_mut().push(Note { kind, ..Note::new(at, what) })
     }
 
     fn resolver_noting(&self, args: &[String], at: &str) -> Result<crate::resolver::Params, String> {

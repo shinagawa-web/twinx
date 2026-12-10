@@ -132,9 +132,18 @@ pub fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
     Ok(Some((name.to_string(), size(n)?)))
 }
 
-pub fn certified(b: &Builder<'_>, servers: &[ReadServer], at: &[&str]) -> Result<(), String> {
+pub fn listens_on_a_name(block: &[Directive]) -> bool {
+    let inner = block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten());
+    inner.filter(|d| d.name == "listen").any(|d| d.args.first().is_some_and(|a| listen_name(a).is_some()))
+}
+
+pub fn certified(b: &Builder<'_>, block: &[Directive], servers: &[ReadServer]) -> Result<(), String> {
+    let at: Vec<&str> = block.iter().filter(|d| d.name == "server").map(|d| d.at.as_str()).collect();
     let mut noted = std::collections::HashSet::new();
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
+    let one_default = !listens_on_a_name(block) || !servers.iter().any(|s| has(s) || s.level.ssl_reject_handshake);
+    let quic: HashSet<&Socket> = servers.iter().flat_map(|s| &s.sockets).filter(|s| s.1).map(|s| &s.0).collect();
+    let certain = one_default && b.all_read(&[Context::Http, Context::HttpServer]);
     let listening: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.listen[..])).into_iter().collect();
     let defaults: HashMap<&Socket, Vec<usize>> = by_address(servers.iter().map(|s| &s.defaults[..])).into_iter().collect();
     for (addr, _) in by_address(servers.iter().map(|s| &s.ssl[..])) {
@@ -144,7 +153,7 @@ pub fn certified(b: &Builder<'_>, servers: &[ReadServer], at: &[&str]) -> Result
         let Some(i) = missing else { continue };
         let what = "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive";
         if !b.analysis { return Err(format!("{what} in {}", at[i])) }
-        if noted.insert(i) { b.note(at[i], what.into()) }
+        if noted.insert(i) { b.note_refusal(at[i], what.into(), what.into(), certain && !quic.contains(addr)) }
     }
     Ok(())
 }

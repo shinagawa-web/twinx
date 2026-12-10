@@ -84,6 +84,16 @@ assert.deepEqual(
   },
 );
 
+const noCertificate = { message: "no \"ssl_certificate\" is defined for the \"listen ... ssl\" directive", file: "nginx.conf", line: 3 };
+const tls = { "nginx.conf": "events { }\nhttp {\n    server {\n        listen 443 ssl;\n    }\n}\n" };
+assert.deepEqual(engine.check(tls, "nginx.conf"), { ...clean, error: noCertificate, refused: true });
+const explained = engine.explain(tls, "nginx.conf", { scheme: "https", host: "example.com", method: "GET", path: "/" });
+assert.deepEqual([explained.error, explained.notes, explained.server?.line], [null, [noCertificate], 3]);
+const partly = engine.check({ "nginx.conf": "events { }\nhttp {\n    server {\n        listen 443 ssl;\n        include tls.conf;\n    }\n}\n" }, "nginx.conf");
+assert.deepEqual([partly.error, partly.refused, partly.notes.at(-1)], [null, false, noCertificate]);
+const wrapped = engine.check({ "site.conf": "server {\n    listen 443 ssl;\n}\n" }, "site.conf");
+assert.deepEqual(wrapped, { ...clean, notes: [{ ...noCertificate, file: "site.conf", line: 1 }], wrapped: true });
+
 const site = { "nginx.conf": "events { }\nhttp {\n    include conf.d/*.conf;\n}\n", "conf.d/site.conf": "server {\n    listen 80 default_server;\n    root /srv;\n    location ~ \\.php$ {\n        return 403;\n    }\n}\n" };
 const denied = { name: "return", value: "403", file: "conf.d/site.conf", line: 5 };
 assert.deepEqual(engine.explain(site, "nginx.conf", { scheme: "http", host: "example.com", method: "GET", path: "/a.php?b" }), {

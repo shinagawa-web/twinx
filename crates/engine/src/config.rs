@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use crate::check::inner_context;
+use crate::nginx_directives::Context;
+
 pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
 
 pub const TOO_LARGE: &str = "is too large to be read here";
@@ -278,11 +281,13 @@ fn fill(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files:
                     end: here.clone(),
                     at: here,
                 };
+                if tok == Tok::Open { notes.enter(&d.name); }
                 stack.last_mut().unwrap().push(d);
                 if tok == Tok::Open { stack.push(Vec::new()); }
             }
             Tok::Close => {
                 if stack.len() == 1 || !words.is_empty() { return Err(format!("unexpected \"}}\" in {}", at(line))); }
+                notes.leave();
                 let inner = stack.pop().unwrap();
                 let d = stack.last_mut().unwrap().last_mut().unwrap();
                 d.block = Some(inner);
@@ -298,9 +303,23 @@ fn fill(text: &[u8], limit: usize, depth: usize, file: &Path, dir: &Path, files:
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum NoteKind {
+    Plain,
+    Unread { inside: Option<Context> },
+    Refused { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Note {
     pub at: String,
     pub what: String,
+    pub kind: NoteKind,
+}
+
+impl Note {
+    pub fn new(at: impl Into<String>, what: impl Into<String>) -> Note {
+        Note { at: at.into(), what: what.into(), kind: NoteKind::Plain }
+    }
 }
 
 impl std::fmt::Display for Note {
@@ -310,23 +329,49 @@ impl std::fmt::Display for Note {
 }
 
 #[derive(Debug, Default)]
-pub struct Notes(Option<Vec<Note>>);
+pub struct Notes {
+    list: Option<Vec<Note>>,
+    blocks: Vec<Option<Context>>,
+}
 
 impl Notes {
     pub fn taking() -> Notes {
-        Notes(Some(Vec::new()))
+        Notes { list: Some(Vec::new()), blocks: Vec::new() }
     }
 
     pub fn analyzing(&self) -> bool {
-        self.0.is_some()
+        self.list.is_some()
     }
 
     pub fn note(&mut self, at: &str, what: String) {
-        if let Some(n) = &mut self.0 { n.push(Note { at: at.to_string(), what }) }
+        self.push(Note::new(at, what))
+    }
+
+    pub fn push(&mut self, note: Note) {
+        if let Some(n) = &mut self.list { n.push(note) }
+    }
+
+    fn unread(&mut self, at: &str, what: String) {
+        let inside = self.inside();
+        self.push(Note { kind: NoteKind::Unread { inside }, ..Note::new(at, what) })
+    }
+
+    fn inside(&self) -> Option<Context> {
+        self.blocks.last().copied().unwrap_or(Some(Context::Main))
+    }
+
+    fn enter(&mut self, block: &str) {
+        if !self.analyzing() { return }
+        let inner = self.inside().and_then(|c| inner_context(c, block));
+        self.blocks.push(inner)
+    }
+
+    fn leave(&mut self) {
+        self.blocks.pop();
     }
 
     pub fn into_vec(self) -> Vec<Note> {
-        self.0.unwrap_or_default()
+        self.list.unwrap_or_default()
     }
 }
 
@@ -335,16 +380,16 @@ fn include(name: &str, depth: usize, dir: &Path, at: &str, source: &impl Files, 
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
         match source.glob(&path) {
-            Some(files) if files.is_empty() && notes.analyzing() && !source.complete() => { notes.note(at, format!("include \"{}\" not read: no matching file was given", path.display())); files }
+            Some(files) if files.is_empty() && notes.analyzing() && !source.complete() => { notes.unread(at, format!("include \"{}\" not read: no matching file was given", path.display())); files }
             Some(files) => files,
-            None if notes.analyzing() => { notes.note(at, format!("include \"{}\" not read: glob() failed", path.display())); Vec::new() }
+            None if notes.analyzing() => { notes.unread(at, format!("include \"{}\" not read: glob() failed", path.display())); Vec::new() }
             None => return Err(format!("glob() \"{}\" failed in {at}", path.display())),
         }
     } else { vec![path] };
     for file in files {
         let (text, _open) = match source.read(&file) {
             Ok(read) => read,
-            Err(e) if notes.analyzing() && !e.ends_with(TOO_MANY_OPEN) && !e.ends_with(TOO_LARGE) => { notes.note(at, format!("include \"{}\" not read: {e}", file.display())); continue }
+            Err(e) if notes.analyzing() && !e.ends_with(TOO_MANY_OPEN) && !e.ends_with(TOO_LARGE) => { notes.unread(at, format!("include \"{}\" not read: {e}", file.display())); continue }
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));

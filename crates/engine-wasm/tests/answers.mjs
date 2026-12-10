@@ -100,6 +100,7 @@ const deep = {
   "groups up to the limit of regex": placed("HttpServer", `location ~ ${"(".repeat(240)}a${")".repeat(240)} { }`),
   "a large repetition": placed("HttpServer", "location ~ \"(\\\\w{1000}){1000}\" { }"),
   "a large hash": placed("Http", "server_names_hash_max_size 9223372036854775807;\nserver { server_name a b; }\nserver { server_name c; }"),
+  "unread includes in blocks with long names": `events { }\n${`${"a".repeat(4000)} {\n`.repeat(30)}${"include x;\n".repeat(17000)}${"}\n".repeat(30)}`,
   "a large weight in stream": placed("StreamUpstream", "hash $remote_addr consistent;\nserver 127.0.0.1:1 weight=100000000;"),
   "a large weight in http": placed("HttpUpstream", "hash $remote_addr consistent;\nserver 127.0.0.1:1 weight=100000000;"),
 };
