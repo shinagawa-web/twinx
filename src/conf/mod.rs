@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,7 +31,9 @@ use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
 use crate::vars::{Escape, Part, Template};
 
 mod stream;
-use stream::{check_stream_variables, named_captures, stream_peer, stream_reads, stream_unimplemented, stream_upstream};
+use stream::check_stream_variables;
+#[cfg(test)]
+use stream::stream_upstream;
 #[macro_use]
 mod backends;
 use backends::fastcgi_traps;
@@ -41,7 +42,7 @@ mod cache;
 use cache::cache_path;
 #[macro_use]
 mod log;
-use log::{log_cache_params, log_escape, log_level, log_parameters, syslog};
+use log::{log_cache_params, log_escape, log_level};
 #[macro_use]
 mod proxy;
 use proxy::proxy_pass_slashes;
@@ -54,7 +55,7 @@ use crate::tls_names::{conf_command_file, conf_commands, protocols, protocols_at
 #[cfg(test)]
 use ssl::{server_conf_commands, ssl_to};
 mod upstream;
-use upstream::{build_upstreams, http_upstream};
+use upstream::http_upstream;
 #[cfg(test)]
 use upstream::peer;
 mod main;
@@ -102,6 +103,13 @@ mod journal;
 mod zone;
 mod plain;
 mod build;
+mod cache_build;
+mod journal_build;
+mod log_build;
+mod plain_build;
+mod upstream_build;
+use upstream_build::build_upstreams;
+mod zone_build;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
@@ -1054,7 +1062,7 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
     let Read { config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
     let mut config: Config = build::Build::build(config, &mut build::Levels::default());
-    let resolvers = plain::build_resolvers(resolvers);
+    let resolvers = plain_build::build_resolvers(resolvers);
     let groups = build_upstreams(upstreams, &resolvers);
     config.upstreams = groups.values().cloned().collect();
     let passes = build_passes(passes, &groups, &build_implicit(implicit));
@@ -1064,25 +1072,25 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     }
     names.unprovided = Arc::clone(unprovided);
     let limit_zones = crate::limit::Zones { req: crate::limit::build_zones(limit_zones.0), conn: crate::limit::build_conn_zones(limit_zones.1), stream_conn: crate::limit::build_conn_zones(stream_conn_zones) };
-    let limits = plain::build_limits(limits, &limit_zones);
-    let cert_caches: plain::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
-    let session_zones: plain::BuiltSessionZones = session_zones.into_keys().map(|name| (name, Default::default())).collect();
+    let limits = plain_build::build_limits(limits, &limit_zones);
+    let cert_caches: plain_build::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
+    let session_zones: plain_build::BuiltSessionZones = session_zones.into_keys().map(|name| (name, Default::default())).collect();
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
-    let zones = Arc::new(cache::cache_zones_of(&zones));
+    let zones = Arc::new(cache_build::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
-    let logs = log::build_logs(list);
+    let logs = log_build::build_logs(list);
     logs.install_main(&mut config, paths, &main_logs);
     let access = logs.access(access, formats);
-    let access_logs: plain::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
-    let error_logs: plain::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
+    let access_logs: plain_build::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
+    let error_logs: plain_build::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
     config.mail = mail::build_servers(mail, &logs, &resolvers);
     let stream_groups = stream::build_groups(stream_groups, &resolvers);
     let stream_clients = ssl::client_slots(stream_clients);
     config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
-    plain::install(&mut config.servers, plain::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
+    plain_build::install(&mut config.servers, plain_build::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
     let clients = ssl::client_slots(clients);
-    plain::install_clients(&mut config.servers, &clients, &cert_caches);
-    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
+    plain_build::install_clients(&mut config.servers, &clients, &cert_caches);
+    let (filled, built) = journal_build::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
     built.install(&mut config);
     match filled {
         Ok(()) => {
