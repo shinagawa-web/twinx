@@ -126,24 +126,23 @@ impl StickyCookie {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Learn {
+#[derive(Debug, Clone, PartialEq)]
+pub struct LearnPlain {
     pub lookup: Vec<Template>,
     pub create: Vec<Template>,
     pub zone: (String, u64),
     pub timeout: u64,
     pub header: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Learn {
+    pub plain: LearnPlain,
     pub memory: OnceLock<&'static crate::shm::Zone>,
 }
 
-impl PartialEq for Learn {
-    fn eq(&self, other: &Learn) -> bool {
-        (&self.lookup, &self.create, &self.zone, self.timeout, self.header) == (&other.lookup, &other.create, &other.zone, other.timeout, other.header)
-    }
-}
-
-impl Learn {
-    pub fn parse(names: &crate::vars::Names, args: &[String]) -> Result<Learn, String> {
+impl LearnPlain {
+    pub fn parse(host: &dyn crate::host::Host, names: &crate::vars::Names, args: &[String]) -> Result<LearnPlain, String> {
         let (mut lookup, mut create, mut zone, mut timeout, mut header) = (Vec::new(), Vec::new(), None, None, false);
         for a in args {
             let var = |v: &str, name: &str| match v.strip_prefix('$') {
@@ -155,7 +154,7 @@ impl Learn {
                 let Some((name, size)) = z.split_once(':') else { return Err("\"sticky\" directive zone size is not specified".into()) };
                 if name.is_empty() { return Err("\"sticky\" directive zone name is not specified".into()) }
                 let size = crate::conf::size(size).map_err(|_| "\"sticky\" directive invalid zone size")?;
-                if size < 8 * crate::conf::page_size() { return Err("\"sticky\" directive zone is too small".into()) }
+                if size < 8 * host.page_size() { return Err("\"sticky\" directive zone is too small".into()) }
                 zone = Some((name.to_string(), size));
             } else if let Some(t) = a.strip_prefix("timeout=") {
                 if timeout.is_some() { return Err("\"sticky\" directive duplicate timeout".into()) }
@@ -173,9 +172,15 @@ impl Learn {
         if lookup.is_empty() { return Err("\"sticky\" directive \"lookup\" parameter is not specified".into()) }
         if create.is_empty() { return Err("\"sticky\" directive \"create\" parameter is not specified".into()) }
         let zone = zone.ok_or("\"sticky\" directive \"zone\" parameter is not specified")?;
-        Ok(Learn { lookup, create, zone, timeout: timeout.unwrap_or(600_000), header, memory: OnceLock::new() })
+        Ok(LearnPlain { lookup, create, zone, timeout: timeout.unwrap_or(600_000), header })
     }
 
+    pub fn build(self) -> Learn {
+        Learn { plain: self, memory: OnceLock::new() }
+    }
+}
+
+impl Learn {
     pub fn server(&self, session: &str) -> Option<String> {
         String::from_utf8(self.memory.get()?.get(session.as_bytes(), crate::clock::msec()).filter(|v| !v.is_empty())?).ok()
     }
@@ -183,7 +188,7 @@ impl Learn {
     pub fn learn(&self, session: &str, create: bool, server: &str) {
         let Some(memory) = self.memory.get() else { return };
         let now = crate::clock::msec();
-        if create || memory.get(session.as_bytes(), now).is_some_and(|v| !v.is_empty()) { memory.put(session.as_bytes(), server.as_bytes(), now + self.timeout); }
+        if create || memory.get(session.as_bytes(), now).is_some_and(|v| !v.is_empty()) { memory.put(session.as_bytes(), server.as_bytes(), now + self.plain.timeout); }
     }
 }
 
@@ -531,7 +536,7 @@ impl Upstream {
     pub fn hashed(&self, client: IpAddr, headers: &[(String, String)], key: impl Fn(&Template) -> String) -> Hashed {
         let cookie = self.sticky_cookie.as_ref().and_then(|c| crate::vars::cookie(headers, &c.name));
         let first = |vars: &[Template]| vars.iter().map(&key).find(|v| !v.is_empty());
-        let session = self.sticky_learn.as_ref().and_then(|l| first(&l.lookup));
+        let session = self.sticky_learn.as_ref().and_then(|l| first(&l.plain.lookup));
         let learned = self.sticky_learn.as_ref().zip(session.as_deref()).and_then(|(l, id)| l.server(id));
         let hint = first(&self.sticky_route).or(cookie).or(learned);
         let hashed = match &self.balance {
@@ -670,7 +675,7 @@ impl Upstream {
         let Some(l) = &self.sticky_learn else { return };
         let Some((id, create)) = created.map(|c| (c, true)).or(looked_up.map(|s| (s.to_string(), false))) else { return };
         let sid = self.peers[i].sticky_id();
-        if l.header { l.learn(&id, create, &sid) } else { held.2 = Some((id, create, sid)) }
+        if l.plain.header { l.learn(&id, create, &sid) } else { held.2 = Some((id, create, sid)) }
     }
 
     pub fn done(&self, i: usize, failed: bool) -> bool {
@@ -841,7 +846,7 @@ mod tests {
     #[test]
     fn a_learned_session_sends_its_requests_to_the_server_that_answered_it() {
         let args = |a: &str| a.split(' ').map(String::from).collect::<Vec<_>>();
-        let mut learn = Learn::parse(&crate::vars::Names::default(), &args("lookup=$arg_x create=$arg_y zone=learn_test:1m timeout=5")).unwrap();
+        let learn = LearnPlain::parse(&crate::host::Os, &crate::vars::Names::default(), &args("lookup=$arg_x create=$arg_y zone=learn_test:1m timeout=5")).unwrap().build();
         let _ = learn.memory.set(crate::shm::zone("learn test", 1 << 20).unwrap());
         let mut u = Upstream::new(vec![Peer::new(SocketAddr::from(([127, 0, 0, 1], 1))), Peer::new(SocketAddr::from(([127, 0, 0, 1], 2)))]);
         u.sticky_learn = Some(Arc::new(learn));
@@ -861,7 +866,7 @@ mod tests {
         u.learn(0, None, Some("s"), &mut held);
         drop(held);
         assert_eq!(u.sticky_learn.as_ref().unwrap().server("s"), Some(u.peers[0].sticky_id()));
-        let err = |a: &str| Learn::parse(&declared(), &args(a)).unwrap_err();
+        let err = |a: &str| LearnPlain::parse(&crate::host::Os, &declared(), &args(a)).unwrap_err();
         assert_eq!(err("create=$a zone=z:1m"), "\"sticky\" directive \"lookup\" parameter is not specified");
         assert_eq!(err("lookup=$a zone=z:1m"), "\"sticky\" directive \"create\" parameter is not specified");
         assert_eq!(err("lookup=$a create=$b"), "\"sticky\" directive \"zone\" parameter is not specified");
@@ -870,7 +875,8 @@ mod tests {
         assert_eq!(err("lookup=$a create=$b zone=z"), "\"sticky\" directive zone size is not specified");
         assert_eq!(err("lookup=$a create=$b zone=z:1m timeout=0"), "\"sticky\" directive invalid timeout");
         assert_eq!(err("lookup=$a create=$b zone=z:1m bad"), "unknown parameter \"bad\"");
-        let expiring = Learn { timeout: 1, ..u.sticky_learn.as_deref().unwrap().clone() };
+        let mut expiring = u.sticky_learn.as_deref().unwrap().clone();
+        expiring.plain.timeout = 1;
         expiring.learn("e", true, "x");
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(expiring.server("e"), None);

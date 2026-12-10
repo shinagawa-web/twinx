@@ -78,7 +78,7 @@ pub(super) struct HttpUpstream {
     pub resolver: Option<(usize, Duration)>,
     pub sticky_route: Vec<Template>,
     pub sticky_cookie: Option<crate::upstream::StickyCookie>,
-    pub sticky_learn: Option<crate::upstream::Learn>,
+    pub sticky_learn: Option<crate::upstream::LearnPlain>,
 }
 
 impl HttpUpstream {
@@ -87,7 +87,7 @@ impl HttpUpstream {
         (upstream.name, upstream.keepalive, upstream.balance) = (self.name, self.keepalive, self.balance);
         upstream.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
         upstream.resolver = self.resolver.and_then(|(id, timeout)| resolvers.get(&id).map(|r| (Arc::clone(r), timeout)));
-        (upstream.sticky_route, upstream.sticky_cookie, upstream.sticky_learn) = (self.sticky_route, self.sticky_cookie, self.sticky_learn.map(Arc::new));
+        (upstream.sticky_route, upstream.sticky_cookie, upstream.sticky_learn) = (self.sticky_route, self.sticky_cookie, self.sticky_learn.map(|l| Arc::new(l.build())));
         upstream
     }
 }
@@ -116,7 +116,7 @@ impl Load {
             }
             Load::Learn { group, at } => {
                 let Some(learn) = groups.get(&group).and_then(|up| up.sticky_learn.as_ref()) else { return Ok(()) };
-                let _ = learn.memory.set(crate::shm::zone(&format!("http sticky {}", learn.zone.0), learn.zone.1).map_err(|m| format!("{m} in {at}"))?);
+                let _ = learn.memory.set(crate::shm::zone(&format!("http sticky {}", learn.plain.zone.0), learn.plain.zone.1).map_err(|m| format!("{m} in {at}"))?);
                 Ok(())
             }
         }
@@ -130,9 +130,9 @@ impl Builder<'_> {
     }
 }
 
-pub(super) fn apply_sticky(up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str) -> Result<(), String> {
+pub(super) fn apply_sticky(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str) -> Result<(), String> {
     match args[0].as_str() {
-        "learn" => up.sticky_learn = Some(crate::upstream::Learn::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
+        "learn" => up.sticky_learn = Some(crate::upstream::LearnPlain::parse(host, names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
         "cookie" => up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
         _ => up.sticky_route = args[1..].iter().map(|a| Template::parse_in(names, a).map_err(|e| format!("{e} in {at}"))).collect::<Result<_, _>>()?,
     }
