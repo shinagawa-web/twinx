@@ -28,7 +28,7 @@ mod listen;
 use listen::{listen, listen_addr, listen_name, listen_ports, listening, so_keepalive};
 #[macro_use]
 mod log;
-use log::{log_cache, log_cache_params, log_escape, log_level, log_parameters, syslog};
+use log::{log_cache_params, log_escape, log_level, log_parameters, syslog};
 #[macro_use]
 mod proxy;
 use proxy::proxy_pass_slashes;
@@ -1122,7 +1122,8 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let stream_groups = stream::build_groups(stream_groups, &resolvers);
     let stream_clients = ssl::client_slots(stream_clients);
     config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
-    plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches, &session_zones, &resolvers), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
+    plain::install_shared(&mut config.servers, plain::Shared { quic_keys: &quic_keys, cert_caches: &cert_caches, session_zones: &session_zones, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
+    plain::install(&mut config.servers, &plain, (&passes, &limits, &access_logs, &error_logs));
     let clients = ssl::client_slots(clients);
     plain::install_clients(&mut config.servers, &clients, &cert_caches);
     let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));

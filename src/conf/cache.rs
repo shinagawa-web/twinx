@@ -89,6 +89,7 @@ pub(super) const CACHE_DIRECTIVES: &[Spec] = &[
 
 macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub log_cache: K::LogCache,
+    pub open_log_file_cache: Option<(usize, log::LogCachePlain)>,
     pub body_temp_path: PathBuf,
     pub body_temp_levels: Vec<usize>,
     pub fastcgi_store: Option<Option<Template>>,
@@ -106,6 +107,7 @@ macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub uwsgi_temp_path: PathBuf,
     pub uwsgi_temp_levels: Vec<usize> = vec![1, 2],
     pub fastcgi_cache: K::CacheZone,
+    pub fastcgi_cache_name: Option<(usize, String)>,
     pub fastcgi_cache_key: Option<Template>,
     pub fastcgi_cache_valid: Vec<(Option<u16>, Duration)>,
     pub fastcgi_cache_bypass: Vec<Template>,
@@ -120,6 +122,7 @@ macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub fastcgi_cache_lock_age: Duration = crate::cache::LOCK_TIMEOUT,
     pub fastcgi_cache_max_range_offset: Option<u64>,
     pub proxy_cache: K::CacheZone,
+    pub proxy_cache_name: Option<(usize, String)>,
     pub proxy_cache_lock: bool,
     pub proxy_cache_lock_timeout: Duration = crate::cache::LOCK_TIMEOUT,
     pub proxy_cache_lock_age: Duration = crate::cache::LOCK_TIMEOUT,
@@ -141,8 +144,10 @@ macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_store: Option<Option<Template>>,
     pub proxy_store_access: u32 = 0o600,
     pub open_file_cache: K::FileCache,
+    pub open_file_cache_params: Option<(usize, (usize, u64))>,
     pub open_file_cache_use: crate::ofc::Use = crate::ofc::Use { valid: 60, min_uses: 1, errors: false },
     pub scgi_cache: K::CacheZone,
+    pub scgi_cache_name: Option<(usize, String)>,
     pub scgi_cache_key: Option<Template>,
     pub scgi_cache_valid: Vec<(Option<u16>, Duration)>,
     pub scgi_cache_bypass: Vec<Template>,
@@ -157,6 +162,7 @@ macro_rules! cache_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub scgi_cache_lock_age: Duration = crate::cache::LOCK_TIMEOUT,
     pub scgi_cache_max_range_offset: Option<u64>,
     pub uwsgi_cache: K::CacheZone,
+    pub uwsgi_cache_name: Option<(usize, String)>,
     pub uwsgi_cache_key: Option<Template>,
     pub uwsgi_cache_valid: Vec<(Option<u16>, Duration)>,
     pub uwsgi_cache_bypass: Vec<Template>,
@@ -242,8 +248,8 @@ pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
     (levels.iter().sum::<usize>() <= 10).then_some(levels)
 }
 
-pub(super) fn file_cache(args: &[String]) -> Result<Option<Arc<crate::ofc::Cache>>, String> {
-    Ok(file_cache_params(args)?.map(|(max, inactive)| Arc::new(crate::ofc::Cache::new(max, inactive))))
+pub(super) fn file_cache_of((max, inactive): (usize, u64)) -> Arc<crate::ofc::Cache> {
+    Arc::new(crate::ofc::Cache::new(max, inactive))
 }
 
 pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>, String> {
@@ -287,7 +293,7 @@ impl Builder<'_> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {
-            "open_log_file_cache" => _ = log_cache_params(&d.args).map_err(at)?,
+            "open_log_file_cache" => level.open_log_file_cache = log_cache_params(&d.args).map_err(at)?.map(|params| (std::ptr::from_ref(d) as usize, params)),
             "scgi_temp_path" => {
                 level.scgi_temp_path = self.path(&d.args[0]);
                 level.scgi_temp_levels = temp_levels(&d.args[1..]).ok_or_else(invalid)?;
@@ -299,7 +305,10 @@ impl Builder<'_> {
                 self.temp_path(&d.args[0], &level.uwsgi_temp_levels, Some(&d.at))?;
             }
             "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
-            "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => self.cache_zone_check(&d.name, &d.args[0]).map_err(at)?,
+            "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
+                self.cache_zone_check(&d.name, &d.args[0]).map_err(at)?;
+                *match d.name.as_str() { "proxy_cache" => &mut level.proxy_cache_name, "scgi_cache" => &mut level.scgi_cache_name, "uwsgi_cache" => &mut level.uwsgi_cache_name, _ => &mut level.fastcgi_cache_name } = Some((std::ptr::from_ref(d) as usize, d.args[0].clone()));
+            }
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {
                 let valid = block.iter().filter(|v| v.name == d.name).map(|v| seconds(&v.args[v.args.len() - 1]).and_then(|t| crate::cache::valid(&v.args[..v.args.len() - 1], t)).map_err(|e| format!("{e} in {}", v.at)));
                 let valid = valid.collect::<Result<Vec<_>, _>>()?.concat();
@@ -376,7 +385,7 @@ impl Builder<'_> {
             "scgi_max_temp_file_size" => level.scgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
             "uwsgi_temp_file_write_size" => level.uwsgi_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "uwsgi_max_temp_file_size" => level.uwsgi_max_temp_file_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-            "open_file_cache" => _ = file_cache_params(&d.args).map_err(at)?,
+            "open_file_cache" => level.open_file_cache_params = file_cache_params(&d.args).map_err(at)?.map(|params| (std::ptr::from_ref(d) as usize, params)),
             "open_file_cache_valid" => level.open_file_cache_use.valid = seconds(&d.args[0]).map_err(|_| invalid())?.as_secs(),
             "open_file_cache_min_uses" => level.open_file_cache_use.min_uses = Some(&d.args[0]).filter(|a| !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit())).and_then(|a| a.parse::<i64>().ok())
                 .ok_or_else(|| at("\"open_file_cache_min_uses\" directive invalid number".into()))? as u64,

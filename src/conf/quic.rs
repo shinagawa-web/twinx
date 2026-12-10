@@ -16,6 +16,7 @@ macro_rules! quic_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub quic_retry: bool,
     pub quic_gso: bool,
     pub quic_host_key: K::QuicHostKey,
+    pub quic_host_key_id: Option<usize>,
     pub http3: bool = true,
     pub http3_hq: bool,
     pub http3_max_concurrent_streams: u64 = 128,
@@ -32,7 +33,7 @@ impl Builder<'_> {
             "http3_max_concurrent_streams" => level.http3_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "quic_active_connection_id_limit" => level.quic_active_connection_id_limit = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             "quic_gso" => level.quic_gso = flag(d).map_err(at)?,
-            "quic_host_key" => self.quic_host_key(d)?,
+            "quic_host_key" => level.quic_host_key_id = Some(self.quic_host_key(d)?),
             "http3_stream_buffer_size" => level.http3_stream_buffer_size = size(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?,
             _ => return Ok(false),
         }
@@ -41,13 +42,13 @@ impl Builder<'_> {
 }
 
 impl Builder<'_> {
-    pub(super) fn quic_host_key(&mut self, d: &Directive) -> Result<(), String> {
+    pub(super) fn quic_host_key(&mut self, d: &Directive) -> Result<usize, String> {
         let id = std::ptr::from_ref(d) as usize;
         let path = self.path(&d.args[0]);
         let load = Load { path: path.clone(), at: d.at.clone(), id };
         let key = if self.analysis { self.journal.push(super::journal::Event::Load(super::journal::Phase::Directive, super::journal::Load::File(load))); None } else { Some(load.read()?) };
         self.quic_keys.insert(id, (path, key));
-        Ok(())
+        Ok(id)
     }
 }
 

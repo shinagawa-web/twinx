@@ -177,6 +177,7 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub max_ranges: Option<usize>,
     pub etag: bool = true,
     pub resolver: K::Resolver,
+    pub resolver_id: Option<usize>,
     pub resolver_timeout: Duration = Duration::from_secs(30),
     pub send_timeout: Duration = Duration::from_secs(60),
     pub sendfile: bool,
@@ -268,7 +269,9 @@ impl Builder<'_> {
             }
             "resolver" => {
                 let params = self.resolver_noting(&d.args, &d.at).map_err(at)?;
-                self.resolvers.insert(std::ptr::from_ref(d) as usize, params);
+                let id = std::ptr::from_ref(d) as usize;
+                self.resolvers.insert(id, params);
+                level.resolver_id = Some(id);
             }
             "resolver_timeout" => level.resolver_timeout = millis(&d.args[0]).map_err(at)?,
             "send_timeout" => level.send_timeout = millis(&d.args[0]).map_err(at)?,
