@@ -47,7 +47,7 @@ pub struct AccessLog {
     pub format: Arc<Format>,
     pub condition: Option<Vec<Piece>>,
     pub gzip: Option<u32>,
-    pub buffer: Option<crate::log::Slot>,
+    pub buffer: Option<Arc<crate::log::Buffer>>,
 }
 
 #[derive(Debug, Clone)]
@@ -763,7 +763,7 @@ impl Session<'_> {
             let skip = log.condition.as_ref().map(|c| self.eval(c, &now)).is_some_and(|c| c.is_empty() || c == b"0");
             if skip { continue }
             let mut line = self.line(&log.format, &now);
-            let buffer = log.buffer.as_ref().and_then(|b| b.get());
+            let buffer = log.buffer.as_ref();
             if let (None, Some(level)) = (buffer, log.gzip) { line = crate::log::gzip(&line, level) }
             match (&log.target, buffer) {
                 (Target::File(_), Some(buffer)) => buffer.write(&line),
