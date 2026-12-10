@@ -56,16 +56,17 @@ pub fn tokenize(b: &[u8]) -> Result<Vec<(Tok, usize)>, (String, usize)> {
                 out.push((Tok::Word(unescape(utf8(&raw, start)?)), start));
             }
             _ => {
-                let (start, mut raw, mut var) = (i, Vec::new(), false);
+                let (start, first, mut raw, mut var) = (i, line, Vec::new(), false);
                 while i < b.len() && !b" \t\r\n;".contains(&b[i]) {
                     let opens = b[i] == b'{' && i > start && b[i - 1] == b'$';
-                    if !var && !opens && b"{}".contains(&b[i]) { break; }
+                    if !var && !opens && b[i] == b'{' { break; }
                     if b[i] == b'\\' && i + 1 < b.len() { raw.push(b[i]); i += 1; }
+                    line += (b[i] == b'\n') as usize;
                     var = (var && b[i] != b'}') || opens;
                     raw.push(b[i]);
                     i += 1;
                 }
-                out.push((Tok::Word(unescape(utf8(&raw, line)?)), line));
+                out.push((Tok::Word(unescape(utf8(&raw, first)?)), first));
                 continue;
             }
         }
@@ -468,6 +469,25 @@ mod tests {
         let d = p("a \"b\nc\" 'd\r\ne';\nf;").unwrap();
         assert_eq!(d[0].args, ["b\nc", "d\r\ne"]);
         assert_eq!((d[1].name.as_str(), d[1].at.as_str()), ("f", "t.conf:4"));
+    }
+
+    #[test]
+    fn a_closing_brace_ends_a_block_only_where_a_word_can_start() {
+        assert_eq!(args("a b}c d} e}};"), ["b}c", "d}", "e}}"]);
+        assert_eq!(args("a ${v}} $v} b\\}c;"), ["${v}}", "$v}", "b\\}c"]);
+        assert_eq!(args("a x} { }"), ["x}"]);
+        assert_eq!(args("a x}{}"), ["x}"]);
+        let d = p("a {b c};}\nd;").unwrap();
+        assert_eq!(d[0].block.as_ref().unwrap()[0].args, ["c}"]);
+        assert_eq!((d[1].name.as_str(), d[1].at.as_str()), ("d", "t.conf:2"));
+    }
+
+    #[test]
+    fn an_escaped_newline_stays_in_an_unquoted_word_and_counts_as_a_line() {
+        let d = p("a b\\\nc \\\nd;\ne\\\nf;\ng;").unwrap();
+        assert_eq!(d[0].args, ["b\\\nc", "\\\nd"]);
+        let got: Vec<(&str, &str)> = d.iter().map(|d| (d.name.as_str(), d.at.as_str())).collect();
+        assert_eq!(got, [("a", "t.conf:1"), ("e\\\nf", "t.conf:4"), ("g", "t.conf:6")]);
     }
 
     #[test]
