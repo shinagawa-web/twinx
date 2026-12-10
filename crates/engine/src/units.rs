@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use crate::config::Directive;
+use crate::template::Part;
+use crate::vars::{Names, Template};
 
 pub fn size(s: &str) -> Result<u64, String> {
     scaled(s, &[("", 1), ("k", 1 << 10), ("K", 1 << 10), ("m", 1 << 20), ("M", 1 << 20)])
@@ -51,4 +53,30 @@ pub fn millis(s: &str) -> Result<Duration, String> {
     }
     let total = value.checked_mul(1000).and_then(|v| total.checked_add(v)).filter(|_| valid).ok_or("invalid value")?;
     Ok(Duration::from_millis(total as u64))
+}
+
+pub fn size_value(names: &Names, s: &str) -> Result<Template, String> {
+    let t = Template::parse_in(names, s)?;
+    if t.0.iter().all(|p| matches!(p, Part::Text(_))) { size(s)?; }
+    Ok(t)
+}
+
+pub fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy, write, max): (Option<usize>, Option<usize>, usize)) -> Result<(), String> {
+    let largest = first.max(size);
+    let busy = busy.unwrap_or(2 * largest);
+    let least = |name| format!("\"{m}_{name}\" must be equal to or greater than the maximum of the value of \"{m}_buffer_size\" and one of the \"{m}_buffers\"");
+    if count < 2 { return Err(format!("there must be at least 2 \"{m}_buffers\"")); }
+    if busy < largest { return Err(least("busy_buffers_size")); }
+    if busy > (count - 1).wrapping_mul(size) { return Err(format!("\"{m}_busy_buffers_size\" must be less than the size of all \"{m}_buffers\" minus one buffer")); }
+    if write.is_some_and(|n| n < largest) { return Err(least("temp_file_write_size")); }
+    if max != 0 && max < largest { return Err(format!("\"{m}_max_temp_file_size\" must be equal to zero to disable temporary files usage or must be equal to or greater than the maximum of the value of \"{m}_buffer_size\" and one of the \"{m}_buffers\"")); }
+    Ok(())
+}
+
+pub fn pool_size(name: &str, n: u64) -> Result<u64, String> {
+    match name {
+        "request_pool_size" | "connection_pool_size" | "http2_pool_size" if n < 112 => Err("the pool size must be no less than 112".into()),
+        "request_pool_size" | "connection_pool_size" | "http2_pool_size" if n % 16 != 0 => Err("the pool size must be a multiple of 16".into()),
+        _ => Ok(n),
+    }
 }

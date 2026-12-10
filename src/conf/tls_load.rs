@@ -1,22 +1,7 @@
 use std::path::PathBuf;
 
 use crate::tls_names::conf_commands;
-
-pub const BUILTIN: usize = 20480;
-
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Stapling {
-    pub verify: bool,
-    pub responder: Option<String>,
-    pub file: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Ocsp {
-    pub leaf: bool,
-    pub responder: Option<String>,
-    pub cache: Option<String>,
-}
+pub use twinx_engine::tls::{BUILTIN, Ocsp, SessionOptions, Stapling};
 
 pub(super) enum Load {
     Dhparam(PathBuf),
@@ -159,22 +144,6 @@ pub(super) fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result
     let groups = done.groups.as_deref().map(crate::tls_names::curves).transpose()?;
     crate::tls_names::usable(protocols)?;
     Ok((ClientPlan { protocols, suites, groups, files, no_tickets: done.tickets == Some(false), ktls: done.ktls == Some(true) }, trusted))
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionOptions {
-    pub tickets: bool,
-    pub cache: bool,
-    pub builtin: usize,
-    pub zone: Option<String>,
-    pub timeout: u64,
-    pub early_data: bool,
-}
-
-impl Default for SessionOptions {
-    fn default() -> SessionOptions {
-        SessionOptions { tickets: true, cache: false, builtin: BUILTIN, zone: None, timeout: 300, early_data: false }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

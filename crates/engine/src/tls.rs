@@ -1,5 +1,37 @@
 use std::path::{Path, PathBuf};
 
+pub const BUILTIN: usize = 20480;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Stapling {
+    pub verify: bool,
+    pub responder: Option<String>,
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ocsp {
+    pub leaf: bool,
+    pub responder: Option<String>,
+    pub cache: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionOptions {
+    pub tickets: bool,
+    pub cache: bool,
+    pub builtin: usize,
+    pub zone: Option<String>,
+    pub timeout: u64,
+    pub early_data: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> SessionOptions {
+        SessionOptions { tickets: true, cache: false, builtin: BUILTIN, zone: None, timeout: 300, early_data: false }
+    }
+}
+
 pub fn key_path(prefix: &Path, key: &str) -> PathBuf {
     if ["engine:", "store:"].iter().any(|s| key.starts_with(s)) { PathBuf::from(key) } else { prefix.join(key) }
 }

@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
-pub use twinx_engine::piece::{template_with, Piece};
+pub use twinx_engine::piece::{Format, Piece, template_with};
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, points};
 
 use crate::vars::Escape;
@@ -20,12 +20,6 @@ const BUFFER: usize = 16384;
 pub enum Target {
     File(Arc<crate::log::Log>),
     Path(Vec<Piece>),
-}
-
-#[derive(Debug)]
-pub struct Format {
-    pub line: Vec<Piece>,
-    pub escape: Escape,
 }
 
 #[derive(Debug)]
