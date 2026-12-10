@@ -1,6 +1,6 @@
 use super::*;
 use super::super::journal::{replay, Block, Event, Load, Phase};
-use super::super::{log, main, quic, shm, ssl, upstream, zone};
+use super::super::{log, main, quic, shm, ssl, stream, upstream, zone};
 
 #[test]
 fn replay_stops_at_the_first_failing_load() {
@@ -412,4 +412,80 @@ fn http_stream_and_mail_share_one_session_cache_and_keep_it_on_a_reload_of_the_s
     for store in stores(&first).iter().chain(&stores(&second)) { assert_eq!(store.get(b"id"), Some(b"session".to_vec())) }
     for store in &stores(&resized) { assert_eq!(store.get(b"id"), None) }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+const STREAM_GROUPS: &str = "events { }\nstream {\nresolver 127.0.0.1:5353;\nserver { listen 127.0.0.1:9000; proxy_pass late; }\nserver { listen 127.0.0.1:9001; proxy_pass LATE; }\nserver { listen 127.0.0.1:9002; proxy_pass $server_port; }\nserver { listen 127.0.0.1:9003; proxy_pass $server_addr; }\nserver { listen 127.0.0.1:9004; proxy_pass 127.0.0.1:1; }\nupstream Late {\nzone d9e_late 1m;\nhash $remote_addr consistent;\nserver 127.0.0.1:8081;\nserver example.net:80 resolve;\n}\nupstream plain {\nzone d9e_plain 1m;\nleast_conn;\nserver 127.0.0.1:8082;\n}\nupstream unshared {\nrandom two;\nserver 127.0.0.1:8083;\n}\n}";
+
+fn read_stream_groups(notes: Option<&mut Vec<crate::config::Note>>) -> super::super::Read {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = parse(STREAM_GROUPS, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, notes).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    read
+}
+
+fn stream_group_loads(journal: Vec<Event>) -> Vec<stream::GroupLoad> {
+    journal.into_iter().filter_map(|e| match e { Event::Load(Phase::CycleEnd, Load::StreamGroup(l)) => Some(l), _ => None }).collect()
+}
+
+fn stream_group_filled(g: &crate::stream_proxy::Group) -> (bool, bool) {
+    (format!("{g:?}").contains("conns: Conns([0], OnceLock([0]))"), g.memory.get().is_some())
+}
+
+#[test]
+fn stream_upstream_loads_name_their_group() {
+    let expected = [
+        stream::GroupLoad::Zone { group: "Late".into(), at: "t.conf:9".into() },
+        stream::GroupLoad::Zone { group: "plain".into(), at: "t.conf:15".into() },
+        stream::GroupLoad::Resolve { group: "Late".into(), zone: "d9e_late".into(), size: 1 << 20 },
+    ];
+    let read = read_stream_groups(None);
+    assert_eq!(read.stream_groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Late", "plain", "unshared"]);
+    assert_eq!(read.stream.iter().map(|s| s.level.pass_group.as_deref()).collect::<Vec<_>>(), [Some("Late"), Some("Late"), None, None, None]);
+    assert_eq!(stream_group_loads(read.journal), expected);
+    assert!(stream_group_loads(read_stream_groups(Some(&mut Vec::new())).journal).is_empty());
+}
+
+#[test]
+fn a_stream_upstream_load_fills_only_the_group_it_names() {
+    let groups = stream::build_groups(read_stream_groups(None).stream_groups);
+    let filled = || groups.iter().map(|g| stream_group_filled(g)).collect::<Vec<_>>();
+    assert_eq!(filled(), [(false, false), (false, false), (false, false)]);
+    stream::GroupLoad::Zone { group: "plain".into(), at: "t.conf:15".into() }.run(&groups).unwrap();
+    assert_eq!(filled(), [(false, false), (true, false), (false, false)]);
+    stream::GroupLoad::Resolve { group: "Late".into(), zone: "d9e_late".into(), size: 1 << 20 }.run(&groups).unwrap();
+    assert_eq!(filled(), [(false, true), (true, false), (false, false)]);
+    assert_eq!(stream::GroupLoad::Zone { group: "none".into(), at: "t.conf:9".into() }.run(&groups), Ok(()));
+}
+
+#[test]
+fn stream_servers_variable_passes_and_loads_share_one_group_and_a_second_build_keeps_its_memory() {
+    let build = || super::super::build_read(read_stream_groups(None), &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    let (first, second) = (build(), build());
+    for config in [&first, &second] {
+        let s = &config.stream;
+        let group = s[0].group.as_ref().unwrap();
+        assert!(Arc::ptr_eq(group, s[1].group.as_ref().unwrap()) && Arc::ptr_eq(group, &s[2].groups[0]));
+        assert!(Arc::ptr_eq(&s[2].groups, &s[3].groups));
+        assert!(s[2].group.is_none() && s[0].groups.is_empty() && s[4].group.is_none() && s[4].groups.is_empty());
+        assert_eq!(s[2].groups.iter().map(|g| stream_group_filled(g)).collect::<Vec<_>>(), [(true, true), (true, false), (false, false)]);
+        assert!(matches!(&group.balance, crate::stream_proxy::Balance::Consistent(_, points) if points.len() == 160));
+        assert!(matches!(s[2].groups[1].balance, crate::stream_proxy::Balance::LeastConn) && matches!(s[2].groups[2].balance, crate::stream_proxy::Balance::Random(true)));
+        assert!(group.resolver.is_some() && s[2].groups[1].resolver.is_none());
+    }
+    let (a, b) = (first.stream[0].group.as_ref().unwrap(), second.stream[0].group.as_ref().unwrap());
+    assert!(!Arc::ptr_eq(a, b));
+    assert!(std::ptr::eq(*a.memory.get().unwrap(), *b.memory.get().unwrap()));
+}
+
+#[test]
+fn failing_stream_upstream_zones_keep_their_errors_and_order() {
+    let groups = "upstream u {\nzone d9e_huge 1000000000m;\nserver example.net:80 resolve;\n}\nupstream v {\nzone d9e_big 1000000000m;\nserver example.net:80 resolve;\n}\n";
+    let e = build_text(&format!("stream {{\nresolver 127.0.0.1:5353;\n{groups}}}")).unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" for zone \"d9e_huge\""), "{e}");
+    let e = build_text(&format!("stream {{\nresolver 127.0.0.1:5353;\n{groups}limit_conn_zone $remote_addr zone=d9e_conn:1000000000m;\n}}")).unwrap_err();
+    assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:11"), "{e}");
+    let e = build_text(&format!("stream {{\nresolver 127.0.0.1:5353;\n{groups}server {{ listen 127.0.0.1:9000;\nproxy_pass U:81; }}\n}}")).unwrap_err();
+    assert_eq!(e, "upstream \"U\" may not have port 81 in t.conf:12");
 }
