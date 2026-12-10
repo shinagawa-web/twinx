@@ -343,10 +343,10 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineO
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct Mem(Vec<(&'static str, &'static str)>);
+    pub(crate) struct Mem(pub(crate) Vec<(&'static str, &'static str)>);
 
     impl Files for Mem {
         fn read(&self, path: &Path) -> Result<(Vec<u8>, impl Sized), String> {

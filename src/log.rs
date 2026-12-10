@@ -7,27 +7,15 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use crate::conf::Level;
-use crate::vars::{Escape, Render, Request, Sent, Template};
+pub use twinx_engine::log::*;
 
-#[derive(Debug)]
-pub struct Format {
-    pub line: Template,
-    pub escape: Escape,
-}
+use crate::conf::Level;
+use crate::vars::{Render, Request, Sent, Template};
 
 #[derive(Debug)]
 pub struct Log {
     pub file: std::sync::OnceLock<File>,
     pub syslog: Option<Syslog>,
-}
-
-#[derive(Debug, PartialEq)]
-pub struct Syslog {
-    pub facility: usize,
-    pub severity: Option<usize>,
-    pub tag: String,
-    pub hostname: Option<String>,
 }
 
 #[cfg(test)]
@@ -37,22 +25,20 @@ impl Log {
     }
 }
 
-impl Syslog {
-    fn message(&self, line: &[u8]) -> Vec<u8> {
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        let level = || std::str::from_utf8(line.get(20..)?).ok()?.strip_prefix('[')?.split(']').next();
-        let severity = self.severity.or_else(|| Some(7 - crate::conf::LEVELS.iter().position(|l| Some(*l) == level())?)).unwrap_or(3);
-        let host = self.hostname.as_ref().map(|h| format!("{h} ")).unwrap_or_default();
-        let head = format!("<{}>{} {host}{}: ", self.facility * 8 + severity, crate::clock::local().format("%b %e %H:%M:%S"), self.tag);
-        [head.as_bytes(), line].concat()
-    }
+fn message(syslog: &Syslog, line: &[u8]) -> Vec<u8> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let level = || std::str::from_utf8(line.get(20..)?).ok()?.strip_prefix('[')?.split(']').next();
+    let severity = syslog.severity.or_else(|| Some(7 - crate::conf::LEVELS.iter().position(|l| Some(*l) == level())?)).unwrap_or(3);
+    let host = syslog.hostname.as_ref().map(|h| format!("{h} ")).unwrap_or_default();
+    let head = format!("<{}>{} {host}{}: ", syslog.facility * 8 + severity, crate::clock::local().format("%b %e %H:%M:%S"), syslog.tag);
+    [head.as_bytes(), line].concat()
 }
 
 impl Log {
     pub fn write_all(&self, line: &[u8]) -> std::io::Result<()> {
         let Some(mut file) = self.file.get() else { return Ok(()) };
         match &self.syslog {
-            Some(s) => file.write(&s.message(line)).map(drop),
+            Some(s) => file.write(&message(s, line)).map(drop),
             None => file.write_all(line),
         }
     }
@@ -232,8 +218,8 @@ mod tests {
             let got = String::from_utf8(buf[..n].to_vec()).unwrap();
             assert!(got.starts_with(pri) && got.ends_with(&format!(" h t: {}", line.trim_end())), "{got}");
         }
-        assert!(String::from_utf8(syslog(Some(6), None).message(b"a\n")).unwrap().starts_with("<14>"));
-        let bare = String::from_utf8(syslog(Some(6), None).message(b"a\n")).unwrap();
+        assert!(String::from_utf8(message(&syslog(Some(6), None), b"a\n")).unwrap().starts_with("<14>"));
+        let bare = String::from_utf8(message(&syslog(Some(6), None), b"a\n")).unwrap();
         assert!(bare.ends_with(" t: a") && bare.len() == "<14>Dec  3 01:00:00 t: a".len(), "{bare}");
         let file = Log::file(OpenOptions::new().write(true).open("/dev/null").unwrap());
         file.write_all(b"line\n").unwrap();
