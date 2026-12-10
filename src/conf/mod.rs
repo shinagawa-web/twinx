@@ -730,7 +730,8 @@ pub struct SslTo {
     pub protocols: [bool; 2],
     pub ciphers: Option<String>,
     pub conf_commands: Vec<(String, String)>,
-    pub tls: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>>,
+    pub tls_id: Option<usize>,
+    pub tls: Option<ssl::ClientSlot>,
 }
 
 #[derive(Debug)]
@@ -922,6 +923,7 @@ struct Builder<'a> {
     access_logs: plain::AccessLogs,
     error_logs: plain::ErrorLogs,
     cert_caches: plain::CertCaches,
+    clients: Vec<bool>,
     names: crate::vars::Names,
     set: Vec<String>,
     skips: Skips,
@@ -1048,6 +1050,7 @@ struct Read {
     access_logs: plain::AccessLogs,
     error_logs: plain::ErrorLogs,
     cert_caches: plain::CertCaches,
+    clients: usize,
     session_zones: HashMap<String, u64>,
     zones: cache::CacheZones,
     stream: Vec<stream::StreamRead>,
@@ -1077,18 +1080,18 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     };
     let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default });
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), clients: b.clients.len(), session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, upstreams, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, upstreams, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
     let groups = build_upstreams(upstreams);
     config.upstreams = groups.values().cloned().collect();
     let passes = build_passes(passes, &groups, &build_implicit(implicit));
@@ -1108,7 +1111,9 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let stream_groups = stream::build_groups(stream_groups);
     config.stream = stream::build_servers(stream, &limit_zones.stream_conn, stream_logs, stream_maps, &stream_groups, (&cert_caches, &session_zones));
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches, &session_zones), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
-    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones), &zones, (&groups, &stream_groups));
+    let clients = ssl::client_slots(clients);
+    plain::install_clients(&mut config.servers, &clients);
+    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients), &zones, (&groups, &stream_groups));
     built.install(&mut config);
     match filled {
         Ok(()) => {
@@ -1418,17 +1423,18 @@ impl Builder<'_> {
     }
 
     fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) -> Result<(), String> {
-        let after = if own { None } else { s.tls.clone() };
-        if after.as_ref().is_some_and(|t| t.get().is_some()) { return Ok(()) }
+        let after = s.tls_id.filter(|_| !own);
+        if after.is_some_and(|id| self.clients[id]) { return Ok(()) }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
         let fixed = names.as_ref().and_then(|(c, k)| text(c).zip(text(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
         s.certificate_vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
-        let analyzing = self.analysis;
-        let load = ssl::ClientLoad { ssl: SslTo { tls: None, ..s.clone() }, fixed, used, module: module.to_string(), analyzing };
-        let slot = Arc::new(std::sync::OnceLock::new());
-        s.tls = Some(slot.clone());
-        let load = ssl::Load::Client { load: Box::new(load), slot, after };
-        if analyzing { load.run(&self.names) } else { self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load))); Ok(()) }
+        let load = ssl::ClientLoad { commands: s.conf_commands.clone(), protocols: s.protocols, fixed, password: s.password_file.clone(), verify: (s.verify, s.trusted_certificate.clone(), s.crl.clone(), s.verify_depth), ciphers: s.ciphers.clone(), reuse: s.session_reuse, server_name: s.server_name, used, module: module.to_string(), analyzing: self.analysis };
+        let id = self.clients.len();
+        self.clients.push(self.analysis && ssl::client(&load)?.is_some());
+        s.tls_id = Some(id);
+        let phase = if self.analysis { journal::Phase::Directive } else { journal::Phase::BlockEnd(journal::Block::Http) };
+        self.journal.push(journal::Event::Load(phase, journal::Load::Tls(ssl::Load::Client { load: Box::new(load), id, after })));
+        Ok(())
     }
 
     fn template(&self, s: &str) -> Result<Template, String> {

@@ -421,7 +421,7 @@ pub(super) enum Load {
     Dhparam(PathBuf),
     Ciphers { list: String, protocols: [bool; 2], at: String },
     Server { load: Box<ServerLoad>, commands: Vec<(String, String)>, strict: bool, dhparam: Option<PathBuf>, cache: Option<usize> },
-    Client { load: Box<ClientLoad>, slot: Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>, after: Option<Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>> },
+    Client { load: Box<ClientLoad>, id: usize, after: Option<usize> },
     OcspZone { name: String, size: u64, at: String },
     Mail(Box<MailLoad>),
     Stream(Box<StreamLoad>),
@@ -470,12 +470,25 @@ pub(super) struct MailLoad {
     pub(super) server: ServerLoad,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct ClientLoad {
-    pub(super) ssl: SslTo,
+    pub(super) commands: Vec<(String, String)>,
+    pub(super) protocols: [bool; 2],
     pub(super) fixed: Option<(PathBuf, PathBuf)>,
+    pub(super) password: Option<PathBuf>,
+    pub(super) verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
+    pub(super) ciphers: Option<String>,
+    pub(super) reuse: bool,
+    pub(super) server_name: bool,
     pub(super) used: bool,
     pub(super) module: String,
     pub(super) analyzing: bool,
+}
+
+pub type ClientSlot = Arc<std::sync::OnceLock<Arc<rustls::ClientConfig>>>;
+
+pub(super) fn client_slots(count: usize) -> Vec<ClientSlot> {
+    (0..count).map(|_| ClientSlot::default()).collect()
 }
 
 impl SslTo {
@@ -484,27 +497,28 @@ impl SslTo {
     }
 }
 
-fn client(load: ClientLoad) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
-    let ClientLoad { ssl: s, fixed, used, module, analyzing } = load;
-    let mut protocols = s.protocols;
-    let done = match conf_commands(&format!("{module}_ssl_conf_command"), &s.conf_commands, &mut protocols) {
+pub(super) fn client(load: &ClientLoad) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
+    let ClientLoad { commands, protocols: given, fixed, password, verify: v, ciphers, reuse, server_name, used, module, analyzing } = load;
+    let (used, analyzing) = (*used, *analyzing);
+    let mut protocols = *given;
+    let done = match conf_commands(&format!("{module}_ssl_conf_command"), commands, &mut protocols) {
         Err(e) if used => return Err(e),
-        done => done.unwrap_or_else(|_| { protocols = s.protocols; Commanded::default() }),
+        done => done.unwrap_or_else(|_| { protocols = *given; Commanded::default() }),
     };
     let fixed = match (done.files[0].last().cloned(), done.files[1].last().cloned()) {
-        (None, None) => fixed,
-        (c, k) => fixed.map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
+        (None, None) => fixed.clone(),
+        (c, k) => fixed.clone().map(|(fc, fk)| (c.clone().unwrap_or(fc), k.clone().unwrap_or(fk))).or(c.zip(k)),
     };
-    let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), s.password_file.as_deref()));
-    if s.verify && s.trusted_certificate.is_none() && used { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
-    let verify = (s.verify && !analyzing).then(|| crate::tls::verify(s.trusted_certificate.as_deref(), s.crl.as_deref(), s.verify_depth)).transpose()?;
-    let suites = match done.ciphers.as_deref().or(s.ciphers.as_deref()).map(crate::tls::ciphers) {
+    let cert = fixed.as_ref().filter(|_| !analyzing).map(|(c, k)| (c.as_path(), k.as_path(), password.as_deref()));
+    if v.0 && v.1.is_none() && used { return Err(format!("no {module}_ssl_trusted_certificate for {module}_ssl_verify")) }
+    let verify = (v.0 && !analyzing).then(|| crate::tls::verify(v.1.as_deref(), v.2.as_deref(), v.3)).transpose()?;
+    let suites = match done.ciphers.as_deref().or(ciphers.as_deref()).map(crate::tls::ciphers) {
         Some(Err(e)) if used => return Err(e.replace("\"ssl_ciphers\"", &format!("\"{module}_ssl_ciphers\""))),
         suites => suites.and_then(Result::ok),
     };
     let suites = suites.or_else(|| done.tls13.is_some().then(|| rustls::crypto::ring::DEFAULT_CIPHER_SUITES.to_vec())).map(|all| crate::tls::with_tls13(all, done.tls13.as_deref()));
     let commanded = crate::tls::Commanded { suites, groups: done.groups, no_tickets: done.tickets == Some(false), ktls: done.ktls == Some(true) };
-    match crate::tls::client_suites((s.session_reuse, s.server_name, protocols), commanded, cert, verify) {
+    match crate::tls::client_suites((*reuse, *server_name, protocols), commanded, cert, verify) {
         Ok(tls) => Ok(Some(tls)),
         Err(e) if used => Err(e),
         Err(_) => Ok(None),
@@ -526,6 +540,7 @@ pub(super) struct Built {
     quic_keys: super::quic::BuiltKeys,
     limit_zones: crate::limit::Zones,
     session_zones: super::plain::BuiltSessionZones,
+    clients: Vec<ClientSlot>,
     servers: Vec<Option<crate::tls::ServerTls>>,
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
@@ -550,6 +565,10 @@ impl Built {
 
     pub(super) fn with_session_zones(self, session_zones: super::plain::BuiltSessionZones) -> Built {
         Built { session_zones, ..self }
+    }
+
+    pub(super) fn with_clients(self, clients: Vec<ClientSlot>) -> Built {
+        Built { clients, ..self }
     }
 
     pub(super) fn session_zones(&self) -> &super::plain::BuiltSessionZones {
@@ -610,12 +629,12 @@ impl Load {
                 built_tls.servers.push(built);
                 Ok(())
             }
-            Load::Client { load, slot, after } => {
-                let built = match after.as_ref().and_then(|a| a.get()) {
+            Load::Client { load, id, after } => {
+                let built = match after.and_then(|a| built_tls.clients.get(a)).and_then(|a| a.get()) {
                     Some(config) => Some(config.clone()),
-                    None => client(*load)?,
+                    None => client(&load)?,
                 };
-                if let Some(config) = built { let _ = slot.set(config); }
+                if let Some((slot, config)) = built_tls.clients.get(id).zip(built) { let _ = slot.set(config); }
                 Ok(())
             }
             Load::OcspZone { name, size, at } => crate::ocsp::zone(&name, size).map_err(|e| format!("{e} in {at}")),
