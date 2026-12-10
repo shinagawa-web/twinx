@@ -126,9 +126,10 @@ sub requests {
 			or die "Can't connect to nginx: $!\n";
 
 		$s->autoflush(1);
-		print $s 'POST ' . $uri . " HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a"
+		print $s +(@$body ? 'POST ' : 'GET ') . $uri . " HTTP/1.1\x0d\x0aHost: localhost\x0d\x0a"
 			. "Connection: close\x0d\x0a"
-			. 'Content-Length: ' . length(join '', @$body) . "\x0d\x0a\x0d\x0a";
+			. (@$body ? 'Content-Length: ' . length(join '', @$body) . "\x0d\x0a" : '')
+			. "\x0d\x0a";
 
 		my @left = @$body;
 		print $s shift @left if @left;

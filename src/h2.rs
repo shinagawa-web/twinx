@@ -766,7 +766,7 @@ pub async fn serve(config: Arc<Config>, mut stream: Stream, mut buf: Vec<u8>, ad
 pub enum End { Whole, #[default] Closed, Failed }
 
 #[derive(Debug, Default)]
-pub struct Ending { pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: bool, pub moved: Option<std::time::Instant> }
+pub struct Ending { pub end: End, pub why: String, pub trailers: Vec<(String, String)>, pub bodiless: bool, pub ended: Arc<tokio::sync::Notify>, conn: Option<Conn>, home: Option<Home>, pub sent: Option<std::time::Instant>, pub moved: Option<std::time::Instant>, pub heard: Option<std::time::Instant> }
 
 type Home = (Arc<Upstream>, crate::upstream::Addr, usize, Option<Duration>);
 
@@ -842,7 +842,6 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
             (at, window, stream_window, data_sent) = (at + n, window - n as i64, stream_window - n as i64, data_sent + 9 + n as u64);
         }
         pending.drain(..at);
-        if ended { slot.lock().unwrap().sent = true; }
         let (frames, had) = (std::mem::take(&mut out), buf.len());
         if !frames.is_empty() && !deaf {
             tokio::select! {
@@ -851,6 +850,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
             }
             if buf.len() > had { continue }
         }
+        if ended { slot.lock().unwrap().sent.get_or_insert_with(std::time::Instant::now); }
         got.reserve(4096);
         tokio::select! {
             n = pipe.read_buf(&mut buf), if rest.is_none() => if n.unwrap_or(0) == 0 {
@@ -867,6 +867,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                 return
             },
         }
+        slot.lock().unwrap().heard = Some(std::time::Instant::now());
         let (mut to_pipe, mut head_end, mut done, mut reset, mut failed) = (Vec::new(), 0, false, false, false);
         let mut why = String::new();
         while got.len() >= 9 {
@@ -908,6 +909,7 @@ pub async fn upstream(mut conn: Conn, mut pipe: tokio::io::DuplexStream, scheme:
                     *of += i64::from(word(0) & 0x7fff_ffff);
                     failed = *of > MAX_WINDOW;
                     if failed { why = "upstream sent too large window update".to_string(); }
+                    if !ended { slot.lock().unwrap().moved = Some(std::time::Instant::now()); }
                 }
                 HEADERS | CONTINUATION if sid == id => {
                     let (first, mut so_far) = answer.take().unwrap_or((flags, Vec::new()));
@@ -1302,12 +1304,12 @@ mod tests {
                 while !frames(&got).iter().any(|f| f.0 == PING) { server.read_buf(&mut got).await.unwrap(); }
                 ours.write_all(b"2\r\nab\r\n1;e\r\nc\r\n0\r\n\r\n").await.unwrap();
                 while !frames(&got).iter().any(|f| f.0 == DATA) { server.read_buf(&mut got).await.unwrap(); }
-                assert!(!slot.lock().unwrap().sent);
+                assert!(slot.lock().unwrap().sent.is_none());
                 out.clear();
                 frame(&mut out, WINDOW_UPDATE, 0, 1, &[0, 0, 0, 10]);
                 server.write_all(&out).await.unwrap();
                 while !frames(&got).iter().any(|f| f.0 == DATA && f.1 == END_STREAM) { server.read_buf(&mut got).await.unwrap(); }
-                assert!(slot.lock().unwrap().sent);
+                assert!(slot.lock().unwrap().sent.is_some());
                 let sent = frames(&got);
                 let kinds: Vec<_> = sent.iter().map(|f| (f.0, f.1)).collect();
                 assert_eq!(kinds, [(SETTINGS, 0), (WINDOW_UPDATE, 0), (HEADERS, END_HEADERS), (SETTINGS, ACK), (PING, ACK), (DATA, 0), (DATA, END_STREAM)]);
