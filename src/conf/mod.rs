@@ -34,9 +34,9 @@ mod proxy;
 use proxy::proxy_pass_slashes;
 #[macro_use]
 mod ssl;
-use ssl::{certified, conf_command_file, conf_commands, protocols, protocols_at, server_conf_commands, small_ssl_buffer, verify_client};
+use ssl::{certified, conf_command_file, conf_commands, protocols, protocols_at, small_ssl_buffer, verify_client};
 #[cfg(test)]
-use ssl::ssl_to;
+use ssl::{server_conf_commands, ssl_to};
 mod upstream;
 use upstream::{build_upstreams, http_upstream};
 #[cfg(test)]
@@ -1234,8 +1234,9 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "stream" => {
                 let block = d.block.as_deref().unwrap_or_default();
                 b.streams = b.stream(block).map_err(|e| hash_error_first(b.host, block, e))?;
-                b.journal.push(journal::Event::End(journal::Block::Stream));
-                config.warnings.extend(numbers_and_maps(b.host, block)?);
+                let hashes = numbers_and_maps(b.host, block);
+                if b.analysis || hashes.is_ok() { b.journal.push(journal::Event::End(journal::Block::Stream)) }
+                config.warnings.extend(hashes?);
                 variables_hash(b.host, block, true, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = b.streams.iter()
                     .map(|s| if s.level.names.is_empty() && s.level.name_regexes.is_empty() { vec![String::new()] } else { s.level.names.clone() }).collect();

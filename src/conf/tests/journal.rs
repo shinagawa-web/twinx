@@ -574,3 +574,98 @@ fn stream_servers_share_the_client_tls_they_inherit() {
         assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
     }
 }
+
+const SERVER_TLS: &str = "ssl_certificate c.crt; ssl_certificate_key c.key; ssl_password_file p; ssl_protocols TLSv1.2; ssl_ciphers HIGH; ssl_prefer_server_ciphers on; ssl_ecdh_curve X25519; ssl_session_cache shared:d10d:1m; ssl_session_timeout 7s; ssl_session_tickets off; ssl_session_ticket_key t.key; ssl_verify_client on; ssl_verify_depth 3; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256; ssl_conf_command Options KTLS; ssl_conf_command Certificate d.crt; ssl_conf_command PrivateKey d.key;";
+
+fn server_loads(text: &str) -> Vec<ssl::Load> {
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    read.journal.into_iter().filter_map(|e| match e { Event::Load(Phase::BlockEnd(_), Load::Tls(l)) => Some(l), _ => None }).collect()
+}
+
+#[test]
+fn server_tls_loads_hold_plain_options_in_http_stream_and_mail() {
+    let path = |name: &str| Path::new("/p").join(name);
+    let command = |name: &str, value: &str| (name.to_string(), value.to_string());
+    let commands = [command("Ciphersuites", "TLS_AES_128_GCM_SHA256"), command("Options", "KTLS"), command("Certificate", "/p/d.crt"), command("PrivateKey", "/p/d.key")];
+    let sessions = ssl::SessionOptions { tickets: false, cache: true, builtin: crate::tls::BUILTIN, zone: Some("d10d".into()), timeout: 7, early_data: false };
+    let options = ssl::ServerOptions { verify: true, sessions, compress: false, ciphers: Some("HIGH".into()), protocols: [true, false], prefer: true, curves: Some("X25519".into()), crl: Some(path("crl.pem")), depth: 3, ocsp: None, ticket_keys: vec![path("t.key")], stapling: None, client_ca: Some(path("ca.crt")) };
+    let expected = ssl::ServerLoad { files: vec![(path("c.crt"), path("c.key"))], passwords: Some(path("p")), named: None, trust: vec![path("ca.crt")], options };
+
+    let http = server_loads(&format!("events {{ }} http {{ server {{ listen 127.0.0.1:8443 ssl; {SERVER_TLS} }} }}"));
+    let http: Vec<_> = http.into_iter().filter_map(|l| match l { ssl::Load::Server { load, commands, .. } => Some((*load, commands)), _ => None }).collect();
+    assert_eq!(http, [(ssl::ServerLoad { named: Some(PathBuf::from("/p")), ..expected.clone() }, commands.to_vec())]);
+
+    let stream = server_loads(&format!("events {{ }} stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {SERVER_TLS} }} }}"));
+    let stream: Vec<_> = stream.into_iter().filter_map(|l| match l { ssl::Load::Stream(l) => Some((l.server, l.commands)), _ => None }).collect();
+    assert_eq!(stream, [(ssl::ServerLoad { named: Some(PathBuf::from("/p")), ..expected.clone() }, commands.to_vec())]);
+
+    let mail = server_loads(&format!("events {{ }} mail {{ auth_http 127.0.0.1:80; server {{ listen 127.0.0.1:8993 ssl; protocol imap; {SERVER_TLS} }} }}"));
+    let mail: Vec<_> = mail.into_iter().filter_map(|l| match l { ssl::Load::Mail(l) => Some((l.server, l.commands, l.ciphers)), _ => None }).collect();
+    let plain = ssl::ServerLoad { options: ssl::ServerOptions { ciphers: None, ..expected.options.clone() }, ..expected };
+    assert_eq!(mail, [(plain, commands.to_vec(), Some(("HIGH".to_string(), "t.conf:1".to_string())))]);
+}
+
+#[test]
+fn plain_server_options_build_the_session_zone_they_name() {
+    let sessions = ssl::SessionOptions::of(&crate::tls::Sessions::default(), Some("d10d".into()));
+    let options = ssl::ServerOptions { verify: false, sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
+    let zones = HashMap::from([("d10d".to_string(), crate::tls::SessionZone::default()), ("other".to_string(), crate::tls::SessionZone::default())]);
+    let built = options.clone().build(&zones);
+    assert!(built.sessions.zone.is_some_and(|z| Arc::ptr_eq(&z, &zones["d10d"])));
+    assert!(built.sessions.tickets && !built.sessions.cache && built.sessions.timeout == 300 && built.tls13.is_none() && !built.ktls);
+    assert!(options.build(&HashMap::new()).sessions.zone.is_none());
+}
+
+const STREAM_CERT: &str = "ssl_certificate /nonexistent/twinx-journal/s.crt; ssl_certificate_key /nonexistent/twinx-journal/s.key;";
+
+#[test]
+fn a_wrong_stream_cipher_is_reported_when_stream_ends() {
+    let cipher = format!("server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} ssl_verify_client on;\nssl_ciphers NOSUCH-CIPHER; }}");
+    let wrong = "SSL_CTX_set_cipher_list(\"NOSUCH-CIPHER\") failed in t.conf:2";
+    let fails = |rest: &str| build_text(&format!("stream {{ {cipher} {rest}")).unwrap_err();
+    assert_eq!(fails("}"), wrong);
+    let good = cipher.replace("ssl_verify_client on;", "");
+    let fails = |rest: &str| build_text(&format!("stream {{ {good} {rest}")).unwrap_err();
+    for rest in ["}", "server { listen 127.0.0.1:8444 ssl; return a; ssl_certificate c.crt; } }", "server { listen 127.0.0.1:8444 ssl; return a; } }", "} http { log_not_found bogus; }"] { assert_eq!(fails(rest), wrong, "{rest}") }
+    let e = fails("server { listen 127.0.0.1:8082 ipv6only=bad; return a; } }");
+    assert!(e.contains("ipv6only"), "{e}");
+    assert_eq!(fails("\nmap_hash_max_size bad; }"), "\"map_hash_max_size\" directive invalid number in t.conf:3");
+}
+
+#[test]
+fn a_failing_stream_certificate_wins_over_a_stream_conf_command_and_a_later_cipher() {
+    for rest in ["ssl_conf_command NumTickets 1; }", "} server { listen 127.0.0.1:8444 ssl; return a; ssl_certificate c.crt; ssl_certificate_key c.key; ssl_ciphers NOSUCH-CIPHER; }"] {
+        let e = build_text(&format!("stream {{ server {{ listen 127.0.0.1:8443 ssl; return a; {STREAM_CERT} {rest} }}")).unwrap_err();
+        assert!(e.contains("/nonexistent/twinx-journal/s.crt"), "{e}");
+    }
+}
+
+#[test]
+fn a_wrong_stream_conf_command_is_refused_with_certificates_in_variables() {
+    let variable = "listen 127.0.0.1:8443 ssl; return a; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key;";
+    for (command, error) in [("Protocol TLSv1.4", "SSL_CONF_cmd(\"Protocol\", \"TLSv1.4\") failed"), ("NumTickets 1", "\"NumTickets\" in \"ssl_conf_command\" is not implemented by twinx")] {
+        assert_eq!(build_text(&format!("stream {{ server {{ {variable} ssl_conf_command {command}; }} }}")).unwrap_err(), error);
+    }
+    let c = build_text(&format!("stream {{ server {{ {variable} ssl_conf_command certificate d.crt; ssl_conf_command privatekey d.key; }} }}")).unwrap();
+    assert_eq!(c.stream[0].cert_vars.as_ref().unwrap().0.len(), 2);
+    assert!(c.stream[0].tls.is_some());
+}
+
+#[test]
+fn ocsp_cache_zones_are_recorded_at_their_directive_in_both_modes() {
+    for text in ["events { } http {\nssl_ocsp_cache shared:d10d:1m; server { listen 127.0.0.1:8080; } }", "events { } stream {\nssl_ocsp_cache shared:d10d:1m; server { listen 127.0.0.1:9000; return a; } }"] {
+        let main = parse(text, Path::new("t.conf")).unwrap();
+        for analyzing in [false, true] {
+            let mut notes = Vec::new();
+            let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, analyzing.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+            let zones: Vec<_> = read.journal.into_iter().filter_map(|e| match e { Event::Load(phase, Load::Tls(ssl::Load::OcspZone { name, size, at })) => Some((phase, name, size, at)), _ => None }).collect();
+            assert_eq!(zones, [(Phase::Directive, "d10d".to_string(), 1 << 20, "t.conf:2".to_string())]);
+        }
+    }
+    for block in ["http", "stream"] {
+        let text = format!("{block} {{\nssl_ocsp_cache shared:huge:1000000000m;\n}}");
+        for e in [build_text(&text).unwrap_err(), analyzed(&text).0.unwrap_err()] { assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(" in t.conf:2"), "{e}") }
+    }
+}
