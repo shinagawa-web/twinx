@@ -1,6 +1,6 @@
 # twinx-engine for WebAssembly
 
-The nginx configuration parser, the directive and variable tables and the check of `twinx check`, for a browser or node. Each twinx release has it as `twinx-engine-wasm-<version>.tgz`.
+The nginx configuration parser, the directive and variable tables, and the checks of `twinx check` and `twinx explain`, for a browser or node. Each twinx release has it as `twinx-engine-wasm-<version>.tgz`.
 
 ```js
 import init, { check, explain } from "@shinagawa-web/twinx-engine";
@@ -21,11 +21,21 @@ const answer = check({ "nginx.conf": text, "conf.d/site.conf": site }, "nginx.co
 | `ignored` | parameters that are read and have no effect |
 | `conflicts` | settings that cancel each other, such as a server name used twice |
 | `refused` | `true` when `twinx check` would end with exit code 1 for this answer |
-| `wrapped` | `true` when the main file has no `http` or `events` block and was read as the inside of an `http` block |
+| `wrapped` | `true` when the main file has no `http`, `events`, `stream` or `mail` block and was read as the inside of a `server` block (it has a `location`, and everything in it may stand in `server`) or else of an `http` block |
 
 `error` and the entries of the lists have `message`, `file` and `line`. `file` and `line` are `null` when the message has no place.
 
 The check sees only the given files. It has no DNS, users or groups, and it does not try to allocate shared memory zones. A file, host name or user it would need becomes a note that starts with `not checked:`, `include "..." not read:` or `host "..." not resolved`, not an error.
+
+Some things can be missing only because the file that has them was not given. They are an error in a main file, and a note when `wrapped` is `true` or an `include` that was not read could hold them:
+
+- the `ssl_certificate` of a `listen ... ssl` or of `starttls`, and in mail its key
+- the log format an `access_log` names
+- in stream, the servers of an `upstream`, and the `upstream` that a `proxy_pass` without a port names
+
+A missing certificate in http or stream also stays a note when a server listens on a host name and the default server depends on its address.
+
+Give all the files a pattern such as `conf.d/*.conf` matches. With some of them given the `include` counts as read, and a setting in a missing one can make the answer wrong.
 
 ## The answer of `explain`
 
@@ -54,4 +64,6 @@ The location is the one for the URI as received. `explain` follows no rewrite an
 
 Blocks can be nested 32 deep, includes 128 deep, and the text read through all includes can be 4 MiB. Beyond that the answer is an error. A check blocks its thread: a typical configuration takes about a millisecond, 1 MB of `server` blocks 0.25 to 0.35 seconds and 4 MB about a second. A page that takes any text should call `check` in a worker.
 
-Regular expressions are read as nginx's PCRE2 reads them, with look-around, backreferences, atomic groups and possessive quantifiers. These are valid in nginx but an error here: conditional groups `(?(1)...)`, recursion and subpattern calls, verbs such as `(*UTF8)`, `\p`, `\X` and `\C`, the flags `J`, `U` and `n` in patterns that need look-around or the like, and look-behind of variable length.
+Regular expressions are read as nginx's PCRE2 reads them, with look-around, backreferences, atomic groups and possessive quantifiers. These are valid in nginx but an error here: conditional groups `(?(1)...)`, recursion and subpattern calls, verbs such as `(*UTF8)`, `\X` and `\C`, the flags `J`, `U` and `n` in patterns that need look-around or the like, and look-behind of variable length.
+
+`\p` and `\P` are always an error in `location`. In `map`, `rewrite`, `if` and `server_name` they are read when they name a general category, such as `\p{L}` or `\p{Lu}`. There they are an error with a script, such as `\p{Greek}`, and in patterns that need look-around, backreferences or atomic groups.

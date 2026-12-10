@@ -41,7 +41,7 @@ fn proxy_upstream_and_body_settings() {
     let e = build_text("http { server { expires modified 1h; location / { expires $arg_e; } } }").unwrap();
     assert!(e.servers[0].level.expires.is_some() && e.servers[0].locations[0].level.expires.is_some());
     let e = build_text("http { expires bad; }").unwrap_err();
-    assert_eq!(e, "invalid value \"bad\" in t.conf:1");
+    assert_eq!(e, "\"expires\" directive invalid value in t.conf:1");
 }
 
 #[test]

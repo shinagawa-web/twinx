@@ -84,6 +84,7 @@ impl Builder<'_> {
     pub fn mail(&mut self, block: &[Directive]) -> Result<Vec<MailRead>, String> {
         use crate::mail::Starttls;
         let top = self.mail_level(block, MAIL, MailLevel::default())?;
+        let all_read = self.all_read(&[Context::Mail, Context::MailServer]);
         let mut servers = Vec::new();
         let mut seen: Vec<SocketAddr> = Vec::new();
         for d in block.iter().filter(|d| d.name == "server") {
@@ -95,12 +96,20 @@ impl Builder<'_> {
             let error_log = l.error_log.clone().unwrap_or_else(|| self.errors.clone());
             let starttls = l.starttls.as_ref().filter(|s| s.0 != Starttls::Off).map(|s| ("starttls", &s.1));
             if let Some((mode, at)) = ssl_at.as_ref().map(|at| ("listen ... ssl", at)).or(starttls) {
-                if l.certificates.is_empty() { return Err(format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive in {at}")) }
+                if l.certificates.is_empty() {
+                    let what = format!("no \"ssl_certificate\" is defined for the \"{mode}\" directive");
+                    if !self.analysis || all_read { return Err(format!("{what} in {at}")) }
+                    self.note(at, what);
+                }
                 if [1, 2].contains(&l.verify) && l.client_certificate.is_none() && l.trusted_certificate.is_none() { return Err("no ssl_client_certificate or ssl_trusted_certificate for ssl_verify_client".into()) }
+            }
+            if let Some((cert, at)) = l.certificates.get(l.keys.len()) {
+                let what = format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.display());
+                if !self.analysis { return Err(format!("{what} in {at}")) }
+                if ssl_at.is_some() || starttls.is_some() { self.note_refusal(at, what.clone(), what, all_read) }
             }
             if !l.certificates.is_empty() && !self.analysis {
                 let keys = &l.keys;
-                if keys.len() < l.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\" in {}", l.certificates[keys.len()].0.display(), l.certificates[keys.len()].1)) }
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
                 let trust: Vec<PathBuf> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();

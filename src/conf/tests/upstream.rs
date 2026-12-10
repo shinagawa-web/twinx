@@ -13,6 +13,13 @@ fn implicit_upstreams() {
 fn locations_and_peers() {
     let p = peer(&crate::host::Os, &["127.0.0.1:1".into(), "max_fails=3".into(), "fail_timeout=5s".into()], false).unwrap();
     assert_eq!((p.max_fails, p.fail_timeout, p.weight, p.backup), (3, 5, 1, false));
+    let with = |a: &str| peer(&crate::host::Os, &["127.0.0.1:1".into(), a.into()], false);
+    for (value, secs) in [("0", 0), ("7", 7), ("5m", 300), ("1h", 3600), ("1d", 86_400), ("1m30s", 90), ("1m30", 90), ("9223372036854775807", i64::MAX as u64)] {
+        assert_eq!(with(&format!("fail_timeout={value}")).unwrap().fail_timeout, secs, "{value}");
+    }
+    for a in ["fail_timeout=", "fail_timeout=s", "fail_timeout=5ss", "fail_timeout=5ms", "fail_timeout=30s1m", "fail_timeout=1m1m", "fail_timeout=-1", "fail_timeout=9223372036854775808", "fail_timeout=213503982334602d", "weight=5s", "max_fails=3s", "max_conns=2s"] {
+        assert_eq!(with(a).unwrap_err(), format!("invalid parameter \"{a}\""));
+    }
     assert!(peer(&crate::host::Os, &["127.0.0.1:1".into(), "down".into()], false).unwrap().down);
     let drained = |args: &[&str]| peer(&crate::host::Os, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), false).map(|p| (p.down, p.drain));
     assert_eq!((drained(&["127.0.0.1:1", "drain"]), drained(&["127.0.0.1:1", "drain", "down"]), drained(&["127.0.0.1:1", "down", "drain"])), (Ok((true, true)), Ok((true, false)), Ok((true, true))));

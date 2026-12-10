@@ -16,7 +16,7 @@ pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, St
         let invalid = || format!("invalid parameter \"{a}\"");
         let (name, value) = a.split_once('=').ok_or_else(invalid)?;
         let slot = values.iter_mut().find(|v| v.0 == name).ok_or_else(invalid)?;
-        slot.1 = value.trim_end_matches('s').parse().map_err(|_| invalid())?;
+        slot.1 = if name == "fail_timeout" { seconds(value).ok().map(|t| t.as_secs()) } else { value.parse().ok() }.ok_or_else(invalid)?;
         if name == "weight" && slot.1 == 0 { return Err(invalid()); }
     }
     let [weight, max_fails, fail_timeout, max_conns] = values.map(|v| v.1);

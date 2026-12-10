@@ -142,7 +142,7 @@ pub const HTTP_NOTES: &[(&str, &str, &str)] = &[
 pub fn expires(names: &crate::vars::Names, args: &[String]) -> Result<Template, String> {
     let (value, t) = (args.join(" "), Template::parse_in(names, &args.join(" "))?);
     let literal = t.0.iter().all(|p| matches!(p, crate::vars::Part::Text(_)));
-    if literal && crate::expires::parse(&value).is_none() { return Err(format!("invalid value \"{value}\"")); }
+    if literal && crate::expires::parse(&value).is_none() { return Err("\"expires\" directive invalid value".into()); }
     Ok(t)
 }
 

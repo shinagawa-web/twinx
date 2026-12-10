@@ -75,6 +75,10 @@ fn access_log_parameters_and_cache() {
         ("access_log a.log combined gzip=10;", "invalid compression level \"10\""),
         ("access_log a.log combined buffer=x;", "invalid buffer size \"x\""),
         ("access_log a.log combined flush=x;", "invalid flush time \"x\""),
+        ("access_log a.log combined buffer=0;", "invalid buffer size \"0\""),
+        ("access_log a.log combined gzip buffer=0k;", "invalid buffer size \"0k\""),
+        ("access_log a.log combined buffer=4k flush=0;", "invalid flush time \"0\""),
+        ("access_log a.log combined buffer=4k flush=0ms;", "invalid flush time \"0ms\""),
         ("access_log a.log combined bad;", "invalid parameter \"bad\""),
         ("access_log l_$host.log combined buffer=4k;", "buffered logs cannot have variables in name"),
         ("access_log l_$host.log combined gzip;", "buffered logs cannot have variables in name"),
@@ -127,6 +131,9 @@ fn access_log_is_built_from_its_plain_value() {
         assert!(c.servers[0].level.access_log.is_empty(), "{logs}");
     }
     assert!(build_text("http { access_log logs/a.log nope; }").unwrap_err().contains("unknown log format \"nope\" in t.conf:1"));
+    let found = |name: &str| format!("{:?}", build_text(&format!("http {{ log_format Main $uri; log_format main $host; log_format Combined $uri; access_log logs/$host.log {name}; server {{ listen 127.0.0.1:8080; }} }}")).unwrap().servers[0].level.access_log[0].format);
+    assert_eq!((found("main"), found("MAIN"), found("Combined")), (found("Main"), found("Main"), found("combined")));
+    assert_ne!(found("main"), found("combined"));
 }
 
 #[test]

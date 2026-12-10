@@ -14,7 +14,7 @@ pub fn parse_time(s: &str) -> Option<i64> {
         if c.is_ascii_digit() { (number, unit) = (number + &c.to_string(), false); continue; }
         if c == ' ' && unit { continue; }
         let i = UNITS.iter().position(|u| u.0 == c).filter(|i| *i >= next)?;
-        (next, unit) = (i, true);
+        (next, unit) = (i + 1, true);
         total = std::mem::take(&mut number).parse::<i64>().ok()?.checked_mul(UNITS[i].1)?.checked_add(total)?;
     }
     let rest = if number.is_empty() { 0 } else { number.parse::<i64>().ok()? };
@@ -44,7 +44,8 @@ mod tests {
     #[test]
     fn times_go_from_the_largest_unit() {
         assert_eq!(parse_time("1h30m"), Some(5400));
-        assert_eq!(parse_time("1m1m30"), Some(150));
+        assert_eq!(parse_time("1m30"), Some(90));
+        for s in ["1m1m30", "1y1y", "1h1h", "5ss", "1s1s"] { assert_eq!(parse_time(s), None, "{s}") }
         assert_eq!(parse_time("30s1m"), None);
         assert_eq!(parse_time("1d1y"), None);
         assert_eq!(parse_time("1m 30s"), Some(90));
