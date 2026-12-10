@@ -310,3 +310,59 @@ fn an_http_upstream_defined_after_its_use_is_shared_and_keeps_its_zones_on_a_rel
     assert!(std::ptr::eq(*a.memory.get().unwrap(), *b.memory.get().unwrap()));
     assert!(std::ptr::eq(*a.sticky_learn.as_ref().unwrap().memory.get().unwrap(), *b.sticky_learn.as_ref().unwrap().memory.get().unwrap()));
 }
+
+fn plain_loads<T>(text: &str, notes: Option<&mut Vec<crate::config::Note>>, pick: fn(Load) -> Option<T>) -> Vec<T> {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let read = super::super::read(&main, &dir, &crate::host::Os, notes).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    read.journal.into_iter().filter_map(|e| match e { Event::Load(Phase::CycleEnd, load) => pick(load), _ => None }).collect()
+}
+
+#[test]
+fn limit_zone_loads_name_their_zone() {
+    use crate::limit::{Kind, ZoneLoad};
+    let text = "events { } http {\nlimit_conn_zone $uri zone=c:1m;\nlimit_req_zone $uri zone=r:2m rate=1r/s;\nlimit_req_zone $uri zone=c:1m;\nserver { listen 127.0.0.1:8080; }\n}\nstream {\nlimit_conn_zone $remote_addr zone=c:3m;\nserver { listen 127.0.0.1:9000; return a; }\n}";
+    let load = |kind, zone: &str, size: u64, line: usize| ZoneLoad { kind, zone: zone.into(), size: size << 20, at: format!("t.conf:{line}") };
+    let expected = [load(Kind::Req, "r", 2, 3), load(Kind::Req, "c", 1, 4), load(Kind::Conn, "c", 1, 2), load(Kind::StreamConn, "c", 3, 8)];
+    let pick = |l| if let Load::Limit(l) = l { Some(l) } else { None };
+    assert_eq!(plain_loads(text, None, pick), expected);
+    assert_eq!(plain_loads(text, Some(&mut Vec::new()), pick), expected);
+}
+
+#[test]
+fn failing_limit_zones_keep_their_errors_and_order() {
+    for (text, line) in [
+        ("http {\nlimit_conn_zone $uri zone=huge:1000000000m;\nlimit_req_zone $uri zone=huge:1000000000m;\n}", 3),
+        ("http {\nlimit_conn_zone $uri zone=huge:1000000000m;\n}\nstream {\nlimit_conn_zone $remote_addr zone=huge:1000000000m;\n}", 2),
+        ("stream {\nlimit_conn_zone $remote_addr zone=huge:1000000000m;\n}\nhttp {\nlimit_conn_zone $uri zone=huge:1000000000m;\n}", 2),
+    ] {
+        let e = build_text(text).unwrap_err();
+        assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(&format!(" in t.conf:{line}")), "{e}");
+    }
+}
+
+#[test]
+fn limit_zones_share_their_memory_between_levels_and_keep_it_on_a_reload_of_the_same_size() {
+    use crate::limit::{hold, hold_with, verdict, Verdict};
+    let text = |size: &str| format!("http {{ limit_req_zone $remote_addr zone=d7b_zone:{size} rate=1r/m; limit_conn_zone $remote_addr zone=d7b_zone:{size}; limit_req zone=d7b_zone; limit_conn d7b_zone 1; server {{ listen 127.0.0.1:8080; location /a {{ limit_req zone=d7b_zone; limit_conn d7b_zone 1; }} }} }} \
+        stream {{ limit_conn_zone $remote_addr zone=d7b_zone:{size}; limit_conn d7b_zone 1; server {{ listen 127.0.0.1:9000; return a; }} server {{ listen 127.0.0.1:9001; limit_conn d7b_zone 1; return a; }} }}");
+    let [first, second, resized] = ["1m", "1m", "2m"].map(|size| build_text(&text(size)).unwrap());
+    let r = crate::vars::tests::request();
+    let key = |_: &Vec<crate::stream_proxy::Piece>| b"k".to_vec();
+    let conn = hold(&first.servers[0].level.limit_conn, &r).unwrap().unwrap();
+    let stream = hold_with(&first.stream[0].conn_limits, key).unwrap().unwrap();
+    assert!(matches!(verdict(&first.servers[0].level.limit_req, &r), Some(Verdict::Pass(..))));
+    for c in [&first, &second] {
+        assert!(hold(&c.servers[0].locations[0].level.limit_conn, &r).unwrap().is_err());
+        assert!(hold_with(&c.stream[1].conn_limits, key).unwrap().is_err());
+        assert!(matches!(verdict(&c.servers[0].locations[0].level.limit_req, &r), Some(Verdict::Reject(..))));
+    }
+    assert!(hold(&resized.servers[0].level.limit_conn, &r).unwrap().is_ok());
+    assert!(hold_with(&resized.stream[0].conn_limits, key).unwrap().is_ok());
+    assert!(matches!(verdict(&resized.servers[0].level.limit_req, &r), Some(Verdict::Pass(..))));
+    drop((conn, stream));
+    assert!(hold(&second.servers[0].level.limit_conn, &r).unwrap().is_ok());
+    assert!(hold_with(&second.stream[0].conn_limits, key).unwrap().is_ok());
+}

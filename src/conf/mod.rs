@@ -904,8 +904,8 @@ struct Builder<'a> {
     location_no_uri: bool,
     listens: HashMap<(SocketAddr, bool), (bool, bool)>,
     ssl_zones: HashMap<String, u64>,
-    limit_zones: Vec<crate::limit::Zone>,
-    conn_zones: Vec<crate::limit::ConnZone>,
+    limit_zones: Vec<crate::limit::ReqZonePlain>,
+    conn_zones: Vec<crate::limit::ConnZonePlain>,
     ignored: Vec<String>,
     obsolete: Vec<String>,
     stream_logs: stream::StreamLogs,
@@ -913,7 +913,7 @@ struct Builder<'a> {
     stream_tables: crate::stream_proxy::Maps,
     stream_groups: Vec<Arc<crate::stream_proxy::Group>>,
     thread_pools: Vec<String>,
-    stream_conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>,
+    stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::stream_proxy::Piece>>>,
     streams: Vec<stream::StreamRead>,
     mails: Vec<mail::MailRead>,
     resolvers: HashMap<usize, Arc<Resolver>>,
@@ -1051,7 +1051,7 @@ struct Read {
     zones: cache::CacheZones,
     stream: Vec<stream::StreamRead>,
     mail: Vec<mail::MailRead>,
-    stream_conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>,
+    stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::stream_proxy::Piece>>>,
     stream_logs: stream::StreamLogs,
     stream_maps: crate::stream_proxy::Maps,
 }
@@ -1095,15 +1095,16 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
         for name in read_unprovided { if !kept.contains(&name) { kept.push(name) } }
     }
     names.unprovided = Arc::clone(unprovided);
-    let limits = plain::build_limits(limits, limit_zones);
+    let limit_zones = crate::limit::Zones { req: crate::limit::build_zones(limit_zones.0), conn: crate::limit::build_conn_zones(limit_zones.1), stream_conn: crate::limit::build_conn_zones(stream_conn_zones) };
+    let limits = plain::build_limits(limits, &limit_zones);
     let cert_caches: plain::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
     config.mail = mail::build_servers(mail, names.analyzing);
-    config.stream = stream::build_servers(stream, stream_conn_zones, stream_logs, stream_maps, &cert_caches);
+    config.stream = stream::build_servers(stream, &limit_zones.stream_conn, stream_logs, stream_maps, &cert_caches);
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
-    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys), &zones, &groups);
+    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones), &zones, &groups);
     built.install(&mut config);
     match filled {
         Ok(()) => {

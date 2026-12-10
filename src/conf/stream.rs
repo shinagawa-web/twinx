@@ -441,8 +441,7 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, logs: StreamLogs, maps: crate::stream_proxy::Maps, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
-    let conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>> = conn_zones.into_iter().map(Arc::new).collect();
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], logs: StreamLogs, maps: crate::stream_proxy::Maps, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
     let logs = logs.build();
     let maps = Arc::new(maps);
     let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
@@ -452,7 +451,7 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit:
         runtime.level.maps = Arc::clone(&maps);
         server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
         server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
-        Arc::new(server.build(level, runtime, (&conn_zones, cert_caches)))
+        Arc::new(server.build(level, runtime, (conn_zones, cert_caches)))
     }).collect()
 }
 
@@ -654,7 +653,7 @@ impl Builder<'_> {
         }
         let names = self.stream_maps.clone();
         let min = 8 * self.host.page_size();
-        let conn_zones = crate::limit::declare_conn_plain_with(block, min, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_shm())?;
+        let conn_zones = crate::limit::declare_conn_plain_with(block, min, crate::limit::Kind::StreamConn, |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_limit_zone())?;
         self.stream_conn_zones = conn_zones;
         let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
@@ -911,7 +910,7 @@ impl Builder<'_> {
                 "limit_conn" => {
                     let l = conns.get_or_insert_default();
                     l.0.push(d.args.clone());
-                    let names: Vec<&str> = self.stream_conn_zones.iter().map(|z| z.name()).collect();
+                    let names: Vec<&str> = self.stream_conn_zones.iter().map(|z| z.name.as_str()).collect();
                     l.1 = stream_conn_plain(&l.0, &names).map_err(at)?;
                 }
                 "open_log_file_cache" => {

@@ -33,14 +33,12 @@ pub(super) type BuiltCertCaches = HashMap<usize, Option<Arc<crate::tls::CertCach
 
 pub(super) type Limits = (HashMap<usize, Vec<crate::limit::ReqPlain>>, HashMap<usize, Vec<crate::limit::ConnPlain>>);
 
-pub(super) type LimitZones = (Vec<crate::limit::Zone>, Vec<crate::limit::ConnZone>);
+pub(super) type LimitZones = (Vec<crate::limit::ReqZonePlain>, Vec<crate::limit::ConnZonePlain>);
 
 pub(super) type BuiltLimits = (HashMap<usize, Vec<crate::limit::Limit>>, HashMap<usize, Vec<crate::limit::ConnLimit>>);
 
-pub(super) fn build_limits((reqs, conns): Limits, (req_zones, conn_zones): LimitZones) -> BuiltLimits {
-    let req_zones: Vec<Arc<crate::limit::Zone>> = req_zones.into_iter().map(Arc::new).collect();
-    let conn_zones: Vec<Arc<crate::limit::ConnZone>> = conn_zones.into_iter().map(Arc::new).collect();
-    (reqs.into_iter().map(|(id, p)| (id, crate::limit::built(&p, &req_zones))).collect(), conns.into_iter().map(|(id, p)| (id, crate::limit::built_conn(&p, &conn_zones))).collect())
+pub(super) fn build_limits((reqs, conns): Limits, zones: &crate::limit::Zones) -> BuiltLimits {
+    (reqs.into_iter().map(|(id, p)| (id, crate::limit::built(&p, &zones.req))).collect(), conns.into_iter().map(|(id, p)| (id, crate::limit::built_conn(&p, &zones.conn))).collect())
 }
 
 pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {

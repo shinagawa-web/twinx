@@ -521,6 +521,7 @@ pub(super) struct ServerLoad {
 pub(super) struct Built {
     cert_caches: super::plain::BuiltCertCaches,
     quic_keys: super::quic::BuiltKeys,
+    limit_zones: crate::limit::Zones,
     servers: Vec<Option<crate::tls::ServerTls>>,
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
@@ -533,6 +534,14 @@ impl Built {
 
     pub(super) fn with_quic_keys(self, quic_keys: super::quic::BuiltKeys) -> Built {
         Built { quic_keys, ..self }
+    }
+
+    pub(super) fn with_limit_zones(self, limit_zones: crate::limit::Zones) -> Built {
+        Built { limit_zones, ..self }
+    }
+
+    pub(super) fn limit_zones(&self) -> &crate::limit::Zones {
+        &self.limit_zones
     }
 
     pub(super) fn quic_keys(&self) -> &super::quic::BuiltKeys {

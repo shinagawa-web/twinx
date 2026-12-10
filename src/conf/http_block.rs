@@ -123,8 +123,8 @@ impl Builder<'_> {
         }
         let min = 8 * self.host.page_size();
         let names = std::mem::take(&mut self.names);
-        let req = crate::limit::declare_plain(block, &names, min, &mut self.record_shm());
-        let conn = if req.is_ok() { crate::limit::declare_conn_plain(block, &names, min, &mut self.record_shm()) } else { Ok(Vec::new()) };
+        let req = crate::limit::declare_plain(block, &names, min, &mut self.record_limit_zone());
+        let conn = if req.is_ok() { crate::limit::declare_conn_plain(block, &names, min, &mut self.record_limit_zone()) } else { Ok(Vec::new()) };
         self.names = names;
         (self.limit_zones, self.conn_zones) = (req?, conn?);
         self.level(block, HTTP, &mut level)?;
