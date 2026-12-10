@@ -4,9 +4,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-pub const OFF: u8 = 0;
-pub const ON: u8 = 1;
-pub const IF_NOT_OWNER: u8 = 2;
+pub use twinx_engine::symlinks::*;
 
 fn at(dir: RawFd, name: &[u8], flags: i32) -> Result<OwnedFd> {
     let name = CString::new(name).map_err(|_| Error::from_raw_os_error(libc::ENOENT))?;
