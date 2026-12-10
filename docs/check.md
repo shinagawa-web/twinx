@@ -8,7 +8,7 @@ It stops where nginx would refuse the configuration, with nginx's own message on
 
 - directives nginx has that twinx does not implement (`"image_filter" directive is not supported by twinx: it needs libgd`)
 - Lua (`"content_by_lua_block" is Lua (lua-nginx-module), which twinx does not run`), which makes the exit status 1, as `nginx -t` refuses it
-- directives nginx does not have, which make the exit status 1, as `nginx -t` refuses them: a close match to a directive nginx has is suggested (`unknown directive "proxy_pas"; did you mean "proxy_pass"?`), and any other is taken to be from a third-party module (`unknown directive "geoip2", perhaps from a third-party module`)
+- directives nginx does not have, which make the exit status 1, as `nginx -t` refuses them: a close match to a directive nginx has is suggested (`unknown directive "proxy_pas"; did you mean "proxy_pass"?`), a directive removed from nginx is named as such (`unknown directive "ssl"; it was removed in nginx 1.25.1, "listen ... ssl" replaces it`), and any other is taken to be from a third-party module (`unknown directive "geoip2", perhaps from a third-party module`)
 - variables whose value is not known (`the value of $upstream_cache_etag is not known: twinx does not provide it`)
 - files it did not load (`ssl_certificate "/etc/ssl/site.crt" not loaded`) and host names it did not resolve
 
