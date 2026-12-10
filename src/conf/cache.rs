@@ -257,11 +257,12 @@ pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>,
 }
 
 impl Builder<'_> {
-    fn cache_zone_check(&self, directive: &str, a: &str) -> Result<(), String> {
-        if self.template(a)?.fixed().is_none() || a == "off" { return Ok(()) }
+    fn cache_zone_check(&mut self, d: &Directive) -> Result<(), String> {
+        let (directive, a) = (&d.name, &d.args[0]);
+        if self.template(a).map_err(|e| format!("{e} in {}", d.at))?.fixed().is_none() || a == "off" { return Ok(()) }
         match self.zones.get(a) {
-            None => Err(format!("\"{directive}\" zone \"{a}\" is unknown")),
-            Some(z) if z.tag != super::http_block::cache_tag(directive) => Err(format!("the shared memory zone \"{a}\" is already declared for a different use")),
+            None => Err(self.at_http_end(format!("\"{directive}\" zone \"{a}\" is unknown"), d)),
+            Some(z) if z.tag != super::http_block::cache_tag(directive) => Err(format!("the shared memory zone \"{a}\" is already declared for a different use in {}", d.at)),
             Some(_) => Ok(()),
         }
     }
@@ -283,7 +284,7 @@ impl Builder<'_> {
             }
             "proxy_temp_file_write_size" => level.proxy_temp_file_write_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
             "proxy_cache" | "fastcgi_cache" | "scgi_cache" | "uwsgi_cache" => {
-                self.cache_zone_check(&d.name, &d.args[0]).map_err(at)?;
+                self.cache_zone_check(d)?;
                 *match d.name.as_str() { "proxy_cache" => &mut level.proxy_cache_name, "scgi_cache" => &mut level.scgi_cache_name, "uwsgi_cache" => &mut level.uwsgi_cache_name, _ => &mut level.fastcgi_cache_name } = Some((std::ptr::from_ref(d) as usize, d.args[0].clone()));
             }
             "proxy_cache_valid" | "fastcgi_cache_valid" | "scgi_cache_valid" | "uwsgi_cache_valid" => {

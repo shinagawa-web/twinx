@@ -212,11 +212,13 @@ impl Builder<'_> {
         if let Some(domain) = domain { level.proxy_cookie_domain = domain; }
         if let Some(path) = path { level.proxy_cookie_path = path; }
         if secure_link.iter().any(Option::is_some) {
+            if let [variable, md5, Some(d)] = secure_link {
+                if variable.is_some() || md5.is_some() { return Err(self.at_http_end("\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\"".into(), d)); }
+            }
             let [variable, md5, secret] = secure_link.map(|d| d.map(|d| &d.args[0]));
             let template = |t: Option<&String>| t.map(|t| self.template(t)).transpose();
             let around = level.secure_link.take().map(|l| (*l).clone()).unwrap_or_default();
             level.secure_link = Some(Arc::new(match secret {
-                Some(_) if variable.is_some() || md5.is_some() => return Err(format!("\"secure_link_secret\" cannot be mixed with \"secure_link\" and \"secure_link_md5\" in {}", secure_link[2].map_or_else(String::new, |d| d.at.to_string()))),
                 Some(secret) => crate::secure_link::SecureLink { secret: Some(crate::vars::bytes(secret)), ..Default::default() },
                 None => crate::secure_link::SecureLink { variable: template(variable)?.or(around.variable), md5: template(md5)?.or(around.md5), secret: None },
             }));
