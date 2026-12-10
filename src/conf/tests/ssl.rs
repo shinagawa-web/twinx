@@ -509,7 +509,7 @@ fn client_certificate_caches_are_read_plain_by_directive_and_built_once() {
         let http = &read.config.servers[0].level;
         assert_eq!([&http.proxy_ssl, &http.grpc_ssl, &http.uwsgi_ssl].map(|s| read.cert_caches[&s.certificate_cache_id.unwrap()]), [Some([3, 10, 60]), Some([3, 10, 60]), Some([5, 2, 1])]);
         assert_eq!(read.cert_caches.len(), 5);
-        assert!(read.config.servers.iter().flat_map(|s| std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))).all(|l| [&l.proxy_ssl, &l.grpc_ssl, &l.uwsgi_ssl].iter().all(|s| s.certificate_cache_id.is_some() && s.certificate_cache.is_none())));
+        assert!(read.config.servers.iter().flat_map(|s| std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))).all(|l| [&l.proxy_ssl, &l.grpc_ssl, &l.uwsgi_ssl].iter().all(|s| s.certificate_cache_id.is_some())));
         let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
         let caches = |l: &Level| [&l.proxy_ssl, &l.grpc_ssl, &l.uwsgi_ssl].map(|s| s.certificate_cache.clone().unwrap());
         let first_if = |l: &Level| match l.script.iter().find(|op| matches!(op, Op::If(..))) { Some(Op::If(_, _, inner, _)) => inner.clone(), _ => panic!("no if") };

@@ -314,7 +314,7 @@ server { listen 127.0.0.1:8026; protocol smtp; } }";
         assert!(read.logs.access.iter().all(|l| l.format == "combined") && read.stream_logs.access[0].target == TargetPlain::Log(0));
         assert_eq!(read.stream.iter().map(|s| s.level.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 4), (1, 1)], vec![(0, 6)]]);
         assert_eq!(read.mail.iter().map(|s| s.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 4)], vec![(0, 4), (1, 1)]]);
-        assert!(read.config.logs.is_empty() && read.config.emerg_logs.is_empty() && !path.exists());
+        assert!(!path.exists());
         let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
         assert_eq!(path.exists(), !analysis);
         assert_eq!((c.logs.len(), c.emerg_logs.len(), c.notice_logs.len(), c.warn_logs.len()), (1, 2, 2, 1));

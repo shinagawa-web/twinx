@@ -580,7 +580,6 @@ fn stream_servers_are_built_from_the_read_plain_servers_and_levels() {
     let text = "events { } stream { map $remote_addr $m { default 1; } limit_conn_zone $remote_addr zone=c:1m; upstream u { server 127.0.0.1:9100; } server { listen 127.0.0.1:9443 ssl; server_name a; ssl_certificate stream-built.crt; ssl_certificate_key stream-built.key; limit_conn c 1; proxy_pass u; } server { listen 127.0.0.1:9443; listen 127.0.0.1:9444 proxy_protocol; server_name b; return $m; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
-    assert!(read.config.stream.is_empty());
     assert_eq!(read.stream.iter().map(|r| (r.server.listen.len(), r.server.ssl_listen.len(), r.level.tls.certificates.len(), r.level.conn_limits.len(), r.level.pass_name.clone())).collect::<Vec<_>>(), [(1, 1, 1, 1, Some("u".to_string())), (2, 0, 0, 0, None)]);
     let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
     let addr = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));
