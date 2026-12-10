@@ -5746,10 +5746,10 @@ pub(crate) mod tests {
         block_on(async {
             let Stream::Tcp(stream) = pair().await.0 else { unreachable!() };
             let addr = "127.0.0.1:80".parse().unwrap();
-            let future = serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy);
-            let size = size_of_val(&future);
+            let future = std::mem::ManuallyDrop::new(serving(Arc::new(config), stream, false, (addr, addr, (addr, 0)), Busy));
+            let size = size_of_val(&*future);
             assert!(size < 4096, "{size} bytes");
-            let wrapped = std::mem::ManuallyDrop::new(crate::clock::Ticking::new(future));
+            let wrapped = std::mem::ManuallyDrop::new(crate::clock::Ticking::new(std::mem::ManuallyDrop::into_inner(future)));
             let spawned = size_of_val(&*wrapped);
             assert!(spawned <= size + 16, "{spawned} bytes spawned for a {size} byte connection");
         });
