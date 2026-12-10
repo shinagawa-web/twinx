@@ -18,6 +18,9 @@ open my $table, '<', 'twinx_conf_syntax.tsv'
 chomp(my @rows = <$table>);
 close $table;
 
+my $marked = $ENV{NGINX_TESTS_ROWS};
+@rows = grep { ((split /\t/)[4] // '') eq $marked } @rows if $marked;
+
 my $t = Test::Nginx->new()->has(qw/http/)->plan(scalar @rows);
 my $d = $t->testdir();
 
