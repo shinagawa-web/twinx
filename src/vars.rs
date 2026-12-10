@@ -126,9 +126,7 @@ pub struct Request {
     pub length: usize,
     pub body: Vec<u8>,
     pub body_file: Option<PathBuf>,
-    pub upstream_addr: Option<String>,
-    pub upstream_status: Option<String>,
-    pub upstream_past: Option<Box<[String; 6]>>,
+    pub upstream_past: Option<Box<[Option<String>; 8]>>,
     pub upstream: Vec<(String, String)>,
     pub captures: Vec<(String, String)>,
     pub shared: std::sync::Arc<Shared>,
@@ -141,7 +139,7 @@ impl Request {
         Request {
             method: String::new(), uri: String::new(), target: String::new(), line: String::new(), headers: Vec::new(), host: None,
             server_name: "".into(), peer, local, started: crate::clock::Stamp::now(), pipelined: false, connected: now, requests: 0, length: 0,
-            body: Vec::new(), body_file: None, upstream_addr: None, upstream_status: None, upstream_past: None, upstream: Vec::new(), captures: Vec::new(),
+            body: Vec::new(), body_file: None, upstream_past: None, upstream: Vec::new(), captures: Vec::new(),
             shared: Default::default(), ssl,
         }
     }
@@ -154,13 +152,12 @@ impl Request {
 
     pub fn rewritten(&self) -> bool { self.shared.rewritten.load(std::sync::atomic::Ordering::Relaxed) }
 
+    fn past(&self, i: usize) -> Option<&str> { self.upstream_past.as_ref()?[i].as_deref() }
+
     pub fn keep_states(&mut self, now: &Sent) {
-        let past = self.upstream_past.take();
-        let text = |i: usize, now: Option<String>| after(past.as_ref().map(|p| p[i].as_str()), now).unwrap_or_default();
-        let states = [0, 1, 2, 3, 4, 5].map(|i| text(i, if i < 3 { now.times(i) } else { now.lengths(i - 3) }));
-        self.upstream_addr = after(self.upstream_addr.as_deref(), now.upstream_addr.clone());
-        self.upstream_status = after(self.upstream_status.as_deref(), now.upstream_status.clone());
-        self.upstream_past = Some(Box::new(states));
+        let states = [now.upstream_addr.clone(), now.upstream_status.clone(), now.times(0), now.times(1), now.times(2), now.lengths(0), now.lengths(1), now.lengths(2)];
+        let past = self.upstream_past.get_or_insert_default();
+        past.iter_mut().zip(states).for_each(|(past, now)| *past = after(past.as_deref(), now));
     }
 
     pub fn internal(&self) -> bool { self.shared.internal.load(std::sync::atomic::Ordering::Relaxed) }
@@ -623,11 +620,11 @@ impl Var {
                 let found = r.shared.vars.lock().unwrap().iter().find(|v| v.0 == *name).map(|v| v.1.clone());
                 found.or_else(|| { uninitialized(r, name); None })?
             }
-            Var::UpstreamAddr => after(r.upstream_addr.as_deref(), s.upstream_addr.clone())?,
-            Var::UpstreamStatus => after(r.upstream_status.as_deref(), s.upstream_status.clone())?,
+            Var::UpstreamAddr => after(r.past(0), s.upstream_addr.clone())?,
+            Var::UpstreamStatus => after(r.past(1), s.upstream_status.clone())?,
             Var::UpstreamCacheStatus => r.shared.cache_status.lock().unwrap().map(str::to_string)?,
-            Var::UpstreamBytes(i) => after(r.upstream_past.as_ref().map(|p| p[3 + *i].as_str()), s.lengths(*i))?,
-            Var::UpstreamTime(i) => after(r.upstream_past.as_ref().map(|p| p[*i].as_str()), s.times(*i))?,
+            Var::UpstreamBytes(i) => after(r.past(5 + *i), s.lengths(*i))?,
+            Var::UpstreamTime(i) => after(r.past(2 + *i), s.times(*i))?,
             Var::ProxyHost => s.proxy_host.clone()?,
             Var::ProxyPort => s.proxy_host.as_ref()?.rsplit_once(':').map_or("80", |(_, p)| p).to_string(),
             Var::ProxyAddXForwardedFor => joined(&r.headers, "x-forwarded-for", ", ").map_or_else(|| r.peer.ip().to_string(), |x| format!("{x}, {}", r.peer.ip())),
@@ -902,8 +899,7 @@ pub(crate) mod tests {
             length: 39,
             body: b"xy".to_vec(),
             body_file: None,
-            upstream_addr: None,
-            upstream_status: None, upstream_past: None,
+            upstream_past: None,
             upstream: Vec::new(),
             captures: Vec::new(),
             shared: Default::default(),
@@ -1054,7 +1050,7 @@ pub(crate) mod tests {
     #[test]
     fn pid_and_upstream_addr() {
         let mut r = request();
-        r.upstream_addr = Some("a".into());
+        r.keep_states(&Sent { upstream_addr: Some("a".into()), ..Sent::default() });
         let t = Template::parse("$pid|$upstream_addr").unwrap();
         assert_eq!(t.render(&r, &Sent::default()), format!("{}|a", std::process::id()));
         r.method = "PUT".into();
@@ -1065,7 +1061,7 @@ pub(crate) mod tests {
         r.line = "GET /a".into();
         assert_eq!(Template::parse("[$http2][$server_protocol]").unwrap().render(&r, &Sent::default()), "[][]");
         assert_eq!(t.render(&r, &Sent { upstream_addr: Some("b".into()), ..Sent::default() }), format!("{}|a : b", std::process::id()));
-        r.upstream_status = Some("404, 404".into());
+        r.keep_states(&Sent { upstream_status: Some("404, 404".into()), ..Sent::default() });
         assert_eq!(Template::parse("x${upstream_status}x").unwrap().render(&r, &Sent::default()), "x404, 404x");
         assert_eq!(Template::parse("$upstream_status").unwrap().render(&r, &Sent { upstream_status: Some("200".into()), ..Sent::default() }), "404, 404 : 200");
         let t = Template::parse("$upstream_response_time|$limit_rate").unwrap();
