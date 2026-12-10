@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 
 use super::*;
+use super::building::{AccessLog, Cache, Target};
 use super::log::{AccessPlain, ErrorPlain, Load, LogCachePlain, LogPlain, Open, TargetPlain};
 
 fn connect(addr: SocketAddr) -> Option<File> {

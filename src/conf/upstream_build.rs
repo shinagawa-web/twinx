@@ -1,4 +1,5 @@
 use super::*;
+use super::building::Upstream;
 use super::upstream::{HttpUpstream, Load};
 
 pub(super) fn built(plain: HttpUpstream, resolvers: &plain_build::BuiltResolvers) -> Upstream {

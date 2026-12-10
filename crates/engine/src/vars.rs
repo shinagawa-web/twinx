@@ -256,3 +256,16 @@ impl Template {
         Template::parse_with(s, |name| Var::named_in(names, name).map_or_else(|| unknown(names.analyzing, Some(names), name), Ok))
     }
 }
+
+pub fn bytes(s: &str) -> Vec<u8> {
+    if plain(s.as_bytes()) { return s.as_bytes().to_vec() }
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        match c as u32 { n @ 0x10FF00.. => out.push(n as u8), _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()) }
+    }
+    out
+}
+
+pub fn plain(utf8: &[u8]) -> bool {
+    !utf8.contains(&0xf4)
+}

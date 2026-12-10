@@ -1,4 +1,5 @@
 use super::*;
+use super::building::Resolver;
 use super::mail::{MailRead, MailServer};
 
 pub(super) fn build_servers(read: Vec<MailRead>, logs: &super::log_build::BuiltLogs, resolvers: &plain_build::BuiltResolvers) -> Vec<Arc<crate::mail::Server>> {

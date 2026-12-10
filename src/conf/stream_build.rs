@@ -1,4 +1,5 @@
 use super::*;
+use super::building::Cache;
 use super::build::{addrs, keyed};
 use super::stream::{GroupLoad, StreamLevel, StreamLogs, StreamRead, StreamServer, StreamUpstream};
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::limit::Fill;
 use super::journal::{Event, Load, walk};
 
 type Groups<'a> = (&'a upstream_build::BuiltUpstreams, &'a [Arc<crate::stream_proxy::Group>]);
