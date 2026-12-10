@@ -175,7 +175,7 @@ fn levels_of_temporary_files() {
         ("client_body_temp_path proxy_temp;\nserver { }", default("proxy_temp", 1)),
         ("\nproxy_temp_path client_body_temp 1; server { }", default("client_body_temp", 2)),
         ("server { proxy_buffers 1 4k; }\nserver { proxy_temp_path client_body_temp 1; }", default("client_body_temp", 2)),
-        ("server { proxy_buffers 1 4k; }\nserver { client_body_temp_path proxy_temp; }", "there must be at least 2 \"proxy_buffers\"".into()),
+        ("server { proxy_buffers 1 4k; }\nserver { client_body_temp_path proxy_temp; }", "there must be at least 2 \"proxy_buffers\" in t.conf:2".into()),
     ] {
         assert_eq!(build_text(&format!("http {{ {http} }}")).err(), Some(want), "{http}");
     }
