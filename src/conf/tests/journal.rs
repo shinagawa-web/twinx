@@ -571,11 +571,12 @@ fn stream_client_tls_loads_name_the_slot_they_fill() {
 
 #[test]
 fn stream_servers_share_the_client_tls_they_inherit() {
-    for config in [build_text(STREAM_CLIENTS).unwrap(), analyzed(STREAM_CLIENTS).0.unwrap()] {
-        let client = |i: usize| config.stream[i].proxy_ssl.as_ref().map(|s| s.get().unwrap());
-        assert!(Arc::ptr_eq(client(0).unwrap(), client(1).unwrap()) && !Arc::ptr_eq(client(0).unwrap(), client(2).unwrap()));
-        assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
-    }
+    let config = build_text(STREAM_CLIENTS).unwrap();
+    let client = |i: usize| config.stream[i].proxy_ssl.as_ref().map(|s| s.get().unwrap());
+    assert!(Arc::ptr_eq(client(0).unwrap(), client(1).unwrap()) && !Arc::ptr_eq(client(0).unwrap(), client(2).unwrap()));
+    assert!(client(2).unwrap().enable_sni && !client(0).unwrap().enable_sni && client(3).is_none());
+    let config = analyzed(STREAM_CLIENTS).0.unwrap();
+    assert!(config.stream.iter().all(|s| s.proxy_ssl.as_ref().is_none_or(|s| s.get().is_none())));
 }
 
 const SERVER_TLS: &str = "ssl_certificate c.crt; ssl_certificate_key c.key; ssl_password_file p; ssl_protocols TLSv1.2; ssl_ciphers HIGH; ssl_prefer_server_ciphers on; ssl_ecdh_curve X25519; ssl_session_cache shared:d10d:1m; ssl_session_timeout 7s; ssl_session_tickets off; ssl_session_ticket_key t.key; ssl_verify_client on; ssl_verify_depth 3; ssl_client_certificate ca.crt; ssl_crl crl.pem; ssl_conf_command Ciphersuites TLS_AES_128_GCM_SHA256; ssl_conf_command Options KTLS; ssl_conf_command Certificate d.crt; ssl_conf_command PrivateKey d.key;";
