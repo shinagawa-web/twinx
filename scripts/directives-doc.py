@@ -66,11 +66,21 @@ def nginx_directives():
 
 
 def conf_texts():
-    """The text of each Rust file of src/conf/ and crates/engine/src/conf/."""
+    """The text of each Rust file below src/conf/ and crates/engine/src/conf/, without the folders named tests."""
     for folder in CONF_DIRS:
-        for file in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-            if file.endswith(".rs"):
-                yield open(os.path.join(folder, file)).read()
+        for top, dirs, files in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if d != "tests")
+            for file in sorted(files):
+                if file.endswith(".rs"):
+                    with open(os.path.join(top, file)) as f:
+                        yield f.read()
+
+
+def found(what, entries):
+    """The entries, or an error that stops the script when there are none."""
+    if not entries:
+        raise SystemExit(f"no {what} found below src/conf/ and crates/engine/src/conf/")
+    return entries
 
 
 def twinx_directives():
@@ -86,7 +96,7 @@ def twinx_directives():
             out |= int(term, 0) if term[0].isdigit() else mask(consts[term])
         return out
 
-    single = {name: mask(expr) for name, expr in consts.items() if expr.strip()[0].isdigit()}
+    single = found("context flags", {name: mask(expr) for name, expr in consts.items() if expr.strip()[0].isdigit()})
     unknown = sorted(set(single) - set(FLAGS))
     if unknown:
         raise SystemExit(f"the conf files have context flags with no nginx context here: {unknown}")
@@ -104,18 +114,16 @@ def twinx_directives():
 
 def tables():
     """The text of each table of directive rows: MOD_DIRECTIVES and each area's."""
-    for text in conf_texts():
-        yield from TABLE.findall(text)
+    return found("table of directives", [table for text in conf_texts() for table in TABLE.findall(text)])
 
 
 def marked():
     """(option, reason) of each no-op, validated and differing option of the `<AREA>_NOTES` tables, by kind."""
     out = {"no-op": [], "validated": [], "differs": []}
-    for text in conf_texts():
-        for notes in NOTES.findall(text):
-            strings = [re.sub(r"\\(.)", r"\1", s) for s in re.findall(r'"((?:[^"\\]|\\.)*)"', notes)]
-            for kind, option, reason in zip(strings[0::3], strings[1::3], strings[2::3]):
-                out[kind].append((option, reason))
+    for notes in found("table of notes", [notes for text in conf_texts() for notes in NOTES.findall(text)]):
+        strings = [re.sub(r"\\(.)", r"\1", s) for s in re.findall(r'"((?:[^"\\]|\\.)*)"', notes)]
+        for kind, option, reason in zip(strings[0::3], strings[1::3], strings[2::3]):
+            out[kind].append((option, reason))
     return {kind: sorted(entries) for kind, entries in out.items()}
 
 
