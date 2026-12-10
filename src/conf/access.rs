@@ -40,10 +40,12 @@ macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$(
     pub auth_request: Option<String>,
     pub auth_request_set: Vec<Op>,
     pub limit_req: K::LimitReq,
+    pub limit_req_id: Option<usize>,
     pub limit_req_log_level: usize = 4,
     pub limit_req_status: u16 = 503,
     pub limit_req_dry_run: bool,
     pub limit_conn: K::LimitConn,
+    pub limit_conn_id: Option<usize>,
     pub limit_conn_log_level: usize = 4,
     pub limit_conn_status: u16 = 503,
     pub limit_conn_dry_run: bool,
@@ -105,6 +107,7 @@ impl Builder<'_> {
                 limit_args.push(d.args.clone());
                 let checked = Self::plain_limit_req(limit_args, &self.limit_zones).map_err(at)?;
                 self.limits.0.insert(std::ptr::from_ref(d) as usize, checked);
+                level.limit_req_id = Some(std::ptr::from_ref(d) as usize);
             }
             "limit_req_log_level" => level.limit_req_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
             "limit_req_status" => level.limit_req_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,
@@ -113,6 +116,7 @@ impl Builder<'_> {
                 conn_args.push(d.args.clone());
                 let checked = Self::plain_limit_conn(conn_args, &self.conn_zones).map_err(at)?;
                 self.limits.1.insert(std::ptr::from_ref(d) as usize, checked);
+                level.limit_conn_id = Some(std::ptr::from_ref(d) as usize);
             }
             "limit_conn_log_level" => level.limit_conn_log_level = LEVELS[1..5].iter().position(|l| *l == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\"", d.args[0])))? + 1,
             "limit_conn_status" => level.limit_conn_status = d.args[0].parse().ok().filter(|s| (400..600).contains(s)).ok_or_else(|| at("value must be between 400 and 599".into()))?,

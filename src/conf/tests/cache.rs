@@ -355,6 +355,20 @@ fn zone_id(name: &Option<(usize, String)>) -> Option<usize> {
     name.as_ref().filter(|n| n.1 != "off").map(|n| n.0)
 }
 
+fn check_levels(main: &[Directive], (id, ids): (Id, &[Option<usize>]), (address, addresses): (Id, &[Option<usize>])) {
+    let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for analysis in [false, true] {
+        let mut notes = Vec::new();
+        let read = super::super::read(main, &dir, &crate::host::Os, analysis.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(read.error, Ok(()));
+        assert_eq!(numbered(&read.config.servers, id), ids, "analysis {analysis} {main:?}");
+        assert!(with_inner_levels(&read.config.servers).into_iter().all(|l| address(l).is_none()));
+        let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(numbered(&c.servers, address), addresses, "analysis {analysis} {main:?}");
+    }
+}
+
 #[test]
 fn shared_values_are_read_into_every_level_and_built_from_there() {
     let dir = std::env::temp_dir().join(format!("twinx-conf-{}", std::process::id()));
@@ -384,52 +398,38 @@ fn shared_values_are_read_into_every_level_and_built_from_there() {
         let own = usize::from(!location.is_empty());
         let off = if off.is_empty() { Some(0) } else { None };
         let want = [vec![Some(0); 6], vec![Some(own); 4], vec![off; 4], vec![Some(0); 3], vec![Some(own + 1); 2], vec![Some(0)]].concat();
-        for analysis in [false, true] {
-            let mut notes = Vec::new();
-            let read = super::super::read(&main, &dir, &crate::host::Os, analysis.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
-            assert_eq!(read.error, Ok(()), "{http}");
-            assert_eq!(numbered(&read.config.servers, id), want, "{http} analysis {analysis}");
-            assert!(with_inner_levels(&read.config.servers).into_iter().all(|l| address(l).is_none()));
-            let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
-            assert_eq!(numbered(&c.servers, address), want, "{http} analysis {analysis}");
-        }
+        check_levels(&main, (id, &want), (address, &want));
     }
 }
 
 #[test]
-fn plain_levels_convert_to_the_runtime_levels() {
-    let text = "events { } error_log stderr warn; http { limit_req_zone $uri zone=r:1m rate=1r/s; limit_conn_zone $uri zone=k:1m; limit_conn_zone $uri zone=n:1m; limit_req zone=r; access_log off; server { listen 127.0.0.1:8080; limit_conn k 2; limit_conn n 3; access_log a.log; access_log b.log combined; error_log stderr error; location /a { limit_req zone=r burst=4; proxy_pass http://127.0.0.1:9000; location /a/b { fastcgi_pass 127.0.0.1:9001; access_log off; } location /a/g { grpc_pass 127.0.0.1:9002; } } location /c { memcached_pass 127.0.0.1:11211; error_log stderr info; error_log stderr crit; } } server { listen 127.0.0.1:8081; location /d { uwsgi_pass 127.0.0.1:9003; } location /e { scgi_pass 127.0.0.1:9004; } } }";
-    let main = parse(text, Path::new("t.conf")).unwrap();
-    let c = build_text(text).unwrap();
-    let plain = plain::plain_servers(&main);
-    let target = |p: &Option<Box<Pass>>| p.as_ref().map(|p| p.target.clone());
-    assert_eq!(plain.len(), c.servers.len());
-    for (p, s) in plain.iter().zip(&c.servers) {
-        assert_eq!(p.locations.len(), s.locations.len());
-        for (p, r) in std::iter::once(&p.level).chain(&p.locations).zip(std::iter::once(&s.level).chain(s.locations.iter().map(|l| &l.level))) {
-            assert_eq!((p.limit_req.len(), p.limit_conn.len()), (r.limit_req.len(), r.limit_conn.len()));
-            assert_eq!(p.access_log.iter().filter(|a| a[0] != "off").count(), r.access_log.len());
-            assert_eq!(p.error_log.len(), r.error_log.len());
-            for (p, r) in [(&p.proxy, &r.proxy), (&p.fastcgi, &r.fastcgi), (&p.memcached, &r.memcached)] {
-                assert_eq!(p.is_some(), r.is_some());
-            }
-            assert_eq!(p.proxy.as_ref().is_some_and(|p| p.module == PassModule::Grpc), r.grpc);
-            assert_eq!(p.proxy.as_ref().is_some_and(|p| p.module == PassModule::Uwsgi), r.uwsgi);
-            assert_eq!(p.proxy.as_ref().is_some_and(|p| p.module == PassModule::Scgi), r.scgi);
-        }
+fn passes_limits_and_logs_are_read_into_every_level_and_built_from_there() {
+    let some = |ids: [i32; 15]| ids.map(|id| usize::try_from(id).ok());
+    let pass = some([-1, -1, 0, 1, 0, 0, -1, -1, -1, 2, -1, -1, -1, -1, -1]);
+    let proxy = some([-1, -1, 0, 1, 0, 2, -1, -1, -1, 3, -1, -1, -1, -1, -1]);
+    let list = some([0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 0, 0, 0, 3, 3]);
+    let access = (some([0, 0, 1, 2, 1, 3, 1, 1, 1, 4, 0, 0, 0, 5, 5]), some([0, 0, 1, 2, 1, -1, 1, 1, 1, -1, 0, 0, 0, 3, 3]));
+    let proxied: (Id, Id) = (|l| l.proxy_id, |l| l.proxy.as_ref().map(|p| Arc::as_ptr(p) as usize));
+    let errors: (Id, Id) = (|l| l.error_log_id, |l| l.error_log.last().map(|e| Arc::as_ptr(&e.0) as usize));
+    let req = ["a", "b", "c", "d", "e", "f"].map(|z| format!("limit_req_zone $uri zone=level_req_{z}:1m rate=1r/s;")).concat() + " limit_req zone=level_req_a; limit_req zone=level_req_b;";
+    let conn = ["a", "b", "c", "d", "e", "f"].map(|z| format!("limit_conn_zone $uri zone=level_conn_{z}:1m;")).concat() + " limit_conn level_conn_a 1; limit_conn level_conn_b 1;";
+    let fields: [(&str, [&str; 6], (Id, Id), _); 9] = [
+        ("", ["", "proxy_pass http://127.0.0.1:9001/u;", "grpc_pass 127.0.0.1:9002;", "proxy_pass http://127.0.0.1:9001;", "scgi_pass 127.0.0.1:9001;", ""], proxied, (proxy, proxy)),
+        ("", ["", "uwsgi_pass 127.0.0.1:9001;", "proxy_pass http://$host;", "proxy_pass http://$host;", "proxy_pass http://level_group;", "} upstream level_group { server 127.0.0.1:9003;"], proxied, (proxy, proxy)),
+        ("", ["", "fastcgi_pass 127.0.0.1:9001;", "fastcgi_pass 127.0.0.1:9001;", "", "fastcgi_pass $host;", ""], (|l| l.fastcgi_id, |l| l.fastcgi.as_ref().map(|p| Arc::as_ptr(p) as usize)), (pass, pass)),
+        ("", ["", "memcached_pass 127.0.0.1:9001;", "memcached_pass 127.0.0.1:9001;", "", "memcached_pass 127.0.0.1:9002;", ""], (|l| l.memcached_id, |l| l.memcached.as_ref().map(|p| Arc::as_ptr(p) as usize)), (pass, pass)),
+        ("", [&req, "limit_req zone=level_req_a; limit_req zone=level_req_c burst=2;", "", "", "limit_req zone=level_req_d;", "limit_req zone=level_req_e; limit_req zone=level_req_f;"], (|l| l.limit_req_id, |l| l.limit_req.last().map(|r| Arc::as_ptr(r.zone()) as usize)), (list, list)),
+        ("", [&conn, "limit_conn level_conn_a 1; limit_conn level_conn_c 2;", "", "", "limit_conn level_conn_d 1;", "limit_conn level_conn_e 1; limit_conn level_conn_f 1;"], (|l| l.limit_conn_id, |l| l.limit_conn.last().map(|c| Arc::as_ptr(c.zone()) as usize)), (list, list)),
+        ("", ["access_log level_a.log; access_log level_b.log;", "access_log level_a.log; access_log level_c.log;", "access_log level_a.log;", "access_log off;", "access_log off;", "access_log level_a.log;"], (|l| l.access_log_id, |l| l.access_log.last().map(|a| Arc::as_ptr(a) as usize)), access),
+        ("error_log level_m.log; error_log level_n.log warn;", ["", "error_log level_m.log; error_log level_o.log;", "", "", "error_log level_p.log;", "error_log level_q.log;"], errors, (list, list)),
+        ("error_log level_m.log;", ["error_log level_m.log; error_log level_n.log info;", "error_log level_o.log;", "", "", "error_log level_p.log;", "error_log level_q.log;"], errors, (list, list)),
+    ];
+    for (before, [http, location, inside, except, other, server], (id, address), (ids, addresses)) in fields {
+        let text = format!("events {{ }} http {{ server {{ listen 127.0.0.1:8080; if ($arg_s) {{ return 204; }} \
+            location /a {{ if ($arg_x) {{ {inside} }} if ($arg_y) {{ return 204; }} limit_except GET {{ {except} }} location /a/b {{ if ($arg_z) {{ return 204; }} limit_except GET {{ deny all; }} }} {location} }} \
+            location /c {{ {other} }} location = /g {{ }} location ~ ^/h {{ }} location @i {{ }} }} server {{ listen 127.0.0.1:8081; location /j {{ }} {server} }} {http} }} {before}");
+        check_levels(&parse(&text, Path::new("t.conf")).unwrap(), (id, &ids), (address, &addresses));
     }
-    assert_eq!(target(&plain[0].level.proxy), None);
-    assert_eq!(target(&plain[0].locations[0].proxy).as_deref(), Some("http://127.0.0.1:9000"));
-    assert_eq!((target(&plain[0].locations[1].proxy), target(&plain[0].locations[1].fastcgi).as_deref()), (None, Some("127.0.0.1:9001")));
-    assert_eq!(target(&plain[0].locations[2].proxy).as_deref(), Some("127.0.0.1:9002"));
-    assert_eq!(target(&plain[0].locations[3].memcached).as_deref(), Some("127.0.0.1:11211"));
-    assert_eq!(plain[0].locations[0].limit_req, vec![vec!["zone=r".to_string(), "burst=4".to_string()]]);
-    assert_eq!(plain[0].locations[1].limit_req.len(), 1);
-    assert_eq!(plain[0].level.limit_conn.len(), 2);
-    assert_eq!(plain[1].level.access_log, vec![vec!["off".to_string()]]);
-    assert_eq!(plain[1].level.error_log, vec![vec!["stderr".to_string(), "warn".to_string()]]);
-    assert_eq!(plain[0].locations[3].error_log.len(), 2);
-    assert!(c.servers[0].locations[0].level.proxy.is_some() && c.servers[1].locations[1].level.scgi);
 }
 
 #[test]

@@ -14,7 +14,9 @@ pub(super) const LOG_DIRECTIVES: &[Spec] = &[
 
 macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
     pub access_log: K::AccessLog,
+    pub access_log_id: Option<usize>,
     pub error_log: K::ErrorLog,
+    pub error_log_id: Option<usize>,
     pub log_not_found: bool = true,
     pub log_subrequest: bool,
 } } }
@@ -218,12 +220,14 @@ impl Builder<'_> {
                 let logs = logs.get_or_insert_default();
                 logs.extend(self.access_log(&d.args, &d.at).map_err(at)?);
                 self.access_logs.insert(std::ptr::from_ref(d) as usize, logs.clone());
+                level.access_log_id = Some(std::ptr::from_ref(d) as usize);
             }
             "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
             "error_log" => {
                 let errors = errors.get_or_insert_default();
                 errors.push(self.error_log(&d.args, &d.at)?);
                 self.error_logs.insert(std::ptr::from_ref(d) as usize, errors.clone());
+                level.error_log_id = Some(std::ptr::from_ref(d) as usize);
             }
             "log_subrequest" => level.log_subrequest = flag(d).map_err(at)?,
             _ => return Ok(false),
