@@ -4,18 +4,12 @@ use std::sync::OnceLock;
 
 use crate::config::Directive;
 use crate::geo::Net;
+pub use crate::plain::vars::GEOIP as VARIABLES;
 use crate::vars::Request;
 
 const COUNTRY_BEGIN: u32 = 16_776_960;
 const LARGE_COUNTRY_BEGIN: u32 = 16_515_072;
 const RECORD: usize = 50;
-
-pub const VARIABLES: [&str; 16] = [
-    "geoip_country_code", "geoip_country_code3", "geoip_country_name", "geoip_org",
-    "geoip_city_continent_code", "geoip_city_country_code", "geoip_city_country_code3", "geoip_city_country_name",
-    "geoip_region", "geoip_region_name", "geoip_city", "geoip_postal_code",
-    "geoip_latitude", "geoip_longitude", "geoip_dma_code", "geoip_area_code",
-];
 
 struct Country { code: Vec<u8>, code3: Vec<u8>, continent: Vec<u8>, name: Vec<u8>, utf8: Vec<u8> }
 

@@ -1,6 +1,6 @@
 use md5::{Digest, Md5};
 
-use crate::vars::{Request, Sent, Template};
+use crate::vars::{Render, Request, Sent, Template};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SecureLink {

@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::conf::{Condition, Config, Fallback, Level, Location, Match, Proxy, Server, ServerName};
 use crate::http::{Script, Stop};
-use crate::vars::{Part, Sent, Var};
+use crate::vars::{Part, Render, Sent, Var};
 
 pub const USAGE: &str = "usage: twinx explain <config> <METHOD> <URL> [-H 'Name: value' ...]
 

@@ -22,6 +22,7 @@ use tokio::net::TcpStream;
 use crate::conf::Config;
 use crate::stream::Stream;
 use crate::tls_names::{cipher, curve};
+use crate::vars::Render;
 
 const HANDSHAKE: Duration = Duration::from_secs(60);
 
