@@ -15,10 +15,10 @@ pub fn parse_time(s: &str) -> Option<i64> {
         if c == ' ' && unit { continue; }
         let i = UNITS.iter().position(|u| u.0 == c).filter(|i| *i >= next)?;
         (next, unit) = (i, true);
-        total += std::mem::take(&mut number).parse::<i64>().ok()? * UNITS[i].1;
+        total = std::mem::take(&mut number).parse::<i64>().ok()?.checked_mul(UNITS[i].1)?.checked_add(total)?;
     }
     let rest = if number.is_empty() { 0 } else { number.parse::<i64>().ok()? };
-    (!s.is_empty()).then_some(total + rest)
+    total.checked_add(rest).filter(|_| !s.is_empty())
 }
 
 pub fn parse(v: &str) -> Option<Expires> {
@@ -34,6 +34,12 @@ pub fn parse(v: &str) -> Option<Expires> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_that_do_not_fit_are_refused() {
+        for s in ["213503982334602d", "9223372036854775807s1", "9223372036854775807y", "1m 9223372036854775807"] { assert_eq!(parse_time(s), None, "{s}") }
+        assert_eq!((parse_time("9223372036854775807"), parse_time("1d 1h")), (Some(i64::MAX), Some(90_000)));
+    }
 
     #[test]
     fn times_go_from_the_largest_unit() {
