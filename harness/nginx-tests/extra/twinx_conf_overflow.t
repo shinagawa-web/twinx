@@ -28,7 +28,10 @@ my @cases = (
 	"proxy_temp_path temp 11",
 );
 
-$t->plan(scalar @cases);
+my $max = '9223372036854775807';
+my @resolvers = ("valid=${big}s", "valid=213503982334602d", "valid=${max}s1");
+
+$t->plan(@cases + @resolvers + 1);
 
 for my $case (@cases) {
 	my ($name) = split ' ', $case;
@@ -36,12 +39,31 @@ for my $case (@cases) {
 		"\"$name\" directive invalid value in $f:3", $case);
 }
 
-sub refused {
+for my $valid (@resolvers) {
+	is(refused($t, "events { }\nhttp {\n    resolver 127.0.0.1 $valid;\n}\n"),
+		"invalid parameter: $valid in $f:3", "resolver $valid");
+}
+
+like(tested($t, in_http("resolver 127.0.0.1 valid=${max}s;")),
+	qr/test is successful/, "resolver valid=${max}s");
+
+sub in_http {
+	my ($inner) = @_;
+	return "pid test.pid;\nevents { }\nhttp {\n    %%TEST_GLOBALS_HTTP%%\n"
+		. "    $inner\n}\n";
+}
+
+sub tested {
 	my ($t, $conf) = @_;
 	my $d = $t->testdir();
 
-	$t->write_file('test.conf', $conf);
+	$t->write_file_expand('test.conf', $conf);
 
-	my $err = `$Test::Nginx::NGINX -p $d/ -c test.conf -e test.log -t 2>&1`;
+	return `$Test::Nginx::NGINX -p $d/ -c test.conf -e test.log -t 2>&1`;
+}
+
+sub refused {
+	my ($t, $conf) = @_;
+	my $err = tested($t, $conf);
 	return $err =~ /\[emerg\] (?:\d+#\d+: )?(.*)$/m ? $1 : $err;
 }
