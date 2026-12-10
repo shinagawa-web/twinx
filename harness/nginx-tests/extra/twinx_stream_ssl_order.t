@@ -17,7 +17,7 @@ use POSIX qw/ WNOHANG /;
 
 my $t = Test::Nginx->new()
 	->has(qw/http http_ssl stream stream_ssl stream_map stream_return/)
-	->has_daemon('openssl')->plan(32);
+	->has_daemon('openssl')->plan(50);
 
 my $d = $t->testdir();
 
@@ -142,6 +142,62 @@ like(said($t, "server { $first } server { $second $missing }"),
 	$bad_cert, 'a certificate wins over an earlier server without one');
 like(said($t, "server { $first $missing } server { $proxy }"),
 	$bad_proxy, 'a missing proxy CA wins over a certificate');
+
+my $to = 'listen 127.0.0.1:8445; proxy_pass 127.0.0.1:8081; proxy_ssl on;';
+my $to_off = 'listen 127.0.0.1:8445; proxy_pass 127.0.0.1:8081;';
+my $to_command = 'proxy_ssl_conf_command NoSuchCommand 1;';
+my $to_cipher = 'proxy_ssl_ciphers NOSUCH-CIPHER;';
+my $to_no_key = 'proxy_ssl_certificate cert.pem;';
+my $to_key = 'proxy_ssl_certificate_key cert.key;';
+my $to_missing = 'proxy_ssl_certificate missing.pem;'
+	. ' proxy_ssl_certificate_key missing.key;';
+my $to_verify = 'proxy_ssl_verify on;';
+my $to_ca = 'proxy_ssl_trusted_certificate cert.pem;';
+my $to_bad_ca = 'proxy_ssl_trusted_certificate missing.ca;';
+my $to_crl = 'proxy_ssl_crl missing.crl;';
+
+my $bad_to_key = qr/no "proxy_ssl_certificate_key" is defined for certificate "cert\.pem"$/m;
+my $bad_to_var = qr/no "proxy_ssl_certificate_key" is defined for certificate "\$ssl_server_name\.pem"$/m;
+my $ok = qr/test is successful/;
+
+for (['a missing proxy key', "$to $to_no_key", $bad_to_key],
+	['a missing proxy key with variables',
+		"$to proxy_ssl_certificate \$ssl_server_name.pem;", $bad_to_var],
+	['an empty proxy certificate',
+		"$to proxy_ssl_certificate '';", $ok],
+	['a proxy certificate and key', "$to $to_no_key $to_key", $ok],
+	['no check without proxy_ssl',
+		"$to_off $to_cipher $to_no_key $to_verify $to_command", $ok],
+	['a proxy cipher before a missing key',
+		"$to $to_command $to_verify $to_no_key $to_cipher", $bad_cipher],
+	['a missing proxy key before a missing CA',
+		"$to $to_command $to_verify $to_no_key", $bad_to_key],
+	['a proxy certificate before a missing CA',
+		"$to $to_command $to_verify $to_missing", $bad_cert],
+	['a proxy certificate before a command',
+		"$to $to_command $to_missing", $bad_cert],
+	['a missing proxy CA before a command',
+		"$to $to_command $to_verify", $bad_proxy],
+	['an empty proxy CA',
+		"$to $to_verify proxy_ssl_trusted_certificate '';", $bad_proxy],
+	['a proxy CA before a CRL',
+		"$to $to_command $to_verify $to_crl $to_bad_ca", qr/missing\.ca/],
+	['a proxy CRL before a command',
+		"$to $to_command $to_verify $to_crl $to_ca", qr/missing\.crl/],
+	['no proxy CA or CRL without verify', "$to $to_bad_ca $to_crl", $ok],
+	['a proxy command', "$to $to_command", $bad_command])
+{
+	my ($name, $server, $expected) = @$_;
+	like(said($t, "server { $server }"), $expected, $name);
+}
+
+like(said($t, "proxy_ssl on; $to_no_key server { $to_off $to_key }"),
+	$ok, 'a proxy key in the server');
+like(said($t, "proxy_ssl on; $to_no_key server { $to_off }"),
+	$bad_to_key, 'a missing proxy key inherited by the server');
+like(said($t, "proxy_ssl on; $to_missing $to_command"
+	. " server { $to_off proxy_ssl off; }"),
+	$ok, 'no check in stream when the server turns proxy_ssl off');
 
 sub said {
 	my ($t, $stream, $http) = @_;
