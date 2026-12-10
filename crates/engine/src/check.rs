@@ -163,6 +163,10 @@ mod tests {
             if path == Path::new("/c/a.conf") { Ok((self.0.as_bytes().to_vec(), ())) } else { Err(format!("open() \"{}\" failed", path.display())) }
         }
 
+        fn bytes(&self, path: &Path, limit: Option<u64>) -> Result<Vec<u8>, crate::config::Unread> {
+            self.read(path).map(|(text, _)| crate::config::first(text, limit)).map_err(|_| crate::config::Unread::Open(2, "No such file or directory".into()))
+        }
+
         fn glob(&self, _: &Path) -> Option<Vec<PathBuf>> {
             None
         }

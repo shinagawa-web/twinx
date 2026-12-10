@@ -302,8 +302,8 @@ mod tests {
         assert_eq!((http.proxies.len(), http.recursive), (1, true));
         let stream = parse(&crate::disk::Disk, &[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
         assert_eq!((stream.proxies.len(), stream.recursive), (1, false));
-        assert!(parse(&[at("geoip_proxy", &["bad"])]).is_err());
-        assert!(parse(&[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
+        assert!(parse(&crate::disk::Disk, &[at("geoip_proxy", &["bad"])]).is_err());
+        assert!(parse(&crate::disk::Disk, &[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
     }
 
     #[test]
