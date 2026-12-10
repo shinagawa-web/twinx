@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local};
 
-pub use crate::plain::vars::{add_captures, add_set, add_user, builtin_in, changeable, nginx_has, Names, Part, Template, Var};
+pub use twinx_engine::vars::{add_captures, add_set, add_user, builtin_in, changeable, nginx_has, Names, Part, Template, Var};
 
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -540,8 +540,8 @@ pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub use crate::template::Escape;
-pub(crate) use crate::template::{escape_default, escape_json};
+pub use twinx_engine::template::Escape;
+pub(crate) use twinx_engine::template::{escape_default, escape_json};
 
 pub trait Render: Sized {
     fn requested(r: &Request, s: &str) -> Result<Self, String>;

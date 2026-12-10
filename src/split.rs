@@ -1,4 +1,4 @@
-pub use crate::plain::split::*;
+pub use twinx_engine::split::*;
 use crate::vars::{Render, Request, Sent};
 
 pub fn value(slot: &Slot, r: &Request, s: &Sent) -> Option<String> {

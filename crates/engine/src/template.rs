@@ -46,12 +46,12 @@ pub enum Escape {
     None,
 }
 
-pub(crate) fn escape_default(b: u8, out: &mut Vec<u8>) {
+pub fn escape_default(b: u8, out: &mut Vec<u8>) {
     let plain = (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\';
     if plain { out.push(b) } else { out.extend(format!("\\x{b:02X}").bytes()) }
 }
 
-pub(crate) fn escape_json(b: u8, out: &mut Vec<u8>) {
+pub fn escape_json(b: u8, out: &mut Vec<u8>) {
     const NAMED: &[(u8, u8)] = &[(b'"', b'"'), (b'\\', b'\\'), (b'\n', b'n'), (b'\r', b'r'), (b'\t', b't'), (8, b'b'), (12, b'f')];
     match NAMED.iter().find(|e| e.0 == b) {
         Some(&(_, c)) => out.extend([b'\\', c]),

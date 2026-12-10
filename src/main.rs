@@ -42,7 +42,6 @@ mod mail;
 mod stream_proxy;
 mod mp4;
 mod ofc;
-mod plain;
 #[allow(dead_code)]
 mod pkcs11;
 mod ocsp;
@@ -54,7 +53,6 @@ mod spool;
 mod stream;
 mod stream_udp;
 mod symlinks;
-mod template;
 mod tls;
 mod tls_names;
 mod unix;
