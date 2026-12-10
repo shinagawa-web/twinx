@@ -181,8 +181,8 @@ pub struct StreamServer {
 
 #[derive(Debug, Clone)]
 pub struct StreamLevel {
-    pub requests: usize,
-    pub responses: Option<usize>,
+    pub requests: u64,
+    pub responses: Option<u64>,
     pub pass: Option<Socket>,
     pub pass_name: Option<String>,
     pub pass_group: Option<String>,
@@ -205,13 +205,13 @@ pub struct StreamLevel {
     pub names: Vec<String>,
     pub name_regexes: Vec<regex::Regex>,
     pub preread: bool,
-    pub preread_buffer: usize,
+    pub preread_buffer: u64,
     pub half_close: bool,
-    pub buffer: usize,
+    pub buffer: u64,
     pub nodelay: bool,
     pub socket_keepalive: bool,
     pub next_upstream: bool,
-    pub next_upstream_tries: usize,
+    pub next_upstream_tries: u64,
     pub next_upstream_timeout: Duration,
     pub tls: StreamTls,
     pub proxy_tls: StreamProxyTls,
@@ -237,7 +237,7 @@ pub struct StreamTls {
     pub prefer: bool,
     pub conf_commands: Vec<(String, String)>,
     pub verify: u8,
-    pub verify_depth: usize,
+    pub verify_depth: u64,
     pub client_certificate: Option<PathBuf>,
     pub trusted_certificate: Option<PathBuf>,
     pub crl: Option<PathBuf>,
@@ -259,7 +259,7 @@ pub struct StreamTls {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamSessionCache {
     pub on: bool,
-    pub builtin: usize,
+    pub builtin: u64,
     pub shared: Option<(String, u64)>,
 }
 
@@ -288,7 +288,7 @@ pub struct StreamProxyTls {
     pub protocols: [bool; 2],
     pub ciphers: Option<String>,
     pub name: Option<Vec<crate::piece::Piece>>,
-    pub verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
+    pub verify: (bool, Option<PathBuf>, Option<PathBuf>, u64),
 }
 
 impl Default for StreamProxyTls {
@@ -341,12 +341,12 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
             }
         }
         "ssl_preread" => p.preread = flag(d).map_err(at)?,
-        "preread_buffer_size" => p.preread_buffer = size(&d.args[0]).map_err(at)? as usize,
+        "preread_buffer_size" => p.preread_buffer = size(&d.args[0]).map_err(at)?,
         "preread_timeout" => p.preread_timeout = millis(&d.args[0]).map_err(at)?,
         "proxy_half_close" => p.half_close = flag(d).map_err(at)?,
-        "proxy_buffer_size" => p.buffer = size(&d.args[0]).map_err(at)? as usize,
+        "proxy_buffer_size" => p.buffer = size(&d.args[0]).map_err(at)?,
         "proxy_downstream_buffer" | "proxy_upstream_buffer" => {
-            p.buffer = size(&d.args[0]).map_err(at)? as usize;
+            p.buffer = size(&d.args[0]).map_err(at)?;
             obsolete.push(format!("the \"{}\" directive is deprecated, use the \"proxy_buffer_size\" directive instead in {}", d.name, d.at));
         }
         "proxy_protocol_timeout" => p.proxy_protocol_timeout = millis(&d.args[0]).map_err(at)?,
@@ -900,7 +900,7 @@ impl Builder<'_> {
         Ok(p)
     }
 
-    pub fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<String>), String> {
+    pub fn session_cache(&mut self, d: &Directive) -> Result<(bool, u64, Option<String>), String> {
         let at = |m: String| format!("{m} in {}", d.at);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-pub const BUILTIN: usize = 20480;
+pub const BUILTIN: u64 = 20480;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stapling {
@@ -20,7 +20,7 @@ pub struct Ocsp {
 pub struct SessionOptions {
     pub tickets: bool,
     pub cache: bool,
-    pub builtin: usize,
+    pub builtin: u64,
     pub zone: Option<String>,
     pub timeout: u64,
     pub early_data: bool,

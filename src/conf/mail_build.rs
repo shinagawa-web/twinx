@@ -20,8 +20,8 @@ fn built(plain: MailServer, error_log: Vec<(Arc<crate::log::Log>, usize)>, resol
     server.auth_http_headers = plain.auth_http_headers;
     server.real_ip_from = plain.real_ip_from;
     server.resolver = resolver.map(|r| (r, plain.resolver_timeout));
-    server.client_buffer = plain.client_buffer;
-    (server.imap_client_buffer, server.proxy_buffer, server.auth_http_timeout) = (plain.imap_client_buffer, plain.proxy_buffer, plain.auth_http_timeout);
+    server.client_buffer = plain.client_buffer as usize;
+    (server.imap_client_buffer, server.proxy_buffer, server.auth_http_timeout) = (plain.imap_client_buffer as usize, plain.proxy_buffer as usize, plain.auth_http_timeout);
     server.greeting_delay = plain.greeting_delay;
     server.auth_http = plain.auth_http;
     server.error_log = error_log;

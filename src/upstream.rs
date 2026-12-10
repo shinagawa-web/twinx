@@ -563,7 +563,7 @@ impl Upstream {
         if CLOSING.get() || !conn.stream.drained() { return }
         let mut cache = self.cache.lock().unwrap();
         if cache.waker.as_ref().is_some_and(|w| !conn.register(w)) { return }
-        if cache.idle.len() >= keepalive.max { cache.idle.pop_back(); }
+        if cache.idle.len() as u64 >= keepalive.max { cache.idle.pop_back(); }
         cache.idle.push_front(Idle { conn, addr, tag, until: now.checked_add(keepalive.timeout) });
         if cache.waker.is_some() { return }
         cache.waker = Some(Waker::noop().clone());

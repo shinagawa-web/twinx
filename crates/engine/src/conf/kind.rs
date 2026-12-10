@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 
 pub trait Kind {
+    type Size: Debug + Clone + Copy + Default + PartialEq;
     type Addr: Debug + Clone + PartialEq;
     type LimitReq: Debug + Clone + Default;
     type LimitConn: Debug + Clone + Default;
@@ -28,6 +29,7 @@ pub trait Kind {
 pub struct Plain;
 
 impl Kind for Plain {
+    type Size = u64;
     type Addr = crate::addr::Socket;
     type LimitReq = ();
     type LimitConn = ();

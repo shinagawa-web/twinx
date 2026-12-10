@@ -119,8 +119,8 @@ impl Builder<'_> {
                     (Some(Some(list)), Some(rule)) => list.push(rule), _ => return Err(at("\"proxy_redirect\" directive is duplicate".into())),
                 }
             }
-            "proxy_buffer_size" => level.proxy_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
-            "proxy_busy_buffers_size" => level.proxy_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())? as usize),
+            "proxy_buffer_size" => level.proxy_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
+            "proxy_busy_buffers_size" => level.proxy_busy_buffers_size = Some(size(&d.args[0]).map_err(|_| invalid())?),
             "proxy_buffering" => level.proxy_buffering = flag(d).map_err(at)?,
             "proxy_ignore_client_abort" => level.proxy_ignore_client_abort = flag(d).map_err(at)?,
             "proxy_socket_keepalive" => level.proxy_socket_keepalive = flag(d).map_err(at)?,
@@ -132,7 +132,7 @@ impl Builder<'_> {
             }
             "proxy_bind" => level.proxy_bind = proxy_bind(&self.names, &d.args).map_err(at)?,
             "proxy_buffers" => match (scaled(&d.args[0], &[("", 1)]), size(&d.args[1])) {
-                (Ok(n @ 1..), Ok(size @ 1..)) => level.proxy_buffers = (n as usize, size as usize),
+                (Ok(n @ 1..), Ok(size @ 1..)) => level.proxy_buffers = (n, size),
                 _ => return Err(invalid()),
             },
             "proxy_set_header" => proxy_headers.get_or_insert_default().push((d.args[0].clone(), self.template(&d.args[1]).map_err(at)?, Written { value: d.args[1].clone(), at: d.at.clone() })),
@@ -179,13 +179,13 @@ macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_http_11: bool = true,
     pub proxy_h2: bool,
     pub proxy_pass_trailers: bool,
-    pub proxy_buffer_size: usize = 4 << 10,
+    pub proxy_buffer_size: K::Size = 4 << 10,
     pub proxy_buffering: bool = true,
     pub proxy_force_ranges: bool,
-    pub proxy_buffers: (usize, usize) = (8, 4 << 10),
-    pub proxy_busy_buffers_size: Option<usize>,
+    pub proxy_buffers: (K::Size, K::Size) = (8, 4 << 10),
+    pub proxy_busy_buffers_size: Option<K::Size>,
     pub proxy_next_upstream: Vec<String> = vec!["error".into(), "timeout".into()],
-    pub proxy_next_upstream_tries: usize,
+    pub proxy_next_upstream_tries: K::Size,
     pub proxy_next_upstream_timeout: Duration,
     pub proxy_connect_timeout: Duration = Duration::from_secs(60),
     pub proxy_read_timeout: Duration = Duration::from_secs(60),

@@ -59,6 +59,7 @@ pub mod kind {
     pub struct Runtime;
 
     impl Kind for Runtime {
+        type Size = usize;
         type Addr = std::net::SocketAddr;
         type LimitReq = Vec<crate::limit::Limit>;
         type LimitConn = Vec<crate::limit::ConnLimit>;

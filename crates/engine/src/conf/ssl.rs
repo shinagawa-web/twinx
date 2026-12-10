@@ -255,7 +255,7 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_buffer_size: Option<(u64, String)>,
     pub ssl_client_certificate: Option<PathBuf>,
     pub ssl_crl: Option<PathBuf>,
-    pub ssl_verify_depth: usize = 1,
+    pub ssl_verify_depth: K::Size = 1,
     pub ssl_ocsp: Option<bool>,
     pub ssl_ocsp_responder: Option<String>,
     pub ssl_ocsp_cache: Option<String>,

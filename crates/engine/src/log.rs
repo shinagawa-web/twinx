@@ -17,4 +17,4 @@ pub struct Syslog {
     pub hostname: Option<String>,
 }
 
-pub type LogCachePlain = (usize, Duration, u32, Duration);
+pub type LogCachePlain = (u64, Duration, u32, Duration);

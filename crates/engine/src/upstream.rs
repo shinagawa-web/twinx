@@ -142,7 +142,7 @@ pub fn samesite(v: &str) -> Option<&str> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Keepalive {
-    pub max: usize,
+    pub max: u64,
     pub local: bool,
     pub requests: u64,
     pub time: Duration,

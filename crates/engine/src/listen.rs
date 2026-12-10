@@ -15,7 +15,7 @@ pub struct SockOpts {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Listening {
     pub backlog: Option<i32>,
-    pub buffers: [Option<usize>; 2],
+    pub buffers: [Option<u64>; 2],
     pub ipv6only_off: bool,
     pub reuseport: bool,
     pub opts: SockOpts,
@@ -48,8 +48,8 @@ pub fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<Listenin
         let invalid = || format!("invalid {name} \"{a}\" in {at}");
         match (name, value) {
             ("backlog", Some(v)) => l.backlog = Some(v.parse::<i32>().ok().filter(|n| *n != 0 && atoi(v)).ok_or_else(invalid)?),
-            ("rcvbuf", Some(v)) => l.buffers[0] = Some(size(v).map_err(|_| invalid())? as usize),
-            ("sndbuf", Some(v)) => l.buffers[1] = Some(size(v).map_err(|_| invalid())? as usize),
+            ("rcvbuf", Some(v)) => l.buffers[0] = Some(size(v).map_err(|_| invalid())?),
+            ("sndbuf", Some(v)) => l.buffers[1] = Some(size(v).map_err(|_| invalid())?),
             ("fastopen", Some(v)) => l.opts.fastopen = Some(v.parse::<i64>().ok().filter(|_| atoi(v)).ok_or_else(invalid)? as i32),
             ("so_keepalive", Some(v)) => l.opts.keepalive = Some(so_keepalive(v, l.opts.keepalive).ok_or_else(|| format!("invalid so_keepalive value: \"{v}\" in {at}"))?),
             ("ipv6only", Some("on")) => l.ipv6only_off = false,

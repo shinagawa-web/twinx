@@ -53,7 +53,7 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl 
     let listening = |addr: SocketAddr| config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
     let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map(|b| b.1).or(listening(addr).backlog).unwrap_or(crate::conf::LISTEN_BACKLOG);
     let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr)) && !listening(addr).ipv6only_off;
-    let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or_else(|| listening(addr).buffers, |b| b.1);
+    let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or_else(|| listening(addr).buffers.map(|n| n.map(|n| n as usize)), |b| b.1);
     let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && (config.servers.iter().any(|s| s.reuseport.contains(&(addr, false))) || listening(addr).reuseport);
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
     let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(|| listening(addr).opts, |o| o.1);

@@ -179,7 +179,7 @@ impl Builder<'_> {
                 let number = d.args.len() == 1 || atoi(&d.args[0]) && d.args[0].parse::<u64>().is_ok_and(|n| n > 0);
                 let bytes = size(d.args.last().unwrap()).ok().filter(|_| number);
                 let bytes = bytes.ok_or_else(|| at(format!("\"{}\" directive invalid value", d.name)))?;
-                let bytes = pool_size(&d.name, bytes).map_err(at)? as usize;
+                let bytes = pool_size(&d.name, bytes).map_err(at)?;
                 match d.name.as_str() {
                     "large_client_header_buffers" => level.large_header_buffers = (d.args[0].parse().unwrap_or(0), bytes),
                     "client_header_buffer_size" => level.header_buffer = bytes,
@@ -270,7 +270,7 @@ impl Builder<'_> {
             "valid_referers" => level.referers = Some(std::sync::Arc::new(crate::referer::Referers::parse(&mut self.names, &d.args).map_err(at)?)),
             "referer_hash_max_size" | "referer_hash_bucket_size" => {}
             "msie_refresh" => level.msie_refresh = flag(d).map_err(at)?,
-            "subrequest_output_buffer_size" => level.subrequest_output_buffer_size = size(&d.args[0]).map_err(|_| invalid())? as usize,
+            "subrequest_output_buffer_size" => level.subrequest_output_buffer_size = size(&d.args[0]).map_err(|_| invalid())?,
             "autoindex_format" => level.autoindex_format = crate::autoindex::Format::parse(&d.args[0]).map_err(at)?,
             "autoindex_exact_size" => level.autoindex_exact_size = flag(d).map_err(at)?,
             "autoindex_localtime" => level.autoindex_localtime = flag(d).map_err(at)?,
@@ -290,10 +290,10 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub add_trailer: Vec<(String, Template, bool, Written)>,
     pub add_inherit: [Inherit; 2],
     pub max_body: u64 = 1 << 20,
-    pub max_headers: usize = 1000,
-    pub header_buffer: usize = 1 << 10,
-    pub large_header_buffers: (usize, usize) = (4, 8 << 10),
-    pub connection_pool: usize = 512,
+    pub max_headers: K::Size = 1000,
+    pub header_buffer: K::Size = 1 << 10,
+    pub large_header_buffers: (K::Size, K::Size) = (4, 8 << 10),
+    pub connection_pool: K::Size = 512,
     pub ignore_invalid_headers: bool = true,
     pub underscores_in_headers: bool,
     pub merge_slashes: bool = true,
@@ -320,7 +320,7 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub keepalive_min_timeout: Duration,
     pub msie_padding: bool = true,
     pub disable_symlinks: (u8, Option<Template>),
-    pub max_ranges: Option<usize>,
+    pub max_ranges: Option<K::Size>,
     pub etag: bool = true,
     pub resolver: K::Resolver,
     pub resolver_id: Option<usize>,
@@ -345,7 +345,7 @@ macro_rules! http_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($r
     pub stub_status: bool,
     pub empty_gif: bool,
     pub msie_refresh: bool,
-    pub subrequest_output_buffer_size: usize = 4 << 10,
+    pub subrequest_output_buffer_size: K::Size = 4 << 10,
     pub autoindex_format: crate::autoindex::Format,
     pub autoindex_exact_size: bool = true,
     pub autoindex_localtime: bool,

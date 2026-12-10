@@ -59,7 +59,7 @@ impl Builder<'_> {
                 let n: u64 = d.args[0].parse().ok().filter(|_| atoi(&d.args[0])).ok_or_else(|| at(format!("\"{}\" directive invalid number", d.name)))?;
                 if !n.is_power_of_two() { return Err(at(format!("\"{}\" directive must be a power of two", d.name))) }
             }
-            "http2_chunk_size" => level.http2_chunk_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
+            "http2_chunk_size" => level.http2_chunk_size = Some(size(&d.args[0]).map_err(at)?).filter(|&n| n > 0).ok_or_else(|| at("the http2 chunk size cannot be zero".into()))?,
             "http2_body_preread_size" => level.http2_body_preread_size = size(&d.args[0]).map_err(at)?.try_into().ok().filter(|&n| n < 1 << 31).ok_or_else(|| at("value is too large".into()))?,
             "http2_max_concurrent_streams" => level.http2_max_concurrent_streams = d.args[0].parse().map_err(|_| at("invalid number".into()))?,
             _ => return Ok(false),
@@ -69,8 +69,8 @@ impl Builder<'_> {
 }
 
 macro_rules! http2_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub http2_chunk_size: usize = 8 << 10,
+    pub http2_chunk_size: K::Size = 8 << 10,
     pub http2_body_preread_size: i64 = 1 << 16,
-    pub http2_max_concurrent_streams: usize = 128,
+    pub http2_max_concurrent_streams: K::Size = 128,
     pub http2: bool,
 } } }
