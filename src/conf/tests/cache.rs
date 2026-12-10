@@ -246,7 +246,7 @@ fn open_log_file_cache_is_built_from_its_plain_value() {
 fn open_file_cache_is_built_from_its_plain_value() {
     let args = ["max=10", "inactive=30s"].map(String::from);
     let c = build_text("http { open_file_cache max=10 inactive=30s; server { listen 127.0.0.1:8080; } }").unwrap();
-    assert_eq!(format!("{:?}", c.servers[0].level.open_file_cache), format!("{:?}", crate::conf::cache::file_cache_params(&args).unwrap().map(crate::conf::cache::file_cache_of)));
+    assert_eq!(format!("{:?}", c.servers[0].level.open_file_cache), format!("{:?}", crate::conf::cache::file_cache_params(&args).unwrap().map(crate::conf::cache_build::file_cache_of)));
     assert!(build_text("http { open_file_cache inactive=10s; }").unwrap_err().contains("\"open_file_cache\" must have the \"max\" parameter in t.conf:1"));
 }
 

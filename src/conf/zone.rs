@@ -44,7 +44,7 @@ pub(super) struct CacheLoad {
 }
 
 impl CacheLoad {
-    pub(super) fn run(self, zones: &cache::BuiltCacheZones) -> Result<(), String> {
+    pub(super) fn run(self, zones: &cache_build::BuiltCacheZones) -> Result<(), String> {
         zones.get(&self.name).map_or(Ok(()), |zone| zone.share(&self.name, self.size))
     }
 }

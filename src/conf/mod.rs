@@ -101,6 +101,7 @@ mod journal;
 mod zone;
 mod plain;
 mod build;
+mod cache_build;
 mod upstream_build;
 use upstream_build::build_upstreams;
 mod log_build;
@@ -1070,7 +1071,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let cert_caches: plain::BuiltCertCaches = cert_caches.into_iter().map(|(id, p)| (id, p.map(ssl::cert_cache_of))).collect();
     let session_zones: plain::BuiltSessionZones = session_zones.into_keys().map(|name| (name, Default::default())).collect();
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
-    let zones = Arc::new(cache::cache_zones_of(&zones));
+    let zones = Arc::new(cache_build::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
     let logs = log_build::build_logs(list);
     logs.install_main(&mut config, paths, &main_logs);

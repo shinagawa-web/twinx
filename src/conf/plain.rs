@@ -40,7 +40,7 @@ pub(super) struct Shared<'a> {
     pub(super) quic_keys: &'a quic::BuiltKeys,
     pub(super) cert_caches: &'a BuiltCertCaches,
     pub(super) resolvers: &'a BuiltResolvers,
-    pub(super) zones: &'a Arc<cache::BuiltCacheZones>,
+    pub(super) zones: &'a Arc<cache_build::BuiltCacheZones>,
     pub(super) names: &'a crate::vars::Names,
     pub(super) files: HashMap<usize, Arc<crate::ofc::Cache>>,
     pub(super) logs: HashMap<usize, Arc<Cache>>,
@@ -51,7 +51,7 @@ impl Shared<'_> {
     fn zone(&mut self, name: &Option<(usize, String)>, directive: &str) -> Option<CacheZone> {
         let (id, name) = name.as_ref()?;
         let (names, zones) = (self.names, self.zones);
-        self.caches.entry(*id).or_insert_with(|| cache::cache_zone(names, zones, directive, name).ok().flatten()).clone()
+        self.caches.entry(*id).or_insert_with(|| cache_build::cache_zone(names, zones, directive, name).ok().flatten()).clone()
     }
 
     fn set(&mut self, level: &mut Level) {
@@ -60,7 +60,7 @@ impl Shared<'_> {
         level.limit_conn = level.limit_conn_id.and_then(|id| self.limits.1.get(&id).cloned()).unwrap_or_default();
         level.access_log = level.access_log_id.and_then(|id| self.access_logs.get(&id).cloned()).unwrap_or_default();
         level.error_log = level.error_log_id.and_then(|id| self.error_logs.get(&id).cloned()).unwrap_or_default();
-        level.open_file_cache = level.open_file_cache_params.map(|(id, params)| Arc::clone(self.files.entry(id).or_insert_with(|| cache::file_cache_of(params))));
+        level.open_file_cache = level.open_file_cache_params.map(|(id, params)| Arc::clone(self.files.entry(id).or_insert_with(|| cache_build::file_cache_of(params))));
         level.log_cache = level.open_log_file_cache.map(|(id, params)| Arc::clone(self.logs.entry(id).or_insert_with(|| log_build::log_cache_of(params))));
         level.quic_host_key = level.quic_host_key_id.and_then(|id| self.quic_keys.get(&id).cloned());
         level.resolver = level.resolver_id.and_then(|id| self.resolvers.get(&id).cloned());
