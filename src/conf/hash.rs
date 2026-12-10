@@ -1,4 +1,5 @@
 use super::*;
+use twinx_engine::hash::{HashKeys, hash_init, hash_init_into};
 
 fn hash_number(d: &Directive) -> Result<u64, String> {
     let arg = d.args.first().map_or("", String::as_str);
@@ -36,72 +37,6 @@ pub(super) fn hash_error_first(host: &dyn Host, block: &[Directive], e: String) 
 fn hash_bucket(host: &dyn Host, d: Option<&Directive>, default: u64) -> Result<u64, String> {
     let line = host.cacheline();
     Ok(d.map(hash_number).transpose()?.unwrap_or(default).div_ceil(line) * line)
-}
-
-pub(super) fn hash_init(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u64, bucket: u64) -> Result<Option<String>, String> {
-    let mut warnings = Vec::new();
-    hash_init_into(host, name, keys, max, bucket, &mut warnings)?;
-    Ok(warnings.pop())
-}
-
-fn hash_init_into(host: &dyn Host, name: &str, keys: &[Option<&str>], max: u64, bucket: u64, warnings: &mut Vec<String>) -> Result<(), String> {
-    let line = host.cacheline();
-    if max == 0 { return Err(format!("could not build {name}, you should increase {name}_max_size: 0")) }
-    if bucket > 65536 - line { return Err(format!("could not build {name}, too large {name}_bucket_size: {bucket}")) }
-    let elt = |len: usize| 8 + (len as u64 + 2).div_ceil(8) * 8;
-    let hashed: Vec<(u64, u64)> = keys.iter().flatten()
-        .map(|k| (k.bytes().fold(0u64, |h, c| h.wrapping_mul(31).wrapping_add(c.to_ascii_lowercase() as u64)), elt(k.len()))).collect();
-    if hashed.iter().any(|&(_, e)| bucket < e + 8) {
-        return Err(format!("could not build {name}, you should increase {name}_bucket_size: {bucket}"));
-    }
-    let room = bucket.wrapping_sub(8);
-    let nelts = keys.len() as u64;
-    let mut start = (nelts / (room / 16).max(1)).max(1);
-    if max > 10000 && nelts > 0 && max / nelts < 100 { start = max - 1000 }
-    let fits = |size: u64| {
-        let mut test = vec![0u64; size as usize];
-        hashed.iter().all(|&(k, e)| { let b = &mut test[(k % size) as usize]; *b += e; *b <= room })
-    };
-    let size = match (start..=max).find(|&s| fits(s)) {
-        Some(size) => size,
-        None => {
-            warnings.push(format!("could not build optimal {name}, you should increase either {name}_max_size: {max} or {name}_bucket_size: {bucket}; ignoring {name}_bucket_size"));
-            max
-        }
-    };
-    let mut test = vec![8u64; size as usize];
-    for &(k, e) in &hashed {
-        let b = &mut test[(k % size) as usize];
-        *b += e;
-        if *b > 65536 - line { return Err(format!("could not build {name}, you should increase {name}_max_size: {max}")) }
-    }
-    Ok(())
-}
-
-pub(super) fn wildcard_init(host: &dyn Host, name: &str, names: &[Vec<u8>], max: u64, bucket: u64, out: &mut Vec<String>) -> Result<(), String> {
-    let mut curr: Vec<String> = Vec::new();
-    let mut n = 0;
-    while n < names.len() {
-        let key = &names[n];
-        let (label, dot) = match key.iter().position(|&c| c == b'.') { Some(p) => (p, true), None => (key.len(), false) };
-        curr.push(String::from_utf8_lossy(&key[..label]).into_owned());
-        let len = label + usize::from(dot);
-        let mut next: Vec<Vec<u8>> = Vec::new();
-        if key.len() != len { next.push(key[len..].to_vec()) }
-        let mut i = n + 1;
-        while i < names.len() {
-            let other = &names[i];
-            if other.len() < len || other[..len] != key[..len] { break }
-            if !dot && other.len() > len && other[len] != b'.' { break }
-            next.push(other.get(label + 1..).unwrap_or_default().to_vec());
-            i += 1;
-        }
-        if !next.is_empty() { wildcard_init(host, name, &next, max, bucket, out)? }
-        n = i;
-    }
-    let curr: Vec<Option<&str>> = curr.iter().map(|k| Some(k.as_str())).collect();
-    out.extend(hash_init(host, name, &curr, max, bucket)?);
-    Ok(())
 }
 
 pub(super) fn block_server_names(d: &Directive) -> Vec<String> {

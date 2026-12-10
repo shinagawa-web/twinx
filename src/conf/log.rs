@@ -148,7 +148,7 @@ pub(super) fn log_escape(e: &str) -> Result<Escape, String> {
     modes.into_iter().find(|m| m.0 == e).map(|m| m.1).ok_or_else(|| format!("unknown log format escaping \"{e}\""))
 }
 
-pub(super) type LogCachePlain = (usize, Duration, u32, Duration);
+pub(super) use twinx_engine::log::LogCachePlain;
 
 pub(super) fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String> {
     if args[0] == "off" { return Ok(None); }

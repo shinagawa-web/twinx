@@ -15,15 +15,24 @@ use twinx_engine::cookie::{cookie_flags, cookie_rewrite};
 use twinx_engine::directive_checks::{Refusal, nginx_has, nginx_takes};
 use twinx_engine::directive_notes::not_implemented;
 use twinx_engine::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
+pub use twinx_engine::gzip::GZIP_PROXIED;
+#[cfg(test)]
+use twinx_engine::hash::{HashKeys, hash_init};
+use twinx_engine::inherit::inherited;
+pub use twinx_engine::inherit::Inherit;
 pub use twinx_engine::listen::{LISTEN_BACKLOG, Listening, SockOpts};
 use twinx_engine::listen::{LISTEN_VALUES, LISTEN_WORDS, listen, listen_addr, listen_name, listen_ports, listening, so_keepalive};
 pub use twinx_engine::location::{ErrorPage, Fallback, Match, TryFiles};
 use twinx_engine::location::{error_page, location, try_files};
+pub use twinx_engine::pass::PassFacts;
+use twinx_engine::pass::{PassGroup, PassModule, PlainPass, proxy_bind};
 use twinx_engine::pattern::{capture_names, pcre};
+pub use twinx_engine::refused::Refused;
 pub use twinx_engine::rewrite::{Condition, Flag, Rewrite};
 use twinx_engine::rewrite::{condition, ret, rewrite};
 pub use twinx_engine::server_name::ServerName;
 use twinx_engine::server_name::{regex_captures, server_name};
+pub use twinx_engine::user::User;
 pub use twinx_engine::written::{Skipped, Written};
 use crate::log::{AccessLog, Cache, Format, Target};
 use crate::resolver::Resolver;
@@ -70,7 +79,7 @@ use main::account;
 mod location;
 use location::{nested, same_locations};
 mod hash;
-use hash::{block_server_names, hash_error_first, hash_init, level_hashes, numbers_and_maps, server_names_hash, variables_hash, wildcard_init};
+use hash::{block_server_names, hash_error_first, level_hashes, numbers_and_maps, server_names_hash, variables_hash};
 mod analysis;
 use analysis::{conflicting_names, dropped_arrays, location_order, skipped_try_files};
 #[cfg(test)]
@@ -467,27 +476,6 @@ fn build_implicit(resolved: Resolved) -> Implicit {
     Arc::new(Mutex::new(groups))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PassFacts {
-    pub ssl: bool,
-    pub host: String,
-    pub uri: Option<String>,
-    pub variable: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct PlainPass {
-    pub(super) host: String,
-    pub(super) ssl: bool,
-    pub(super) uri: Option<String>,
-    pub(super) url: Option<Template>,
-    pub(super) grpc: bool,
-    pub(super) group: PassGroup,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PassGroup { Named(String), Implicit(String), Unix(Addr), Variable }
-
 fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<String, Arc<Upstream>>, implicit: &Implicit) -> HashMap<usize, Arc<Proxy>> {
     let implicit_groups = implicit.lock().unwrap().clone();
     passes.into_iter().map(|(id, p)| {
@@ -502,15 +490,6 @@ fn build_passes(passes: HashMap<usize, PlainPass>, groups: &HashMap<String, Arc<
         (id, Arc::new(Proxy { host: p.host, ssl: p.ssl, upstream, uri: p.uri, url: p.url, grpc: p.grpc, groups, implicit }))
     }).collect()
 }
-
-impl PassFacts {
-    fn of(p: &PlainPass) -> PassFacts {
-        PassFacts { ssl: p.ssl, host: p.host.clone(), uri: p.uri.clone(), variable: p.url.is_some() }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached }
 
 #[derive(Debug, Clone)]
 pub enum OpOf<K: kind::Kind> {
@@ -551,24 +530,6 @@ impl<K: kind::Kind> LevelOf<K> {
 }
 
 type Skips = HashMap<usize, Vec<Skipped>>;
-
-#[derive(Debug, PartialEq)]
-pub struct Refused {
-    pub error: String,
-    pub warnings: Vec<String>,
-}
-
-impl From<String> for Refused {
-    fn from(error: String) -> Self {
-        Refused { error, warnings: Vec::new() }
-    }
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.error)
-    }
-}
 
 pub mod kind {
     use std::fmt::Debug;
@@ -820,13 +781,6 @@ impl Config {
         }
         out
     }
-}
-
-#[derive(Debug)]
-pub struct User {
-    pub name: std::ffi::CString,
-    pub uid: u32,
-    pub gid: u32,
 }
 
 struct Builder<'a> {
@@ -1562,15 +1516,6 @@ fn once(before: &[Directive], d: &Directive) -> Result<(), String> {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { Prefix, Exact, Named, Regex }
 
-fn proxy_bind(names: &crate::vars::Names, args: &[String]) -> Result<Option<(Template, bool)>, String> {
-    if args.len() == 1 && args[0] == "off" { return Ok(None); }
-    if let Some(a) = args.get(1).filter(|a| *a != "transparent") { return Err(format!("invalid parameter \"{a}\"")); }
-    let address = Template::parse_in(names, &args[0])?;
-    let literal = address.0.iter().all(|p| matches!(p, Part::Text(_)));
-    if literal && local_addr(&args[0]).is_none() { return Err(format!("invalid address \"{}\"", args[0])); }
-    Ok(Some((address, args.len() == 2)))
-}
-
 struct LogParameters {
     buffer: Option<(usize, Option<Duration>)>,
     gzip: Option<u32>,
@@ -1581,91 +1526,12 @@ fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
 }
 
-#[derive(Default)]
-struct HashKeys { exact: Vec<String>, head: Vec<Vec<u8>>, tail: Vec<Vec<u8>> }
-
-impl HashKeys {
-    fn add(&mut self, key: &str, wildcard: bool) {
-        let key = key.to_ascii_lowercase();
-        let reversed = |s: &str| s.split('.').rev().collect::<Vec<_>>().join(".");
-        let (head, k) = if wildcard && key.len() > 1 && key.starts_with('.') {
-            if !self.exact.contains(&key[1..].to_string()) { self.exact.push(key[1..].to_string()) }
-            (true, reversed(&key[1..]))
-        } else if wildcard && key.len() > 2 && key.starts_with("*.") {
-            (true, reversed(&key[2..]) + ".")
-        } else if wildcard && key.len() > 2 && key.ends_with(".*") {
-            (false, key[..key.len() - 2].to_string())
-        } else {
-            if !self.exact.contains(&key) { self.exact.push(key) }
-            return
-        };
-        let list = if head { &mut self.head } else { &mut self.tail };
-        if !list.contains(&k.as_bytes().to_vec()) { list.push(k.into_bytes()) }
-    }
-
-    fn is_empty(&self) -> bool { self.exact.is_empty() && self.head.is_empty() && self.tail.is_empty() }
-
-    fn build(mut self, host: &dyn Host, name: &str, max: u64, bucket: u64) -> Result<Vec<String>, String> {
-        let mut out = Vec::new();
-        if !self.exact.is_empty() {
-            let keys: Vec<Option<&str>> = self.exact.iter().map(|k| Some(k.as_str())).collect();
-            out.extend(hash_init(host, name, &keys, max, bucket)?);
-        }
-        let dns = |k: &Vec<u8>| k.iter().map(|&c| if c == b'.' { b' ' } else { c }).collect::<Vec<u8>>();
-        for list in [&mut self.head, &mut self.tail] {
-            if list.is_empty() { continue }
-            list.sort_by_key(dns);
-            wildcard_init(host, name, list, max, bucket, &mut out)?;
-        }
-        Ok(out)
-    }
-}
-
-pub const GZIP_PROXIED: [(&str, u16); 9] = [("off", 1 << 1), ("expired", 1 << 2), ("no-cache", 1 << 3), ("no-store", 1 << 4), ("private", 1 << 5), ("no_last_modified", 1 << 6), ("no_etag", 1 << 7), ("auth", 1 << 8), ("any", 1 << 9)];
-
-fn size_value(names: &crate::vars::Names, s: &str) -> Result<Template, String> {
-    let t = Template::parse_in(names, s)?;
-    if t.0.iter().all(|p| matches!(p, Part::Text(_))) { size(s)?; }
-    Ok(t)
-}
-
-fn check_buffers(m: &str, (first, (count, size)): (usize, (usize, usize)), (busy, write, max): (Option<usize>, Option<usize>, usize)) -> Result<(), String> {
-    let largest = first.max(size);
-    let busy = busy.unwrap_or(2 * largest);
-    let least = |name| format!("\"{m}_{name}\" must be equal to or greater than the maximum of the value of \"{m}_buffer_size\" and one of the \"{m}_buffers\"");
-    if count < 2 { return Err(format!("there must be at least 2 \"{m}_buffers\"")); }
-    if busy < largest { return Err(least("busy_buffers_size")); }
-    if busy > (count - 1).wrapping_mul(size) { return Err(format!("\"{m}_busy_buffers_size\" must be less than the size of all \"{m}_buffers\" minus one buffer")); }
-    if write.is_some_and(|n| n < largest) { return Err(least("temp_file_write_size")); }
-    if max != 0 && max < largest { return Err(format!("\"{m}_max_temp_file_size\" must be equal to zero to disable temporary files usage or must be equal to or greater than the maximum of the value of \"{m}_buffer_size\" and one of the \"{m}_buffers\"")); }
-    Ok(())
-}
-
 pub(crate) fn page_size() -> u64 {
     crate::host::Os.page_size()
 }
 
 pub use twinx_engine::units::{millis, size};
-use twinx_engine::units::{atoi, flag, offset, scaled, seconds};
-
-fn pool_size(name: &str, n: u64) -> Result<u64, String> {
-    match name {
-        "request_pool_size" | "connection_pool_size" | "http2_pool_size" if n < 112 => Err("the pool size must be no less than 112".into()),
-        "request_pool_size" | "connection_pool_size" | "http2_pool_size" if n % 16 != 0 => Err("the pool size must be a multiple of 16".into()),
-        _ => Ok(n),
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Inherit { #[default] On, Off, Merge }
-
-fn inherited<T>(how: Inherit, around: Vec<T>, own: Option<Vec<T>>) -> Vec<T> {
-    match (how, own) {
-        (Inherit::On, None) => around,
-        (Inherit::Merge, own) => around.into_iter().chain(own.unwrap_or_default()).collect(),
-        (_, own) => own.unwrap_or_default(),
-    }
-}
+use twinx_engine::units::{atoi, check_buffers, flag, offset, pool_size, scaled, seconds, size_value};
 
 fn unresolved(name: &str, analysis: bool) -> Option<&str> {
     (analysis && !name.is_empty() && name.parse::<IpAddr>().is_err() && name.parse::<u16>().is_err()).then_some(name)
