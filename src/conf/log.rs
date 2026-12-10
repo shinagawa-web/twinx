@@ -21,7 +21,7 @@ macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
 
 const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
 
-pub(super) fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool) -> Result<(Arc<crate::log::Log>, Open), String> {
+pub(super) fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool) -> Result<(crate::log::Syslog, Open), String> {
     let mut s = crate::log::Syslog { facility: 23, severity: access.then_some(6), tag: "nginx".into(), hostname: host.hostname().map(|h| h.to_lowercase()) };
     let mut server = None;
     for p in params.split_terminator(',') {
@@ -40,7 +40,7 @@ pub(super) fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool
     let named = if server.rsplit_once(':').is_some_and(|(h, _)| !h.contains(':') || h.ends_with(']')) { server.to_string() } else { format!("{server}:514") };
     let addr = if analysis { None } else { socket_addrs(host, &named).ok().and_then(|a| a.into_iter().next()) };
     if addr.is_none() && !analysis { return Err(format!("host not found in syslog server \"{server}\"")) }
-    Ok((Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog: Some(s) }), Open::Syslog(addr, server.to_string())))
+    Ok((s, Open::Syslog(addr, server.to_string())))
 }
 
 fn connect(addr: SocketAddr) -> Option<File> {
@@ -81,19 +81,102 @@ pub(super) fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
 }
 
-pub(super) fn log_buffer(slots: &mut HashMap<usize, crate::log::Slot>, name: &str, file: &Option<Arc<crate::log::Log>>, buffer: Option<(usize, Option<Duration>)>, gzip: Option<u32>) -> Result<Option<crate::log::Slot>, String> {
-    let file = match (file, buffer) {
-        (None, None) => return Ok(None),
-        (None, Some(_)) => return Err("buffered logs cannot have variables in name".into()),
-        (Some(f), Some(_)) if f.syslog.is_some() => return Err("logs to syslog cannot be buffered".into()),
-        (Some(f), None) if f.syslog.is_some() => return Ok(None),
-        (Some(f), _) => f,
-    };
-    let slot = slots.entry(Arc::as_ptr(file) as usize).or_default().clone();
-    let Some((size, flush)) = buffer else { return Ok(Some(slot)) };
-    let made = slot.get_or_init(|| Arc::new(crate::log::Buffer::new(file.clone(), size, flush, gzip)));
-    if (made.size, made.flush, made.gzip) != (size, flush, gzip) { return Err(format!("access_log \"{name}\" already defined with conflicting parameters")); }
-    Ok(Some(slot))
+pub(super) type BufferPlain = (usize, Option<Duration>, Option<u32>);
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct LogPlain {
+    pub(super) syslog: Option<crate::log::Syslog>,
+    pub(super) buffer: Option<BufferPlain>,
+}
+
+pub(super) type ErrorPlain = (usize, usize);
+
+#[derive(Debug, PartialEq)]
+pub(super) enum TargetPlain<T> {
+    Log(usize),
+    Path(T),
+}
+
+impl<T> TargetPlain<T> {
+    fn log(&self) -> Option<usize> {
+        match self { TargetPlain::Log(i) => Some(*i), TargetPlain::Path(_) => None }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct AccessPlain<T> {
+    pub(super) target: TargetPlain<T>,
+    pub(super) format: String,
+    pub(super) condition: Option<T>,
+    pub(super) gzip: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Logs {
+    pub(super) list: Vec<LogPlain>,
+    pub(super) paths: HashMap<PathBuf, usize>,
+    pub(super) main: Vec<(usize, Option<usize>)>,
+    pub(super) access: Vec<AccessPlain<Template>>,
+}
+
+impl Logs {
+    fn buffer(&mut self, name: &str, log: Option<usize>, buffer: Option<(usize, Option<Duration>)>, gzip: Option<u32>) -> Result<(), String> {
+        let Some((size, flush)) = buffer else { return Ok(()) };
+        let Some(log) = log else { return Err("buffered logs cannot have variables in name".into()) };
+        let log = &mut self.list[log];
+        if log.syslog.is_some() { return Err("logs to syslog cannot be buffered".into()) }
+        if *log.buffer.get_or_insert((size, flush, gzip)) != (size, flush, gzip) { return Err(format!("access_log \"{name}\" already defined with conflicting parameters")); }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct BuiltLogs {
+    pub(super) files: Vec<Arc<crate::log::Log>>,
+    slots: Vec<Option<crate::log::Slot>>,
+}
+
+pub(super) fn build_logs(list: Vec<LogPlain>) -> BuiltLogs {
+    let mut built = BuiltLogs::default();
+    for LogPlain { syslog, buffer } in list {
+        let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog });
+        let slot = crate::log::Slot::default();
+        if let Some((size, flush, gzip)) = buffer { let _ = slot.set(Arc::new(crate::log::Buffer::new(file.clone(), size, flush, gzip))); }
+        built.slots.push(file.syslog.is_none().then_some(slot));
+        built.files.push(file);
+    }
+    built
+}
+
+impl BuiltLogs {
+    pub(super) fn errors(&self, plain: &[ErrorPlain]) -> Vec<(Arc<crate::log::Log>, usize)> {
+        plain.iter().map(|&(log, level)| (Arc::clone(&self.files[log]), level)).collect()
+    }
+
+    pub(super) fn slot<T>(&self, target: &TargetPlain<T>) -> Option<crate::log::Slot> {
+        target.log().and_then(|i| self.slots[i].clone())
+    }
+
+    pub(super) fn access(&self, plain: Vec<AccessPlain<Template>>, formats: HashMap<String, Format>) -> Vec<Arc<AccessLog>> {
+        let formats: HashMap<String, Arc<Format>> = formats.into_iter().map(|(name, format)| (name, Arc::new(format))).collect();
+        plain.into_iter().map(|AccessPlain { target, format, condition, gzip }| {
+            let buffer = self.slot(&target);
+            let target = match target { TargetPlain::Log(i) => Target::File(Arc::clone(&self.files[i])), TargetPlain::Path(path) => Target::Path(path) };
+            Arc::new(AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer })
+        }).collect()
+    }
+
+    pub(super) fn install_main(&self, config: &mut Config, paths: HashMap<PathBuf, usize>, main: &[(usize, Option<usize>)]) {
+        config.logs = paths.into_iter().map(|(path, log)| (path, Arc::clone(&self.files[log]))).collect();
+        for &(log, level) in main {
+            let file = &self.files[log];
+            config.emerg_logs.push(file.clone());
+            if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
+            if level.is_none_or(|l| l <= 5) { config.crit_logs.push(file.clone()) }
+            if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
+            if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file.clone()) }
+        }
+    }
 }
 
 pub(super) fn log_escape(e: &str) -> Result<Escape, String> {
@@ -129,17 +212,17 @@ impl Builder<'_> {
                 if self.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
                 let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
                 let line = self.template(&d.args[1 + escape.is_some() as usize..].concat()).map_err(at)?;
-                self.formats.insert(d.args[0].clone(), Arc::new(Format { line, escape: escape.unwrap_or(Escape::Default) }));
+                self.formats.insert(d.args[0].clone(), Format { line, escape: escape.unwrap_or(Escape::Default) });
             }
             "access_log" => {
                 let logs = logs.get_or_insert_default();
-                logs.extend(self.runtime_access_log(&vec![d.args.clone()], &d.at).map_err(at)?);
+                logs.extend(self.access_log(&d.args, &d.at).map_err(at)?);
                 self.access_logs.insert(std::ptr::from_ref(d) as usize, logs.clone());
             }
             "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
             "error_log" => {
                 let errors = errors.get_or_insert_default();
-                errors.extend(self.runtime_error_log(&vec![d.args.clone()], &d.at)?);
+                errors.push(self.error_log(&d.args, &d.at)?);
                 self.error_logs.insert(std::ptr::from_ref(d) as usize, errors.clone());
             }
             "log_subrequest" => level.log_subrequest = flag(d).map_err(at)?,
@@ -150,48 +233,37 @@ impl Builder<'_> {
 }
 
 impl Builder<'_> {
-    fn load(&mut self, open: Open, log: &Arc<crate::log::Log>, at: &str) {
+    fn add_log(&mut self, open: Open, syslog: Option<crate::log::Syslog>, at: &str) -> usize {
         let phase = if matches!(open, Open::Syslog(..)) { super::journal::Phase::Directive } else { super::journal::Phase::CycleEnd };
-        self.journal.push(super::journal::Event::Load(phase, super::journal::Load::Log(Load { log: log.clone(), open, at: at.to_string(), analysis: self.analysis })));
+        let log = self.logs.list.len();
+        self.logs.list.push(LogPlain { syslog, buffer: None });
+        self.journal.push(super::journal::Event::Load(phase, super::journal::Load::Log(Load { log, open, at: at.to_string(), analysis: self.analysis })));
+        log
     }
 
-    pub(super) fn open(&mut self, p: &str, at: &str) -> Arc<crate::log::Log> {
+    fn log_file(&mut self, p: &str, at: &str) -> usize {
         let path = self.path(p);
-        if let Some(f) = self.logs.get(&path) { return f.clone(); }
-        let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog: None });
-        self.load(Open::Path(path.clone()), &file, at);
-        self.logs.insert(path, file.clone());
-        file
+        if let Some(&log) = self.logs.paths.get(&path) { return log }
+        let log = self.add_log(Open::Path(path.clone()), None, at);
+        self.logs.paths.insert(path, log);
+        log
     }
 
-    fn syslog_log(&mut self, params: &str, access: bool, at: &str) -> Result<Arc<crate::log::Log>, String> {
-        let (file, open) = syslog(self.host, params, access, self.analysis)?;
-        self.load(open, &file, at);
-        Ok(file)
+    fn syslog_log(&mut self, params: &str, access: bool, at: &str) -> Result<usize, String> {
+        let (syslog, open) = syslog(self.host, params, access, self.analysis)?;
+        Ok(self.add_log(open, Some(syslog), at))
     }
 
-    fn error_log_file(&mut self, args: &[String], at: &str) -> Result<Arc<crate::log::Log>, String> {
-        let p = &args[0];
-        if p == "stderr" {
-            let file = Arc::new(crate::log::Log { file: std::sync::OnceLock::new(), syslog: None });
-            self.load(Open::Stderr, &file, at);
-            return Ok(file);
-        }
+    fn error_log_file(&mut self, p: &str, at: &str) -> Result<usize, String> {
+        if p == "stderr" { return Ok(self.add_log(Open::Stderr, None, at)) }
         if p.starts_with("memory:") { return Err(format!("nginx was built without debug support in {at}")); }
         if let Some(params) = p.strip_prefix("syslog:") { return self.syslog_log(params, false, at).map_err(|e| format!("{e} in {at}")); }
-        Ok(self.open(p, at))
+        Ok(self.log_file(p, at))
     }
 
-    fn error_log(&mut self, args: &[String], at: &str) -> Result<(Arc<crate::log::Log>, usize), String> {
+    pub(super) fn error_log(&mut self, args: &[String], at: &str) -> Result<ErrorPlain, String> {
         let level = log_level(args, at)?;
-        let file = self.error_log_file(args, at)?;
-        Ok((file, level.unwrap_or(4)))
-    }
-
-    pub(super) fn runtime_error_log(&mut self, plain: &<kind::Plain as kind::Kind>::ErrorLog, at: &str) -> Result<<kind::Runtime as kind::Kind>::ErrorLog, String> {
-        let mut logs = Vec::new();
-        for args in plain { logs.push(self.error_log(args, at)?); }
-        Ok(logs)
+        Ok((self.error_log_file(&args[0], at)?, level.unwrap_or(4)))
     }
 
     pub(super) fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
@@ -207,60 +279,53 @@ impl Builder<'_> {
         let path = template(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.iter().all(|p| matches!(p, crate::stream_proxy::Piece::Text(_)));
         let target = if let Some(params) = args[0].strip_prefix("syslog:") {
-            crate::stream_proxy::Target::File(self.syslog_log(params, true, at).map_err(Err)?)
+            TargetPlain::Log(self.syslog_log(params, true, at).map_err(Err)?)
         } else if literal {
-            crate::stream_proxy::Target::File(self.open(&args[0], at))
+            TargetPlain::Log(self.log_file(&args[0], at))
         } else {
-            crate::stream_proxy::Target::Path(path)
+            TargetPlain::Path(path)
         };
-        let buffer = log_buffer(&mut self.buffers, &args[0], &target_file(&target), buffer, gzip).map_err(Err)?;
-        self.stream_logs.access.push(super::stream::StreamAccessLog { target, format: name.clone(), condition, gzip, buffer });
+        self.logs.buffer(&args[0], target.log(), buffer, gzip).map_err(Err)?;
+        self.stream_logs.access.push(AccessPlain { target, format: name.clone(), condition, gzip });
         Ok(Some(self.stream_logs.access.len() - 1))
     }
 
-    pub(super) fn runtime_access_log(&mut self, plain: &<kind::Plain as kind::Kind>::AccessLog, at: &str) -> Result<<kind::Runtime as kind::Kind>::AccessLog, String> {
-        let mut logs = Vec::new();
-        for args in plain { logs.extend(self.access_log(args, at)?); }
-        Ok(logs)
-    }
-
-    pub(super) fn access_log(&mut self, args: &[String], at: &str) -> Result<Option<Arc<AccessLog>>, String> {
+    fn access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, String> {
         if args[0] == "off" { return Ok(None); }
-        let name = args.get(1).map_or("combined", |n| n.as_str());
-        let format = match self.formats.get(name) {
-            Some(format) => format.clone(),
-            None if self.analysis => {
-                self.note(at, format!("unknown log format \"{name}\", read as \"combined\""));
-                self.formats["combined"].clone()
-            }
-            None => return Err(format!("unknown log format \"{name}\"")),
-        };
+        let mut name = args.get(1).map_or("combined", |n| n.as_str());
+        if !self.formats.contains_key(name) {
+            if !self.analysis { return Err(format!("unknown log format \"{name}\"")) }
+            self.note(at, format!("unknown log format \"{name}\", read as \"combined\""));
+            name = "combined";
+        }
         let LogParameters { buffer, gzip, condition } = log_parameters(args)?;
         let condition = condition.map(|c| self.template(&c)).transpose()?;
         let path = self.template(&self.path(&args[0]).to_string_lossy())?;
         let literal = path.0.iter().all(|p| matches!(p, Part::Text(_)));
-        let target = if let Some(params) = args[0].strip_prefix("syslog:") { Target::File(self.syslog_log(params, true, at)?) } else if literal { Target::File(self.open(&args[0], at)) } else { Target::Path(path) };
-        let file = match &target { Target::File(f) => Some(f.clone()), Target::Path(_) => None };
-        let buffer = log_buffer(&mut self.buffers, &args[0], &file, buffer, gzip)?;
-        Ok(Some(Arc::new(AccessLog { target, format, condition, gzip, buffer })))
+        let target = if let Some(params) = args[0].strip_prefix("syslog:") { TargetPlain::Log(self.syslog_log(params, true, at)?) } else if literal { TargetPlain::Log(self.log_file(&args[0], at)) } else { TargetPlain::Path(path) };
+        self.logs.buffer(&args[0], target.log(), buffer, gzip)?;
+        self.logs.access.push(AccessPlain { target, format: name.to_string(), condition, gzip });
+        Ok(Some(self.logs.access.len() - 1))
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub(super) enum Open {
     Path(PathBuf),
     Stderr,
     Syslog(Option<SocketAddr>, String),
 }
 
+#[derive(Debug, PartialEq)]
 pub(super) struct Load {
-    pub(super) log: Arc<crate::log::Log>,
+    pub(super) log: usize,
     pub(super) open: Open,
     pub(super) at: String,
     pub(super) analysis: bool,
 }
 
 impl Load {
-    pub(super) fn run(self) -> Result<(), String> {
+    pub(super) fn run(self, logs: &[Arc<crate::log::Log>]) -> Result<(), String> {
         let analyzing = self.analysis;
         let file = match self.open {
             Open::Stderr => {
@@ -274,7 +339,8 @@ impl Load {
             Open::Syslog(_, _) if analyzing => File::open("/dev/null").map_err(|e| e.to_string()),
             Open::Syslog(addr, server) => addr.and_then(connect).ok_or_else(|| format!("host not found in \"{server}\"")),
         };
-        let _ = self.log.file.set(file.map_err(|e| format!("{e} in {}", self.at))?);
+        let file = file.map_err(|e| format!("{e} in {}", self.at))?;
+        if let Some(log) = logs.get(self.log) { let _ = log.file.set(file); }
         Ok(())
     }
 }

@@ -17,7 +17,7 @@ use crate::upstream::{Addr, Balance, Keepalive, Peer, Upstream};
 use crate::vars::{Escape, Part, Template};
 
 mod stream;
-use stream::{check_stream_variables, named_captures, stream_peer, stream_reads, stream_unimplemented, stream_upstream, target_file};
+use stream::{check_stream_variables, named_captures, stream_peer, stream_reads, stream_unimplemented, stream_upstream};
 #[macro_use]
 mod backends;
 use backends::fastcgi_traps;
@@ -28,7 +28,7 @@ mod listen;
 use listen::{listen, listen_addr, listen_name, listen_ports, listening, so_keepalive};
 #[macro_use]
 mod log;
-use log::{log_buffer, log_cache, log_cache_params, log_escape, log_level, log_parameters, syslog};
+use log::{log_cache, log_cache_params, log_escape, log_level, log_parameters, syslog};
 #[macro_use]
 mod proxy;
 use proxy::proxy_pass_slashes;
@@ -892,13 +892,12 @@ struct Builder<'a> {
     analysis: bool,
     unread: bool,
     notes: std::cell::RefCell<crate::config::Notes>,
-    formats: HashMap<String, Arc<Format>>,
-    logs: HashMap<PathBuf, Arc<crate::log::Log>>,
-    buffers: HashMap<usize, crate::log::Slot>,
+    formats: HashMap<String, Format>,
+    logs: log::Logs,
     upstreams: HashMap<String, upstream::HttpUpstream>,
     zones: cache::CacheZones,
     implicit: std::cell::RefCell<Resolved>,
-    errors: Vec<(Arc<crate::log::Log>, usize)>,
+    errors: Vec<log::ErrorPlain>,
     temp_paths: Vec<(PathBuf, Vec<usize>, Option<String>)>,
     location: String,
     location_no_uri: bool,
@@ -951,7 +950,7 @@ struct MailLevel {
     max_errors: u32,
     proxy_timeout: Duration,
     pass_error_message: bool,
-    error_log: Option<Vec<(Arc<crate::log::Log>, usize)>>,
+    error_log: Option<Vec<log::ErrorPlain>>,
     proxy_protocol: bool,
     smtp_auth: bool,
     xclient: bool,
@@ -1048,6 +1047,8 @@ struct Read {
     implicit: Resolved,
     limits: plain::Limits,
     limit_zones: plain::LimitZones,
+    formats: HashMap<String, Format>,
+    logs: log::Logs,
     access_logs: plain::AccessLogs,
     error_logs: plain::ErrorLogs,
     cert_caches: plain::CertCaches,
@@ -1080,20 +1081,20 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
         Ok(t) => t,
         Err(e) => { hand(kept, notes); return Err(e.into()) }
     };
-    let combined = Arc::new(Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default });
+    let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
-    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: HashMap::new(), buffers: HashMap::new(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
+    let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: Default::default(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
     let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), clients: b.clients.len(), stream_clients: b.stream_clients, session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), formats: std::mem::take(&mut b.formats), logs: std::mem::take(&mut b.logs), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), clients: b.clients.len(), stream_clients: b.stream_clients, session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, upstreams, implicit, limits, limit_zones, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
     let groups = build_upstreams(upstreams);
     config.upstreams = groups.values().cloned().collect();
     let passes = build_passes(passes, &groups, &build_implicit(implicit));
@@ -1109,14 +1110,19 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let quic_keys: quic::BuiltKeys = quic_keys.into_iter().map(|(id, (_, key))| (id, quic::host_key(key))).collect();
     let zones = Arc::new(cache::cache_zones_of(&zones));
     config.caches = zones.values().cloned().collect();
-    config.mail = mail::build_servers(mail, names.analyzing);
+    let logs = log::build_logs(list);
+    logs.install_main(&mut config, paths, &main_logs);
+    let access = logs.access(access, formats);
+    let access_logs: plain::BuiltAccessLogs = access_logs.into_iter().map(|(id, l)| (id, l.into_iter().map(|i| Arc::clone(&access[i])).collect())).collect();
+    let error_logs: plain::BuiltErrorLogs = error_logs.into_iter().map(|(id, l)| (id, logs.errors(&l))).collect();
+    config.mail = mail::build_servers(mail, &logs, names.analyzing);
     let stream_groups = stream::build_groups(stream_groups);
     let stream_clients = ssl::client_slots(stream_clients);
-    config.stream = stream::build_servers(stream, &limit_zones.stream_conn, stream_logs, stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients));
+    config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients));
     plain::install(&mut config.servers, &plain, (&quic_keys, &cert_caches, &session_zones), (&passes, &limits, &access_logs, &error_logs), Arc::clone(&zones), &names);
     let clients = ssl::client_slots(clients);
     plain::install_clients(&mut config.servers, &clients);
-    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients), &zones, (&groups, &stream_groups));
+    let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
     built.install(&mut config);
     match filled {
         Ok(()) => {
@@ -1139,8 +1145,8 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
     inheritable(main)?;
     for d in main.iter().filter(|d| d.name == "error_log") {
         b.check(d, MAIN)?;
-        let logs = b.runtime_error_log(&vec![d.args.clone()], &d.at)?;
-        b.errors.extend(logs);
+        let log = b.error_log(&d.args, &d.at)?;
+        b.errors.push(log);
         b.error_logs.insert(std::ptr::from_ref(d) as usize, b.errors.clone());
     }
     for (i, d) in main.iter().enumerate() {
@@ -1178,12 +1184,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             "user" => config.user = Some(user(b.host, d)?),
             "error_log" => {
                 let level = log_level(&d.args, &d.at)?;
-                let file = b.errors[main[..i].iter().filter(|e| e.name == "error_log").count()].0.clone();
-                config.emerg_logs.push(file.clone());
-                if level.is_none_or(|l| l <= 6) { config.alert_logs.push(file.clone()) }
-                if level.is_none_or(|l| l <= 5) { config.crit_logs.push(file.clone()) }
-                if level.is_some_and(|l| l <= 3) { config.warn_logs.push(file.clone()) }
-                if level.is_none_or(|l| l <= 2) { config.notice_logs.push(file) }
+                b.logs.main.push((b.errors[b.logs.main.len()].0, level));
             }
             "events" => for (j, e) in d.block.iter().flatten().enumerate() {
                 b.check(e, EVENTS)?;
@@ -1254,7 +1255,6 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
     listening.extend(udp);
     if config.connections < listening.len() + 1 { return Err(format!("{} worker_connections are not enough for {} listening sockets", config.connections, listening.len())); }
     config.temp_paths = std::mem::take(&mut b.temp_paths).into_iter().map(|t| t.0).collect();
-    config.logs = std::mem::take(&mut b.logs).into_iter().collect();
     if let Some((false, masks)) = &config.cpu_affinity && masks.len() != 1 && masks.len() != config.workers {
         config.warnings.push("the number of \"worker_processes\" is not equal to the number of \"worker_cpu_affinity\" masks, using last mask for remaining worker processes".into());
     }
@@ -1349,8 +1349,8 @@ struct Pending<'d> {
     own_proxy: bool,
     own_tls: [bool; 3],
     own_commands: [bool; 3],
-    logs: Option<Vec<Arc<AccessLog>>>,
-    errors: Option<Vec<(Arc<crate::log::Log>, usize)>>,
+    logs: Option<Vec<usize>>,
+    errors: Option<Vec<log::ErrorPlain>>,
     pages: Option<Vec<ErrorPage>>,
     types: Option<HashMap<String, String>>,
     ifs: Vec<(usize, &'d Directive)>,

@@ -541,6 +541,7 @@ pub(super) struct Built {
     quic_keys: super::quic::BuiltKeys,
     limit_zones: crate::limit::Zones,
     session_zones: super::plain::BuiltSessionZones,
+    logs: Vec<Arc<crate::log::Log>>,
     clients: Vec<ClientSlot>,
     stream_clients: Vec<ClientSlot>,
     servers: Vec<Option<crate::tls::ServerTls>>,
@@ -575,6 +576,14 @@ impl Built {
 
     pub(super) fn session_zones(&self) -> &super::plain::BuiltSessionZones {
         &self.session_zones
+    }
+
+    pub(super) fn with_logs(self, logs: Vec<Arc<crate::log::Log>>) -> Built {
+        Built { logs, ..self }
+    }
+
+    pub(super) fn logs(&self) -> &[Arc<crate::log::Log>] {
+        &self.logs
     }
 
     pub(super) fn quic_keys(&self) -> &super::quic::BuiltKeys {

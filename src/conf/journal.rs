@@ -41,7 +41,7 @@ type Groups<'a> = (&'a upstream::BuiltUpstreams, &'a [Arc<crate::stream_proxy::G
 impl Load {
     fn run(self, names: &crate::vars::Names, built: &mut ssl::Built, zones: &cache::BuiltCacheZones, groups: Groups<'_>) -> Result<(), String> {
         match self {
-            Load::Log(l) => l.run(),
+            Load::Log(l) => l.run(built.logs()),
             Load::Tls(l) => l.run_into(names, built),
             Load::Cache(l) => l.run(zones),
             Load::Limit(l) => l.run(built.limit_zones()),
