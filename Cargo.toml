@@ -64,7 +64,7 @@ opt-level = 1
 inherits = "ci"
 
 [profile.unit.package.twinx]
-opt-level = 1
+opt-level = 0
 
 [profile.unit.package.twinx-engine]
-opt-level = 1
+opt-level = 0
