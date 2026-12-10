@@ -90,6 +90,8 @@ mod server;
 mod journal;
 mod zone;
 mod plain;
+#[allow(dead_code)]
+mod build;
 
 const MAIN: u16 = 1;
 const EVENTS: u16 = 2;
@@ -717,6 +719,12 @@ macro_rules! level {
         impl Level {
             pub fn nginx() -> Level {
                 Level { $($( $name: $default, )?)* ..Level::default() }
+            }
+        }
+
+        impl build::Build<Level> for LevelOf<kind::Plain> {
+            fn build(self, levels: &mut build::Levels) -> Level {
+                Level { $( $name: build::Build::build(self.$name, levels), )* of: std::marker::PhantomData }
             }
         }
     };
