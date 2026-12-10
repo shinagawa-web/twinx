@@ -106,7 +106,7 @@ impl Builder<'_> {
             if let Some((cert, at)) = l.certificates.get(l.keys.len()) {
                 let what = format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.display());
                 if !self.analysis { return Err(format!("{what} in {at}")) }
-                self.note_refusal(at, what.clone(), what, all_read);
+                if ssl_at.is_some() || starttls.is_some() { self.note_refusal(at, what.clone(), what, all_read) }
             }
             if !l.certificates.is_empty() && !self.analysis {
                 let keys = &l.keys;

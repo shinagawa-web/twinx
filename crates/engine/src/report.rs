@@ -219,6 +219,12 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_certificate_needs_no_key_without_tls() {
+        let report = checked("mail {\nauth_http 127.0.0.1:1;\nserver {\nlisten 143;\nssl_certificate a.crt;\n}\n}", Vec::new());
+        assert_eq!((report.refused, &report.error, noted(&report)), (false, &None, Vec::new()));
+    }
+
+    #[test]
     fn a_configuration_that_is_refused_for_its_certificate_is_still_accepted_to_explain() {
         let text = b"events { }\nhttp {\nserver {\nlisten 443 ssl;\n}\n}\n";
         let analysis = analyze(text, Path::new("/c/t.conf"), &Mem(Vec::new()), &Literals, conf::accept);
