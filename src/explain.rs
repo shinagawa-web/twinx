@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use crate::conf::{Condition, Config, Fallback, Level, Location, Match, Proxy, Server, ServerName};
+use crate::conf::{Condition, Config, Fallback, Level, LevelMethods, Location, Match, Proxy, Server, ServerName};
 use crate::http::{Script, Stop};
 use crate::vars::{Part, Render, Sent, Var};
 

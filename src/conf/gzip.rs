@@ -28,25 +28,6 @@ pub(super) const GZIP_NOTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-macro_rules! gzip_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub gzip_static: Option<bool>,
-    pub gzip: bool,
-    pub gzip_types: Vec<String>,
-    pub gunzip: bool,
-    pub gzip_vary: bool,
-    pub gzip_min_length: u64 = 20,
-    pub postpone_gzipping: usize,
-    pub gzip_no_buffer: bool,
-    pub gzip_buffers: (usize, usize),
-    pub gzip_comp_level: u32,
-    pub gzip_window: u8,
-    pub gzip_hash: u8,
-    pub gzip_http_11: bool = true,
-    pub gzip_proxied: u16 = GZIP_PROXIED[0].1,
-    pub gzip_disable: Vec<regex::Regex>,
-    pub gzip_disable_msie6: bool,
-} } }
-
 impl Builder<'_> {
     pub(super) fn gzip_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { disables, .. } = p;

@@ -32,29 +32,6 @@ pub(super) const ACCESS_DIRECTIVES: &[Spec] = &[
     ("auth_request_set", HSL, 2, 2, false),
 ];
 
-macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub auth_basic: Option<Template>,
-    pub secure_link: Option<Arc<crate::secure_link::SecureLink>>,
-    pub auth_basic_user_file: Option<(Template, PathBuf)>,
-    pub auth_delay: Duration,
-    pub auth_request: Option<String>,
-    pub auth_request_set: Vec<OpOf<K>>,
-    pub limit_req: K::LimitReq,
-    pub limit_req_id: Option<usize>,
-    pub limit_req_log_level: usize = 4,
-    pub limit_req_status: u16 = 503,
-    pub limit_req_dry_run: bool,
-    pub limit_conn: K::LimitConn,
-    pub limit_conn_id: Option<usize>,
-    pub limit_conn_log_level: usize = 4,
-    pub limit_conn_status: u16 = 503,
-    pub limit_conn_dry_run: bool,
-    pub real_ip_from: Vec<crate::geo::Net>,
-    pub access: Vec<(Option<crate::geo::Net>, bool)>,
-    pub satisfy_any: bool,
-    pub real_ip_header: String = "X-Real-IP".into(),
-    pub real_ip_recursive: bool,
-} } }
 use super::rewrite::set;
 
 pub(super) fn real_ip_from(host: &dyn Host, arg: &str) -> Result<Vec<crate::geo::Net>, String> {

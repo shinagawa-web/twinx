@@ -8,14 +8,6 @@ pub(super) const CHARSET_DIRECTIVES: &[Spec] = &[
     ("charset_map", HTTP, 2, 2, true),
 ];
 
-macro_rules! charset_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub charset: Option<Template>,
-    pub source_charset: Option<Template>,
-    pub override_charset: bool,
-    pub charset_types: Option<Vec<String>>,
-    pub charset_maps: Arc<Vec<crate::charset::Map>>,
-} } }
-
 impl Builder<'_> {
     pub(super) fn charset_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);

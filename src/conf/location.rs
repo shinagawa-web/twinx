@@ -12,23 +12,6 @@ pub(super) const LOCATION_DIRECTIVES: &[Spec] = &[
     ("types", HSL, 0, 0, true),
 ];
 
-macro_rules! location_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub root: PathBuf,
-    pub root_vars: Option<Template>,
-    pub root_written: Option<(&'static str, Written)>,
-    pub index_written: Option<Written>,
-    pub error_page: Vec<ErrorPage>,
-    pub index: Vec<Template>,
-    pub alias: Option<PathBuf>,
-    pub alias_len: Option<usize>,
-    pub internal: bool,
-    pub alias_vars: Option<Template>,
-    pub try_files: Option<Arc<TryFiles>>,
-    pub recursive_error_pages: bool,
-    pub default_type: String = "text/plain".into(),
-    pub types: Option<Arc<HashMap<String, String>>>,
-} } }
-
 pub(super) fn nested(kind: &Match, path: &str, around: Option<(Kind, &str)>) -> Result<(), String> {
     let Some((outer, name)) = around else { return Ok(()) };
     if outer == Kind::Exact { return Err(format!("location \"{path}\" cannot be inside the exact location \"{name}\"")); }

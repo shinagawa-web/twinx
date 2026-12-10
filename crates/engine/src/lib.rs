@@ -4,6 +4,7 @@ pub mod browser;
 pub mod cache;
 pub mod charset;
 pub mod check;
+pub mod conf;
 pub mod config;
 pub mod cookie;
 pub mod dav;

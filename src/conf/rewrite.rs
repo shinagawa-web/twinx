@@ -12,11 +12,6 @@ pub(super) const REWRITE_DIRECTIVES: &[Spec] = &[
     ("uninitialized_variable_warn", HSL | SIF | LIF, 1, 1, false),
 ];
 
-macro_rules! rewrite_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub rewrite_log: bool,
-    pub uninitialized_variable_warn: bool = true,
-} } }
-
 pub(super) fn set(b: &Builder<'_>, args: &[String], at: &str) -> Result<ReadOp, String> {
     let names = &b.names;
     let name = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;

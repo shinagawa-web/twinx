@@ -12,15 +12,6 @@ pub(super) const LOG_DIRECTIVES: &[Spec] = &[
     ("log_subrequest", HSL, 1, 1, false),
 ];
 
-macro_rules! log_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
-    pub access_log: K::AccessLog,
-    pub access_log_id: Option<usize>,
-    pub error_log: K::ErrorLog,
-    pub error_log_id: Option<usize>,
-    pub log_not_found: bool = true,
-    pub log_subrequest: bool,
-} } }
-
 const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
 
 pub(super) fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool) -> Result<(crate::log::Syslog, Open), String> {

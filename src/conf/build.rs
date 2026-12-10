@@ -29,6 +29,18 @@ impl<T> Build<Vec<T>> for () {
     }
 }
 
+macro_rules! level_build {
+    ($($name:ident)*) => {
+        impl Build<Level> for LevelOf<kind::Plain> {
+            fn build(self, levels: &mut Levels) -> Level {
+                Level { $( $name: Build::build(self.$name, levels), )* of: std::marker::PhantomData }
+            }
+        }
+    };
+}
+
+twinx_engine::level_fields!(level_build);
+
 impl Build<Arc<Level>> for Arc<LevelOf<kind::Plain>> {
     fn build(self, levels: &mut Levels) -> Arc<Level> {
         let shared = match Arc::try_unwrap(self) {

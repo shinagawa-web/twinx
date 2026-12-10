@@ -1,0 +1,16 @@
+macro_rules! location_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($rest)*] $($fields)*
+    pub root: PathBuf,
+    pub root_vars: Option<Template>,
+    pub root_written: Option<(&'static str, Written)>,
+    pub index_written: Option<Written>,
+    pub error_page: Vec<ErrorPage>,
+    pub index: Vec<Template>,
+    pub alias: Option<PathBuf>,
+    pub alias_len: Option<usize>,
+    pub internal: bool,
+    pub alias_vars: Option<Template>,
+    pub try_files: Option<Arc<TryFiles>>,
+    pub recursive_error_pages: bool,
+    pub default_type: String = "text/plain".into(),
+    pub types: Option<Arc<HashMap<String, String>>>,
+} } }
