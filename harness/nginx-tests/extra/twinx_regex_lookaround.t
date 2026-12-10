@@ -32,7 +32,7 @@ http {
         "~^(?!no)(?<word>\w+)-\1$"     "twice $1 $word";
         "~*^x(?=Y)(.)"                 "ahead $1";
         "~^(?:(?=(\w))a|b)+$"          "kept $1";
-        "~^(p*)*q$"                    "empty [$1]";
+        "~^(p*)*(?!x)q$"               "empty [$1]";
         "~^r++r"                       "never";
         "~^(?>s|st)u"                  "atomic";
         "~^(?|(v)1|(w)2)$"             "reset $1";
