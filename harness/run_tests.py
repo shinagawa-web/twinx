@@ -695,6 +695,9 @@ def run_file(tag, name, binary, check_configs=False, source=None, keep=None, roo
     ]
     if source is not None:
         command += ["-v", f"{source}:/nginx-tests/{name}:ro"]
+        table = EXTRA_DIR / f"{name[:-2]}.tsv"
+        if regular_file(table):
+            command += ["-v", f"{table}:/nginx-tests/{table.name}:ro"]
     if binary is None:
         command += ["-e", f"TEST_NGINX_BINARY={NGINX_BINARY}"]
     elif check_configs:

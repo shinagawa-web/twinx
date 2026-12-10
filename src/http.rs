@@ -4791,11 +4791,16 @@ async fn connect_within(peer: &Addr, socket: Option<socket2::Socket>, level: &Le
     })
 }
 
-pub(crate) fn connect_failed(peer: &dyn std::fmt::Display, unix: bool, e: &std::io::Error) -> (&'static str, String) {
+pub(crate) fn connect_error(unix: bool, e: &std::io::Error) -> (&'static str, bool) {
     use libc::{EAGAIN, ECONNREFUSED, ECONNRESET, EHOSTDOWN, EHOSTUNREACH, ENETDOWN, ENETUNREACH, ETIMEDOUT};
     let common = matches!(e.raw_os_error(), None | Some(EAGAIN | ECONNREFUSED | ECONNRESET | EHOSTDOWN | EHOSTUNREACH | ENETDOWN | ENETUNREACH | ETIMEDOUT));
-    let to = if unix || !common || e.raw_os_error() == Some(ENETUNREACH) { format!(" to {peer}") } else { String::new() };
-    (if common { "error" } else { "crit" }, format!("connect(){to} failed {} while {CONNECTING}", os_error(e)))
+    (if common { "error" } else { "crit" }, unix || !common || e.raw_os_error() == Some(ENETUNREACH))
+}
+
+pub(crate) fn connect_failed(peer: &dyn std::fmt::Display, unix: bool, e: &std::io::Error) -> (&'static str, String) {
+    let (severity, at_once) = connect_error(unix, e);
+    let to = if at_once { format!(" to {peer}") } else { String::new() };
+    (severity, format!("connect(){to} failed {} while {CONNECTING}", os_error(e)))
 }
 
 pub async fn unix(path: &std::path::Path) -> std::io::Result<TcpStream> {

@@ -405,7 +405,7 @@ fn http_stream_and_mail_share_one_session_cache_and_keep_it_on_a_reload_of_the_s
     for c in [&first, &second, &resized] {
         let slot = c.stream[0].sessions.zone.as_ref().unwrap();
         assert!(slot.get().is_some());
-        for level in [&c.servers[0].level, &c.servers[0].locations[0].level, &c.servers[1].level] { assert!(Arc::ptr_eq(level.ssl_sessions.zone.as_ref().unwrap(), slot)) }
+        for level in [&c.servers[0].level, &c.servers[0].locations[0].level, &c.servers[1].level] { assert_eq!(level.ssl_sessions.zone.as_deref(), Some("d7b_sessions")) }
     }
     let stores = |c: &Config| [c.servers[0].tls.as_ref().unwrap(), c.servers[1].tls.as_ref().unwrap(), c.stream[0].tls.as_deref().unwrap(), c.mail[0].tls.as_deref().unwrap()].map(|t| t.config.session_storage.clone());
     assert!(stores(&first)[0].put(b"id".to_vec(), b"session".to_vec()));

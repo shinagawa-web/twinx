@@ -110,8 +110,7 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_ecdh_curve: Option<String>,
     pub ssl_session_ticket_key: Vec<PathBuf>,
     pub ssl_conf_command: Vec<(String, String)>,
-    pub ssl_sessions: K::SslSessions,
-    pub ssl_session_zone: Option<String>,
+    pub ssl_sessions: ssl::SessionOptions,
     pub ssl_certificate_cache: K::CertCache,
     pub ssl_certificate_cache_id: Option<usize>,
     pub ssl_password_file: Option<PathBuf>,
@@ -306,23 +305,6 @@ pub(super) fn small_ssl_buffer(b: &Builder<'_>, l: &Level) -> Result<(), String>
 }
 
 impl Builder<'_> {
-    pub(super) fn runtime_ssl_sessions(&mut self, plain: &<kind::Plain as kind::Kind>::SslSessions, at: &str, level: &mut Level) -> Result<(), String> {
-        let sessions = &mut level.ssl_sessions;
-        for entry in plain {
-            let Some((name, args)) = entry.split_first() else { continue };
-            let d = Directive { name: name.clone(), args: args.to_vec(), block: None, at: at.to_string() };
-            let located = |e: String| format!("{e} in {at}");
-            match name.as_str() {
-                "ssl_session_cache" => (sessions.cache, sessions.builtin, level.ssl_session_zone) = self.session_cache(&d)?,
-                "ssl_session_tickets" => sessions.tickets = flag(&d).map_err(located)?,
-                "ssl_session_timeout" => sessions.timeout = seconds(&d.args[0]).map_err(|_| located(format!("\"{name}\" directive invalid value")))?.as_secs(),
-                "ssl_early_data" => sessions.early_data = flag(&d).map_err(located)?,
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     fn record_cert_cache(&mut self, d: &Directive) -> Result<usize, String> {
         let id = std::ptr::from_ref(d) as usize;
         self.cert_caches.insert(id, cert_cache_params(&d.name, &d.args)?);
@@ -356,7 +338,10 @@ impl Builder<'_> {
             "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
             "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
             "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
-            "ssl_session_cache" | "ssl_session_tickets" | "ssl_session_timeout" | "ssl_early_data" => self.runtime_ssl_sessions(&vec![std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, level)?,
+            "ssl_session_cache" => (level.ssl_sessions.cache, level.ssl_sessions.builtin, level.ssl_sessions.zone) = self.session_cache(d)?,
+            "ssl_session_tickets" => level.ssl_sessions.tickets = flag(d).map_err(at)?,
+            "ssl_session_timeout" => level.ssl_sessions.timeout = seconds(&d.args[0]).map_err(|_| invalid())?.as_secs(),
+            "ssl_early_data" => level.ssl_sessions.early_data = flag(d).map_err(at)?,
             "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
             "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
             "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
@@ -545,13 +530,19 @@ fn configured(load: &ClientLoad) -> Result<Arc<rustls::ClientConfig>, String> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct SessionOptions {
-    pub(super) tickets: bool,
-    pub(super) cache: bool,
-    pub(super) builtin: usize,
-    pub(super) zone: Option<String>,
-    pub(super) timeout: u64,
-    pub(super) early_data: bool,
+pub struct SessionOptions {
+    pub tickets: bool,
+    pub cache: bool,
+    pub builtin: usize,
+    pub zone: Option<String>,
+    pub timeout: u64,
+    pub early_data: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> SessionOptions {
+        SessionOptions::of(&crate::tls::Sessions::default(), None)
+    }
 }
 
 impl SessionOptions {

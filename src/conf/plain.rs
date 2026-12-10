@@ -39,7 +39,6 @@ pub(super) struct Shared<'a> {
     pub(super) error_logs: &'a BuiltErrorLogs,
     pub(super) quic_keys: &'a quic::BuiltKeys,
     pub(super) cert_caches: &'a BuiltCertCaches,
-    pub(super) session_zones: &'a BuiltSessionZones,
     pub(super) resolvers: &'a BuiltResolvers,
     pub(super) zones: &'a Arc<cache::BuiltCacheZones>,
     pub(super) names: &'a crate::vars::Names,
@@ -70,7 +69,6 @@ impl Shared<'_> {
         level.scgi_cache = self.zone(&level.scgi_cache_name, "scgi_cache");
         level.uwsgi_cache = self.zone(&level.uwsgi_cache_name, "uwsgi_cache");
         level.ssl_certificate_cache = level.ssl_certificate_cache_id.and_then(|id| self.cert_caches.get(&id).cloned().flatten());
-        level.ssl_sessions.zone = level.ssl_session_zone.as_ref().and_then(|name| self.session_zones.get(name).cloned());
         for op in &mut level.script {
             if let Op::If(_, _, inner, _) = op { self.set(Arc::make_mut(inner)) }
         }
