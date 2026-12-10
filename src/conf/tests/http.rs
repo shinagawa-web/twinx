@@ -287,10 +287,10 @@ fn quic_host_key_reads_its_path_and_checked_bytes() {
     };
     assert_eq!(keys(None), vec![(dir.join("host.key"), Some("k".repeat(32).into_bytes().into_boxed_slice()))]);
     assert_eq!(keys(Some(&mut Vec::new())), vec![(dir.join("host.key"), None)]);
-    let key = crate::conf::quic::host_key(None);
+    let key = crate::conf::quic_build::host_key(None);
     crate::conf::quic::Load { path: dir.join("host.key"), at: "t.conf:1".into(), id: 7 }.run_into(&crate::disk::Disk, &HashMap::from([(7, key.clone())])).unwrap();
     assert_eq!(key.get().map(|k| &k[..]), Some("k".repeat(32).as_bytes()));
-    assert!(crate::conf::quic::host_key(None).get().is_none());
+    assert!(crate::conf::quic_build::host_key(None).get().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

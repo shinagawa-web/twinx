@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use twinx_engine::addr::Socket;
-pub use twinx_engine::piece::{template_with, Piece, VARIABLES};
+pub use twinx_engine::piece::{template_with, Piece};
 pub use twinx_engine::stream_upstream::{Balance, Maps, Peer, Resolving, chash_points, points};
 
 use crate::vars::Escape;

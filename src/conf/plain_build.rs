@@ -26,7 +26,7 @@ pub(super) struct Shared<'a> {
     pub(super) limits: &'a BuiltLimits,
     pub(super) access_logs: &'a BuiltAccessLogs,
     pub(super) error_logs: &'a BuiltErrorLogs,
-    pub(super) quic_keys: &'a quic::BuiltKeys,
+    pub(super) quic_keys: &'a quic_build::BuiltKeys,
     pub(super) cert_caches: &'a BuiltCertCaches,
     pub(super) resolvers: &'a BuiltResolvers,
     pub(super) zones: &'a Arc<cache_build::BuiltCacheZones>,
@@ -71,13 +71,13 @@ pub(super) fn install(servers: &mut [Server], mut shared: Shared<'_>) {
     }
 }
 
-pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl::ClientSlot], cert_caches: &BuiltCertCaches) {
+pub(super) fn install_clients(servers: &mut [Server], clients: &[ssl_build::ClientSlot], cert_caches: &BuiltCertCaches) {
     for s in servers {
         for level in std::iter::once(&mut s.level).chain(s.locations.iter_mut().map(|l| &mut l.level)) { set_clients(level, clients, cert_caches) }
     }
 }
 
-fn set_clients(level: &mut Level, clients: &[ssl::ClientSlot], cert_caches: &BuiltCertCaches) {
+fn set_clients(level: &mut Level, clients: &[ssl_build::ClientSlot], cert_caches: &BuiltCertCaches) {
     for op in &mut level.script {
         if let Op::If(_, _, inner, _) = op { set_clients(Arc::make_mut(inner), clients, cert_caches) }
     }

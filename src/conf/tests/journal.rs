@@ -1,7 +1,7 @@
 use super::*;
 use super::super::journal::{Block, Event, Load, Phase};
 use super::super::journal_build::replay;
-use super::super::{log, main, quic, ssl, stream, upstream, zone};
+use super::super::{log, main, quic, ssl, stream, stream_build, upstream, zone};
 
 #[test]
 fn replay_stops_at_the_first_failing_load() {
@@ -452,7 +452,7 @@ fn stream_upstream_loads_name_their_group() {
 
 #[test]
 fn a_stream_upstream_load_fills_only_the_group_it_names() {
-    let groups = stream::build_groups(read_stream_groups(None).stream_groups, &Default::default());
+    let groups = stream_build::build_groups(read_stream_groups(None).stream_groups, &Default::default());
     let filled = || groups.iter().map(|g| stream_group_filled(g)).collect::<Vec<_>>();
     assert_eq!(filled(), [(false, false), (false, false), (false, false)]);
     stream::GroupLoad::Zone { group: "plain".into(), at: "t.conf:15".into() }.run(&groups).unwrap();
@@ -616,7 +616,7 @@ fn server_tls_loads_hold_plain_options_in_http_stream_and_mail() {
 
 #[test]
 fn plain_server_options_build_the_session_zone_they_name() {
-    let sessions = ssl::SessionOptions::of(&crate::tls::Sessions::default(), Some("d10d".into()));
+    let sessions = ssl::SessionOptions { zone: Some("d10d".into()), ..Default::default() };
     let options = ssl::ServerOptions { verify: false, sessions, compress: false, ciphers: None, protocols: [true, true], prefer: false, curves: None, crl: None, depth: 1, ocsp: None, ticket_keys: Vec::new(), stapling: None, client_ca: None };
     let zones = HashMap::from([("d10d".to_string(), crate::tls::SessionZone::default()), ("other".to_string(), crate::tls::SessionZone::default())]);
     let built = options.clone().build(&zones);

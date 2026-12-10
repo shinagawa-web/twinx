@@ -38,36 +38,6 @@ pub(super) struct MailRead {
     pub error_log: Vec<super::log::ErrorPlain>,
 }
 
-pub(super) fn build_servers(read: Vec<MailRead>, logs: &super::log::BuiltLogs, resolvers: &plain::BuiltResolvers) -> Vec<Arc<crate::mail::Server>> {
-    read.into_iter().map(|MailRead { server, error_log }| {
-        let resolver = server.resolver.and_then(|id| resolvers.get(&id).cloned());
-        Arc::new(server.build(logs.errors(&error_log), resolver))
-    }).collect()
-}
-
-impl MailServer {
-    fn build(self, error_log: Vec<(Arc<crate::log::Log>, usize)>, resolver: Option<Arc<Resolver>>) -> crate::mail::Server {
-        let mut server = crate::mail::Server::new(self.listen, self.protocol, self.name, &self.capabilities, self.auth);
-        (server.sockets, server.binds) = (self.sockets, self.binds);
-        server.timeout = self.timeout;
-        server.proxy_timeout = self.proxy_timeout;
-        server.pass_error_message = self.pass_error_message;
-        server.max_errors = self.max_errors;
-        (server.proxy_protocol, server.send_proxy_protocol, server.smtp_auth, server.xclient) = (self.proxy_protocol, self.send_proxy_protocol, self.smtp_auth, self.xclient);
-        server.auth_http_headers = self.auth_http_headers;
-        server.real_ip_from = self.real_ip_from;
-        server.resolver = resolver.map(|r| (r, self.resolver_timeout));
-        server.client_buffer = self.client_buffer;
-        (server.imap_client_buffer, server.proxy_buffer, server.auth_http_timeout) = (self.imap_client_buffer, self.proxy_buffer, self.auth_http_timeout);
-        server.greeting_delay = self.greeting_delay;
-        server.auth_http = self.auth_http;
-        server.error_log = error_log;
-        server.starttls = self.starttls;
-        (server.ssl, server.verify, server.pass_client_cert) = (self.ssl, self.verify, self.pass_client_cert);
-        server
-    }
-}
-
 pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<SocketAddr>, analysis: bool) -> Result<(MailServer, Option<String>), String> {
     use crate::mail::{Protocol, Starttls};
     let inner = d.block.as_deref().unwrap_or_default();
@@ -133,7 +103,7 @@ impl Builder<'_> {
                 let files: Vec<(PathBuf, PathBuf)> = l.certificates.iter().zip(keys).map(|(c, k)| (c.0.clone(), k.clone())).collect();
                 let client_ca = l.client_certificate.as_ref().filter(|_| l.verify > 0);
                 let trust: Vec<PathBuf> = [l.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
-                let options = ssl::ServerOptions { verify: l.verify > 0, sessions: ssl::SessionOptions::of(&l.sessions, l.session_zone.clone()), compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone() };
+                let options = ssl::ServerOptions { verify: l.verify > 0, sessions: ssl::SessionOptions { zone: l.session_zone.clone(), ..l.sessions.clone() }, compress: l.compress, ciphers: None, protocols: l.protocols, prefer: l.prefer, curves: l.curves.clone(), crl: l.crl.clone().filter(|_| l.verify > 0), depth: l.depth, ocsp: None, ticket_keys: l.ticket_keys.clone(), stapling: None, client_ca: l.client_certificate.clone() };
                 let server = ssl::ServerLoad { files, passwords: l.password_file.clone(), named: None, trust, options };
                 let load = ssl::MailLoad { index: servers.len(), ciphers: l.ciphers.clone(), commands: l.conf_commands.clone(), alpn: protocol.alpn(), server };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Mail), journal::Load::Tls(ssl::Load::Mail(Box::new(load)))));
@@ -190,7 +160,7 @@ impl Builder<'_> {
                 }
                 "ssl_certificate_key" => {
                     if !certs_set[1] { l.keys.clear(); certs_set[1] = true; }
-                    l.keys.push(crate::tls::key_path(self.prefix, &d.args[0]));
+                    l.keys.push(twinx_engine::tls::key_path(self.prefix, &d.args[0]));
                 }
                 "ssl_verify_client" => l.verify = verify_client(&d.args[0]).map_err(at)?,
                 "ssl_client_certificate" => l.client_certificate = Some(self.path(&d.args[0])),

@@ -1,5 +1,4 @@
 use super::*;
-use super::build::{addrs, keyed};
 
 pub(super) fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     let mut defined = Vec::new();
@@ -115,8 +114,8 @@ pub(super) fn stream_reads(d: &Directive, ctx: u16) -> bool {
     directives().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
 
-pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::stream_proxy::Peer<Socket>, Resolving), String>, String> {
-    let mut peer = crate::stream_proxy::Peer { name: args[0].clone(), addr: SocketAddr::from(([0, 0, 0, 0], 0)).into(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
+pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(twinx_engine::stream_upstream::Peer<Socket>, Resolving), String>, String> {
+    let mut peer = twinx_engine::stream_upstream::Peer { name: args[0].clone(), addr: SocketAddr::from(([0, 0, 0, 0], 0)).into(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
     let (mut resolve, mut service) = (false, None);
     for a in &args[1..] {
         let (name, value) = a.split_once('=').unwrap_or((a, ""));
@@ -187,10 +186,10 @@ pub(super) struct StreamLevel {
     pub pass: Option<Socket>,
     pub pass_name: Option<String>,
     pub pass_group: Option<String>,
-    pub pass_var: Option<Vec<crate::stream_proxy::Piece>>,
-    pub pass_to: Option<Vec<crate::stream_proxy::Piece>>,
-    pub ret: Option<Vec<crate::stream_proxy::Piece>>,
-    pub bind: Option<(Vec<crate::stream_proxy::Piece>, bool)>,
+    pub pass_var: Option<Vec<twinx_engine::piece::Piece>>,
+    pub pass_to: Option<Vec<twinx_engine::piece::Piece>>,
+    pub ret: Option<Vec<twinx_engine::piece::Piece>>,
+    pub bind: Option<(Vec<twinx_engine::piece::Piece>, bool)>,
     pub proxy_protocol: bool,
     pub connect_timeout: Duration,
     pub timeout: Duration,
@@ -198,8 +197,8 @@ pub(super) struct StreamLevel {
     pub proxy_protocol_timeout: Duration,
     pub ssl_handshake_timeout: Duration,
     pub resolver_timeout: Duration,
-    pub download_rate: Vec<crate::stream_proxy::Piece>,
-    pub upload_rate: Vec<crate::stream_proxy::Piece>,
+    pub download_rate: Vec<twinx_engine::piece::Piece>,
+    pub upload_rate: Vec<twinx_engine::piece::Piece>,
     pub conn_dry_run: bool,
     pub conn_log_level: usize,
     pub server_name: String,
@@ -216,14 +215,14 @@ pub(super) struct StreamLevel {
     pub next_upstream_timeout: Duration,
     pub tls: StreamTls,
     pub proxy_tls: StreamProxyTls,
-    pub sets: Vec<(String, Vec<crate::stream_proxy::Piece>)>,
+    pub sets: Vec<(String, Vec<twinx_engine::piece::Piece>)>,
     pub real_ip_from: Vec<crate::geo::Net>,
     pub access: Vec<(Option<crate::geo::Net>, bool)>,
     pub conn_limits: Vec<crate::limit::ConnPlain>,
     pub error_log: Vec<super::log::ErrorPlain>,
     pub access_log: Vec<usize>,
     pub open_log_file_cache: Option<(usize, super::log::LogCachePlain)>,
-    pub cert_vars: Option<(Vec<(Vec<crate::stream_proxy::Piece>, Vec<crate::stream_proxy::Piece>)>, PathBuf)>,
+    pub cert_vars: Option<(Vec<(Vec<twinx_engine::piece::Piece>, Vec<twinx_engine::piece::Piece>)>, PathBuf)>,
     pub resolver: Option<usize>,
 }
 
@@ -252,7 +251,7 @@ pub(super) struct StreamTls {
     pub curves: Option<String>,
     pub ticket_keys: Vec<PathBuf>,
     pub tickets: bool,
-    pub stapling: (bool, crate::tls::Stapling),
+    pub stapling: (bool, Stapling),
     pub session_cache: StreamSessionCache,
     pub session_timeout: u64,
 }
@@ -266,13 +265,13 @@ pub(super) struct StreamSessionCache {
 
 impl Default for StreamSessionCache {
     fn default() -> StreamSessionCache {
-        StreamSessionCache { on: false, builtin: crate::tls::BUILTIN, shared: None }
+        StreamSessionCache { on: false, builtin: BUILTIN, shared: None }
     }
 }
 
 impl Default for StreamTls {
     fn default() -> StreamTls {
-        StreamTls { certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), reject_handshake: false, compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), tickets: crate::tls::Sessions::default().tickets, stapling: (false, crate::tls::Stapling::default()), session_cache: StreamSessionCache::default(), session_timeout: crate::tls::Sessions::default().timeout }
+        StreamTls { certificates: Vec::new(), keys: Vec::new(), password_file: None, certificate_cache: None, protocols: [true, true], ciphers: None, prefer: false, conf_commands: Vec::new(), verify: 0, verify_depth: 1, client_certificate: None, trusted_certificate: None, crl: None, ocsp: None, ocsp_responder: None, ocsp_cache: None, alpn: Vec::new(), reject_handshake: false, compress: false, dhparam: None, curves: None, ticket_keys: Vec::new(), tickets: SessionOptions::default().tickets, stapling: (false, Stapling::default()), session_cache: StreamSessionCache::default(), session_timeout: SessionOptions::default().timeout }
     }
 }
 
@@ -280,15 +279,15 @@ impl Default for StreamTls {
 pub(super) struct StreamProxyTls {
     pub slot: Option<usize>,
     pub reuse: bool,
-    pub files: (Option<Vec<crate::stream_proxy::Piece>>, Option<Vec<crate::stream_proxy::Piece>>, Option<PathBuf>),
+    pub files: (Option<Vec<twinx_engine::piece::Piece>>, Option<Vec<twinx_engine::piece::Piece>>, Option<PathBuf>),
     pub certificate: String,
-    pub vars: Option<(Vec<crate::stream_proxy::Piece>, Vec<crate::stream_proxy::Piece>, PathBuf)>,
+    pub vars: Option<(Vec<twinx_engine::piece::Piece>, Vec<twinx_engine::piece::Piece>, PathBuf)>,
     pub cache: Option<usize>,
     pub commands: Vec<(String, String)>,
     pub server_name: bool,
     pub protocols: [bool; 2],
     pub ciphers: Option<String>,
-    pub name: Option<Vec<crate::stream_proxy::Piece>>,
+    pub name: Option<Vec<twinx_engine::piece::Piece>>,
     pub verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
 }
 
@@ -301,27 +300,6 @@ impl Default for StreamProxyTls {
 impl Default for StreamLevel {
     fn default() -> StreamLevel {
         StreamLevel { requests: 0, responses: None, pass: None, pass_name: None, pass_group: None, pass_var: None, pass_to: None, ret: None, bind: None, proxy_protocol: false, connect_timeout: Duration::from_secs(60), timeout: Duration::from_secs(600), preread_timeout: Duration::from_secs(30), proxy_protocol_timeout: Duration::from_secs(30), ssl_handshake_timeout: Duration::from_secs(60), resolver_timeout: Duration::from_secs(30), download_rate: Vec::new(), upload_rate: Vec::new(), conn_dry_run: false, conn_log_level: 4, server_name: String::new(), names: Vec::new(), name_regexes: Vec::new(), preread: false, preread_buffer: 16384, half_close: false, buffer: 16384, nodelay: true, socket_keepalive: false, next_upstream: true, next_upstream_tries: 0, next_upstream_timeout: Duration::ZERO, tls: StreamTls::default(), proxy_tls: StreamProxyTls::default(), sets: Vec::new(), real_ip_from: Vec::new(), access: Vec::new(), conn_limits: Vec::new(), error_log: Vec::new(), access_log: Vec::new(), open_log_file_cache: None, cert_vars: None, resolver: None }
-    }
-}
-
-impl StreamLevel {
-    pub(super) fn apply(self, s: &mut crate::stream_proxy::Server, zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>]) {
-        (s.sets, s.real_ip_from, s.access, s.cert_vars) = (self.sets, self.real_ip_from, self.access, self.cert_vars);
-        s.conn_limits = crate::limit::built_conn(&self.conn_limits, zones);
-        (s.requests, s.responses, s.pass, s.pass_name, s.pass_var, s.pass_to, s.ret, s.bind) = (self.requests, self.responses, self.pass.as_ref().map(crate::unix::of), self.pass_name, self.pass_var, self.pass_to, self.ret, self.bind);
-        (s.connect_timeout, s.timeout, s.preread_timeout, s.proxy_protocol_timeout, s.ssl_handshake_timeout, s.resolver_timeout) = (self.connect_timeout, self.timeout, self.preread_timeout, self.proxy_protocol_timeout, self.ssl_handshake_timeout, self.resolver_timeout);
-        (s.proxy_protocol, s.download_rate, s.upload_rate, s.conn_dry_run, s.conn_log_level) = (self.proxy_protocol, self.download_rate, self.upload_rate, self.conn_dry_run, self.conn_log_level);
-        (s.server_name, s.names, s.name_regexes) = (self.server_name, self.names, self.name_regexes);
-        (s.preread, s.preread_buffer, s.half_close, s.buffer, s.nodelay, s.socket_keepalive) = (self.preread, self.preread_buffer, self.half_close, self.buffer, self.nodelay, self.socket_keepalive);
-        (s.next_upstream, s.next_upstream_tries, s.next_upstream_timeout) = (self.next_upstream, self.next_upstream_tries, self.next_upstream_timeout);
-        let t = self.tls;
-        (s.certificates, s.keys, s.password_file, s.protocols, s.ciphers, s.prefer, s.conf_commands) = (t.certificates, t.keys, t.password_file, t.protocols, t.ciphers, t.prefer, t.conf_commands);
-        (s.verify, s.verify_depth, s.client_certificate, s.trusted_certificate, s.crl, s.ocsp, s.ocsp_responder, s.ocsp_cache) = (t.verify, t.verify_depth, t.client_certificate, t.trusted_certificate, t.crl, t.ocsp, t.ocsp_responder, t.ocsp_cache);
-        (s.alpn, s.reject_handshake, s.compress, s.dhparam, s.curves, s.ticket_keys, s.sessions.tickets) = (t.alpn, t.reject_handshake, t.compress, t.dhparam, t.curves, t.ticket_keys, t.tickets);
-        (s.stapling, s.sessions.cache, s.sessions.builtin, s.sessions.timeout) = (t.stapling, t.session_cache.on, t.session_cache.builtin, t.session_timeout);
-        let x = self.proxy_tls;
-        (s.proxy_ssl_reuse, s.proxy_ssl_files, s.proxy_ssl_vars, s.proxy_ssl_commands) = (x.reuse, x.files, x.vars, x.commands);
-        (s.proxy_ssl_server_name, s.proxy_ssl_protocols, s.proxy_ssl_ciphers, s.proxy_ssl_name, s.proxy_ssl_verify) = (x.server_name, x.protocols, x.ciphers, x.name, x.verify);
     }
 }
 
@@ -340,10 +318,10 @@ fn pass_to(host: &dyn Host, arg: &str) -> Option<Socket> {
 pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
     let at = |m: String| format!("{m} in {}", d.at);
     match d.name.as_str() {
-        "pass" => match crate::stream_proxy::template_with(&d.args[0], maps) {
-            Ok(pieces) if pieces.iter().any(|p| matches!(p, crate::stream_proxy::Piece::Var(_))) => p.pass_to = Some(pieces),
+        "pass" => match twinx_engine::piece::template_with(&d.args[0], maps) {
+            Ok(pieces) if pieces.iter().any(|p| matches!(p, twinx_engine::piece::Piece::Var(_))) => p.pass_to = Some(pieces),
             Ok(_) => match pass_to(host, &d.args[0]) {
-                Some(addr) => p.pass_to = Some(vec![crate::stream_proxy::Piece::Text(addr.to_string())]),
+                Some(addr) => p.pass_to = Some(vec![twinx_engine::piece::Piece::Text(addr.to_string())]),
                 None => return Err(at(format!("invalid address \"{}\"", d.args[0]))),
             },
             Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
@@ -379,16 +357,16 @@ pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Direc
         "proxy_bind" => {
             if d.args.len() == 1 && d.args[0] == "off" { p.bind = None; return Ok(true) }
             if let Some(a) = d.args.get(1).filter(|a| *a != "transparent") { return Err(at(format!("invalid parameter \"{a}\""))) }
-            match crate::stream_proxy::template_with(&d.args[0], maps) {
+            match twinx_engine::piece::template_with(&d.args[0], maps) {
                 Ok(pieces) => {
-                    let literal = pieces.iter().all(|p| matches!(p, crate::stream_proxy::Piece::Text(_)));
+                    let literal = pieces.iter().all(|p| matches!(p, twinx_engine::piece::Piece::Text(_)));
                     if literal && local_addr(&d.args[0]).is_none() { return Err(at(format!("invalid address \"{}\"", d.args[0]))) }
                     p.bind = Some((pieces, d.args.len() == 2));
                 }
                 Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
             }
         }
-        "return" => match crate::stream_proxy::template_with(&d.args[0], maps) {
+        "return" => match twinx_engine::piece::template_with(&d.args[0], maps) {
             Ok(pieces) => p.ret = Some(pieces),
             Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
         },
@@ -398,9 +376,9 @@ pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Direc
         "proxy_responses" => p.responses = Some(d.args[0].parse().map_err(|_| at("invalid number".into()))?),
         "proxy_connect_timeout" => p.connect_timeout = millis(&d.args[0]).map_err(at)?,
         "proxy_download_rate" | "proxy_upload_rate" => {
-            let rate = match crate::stream_proxy::template_with(&d.args[0], maps) {
-                Ok(r) if r.iter().any(|r| matches!(r, crate::stream_proxy::Piece::Var(_))) => r,
-                Ok(_) => vec![crate::stream_proxy::Piece::Text(size(&d.args[0]).map_err(at)?.to_string())],
+            let rate = match twinx_engine::piece::template_with(&d.args[0], maps) {
+                Ok(r) if r.iter().any(|r| matches!(r, twinx_engine::piece::Piece::Var(_))) => r,
+                Ok(_) => vec![twinx_engine::piece::Piece::Text(size(&d.args[0]).map_err(at)?.to_string())],
                 Err(name) => { stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; return Ok(true) }
             };
             if d.name == "proxy_download_rate" { p.download_rate = rate } else { p.upload_rate = rate }
@@ -415,20 +393,7 @@ pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Direc
 #[derive(Debug, Default)]
 pub(super) struct StreamLogs {
     pub formats: HashMap<String, crate::stream_proxy::Format>,
-    pub access: Vec<super::log::AccessPlain<Vec<crate::stream_proxy::Piece>>>,
-}
-
-impl StreamLogs {
-    fn build(self, logs: &super::log::BuiltLogs) -> Vec<Arc<crate::stream_proxy::AccessLog>> {
-        use super::log::{AccessPlain, TargetPlain};
-        use crate::stream_proxy::Target;
-        let formats: HashMap<String, Arc<crate::stream_proxy::Format>> = self.formats.into_iter().map(|(name, format)| (name, Arc::new(format))).collect();
-        self.access.into_iter().map(|AccessPlain { target, format, condition, gzip }| {
-            let buffer = logs.buffer(&target);
-            let target = match target { TargetPlain::Log(i) => Target::File(Arc::clone(&logs.files[i])), TargetPlain::Path(path) => Target::Path(path) };
-            Arc::new(crate::stream_proxy::AccessLog { target, format: Arc::clone(&formats[&format]), condition, gzip, buffer })
-        }).collect()
-    }
+    pub access: Vec<super::log::AccessPlain<Vec<twinx_engine::piece::Piece>>>,
 }
 
 fn stream_tls_conflict(tls: &StreamTls) -> Option<(ssl::Conflict, String)> {
@@ -441,42 +406,6 @@ fn stream_tls_conflict(tls: &StreamTls) -> Option<(ssl::Conflict, String)> {
 pub(super) struct StreamRead {
     pub server: StreamServer,
     pub level: StreamLevel,
-}
-
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log::BuiltLogs), maps: crate::stream_proxy::Maps<crate::geoip::Conf>, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot], &super::plain::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
-    let logs = logs.build(files);
-    let maps = Arc::new(maps);
-    let ssl: Vec<Socket> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
-    let proxied: Vec<Socket> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
-    let mut log_caches: HashMap<usize, Arc<Cache>> = HashMap::new();
-    read.into_iter().map(|StreamRead { mut server, level }| {
-        let mut built = crate::stream_proxy::Server {
-            logs: level.access_log.iter().map(|&i| Arc::clone(&logs[i])).collect(),
-            log_cache: level.open_log_file_cache.map(|(id, params)| Arc::clone(log_caches.entry(id).or_insert_with(|| super::log::log_cache_of(params)))),
-            error_log: files.errors(&level.error_log),
-            maps: Arc::clone(&maps),
-            resolver: level.resolver.and_then(|id| resolvers.get(&id).cloned()),
-            group: level.pass_group.as_deref().and_then(|name| named_group(groups, name)).cloned(),
-            ..crate::stream_proxy::Server::default()
-        };
-        if level.pass_var.is_some() { built.groups = Arc::clone(groups) }
-        server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).cloned().collect();
-        server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).cloned().collect();
-        server.build(level, &mut built, (conn_zones, cert_caches, session_zones, clients));
-        Arc::new(built)
-    }).collect()
-}
-
-impl StreamServer {
-    fn build(self, plain: StreamLevel, server: &mut crate::stream_proxy::Server, (conn_zones, cert_caches, session_zones, clients): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot])) {
-        let cache = |id: Option<usize>| id.and_then(|id| cert_caches.get(&id).cloned().flatten());
-        (server.certificate_cache, server.proxy_ssl_cache) = (cache(plain.tls.certificate_cache), cache(plain.proxy_tls.cache));
-        server.proxy_ssl = plain.proxy_tls.slot.and_then(|id| clients.get(id).cloned());
-        server.sessions.zone = plain.tls.session_cache.shared.as_ref().and_then(|(name, _)| session_zones.get(name).cloned());
-        plain.apply(server, conn_zones);
-        (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (addrs(self.listen), keyed(self.sockets), addrs(self.udp_listen), keyed(self.udp_sockets));
-        (server.binds, server.proxy_protocol_listen, server.ssl_listen, server.defaults) = (keyed(self.binds), addrs(self.proxy_protocol_listen), addrs(self.ssl_listen), addrs(self.defaults));
-    }
 }
 
 pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[Socket], ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
@@ -514,53 +443,18 @@ pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[Socket],
 #[derive(Debug, Clone, Default)]
 pub(super) struct StreamUpstream {
     pub name: String,
-    pub peers: Vec<crate::stream_proxy::Peer<Socket>>,
-    pub resolving: Vec<(crate::stream_proxy::Resolving<Socket>, String)>,
-    pub balance: crate::stream_proxy::Balance,
+    pub peers: Vec<twinx_engine::stream_upstream::Peer<Socket>>,
+    pub resolving: Vec<(twinx_engine::stream_upstream::Resolving<Socket>, String)>,
+    pub balance: twinx_engine::stream_upstream::Balance,
     pub zone: Option<(String, u64)>,
     pub resolver_timeout: Option<Duration>,
     pub resolver: Option<(usize, Duration)>,
-}
-
-impl StreamUpstream {
-    pub(super) fn build(self, resolvers: &super::plain::BuiltResolvers) -> crate::stream_proxy::Group {
-        let mut balance = self.balance;
-        if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&self.peers) }
-        let mut group = crate::stream_proxy::Group::new(self.name, self.peers.into_iter().map(crate::stream_proxy::built).collect());
-        group.balance = balance;
-        group.resolving = self.resolving.into_iter().map(|(r, _)| crate::stream_proxy::built_resolving(r)).collect();
-        group.resolver = self.resolver.and_then(|(id, timeout)| resolvers.get(&id).map(|r| (Arc::clone(r), timeout)));
-        group
-    }
-}
-
-pub(super) type BuiltGroups = Arc<Vec<Arc<crate::stream_proxy::Group>>>;
-
-pub(super) fn build_groups(groups: Vec<StreamUpstream>, resolvers: &super::plain::BuiltResolvers) -> BuiltGroups {
-    Arc::new(groups.into_iter().map(|plain| Arc::new(plain.build(resolvers))).collect())
-}
-
-fn named_group<'a>(groups: &'a [Arc<crate::stream_proxy::Group>], name: &str) -> Option<&'a Arc<crate::stream_proxy::Group>> {
-    groups.iter().find(|g| g.name == name)
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum GroupLoad {
     Zone { group: String, at: String },
     Resolve { group: String, zone: String, size: u64 },
-}
-
-impl GroupLoad {
-    pub(super) fn run(self, groups: &[Arc<crate::stream_proxy::Group>]) -> Result<(), String> {
-        match self {
-            GroupLoad::Zone { group, at } => named_group(groups, &group).map_or(Ok(()), |g| g.share().map_err(|m| format!("{m} in {at}"))),
-            GroupLoad::Resolve { group, zone, size } => {
-                let Some(g) = named_group(groups, &group) else { return Ok(()) };
-                let _ = g.memory.set(crate::shm::zone(&format!("stream upstream {zone}"), size).map_err(|m| format!("{m} for zone \"{zone}\""))?);
-                Ok(())
-            }
-        }
-    }
 }
 
 pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], zones: &mut HashMap<String, u64>, notes: &mut crate::config::Notes, resolver: &mut dyn FnMut(&Directive) -> Result<(), String>) -> Result<StreamUpstream, String> {
@@ -581,18 +475,18 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
                 Some("consistent") => true,
                 Some(a) => return Err(format!("invalid parameter \"{a}\" in {}", e.at)),
             };
-            let key = match crate::stream_proxy::template_with(&e.args[0], names) {
+            let key = match twinx_engine::piece::template_with(&e.args[0], names) {
                 Ok(key) => key,
                 Err(n) => { stream_unimplemented(notes, &e.at, format!("the value of ${n} is not known: twinx does not provide it"))?; Vec::new() }
             };
-            upstream.balance = if consistent { crate::stream_proxy::Balance::Consistent(key, Vec::new()) } else { crate::stream_proxy::Balance::Hash(key) };
+            upstream.balance = if consistent { twinx_engine::stream_upstream::Balance::Consistent(key, Vec::new()) } else { twinx_engine::stream_upstream::Balance::Hash(key) };
             hashed = true;
             continue
         }
         if e.name == "random" {
             if !nginx_takes(&e.name, Some(Context::StreamUpstream), e.args.len()) { return Err(format!("{} in {}", Refusal::Arguments.text("random"), e.at)) }
             if let Some(a) = e.args.first().filter(|a| *a != "two").or_else(|| e.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", e.at)) }
-            upstream.balance = crate::stream_proxy::Balance::Random(!e.args.is_empty());
+            upstream.balance = twinx_engine::stream_upstream::Balance::Random(!e.args.is_empty());
             hashed = true;
             continue
         }
@@ -614,7 +508,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         }
         if e.name == "least_conn" {
             if !nginx_takes(&e.name, Some(Context::StreamUpstream), e.args.len()) { return Err(format!("{} in {}", Refusal::Arguments.text("least_conn"), e.at)) }
-            upstream.balance = crate::stream_proxy::Balance::LeastConn;
+            upstream.balance = twinx_engine::stream_upstream::Balance::LeastConn;
             hashed = false;
             continue
         }
@@ -627,7 +521,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         check_directive(e, SUPS)?;
         match stream_peer(host, &e.args) {
             Ok(Ok((p, None))) => upstream.peers.push(p),
-            Ok(Ok((peer, Some((name, port, service))))) => upstream.resolving.push((crate::stream_proxy::Resolving { peer, host: name, port, service }, e.at.clone())),
+            Ok(Ok((peer, Some((name, port, service))))) => upstream.resolving.push((twinx_engine::stream_upstream::Resolving { peer, host: name, port, service }, e.at.clone())),
             Ok(Err(m)) => stream_unimplemented(notes, &e.at, m)?,
             Err(m) => return Err(format!("{m} in {}", e.at)),
         }
@@ -664,15 +558,15 @@ impl Builder<'_> {
         }
         for d in block.iter().filter(|d| d.name == "server").flat_map(|d| d.block.iter().flatten()).filter(|e| e.name == "set" && e.args.len() == 2) {
             let name = d.args[0].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[0], d.at))?;
-            if crate::stream_proxy::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) || crate::geoip::VARIABLES.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
+            if twinx_engine::piece::VARIABLES.contains(&name.to_ascii_lowercase().as_str()) || crate::geoip::VARIABLES.iter().any(|v| v.eq_ignore_ascii_case(name)) { return Err(format!("the duplicate \"{name}\" variable in {}", d.at)) }
             self.stream_maps.push(name.to_string());
         }
         self.stream_maps.iter_mut().for_each(|n| n.make_ascii_lowercase());
-        let mut parsed = crate::stream_proxy::Maps::default();
+        let mut parsed = twinx_engine::stream_upstream::Maps::default();
         for d in geos {
             let (name, geo) = crate::geo::parse_in(&self.names, &d.args[d.args.len() - 1..], d.block.as_deref().unwrap_or_default(), &d.at, true)?;
             let source = match d.args.len() {
-                2 => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                2 => match twinx_engine::piece::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => Some(pieces),
                     Err(n) => { self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?; continue }
                 },
@@ -683,7 +577,7 @@ impl Builder<'_> {
         for d in splits {
             let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
             let parts = crate::split::parts(d.block.as_deref().unwrap_or_default(), &d.end)?;
-            match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+            match twinx_engine::piece::template_with(&d.args[0], &self.stream_maps) {
                 Ok(source) => parsed.2.push((name.to_ascii_lowercase(), source, parts)),
                 Err(n) => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
             }
@@ -692,7 +586,7 @@ impl Builder<'_> {
             let name = d.args[1].strip_prefix('$').filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid variable name \"{}\" in {}", d.args[1], d.at))?;
             let names = self.stream_maps.clone();
             let unknown = std::cell::RefCell::new(None);
-            let template = |v: &str| crate::stream_proxy::template_with(v, &names).map_err(|n| { unknown.borrow_mut().get_or_insert(n); String::new() });
+            let template = |v: &str| twinx_engine::piece::template_with(v, &names).map_err(|n| { unknown.borrow_mut().get_or_insert(n); String::new() });
             match crate::map::parse(&d.args[0], d.block.as_deref().unwrap_or_default(), &template) {
                 Ok(map) => parsed.0.push((name.to_ascii_lowercase(), map)),
                 Err(_) if let Some(n) = unknown.take() => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
@@ -701,11 +595,11 @@ impl Builder<'_> {
         }
         for d in block.iter().filter(|d| d.name == "limit_conn_zone" && stream_reads(d, STREAM)) {
             self.check(d, STREAM)?;
-            if let Err(n) = crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) { self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))? }
+            if let Err(n) = twinx_engine::piece::template_with(&d.args[0], &self.stream_maps) { self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))? }
         }
         let names = self.stream_maps.clone();
         let min = 8 * self.host.page_size();
-        let conn_zones = crate::limit::declare_conn_plain_with(block, min, crate::limit::Kind::StreamConn, |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_limit_zone())?;
+        let conn_zones = crate::limit::declare_conn_plain_with(block, min, crate::limit::Kind::StreamConn, |k| Ok(twinx_engine::piece::template_with(k, &names).unwrap_or_default()), &mut self.record_limit_zone())?;
         self.stream_conn_zones = conn_zones;
         let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
@@ -764,7 +658,7 @@ impl Builder<'_> {
             if let Some((_, error)) = conflict.clone().filter(|_| self.analysis) { self.stream_tls(ssl::Load::Refused { error }) }
             if used && self.analysis { self.stream_tls(ssl::Load::Commands { commands: level.tls.conf_commands.clone(), protocols: level.tls.protocols }) }
             if used && !self.analysis {
-                let ocsp = level.tls.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
+                let ocsp = level.tls.ocsp.map(|leaf| Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
                 let options = ssl::ServerOptions { verify: level.tls.verify > 0, sessions: ssl::SessionOptions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, zone: level.tls.session_cache.shared.as_ref().map(|s| s.0.clone()), timeout: level.tls.session_timeout, early_data: false }, compress: level.tls.compress, ciphers: level.tls.ciphers.as_ref().map(|c| c.0.clone()), protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone(), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone() };
                 let client_ca = level.tls.client_certificate.as_ref().filter(|_| level.tls.verify > 0);
                 let trust: Vec<PathBuf> = [level.tls.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
@@ -774,7 +668,7 @@ impl Builder<'_> {
                 let server = ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named: Some(self.prefix.to_path_buf()), trust, options };
                 self.stream_tls(ssl::Load::Stream(Box::new(ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, commands: level.tls.conf_commands.clone(), dhparam: level.tls.dhparam.clone(), conflict, server })));
                 if certified && named.iter().any(|(c, k)| [c, k].iter().any(|p| p.to_string_lossy().contains('$'))) {
-                    let template = |p: &Path| crate::stream_proxy::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
+                    let template = |p: &Path| twinx_engine::piece::template_with(&p.to_string_lossy(), &self.stream_maps).map_err(|n| format!("the value of ${n} is not known: twinx does not provide it in {}", d.at));
                     let pieces = named.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>();
                     match pieces {
                         Ok(pieces) => level.cert_vars = Some((pieces, self.prefix.to_path_buf())),
@@ -826,7 +720,7 @@ impl Builder<'_> {
             if read? { continue }
             let at = |m: String| format!("{m} in {}", d.at);
             match d.name.as_str() {
-                "proxy_pass" if d.args[0].contains('$') => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                "proxy_pass" if d.args[0].contains('$') => match twinx_engine::piece::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => p.pass_var = Some(pieces),
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
@@ -854,9 +748,9 @@ impl Builder<'_> {
                 "proxy_ssl" => proxy_ssl = Some(flag(d).map_err(at)?),
                 "proxy_ssl_session_reuse" => { p.proxy_tls.reuse = flag(d).map_err(at)?; proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some()); }
                 "proxy_ssl_certificate" | "proxy_ssl_certificate_key" => {
-                    let pieces = match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                    let pieces = match twinx_engine::piece::template_with(&d.args[0], &self.stream_maps) {
                         Ok(pieces) => pieces,
-                        Err(name) => { self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; vec![crate::stream_proxy::Piece::Text(d.args[0].clone())] }
+                        Err(name) => { self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?; vec![twinx_engine::piece::Piece::Text(d.args[0].clone())] }
                     };
                     if d.name == "proxy_ssl_certificate" { (p.proxy_tls.files.0, p.proxy_tls.certificate) = (Some(pieces), d.args[0].clone()) } else { p.proxy_tls.files.1 = Some(pieces) }
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
@@ -884,7 +778,7 @@ impl Builder<'_> {
                     }
                     proxy_ssl.get_or_insert(p.proxy_tls.slot.is_some());
                 }
-                "proxy_ssl_name" => match crate::stream_proxy::template_with(&d.args[0], &self.stream_maps) {
+                "proxy_ssl_name" => match twinx_engine::piece::template_with(&d.args[0], &self.stream_maps) {
                     Ok(pieces) => p.proxy_tls.name = Some(pieces),
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
@@ -899,7 +793,7 @@ impl Builder<'_> {
                     p.tls.session_cache = StreamSessionCache { on, builtin, shared };
                 }
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path_or_template(&d.args[0])),
-                "ssl_certificate_key" => keys.get_or_insert_default().push(if d.args[0].contains('$') { PathBuf::from(&d.args[0]) } else { crate::tls::key_path(self.prefix, &d.args[0]) }),
+                "ssl_certificate_key" => keys.get_or_insert_default().push(if d.args[0].contains('$') { PathBuf::from(&d.args[0]) } else { twinx_engine::tls::key_path(self.prefix, &d.args[0]) }),
                 "ssl_session_tickets" => p.tls.tickets = flag(d).map_err(at)?,
                 "ssl_session_timeout" => p.tls.session_timeout = seconds(&d.args[0]).map_err(|_| at(format!("\"{}\" directive invalid value", d.name)))?.as_secs(),
                 "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
@@ -938,7 +832,7 @@ impl Builder<'_> {
                     if d.args.iter().any(|a| a.len() > 255) { return Err(at("\"ssl_alpn\" directive protocol too long".into())) }
                     p.tls.alpn = d.args.iter().map(|a| a.as_bytes().to_vec()).collect();
                 }
-                "set" => match crate::stream_proxy::template_with(&d.args[1], &self.stream_maps) {
+                "set" => match twinx_engine::piece::template_with(&d.args[1], &self.stream_maps) {
                     Ok(pieces) => p.sets.push((d.args[0][1..].to_ascii_lowercase(), pieces)),
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
@@ -956,7 +850,7 @@ impl Builder<'_> {
                     if self.stream_logs.formats.contains_key(&d.args[0]) { return Err(at(format!("duplicate \"log_format\" name \"{}\"", d.args[0]))); }
                     let escape = d.args[1].strip_prefix("escape=").map(|e| log_escape(e).map_err(at)).transpose()?;
                     let line = &d.args[1 + escape.is_some() as usize..].concat();
-                    match crate::stream_proxy::template_with(line, &self.stream_maps) {
+                    match twinx_engine::piece::template_with(line, &self.stream_maps) {
                         Ok(line) => { self.stream_logs.formats.insert(d.args[0].clone(), crate::stream_proxy::Format { line, escape: escape.unwrap_or(Escape::Default) }); }
                         Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                     }
@@ -979,9 +873,9 @@ impl Builder<'_> {
         if let Some(commands) = commands { p.proxy_tls.commands = commands }
         if let Some(commands) = ssl_commands { p.tls.conf_commands = commands }
         if let Some(keys) = ticket_keys { p.tls.ticket_keys = keys }
-        let literal = |p: &[crate::stream_proxy::Piece]| p.iter().map(|p| match p { crate::stream_proxy::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
+        let literal = |p: &[twinx_engine::piece::Piece]| p.iter().map(|p| match p { twinx_engine::piece::Piece::Text(t) => Some(t.as_str()), _ => None }).collect::<Option<String>>();
         let names = p.proxy_tls.files.0.clone().zip(p.proxy_tls.files.1.clone()).filter(|(c, _)| !c.is_empty());
-        let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), crate::tls::key_path(self.prefix, &k)));
+        let fixed = names.as_ref().and_then(|(c, k)| literal(c).zip(literal(k))).map(|(c, k)| (self.path(&c), twinx_engine::tls::key_path(self.prefix, &k)));
         if let Some(on) = proxy_ssl {
             p.proxy_tls.vars = names.filter(|_| fixed.is_none()).map(|(c, k)| (c, k, self.prefix.to_path_buf()));
             p.proxy_tls.slot = on.then_some(self.stream_clients);
@@ -1009,7 +903,7 @@ impl Builder<'_> {
             zone = Some(name.to_string());
         }
         let cache = d.args.iter().all(|a| a != "off" && a != "none");
-        let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(crate::tls::BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });
-        Ok((cache, builtin.unwrap_or(crate::tls::BUILTIN), zone.filter(|_| cache)))
+        let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });
+        Ok((cache, builtin.unwrap_or(BUILTIN), zone.filter(|_| cache)))
     }
 }

@@ -1,5 +1,4 @@
 use super::*;
-pub(super) use super::log_build::{BuiltLogs, log_cache_of};
 
 pub(super) const LOG_DIRECTIVES: &[Spec] = &[
     ("error_log", MAIN | HSL, 1, usize::MAX, false),
