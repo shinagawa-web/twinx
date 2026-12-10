@@ -625,7 +625,6 @@ pub mod kind {
         type FileCache: Debug + Clone + Default;
         type CacheZone: Debug + Clone + Default;
         type Proxy: Debug + Clone + Default;
-        type SslSessions: Debug + Clone + Default;
         type CertCache: Debug + Clone + Default;
         type ClientTls: Debug + Clone + Default;
         type ServerTls: Debug + Default;
@@ -646,17 +645,16 @@ pub mod kind {
     pub struct Runtime;
 
     impl Kind for Plain {
-        type LimitReq = Vec<Vec<String>>;
-        type LimitConn = Vec<Vec<String>>;
-        type AccessLog = Vec<Vec<String>>;
-        type ErrorLog = Vec<Vec<String>>;
-        type QuicHostKey = Option<(usize, std::path::PathBuf)>;
-        type Resolver = Option<(usize, Vec<String>)>;
-        type LogCache = Option<(usize, Vec<String>)>;
-        type FileCache = Option<(usize, Vec<String>)>;
-        type CacheZone = Option<(usize, String)>;
-        type Proxy = Option<usize>;
-        type SslSessions = Vec<Vec<String>>;
+        type LimitReq = ();
+        type LimitConn = ();
+        type AccessLog = ();
+        type ErrorLog = ();
+        type QuicHostKey = ();
+        type Resolver = ();
+        type LogCache = ();
+        type FileCache = ();
+        type CacheZone = ();
+        type Proxy = ();
         type CertCache = ();
         type ClientTls = ();
         type ServerTls = ();
@@ -680,7 +678,6 @@ pub mod kind {
         type FileCache = Option<Arc<crate::ofc::Cache>>;
         type CacheZone = Option<super::CacheZone>;
         type Proxy = Option<Arc<super::Proxy>>;
-        type SslSessions = crate::tls::Sessions;
         type CertCache = Option<Arc<crate::tls::CertCache>>;
         type ClientTls = Option<super::ssl::ClientSlot>;
         type ServerTls = Option<crate::tls::ServerTls>;
@@ -1142,7 +1139,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let stream_groups = stream::build_groups(stream_groups, &resolvers);
     let stream_clients = ssl::client_slots(stream_clients);
     config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
-    plain::install(&mut config.servers, plain::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, session_zones: &session_zones, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
+    plain::install(&mut config.servers, plain::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
     let clients = ssl::client_slots(clients);
     plain::install_clients(&mut config.servers, &clients, &cert_caches);
     let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
@@ -1380,8 +1377,8 @@ struct Pending<'d> {
     types: Option<HashMap<String, String>>,
     ifs: Vec<(usize, &'d Directive)>,
     auth_sets: Option<Vec<Op>>,
-    limit_args: <kind::Plain as kind::Kind>::LimitReq,
-    conn_args: <kind::Plain as kind::Kind>::LimitConn,
+    limit_args: Vec<Vec<String>>,
+    conn_args: Vec<Vec<String>>,
     real_from: Option<Vec<crate::geo::Net>>,
     access: Option<Vec<(Option<crate::geo::Net>, bool)>>,
     secure_link: [Option<&'d Directive>; 3],

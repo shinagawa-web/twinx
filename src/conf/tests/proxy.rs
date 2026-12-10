@@ -182,7 +182,7 @@ fn proxy_bind_values() {
 fn runtime_proxy_field_keeps_its_type() {
     let level = Level::default();
     let _: &Option<Arc<Proxy>> = &level.proxy;
-    let _: Option<usize> = <kind::Plain as kind::Kind>::Proxy::default();
+    let _: fn(LevelOf<kind::Plain>) -> [(); 3] = |l| [l.proxy, l.fastcgi, l.memcached];
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
 }

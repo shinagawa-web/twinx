@@ -407,10 +407,8 @@ fn quic_retry_is_a_flag_inherited_by_servers() {
 #[test]
 fn runtime_ssl_fields_keep_their_types() {
     let level = Level::default();
-    let _: &crate::tls::Sessions = &level.ssl_sessions;
     let _: &Option<Arc<crate::tls::CertCache>> = &level.ssl_certificate_cache;
     let _: [&SslTo; 3] = [&level.proxy_ssl, &level.grpc_ssl, &level.uwsgi_ssl];
-    let _: Vec<Vec<String>> = <kind::Plain as kind::Kind>::SslSessions::default();
     let _: fn(LevelOf<kind::Plain>) -> [SslToOf<kind::Plain>; 3] = |l| [l.proxy_ssl, l.grpc_ssl, l.uwsgi_ssl];
     assert_eq!(size_of::<LevelOf<kind::Runtime>>(), size_of::<Level>());
     assert!(size_of::<LevelOf<kind::Plain>>() <= size_of::<Level>());
@@ -446,12 +444,11 @@ fn configs_built_at_once_keep_their_own_certificates() {
 }
 
 #[test]
-fn ssl_sessions_are_built_from_their_plain_value() {
+fn ssl_sessions_are_read_into_plain_options() {
     let c = build_text("http { ssl_session_cache builtin:1000 shared:PLAIN:1m; ssl_session_tickets off; ssl_session_timeout 10m; ssl_early_data on; server { listen 127.0.0.1:8080; } server { listen 127.0.0.1:8081; ssl_session_cache off; } }").unwrap();
-    let s = c.servers[0].level.ssl_sessions.clone();
-    assert!(s.zone.is_some());
-    assert_eq!(format!("{s:?}"), format!("{:?}", crate::tls::Sessions { tickets: false, cache: true, builtin: 1000, zone: s.zone.clone(), timeout: 600, early_data: true }));
-    assert_eq!(format!("{:?}", c.servers[1].level.ssl_sessions), format!("{:?}", crate::tls::Sessions { cache: false, builtin: crate::tls::BUILTIN, zone: None, ..s }));
+    let s = crate::conf::ssl::SessionOptions { tickets: false, cache: true, builtin: 1000, zone: Some("PLAIN".into()), timeout: 600, early_data: true };
+    assert_eq!(c.servers[0].level.ssl_sessions, s);
+    assert_eq!(c.servers[1].level.ssl_sessions, crate::conf::ssl::SessionOptions { cache: false, builtin: crate::tls::BUILTIN, zone: None, ..s });
     assert_eq!(build_text("http { ssl_session_tickets maybe; }").unwrap_err(), "invalid value \"maybe\" in \"ssl_session_tickets\" directive, it must be \"on\" or \"off\" in t.conf:1");
     assert_eq!(build_text("http { ssl_session_timeout x; }").unwrap_err(), "\"ssl_session_timeout\" directive invalid value in t.conf:1");
     assert_eq!(build_text("http { ssl_session_cache shared:x; }").unwrap_err(), "invalid session cache \"shared:x\" in t.conf:1");
@@ -545,6 +542,7 @@ fn client_certificate_cache_errors_keep_their_text_and_place() {
 #[test]
 fn plain_servers_and_configs_hold_no_runtime_values() {
     let _: fn(ServerOf<kind::Plain>) -> [(); 4] = |s| [s.tls, s.tables, s.level.proxy_ssl.tls, s.level.proxy_ssl.certificate_cache];
+    let _: fn(LevelOf<kind::Plain>) -> [(); 7] = |l| [l.limit_req, l.limit_conn, l.access_log, l.error_log, l.quic_host_key, l.resolver, l.ssl_certificate_cache];
     let _: fn(ConfigOf<kind::Plain>) -> [(); 6] = |c| [c.emerg_logs, c.alert_logs, c.crit_logs, c.notice_logs, c.warn_logs, c.logs];
     let _: fn(ConfigOf<kind::Plain>) -> [(); 4] = |c| [c.mail, c.stream, c.upstreams, c.caches];
 }
