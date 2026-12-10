@@ -77,7 +77,7 @@ pub fn chash_points<'a>(peers: impl Iterator<Item = (usize, &'a str, u64)>) -> V
     points
 }
 
-const CRC32: [u32; 256] = {
+static CRC32: [u32; 256] = {
     let (mut table, mut i) = ([0; 256], 0);
     while i < 256 {
         let (mut c, mut bit) = (i as u32, 0);
