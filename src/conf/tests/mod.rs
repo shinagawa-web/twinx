@@ -15,6 +15,7 @@ mod log;
 mod mail;
 mod main;
 mod notes;
+mod odd_arguments;
 mod proxy;
 mod rewrite;
 mod ssl;
