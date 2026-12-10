@@ -106,6 +106,10 @@ pub(super) fn stream_unimplemented(notes: &mut crate::config::Notes, at: &str, w
     if notes.analyzing() { notes.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
 }
 
+fn unread(d: &Directive) -> String {
+    format!("{} in {}", if nginx_has(&d.name) { not_implemented(&d.name) } else { Refusal::Unknown.text(&d.name) }, d.at)
+}
+
 pub(super) fn stream_reads(d: &Directive, ctx: u16) -> bool {
     directives().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
@@ -613,7 +617,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
         if e.name != "server" {
             note_inside(std::slice::from_ref(e), Some(Context::StreamUpstream), notes)?;
-            stream_unimplemented(notes, &e.at, not_implemented(&e.name))?;
+            if !notes.analyzing() { return Err(unread(e)) }
             continue
         }
         check_directive(e, SUPS)?;
@@ -807,7 +811,7 @@ impl Builder<'_> {
                 let unread = note_inside(std::slice::from_ref(d), Some(context), &mut notes);
                 self.keep(notes);
                 unread?;
-                if !self.analysis { return Err(format!("{} in {}", not_implemented(&d.name), d.at)) }
+                if !self.analysis { return Err(unread(d)) }
                 continue;
             }
             self.check(d, ctx)?;
