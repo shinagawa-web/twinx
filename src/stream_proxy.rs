@@ -1218,7 +1218,7 @@ pub async fn serve_udp(config: Arc<crate::conf::Config>, datagrams: Datagrams, (
     servers.sort_by_key(|s| !s.defaults.contains(&addr));
     let Some(server) = servers.first() else { return };
     let session = Session::new(&server.maps, (addr, peer, local), true);
-    *session.owner.borrow_mut() = Some(server.clone());
+    *session.owner.borrow_mut() = Some(Arc::clone(server));
     let _busy = crate::http::Busy::new();
     session.error(&server.error_log, INFO, &format!("udp client {} connected to {}", crate::unix::show(&peer), crate::unix::show(&addr)), false);
     udp_session(server, &session, datagrams).await;

@@ -134,14 +134,14 @@ mod tests {
         assert_eq!(["a", "x.b", "b.x", "c1", "other"].map(|h| at(&inet, h)), ["t:3", "t:3", "t:4", "t:4", "t:4"]);
         assert_eq!(at(&unix, "b.x"), "t:3");
         assert_eq!(server(&config, &inet, Some("c1")).1, [("0", "c1"), ("1", "c"), ("n", "c")].map(|(n, v)| (n.to_string(), v.to_string())));
-        assert!(named(&config, &inet, None).is_none());
+        assert!(matches!(named(&config, &inet, None), Ok(None)));
     }
 
     #[test]
     fn a_location_is_chosen_from_what_was_read() {
         let config = read("server {\nlisten 127.0.0.1:80;\nlocation = /x { }\nlocation /p/ { proxy_pass http://127.0.0.1:81; }\nlocation ^~ /n/ { limit_except GET { deny all; } }\nlocation ~ \\.php$ { }\n}");
         let s = &config.servers[0];
-        let found = |uri: &str| { let ((path, _, redirect), i, regex) = search(s, uri); (path, redirect, i.is_some(), regex.is_some()) };
+        let found = |uri: &str| { let ((path, _, redirect), i, regex, _) = search(s, uri); (path, redirect, i.is_some(), regex.is_some()) };
         assert_eq!(found("/x"), ("/x", false, true, false));
         assert_eq!(found("/p"), ("/p/", true, true, false));
         assert_eq!(found("/p/a.php"), ("\\.php$", false, true, true));
@@ -149,5 +149,17 @@ mod tests {
         assert_eq!(found("/y"), ("", false, false, false));
         let level = search(s, "/n/").0.1;
         assert!(limited(level, "POST").is_some() && limited(level, "GET").is_none() && limited(level, "HEAD").is_none());
+    }
+
+    #[test]
+    fn a_regex_over_the_limit_fails_the_search_unless_an_outer_one_matches() {
+        let config = read("server {\nlisten 127.0.0.1:80;\nserver_name ~^(a+)+(?!b)$;\nlocation /p/ { location ~ ^/p/(a+)+(?!b)$ { } }\nlocation /q/ { location ~ ^/q/(a+)+(?!b)$ { } }\nlocation ~ ^/q { }\n}");
+        let bad = format!("{}!", "a".repeat(60));
+        let (s, inet) = (&config.servers[0], Socket::Inet("127.0.0.1:80".parse().unwrap()));
+        let found = |uri: &str| { let ((path, _, _), _, _, failed) = search(s, uri); (path, failed.is_some()) };
+        assert_eq!(found(&format!("/p/{bad}")), ("/p/", true));
+        assert_eq!(found(&format!("/q/{bad}")), ("^/q", false));
+        assert_eq!(found("/p/aa"), ("^/p/(a+)+(?!b)$", false));
+        assert!(server(&config, &inet, Some(&bad)).2.is_some() && server(&config, &inet, Some("aa")).2.is_none());
     }
 }
