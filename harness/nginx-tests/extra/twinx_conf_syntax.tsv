@@ -23,6 +23,23 @@ comment of 4096 bytes at the end of the file	2	unexpected end of file, expecting
 "{" first in the file	1	unexpected "{"	{\n}\n
 "{" without a name in a block	2	unexpected "{"	events {\n    {\n    }\n}\n
 "{" twice	1	unexpected "{"	events {{\n}\n
+"{" after a word with "$" before "{"	3	unexpected end of file, expecting "}"	http {\n    upstream u${ {\n
+"{" after a word of "$" and "{"	3	unexpected end of file, expecting "}"	http {\n    upstream ${ {\n
+"{" after a word with "$$" before "{"	3	unexpected end of file, expecting "}"	http {\n    upstream u$${ {\n
+"{" twice, the first after "\$" in a word	2	unexpected "{"	http {\n    upstream u\${ {\n
+"{" twice, the first after "\$" first in a word	2	unexpected "{"	http {\n    upstream \${ {\n
+"{" after a word with "\\$" before "{"	3	unexpected end of file, expecting "}"	http {\n    upstream u\\${ {\n
+"{" twice, the first after "$a"	2	unexpected "{"	http {\n    upstream u$a{ {\n
+"{" twice, the first after "${a}"	2	unexpected "{"	http {\n    upstream u${a}{ {\n
+"{" twice, the first after "${a" in a word	2	unexpected "{"	http {\n    upstream u${a{ {\n
+"{" twice, the first after "${a" first in a word	2	unexpected "{"	http {\n    upstream ${a{ {\n
+"{" after a word with "${{"	3	unexpected end of file, expecting "}"	http {\n    upstream u${{ {\n
+"{" twice, the first after "${{a"	2	unexpected "{"	http {\n    upstream u${{a{ {\n
+"{" after a word with "$\{"	3	unexpected end of file, expecting "}"	http {\n    upstream u$\{ {\n
+"{" twice, the first after "$\{"	2	unexpected "{"	http {\n    upstream u$\{{ {\n
+"{" after a word with "${a\{"	3	unexpected end of file, expecting "}"	http {\n    upstream u${a\{ {\n
+"{" after a quoted word with "${a{"	3	unexpected end of file, expecting "}"	http {\n    upstream "u${a{" {\n
+"{" twice, the first after a quoted word ending in "$"	2	unexpected "{"	http {\n    upstream "u$"{ {\n
 ";" alone	2	unexpected ";"	events { }\n;\n
 ";" twice	1	unexpected ";"	worker_processes 1;;\nevents { }\n
 ";" after "}"	2	unexpected ";"	events {\n};\n
