@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+pub const TOO_MANY_OPEN: &str = "failed (24: Too many open files)";
+
 pub trait Files {
     fn read(&self, path: &Path) -> Result<(String, impl Sized), String>;
     fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>>;
@@ -245,7 +247,7 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec
     for file in files {
         let (text, _open) = match source.read(&file) {
             Ok(read) => read,
-            Err(e) if notes.analyzing() => { notes.note(at, format!("include \"{}\" not read: {e}", file.display())); continue }
+            Err(e) if notes.analyzing() && !e.ends_with(TOO_MANY_OPEN) => { notes.note(at, format!("include \"{}\" not read: {e}", file.display())); continue }
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));
@@ -290,6 +292,75 @@ mod tests {
         let mut notes = Notes::taking();
         let read = read_noting("include missing.conf;\n", Path::new("/c/main.conf"), Path::new("/c"), &files, &mut notes).map(|p| p.directives);
         assert_eq!((read.unwrap(), notes.into_vec().iter().map(Note::to_string).collect::<Vec<_>>()), (Vec::new(), vec!["/c/main.conf:1: include \"/c/missing.conf\" not read: open() \"/c/missing.conf\" failed (2: No such file or directory)".to_string()]));
+    }
+
+    struct Limited {
+        files: Mem,
+        limit: usize,
+        reads: std::cell::Cell<usize>,
+        open: std::rc::Rc<()>,
+    }
+
+    impl Limited {
+        fn new(limit: usize, files: Vec<(&'static str, &'static str)>) -> Limited {
+            Limited { files: Mem(files), limit, reads: Default::default(), open: Default::default() }
+        }
+
+        fn noting(&self, text: &str) -> (Result<Vec<Directive>, String>, Vec<String>) {
+            let mut notes = Notes::taking();
+            let read = read_noting(text, Path::new("/c/main.conf"), Path::new("/c"), self, &mut notes).map(|p| p.directives);
+            (read, notes.into_vec().iter().map(Note::to_string).collect())
+        }
+    }
+
+    impl Files for Limited {
+        fn read(&self, path: &Path) -> Result<(String, impl Sized), String> {
+            self.reads.set(self.reads.get() + 1);
+            if std::rc::Rc::strong_count(&self.open) > self.limit { return Err(format!("open() \"{}\" failed (24: Too many open files)", path.display())) }
+            let (text, _) = self.files.read(path)?;
+            Ok((text, self.open.clone()))
+        }
+
+        fn glob(&self, pattern: &Path) -> Option<Vec<PathBuf>> {
+            self.files.glob(pattern)
+        }
+    }
+
+    #[test]
+    fn two_looping_includes_stop_at_the_first_that_cannot_be_opened() {
+        let twice = "include loop.conf;\ninclude loop.conf;\n";
+        let reads: Vec<usize> = [5, 10, 15].into_iter().map(|limit| {
+            let files = Limited::new(limit, vec![("/c/loop.conf", twice)]);
+            let _ = files.noting(twice);
+            files.reads.get()
+        }).collect();
+        assert_eq!(reads, [6, 11, 16]);
+    }
+
+    #[test]
+    fn an_include_loop_ends_with_the_same_error_with_and_without_notes() {
+        let loops = [
+            (vec![("/c/main.conf", "a;\ninclude main.conf;\n")], "a;\ninclude main.conf;\n", "/c/main.conf", "/c/main.conf:2"),
+            (vec![("/c/a.conf", "\n\ninclude b.conf;\n"), ("/c/b.conf", "include a.conf;\n")], "include a.conf;\n", "/c/a.conf", "/c/b.conf:1"),
+            (vec![("/c/conf.d/a.conf", "include conf.d/*.conf;\n"), ("/c/conf.d/b.conf", "b;\n")], "http {\ninclude conf.d/*.conf;\n}\n", "/c/conf.d/a.conf", "/c/conf.d/a.conf:1"),
+        ];
+        for (list, main, file, at) in loops {
+            let files = Limited::new(20, list);
+            let error = format!("open() \"{file}\" failed (24: Too many open files) in {at}");
+            assert_eq!(parse(main, Path::new("/c/main.conf"), &files), Err(error.clone()));
+            assert_eq!(files.reads.replace(0), 21);
+            assert_eq!(files.noting(main), (Err(error), Vec::new()));
+            assert_eq!(files.reads.get(), 21);
+            assert!(files.noting("events { }\n").0.is_ok());
+        }
+    }
+
+    #[test]
+    fn files_are_closed_once_read_and_a_missing_one_stays_a_note() {
+        let files = Limited::new(2, vec![("/c/a.conf", "include b.conf;\n"), ("/c/b.conf", "b;\n")]);
+        let (read, notes) = files.noting("include a.conf;\ninclude missing.conf;\ninclude a.conf;\ninclude a.conf;\n");
+        assert_eq!(read.unwrap().len(), 3);
+        assert_eq!(notes, ["/c/main.conf:2: include \"/c/missing.conf\" not read: open() \"/c/missing.conf\" failed (2: No such file or directory)"]);
     }
 
     #[test]

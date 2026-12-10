@@ -2,7 +2,6 @@ name: ci
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
 
 concurrency:
@@ -269,7 +268,7 @@ jobs:
         if: steps.changed.outputs.build == 'true'
         run: cargo test -p twinx-engine-wasm --locked
 
-      - name: Package twinx-engine-wasm and smoke-test it in node
+      - name: Package twinx-engine-wasm and test the .tgz in node and Chrome
         if: steps.changed.outputs.build == 'true'
         uses: ./.github/actions/engine-wasm-package
 

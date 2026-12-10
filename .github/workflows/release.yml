@@ -17,7 +17,8 @@ jobs:
   release-tag:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
       - name: Refuse a manual release without a tag
         env:
@@ -27,6 +28,20 @@ jobs:
         run: |
           if [ "$EVENT" = workflow_dispatch ] && [ "$DRY_RUN" != true ] && [ -z "$TAG_INPUT" ]; then
             echo "release: a manual run needs a version tag, or dry_run for the wasm package alone" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ !inputs.dry_run && (inputs.tag || github.ref) || github.ref }}
+          persist-credentials: false
+
+      - name: Refuse a tree whose wasm package has no browser check
+        env:
+          REF: ${{ !inputs.dry_run && inputs.tag || github.ref_name }}
+        run: |
+          if [ -f crates/engine-wasm/Cargo.toml ] && [ -f .github/actions/engine-wasm-package/action.yml ] && [ ! -f crates/engine-wasm/tests/check-package.sh ]; then
+            echo "release: $REF has the twinx-engine wasm package but not its browser check (crates/engine-wasm/tests/check-package.sh), so this workflow cannot publish it; nothing was built or published" >&2
             exit 1
           fi
 
@@ -116,32 +131,25 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo build -p twinx-engine-wasm --target wasm32-unknown-unknown --release --locked
 
-      - name: Run wasm-bindgen and smoke-test the package in node
+      - name: Package twinx-engine-wasm and test the .tgz in node and Chrome
         id: package
         if: steps.present.outputs.build == 'true'
         uses: ./.github/actions/engine-wasm-package
 
-      - name: Pack the archive and smoke-test it unpacked
+      - name: Take the tested archive
         if: steps.present.outputs.build == 'true'
         env:
           VERSION: ${{ steps.package.outputs.version }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           if [ "$DRY_RUN" != true ] && [ "$TAG" != "v$VERSION" ]; then
             echo "release: the tag $TAG does not match the workspace version $VERSION" >&2
             exit 1
           fi
-          archive="twinx-engine-wasm-$VERSION.tgz"
+          archive=$(basename "$ARCHIVE")
           mkdir -p dist
-          rm -f crates/engine-wasm/pkg/.gitignore
-          packed=$(cd crates/engine-wasm/pkg && npm pack --json --pack-destination "$GITHUB_WORKSPACE/dist" | jq -r ".[0].filename")
-          mv "dist/$packed" "dist/$archive"
-          tar -tzf "dist/$archive"
-          check="$RUNNER_TEMP/unpacked"
-          mkdir -p "$check/pkg" "$check/tests"
-          tar -xzf "dist/$archive" -C "$check/pkg" --strip-components=1
-          cp crates/engine-wasm/tests/smoke.mjs "$check/tests/"
-          node "$check/tests/smoke.mjs"
+          cp "$ARCHIVE" dist/
           (cd dist && sha256sum "$archive" > "$archive.sha256")
           cat "dist/$archive.sha256"
 
@@ -191,7 +199,7 @@ jobs:
           url = f"https://github.com/{os.environ['GH_REPO']}/releases/download/{os.environ['TAG']}"
           if os.path.exists(f"dist/{wasm}"):
               print()
-              print(f"{wasm} is the npm package @shinagawa-web/twinx-engine for node (the configuration parser and "
+              print(f"{wasm} is the npm package @shinagawa-web/twinx-engine for browsers and node (the configuration parser and "
                     "directive tables, built for WebAssembly); it is not on npm. Fetch and verify it:")
               print()
               print("```sh")
@@ -199,6 +207,33 @@ jobs:
               print(f"curl -LO {url}/{wasm}.sha256")
               print(f"sha256sum -c {wasm}.sha256")
               print(f"npm install ./{wasm}")
+              print("```")
+              print()
+              print("The package is an ES module and must be initialised once before any call (v0.10.0 was for node only and is "
+                    "loaded with require, without this step). In a page that serves the package's files next to it:")
+              print()
+              print("```html")
+              print('<script type="module">')
+              print('import init, { parse } from "./twinx_engine_wasm.js";')
+              print("await init();")
+              print("</script>")
+              print("```")
+              print()
+              print("With Vite:")
+              print()
+              print("```js")
+              print('import init, { parse } from "@shinagawa-web/twinx-engine";')
+              print('import wasmUrl from "@shinagawa-web/twinx-engine/twinx_engine_wasm_bg.wasm?url";')
+              print("await init({ module_or_path: wasmUrl });")
+              print("```")
+              print()
+              print('For the Vite dev server, set `optimizeDeps: { exclude: ["@shinagawa-web/twinx-engine"] }` in the Vite config. In node:')
+              print()
+              print("```js")
+              print('import { readFileSync } from "node:fs";')
+              print('import { initSync, parse } from "@shinagawa-web/twinx-engine";')
+              print('const wasm = import.meta.resolve("@shinagawa-web/twinx-engine/twinx_engine_wasm_bg.wasm");')
+              print("initSync({ module: readFileSync(new URL(wasm)) });")
               print("```")
           PY
           cat notes.md >> "$GITHUB_STEP_SUMMARY"

@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { readdirSync, readFileSync } from "node:fs";
+import * as engine from "@shinagawa-web/twinx-engine";
 
-const pkg = new URL("../pkg/", import.meta.url);
-const engine = createRequire(pkg)("./twinx_engine_wasm.js");
-const meta = JSON.parse(readFileSync(new URL("package.json", pkg), "utf8"));
-
+const manifest = new URL(import.meta.resolve("@shinagawa-web/twinx-engine/package.json"));
+const meta = JSON.parse(readFileSync(manifest, "utf8"));
 assert.equal(meta.name, "@shinagawa-web/twinx-engine");
+assert.equal(meta.type, "module", "package.json must say \"type\": \"module\"");
+const installed = readdirSync(new URL(".", manifest)).sort();
+assert.deepEqual(installed, [
+  "package.json",
+  "twinx_engine_wasm.d.ts",
+  "twinx_engine_wasm.js",
+  "twinx_engine_wasm_bg.wasm",
+  "twinx_engine_wasm_bg.wasm.d.ts",
+]);
+for (const path of [meta.main, meta.types, meta.exports["."].types]) assert.ok(installed.includes(path.replace("./", "")), `${path} is not in the package`);
+
+const wasm = import.meta.resolve("@shinagawa-web/twinx-engine/twinx_engine_wasm_bg.wasm");
+engine.initSync({ module: readFileSync(new URL(wasm)) });
 assert.deepEqual(engine.version(), { engine: meta.version, nginx: "1.30.6" });
 
 const tree = engine.parse(
@@ -69,6 +80,12 @@ assert.deepEqual(
     ],
   },
 );
+
+const looping = { "nginx.conf": "\ninclude nginx.conf;\ninclude nginx.conf;\n" };
+const tooMany = { message: "open() \"nginx.conf\" failed (24: Too many open files)", file: "nginx.conf", line: 2 };
+assert.deepEqual(engine.parse(looping, "nginx.conf"), { error: tooMany });
+assert.deepEqual(engine.check(looping, "nginx.conf"), { error: tooMany, notes: [] });
+assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), { error: null, notes: [] });
 
 const directives = engine.directives();
 const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;
