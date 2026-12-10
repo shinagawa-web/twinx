@@ -636,6 +636,11 @@ impl Session<'_> {
         logs.iter().filter(|l| l.1 <= level).for_each(|l| drop(l.0.write_all(line.as_bytes())));
     }
 
+    fn unconnected(&self, server: &Server, addr: &SocketAddr, e: &std::io::Error) {
+        let (severity, msg) = crate::http::connect_failed(&crate::unix::show(addr), crate::unix::path(addr).is_some(), e);
+        self.error(&server.error_log, if severity == "crit" { ERROR + 1 } else { ERROR }, &msg, true);
+    }
+
     fn each(&self, up: &Upstream, f: impl Fn(&Upstream, bool) -> Option<String>) -> Option<String> {
         up.addr?;
         let tries = self.tries.borrow();
@@ -1207,7 +1212,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                     session.error(&server.error_log, INFO, &format!("udp proxy {local} connected to {}", crate::unix::show(&addr)), true);
                     return Some((Up::Udp(s), started))
                 }
-                Err(e) => { session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true); session.free(true); continue }
+                Err(e) => { session.unconnected(server, &addr, &e); session.free(true); continue }
             }
         }
         let socket = match bind.filter(|_| crate::unix::path(&addr).is_none()) {
@@ -1236,7 +1241,7 @@ async fn connect(server: &Server, session: &Session<'_>) -> Option<(Up, Instant)
                 session.error(&server.error_log, INFO, &format!("proxy {local} connected to {}", crate::unix::show(&addr)), true);
                 return Some((up, started))
             }
-            Ok(Err(e)) => { session.error(&server.error_log, ERROR, &format!("connect() failed {} while connecting to upstream", crate::http::os_error(&e)), true); session.free(true) }
+            Ok(Err(e)) => { session.unconnected(server, &addr, &e); session.free(true) }
             Err(_) => { session.error(&server.error_log, ERROR, "upstream timed out (110: Connection timed out) while connecting to upstream", true); session.free(true) }
         }
     }
