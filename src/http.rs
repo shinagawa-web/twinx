@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -39,25 +40,34 @@ const REASONS: &[(u16, &str)] = &[
 ];
 
 pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl FnMut(Option<&str>)) -> Result<Vec<(TcpListener, SocketAddr)>, String> {
-    let mut addrs: Vec<SocketAddr> = Vec::new();
-    for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
-    fold(&mut addrs, |a| config.servers.iter().any(|s| s.binds.contains(a)));
-    let mut mail = Vec::new();
-    for addr in config.mail.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) && !mail.contains(addr) { mail.push(*addr) } }
-    fold(&mut mail, |a| config.mail.iter().any(|s| s.binds.contains(a)));
-    let mut stream = Vec::new();
-    for addr in config.stream.iter().flat_map(|s| &s.listen) { if !addrs.contains(addr) && !mail.contains(addr) && !stream.contains(addr) { stream.push(*addr) } }
-    fold(&mut stream, |a| config.stream.iter().any(|s| s.binds.contains(&(*a, false))));
+    let mut addrs = distinct(config.servers.iter().flat_map(|s| &s.sockets).filter(|a| !a.1).map(|a| a.0));
+    let binds: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.binds).copied().collect();
+    fold(&mut addrs, |a| binds.contains(a));
+    let mut taken: HashSet<SocketAddr> = addrs.iter().copied().collect();
+    let mut mail = distinct(config.mail.iter().flat_map(|s| &s.listen).copied().filter(|a| !taken.contains(a)));
+    let binds: HashSet<SocketAddr> = config.mail.iter().flat_map(|s| &s.binds).copied().collect();
+    fold(&mut mail, |a| binds.contains(a));
+    taken.extend(&mail);
+    let mut stream = distinct(config.stream.iter().flat_map(|s| &s.listen).copied().filter(|a| !taken.contains(a)));
+    let binds: HashSet<SocketAddr> = config.stream.iter().flat_map(|s| &s.binds).filter(|b| !b.1).map(|b| b.0).collect();
+    fold(&mut stream, |a| binds.contains(a));
     addrs.extend(mail);
     addrs.extend(stream);
-    let listening = |addr: SocketAddr| config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)).find(|o| o.0 == addr).map_or_else(crate::conf::Listening::default, |o| o.1);
-    let backlog = |addr| config.servers.iter().flat_map(|s| &s.backlogs).find(|b| b.0 == addr).map(|b| b.1).or(listening(addr).backlog).unwrap_or(crate::conf::LISTEN_BACKLOG);
-    let ipv6only = |addr| !config.servers.iter().any(|s| s.ipv6only_off.contains(&addr)) && !listening(addr).ipv6only_off;
-    let buffers = |addr| config.servers.iter().flat_map(|s| &s.buffers).find(|b| b.0 == addr).map_or_else(|| listening(addr).buffers.map(|n| n.map(|n| n as usize)), |b| b.1);
-    let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && (config.servers.iter().any(|s| s.reuseport.contains(&(addr, false))) || listening(addr).reuseport);
+    let given = first(config.mail.iter().flat_map(|s| &s.sockets).chain(config.stream.iter().flat_map(|s| &s.sockets)));
+    let listening = |addr: SocketAddr| given.get(&addr).copied().unwrap_or_default();
+    let backlogs = first(config.servers.iter().flat_map(|s| &s.backlogs));
+    let backlog = |addr| backlogs.get(&addr).copied().or(listening(addr).backlog).unwrap_or(crate::conf::LISTEN_BACKLOG);
+    let ipv6only_off: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.ipv6only_off).copied().collect();
+    let ipv6only = |addr| !ipv6only_off.contains(&addr) && !listening(addr).ipv6only_off;
+    let sizes = first(config.servers.iter().flat_map(|s| &s.buffers));
+    let buffers = |addr| sizes.get(&addr).copied().unwrap_or_else(|| listening(addr).buffers.map(|n| n.map(|n| n as usize)));
+    let reused: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.reuseport).filter(|r| !r.1).map(|r| r.0).collect();
+    let reuseport = |addr: SocketAddr| crate::unix::path(&addr).is_none() && (reused.contains(&addr) || listening(addr).reuseport);
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
-    let sockopts = |addr| config.servers.iter().flat_map(|s| &s.sockopts).find(|o| o.0 == addr).map_or_else(|| listening(addr).opts, |o| o.1);
-    let get = |addr: SocketAddr, n: usize| open.iter().filter(|o: &&(TcpListener, SocketAddr)| o.1 == addr).nth(n).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr), &config.alert_logs), |o| -> std::io::Result<TcpListener> {
+    let options = first(config.servers.iter().flat_map(|s| &s.sockopts));
+    let sockopts = |addr| options.get(&addr).copied().unwrap_or_else(|| listening(addr).opts);
+    let places = places(open.iter().map(|o| o.1));
+    let get = |addr: SocketAddr, n: usize| places.get(&addr).and_then(|p| p.get(n)).map(|&i| &open[i]).map_or_else(|| listen(addr, backlog(addr), ipv6only(addr), buffers(addr), reuseport(addr), sockopts(addr), &config.alert_logs), |o| -> std::io::Result<TcpListener> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
         alert(&config.alert_logs, configure(&o.0, addr, backlog(addr), buffers(addr), sockopts(addr)));
         o.0.try_clone()
@@ -92,19 +102,38 @@ pub fn bind(config: &Config, open: &[(TcpListener, SocketAddr)], mut busy: impl 
     Err("still could not bind()".to_string())
 }
 
+pub(crate) fn distinct(addrs: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    addrs.filter(|a| seen.insert(*a)).collect()
+}
+
+fn first<'a, T: Copy + 'a>(given: impl Iterator<Item = &'a (SocketAddr, T)>) -> HashMap<SocketAddr, T> {
+    let mut out = HashMap::new();
+    for (addr, value) in given { out.entry(*addr).or_insert(*value); }
+    out
+}
+
+pub(crate) fn places(addrs: impl Iterator<Item = SocketAddr>) -> HashMap<SocketAddr, Vec<usize>> {
+    let mut out: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
+    for (i, addr) in addrs.enumerate() { out.entry(addr).or_default().push(i) }
+    out
+}
+
 pub(crate) fn fold(addrs: &mut Vec<SocketAddr>, bound: impl Fn(&SocketAddr) -> bool) {
     let wild = |a: &SocketAddr| a.ip().is_unspecified() && !crate::unix::is(a);
-    let folded: Vec<SocketAddr> = addrs.iter().filter(|a| !wild(a) && !crate::unix::is(a) && !bound(a)).filter(|a| addrs.iter().any(|w| wild(w) && w.port() == a.port() && w.is_ipv4() == a.is_ipv4())).copied().collect();
-    addrs.retain(|a| !folded.contains(a));
+    let wilds: HashSet<(u16, bool)> = addrs.iter().filter(|a| wild(a)).map(|w| (w.port(), w.is_ipv4())).collect();
+    addrs.retain(|a| wild(a) || crate::unix::is(a) || bound(a) || !wilds.contains(&(a.port(), a.is_ipv4())));
     let port = |a: &SocketAddr| (a.port(), a.is_ipv4(), crate::unix::is(a));
-    let ports: Vec<_> = addrs.iter().map(port).collect();
-    addrs.sort_by_key(|a| (ports.iter().position(|p| *p == port(a)), wild(a)));
+    let mut ports = HashMap::new();
+    for (i, a) in addrs.iter().enumerate() { ports.entry(port(a)).or_insert(i); }
+    addrs.sort_by_key(|a| (ports[&port(a)], wild(a)));
 }
 
 pub fn own(listeners: &[(TcpListener, SocketAddr)], worker: usize) -> std::io::Result<Vec<(TcpListener, SocketAddr)>> {
     let mut mine = Vec::new();
+    let places = places(listeners.iter().map(|l| l.1));
     for (i, (l, addr)) in listeners.iter().enumerate() {
-        let clones: Vec<usize> = listeners.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
+        let clones = &places[addr];
         if clones.len() == 1 || clones.get(worker % clones.len()) == Some(&i) { mine.push((l.try_clone()?, *addr)) }
     }
     Ok(mine)
@@ -304,7 +333,8 @@ fn number() -> u64 {
 pub fn accept(config: Arc<Config>, listeners: &[(TcpListener, SocketAddr)], worker: usize) -> Result<Vec<JoinHandle<()>>, String> {
     PLACES.with_borrow_mut(|p| (p.total, p.free, p.logs) = (config.connections, config.connections.saturating_sub(listeners.len() + 1), config.warn_logs.clone()));
     let mut listening = Listening::new(listeners).map_err(|e| e.to_string())?;
-    let addrs: Vec<(SocketAddr, bool)> = listeners.iter().map(|(_, a)| (*a, config.servers.iter().any(|s| s.ssl.contains(a)))).collect();
+    let tls: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.ssl).copied().collect();
+    let addrs: Vec<(SocketAddr, bool)> = listeners.iter().map(|(_, a)| (*a, tls.contains(a))).collect();
     crate::h3::serve(&config, worker);
     let mut quic = crate::stream_udp::serve(&config, worker);
     quic.extend(crate::stream_proxy::resolving(&config));
@@ -10014,7 +10044,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn urls_with_variables() {
         let (_, r) = request("GET /a?b HTTP/1.0\n\n");
         let group = Arc::new(Upstream::new(Vec::new()));
-        let p = Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: None, grpc: false, groups: [("u".to_string(), group)].into(), implicit: Default::default() };
+        let p = Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: None, grpc: false, groups: Arc::new([("u".to_string(), group)].into()), implicit: Default::default() };
         assert_eq!(block_on(resolved_url("http://u/y", &p, &Level::default(), &r)).map(|t| (t.0, t.1)), Ok(("u".into(), "/y".into())));
         assert_eq!(block_on(resolved_url("HTTP://u", &p, &Level::default(), &r)).map(|t| (t.0, t.1)), Ok(("u".into(), "/a?b".into())));
         for url in ["ftp://u/", "u/x", "http://", "http:///x", "", "http://a:b/"] {
@@ -10044,7 +10074,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     fn grpc_urls_with_variables() {
         let (_, r) = request("GET /a?b HTTP/1.0\n\n");
         let group = Arc::new(Upstream::new(Vec::new()));
-        let p = |url: &str| Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: Some(Template::new(vec![Part::Text(url.into())])), grpc: true, groups: [("u".to_string(), group.clone())].into(), implicit: Default::default() };
+        let p = |url: &str| Proxy { host: String::new(), ssl: false, upstream: group.clone(), uri: None, url: Some(Template::new(vec![Part::Text(url.into())])), grpc: true, groups: Arc::new([("u".to_string(), group.clone())].into()), implicit: Default::default() };
         let to = |url: &str| upstream_uri(&p(url), &r, "").unwrap();
         assert_eq!(to("grpc://u"), ("u".into(), "/a?b".into(), false));
         assert_eq!(to("GRPCS://127.0.0.1:1"), ("127.0.0.1:1".into(), "/a?b".into(), true));

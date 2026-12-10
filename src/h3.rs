@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -84,9 +84,9 @@ pub fn bind(config: &Config) -> Result<(), String> {
 }
 
 fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)], fresh: &[SocketAddr]) -> Result<Vec<(UdpSocket, SocketAddr)>, String> {
-    let mut addrs = Vec::new();
-    for (addr, _) in config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1) { if !addrs.contains(addr) { addrs.push(*addr) } }
-    let reuseport = |addr: SocketAddr| config.servers.iter().any(|s| s.reuseport.contains(&(addr, true)));
+    let addrs = crate::http::distinct(config.servers.iter().flat_map(|s| &s.sockets).filter(|a| a.1).map(|a| a.0));
+    let reused: HashSet<SocketAddr> = config.servers.iter().flat_map(|s| &s.reuseport).filter(|r| r.1).map(|r| r.0).collect();
+    let reuseport = |addr: SocketAddr| reused.contains(&addr);
     let clones = |addr: SocketAddr| if reuseport(addr) && config.master_process { config.workers.max(1) } else { 1 };
     let get = |addr: SocketAddr, n: usize| kept.iter().filter(|o| o.1 == addr && !fresh.contains(&addr)).nth(n).map_or_else(|| udp(addr, reuseport(addr)), |o| -> std::io::Result<UdpSocket> {
         if reuseport(addr) { socket2::SockRef::from(&o.0).set_reuse_port(true)? }
@@ -96,8 +96,9 @@ fn open(config: &Config, kept: &[(UdpSocket, SocketAddr)], fresh: &[SocketAddr])
 }
 
 fn own(sockets: &[(UdpSocket, SocketAddr)], worker: usize) -> Vec<(UdpSocket, SocketAddr)> {
+    let places = crate::http::places(sockets.iter().map(|s| s.1));
     sockets.iter().enumerate().filter(|(i, (_, addr))| {
-        let clones: Vec<usize> = sockets.iter().enumerate().filter(|o| o.1.1 == *addr).map(|o| o.0).collect();
+        let clones = &places[addr];
         clones.len() == 1 || clones.get(worker % clones.len()) == Some(i)
     }).filter_map(|(_, (s, a))| Some((s.try_clone().ok()?, *a))).collect()
 }

@@ -631,8 +631,8 @@ fn reconfigure(a: &Args, config: &conf::Config, listeners: &[(TcpListener, Socke
         Err(e) => return log(&config.emerg_logs, "emerg", &e),
     };
     http::retire(new.connections);
-    let open = |s: &SocketAddr| listeners.iter().any(|l| l.1 == *s) || kept.iter().any(|k| k.local_addr().ok() == Some(*s));
-    let fresh: Vec<SocketAddr> = new.servers.iter().flat_map(|s| &s.sockets).filter(|s| !s.1 && !crate::unix::is(&s.0)).map(|s| s.0).filter(|s| !open(s)).collect();
+    let open: std::collections::HashSet<SocketAddr> = listeners.iter().map(|l| l.1).chain(kept.iter().filter_map(|k| k.local_addr().ok())).collect();
+    let fresh: Vec<SocketAddr> = new.servers.iter().flat_map(|s| &s.sockets).filter(|s| !s.1 && !crate::unix::is(&s.0)).map(|s| s.0).filter(|s| !open.contains(s)).collect();
     kept.extend(fresh.into_iter().filter_map(|s| TcpListener::bind(s).ok()));
 }
 
