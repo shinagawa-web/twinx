@@ -1,4 +1,4 @@
-use crate::template::Template;
+use crate::vars::Template;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SecureLink {

@@ -1,4 +1,5 @@
-use crate::template::{Escape, Template};
+use crate::template::Escape;
+use crate::vars::Template;
 
 #[derive(Debug)]
 pub struct Format {
