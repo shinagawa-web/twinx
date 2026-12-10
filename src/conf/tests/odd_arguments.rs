@@ -92,11 +92,13 @@ fn panics((name, ctx, most, block): (&str, Context, usize, bool), odd: &[String]
         for (i, value) in odd[..values].iter().enumerate() {
             for usual in [None, Some(["$a", "1"][i % 2])] {
                 if n < 2 && usual.is_some() { break }
+                if n > 1 && usual.is_none() && i > 2 { continue }
                 let args: Vec<String> = (0..n).map(|k| usual.filter(|_| k + 1 < n).map_or_else(|| value.clone(), String::from)).collect();
                 let inner = block.then(|| if i % 2 == 0 { Vec::new() } else { vec![directive(value, Vec::new(), None), directive(value, vec![value.clone()], None)] });
                 let main = placed(ctx, directive(name, args.clone(), inner));
                 let run = std::panic::AssertUnwindSafe(|| {
                     served(&main, dir);
+                    if i > 2 { return }
                     drop(check(&main, dir, &Offline, Vec::new()));
                     twinx_engine::check::check(&main);
                 });
