@@ -134,7 +134,7 @@ fn mail_servers_are_built_from_the_read_plain_servers() {
     let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
     assert!(read.config.mail.is_empty());
     assert_eq!(read.mail.iter().map(|r| (r.server.listen.len(), r.server.ssl.len(), r.server.protocol)).collect::<Vec<_>>(), [(1, 0, Protocol::Smtp), (2, 1, Protocol::Imap)]);
-    assert_eq!(read.mail[0].server.resolver.as_ref().map(|r| r.1.clone()), Some(vec!["127.0.0.1:5353".to_string()]));
+    assert_eq!(read.mail[0].server.resolver.map(|id| read.resolvers[&id].clone()), Some(crate::resolver::Params::parse(&["127.0.0.1:5353".to_string()], "", &mut crate::config::Notes::default()).unwrap()));
     assert_eq!(read.mail.iter().map(|r| r.error_log.clone()).collect::<Vec<_>>(), [vec![(0, 1)], vec![(0, 1)]]);
     let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
     let addr = |p: u16| SocketAddr::from(([127, 0, 0, 1], p));

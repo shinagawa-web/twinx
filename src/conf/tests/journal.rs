@@ -263,7 +263,7 @@ fn http_upstream_loads_name_their_group() {
 #[test]
 fn an_http_upstream_load_fills_only_the_group_it_names() {
     let plain = read_group(None).upstreams.remove("u").unwrap();
-    let groups = super::super::build_upstreams(HashMap::from([("u".to_string(), plain.clone()), ("v".to_string(), plain)]));
+    let groups = super::super::build_upstreams(HashMap::from([("u".to_string(), plain.clone()), ("v".to_string(), plain)]), &Default::default());
     let filled = |name: &str| (format!("{:?}", groups[name]).contains("zone: OnceLock(Zone("), groups[name].memory.get().is_some(), groups[name].sticky_learn.as_ref().unwrap().memory.get().is_some());
     assert_eq!((filled("u"), filled("v")), ((false, false, false), (false, false, false)));
     upstream::Load::Zone { group: "u".into(), at: "t.conf:4".into() }.run(&groups).unwrap();
@@ -449,7 +449,7 @@ fn stream_upstream_loads_name_their_group() {
 
 #[test]
 fn a_stream_upstream_load_fills_only_the_group_it_names() {
-    let groups = stream::build_groups(read_stream_groups(None).stream_groups);
+    let groups = stream::build_groups(read_stream_groups(None).stream_groups, &Default::default());
     let filled = || groups.iter().map(|g| stream_group_filled(g)).collect::<Vec<_>>();
     assert_eq!(filled(), [(false, false), (false, false), (false, false)]);
     stream::GroupLoad::Zone { group: "plain".into(), at: "t.conf:15".into() }.run(&groups).unwrap();

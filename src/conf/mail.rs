@@ -24,7 +24,7 @@ pub(super) struct MailServer {
     pub smtp_auth: bool,
     pub xclient: bool,
     pub auth_http_headers: String,
-    pub resolver: Option<(usize, Vec<String>)>,
+    pub resolver: Option<usize>,
     pub resolver_timeout: Duration,
     pub client_buffer: usize,
     pub imap_client_buffer: usize,
@@ -38,10 +38,9 @@ pub(super) struct MailRead {
     pub error_log: Vec<super::log::ErrorPlain>,
 }
 
-pub(super) fn build_servers(read: Vec<MailRead>, logs: &super::log::BuiltLogs, analyzing: bool) -> Vec<Arc<crate::mail::Server>> {
-    let mut resolvers = HashMap::new();
+pub(super) fn build_servers(read: Vec<MailRead>, logs: &super::log::BuiltLogs, resolvers: &plain::BuiltResolvers) -> Vec<Arc<crate::mail::Server>> {
     read.into_iter().map(|MailRead { server, error_log }| {
-        let resolver = plain::built(&mut resolvers, &server.resolver, plain::resolver_for(analyzing));
+        let resolver = server.resolver.and_then(|id| resolvers.get(&id).cloned());
         Arc::new(server.build(logs.errors(&error_log), resolver))
     }).collect()
 }
@@ -104,7 +103,7 @@ pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &
         timeout: l.timeout, proxy_timeout: l.proxy_timeout, auth_http, pass_error_message: l.pass_error_message,
         proxy_protocol, real_ip_from: l.real_ip_from.clone().unwrap_or_default(),
         send_proxy_protocol: l.proxy_protocol, smtp_auth: l.smtp_auth, xclient: l.xclient,
-        auth_http_headers: l.auth_http_headers.clone().unwrap_or_default(), resolver: l.resolver.clone(), resolver_timeout: l.resolver_timeout,
+        auth_http_headers: l.auth_http_headers.clone().unwrap_or_default(), resolver: l.resolver, resolver_timeout: l.resolver_timeout,
         client_buffer: l.client_buffer, imap_client_buffer: l.imap_client_buffer, proxy_buffer: l.proxy_buffer,
         auth_http_timeout: l.auth_http_timeout, greeting_delay: l.greeting_delay,
     };
@@ -223,10 +222,7 @@ impl Builder<'_> {
                 "proxy_protocol" => l.proxy_protocol = flag(d).map_err(at)?,
                 "proxy_smtp_auth" => l.smtp_auth = flag(d).map_err(at)?,
                 "resolver" if d.args == ["off"] => l.resolver = None,
-                "resolver" => {
-                    self.resolver_noting(&d.args, &d.at).map_err(at)?;
-                    l.resolver = Some((std::ptr::from_ref(d) as usize, d.args.clone()));
-                }
+                "resolver" => l.resolver = Some(self.resolver(d).map_err(at)?),
                 "resolver_timeout" => l.resolver_timeout = millis(&d.args[0]).map_err(at)?,
                 "smtp_client_buffer" => l.client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,
                 "imap_client_buffer" => l.imap_client_buffer = size(&d.args[0]).ok().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| at("invalid value".into()))?,

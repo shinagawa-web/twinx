@@ -75,18 +75,18 @@ pub(super) struct HttpUpstream {
     pub zones: Vec<(String, u64, String)>,
     pub sticky: Vec<(Vec<String>, String)>,
     pub hash: Vec<(Vec<String>, String, bool)>,
-    pub resolver: Option<(Arc<Resolver>, Duration)>,
+    pub resolver: Option<(usize, Duration)>,
     pub sticky_route: Vec<Template>,
     pub sticky_cookie: Option<crate::upstream::StickyCookie>,
     pub sticky_learn: Option<crate::upstream::Learn>,
 }
 
 impl HttpUpstream {
-    pub(super) fn build(self) -> Upstream {
+    pub(super) fn build(self, resolvers: &plain::BuiltResolvers) -> Upstream {
         let mut upstream = Upstream::new(self.peers);
         (upstream.name, upstream.keepalive, upstream.balance) = (self.name, self.keepalive, self.balance);
         upstream.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
-        upstream.resolver = self.resolver;
+        upstream.resolver = self.resolver.and_then(|(id, timeout)| resolvers.get(&id).map(|r| (Arc::clone(r), timeout)));
         (upstream.sticky_route, upstream.sticky_cookie, upstream.sticky_learn) = (self.sticky_route, self.sticky_cookie, self.sticky_learn.map(Arc::new));
         upstream
     }
@@ -94,8 +94,8 @@ impl HttpUpstream {
 
 pub(super) type BuiltUpstreams = HashMap<String, Arc<Upstream>>;
 
-pub(super) fn build_upstreams(upstreams: HashMap<String, HttpUpstream>) -> BuiltUpstreams {
-    upstreams.into_iter().map(|(name, plain)| (name, Arc::new(plain.build()))).collect()
+pub(super) fn build_upstreams(upstreams: HashMap<String, HttpUpstream>, resolvers: &plain::BuiltResolvers) -> BuiltUpstreams {
+    upstreams.into_iter().map(|(name, plain)| (name, Arc::new(plain.build(resolvers)))).collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
