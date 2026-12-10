@@ -258,13 +258,6 @@ jobs:
             exit 1
           fi
 
-      - name: Temporary comparison with PCRE2
-        run: |
-          rustup toolchain install --profile minimal
-          cargo build -p twinx-engine --release --locked --example diff || exit 0
-          target/release/examples/diff time || true
-          for seed in 21 22 23; do python3 -I tmpdiff/gen.py libpcre2-8.so.0 $seed 25000 target/release/examples/diff first || true; done
-
       - name: Build twinx-engine for wasm32-unknown-unknown
         if: steps.changed.outputs.build == 'true'
         run: |
