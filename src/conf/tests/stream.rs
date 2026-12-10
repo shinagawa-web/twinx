@@ -440,7 +440,7 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     assert_eq!(plain.resolver_timeout, Some(Duration::from_secs(2)));
     assert_eq!(zones.get("z"), Some(&(1 << 20)));
     let mut before = crate::stream_proxy::Group::new("u".into(), plain.peers.iter().cloned().map(crate::stream_proxy::built).collect());
-    before.balance = crate::stream_proxy::Balance::Consistent(key.clone(), crate::stream_proxy::points(&plain.peers));
+    before.balance = crate::stream_proxy::Balance::Consistent(key.clone(), crate::stream_proxy::points(&plain.peers).unwrap());
     before.resolving = plain.resolving.iter().map(|(r, _)| crate::stream_proxy::built_resolving(r.clone())).collect();
     assert_eq!(format!("{:?}", plain.build(&Default::default())), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z 1m;\n}", Path::new("t.conf")).unwrap();
@@ -694,4 +694,14 @@ fn a_stream_level_error_comes_before_a_geoip_error_and_keeps_no_maps() {
     };
     assert!(failed(text).ends_with("in t.conf:2"));
     assert_eq!(failed(&text.replace("proxy_timeout x;", "")), "GeoIP_open(\"/nonexistent/GeoIP.dat\") failed in t.conf:1");
+}
+
+#[test]
+fn a_consistent_hash_whose_points_do_not_fit_into_memory_is_refused_without_a_zone() {
+    let conf = |zone: &str| format!("http {{ upstream u {{ {zone} hash $uri consistent; server 127.0.0.1:1 weight=100000000000000; }} server {{ location / {{ proxy_pass http://u; }} }} }}");
+    let stream = |zone: &str| format!("stream {{ upstream u {{ {zone} hash $remote_addr consistent; server 127.0.0.1:1 weight=100000000000000; }} server {{ listen 127.0.0.1:9000; proxy_pass u; }} }}");
+    for (refused, accepted) in [(conf(""), conf("zone huge_http 1m;")), (stream(""), stream("zone huge_stream 1m;"))] {
+        assert_eq!(build_text(&refused).map(drop), Err("malloc(256000000000000008) failed (12: Cannot allocate memory)".into()));
+        assert_eq!(build_text(&accepted).map(drop), Ok(()));
+    }
 }

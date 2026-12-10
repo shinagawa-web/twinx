@@ -12,6 +12,7 @@ pub use twinx_engine::resolver::*;
 
 const RESEND: Duration = Duration::from_secs(5);
 const EMPTY: Duration = Duration::from_secs(10);
+const FOREVER: Duration = Duration::from_secs(u32::MAX as u64);
 
 const PTR: u16 = 12;
 const SRV: u16 = 33;
@@ -76,6 +77,11 @@ async fn shared<T: Clone, F: Future<Output = T>>(asking: &Asking<T>, name: &str,
     }
 }
 
+fn after(valid: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(valid).unwrap_or_else(|| now + FOREVER)
+}
+
 #[derive(Debug, PartialEq)]
 enum Reply {
     Ignore,
@@ -107,12 +113,12 @@ impl Resolver {
         let found = if queried(&name) { self.lookup(&name, Instant::now() + timeout, 0).await } else { None };
         match found {
             Some((addrs, until)) => (Some(addrs), until),
-            None => (None, Instant::now() + self.valid.unwrap_or(EMPTY)),
+            None => (None, after(self.valid.unwrap_or(EMPTY))),
         }
     }
 
     pub async fn service(&self, name: &str, timeout: Duration) -> (Option<Vec<Service>>, Instant) {
-        let failed = (None, Instant::now() + self.valid.unwrap_or(EMPTY));
+        let failed = (None, after(self.valid.unwrap_or(EMPTY)));
         let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
         let cached = self.services.lock().unwrap().get(&name).filter(|(_, until)| *until > Instant::now()).cloned();
         let (mut records, until) = match cached {
@@ -148,8 +154,8 @@ impl Resolver {
             let first = self.next.fetch_add(1, Ordering::Relaxed);
             match self.query(&asked, &[SRV], first, Instant::now() + timeout).await.pop() {
                 Some(Reply::Services(records, Some(alias), _)) if records.is_empty() && depth < 10 => { asked = alias; depth += 1 }
-                Some(Reply::Services(records, _, ttl)) => return Some((records, Instant::now() + self.valid.unwrap_or(if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) }))),
-                Some(Reply::NotFound) => return Some((Vec::new(), Instant::now() + self.valid.unwrap_or(EMPTY))),
+                Some(Reply::Services(records, _, ttl)) => return Some((records, after(self.valid.unwrap_or(if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) })))),
+                Some(Reply::NotFound) => return Some((Vec::new(), after(self.valid.unwrap_or(EMPTY)))),
                 _ => return None,
             }
         }
@@ -160,7 +166,7 @@ impl Resolver {
         let first = self.next.fetch_add(1, Ordering::Relaxed);
         match self.query(&arpa(ip), &[PTR], first, Instant::now() + timeout).await.pop() {
             Some(Reply::Named(name, ttl)) => {
-                let until = Instant::now() + self.valid.unwrap_or(Duration::from_secs(ttl as u64));
+                let until = after(self.valid.unwrap_or(Duration::from_secs(ttl as u64)));
                 self.names.lock().unwrap().insert(ip, (name.clone(), until));
                 Ok(name)
             }
@@ -195,7 +201,7 @@ impl Resolver {
             addrs.extend(found);
         }
         let valid = if ttl == u32::MAX { EMPTY } else { Duration::from_secs(ttl as u64) };
-        Some((addrs, cname, Instant::now() + self.valid.unwrap_or(valid)))
+        Some((addrs, cname, after(self.valid.unwrap_or(valid))))
     }
 
     async fn query(&self, name: &str, types: &[u16], first: usize, deadline: Instant) -> Vec<Reply> {
@@ -448,6 +454,17 @@ mod tests {
         let found = block_on(r.resolve("A.b", Duration::from_secs(5)));
         assert_eq!(found, Some(vec!["127.0.0.9".parse().unwrap()]));
         assert_eq!(block_on(r.resolve("a.b", Duration::from_millis(1))), found);
+    }
+
+    #[test]
+    fn an_answer_is_kept_for_the_longest_time_a_configuration_can_give() {
+        let r = server_with(|t| if t == A { reply(0x8180, &[(1, 60, &[127, 0, 0, 9])]) } else { reply(0x8180, &[]) }, &["valid=9223372036854775807s"]);
+        assert_eq!(r.0.valid, Some(Duration::from_secs(i64::MAX as u64)));
+        let (found, until) = block_on(r.renew("a.b", Duration::from_secs(5)));
+        assert_eq!(found, Some(vec!["127.0.0.9".parse().unwrap()]));
+        assert!(until > Instant::now() + Duration::from_secs(1 << 31));
+        assert_eq!(block_on(r.resolve("a.b", Duration::from_millis(1))), found);
+        assert!(block_on(r.service("a.b", Duration::from_millis(1))).1 > Instant::now() + Duration::from_secs(1 << 31));
     }
 
     #[test]

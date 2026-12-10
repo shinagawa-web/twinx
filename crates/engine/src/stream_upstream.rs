@@ -47,12 +47,32 @@ pub enum Balance {
     Random(bool),
 }
 
-pub fn points<A>(peers: &[Peer<A>]) -> Vec<(u32, usize)> {
+const POINTS: u64 = 160;
+
+pub fn points<A>(peers: &[Peer<A>]) -> Result<Vec<(u32, usize)>, String> {
     chash_points(peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, p.name.as_str(), p.weight)))
 }
 
-pub fn chash_points<'a>(peers: impl Iterator<Item = (usize, &'a str, u64)>) -> Vec<(u32, usize)> {
+fn total(weights: impl Iterator<Item = u64>) -> u64 {
+    weights.fold(0, u64::wrapping_add)
+}
+
+fn unallocated(weight: u64) -> String {
+    format!("malloc({}) failed (12: Cannot allocate memory)", weight.wrapping_mul(POINTS).wrapping_mul(16).wrapping_add(8))
+}
+
+pub fn missing_points(points: &[(u32, usize)], weights: impl Iterator<Item = u64>) -> Option<String> {
+    if !points.is_empty() { return None }
+    Some(total(weights)).filter(|w| w.wrapping_mul(POINTS) != 0).map(unallocated)
+}
+
+pub fn chash_points<'a>(peers: impl Iterator<Item = (usize, &'a str, u64)>) -> Result<Vec<(u32, usize)>, String> {
+    let peers: Vec<_> = peers.collect();
+    let weight = total(peers.iter().map(|p| p.2));
     let mut points = Vec::new();
+    if weight.wrapping_mul(POINTS) == 0 { return Ok(points) }
+    let count = peers.iter().try_fold(0u64, |sum, p| sum.checked_add(p.2)).and_then(|w| w.checked_mul(POINTS)).and_then(|n| usize::try_from(n).ok());
+    count.and_then(|n| points.try_reserve_exact(n).ok()).ok_or_else(|| unallocated(weight))?;
     for (i, name, weight) in peers {
         let name = name.as_bytes();
         let (host, port) = match name.get(..5).filter(|s| s.eq_ignore_ascii_case(b"unix:")) {
@@ -67,14 +87,14 @@ pub fn chash_points<'a>(peers: impl Iterator<Item = (usize, &'a str, u64)>) -> V
         };
         let base = crc32(crc32(crc32(0, host), &[0]), port);
         let mut prev = 0u32;
-        for _ in 0..weight.saturating_mul(160) {
+        for _ in 0..weight * POINTS {
             prev = crc32(base, &prev.to_ne_bytes());
             points.push((prev, i));
         }
     }
-    points.sort_by_key(|p| p.0);
+    points.sort_unstable();
     points.dedup_by_key(|p| p.0);
-    points
+    Ok(points)
 }
 
 static CRC32: [u32; 256] = {
@@ -108,7 +128,7 @@ mod tests {
     #[test]
     fn the_points_of_a_consistent_hash_are_the_ones_of_nginx() {
         let names = [("127.0.0.1:8081", 1), ("unix:/tmp/a.sock", 2), ("example.com", 1), ("[::1]:80", 1)];
-        let points = chash_points(names.iter().enumerate().map(|(i, &(name, weight))| (i, name, weight)));
+        let points = chash_points(names.iter().enumerate().map(|(i, &(name, weight))| (i, name, weight))).unwrap();
         assert_eq!((points.len(), &points[..4]), (800, &[(0xd1815, 0), (0x3ffe29, 0), (0x85cec4, 0), (0x930c38, 1)][..]));
         assert!(points.windows(2).all(|w| w[0].0 < w[1].0));
         let all = points.iter().fold(0, |c, p| crc32(crc32(c, &p.0.to_le_bytes()), &(p.1 as u64).to_le_bytes()));
@@ -116,9 +136,21 @@ mod tests {
     }
 
     #[test]
+    fn points_that_do_not_fit_into_memory_are_an_error() {
+        let of = |weights: &[u64]| chash_points(weights.iter().map(|&w| (0, "a:1", w)));
+        let failed = |size: u64| Err(format!("malloc({size}) failed (12: Cannot allocate memory)"));
+        assert_eq!(of(&[100_000_000_000_000]), failed(256_000_000_000_000_008));
+        assert_eq!(of(&[i64::MAX as u64]), failed(18_446_744_073_709_549_064));
+        assert_eq!(of(&[1 << 59]), Ok(Vec::new()));
+        assert_eq!(of(&[i64::MAX as u64, i64::MAX as u64, 3]), failed(2568));
+        assert_eq!(missing_points(&[], [100_000_000_000_000].into_iter()).map(Err), Some(failed(256_000_000_000_000_008)));
+        assert_eq!((missing_points(&[], std::iter::empty()), missing_points(&[(1, 0)], [1].into_iter())), (None, None));
+    }
+
+    #[test]
     fn a_backup_has_no_points() {
         let peer = |name: &str, backup| Peer { name: name.into(), addr: (), weight: 1, down: false, backup, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
-        let points = points(&[peer("a:1", true), peer("a:2", false)]);
+        let points = points(&[peer("a:1", true), peer("a:2", false)]).unwrap();
         assert!(points.len() == 160 && points.iter().all(|p| p.1 == 1));
     }
 }

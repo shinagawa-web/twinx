@@ -184,7 +184,7 @@ fn sticky_and_hash_are_read_into_plain_data() {
     let mut before = Upstream::new(plain.peers.clone());
     (before.name, before.keepalive) = ("u".into(), plain.keepalive.clone());
     before.sticky_cookie = Some(crate::upstream::StickyCookie::parse(&names, &args(&["srv", "expires=max"])).unwrap());
-    let points = crate::stream_proxy::chash_points(before.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, p.weight as u64)));
+    let points = crate::stream_proxy::chash_points(before.peers.iter().enumerate().map(|(i, p)| (i, &*p.name, p.weight as u64))).unwrap();
     before.balance = Balance::Consistent(Template::parse_in(&names, "$request_uri").unwrap(), points);
     assert_eq!(format!("{built:?}"), format!("{before:?}"));
 }
