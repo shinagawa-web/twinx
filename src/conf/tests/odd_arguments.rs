@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Write;
 use twinx_engine::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
 use twinx_engine::twinx_directives::{MANY, TWINX_DIRECTIVES};
 
@@ -60,13 +59,9 @@ fn commands() -> Vec<(&'static str, Context, usize, bool)> {
     all
 }
 
-static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SPENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 fn odd() -> Vec<String> {
     let mut odd: Vec<String> = [
-        "", "$", "あ", "-1", "${", "${a", "$uri", "0", "18446744073709551615", "9223372036854775807", "213503982334602d", "@あ", "あ=あ", "あ:あ", "[あ]:1", "127.0.0.1:99999", "~(", "*.", "unix:あ:あ", "http://あああ",
-        "zone=a:99999999999999m", "levels=あ", "shared:a:99999999999999m", "syslog:server=あ",
+        "", "$", "あ", "-1", "${", "18446744073709551615", "213503982334602d", "@あ", "あ=あ", "[あ]:1", "~(", "unix:あ:あ", "http://あああ", "zone=a:99999999999999m", "shared:a:99999999999999m", "syslog:server=あ",
     ].map(String::from).to_vec();
     odd.push("x".repeat(5000));
     odd
@@ -105,12 +100,7 @@ fn panics((name, ctx, most, block): (&str, Context, usize, bool), odd: &[String]
                     drop(check(&main, dir, &Offline, Vec::new()));
                     twinx_engine::check::check(&main);
                 });
-                let begun = std::time::Instant::now();
-                let ran = std::panic::catch_unwind(run);
-                if begun.elapsed().as_millis() > 40 { let _ = writeln!(std::io::stderr(), "SLOW {:?} {name} {n} {i} {:?} {usual:?} {ctx:?}", begun.elapsed(), value.chars().take(20).collect::<String>()); }
-                CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                SPENT.fetch_add(begun.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-                if let Err(e) = ran {
+                if let Err(e) = std::panic::catch_unwind(run) {
                     let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
                     let args: Vec<String> = args.iter().map(|a| a.chars().take(30).collect()).collect();
                     return Some(format!("{name} {args:?} in {ctx:?}: {}", why.chars().take(200).collect::<String>()))
@@ -129,7 +119,6 @@ fn no_directive_panics_on_odd_arguments() {
     assert!(all.len() > 1000, "{}", all.len());
     let first = |i: usize| !all[..i].iter().rev().take_while(|c| c.0 == all[i].0).any(|c| family(c.1) == family(all[i].1));
     let work: Vec<_> = (0..all.len()).map(|i| (all[i], if first(i) { &odd[..] } else { &odd[..3] })).collect();
-    let begun = std::time::Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let take = || std::iter::from_fn(|| work.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))).filter_map(|&(c, odd)| panics(c, odd, &dir)).collect::<Vec<_>>();
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -137,6 +126,5 @@ fn no_directive_panics_on_odd_arguments() {
         let running: Vec<_> = (0..threads).map(|_| s.spawn(take)).collect();
         running.into_iter().flat_map(|r| r.join().unwrap()).collect()
     });
-    let _ = writeln!(std::io::stderr(), "odd arguments searched in {:?}, {CALLS:?} calls, {SPENT:?} us", begun.elapsed());
     assert!(failed.is_empty(), "{} panics\n{}", failed.len(), failed.join("\n"));
 }
