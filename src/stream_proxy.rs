@@ -45,9 +45,9 @@ pub struct AccessLog {
 }
 
 #[derive(Debug, Clone)]
-pub struct Peer {
+pub struct Peer<A = SocketAddr> {
     pub name: String,
-    pub addr: SocketAddr,
+    pub addr: A,
     pub weight: u64,
     pub down: bool,
     pub backup: bool,
@@ -57,11 +57,24 @@ pub struct Peer {
 }
 
 #[derive(Debug, Clone)]
-pub struct Resolving {
-    pub peer: Peer,
+pub struct Resolving<A = SocketAddr> {
+    pub peer: Peer<A>,
     pub host: String,
     pub port: u16,
     pub service: Option<String>,
+}
+
+impl Peer<twinx_engine::addr::Socket> {
+    pub fn built(self) -> Peer {
+        let Peer { name, addr, weight, down, backup, max_fails, fail_timeout, max_conns } = self;
+        Peer { name, addr: crate::unix::of(&addr), weight, down, backup, max_fails, fail_timeout, max_conns }
+    }
+}
+
+impl Resolving<twinx_engine::addr::Socket> {
+    pub fn built(self) -> Resolving {
+        Resolving { peer: self.peer.built(), host: self.host, port: self.port, service: self.service }
+    }
 }
 
 type Found = (SocketAddr, u64, bool);
@@ -124,7 +137,7 @@ pub struct Hashing {
     tries: u32,
 }
 
-pub fn points(peers: &[Peer]) -> Vec<(u32, usize)> {
+pub fn points<A>(peers: &[Peer<A>]) -> Vec<(u32, usize)> {
     chash_points(peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, p.name.as_str(), p.weight)))
 }
 

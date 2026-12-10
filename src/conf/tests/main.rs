@@ -135,9 +135,9 @@ fn reading_http_stream_and_mail_takes_machine_facts_from_the_host_only() {
     assert_eq!((read.config.workers, read.config.user.as_ref().map(|u| (u.uid, u.gid))), (6, Some((33, 34))));
     assert_eq!(read.quic_keys.values().map(|(path, key)| (path.as_path(), key.as_deref())).collect::<Vec<_>>(), [(Path::new("/fake/host.key"), Some(&b"key"[..]))]);
     assert_eq!(read.logs.list.iter().filter_map(|l| l.syslog.as_ref()?.hostname.as_deref()).collect::<Vec<_>>(), ["fake"]);
-    assert_eq!((&read.config.servers[0].listen, &read.upstreams["u"].peers[0].addr), (&vec![addr(8080)], &Addr::Inet(addr(8081))));
+    assert_eq!((&read.config.servers[0].listen, &read.upstreams["u"].peers[0].addr), (&vec![addr(8080).into()], &Addr::Inet(addr(8081))));
     assert_eq!(read.implicit.values().map(|(_, a)| a.clone()).collect::<Vec<_>>(), [[Addr::Inet(addr(8082)), Addr::Inet("[::2]:8082".parse().unwrap())]]);
-    assert_eq!((&read.stream[0].server.listen, &read.stream[0].level.pass_to, read.stream_groups[0].peers[0].addr), (&vec![addr(9000)], &pass(), addr(9001)));
+    assert_eq!((&read.stream[0].server.listen, &read.stream[0].level.pass_to, &read.stream_groups[0].peers[0].addr), (&vec![addr(9000).into()], &pass(), &addr(9001).into()));
     assert_eq!(read.mail.iter().map(|m| (m.server.name.as_str(), m.server.listen.clone(), m.server.auth_http.as_ref().map(|a| a.addr))).collect::<Vec<_>>(), [("fake", vec![addr(25)], Some(addr(81))), ("mx", vec![addr(26)], Some(addr(81)))]);
     let analyzed = super::super::read(&main, Path::new("/p"), &Fake, Some(&mut Vec::new())).unwrap_or_else(|r| panic!("{}", r.error));
     assert_eq!(analyzed.error, Ok(()));
@@ -157,7 +157,7 @@ fn name_lookups_go_through_host() {
     assert_eq!(listen(&Fake, "backend:82"), Ok("10.0.0.1:82".parse().unwrap()));
     assert_eq!(listen(&Fake, "backend"), Ok("10.0.0.1:80".parse().unwrap()));
     assert_eq!(listen(&Fake, "missing:82").unwrap_err(), "host not found in \"missing:82\" of the \"listen\" directive");
-    assert_eq!(stream_upstream(&Fake, "backend:83"), Ok("10.0.0.1:83".parse().unwrap()));
+    assert_eq!(stream_upstream(&Fake, "backend:83"), Ok(Socket::Inet("10.0.0.1:83".parse().unwrap())));
     assert_eq!(stream_upstream(&Fake, "missing:83").unwrap_err(), "host not found in upstream \"missing:83\"");
     assert_eq!(real_ip_from(&Fake, "backend"), Ok(vec![crate::geo::net("10.0.0.1").unwrap(), crate::geo::net("10.0.0.2").unwrap()]));
     assert_eq!(real_ip_from(&Fake, "missing").unwrap_err(), "host not found in set_real_ip_from \"missing\"");

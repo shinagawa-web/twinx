@@ -1,3 +1,4 @@
+pub mod addr;
 pub mod check;
 pub mod config;
 pub mod directive_checks;

@@ -13,12 +13,12 @@ pub(super) fn conflicting_names(block: &[Directive], servers: &[ReadServer]) -> 
         else if n.ends_with(".*") { vec![(2, n.to_string())] }
         else { vec![(0, n.to_string())] }
     };
-    let mut sockets: Vec<(SocketAddr, bool)> = Vec::new();
-    for a in servers.iter().flat_map(|s| &s.sockets) { if !sockets.contains(a) { sockets.push(*a) } }
+    let mut sockets: Vec<&(Socket, bool)> = Vec::new();
+    for a in servers.iter().flat_map(|s| &s.sockets) { if !sockets.contains(&a) { sockets.push(a) } }
     let mut conflicts = Vec::new();
     for socket in sockets {
-        let (addr, mut taken) = (socket.0, HashMap::<(u8, String), usize>::new());
-        for (i, _) in servers.iter().enumerate().filter(|(_, s)| s.sockets.contains(&socket)) {
+        let (addr, mut taken) = (&socket.0, HashMap::<(u8, String), usize>::new());
+        for (i, _) in servers.iter().enumerate().filter(|(_, s)| s.sockets.contains(socket)) {
             for n in &names[i] {
                 let keys = keys(n);
                 if keys.iter().any(|k| taken.get(k).is_some_and(|&j| j != i)) {

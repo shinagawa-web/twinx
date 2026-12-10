@@ -81,10 +81,18 @@ impl Build<Location> for LocationOf<kind::Plain> {
     }
 }
 
+pub(super) fn addrs(plain: Vec<Socket>) -> Vec<SocketAddr> {
+    plain.iter().map(crate::unix::of).collect()
+}
+
+pub(super) fn keyed<T>(plain: Vec<(Socket, T)>) -> Vec<(SocketAddr, T)> {
+    plain.into_iter().map(|(socket, value)| (crate::unix::of(&socket), value)).collect()
+}
+
 impl Build<Server> for ServerOf<kind::Plain> {
     fn build(self, levels: &mut Levels) -> Server {
         let ServerOf { listen, names, name, level, locations, children, ssl, tls: (), defaults, defaults_at, backlogs, buffers, ipv6only_off, reuseport, sockopts, http2, proxy_protocol, sockets, binds, named, at, tables: () } = self;
-        Server { listen, names, name, level: level.build(levels), locations: each(locations, levels), children, ssl, tls: Default::default(), defaults, defaults_at, backlogs, buffers, ipv6only_off, reuseport, sockopts, http2, proxy_protocol, sockets, binds, named, at, tables: Default::default() }
+        Server { listen: addrs(listen), names, name, level: level.build(levels), locations: each(locations, levels), children, ssl: addrs(ssl), tls: Default::default(), defaults: addrs(defaults), defaults_at: keyed(defaults_at), backlogs: keyed(backlogs), buffers: keyed(buffers), ipv6only_off: addrs(ipv6only_off), reuseport: keyed(reuseport), sockopts: keyed(sockopts), http2: addrs(http2), proxy_protocol: addrs(proxy_protocol), sockets: keyed(sockets), binds: addrs(binds), named, at, tables: Default::default() }
     }
 }
 
