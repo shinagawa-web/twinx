@@ -1,8 +1,7 @@
 pub const ENTRY: usize = 160;
 
-pub fn memory(size: u64) -> usize {
-    let size = usize::try_from(size).unwrap_or(usize::MAX);
-    size - size % ENTRY
+pub fn memory(size: u64) -> u64 {
+    size - size % ENTRY as u64
 }
 
 #[cfg(test)]

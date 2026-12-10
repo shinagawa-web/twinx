@@ -30,8 +30,8 @@ pub fn slots(size: u64, page: u64) -> usize {
     capacity(size, page).saturating_mul(2)
 }
 
-pub fn memory(size: u64, page: u64) -> usize {
-    HEAD.saturating_add(slots(size, page).saturating_mul(SLOT))
+pub fn memory(size: u64, page: u64) -> u64 {
+    (HEAD as u64).saturating_add((slots(size, page) as u64).saturating_mul(SLOT as u64))
 }
 
 pub fn valid(args: &[String], time: Duration) -> Result<Vec<(Option<u16>, Duration)>, String> {

@@ -533,7 +533,9 @@ pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], z
         }
     }
     if upstream.peers.is_empty() && upstream.resolving.is_empty() && !notes.analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.end)) }
-    if let (None, crate::stream_upstream::Balance::Consistent(_, points)) = (&upstream.zone, &mut upstream.balance) { *points = crate::stream_upstream::points(&upstream.peers)? }
+    if let (None, crate::stream_upstream::Balance::Consistent(_, points)) = (&upstream.zone, &mut upstream.balance) {
+        if host.only_checks() { crate::stream_upstream::points_fit(upstream.peers.iter().filter(|p| !p.backup).map(|p| p.weight))? } else { *points = crate::stream_upstream::points(&upstream.peers)? }
+    }
     Ok(upstream)
 }
 

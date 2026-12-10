@@ -208,7 +208,7 @@ impl Host for Unasked {
     fn group(&self, _: &str) -> std::io::Result<u32> { panic!("group") }
     fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { panic!("resolve") }
     fn addrinfo(&self, _: &str) -> Vec<std::net::IpAddr> { panic!("addrinfo") }
-    fn trial_map(&self, _: usize) -> Result<Box<dyn std::any::Any>, String> { panic!("trial_map") }
+    fn trial_map(&self, _: u64) -> Result<Box<dyn std::any::Any>, String> { panic!("trial_map") }
     fn files(&self) -> &dyn crate::config::Files { panic!("files") }
 }
 
@@ -838,7 +838,7 @@ fn proxy_settings_are_checked_before_those_of_uwsgi_and_grpc() {
 }
 
 struct Mapping {
-    sizes: std::cell::RefCell<Vec<usize>>,
+    sizes: std::cell::RefCell<Vec<u64>>,
     held: std::rc::Rc<std::cell::Cell<usize>>,
     most: usize,
 }
@@ -859,7 +859,7 @@ impl Host for Mapping {
     fn group(&self, name: &str) -> std::io::Result<u32> { crate::host::Os.group(name) }
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { crate::host::Os.resolve(host, port) }
     fn addrinfo(&self, name: &str) -> Vec<std::net::IpAddr> { crate::host::Os.addrinfo(name) }
-    fn trial_map(&self, size: usize) -> Result<Box<dyn std::any::Any>, String> {
+    fn trial_map(&self, size: u64) -> Result<Box<dyn std::any::Any>, String> {
         if self.held.get() == self.most { return Err("full".into()) }
         self.sizes.borrow_mut().push(size);
         self.held.set(self.held.get() + 1);
@@ -896,10 +896,10 @@ fn a_trial_map_fails_as_a_zone_does_and_leaves_no_memory() {
         let (from, to) = l.split(' ').next().unwrap().split_once('-').unwrap();
         usize::from_str_radix(to, 16).unwrap() - usize::from_str_radix(from, 16).unwrap() == size
     }).count();
-    let trial = crate::host::Os.trial_map(size).unwrap();
+    let trial = crate::host::Os.trial_map(size as u64).unwrap();
     assert_eq!(mapped(), 1);
     drop(trial);
     assert_eq!(mapped(), 0);
     let huge = 1_000_000_000u64 << 20;
-    assert_eq!(crate::host::Os.trial_map(huge as usize).err(), crate::shm::zone("c_huge", huge).err());
+    assert_eq!(crate::host::Os.trial_map(huge).err(), crate::shm::zone("c_huge", huge).err());
 }

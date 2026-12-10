@@ -191,7 +191,7 @@ impl Keys {
     fn new(size: u64) -> Result<Keys, String> {
         let page = crate::conf::page_size();
         let (capacity, n) = (capacity(size, page), slots(size, page));
-        let memory = crate::shm::zeroed(memory(size, page))?;
+        let memory = crate::shm::zeroed(memory(size, page) as usize)?;
         let slots = unsafe { memory.cast::<u8>().add(size_of::<Head>()) }.cast();
         Ok(Keys { lock: crate::shm::shared(AtomicBool::new(false))?, head: memory.cast(), slots, n, capacity })
     }

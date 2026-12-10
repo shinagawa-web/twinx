@@ -64,8 +64,8 @@ impl Host for Os {
         ips
     }
 
-    fn trial_map(&self, size: usize) -> Result<Box<dyn std::any::Any>, String> {
-        Ok(Box::new(crate::shm::Trial::new(size)?))
+    fn trial_map(&self, size: u64) -> Result<Box<dyn std::any::Any>, String> {
+        Ok(Box::new(crate::shm::Trial::new(usize::try_from(size).unwrap_or(usize::MAX))?))
     }
 
     fn files(&self) -> &dyn crate::config::Files {

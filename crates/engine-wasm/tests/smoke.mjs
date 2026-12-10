@@ -84,6 +84,10 @@ assert.deepEqual(
   },
 );
 
+const numbers = readFileSync("numbers.tsv", "utf8").trimEnd().split("\n").map((row) => row.split("\t"));
+assert.ok(numbers.length > 400, `${numbers.length} rows of numbers.tsv`);
+for (const [text, error] of numbers) assert.equal(engine.check({ "t.conf": text }, "t.conf").error?.message ?? "", error, text);
+
 const looping = { "nginx.conf": "\ninclude nginx.conf;\ninclude nginx.conf;\n" };
 const tooMany = { message: "open() \"nginx.conf\" failed (24: Too many open files)", file: "nginx.conf", line: 2 };
 assert.deepEqual(engine.parse(looping, "nginx.conf"), { error: tooMany });
@@ -98,4 +102,4 @@ assert.deepEqual(contexts("worker_connections", "ngx_event_core_module"), ["even
 assert.deepEqual(contexts("worker_processes", "ngx_core_module"), ["main"]);
 assert.deepEqual(contexts("keepalive", "ngx_http_upstream_keepalive_module"), ["upstream"]);
 assert.ok(engine.variables().some((v) => v.name === "remote_addr" && v.protocol === "http"));
-console.log(`smoke: ${directives.length} directives, ${engine.variables().length} variables, engine ${meta.version}`);
+console.log(`smoke: ${directives.length} directives, ${engine.variables().length} variables, ${numbers.length} numbers, engine ${meta.version}`);

@@ -14,7 +14,7 @@ impl Host for Offline {
     fn group(&self, _: &str) -> std::io::Result<u32> { Ok(1) }
     fn resolve(&self, _: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Ok(vec![([127, 0, 0, 1], port).into()]) }
     fn addrinfo(&self, _: &str) -> Vec<std::net::IpAddr> { vec![[127, 0, 0, 1].into()] }
-    fn trial_map(&self, _: usize) -> Result<Box<dyn std::any::Any>, String> { Ok(Box::new(())) }
+    fn trial_map(&self, _: u64) -> Result<Box<dyn std::any::Any>, String> { Ok(Box::new(())) }
     fn files(&self) -> &dyn crate::config::Files { &crate::disk::Disk }
 }
 

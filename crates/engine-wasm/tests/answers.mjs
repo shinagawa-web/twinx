@@ -86,7 +86,8 @@ const deep = {
   "groups up to the limit of regex": placed("HttpServer", `location ~ ${"(".repeat(240)}a${")".repeat(240)} { }`),
   "a large repetition": placed("HttpServer", "location ~ \"(\\\\w{1000}){1000}\" { }"),
   "a large hash": placed("Http", "server_names_hash_max_size 9223372036854775807;\nserver { server_name a b; }\nserver { server_name c; }"),
-  "a large weight": placed("StreamUpstream", "hash $remote_addr consistent;\nserver 127.0.0.1:1 weight=100000000;"),
+  "a large weight in stream": placed("StreamUpstream", "hash $remote_addr consistent;\nserver 127.0.0.1:1 weight=100000000;"),
+  "a large weight in http": placed("HttpUpstream", "hash $remote_addr consistent;\nserver 127.0.0.1:1 weight=100000000;"),
 };
 for (const [what, text] of Object.entries(deep)) check(text, what);
 let files = { [main]: "events { }\ninclude nginx.conf;\n" };

@@ -16,7 +16,7 @@ impl Host for Literals {
         Ok(vec![SocketAddr::new(host.parse().map_err(std::io::Error::other)?, port)])
     }
     fn addrinfo(&self, name: &str) -> Vec<IpAddr> { name.parse().into_iter().collect() }
-    fn trial_map(&self, _: usize) -> Result<Box<dyn core::any::Any>, String> { panic!("trial_map") }
+    fn trial_map(&self, _: u64) -> Result<Box<dyn core::any::Any>, String> { panic!("trial_map") }
     fn files(&self) -> &dyn crate::config::Files { &NO_FILES }
 }
 
@@ -58,6 +58,7 @@ struct Alone;
 
 impl Host for Alone {
     fn asks_system(&self) -> bool { false }
+    fn only_checks(&self) -> bool { true }
     fn root(&self) -> bool { true }
     fn cpus(&self) -> usize { 1 }
     fn page_size(&self) -> u64 { 4096 }
@@ -67,7 +68,7 @@ impl Host for Alone {
     fn group(&self, _: &str) -> std::io::Result<u32> { panic!("group") }
     fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> { Err(std::io::ErrorKind::Unsupported.into()) }
     fn addrinfo(&self, _: &str) -> Vec<IpAddr> { Vec::new() }
-    fn trial_map(&self, _: usize) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
+    fn trial_map(&self, _: u64) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
     fn files(&self) -> &dyn crate::config::Files { &Nothing }
 }
 

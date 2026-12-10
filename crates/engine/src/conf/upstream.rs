@@ -104,12 +104,17 @@ pub fn apply_sticky(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars:
     Ok(())
 }
 
-pub fn apply_hash(up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str, used: bool) -> Result<(), String> {
+pub fn apply_hash(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str, used: bool) -> Result<(), String> {
     let key = Template::parse_in(names, &args[0]).map_err(|e| format!("{e} in {at}"))?;
     if !used { return Ok(()) }
     up.balance = match args.get(1) {
         Some(_) => {
-            let points = crate::stream_upstream::chash_points(up.peers.iter().enumerate().filter(|(_, p)| !p.backup).map(|(i, p)| (i, &*p.name, p.weight as u64)));
+            let peers = || up.peers.iter().enumerate().filter(|(_, p)| !p.backup);
+            let points = if host.only_checks() {
+                crate::stream_upstream::points_fit(peers().map(|(_, p)| p.weight as u64)).map(|()| Vec::new())
+            } else {
+                crate::stream_upstream::chash_points(peers().map(|(i, p)| (i, &*p.name, p.weight as u64)))
+            };
             Balance::Consistent(key, if up.zones.is_empty() { points? } else { points.unwrap_or_default() })
         }
         None => Balance::Hash(key),

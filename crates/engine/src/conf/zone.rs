@@ -14,7 +14,7 @@ impl Trials<'_> {
         self.host.files()
     }
 
-    fn hold(&mut self, kind: &'static str, name: String, size: u64, memory: usize) -> Result<(), String> {
+    fn hold(&mut self, kind: &'static str, name: String, size: u64, memory: u64) -> Result<(), String> {
         if self.held.iter().any(|h| h.0 == kind && h.1 == name && h.2 == size) { return Ok(()) }
         self.held.push((kind, name, size, self.host.trial_map(memory)?));
         Ok(())
@@ -26,11 +26,11 @@ impl Trials<'_> {
     }
 
     pub fn session(&mut self, load: SessionLoad) -> Result<(), String> {
-        self.hold("shm", load.name, load.size, load.size as usize).map_err(|e| format!("{e} in {}", load.at))
+        self.hold("shm", load.name, load.size, load.size).map_err(|e| format!("{e} in {}", load.at))
     }
 
     pub fn limit(&mut self, load: crate::limit::ZoneLoad) -> Result<(), String> {
-        self.hold("shm", load.name(), load.size, load.size as usize).map_err(|e| format!("{e} in {}", load.at))
+        self.hold("shm", load.name(), load.size, load.size).map_err(|e| format!("{e} in {}", load.at))
     }
 
     pub fn ocsp(&mut self, name: String, size: u64, at: &str) -> Result<(), String> {
