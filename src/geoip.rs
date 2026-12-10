@@ -1,14 +1,11 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::OnceLock;
 
-use crate::config::Directive;
-use crate::geo::Net;
+pub use twinx_engine::geoip::*;
 pub use twinx_engine::vars::GEOIP as VARIABLES;
+
 use crate::vars::Request;
 
-const COUNTRY_BEGIN: u32 = 16_776_960;
-const LARGE_COUNTRY_BEGIN: u32 = 16_515_072;
 const RECORD: usize = 50;
 
 struct Country { code: Vec<u8>, code3: Vec<u8>, continent: Vec<u8>, name: Vec<u8>, utf8: Vec<u8> }
@@ -45,38 +42,20 @@ fn cstr(s: &[u8]) -> &[u8] {
     &s[..s.iter().position(|b| *b == 0).unwrap_or(s.len())]
 }
 
-pub struct Db { data: Vec<u8>, kind: u8, segments: u32, length: usize, utf8: bool }
-
 #[derive(Debug, Default, PartialEq)]
 pub struct Record { id: u8, region: Option<Vec<u8>>, city: Option<Vec<u8>>, postal: Option<Vec<u8>>, latitude: f32, longitude: f32, metro: i32, area: i32 }
 
-impl Db {
-    pub fn new(data: Vec<u8>, utf8: bool) -> Db {
-        const TWO_SEGMENTS: &[u8] = &[6, 2, 5, 23, 11, 24, 4, 22, 26, 27, 28, 29, 9, 21, 32, 33, 13, 14, 38, 31, 30, 35, 34, 36, 37];
-        let (mut kind, mut segments, mut length) = (1, None, 3);
-        let mut offset = data.len().checked_sub(3);
-        for _ in 0..20 {
-            let Some(at) = offset else { break };
-            if data[at..at + 3] == [255; 3] {
-                let Some(&t) = data.get(at + 3) else { break };
-                kind = if t >= 106 { t - 105 } else { t };
-                match kind {
-                    7 => segments = Some(16_700_000),
-                    3 => segments = Some(16_000_000),
-                    k if TWO_SEGMENTS.contains(&k) => {
-                        segments = data.get(at + 4..at + 7).map(|s| s.iter().rev().fold(0, |x, b| x << 8 | u32::from(*b)));
-                        if [5, 23, 11, 24, 4, 22].contains(&k) { length = 4 }
-                    }
-                    _ => {}
-                }
-                break;
-            }
-            offset = at.checked_sub(1);
-        }
-        let segments = match kind { 1 | 8 | 10 | 12 => COUNTRY_BEGIN, 17 | 18 => LARGE_COUNTRY_BEGIN, _ => segments.unwrap_or(0) };
-        Db { data, kind, segments, length, utf8 }
-    }
+trait Lookup {
+    fn v6(&self) -> bool;
+    fn seek(&self, addr: u128, bits: u32) -> u32;
+    fn find(&self, addr: u128) -> u32;
+    fn country(&self, addr: u128) -> Option<&'static Country>;
+    fn pointer(&self, addr: u128) -> Option<usize>;
+    fn record(&self, addr: u128) -> Option<Record>;
+    fn name(&self, addr: u128) -> Option<Vec<u8>>;
+}
 
+impl Lookup for Db {
     fn v6(&self) -> bool {
         matches!(self.kind, 12 | 18 | 21..=25 | 27 | 29..=31 | 33 | 38)
     }
@@ -110,7 +89,7 @@ impl Db {
         (seek != self.segments).then(|| seek as usize + (2 * self.length - 1) * self.segments as usize)
     }
 
-    pub fn record(&self, addr: u128) -> Option<Record> {
+    fn record(&self, addr: u128) -> Option<Record> {
         let at = self.pointer(addr).filter(|p| *p < self.data.len())?;
         let mut buf = self.data[at..self.data.len().min(at + RECORD)].to_vec();
         buf.resize(2 * RECORD, 0);
@@ -127,7 +106,7 @@ impl Db {
         Some(record)
     }
 
-    pub fn name(&self, addr: u128) -> Option<Vec<u8>> {
+    fn name(&self, addr: u128) -> Option<Vec<u8>> {
         let at = self.pointer(addr)?;
         let s = cstr(self.data.get(at..)?);
         Some(if self.utf8 { latin1_to_utf8(s) } else { s.to_vec() })
@@ -136,36 +115,6 @@ impl Db {
 
 fn v4(addr: u128) -> u32 {
     if addr >> 32 == 0xffff { addr as u32 } else { u32::MAX }
-}
-
-#[derive(Default)]
-pub struct Conf { country: Option<Db>, city: Option<Db>, org: Option<Db>, proxies: Vec<Net>, recursive: bool }
-
-fn open(files: &dyn crate::config::Files, d: &Directive, kinds: &[u8], what: &str) -> Result<Db, String> {
-    let path = &d.args[0];
-    let data = files.bytes(Path::new(path), None).map_err(|_| format!("GeoIP_open(\"{path}\") failed in {}", d.at))?;
-    let utf8 = match d.args.get(1).map(String::as_str) { None => false, Some("utf8") => true, Some(p) => return Err(format!("invalid parameter \"{p}\" in {}", d.at)) };
-    let db = Db::new(data, utf8);
-    if !kinds.contains(&db.kind) { return Err(format!("invalid GeoIP {what}database \"{path}\" type:{} in {}", db.kind, d.at)) }
-    Ok(db)
-}
-
-pub fn parse(files: &dyn crate::config::Files, block: &[Directive]) -> Result<Conf, String> {
-    let mut conf = Conf::default();
-    for d in block {
-        match d.name.as_str() {
-            "geoip_country" => conf.country = Some(open(files, d, &[1, 12], "")?),
-            "geoip_city" => conf.city = Some(open(files, d, &[6, 2, 31, 30], "City ")?),
-            "geoip_org" => conf.org = Some(open(files, d, &[4, 5, 11, 9, 22, 23, 24, 21], "")?),
-            "geoip_proxy" => {
-                let net = if d.args[0] == "255.255.255.255" { crate::geo::net("255.255.255.255/32") } else { crate::geo::net(&d.args[0]) };
-                conf.proxies.push(net.ok_or_else(|| format!("invalid network \"{}\" in {}", d.args[0], d.at))?);
-            }
-            "geoip_proxy_recursive" => conf.recursive = crate::conf::flag(d)?,
-            _ => {}
-        }
-    }
-    Ok(conf)
 }
 
 fn float(v: f32) -> Vec<u8> {
@@ -218,6 +167,7 @@ fn lookup(conf: &Conf, name: &str, addr: u128) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn node(n: u32) -> Vec<u8> {
         n.to_le_bytes()[..3].to_vec()
@@ -290,17 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn configuration_is_parsed_into_its_own_conf() {
-        let at = |name: &str, args: &[&str]| Directive { name: name.to_string(), args: args.iter().map(ToString::to_string).collect(), block: None, at: "t:1".to_string(), end: "t:1".to_string() };
-        let http = parse(&crate::disk::Disk, &[at("geoip_proxy", &["10.0.0.0/8"]), at("geoip_proxy_recursive", &["on"])]).unwrap();
-        assert_eq!((http.proxies.len(), http.recursive), (1, true));
-        let stream = parse(&crate::disk::Disk, &[at("geoip_proxy", &["192.0.2.0/24"])]).unwrap();
-        assert_eq!((stream.proxies.len(), stream.recursive), (1, false));
-        assert!(parse(&crate::disk::Disk, &[at("geoip_proxy", &["bad"])]).is_err());
-        assert!(parse(&crate::disk::Disk, &[at("geoip_country", &["/nonexistent/GeoIP.dat"])]).is_err());
-    }
-
-    #[test]
     fn countries_regions_and_numbers_are_libgeoip_s() {
         let ru = &countries()[185];
         assert_eq!((&ru.code[..], &ru.code3[..], &ru.continent[..], &ru.name[..]), (&b"RU"[..], &b"RUS"[..], &b"EU"[..], &b"Russian Federation"[..]));
@@ -309,16 +248,5 @@ mod tests {
         assert_eq!(region_name(b"RU", b"4"), None);
         assert_eq!(latin1_to_utf8(b"a\xe9"), "a\u{e9}".as_bytes());
         assert_eq!([float(-0.00004), float(1.99996), float(-37.5)], [b"-0.0000".to_vec(), b"2.0000".to_vec(), b"-37.5000".to_vec()]);
-    }
-
-    #[test]
-    fn database_types_come_from_the_structure_info() {
-        let mut org = vec![0; 8];
-        org.extend(b"\xff\xff\xff\x05\x20\x00\x00");
-        let db = Db::new(org, false);
-        assert_eq!((db.kind, db.segments, db.length), (5, 32, 4));
-        let country = Db::new(vec![0; 12], false);
-        assert_eq!((country.kind, country.segments, country.length), (1, COUNTRY_BEGIN, 3));
-        assert_eq!(Db::new(b"\xff\xff\xff\x6a".to_vec(), false).kind, 1);
     }
 }

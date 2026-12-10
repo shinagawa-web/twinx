@@ -2903,7 +2903,7 @@ async fn exchange(stream: &mut Stream, server: &Server, r: &Request, parsed: Res
         if ["etag", "last-modified"].contains(&name.to_ascii_lowercase().as_str()) { resp.headers.retain(|h| !h.0.eq_ignore_ascii_case(name)); }
         if !value.is_empty() { resp.headers.push((name.clone(), value)); }
     }
-    let (cookie, logs) = level.userid.headers(r);
+    let (cookie, logs) = crate::userid::headers(&level.userid, r);
     logs.iter().for_each(|(severity, msg)| log_at(level, r, severity, msg, ""));
     resp.headers.extend(cookie);
     if let Some(m) = subbing.take() { sub_filter(level, r, &mut resp, m, streamed_sub); }
@@ -4625,7 +4625,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
     let kept = cache.map(|_| (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()));
     location_headers(r, level, &mut resp);
-    if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), c.header(&up.peers[i].sticky_id(), |t| t.render(r, &sent), crate::clock::seconds()))) }
+    if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), crate::upstream::cookie_header(c, &crate::upstream::sticky_id(&up.peers[i]), |t| t.render(r, &sent), crate::clock::seconds()))) }
     resp.unconditional = cache.is_none() || scarce;
     let no_cache = any_set(&level.proxy_no_cache);
     let vary = if ignored("vary") { Some(Vec::new()) } else { crate::cache::vary(&resp.upstream) };

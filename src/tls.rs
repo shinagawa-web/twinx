@@ -104,9 +104,7 @@ fn private_key(key: &Path, passwords: Option<&Path>, kept: bool) -> Result<(Key,
     Ok((Key::Der(found.ok_or_else(|| format!("cannot load certificate key \"{}\"", key.display()))?), encrypted.is_some()))
 }
 
-pub fn key_path(prefix: &Path, key: &str) -> PathBuf {
-    if ["engine:", "store:"].iter().any(|s| key.starts_with(s)) { PathBuf::from(key) } else { prefix.join(key) }
-}
+pub use twinx_engine::tls::key_path;
 
 fn engine_error(key: &str, reason: &str) -> String {
     if reason == crate::pkcs11::ENGINE_BY_ID { return format!("cannot load certificate key \"{key}\": {}", crate::pkcs11::engine_by_id_failed(key)) }

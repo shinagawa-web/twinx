@@ -443,7 +443,7 @@ pub(super) struct StreamRead {
     pub level: StreamLevel,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log::BuiltLogs), maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot], &super::plain::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log::BuiltLogs), maps: crate::stream_proxy::Maps<crate::geoip::Conf>, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot], &super::plain::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
     let logs = logs.build(files);
     let maps = Arc::new(maps);
     let ssl: Vec<Socket> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
@@ -526,9 +526,9 @@ impl StreamUpstream {
     pub(super) fn build(self, resolvers: &super::plain::BuiltResolvers) -> crate::stream_proxy::Group {
         let mut balance = self.balance;
         if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&self.peers) }
-        let mut group = crate::stream_proxy::Group::new(self.name, self.peers.into_iter().map(crate::stream_proxy::Peer::built).collect());
+        let mut group = crate::stream_proxy::Group::new(self.name, self.peers.into_iter().map(crate::stream_proxy::built).collect());
         group.balance = balance;
-        group.resolving = self.resolving.into_iter().map(|(r, _)| r.built()).collect();
+        group.resolving = self.resolving.into_iter().map(|(r, _)| crate::stream_proxy::built_resolving(r)).collect();
         group.resolver = self.resolver.and_then(|(id, timeout)| resolvers.get(&id).map(|r| (Arc::clone(r), timeout)));
         group
     }

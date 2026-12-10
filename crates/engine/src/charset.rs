@@ -57,25 +57,10 @@ pub fn param(ctype: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct NoFiles;
-
-    impl crate::config::Files for NoFiles {
-        fn read(&self, path: &std::path::Path) -> Result<(Vec<u8>, impl Sized), String> {
-            Err::<(Vec<u8>, ()), _>(format!("open() \"{}\" failed", path.display()))
-        }
-
-        fn bytes(&self, _: &std::path::Path, _: Option<u64>) -> Result<Vec<u8>, crate::config::Unread> {
-            Err(crate::config::Unread::Open(2, "No such file or directory".into()))
-        }
-
-        fn glob(&self, _: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
-            None
-        }
-    }
+    use crate::config::tests::Mem;
 
     fn block(text: &str) -> Vec<Directive> {
-        crate::config::parse(&format!("m {{ {text} }}"), std::path::Path::new("t"), &NoFiles).unwrap().remove(0).block.unwrap()
+        crate::config::parse(&format!("m {{ {text} }}"), std::path::Path::new("t"), &Mem(Vec::new())).unwrap().remove(0).block.unwrap()
     }
 
     fn args(a: &str, b: &str) -> Vec<String> {

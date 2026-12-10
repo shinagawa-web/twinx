@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub use twinx_engine::cache::*;
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub status: u16,
@@ -104,19 +106,6 @@ pub fn variant(names: &[String], request: &[(String, String)]) -> String {
     }).collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Manager {
-    pub files: u64,
-    pub sleep: Duration,
-    pub threshold: Duration,
-}
-
-impl Default for Manager {
-    fn default() -> Manager {
-        Manager { files: 100, sleep: Duration::from_millis(50), threshold: Duration::from_millis(200) }
-    }
-}
-
 #[derive(Debug)]
 pub struct Zone {
     dir: Option<std::path::PathBuf>,
@@ -164,6 +153,8 @@ struct Head {
     reach: usize,
 }
 
+const _: () = assert!(size_of::<Head>() == HEAD && size_of::<Slot>() == SLOT);
+
 #[derive(Debug, Clone, Copy)]
 struct Keys {
     lock: &'static AtomicBool,
@@ -181,22 +172,6 @@ static TABLES: Mutex<Vec<(String, Keys)>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub fn holding() -> impl Sized {
     TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn capacity(size: u64, page: u64) -> usize {
-    let pool = 200 + u64::from(page.trailing_zeros()).saturating_sub(3) * (24 + 32);
-    let pages = size.saturating_sub(pool) / (page + 24);
-    let start = (pool + pages * 24).next_multiple_of(page);
-    let pages = pages.min(size.saturating_sub(start) / page);
-    usize::try_from((pages.saturating_sub(1) * (page / 128)).saturating_sub(1)).unwrap_or(usize::MAX).max(1)
-}
-
-fn slots(size: u64, page: u64) -> usize {
-    capacity(size, page).saturating_mul(2)
-}
-
-pub fn memory(size: u64, page: u64) -> usize {
-    size_of::<Head>().saturating_add(slots(size, page).saturating_mul(size_of::<Slot>()))
 }
 
 fn digest(key: &str) -> [u8; 16] {
@@ -312,8 +287,6 @@ impl Refresh<'_> {
         std::mem::forget(self);
     }
 }
-
-pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Zone {
     pub fn at(dir: std::path::PathBuf, levels: &[usize], (name, size): (&str, u64), inactive: i64, limits: (u64, u64), (manager, loader, use_temp): (Manager, Manager, bool)) -> Result<Zone, String> {
@@ -680,14 +653,6 @@ fn decode(b: &[u8]) -> Option<(String, Entry)> {
     Some((key, Entry { status: status.parse().ok()?, ctype: (typed == "true").then_some(ctype), headers, body, length: length.parse().ok(), line: (lined == "true").then_some(line), upstream, until: until.parse().ok()?, updating: updating.parse().ok()?, error: error.parse().ok()?, vary, variant, stamp: None }))
 }
 
-pub fn valid(args: &[String], time: Duration) -> Result<Vec<(Option<u16>, Duration)>, String> {
-    if args.is_empty() { return Ok([200, 301, 302].map(|s| (Some(s), time)).to_vec()); }
-    args.iter().map(|a| match a.as_str() {
-        "any" => Ok((None, time)),
-        code => code.parse().ok().filter(|c| (100..=599).contains(c)).map(|c| (Some(c), time)).ok_or_else(|| format!("invalid status \"{code}\"")),
-    }).collect()
-}
-
 pub fn validity(valid: &[(Option<u16>, Duration)], status: u16) -> Option<Duration> {
     valid.iter().find(|v| v.0.is_none_or(|s| s == status)).map(|v| v.1).filter(|t| !t.is_zero())
 }
@@ -948,12 +913,6 @@ mod tests {
         assert_eq!(files(&dir), 0);
         assert!(z.get("k").is_none() && z.stale("k").is_none());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn capacity_as_nginx_slabs() {
-        assert_eq!(capacity(16 << 10, 4096), 63);
-        assert_eq!(capacity(1 << 20, 4096), 8095);
-        assert_eq!(capacity(8 << 10, 4096), 1);
     }
 
     fn zone(name: &str, size: u64, limits: (u64, u64), manager: Manager) -> (Zone, std::path::PathBuf) {
