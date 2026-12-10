@@ -512,12 +512,12 @@ pub enum Flag {
 }
 
 #[derive(Debug, Clone)]
-pub enum Op {
+pub enum OpOf<K: kind::Kind> {
     Rewrite(Rewrite),
     Return(u16, Template, String),
     Break,
     Set(String, Template),
-    If(Condition, Vec<Op>, Arc<Level>, Written),
+    If(Condition, Vec<OpOf<K>>, Arc<LevelOf<K>>, Written),
 }
 
 #[derive(Debug, Clone)]
@@ -678,6 +678,7 @@ pub mod kind {
 }
 
 pub type Level = LevelOf<kind::Runtime>;
+pub type Op = OpOf<kind::Runtime>;
 pub type Location = LocationOf<kind::Runtime>;
 pub type Server = ServerOf<kind::Runtime>;
 pub type Config = ConfigOf<kind::Runtime>;
@@ -703,8 +704,8 @@ level! {
     [gzip_level http2_level quic_level ssi_level filter_level charset_level dav_level mirror_level media_level rewrite_level log_level ssl_level access_level location_level http_level proxy_level cache_level backends_level]
     pub skipped: Vec<Skipped>,
     pub skipped_own: usize,
-    pub script: Vec<Op>,
-    pub limit_except: Option<(Vec<String>, Arc<Level>, Written)>,
+    pub script: Vec<OpOf<K>>,
+    pub limit_except: Option<(Vec<String>, Arc<LevelOf<K>>, Written)>,
 }
 
 #[derive(Debug, Clone, Default)]

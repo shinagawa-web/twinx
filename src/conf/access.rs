@@ -38,7 +38,7 @@ macro_rules! access_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$(
     pub auth_basic_user_file: Option<(Template, PathBuf)>,
     pub auth_delay: Duration,
     pub auth_request: Option<String>,
-    pub auth_request_set: Vec<Op>,
+    pub auth_request_set: Vec<OpOf<K>>,
     pub limit_req: K::LimitReq,
     pub limit_req_id: Option<usize>,
     pub limit_req_log_level: usize = 4,
