@@ -1,11 +1,13 @@
 {
   "subtests": {
     "2 bpf maps inherited": "not ok",
+    "4 new connection after reload during upgrade": "not ok",
     "7 new connection after old master exit": "not ok",
     "10 new group after next upgrade": "not ok"
   },
   "why": {
     "2 bpf maps inherited": "nginx 1.30.6 has no \"using inherited QUIC BPF maps\" message: it logs inheriting the maps only at debug level (\"quic bpf sockmap inherited with fd:...\"), and the image's nginx is not built --with-debug",
+    "4 new connection after reload during upgrade": "fails on nginx 1.30.6 in 7 of 100 runs among the other tests (run 48448784096), and in none of 100 without them (run 48447413497)",
     "7 new connection after old master exit": "fails on nginx 1.30.6 in runs 48023850994, 48025287625 and 48025313620 (passed once, in 48024056272)",
     "10 new group after next upgrade": "fails intermittently on nginx 1.30.6 (failed in runs 48023850994 and 48025313620, passed in 48024056272 and 48025287625)"
   }
