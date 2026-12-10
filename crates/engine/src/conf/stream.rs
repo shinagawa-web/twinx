@@ -8,7 +8,7 @@ pub fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     for (name, at) in used {
         let lower = name.to_ascii_lowercase();
         if !crate::vars::nginx_has(&lower, "stream") && !defined.contains(&lower) {
-            return Err(format!("unknown \"{name}\" variable in {at}"));
+            return Err(format!("unknown \"{lower}\" variable in {at}"));
         }
     }
     Ok(())
@@ -590,12 +590,12 @@ impl Builder<'_> {
                 },
                 _ => None,
             };
-            parsed.1.push((name.to_ascii_lowercase(), source, geo));
+            parsed.1.push((name, source, geo));
         }
         for d in splits {
             let (name, parts) = crate::split::read(d)?;
             match crate::piece::template_with(&d.args[0], &self.stream_maps) {
-                Ok(source) => parsed.2.push((name.to_ascii_lowercase(), source, parts)),
+                Ok(source) => parsed.2.push((name, source, parts)),
                 Err(n) => self.unimplemented_stream(&d.at, format!("the value of ${n} is not known: twinx does not provide it"))?,
             }
         }

@@ -1953,6 +1953,7 @@ async fn settle(out: &mut Vec<u8>, pending: Vec<(usize, Included<'_>)>) -> Resul
 }
 
 fn ssi_variable(server: &Server, r: &Request, vars: &RefCell<crate::ssi::Vars>, name: &str, timefmt: &str) -> Option<Vec<u8>> {
+    let name = &*twinx_engine::template::lowered(name);
     vars.borrow().get(name).cloned().or_else(|| match name {
         "date_gmt" | "date_local" => crate::ssi::date(name == "date_gmt", timefmt),
         _ => crate::vars::Var::named_in(&server.tables.names, name)?.value(r, &Sent::default(), &crate::vars::Now::default()),
@@ -1970,7 +1971,7 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
         }
         "set" => {
             let value = crate::ssi::evaluate(param("value").ok_or(())?, |n| ssi_variable(server, r, vars, n, timefmt))?;
-            vars.borrow_mut().insert(param("var").ok_or(())?.to_string(), value);
+            vars.borrow_mut().insert(param("var").ok_or(())?.to_ascii_lowercase(), value);
         }
         _ => {
             let given = match (param("virtual"), param("file")) { (Some(v), None) | (None, Some(v)) => v, _ => return Err(()) };
@@ -1986,7 +1987,7 @@ fn ssi_command<'a>(server: &'a Server, r: &'a Request, (name, params): (&str, &[
                 let body = body.and_then(|b| if in_memory && b.len() > limit { Err(false) } else { Ok(b) })?;
                 Ok(stub.filter(|_| failed).unwrap_or(body))
             });
-            return Ok(Some(Include { body, set: param("set").map(str::to_string), wait }));
+            return Ok(Some(Include { body, set: param("set").map(str::to_ascii_lowercase), wait }));
         }
     }
     Ok(None)

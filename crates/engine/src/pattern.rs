@@ -9,13 +9,13 @@ pub struct Failed(pub String);
 
 #[derive(Debug, Clone)]
 pub enum Regex {
-    Plain(regex::Regex),
+    Plain(regex::Regex, Arc<[Option<String>]>),
     Back(Arc<Backtrack>),
 }
 
 #[derive(Debug, Clone)]
 pub enum BytesRegex {
-    Plain(regex::bytes::Regex),
+    Plain(regex::bytes::Regex, Arc<[Option<String>]>),
     Back(Arc<Backtrack>),
 }
 
@@ -36,18 +36,20 @@ fn find(b: &Backtrack, subject: &[u8], steps: &Steps) -> Result<Option<Spans>, F
     b.find(subject, steps).map_err(|_| Failed(format!("pcre2_match() failed: -47 on \"{}\" using \"{}\"", text(subject), b.as_str())))
 }
 
-pub enum Names<'r> {
-    Plain(regex::CaptureNames<'r>),
-    Bytes(regex::bytes::CaptureNames<'r>),
-    Back(std::slice::Iter<'r, Option<String>>),
+pub fn variable_names<'n>(names: impl Iterator<Item = Option<&'n str>>) -> Arc<[Option<String>]> {
+    let names: Vec<Option<&str>> = names.collect();
+    let hidden = |name: &str| names.iter().flatten().any(|n| *n > name && n.eq_ignore_ascii_case(name));
+    names.iter().map(|n| n.filter(|n| !hidden(n)).map(str::to_ascii_lowercase)).collect()
 }
 
-impl<'r> Iterator for Names<'r> {
-    type Item = Option<&'r str>;
+fn plain(re: regex::Regex) -> Regex {
+    let names = variable_names(re.capture_names());
+    Regex::Plain(re, names)
+}
 
-    fn next(&mut self) -> Option<Option<&'r str>> {
-        match self { Names::Plain(n) => n.next(), Names::Bytes(n) => n.next(), Names::Back(n) => n.next().map(Option::as_deref) }
-    }
+fn plain_bytes(re: regex::bytes::Regex) -> BytesRegex {
+    let names = variable_names(re.capture_names());
+    BytesRegex::Plain(re, names)
 }
 
 pub enum Captures<'s> {
@@ -88,28 +90,29 @@ impl BytesCaptures<'_> {
 
 impl Regex {
     pub fn new(p: &str, caseless: bool) -> Result<Regex, String> {
-        choose(regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, pcre(p))).map(Regex::Plain), p, caseless, Regex::Back)
+        choose(regex::Regex::new(&format!("{}{}", if caseless { "(?i)" } else { "" }, pcre(p))).map(plain), p, caseless, Regex::Back)
     }
 
     pub fn as_str(&self) -> &str {
-        match self { Regex::Plain(re) => re.as_str(), Regex::Back(b) => b.as_str() }
+        match self { Regex::Plain(re, _) => re.as_str(), Regex::Back(b) => b.as_str() }
     }
 
     pub fn groups(&self) -> usize {
-        match self { Regex::Plain(re) => re.captures_len(), Regex::Back(b) => b.names().len() }
+        match self { Regex::Plain(re, _) => re.captures_len(), Regex::Back(b) => b.names().len() }
     }
 
-    pub fn names(&self) -> Names<'_> {
-        match self { Regex::Plain(re) => Names::Plain(re.capture_names()), Regex::Back(b) => Names::Back(b.names().iter()) }
+    pub fn names(&self) -> impl Iterator<Item = Option<&str>> {
+        let names: &[Option<String>] = match self { Regex::Plain(_, names) => names, Regex::Back(b) => b.names() };
+        names.iter().map(Option::as_deref)
     }
 
     pub fn is_match(&self, s: &str, steps: &Steps) -> Result<bool, Failed> {
-        match self { Regex::Plain(re) => Ok(re.is_match(s)), Regex::Back(b) => Ok(find(b, &bytes(s), steps)?.is_some()) }
+        match self { Regex::Plain(re, _) => Ok(re.is_match(s)), Regex::Back(b) => Ok(find(b, &bytes(s), steps)?.is_some()) }
     }
 
     pub fn captures<'s>(&self, s: &'s str, steps: &Steps) -> Result<Option<Captures<'s>>, Failed> {
         match self {
-            Regex::Plain(re) => Ok(re.captures(s).map(Captures::Plain)),
+            Regex::Plain(re, _) => Ok(re.captures(s).map(Captures::Plain)),
             Regex::Back(b) => { let s = bytes(s); Ok(find(b, &s, steps)?.map(|spans| Captures::Back(s, spans))) }
         }
     }
@@ -117,28 +120,29 @@ impl Regex {
 
 impl BytesRegex {
     pub fn as_written(p: &str) -> Result<BytesRegex, String> {
-        choose(regex::bytes::Regex::new(p).map(BytesRegex::Plain), p, false, BytesRegex::Back)
+        choose(regex::bytes::Regex::new(p).map(plain_bytes), p, false, BytesRegex::Back)
     }
 
-    pub fn names(&self) -> Names<'_> {
-        match self { BytesRegex::Plain(re) => Names::Bytes(re.capture_names()), BytesRegex::Back(b) => Names::Back(b.names().iter()) }
+    pub fn names(&self) -> impl Iterator<Item = Option<&str>> {
+        let names: &[Option<String>] = match self { BytesRegex::Plain(_, names) => names, BytesRegex::Back(b) => b.names() };
+        names.iter().map(Option::as_deref)
     }
 
     pub fn is_match(&self, s: &[u8], steps: &Steps) -> Result<bool, Failed> {
-        match self { BytesRegex::Plain(re) => Ok(re.is_match(s)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.is_some()) }
+        match self { BytesRegex::Plain(re, _) => Ok(re.is_match(s)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.is_some()) }
     }
 
     pub fn search(&self, s: &[u8], steps: &Steps) -> Result<Option<Option<Spans>>, Failed> {
-        match self { BytesRegex::Plain(re) => Ok(re.is_match(s).then_some(None)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(Some)) }
+        match self { BytesRegex::Plain(re, _) => Ok(re.is_match(s).then_some(None)), BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(Some)) }
     }
 
     pub fn found<'s>(&self, s: &'s [u8], spans: Option<Spans>) -> Option<BytesCaptures<'s>> {
-        match self { BytesRegex::Plain(re) => re.captures(s).map(BytesCaptures::Plain), BytesRegex::Back(_) => spans.map(|spans| BytesCaptures::Back(s, spans)) }
+        match self { BytesRegex::Plain(re, _) => re.captures(s).map(BytesCaptures::Plain), BytesRegex::Back(_) => spans.map(|spans| BytesCaptures::Back(s, spans)) }
     }
 
     pub fn captures<'s>(&self, s: &'s [u8], steps: &Steps) -> Result<Option<BytesCaptures<'s>>, Failed> {
         match self {
-            BytesRegex::Plain(re) => Ok(re.captures(s).map(BytesCaptures::Plain)),
+            BytesRegex::Plain(re, _) => Ok(re.captures(s).map(BytesCaptures::Plain)),
             BytesRegex::Back(b) => Ok(find(b, s, steps)?.map(|spans| BytesCaptures::Back(s, spans))),
         }
     }
@@ -182,7 +186,7 @@ pub fn bytes_regex(p: &str, caseless: bool) -> Result<BytesRegex, String> {
         }
         out.push(c);
     }
-    choose(regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" })).map(BytesRegex::Plain), written, caseless, BytesRegex::Back)
+    choose(regex::bytes::Regex::new(&format!("(?{}-u){out}", if caseless { "i" } else { "" })).map(plain_bytes), written, caseless, BytesRegex::Back)
 }
 
 #[cfg(test)]
@@ -196,8 +200,19 @@ mod tests {
     }
 
     #[test]
+    fn captures_are_named_in_lower_case() {
+        for p in ["(?<Ab>x)(y)(?<c>z)", "(?<Ab>x)(y)(?<c>z)(?!w)"] {
+            assert_eq!(Regex::new(p, false).unwrap().names().collect::<Vec<_>>(), [None, Some("ab"), None, Some("c")], "{p}");
+            assert_eq!(bytes_regex(p, false).unwrap().names().collect::<Vec<_>>(), [None, Some("ab"), None, Some("c")], "{p}");
+        }
+        for p in ["(?<n>x)(?<N>y)", "(?<n>x)(?<N>y)(?!w)"] { assert_eq!(Regex::new(p, false).unwrap().names().collect::<Vec<_>>(), [None, Some("n"), None], "{p}"); }
+        let re = Regex::new("(?<Q>.)\\k<Q>", false).unwrap();
+        assert!(re.is_match("aa", &Steps::default()).unwrap() && !re.is_match("ab", &Steps::default()).unwrap());
+    }
+
+    #[test]
     fn only_what_the_regex_crate_cannot_run_is_backtracked() {
-        for p in ["^/a(b+)$", "[*+]", "[a++]", "\\Qa++\\E"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Plain(_)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Plain(_)), "{p}"); }
+        for p in ["^/a(b+)$", "[*+]", "[a++]", "\\Qa++\\E"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Plain(..)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Plain(..)), "{p}"); }
         for p in ["/(?!a)", "(a)\\1", "a++b", "(?>a)", "(?'n'a)", "a{X}"] { assert!(matches!(Regex::new(p, true).unwrap(), Regex::Back(_)) && matches!(bytes_regex(p, false).unwrap(), BytesRegex::Back(_)), "{p}"); }
         assert_eq!(Regex::new("/(?!a)(", false).unwrap_err(), "pcre2_compile() failed: missing closing parenthesis in \"/(?!a)(\"");
     }
