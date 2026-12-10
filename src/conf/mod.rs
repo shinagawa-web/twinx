@@ -1347,7 +1347,7 @@ struct Pending<'d> {
     own_proxy: bool,
     own_tls: [bool; 3],
     own_commands: [bool; 3],
-    logs: Option<Vec<usize>>,
+    logs: Option<log::AccessList>,
     errors: Option<Vec<log::ErrorPlain>>,
     pages: Option<Vec<ErrorPage>>,
     types: Option<HashMap<String, String>>,

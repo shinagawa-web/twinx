@@ -114,6 +114,23 @@ pub(super) struct AccessPlain<T> {
 }
 
 #[derive(Debug, Default)]
+pub(super) struct AccessList {
+    pub(super) off: bool,
+    pub(super) list: Vec<usize>,
+}
+
+impl AccessList {
+    pub(super) fn written(&self) -> Vec<usize> {
+        if self.off { Vec::new() } else { self.list.clone() }
+    }
+}
+
+pub(super) fn access_off(args: &[String]) -> Result<bool, String> {
+    if args[0] != "off" { return Ok(false) }
+    args.get(1).map_or(Ok(true), |a| Err(format!("invalid parameter \"{a}\"")))
+}
+
+#[derive(Debug, Default)]
 pub(super) struct Logs {
     pub(super) list: Vec<LogPlain>,
     pub(super) paths: HashMap<PathBuf, usize>,
@@ -218,8 +235,8 @@ impl Builder<'_> {
             }
             "access_log" => {
                 let logs = logs.get_or_insert_default();
-                logs.extend(self.access_log(&d.args, &d.at).map_err(at)?);
-                self.access_logs.insert(std::ptr::from_ref(d) as usize, logs.clone());
+                if access_off(&d.args).map_err(at)? { logs.off = true } else { logs.list.push(self.access_log(&d.args, &d.at).map_err(at)?) }
+                self.access_logs.insert(std::ptr::from_ref(d) as usize, logs.written());
                 level.access_log_id = Some(std::ptr::from_ref(d) as usize);
             }
             "log_not_found" => level.log_not_found = flag(d).map_err(at)?,
@@ -271,7 +288,6 @@ impl Builder<'_> {
     }
 
     pub(super) fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
-        if args[0] == "off" { return Ok(None) }
         let Some(name) = args.get(1) else { return Err(Err("invalid number of arguments in \"access_log\" directive".into())) };
         if !self.stream_logs.formats.contains_key(name) {
             if self.analysis { return Ok(None) }
@@ -294,8 +310,7 @@ impl Builder<'_> {
         Ok(Some(self.stream_logs.access.len() - 1))
     }
 
-    fn access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, String> {
-        if args[0] == "off" { return Ok(None); }
+    fn access_log(&mut self, args: &[String], at: &str) -> Result<usize, String> {
         let mut name = args.get(1).map_or("combined", |n| n.as_str());
         if !self.formats.contains_key(name) {
             if !self.analysis { return Err(format!("unknown log format \"{name}\"")) }
@@ -309,7 +324,7 @@ impl Builder<'_> {
         let target = if let Some(params) = args[0].strip_prefix("syslog:") { TargetPlain::Log(self.syslog_log(params, true, at)?) } else if literal { TargetPlain::Log(self.log_file(&args[0], at)) } else { TargetPlain::Path(path) };
         self.logs.buffer(&args[0], target.log(), buffer, gzip)?;
         self.logs.access.push(AccessPlain { target, format: name.to_string(), condition, gzip });
-        Ok(Some(self.logs.access.len() - 1))
+        Ok(self.logs.access.len() - 1)
     }
 }
 
