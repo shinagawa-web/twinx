@@ -154,9 +154,9 @@ fn load(a: &Args) -> Result<conf::Config, String> {
     load_read(a).map(|(config, _)| config)
 }
 
-fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, String)>), String> {
+fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String> {
     let file = a.prefix.join(&a.conf);
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
+    let text = std::fs::read(&file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
     let globals = config::read_in(&a.globals, Path::new("command line"), file.parent().unwrap_or(Path::new("")), &disk::Disk)?;
     let parsed = config::read(&text, &file, &disk::Disk)?;
     let mut read = vec![(file.clone(), text)];
@@ -733,7 +733,7 @@ fn explain(list: &[String]) -> i32 {
 }
 
 fn analyze(file: &Path) -> (Result<(usize, bool, conf::Config), conf::Refused>, Vec<config::Note>) {
-    let text = match std::fs::read_to_string(file) { Ok(t) => t, Err(e) => return (Err(spool::failed("open()", file, &e).into()), Vec::new()) };
+    let text = match std::fs::read(file) { Ok(t) => t, Err(e) => return (Err(spool::failed("open()", file, &e).into()), Vec::new()) };
     let dir = file.parent().unwrap_or(Path::new(""));
     let mut notes = config::Notes::taking();
     let parsed = match config::read_noting(&text, file, dir, &disk::Disk, &mut notes) { Ok(p) => p, Err(e) => return (Err(e.into()), notes.into_vec()) };
@@ -769,7 +769,7 @@ fn test(a: &Args) -> i32 {
         let mut out = std::io::stdout().lock();
         let mut seen = std::collections::HashSet::new();
         for (name, text) in files.iter().filter(|(name, _)| seen.insert(name.clone())) {
-            let _ = write!(out, "# configuration file {}:\n{text}\n", name.display());
+            let _ = writeln!(out, "# configuration file {}:", name.display()).and_then(|()| out.write_all(text)).and_then(|()| out.write_all(b"\n"));
         }
         let _ = out.flush();
     }
