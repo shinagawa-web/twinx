@@ -25,6 +25,7 @@ mod backends;
 mod build;
 mod cache;
 mod checks;
+mod growth;
 mod http;
 mod journal;
 mod listen;
