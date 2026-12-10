@@ -2480,7 +2480,12 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
         let again = status.filter(|s| tries > 0 && !streams && listed(&format!("http_{s}")));
         disabled(status.is_none() || again.is_some_and(|s| !matches!(s, 403 | 404)));
         if let Some(s) = again { fail(&format!("http_{s}")); if next(&format!("http_{s}"), true) { continue } return gave(s, &seen) }
-        let Some((headers, at)) = head else { fail(if big || caught || matches!(ended, Ok(true)) { "invalid_header" } else { "error" }); if next("invalid_header", true) { continue } return gave(502, &seen) };
+        let Some((headers, at)) = head else {
+            let cause = if big || caught || matches!(ended, Ok(true)) { "invalid_header" } else { "error" };
+            fail(cause);
+            if next(cause, true) { continue }
+            return gave(502, &seen)
+        };
         let before = parts.iter().rev().find(|p| p.0 < at).map_or(0, |p| p.1 + at - p.0) as u64;
         let after = (received as u64).saturating_sub(before);
         if headed { break (out, headers, at, url, Some((s, buf, up.peers[i].addr.clone(), (before, after)))) }
