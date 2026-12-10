@@ -106,6 +106,7 @@ pub fn build_refusing(main: &[Directive], prefix: &Path, host: &dyn Host) -> Res
     build_levels(main, prefix, host, &Default::default(), None)
 }
 
+#[cfg(test)]
 pub fn analyze(main: &[Directive], prefix: &Path, host: &dyn Host, read: Vec<crate::config::Note>) -> (Result<Config, Refused>, Vec<crate::config::Note>) {
     let unprovided: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let mut notes = read;
