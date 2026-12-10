@@ -319,7 +319,6 @@ impl StreamLevel {
         (s.verify, s.verify_depth, s.client_certificate, s.trusted_certificate, s.crl, s.ocsp, s.ocsp_responder, s.ocsp_cache) = (t.verify, t.verify_depth, t.client_certificate, t.trusted_certificate, t.crl, t.ocsp, t.ocsp_responder, t.ocsp_cache);
         (s.alpn, s.reject_handshake, s.compress, s.dhparam, s.curves, s.ticket_keys, s.sessions.tickets) = (t.alpn, t.reject_handshake, t.compress, t.dhparam, t.curves, t.ticket_keys, t.tickets);
         (s.stapling, s.sessions.cache, s.sessions.builtin, s.sessions.timeout) = (t.stapling, t.session_cache.on, t.session_cache.builtin, t.session_timeout);
-        s.sessions.zone = s.sessions.zone.filter(|_| t.session_cache.shared.is_some());
         let x = self.proxy_tls;
         (s.proxy_ssl, s.proxy_ssl_reuse, s.proxy_ssl_files, s.proxy_ssl_vars, s.proxy_ssl_commands) = (x.slot, x.reuse, x.files, x.vars, x.commands);
         (s.proxy_ssl_server_name, s.proxy_ssl_protocols, s.proxy_ssl_ciphers, s.proxy_ssl_name, s.proxy_ssl_verify) = (x.server_name, x.protocols, x.ciphers, x.name, x.verify);
@@ -442,8 +441,7 @@ pub(super) struct StreamRead {
     pub runtime: StreamRuntime,
 }
 
-pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>, logs: StreamLogs, maps: crate::stream_proxy::Maps, groups: &BuiltGroups, cert_caches: &super::plain::BuiltCertCaches) -> Vec<Arc<crate::stream_proxy::Server>> {
-    let conn_zones: Vec<Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>> = conn_zones.into_iter().map(Arc::new).collect();
+pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], logs: StreamLogs, maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, session_zones): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones)) -> Vec<Arc<crate::stream_proxy::Server>> {
     let logs = logs.build();
     let maps = Arc::new(maps);
     let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
@@ -455,15 +453,16 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: Vec<crate::limit:
         if level.pass_var.is_some() { runtime.level.groups = Arc::clone(groups) }
         server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
         server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
-        Arc::new(server.build(level, runtime, (&conn_zones, cert_caches)))
+        Arc::new(server.build(level, runtime, (conn_zones, cert_caches, session_zones)))
     }).collect()
 }
 
 impl StreamServer {
-    pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime, (conn_zones, cert_caches): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches)) -> crate::stream_proxy::Server {
+    pub(super) fn build(self, plain: StreamLevel, runtime: StreamRuntime, (conn_zones, cert_caches, session_zones): (&[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], &super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones)) -> crate::stream_proxy::Server {
         let mut server = runtime.level;
         let cache = |id: Option<usize>| id.and_then(|id| cert_caches.get(&id).cloned().flatten());
         (server.certificate_cache, server.proxy_ssl_cache) = (cache(plain.tls.certificate_cache), cache(plain.proxy_tls.cache));
+        server.sessions.zone = plain.tls.session_cache.shared.as_ref().and_then(|(name, _)| session_zones.get(name).cloned());
         plain.apply(&mut server, conn_zones);
         (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (self.listen, self.sockets, self.udp_listen, self.udp_sockets);
         (server.binds, server.proxy_protocol_listen, server.ssl_listen, server.defaults) = (self.binds, self.proxy_protocol_listen, self.ssl_listen, self.defaults);
@@ -692,7 +691,7 @@ impl Builder<'_> {
         }
         let names = self.stream_maps.clone();
         let min = 8 * self.host.page_size();
-        let conn_zones = crate::limit::declare_conn_plain_with(block, min, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_shm())?;
+        let conn_zones = crate::limit::declare_conn_plain_with(block, min, crate::limit::Kind::StreamConn, |k| Ok(crate::stream_proxy::template_with(k, &names).unwrap_or_default()), &mut self.record_limit_zone())?;
         self.stream_conn_zones = conn_zones;
         let mut zones: HashMap<String, u64> = HashMap::new();
         for d in block.iter().filter(|d| d.name == "upstream" && stream_reads(d, STREAM)) {
@@ -746,7 +745,7 @@ impl Builder<'_> {
             if !level.tls.certificates.is_empty() && !self.analysis {
                 if level.tls.keys.len() < level.tls.certificates.len() { return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", level.tls.certificates[level.tls.keys.len()].display())) }
                 let ocsp = level.tls.ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: level.tls.ocsp_responder.clone(), cache: level.tls.ocsp_cache.clone() });
-                let mut options = crate::tls::Options { verify: level.tls.verify > 0, sessions: crate::tls::Sessions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, timeout: level.tls.session_timeout, ..server.sessions }, compress: level.tls.compress, ciphers: None, protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone(), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone(), tls13: None, ktls: false };
+                let mut options = crate::tls::Options { verify: level.tls.verify > 0, sessions: crate::tls::Sessions { tickets: level.tls.tickets, cache: level.tls.session_cache.on, builtin: level.tls.session_cache.builtin, timeout: level.tls.session_timeout, zone: None, ..server.sessions }, compress: level.tls.compress, ciphers: None, protocols: level.tls.protocols, prefer: level.tls.prefer, curves: level.tls.curves.clone(), crl: level.tls.crl.clone(), depth: level.tls.verify_depth, ocsp, ticket_keys: level.tls.ticket_keys.clone(), stapling: level.tls.stapling.0.then(|| level.tls.stapling.1.clone()), client_ca: level.tls.client_certificate.clone(), tls13: None, ktls: false };
                 let client_ca = level.tls.client_certificate.as_ref().filter(|_| level.tls.verify > 0);
                 let trust: Vec<PathBuf> = [level.tls.trusted_certificate.as_ref(), client_ca].into_iter().flatten().cloned().collect();
                 if let Some((list, at)) = &level.tls.ciphers {
@@ -761,8 +760,8 @@ impl Builder<'_> {
                     let pieces = files.iter().map(|(c, k)| Ok((template(c)?, template(k)?))).collect::<Result<Vec<_>, String>>()?;
                     server.cert_vars = Some((pieces, self.prefix.to_path_buf()));
                 }
-                let named = variable.then(|| (None, self.prefix.to_path_buf()));
-                let load = ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, server: ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named, trust, options } };
+                let named = variable.then(|| self.prefix.to_path_buf());
+                let load = ssl::StreamLoad { index: servers.len(), alpn: level.tls.alpn.clone(), cache: level.tls.certificate_cache, server: ssl::ServerLoad { files, passwords: level.tls.password_file.clone(), named, trust, session_zone: level.tls.session_cache.shared.as_ref().map(|s| s.0.clone()), options } };
                 self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(ssl::Load::Stream(Box::new(load)))));
             }
             if let Some(file) = level.tls.dhparam.as_ref().filter(|_| (!level.tls.certificates.is_empty() || level.tls.reject_handshake) && !self.analysis) {
@@ -884,8 +883,8 @@ impl Builder<'_> {
                 }
                 "ssl_session_cache" => {
                     let (on, builtin, zone) = self.session_cache(d)?;
-                    let shared = d.args.iter().rev().find_map(|a| a.strip_prefix("shared:")?.split_once(':')).and_then(|(name, n)| Some((name.to_string(), size(n).ok()?))).filter(|_| on);
-                    (p.tls.session_cache, s.sessions.zone) = (StreamSessionCache { on, builtin, shared }, zone);
+                    let shared = zone.and_then(|name| self.ssl_zones.get(&name).copied().map(|size| (name, size)));
+                    p.tls.session_cache = StreamSessionCache { on, builtin, shared };
                 }
                 "ssl_certificate" => certificates.get_or_insert_default().push(self.path_or_template(&d.args[0])),
                 "ssl_certificate_key" => keys.get_or_insert_default().push(if d.args[0].contains('$') { PathBuf::from(&d.args[0]) } else { crate::tls::key_path(self.prefix, &d.args[0]) }),
@@ -937,7 +936,7 @@ impl Builder<'_> {
                 "limit_conn" => {
                     let l = conns.get_or_insert_default();
                     l.0.push(d.args.clone());
-                    let names: Vec<&str> = self.stream_conn_zones.iter().map(|z| z.name()).collect();
+                    let names: Vec<&str> = self.stream_conn_zones.iter().map(|z| z.name.as_str()).collect();
                     l.1 = stream_conn_plain(&l.0, &names).map_err(at)?;
                 }
                 "open_log_file_cache" => {
@@ -988,7 +987,7 @@ impl Builder<'_> {
         Ok((s, p))
     }
 
-    pub(super) fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<crate::tls::SessionZone>), String> {
+    pub(super) fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<String>), String> {
         let at = |m: String| format!("{m} in {}", d.at);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;
@@ -997,13 +996,8 @@ impl Builder<'_> {
             if n < 8 * self.host.page_size() { return Err(at(format!("session cache \"{a}\" is too small"))); }
             let declared = *self.ssl_zones.entry(name.to_string()).or_insert(n);
             if declared != n { return Err(at(format!("the size {n} of shared memory zone \"{name}\" conflicts with already declared size {declared}"))); }
-            let slot: crate::tls::SessionZone = Box::leak(Box::new(std::sync::OnceLock::<&'static crate::shm::Zone>::new()));
-            let (named, located) = (name.to_string(), d.at.clone());
-            self.record_shm()(Box::new(move || {
-                let _ = slot.set(crate::shm::zone(&named, n).map_err(|m| format!("{m} in {located}"))?);
-                Ok(())
-            }));
-            zone = Some(slot);
+            self.record_session_zone(name.to_string(), n, d.at.clone());
+            zone = Some(name.to_string());
         }
         let cache = d.args.iter().all(|a| a != "off" && a != "none");
         let builtin = d.args.iter().rev().find_map(|a| if a == "builtin" { Some(crate::tls::BUILTIN) } else { a.strip_prefix("builtin:")?.parse().ok() });

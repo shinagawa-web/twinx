@@ -109,13 +109,13 @@ impl Builder<'_> {
             let at = block.iter().rev().find(|d| d.name == "ssl_early_data" || d.name == "ssl_session_ticket_key").map_or(at, |d| d.at.as_str());
             if self.analysis { self.note(at, what) } else { return Err(format!("{what} in {at}")) }
         }
-        let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions, compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone(), tls13: None, ktls: false };
+        let mut options = crate::tls::Options { verify: l.ssl_verify_client > 0, sessions: l.ssl_sessions.clone(), compress: l.ssl_certificate_compression, ciphers: l.ssl_ciphers.as_ref().map(|c| c.0.clone()), protocols: l.ssl_protocols, prefer: l.ssl_prefer_server_ciphers, curves: l.ssl_ecdh_curve.clone(), crl: l.ssl_crl.clone(), depth: l.ssl_verify_depth, ocsp: l.ssl_ocsp.map(|leaf| crate::ocsp::Ocsp { leaf, responder: l.ssl_ocsp_responder.clone(), cache: l.ssl_ocsp_cache.clone() }), ticket_keys: l.ssl_session_ticket_key.clone(), stapling: l.ssl_stapling.then(|| crate::tls::Stapling { verify: l.ssl_stapling_verify, responder: l.ssl_stapling_responder.clone(), file: l.ssl_stapling_file.clone() }), client_ca: l.ssl_client_certificate.clone(), tls13: None, ktls: false };
         let strict = !l.ssl_certificate.is_empty() || l.ssl_reject_handshake;
         if self.analysis {
             if let Err(e) = server_conf_commands("ssl_conf_command", &l.ssl_conf_command, &mut options) { if strict { return Err(e) } }
         } else {
             let files: Vec<(PathBuf, PathBuf)> = l.ssl_certificate.iter().zip(&l.ssl_certificate_key).map(|(cert, key)| (cert.clone(), key.clone())).collect();
-            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some((None, self.prefix.to_path_buf())), trust: trust.iter().map(|p| p.to_path_buf()).collect(), options, files };
+            let load = ssl::ServerLoad { passwords: l.ssl_password_file.clone(), named: Some(self.prefix.to_path_buf()), trust: trust.iter().map(|p| p.to_path_buf()).collect(), session_zone: l.ssl_session_zone.clone(), options, files };
             let load = ssl::Load::Server { load: Box::new(load), commands: l.ssl_conf_command.clone(), strict, dhparam: l.ssl_dhparam.clone().filter(|_| strict), cache: l.ssl_certificate_cache_id };
             self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Http), journal::Load::Tls(load)));
         }

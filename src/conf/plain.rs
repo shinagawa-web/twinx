@@ -31,16 +31,16 @@ pub(super) type CertCaches = HashMap<usize, Option<[u64; 3]>>;
 
 pub(super) type BuiltCertCaches = HashMap<usize, Option<Arc<crate::tls::CertCache>>>;
 
+pub(super) type BuiltSessionZones = HashMap<String, crate::tls::SessionZone>;
+
 pub(super) type Limits = (HashMap<usize, Vec<crate::limit::ReqPlain>>, HashMap<usize, Vec<crate::limit::ConnPlain>>);
 
-pub(super) type LimitZones = (Vec<crate::limit::Zone>, Vec<crate::limit::ConnZone>);
+pub(super) type LimitZones = (Vec<crate::limit::ReqZonePlain>, Vec<crate::limit::ConnZonePlain>);
 
 pub(super) type BuiltLimits = (HashMap<usize, Vec<crate::limit::Limit>>, HashMap<usize, Vec<crate::limit::ConnLimit>>);
 
-pub(super) fn build_limits((reqs, conns): Limits, (req_zones, conn_zones): LimitZones) -> BuiltLimits {
-    let req_zones: Vec<Arc<crate::limit::Zone>> = req_zones.into_iter().map(Arc::new).collect();
-    let conn_zones: Vec<Arc<crate::limit::ConnZone>> = conn_zones.into_iter().map(Arc::new).collect();
-    (reqs.into_iter().map(|(id, p)| (id, crate::limit::built(&p, &req_zones))).collect(), conns.into_iter().map(|(id, p)| (id, crate::limit::built_conn(&p, &conn_zones))).collect())
+pub(super) fn build_limits((reqs, conns): Limits, zones: &crate::limit::Zones) -> BuiltLimits {
+    (reqs.into_iter().map(|(id, p)| (id, crate::limit::built(&p, &zones.req))).collect(), conns.into_iter().map(|(id, p)| (id, crate::limit::built_conn(&p, &zones.conn))).collect())
 }
 
 pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
@@ -63,18 +63,19 @@ pub(super) fn plain_servers(main: &[Directive]) -> Vec<PlainServer> {
     servers
 }
 
-type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4], <kind::Runtime as kind::Kind>::CertCache);
+type Shared = (<kind::Runtime as kind::Kind>::FileCache, <kind::Runtime as kind::Kind>::LogCache, <kind::Runtime as kind::Kind>::QuicHostKey, <kind::Runtime as kind::Kind>::Resolver, [<kind::Runtime as kind::Kind>::CacheZone; 4], <kind::Runtime as kind::Kind>::CertCache, Option<crate::tls::SessionZone>);
 
-pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
+pub(super) fn install(servers: &mut [Server], plain: &[PlainServer], (quic_keys, cert_caches, session_zones): (&HashMap<usize, quic::HostKey>, &BuiltCertCaches, &BuiltSessionZones), (passes, limits, access_logs, error_logs): (&HashMap<usize, Arc<Proxy>>, &BuiltLimits, &AccessLogs, &ErrorLogs), zones: Arc<HashMap<String, Arc<crate::cache::Zone>>>, names: &crate::vars::Names) {
     let (mut files, mut logs, mut resolvers, mut caches) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
     let resolver = resolver_for(names.analyzing);
     let mut zone = |p: &<kind::Plain as kind::Kind>::CacheZone, directive: &str| p.as_ref().and_then(|(id, a)| caches.entry(*id).or_insert_with(|| cache::cache_zone(names, &zones, directive, a).ok().flatten()).clone());
-    let mut shared = |p: &LevelOf<kind::Plain>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), built(&mut resolvers, &p.resolver, resolver), [zone(&p.proxy_cache, "proxy_cache"), zone(&p.fastcgi_cache, "fastcgi_cache"), zone(&p.scgi_cache, "scgi_cache"), zone(&p.uwsgi_cache, "uwsgi_cache")], p.ssl_certificate_cache.as_ref().and_then(|(id, _)| cert_caches.get(id).cloned().flatten()));
+    let mut shared = |p: &LevelOf<kind::Plain>, session: &Option<crate::tls::SessionZone>| (built(&mut files, &p.open_file_cache, cache::file_cache), built(&mut logs, &p.log_cache, log_cache), p.quic_host_key.as_ref().and_then(|(id, _)| quic_keys.get(id).cloned()), built(&mut resolvers, &p.resolver, resolver), [zone(&p.proxy_cache, "proxy_cache"), zone(&p.fastcgi_cache, "fastcgi_cache"), zone(&p.scgi_cache, "scgi_cache"), zone(&p.uwsgi_cache, "uwsgi_cache")], p.ssl_certificate_cache.as_ref().and_then(|(id, _)| cert_caches.get(id).cloned().flatten()), session.clone());
     for (s, p) in servers.iter_mut().zip(plain) {
-        set_shared(&mut s.level, &shared(&p.level));
+        let session = s.level.ssl_session_zone.as_ref().and_then(|name| session_zones.get(name).cloned());
+        set_shared(&mut s.level, &shared(&p.level, &session));
         set_nearest(&mut s.level, p.nearest, (limits, access_logs, error_logs));
         for (((l, p), i), ids) in s.locations.iter_mut().zip(&p.locations).zip(&p.inner).zip(&p.location_nearest) {
-            let value = shared(p);
+            let value = shared(p, &session);
             set_shared(&mut l.level, &value);
             set_passes(&mut l.level, i.own, passes);
             set_nearest(&mut l.level, *ids, (limits, access_logs, error_logs));
@@ -108,7 +109,7 @@ fn set_shared(level: &mut Level, value: &Shared) {
         if let Op::If(_, _, inner, _) = op { set_shared(Arc::make_mut(inner), value) }
     }
     if let Some((_, inner, _)) = &mut level.limit_except { set_shared(Arc::make_mut(inner), value) }
-    (level.open_file_cache, level.log_cache, level.quic_host_key, level.resolver, [level.proxy_cache, level.fastcgi_cache, level.scgi_cache, level.uwsgi_cache], level.ssl_certificate_cache) = value.clone();
+    (level.open_file_cache, level.log_cache, level.quic_host_key, level.resolver, [level.proxy_cache, level.fastcgi_cache, level.scgi_cache, level.uwsgi_cache], level.ssl_certificate_cache, level.ssl_sessions.zone) = value.clone();
 }
 
 fn set_passes(level: &mut Level, ids: Ids, passes: &HashMap<usize, Arc<Proxy>>) {

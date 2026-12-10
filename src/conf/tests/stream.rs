@@ -486,7 +486,7 @@ fn stream_tls_and_proxy_tls_level_values_are_inherited_by_servers_and_applied_as
 fn stream_session_timeout_and_shared_session_cache_are_inherited_by_servers_and_applied_as_before() {
     use crate::conf::stream::{StreamLevel, StreamSessionCache};
     let c = build_text("stream { ssl_session_timeout 2m; ssl_session_cache builtin:100 shared:ST:1m; ssl_stapling_verify on; server { listen 9000; return a; } }").unwrap();
-    let sessions = c.stream[0].sessions;
+    let sessions = &c.stream[0].sessions;
     assert_eq!((sessions.cache, sessions.builtin, sessions.timeout, sessions.zone.is_some()), (true, 100, 120, true));
     assert!(!c.stream[0].stapling.0 && c.stream[0].stapling.1.verify);
     let mut level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..StreamLevel::default() };
@@ -504,8 +504,8 @@ fn stream_allow_and_limit_conn_are_inherited_by_servers_and_applied_as_before() 
     let c = build_text("stream { limit_conn_zone $remote_addr zone=c:1m; allow 127.0.0.1; limit_conn c 2; server { listen 9000; return a; } }").unwrap();
     assert_eq!((c.stream[0].access.len(), c.stream[0].conn_limits.len()), (1, 1));
     let block = parse("limit_conn_zone $remote_addr zone=c:1m;", Path::new("t.conf")).unwrap();
-    let zones: Vec<_> = crate::limit::declare_conn_plain_with(&block, 0, "stream limit_conn", |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::Load| {}).unwrap().into_iter().map(Arc::new).collect();
-    let has = |n: &str| zones.iter().any(|z| z.name() == n);
+    let zones = crate::limit::build_conn_zones(crate::limit::declare_conn_plain_with(&block, 0, crate::limit::Kind::StreamConn, |k| Ok(crate::stream_proxy::template_with(k, &[]).unwrap_or_default()), &mut |_: crate::limit::ZoneLoad| {}).unwrap());
+    let has = |n: &str| zones.iter().any(|z| z.name == n);
     let args = ["c".to_string(), "2".to_string()];
     let top = StreamLevel { access: vec![(crate::geo::net("127.0.0.1"), true)], conn_limits: vec![crate::limit::ConnPlain { zone: "c".into(), max: 2 }], ..StreamLevel::default() };
     let level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..top.clone() };
@@ -566,7 +566,7 @@ fn stream_conn_zones_and_limit_conn_are_read_plain_and_built_once() {
     let text = "events { } stream { limit_conn_zone $remote_addr zone=c:1m; limit_conn_zone $remote_addr zone=d:1m; limit_conn c 1; server { listen 127.0.0.1:9000; return a; } server { listen 127.0.0.1:9001; limit_conn d 2; limit_conn c 3; return a; } }";
     let main = parse(text, Path::new("t.conf")).unwrap();
     let read = super::super::read(&main, Path::new("/p"), &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
-    assert_eq!(read.stream_conn_zones.iter().map(|z| z.name()).collect::<Vec<_>>(), ["c", "d"]);
+    assert_eq!(read.stream_conn_zones.iter().map(|z| z.name.as_str()).collect::<Vec<_>>(), ["c", "d"]);
     let plain = |zone: &str, max: u32| crate::limit::ConnPlain { zone: zone.into(), max };
     assert_eq!(read.stream.iter().map(|r| r.level.conn_limits.clone()).collect::<Vec<_>>(), [vec![plain("c", 1)], vec![plain("d", 2), plain("c", 3)]]);
     let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
@@ -644,7 +644,7 @@ fn stream_maps_are_read_plain_and_built_once_for_every_server() {
     assert_eq!((c.stream.len(), Arc::strong_count(shared)), (3, 3));
     assert!(c.stream.iter().all(|s| Arc::ptr_eq(&s.maps, shared)));
     assert_eq!((shared.0[0].0.as_str(), shared.1[0].0.as_str(), shared.2[0].0.as_str(), shared.3.is_some()), ("m", "g", "s", true));
-    assert_eq!((&c.stream[0].ret, &c.stream[0].conn_limits[0].zone().name(), &c.stream[0].logs[0].condition), (&Some(var("m")), &"z", &Some(var("s"))));
+    assert_eq!((&c.stream[0].ret, &c.stream[0].conn_limits[0].zone().name.as_str(), &c.stream[0].logs[0].condition), (&Some(var("m")), &"z", &Some(var("s"))));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
