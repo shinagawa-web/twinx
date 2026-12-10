@@ -106,7 +106,7 @@ pub(super) fn stream_unimplemented(notes: &mut crate::config::Notes, at: &str, w
     if notes.analyzing() { notes.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
 }
 
-fn unread(d: &Directive) -> String {
+fn unread_error(d: &Directive) -> String {
     format!("{} in {}", if nginx_has(&d.name) { not_implemented(&d.name) } else { Refusal::Unknown.text(&d.name) }, d.at)
 }
 
@@ -614,7 +614,7 @@ pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[Str
         if e.name == "server" && hashed && e.args.iter().skip(1).any(|a| a == "backup") { return Err(format!("balancing method does not support parameter \"backup\" in {}", e.at)) }
         if e.name != "server" {
             note_inside(std::slice::from_ref(e), Some(Context::StreamUpstream), notes)?;
-            if !notes.analyzing() { return Err(unread(e)) }
+            if !notes.analyzing() { return Err(unread_error(e)) }
             continue
         }
         check_directive(e, SUPS)?;
@@ -806,7 +806,7 @@ impl Builder<'_> {
                 let unread = note_inside(std::slice::from_ref(d), Some(context), &mut notes);
                 self.keep(notes);
                 unread?;
-                if !self.analysis { return Err(unread(d)) }
+                if !self.analysis { return Err(unread_error(d)) }
                 continue;
             }
             self.check(d, ctx)?;
