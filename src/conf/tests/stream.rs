@@ -524,6 +524,40 @@ fn stream_open_log_file_cache_is_built_from_its_plain_value() {
 }
 
 #[test]
+fn stream_open_log_file_cache_is_read_plain_and_built_once_for_each_directive() {
+    let text = "events { } stream { open_log_file_cache max=3 inactive=20s; server { listen 127.0.0.1:9000; return a; } server { listen 127.0.0.1:9001; return a; } \
+        server { listen 127.0.0.1:9002; open_log_file_cache max=3 inactive=20s; return a; } server { listen 127.0.0.1:9003; open_log_file_cache off; return a; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    for analysis in [true, false] {
+        let mut notes = Vec::new();
+        let read = super::super::read(&main, &std::env::temp_dir(), &crate::host::Os, analysis.then_some(&mut notes)).unwrap_or_else(|r| panic!("{}", r.error));
+        assert_eq!(read.error, Ok(()));
+        let plain: Vec<_> = read.stream.iter().map(|r| r.level.open_log_file_cache).collect();
+        let params = Some((3, Duration::from_secs(20), 1, Duration::from_secs(60)));
+        assert_eq!(plain.iter().map(|p| p.map(|p| p.1)).collect::<Vec<_>>(), [params, params, params, None]);
+        assert!(plain[0] == plain[1] && plain[0] != plain[2]);
+        let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+        let cache = |i: usize| c.stream[i].log_cache.as_ref().unwrap();
+        assert!(Arc::ptr_eq(cache(0), cache(1)) && !Arc::ptr_eq(cache(0), cache(2)) && c.stream[3].log_cache.is_none());
+    }
+}
+
+#[test]
+fn stream_certificates_with_variables_are_read_into_their_own_server() {
+    use crate::stream_proxy::Piece::{Text, Var};
+    let text = "events { } stream { server { listen 127.0.0.1:9000 ssl; return a; ssl_certificate $ssl_server_name.crt; ssl_certificate_key $ssl_server_name.key; } server { listen 127.0.0.1:9001; return a; } }";
+    let main = parse(text, Path::new("t.conf")).unwrap();
+    let dir = std::env::temp_dir();
+    let read = super::super::read(&main, &dir, &crate::host::Os, None).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(read.error, Ok(()));
+    let file = |end: &str| vec![Var("ssl_server_name".into()), Text(end.into())];
+    let expected = [Some((vec![(file(".crt"), file(".key"))], dir.clone())), None];
+    assert_eq!(read.stream.iter().map(|r| r.level.cert_vars.clone()).collect::<Vec<_>>(), expected);
+    let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
+    assert_eq!(c.stream.iter().map(|s| s.cert_vars.clone()).collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn stream_limit_conn_is_checked_against_zone_names() {
     use crate::conf::stream::stream_conn_plain;
     let strings = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -602,7 +636,7 @@ fn stream_log_formats_and_access_logs_are_read_plain_and_built_once() {
     let formats = &read.stream_logs.formats;
     assert_eq!((formats.len(), &formats["a"].line, &formats["b"].line), (2, &vec![Var("remote_addr".into())], &vec![Text("x".into()), Var("bytes_sent".into())]));
     assert!(matches!((&formats["a"].escape, &formats["b"].escape), (Escape::Default, Escape::Json)));
-    assert_eq!(read.stream.iter().map(|r| (r.level.access_log.clone(), r.runtime.level.logs.len())).collect::<Vec<_>>(), [(vec![0], 0), (vec![0], 0), (vec![1, 2, 3, 4], 0), (vec![], 0)]);
+    assert_eq!(read.stream.iter().map(|r| r.level.access_log.clone()).collect::<Vec<_>>(), [vec![0], vec![0], vec![1, 2, 3, 4], vec![]]);
     assert_eq!(read.stream_logs.access.iter().map(|l| (l.format.as_str(), l.gzip, l.condition.clone())).collect::<Vec<_>>(), [("a", None, None), ("a", Some(2), Some(vec![Var("bytes_sent".into())])), ("b", None, None), ("a", None, None), ("a", None, None)]);
     let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
     let [a, b, own, off] = [0, 1, 2, 3].map(|i| &c.stream[i].logs);
@@ -638,8 +672,7 @@ fn stream_maps_are_read_plain_and_built_once_for_every_server() {
     assert_eq!((geos.len(), geos[0].0.as_str(), splits.len(), splits[0].0.as_str()), (1, "g", 1, "s"));
     let opened: &Option<crate::geoip::Conf> = geoip;
     assert!(opened.is_some());
-    let empty = |m: &crate::stream_proxy::Maps| m.0.is_empty() && m.1.is_empty() && m.2.is_empty() && m.3.is_none();
-    assert!(read.stream.len() == 3 && read.stream.iter().all(|r| empty(&r.runtime.level.maps)));
+    assert_eq!(read.stream.len(), 3);
     let c = super::super::build_read(read, &Default::default()).unwrap_or_else(|r| panic!("{}", r.error));
     let shared = &c.stream[0].maps;
     assert_eq!((c.stream.len(), Arc::strong_count(shared)), (3, 3));

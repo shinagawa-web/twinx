@@ -185,10 +185,16 @@ pub(super) fn log_escape(e: &str) -> Result<Escape, String> {
 }
 
 pub(super) fn log_cache(args: &[String]) -> Result<Option<Arc<Cache>>, String> {
-    Ok(log_cache_params(args)?.map(|(max, inactive, min_uses, valid)| Arc::new(Cache::new(max, inactive, min_uses, valid))))
+    Ok(log_cache_params(args)?.map(log_cache_of))
 }
 
-pub(super) fn log_cache_params(args: &[String]) -> Result<Option<(usize, Duration, u32, Duration)>, String> {
+pub(super) type LogCachePlain = (usize, Duration, u32, Duration);
+
+pub(super) fn log_cache_of((max, inactive, min_uses, valid): LogCachePlain) -> Arc<Cache> {
+    Arc::new(Cache::new(max, inactive, min_uses, valid))
+}
+
+pub(super) fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String> {
     if args[0] == "off" { return Ok(None); }
     let mut values = [("max", 0), ("inactive", 10), ("min_uses", 1), ("valid", 60)];
     for a in args {
