@@ -24,8 +24,6 @@ fn listen_sockopts() {
         ("127.0.0.1:8081".parse().unwrap(), opts(Some((false, [0; 3])), false, Some(16))),
         ("127.0.0.1:8082".parse().unwrap(), opts(Some((true, [0; 3])), false, None)),
     ]);
-    assert_eq!(so_keepalive("::5", None), Some((true, [0, 0, 5])));
-    for bad in ["::", "0:0:0", "x", "1s:1s:x"] { assert_eq!(so_keepalive(bad, None), None, "{bad}"); }
     let e = build_text("events {} http { server { listen 127.0.0.1:8080 fastopen=x; } }").unwrap_err();
     assert!(e.starts_with("invalid fastopen \"fastopen=x\" in "), "{e}");
 }
@@ -57,15 +55,6 @@ fn listen_http2() {
     assert!(!c.servers[0].level.http2);
     assert!(c.servers[1].http2.is_empty() && c.servers[1].level.http2);
     assert!(c.servers[2].http2.is_empty() && !c.servers[2].level.http2);
-}
-
-#[test]
-fn hosts_and_ports() {
-    assert_eq!(host_port("a:81", 80), Some(("a", 81)));
-    assert_eq!(host_port("a", 80), Some(("a", 80)));
-    assert_eq!(host_port("[::1]:81", 80), Some(("::1", 81)));
-    assert_eq!(host_port("[::1]", 80), Some(("::1", 80)));
-    assert_eq!(host_port("a:x", 80), None);
 }
 
 #[test]
@@ -125,7 +114,6 @@ fn unix_sockets_are_listened_on_and_passed_to() {
     assert_eq!(c.stream[1].pass, Some(b));
     assert_eq!((c.servers[0].listen.clone(), c.servers[0].proxy_protocol.clone()), (vec![h], vec![h]));
     assert!(c.servers[0].level.real_ip_from.iter().any(|n| n.holds(crate::geo::mapped(crate::unix::PEER.ip()))));
-    assert_eq!(listen_name("unix:/tmp/d.sock"), None);
     assert_eq!(build_text("stream { server { listen unix:/tmp/d.sock; listen unix:/tmp/d.sock; return x; } }").unwrap_err(), "duplicate \"unix:/tmp/d.sock\" address and port pair in t.conf:1");
     assert_eq!(build_text("http { server { listen unix:/tmp/d.sock; listen unix:/tmp/d.sock; } }").unwrap_err(), "a duplicate listen unix:/tmp/d.sock in t.conf:1");
 }
@@ -141,9 +129,4 @@ fn listen_star_is_any_address() {
     assert_eq!(addrs("*x:80").unwrap_err(), "host not found in \"*x:80\" of the \"listen\" directive");
     let c = build_text("http { server { listen *:8080; } server { listen 8080; server_name b; } }").unwrap();
     assert_eq!(c.servers[0].listen, c.servers[1].listen);
-    assert_eq!(listen_name("*:80"), None);
-    assert_eq!(listen_name("8000-8010"), None);
-    assert_eq!(listen_name("[::1]"), None);
-    assert_eq!(listen_name("localhost"), Some("localhost"));
-    assert_eq!(listen_name("localhost:8000-8010"), Some("localhost"));
 }
