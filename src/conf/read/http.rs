@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
+pub const HTTP_DIRECTIVES: &[Spec] = &[
     ("resolver", SSM | SUPS, 1, usize::MAX, false),
     ("resolver_timeout", SSM | SUPS, 1, 1, false),
     ("tcp_nodelay", SSM, 1, 1, false),
@@ -96,7 +96,7 @@ pub(super) const HTTP_DIRECTIVES: &[Spec] = &[
 ];
 
 #[allow(dead_code)]
-pub(super) const HTTP_NOTES: &[(&str, &str, &str)] = &[
+pub const HTTP_NOTES: &[(&str, &str, &str)] = &[
     (
         "validated",
         "connection_pool_size",
@@ -139,21 +139,21 @@ pub(super) const HTTP_NOTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-pub(super) fn expires(names: &crate::vars::Names, args: &[String]) -> Result<Template, String> {
+pub fn expires(names: &crate::vars::Names, args: &[String]) -> Result<Template, String> {
     let (value, t) = (args.join(" "), Template::parse_in(names, &args.join(" "))?);
     let literal = t.0.iter().all(|p| matches!(p, crate::vars::Part::Text(_)));
     if literal && crate::expires::parse(&value).is_none() { return Err(format!("invalid value \"{value}\"")); }
     Ok(t)
 }
 
-pub(super) fn add_header(names: &crate::vars::Names, args: &[String], at: &str) -> Result<(String, Template, bool, Written), String> {
+pub fn add_header(names: &crate::vars::Names, args: &[String], at: &str) -> Result<(String, Template, bool, Written), String> {
     if let Some(a) = args.get(2).filter(|a| *a != "always") { return Err(format!("invalid parameter \"{a}\"")); }
     let always = args.len() > 2;
     Ok((args[0].clone(), Template::parse_in(names, &args[1])?, always, Written { value: args[1].clone(), at: at.to_string() }))
 }
 
 impl Builder<'_> {
-    pub(super) fn http_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn http_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { headers, trailers, browser, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));

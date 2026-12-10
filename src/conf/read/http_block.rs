@@ -1,7 +1,7 @@
 use super::*;
 
 impl Builder<'_> {
-    pub(super) fn http(&mut self, block: &[Directive], end: &str, error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
+    pub fn http(&mut self, block: &[Directive], end: &str, error_log_id: Option<usize>) -> Result<Vec<ReadServer>, String> {
         let (temp, proxy_temp, fastcgi_temp, scgi_temp, uwsgi_temp) = (self.path("client_body_temp"), self.path("proxy_temp"), self.path("fastcgi_temp"), self.path("scgi_temp"), self.path("uwsgi_temp"));
         let mut ssl = ReadSslTo { session_reuse: true, verify_depth: 1, protocols: [true, true], ..ReadSslTo::default() };
         self.ssl_to_tls(&mut ssl, true, "proxy", true);
@@ -159,6 +159,6 @@ impl Builder<'_> {
     }
 }
 
-pub(super) fn cache_tag(name: &str) -> &'static str {
+pub fn cache_tag(name: &str) -> &'static str {
     ["proxy", "fastcgi", "scgi", "uwsgi"].into_iter().find(|t| name.strip_prefix(t).is_some_and(|r| r.starts_with('_'))).unwrap_or("")
 }

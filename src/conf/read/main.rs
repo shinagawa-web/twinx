@@ -1,19 +1,19 @@
 use super::*;
 
-pub(super) fn user(host: &dyn Host, d: &Directive) -> Result<User, String> {
+pub fn user(host: &dyn Host, d: &Directive) -> Result<User, String> {
     account(host, &d.args[0], d.args.get(1).unwrap_or(&d.args[0]), &format!(" in {}", d.at))
 }
 
-pub(super) fn transparent(level: &[Directive]) -> bool {
+pub fn transparent(level: &[Directive]) -> bool {
     level.iter().any(|d| (d.name.ends_with("_bind") && d.args.get(1).is_some_and(|a| a == "transparent")) || d.block.as_deref().is_some_and(transparent))
 }
 
-pub(super) fn default_user(host: &dyn Host) -> Result<User, String> {
+pub fn default_user(host: &dyn Host) -> Result<User, String> {
     let group = if host.group("nobody").is_err() && host.group("nogroup").is_ok() { "nogroup" } else { "nobody" };
     account(host, "nobody", group, "")
 }
 
-pub(super) fn account(host: &dyn Host, user: &str, group: &str, at: &str) -> Result<User, String> {
+pub fn account(host: &dyn Host, user: &str, group: &str, at: &str) -> Result<User, String> {
     let failed = |call: &str, name: &str, e: std::io::Error| {
         let text = e.to_string();
         let reason = match e.raw_os_error() { Some(0) | None => String::new(), Some(n) => format!(" ({n}: {})", text.split(" (os error").next().unwrap_or_default()) };
@@ -25,7 +25,7 @@ pub(super) fn account(host: &dyn Host, user: &str, group: &str, at: &str) -> Res
     Ok(User { name, uid, gid })
 }
 
-pub(super) fn cpu_affinity(host: &dyn Host, d: &Directive) -> Result<(bool, Vec<Vec<usize>>), String> {
+pub fn cpu_affinity(host: &dyn Host, d: &Directive) -> Result<(bool, Vec<Vec<usize>>), String> {
     let auto = d.args[0] == "auto";
     let given = if auto { &d.args[1..] } else { &d.args[..] };
     if auto && given.len() > 1 { return Err(format!("invalid number of arguments in \"worker_cpu_affinity\" directive in {}", d.at)) }
@@ -42,7 +42,7 @@ pub(super) fn cpu_affinity(host: &dyn Host, d: &Directive) -> Result<(bool, Vec<
     Ok((auto, masks))
 }
 
-pub(super) fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
+pub fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     for d in main.iter().filter(|d| d.name == "thread_pool" && (2..=3).contains(&d.args.len())) {
         if names.contains(&d.args[0]) { return Err(format!("duplicate thread pool \"{}\" in {}", d.args[0], d.at)) }
@@ -66,7 +66,7 @@ pub(super) fn thread_pools(main: &[Directive]) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-pub(super) fn load_module(files: &dyn crate::config::Files, before: &[Directive], d: &Directive, prefix: &Path, journal: &mut Vec<super::journal::Event>, analysis: bool) -> Result<(), String> {
+pub fn load_module(files: &dyn crate::config::Files, before: &[Directive], d: &Directive, prefix: &Path, journal: &mut Vec<super::journal::Event>, analysis: bool) -> Result<(), String> {
     let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let name = file(&d.args[0]);
     if before.iter().any(|b| ["events", "http", "mail", "stream"].contains(&b.name.as_str())) {
@@ -80,13 +80,13 @@ pub(super) fn load_module(files: &dyn crate::config::Files, before: &[Directive]
     Ok(())
 }
 
-pub(super) struct Load {
-    pub(super) path: PathBuf,
-    pub(super) at: String,
+pub struct Load {
+    pub path: PathBuf,
+    pub at: String,
 }
 
 impl Load {
-    pub(super) fn run(self, files: &dyn crate::config::Files) -> Result<(), String> {
+    pub fn run(self, files: &dyn crate::config::Files) -> Result<(), String> {
         use crate::config::Unread;
         let header = match files.bytes(&self.path, Some(64)) {
             Err(Unread::Open(_, text)) => Err(format!("cannot open shared object file: {text}")),

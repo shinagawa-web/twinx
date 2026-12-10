@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const SSI_DIRECTIVES: &[Spec] = &[
+pub const SSI_DIRECTIVES: &[Spec] = &[
     ("ssi", HSL | LIF, 1, 1, false),
     ("ssi_types", HSL, 1, usize::MAX, false),
     ("ssi_last_modified", HSL, 1, 1, false),
@@ -11,7 +11,7 @@ pub(super) const SSI_DIRECTIVES: &[Spec] = &[
 ];
 
 #[allow(dead_code)]
-pub(super) const SSI_NOTES: &[(&str, &str, &str)] = &[
+pub const SSI_NOTES: &[(&str, &str, &str)] = &[
     (
         "validated",
         "ssi_min_file_chunk",
@@ -20,7 +20,7 @@ pub(super) const SSI_NOTES: &[(&str, &str, &str)] = &[
 ];
 
 impl Builder<'_> {
-    pub(super) fn ssi_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub fn ssi_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {

@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Debug, Clone)]
-pub(super) struct MailServer {
+pub struct MailServer {
     pub listen: Vec<SocketAddr>,
     pub sockets: Vec<(SocketAddr, Listening)>,
     pub binds: Vec<SocketAddr>,
@@ -33,12 +33,12 @@ pub(super) struct MailServer {
     pub greeting_delay: Duration,
 }
 
-pub(super) struct MailRead {
+pub struct MailRead {
     pub server: MailServer,
     pub error_log: Vec<super::log::ErrorPlain>,
 }
 
-pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<SocketAddr>, analysis: bool) -> Result<(MailServer, Option<String>), String> {
+pub fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &mut Vec<SocketAddr>, analysis: bool) -> Result<(MailServer, Option<String>), String> {
     use crate::mail::{Protocol, Starttls};
     let inner = d.block.as_deref().unwrap_or_default();
     let mut listen = Vec::new();
@@ -81,7 +81,7 @@ pub(super) fn mail_server(host: &dyn Host, d: &Directive, l: &MailLevel, seen: &
 }
 
 impl Builder<'_> {
-    pub(super) fn mail(&mut self, block: &[Directive]) -> Result<Vec<MailRead>, String> {
+    pub fn mail(&mut self, block: &[Directive]) -> Result<Vec<MailRead>, String> {
         use crate::mail::Starttls;
         let top = self.mail_level(block, MAIL, MailLevel::default())?;
         let mut servers = Vec::new();
@@ -116,7 +116,7 @@ impl Builder<'_> {
         Ok(servers)
     }
 
-    pub(super) fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
+    pub fn mail_level(&mut self, block: &[Directive], ctx: u16, mut l: MailLevel) -> Result<MailLevel, String> {
         use crate::mail::{Protocol, Starttls};
         let (mut caps_set, mut certs_set, mut logs_set, mut headers_set, mut real_set, mut keys_set) = ([false; 3], [false; 2], false, false, false, false);
         for (i, d) in block.iter().enumerate() {

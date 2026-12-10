@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const LOCATION_DIRECTIVES: &[Spec] = &[
+pub const LOCATION_DIRECTIVES: &[Spec] = &[
     ("index", HSL, 1, usize::MAX, false),
     ("try_files", SRV | LOC, 2, usize::MAX, false),
     ("root", HSL | LIF, 1, 1, false),
@@ -12,7 +12,7 @@ pub(super) const LOCATION_DIRECTIVES: &[Spec] = &[
     ("types", HSL, 0, 0, true),
 ];
 
-pub(super) fn nested(kind: &Match, path: &str, around: Option<(Kind, &str)>) -> Result<(), String> {
+pub fn nested(kind: &Match, path: &str, around: Option<(Kind, &str)>) -> Result<(), String> {
     let Some((outer, name)) = around else { return Ok(()) };
     if outer == Kind::Exact { return Err(format!("location \"{path}\" cannot be inside the exact location \"{name}\"")); }
     if outer == Kind::Named { return Err(format!("location \"{path}\" cannot be inside the named location \"{name}\"")); }
@@ -21,7 +21,7 @@ pub(super) fn nested(kind: &Match, path: &str, around: Option<(Kind, &str)>) -> 
     Ok(())
 }
 
-pub(super) fn same_locations(block: &[Directive]) -> Result<(), String> {
+pub fn same_locations(block: &[Directive]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for d in block.iter().filter(|d| d.name == "location") {
         let key = match &d.args[..] {
@@ -34,7 +34,7 @@ pub(super) fn same_locations(block: &[Directive]) -> Result<(), String> {
 }
 
 impl Builder<'_> {
-    pub(super) fn location_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn location_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { pages, types, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

@@ -1,12 +1,12 @@
 use super::*;
 
-pub(super) const MIRROR_DIRECTIVES: &[Spec] = &[
+pub const MIRROR_DIRECTIVES: &[Spec] = &[
     ("mirror", HSL, 1, 1, false),
     ("mirror_request_body", HSL, 1, 1, false),
 ];
 
 impl Builder<'_> {
-    pub(super) fn mirror_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn mirror_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { mirrors, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

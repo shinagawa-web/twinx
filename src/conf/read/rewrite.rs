@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const REWRITE_DIRECTIVES: &[Spec] = &[
+pub const REWRITE_DIRECTIVES: &[Spec] = &[
     ("return", SSRV, 1, 1, false),
     ("set", SSRV, 2, 2, false),
     ("rewrite_log", HSL | SIF | LIF, 1, 1, false),
@@ -12,7 +12,7 @@ pub(super) const REWRITE_DIRECTIVES: &[Spec] = &[
     ("uninitialized_variable_warn", HSL | SIF | LIF, 1, 1, false),
 ];
 
-pub(super) fn set(b: &Builder<'_>, args: &[String], at: &str) -> Result<ReadOp, String> {
+pub fn set(b: &Builder<'_>, args: &[String], at: &str) -> Result<ReadOp, String> {
     let names = &b.names;
     let name = args[0].strip_prefix('$').ok_or_else(|| format!("invalid variable name \"{}\"", args[0]))?;
     if crate::vars::builtin_in(names, name) && !crate::vars::changeable(names, name) { return Err(format!("the duplicate \"{name}\" variable")); }
@@ -25,7 +25,7 @@ pub(super) fn set(b: &Builder<'_>, args: &[String], at: &str) -> Result<ReadOp, 
 }
 
 impl Builder<'_> {
-    pub(super) fn rewrite_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending<'d>) -> Result<bool, String> {
+    pub fn rewrite_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending<'d>) -> Result<bool, String> {
         let Pending { ifs, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

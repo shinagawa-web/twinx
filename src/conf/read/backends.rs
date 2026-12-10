@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const BACKENDS_DIRECTIVES: &[Spec] = &[
+pub const BACKENDS_DIRECTIVES: &[Spec] = &[
     ("proxy_send_lowat", HSL, 1, 1, false),
     ("fastcgi_pass", LOC | LIF, 1, 1, false),
     ("memcached_pass", LOC | LIF, 1, 1, false),
@@ -111,7 +111,7 @@ pub(super) const BACKENDS_DIRECTIVES: &[Spec] = &[
     ("uwsgi_modifier2", HSL, 1, 1, false),
 ];
 
-pub(super) fn fastcgi_traps(block: &[Directive], skips: &Skips, unread: bool, notes: &mut crate::config::Notes) -> Vec<(String, String)> {
+pub fn fastcgi_traps(block: &[Directive], skips: &Skips, unread: bool, notes: &mut crate::config::Notes) -> Vec<(String, String)> {
     fn kept(skips: &Skips, block: &[Directive], name: &str) -> Vec<Skipped> {
         skips.get(&(block.as_ptr() as usize)).map(|k| k.iter().filter(|s| s.name == name).cloned().collect()).unwrap_or_default()
     }
@@ -147,7 +147,7 @@ pub(super) fn fastcgi_traps(block: &[Directive], skips: &Skips, unread: bool, no
 }
 
 impl Builder<'_> {
-    pub(super) fn backends_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn backends_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { grpc_headers, uwsgi_params, scgi_params, fastcgi_params, catch_stderr, fastcgi_hidden, fastcgi_passed, grpc_hidden, grpc_passed, scgi_hidden, scgi_passed, uwsgi_hidden, uwsgi_passed, own_proxy, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));

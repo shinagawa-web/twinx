@@ -1,7 +1,7 @@
 use super::*;
 
 impl Builder<'_> {
-    pub(super) fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str) -> Result<ReadServer, String> {
+    pub fn server(&mut self, block: &[Directive], parent: &ReadLevel, at: &str) -> Result<ReadServer, String> {
         let mut s = ReadServer { listen: Vec::new(), names: Vec::new(), name: "".into(), level: parent.clone(), locations: Vec::new(), children: Vec::new(), ssl: Vec::new(), tls: Default::default(), defaults: Vec::new(), defaults_at: Vec::new(), backlogs: Vec::new(), buffers: Vec::new(), ipv6only_off: Vec::new(), sockopts: Vec::new(), reuseport: Vec::new(), http2: Vec::new(), proxy_protocol: Vec::new(), sockets: Vec::new(), binds: Vec::new(), named: false, at: String::new(), tables: Default::default() };
         self.level(block, SRV, &mut s.level)?;
         self.inherited_zones_check(&s.level)?;
@@ -130,7 +130,7 @@ impl Builder<'_> {
         Ok(s)
     }
 
-    pub(super) fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &ReadLevel, out: &mut Vec<ReadLocation>) -> Result<Vec<usize>, String> {
+    pub fn locations(&mut self, block: &[Directive], around: Option<(Kind, &str)>, parent: &ReadLevel, out: &mut Vec<ReadLocation>) -> Result<Vec<usize>, String> {
         let mut children = Vec::new();
         for d in block.iter().filter(|d| d.name == "location") {
             let mut level = ReadLevel { proxy_id: None, pass_facts: None, grpc: false, scgi: false, fastcgi_id: None, memcached_id: None, stub_status: false, empty_gif: false, mp4: false, flv: false, try_files: None, script: Vec::new(), limit_except: None, ..parent.clone() };
@@ -152,7 +152,7 @@ impl Builder<'_> {
         Ok(children)
     }
 
-    pub(super) fn level(&mut self, block: &[Directive], ctx: u16, level: &mut ReadLevel) -> Result<(), String> {
+    pub fn level(&mut self, block: &[Directive], ctx: u16, level: &mut ReadLevel) -> Result<(), String> {
         if self.analysis { level.take_skipped(block, &self.skips) }
         let mut limit = None;
         let mut p = Pending::default();
