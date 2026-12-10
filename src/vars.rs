@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Local};
 
-pub use twinx_engine::vars::{add_set, add_user, builtin_in, bytes, changeable, nginx_has, plain, Names, Part, Template, Var};
+pub use twinx_engine::vars::{add_set, add_user, builtin_in, bytes, changeable, nginx_has, plain, text, Names, Part, Template, Var};
 
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -441,16 +441,6 @@ fn seconds(took: std::time::Duration) -> String {
 fn ratio((taken, made): (u64, u64)) -> Option<String> {
     let hundredths = taken.checked_mul(100)?.checked_div(made)? + u64::from(taken * 1000 / made % 10 > 4);
     Some(format!("{}.{:02}", hundredths / 100, hundredths % 100))
-}
-
-pub fn text(b: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(b) { return s.to_string() }
-    let mut out = String::with_capacity(b.len());
-    for chunk in b.utf8_chunks() {
-        out.push_str(chunk.valid());
-        out.extend(chunk.invalid().iter().filter_map(|&c| char::from_u32(0x10FF00 + c as u32)));
-    }
-    out
 }
 
 pub fn header(r: &Request, name: &str) -> Option<String> {
