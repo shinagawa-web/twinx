@@ -123,12 +123,11 @@ pub fn test(expr: &str, lookup: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(boo
     let (matched, captures) = match right.strip_prefix('/').and_then(|r| r.strip_suffix('/')) {
         Some(pattern) => {
             let pattern = String::from_utf8(expand(pattern, &lookup, false)?).map_err(|_| ())?;
-            let re = regex::bytes::Regex::new(&pattern).map_err(|_| ())?;
-            match re.captures(&left) {
+            let re = twinx_engine::pattern::BytesRegex::as_written(&pattern).map_err(|_| ())?;
+            match re.captures(&left).map_err(|_| ())? {
                 Some(c) => {
-                    let value = |m: Option<regex::bytes::Match>| m.map_or_else(Vec::new, |m| m.as_bytes().to_vec());
-                    let numbered = (0..c.len()).map(|i| (i.to_string(), value(c.get(i))));
-                    let named = re.capture_names().flatten().map(|n| (n.to_string(), value(c.name(n))));
+                    let numbered = c.iter().enumerate().map(|(i, v)| (i.to_string(), v.clone()));
+                    let named = re.named().into_iter().map(|(i, n)| (n.to_string(), c[i].clone()));
                     (true, numbered.chain(named).collect())
                 }
                 None => (false, Vec::new()),
@@ -207,6 +206,7 @@ mod tests {
         assert!(matched);
         assert_eq!(captures, [("0".to_string(), b"reee".to_vec()), ("1".into(), b"r".to_vec()), ("2".into(), b"eee".to_vec()), ("n".into(), b"eee".to_vec())]);
         assert!(test("", lookup).is_err() && test("$a ~ b", lookup).is_err() && test("$a = /(/", lookup).is_err());
+        assert_eq!(test("$a = /(e)\\1(?!e)/", lookup).unwrap().1[0].1, b"ee");
     }
 
     #[test]

@@ -405,9 +405,9 @@ fn proxy_header_lines(level: &Level, r: &crate::vars::Request, host: Option<Stri
 fn fastcgi_lines(names: &crate::vars::Names, level: &Level, r: &crate::vars::Request) -> Vec<String> {
     let Some(pass) = level.skipped_here("fastcgi_pass").next() else { return Vec::new() };
     let mut lines = vec![format!("fastcgi {}:{} {}", pass.file, pass.line, pass.args.join(" "))];
-    let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| regex::Regex::new(s.args.first()?).ok());
-    let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri)) {
-        Some(c) if c.len() >= 3 => (c.get(1).map_or("", |m| m.as_str()).to_string(), c.get(2).map_or("", |m| m.as_str()).to_string()),
+    let split = level.skipped_inherited("fastcgi_split_path_info").last().and_then(|s| twinx_engine::pattern::Regex::new(s.args.first()?, false).ok());
+    let (mut script, path_info) = match split.as_ref().and_then(|re| re.captures(&r.uri).unwrap_or_default()) {
+        Some(c) if c.len() >= 3 => (c[1].clone(), c[2].clone()),
         _ => (r.uri.clone(), String::new()),
     };
     if script.ends_with('/') && let Some(index) = level.skipped_inherited("fastcgi_index").last().and_then(|s| s.args.first()) {
@@ -481,7 +481,7 @@ fn later(v: &Var, r: &crate::vars::Request) -> bool {
 }
 
 fn default_line(config: &Config, listen: SocketAddr, host: Option<&str>) -> Option<String> {
-    if route::named(config, &listen, host).is_some() { return None }
+    if !matches!(route::named(config, &listen, host), Ok(None)) { return None }
     let server = route::default_server(config, &listen);
     let by = server.defaults_at.iter().find(|(a, _)| *a == listen).map_or_else(|| format!("implicit {listen} (the first server there)"), |(_, at)| format!("{at} {listen}"));
     Some(format!("default_server {by}: no server_name matched \"{}\"", host.unwrap_or_default()))

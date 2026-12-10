@@ -246,8 +246,8 @@ impl Builder<'_> {
                 if d.name == "fastcgi_index" {
                     level.fastcgi_index = Some(d.args[0].clone());
                 } else {
-                    let re = regex::Regex::new(&d.args[0]).map_err(|e| at(format!("pcre2_compile() failed: {e}")))?;
-                    if re.captures_len() != 3 { return Err(at(format!("pattern \"{}\" must have 2 captures", d.args[0]))); }
+                    let re = Regex::new(&d.args[0], false).map_err(at)?;
+                    if re.groups() != 3 { return Err(at(format!("pattern \"{}\" must have 2 captures", d.args[0]))); }
                     level.fastcgi_split_path_info = Some(re);
                 }
                 let (file, line) = d.at.rsplit_once(':').map_or((d.at.as_str(), 0), |(f, l)| (f, l.parse().unwrap_or(0)));
@@ -363,7 +363,7 @@ macro_rules! backends_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [
     pub fastcgi_next_upstream: Vec<String> = vec!["error".into(), "timeout".into()],
     pub fastcgi_param: Vec<(String, Template, bool)>,
     pub fastcgi_catch_stderr: Vec<String>,
-    pub fastcgi_split_path_info: Option<regex::Regex>,
+    pub fastcgi_split_path_info: Option<Regex>,
     pub fastcgi_index: Option<String>,
     pub fastcgi_read_timeout: Duration = Duration::from_secs(60),
     pub fastcgi_buffer_size: K::Size = 4 << 10,

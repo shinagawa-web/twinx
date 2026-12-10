@@ -16,7 +16,7 @@ fn cached(map: &Map, r: &Request, s: &Sent) -> String {
     if let Some(v) = r.shared.geo.lock().unwrap().iter().find(|v| v.0 == key && !map.volatile) { return v.1.clone() }
     if EVALUATING.with_borrow(|e| e.contains(&key)) { return String::new() }
     EVALUATING.with_borrow_mut(|e| e.push(key));
-    let value = map.lookup(&map.source.render(r, s)).map(|(t, captures)| {
+    let value = map.lookup(&map.source.render(r, s), &mut |failed| crate::vars::regex_failed(r, &failed)).map(|(t, captures)| {
         if !captures.is_empty() { r.clear_captures() }
         captures.into_iter().for_each(|(name, value)| r.set_var(&name, value));
         t.render(r, s)
@@ -62,9 +62,9 @@ mod tests {
         let block = crate::config::parse("x exact; ~^(a)(?P<Rest>.*)$ re; default d;", std::path::Path::new("t"), &crate::disk::Disk).unwrap();
         let map = parse("$k", &block, &|v: &str| Ok(v.to_string())).unwrap();
         let pairs = |v: &[(&str, &str)]| v.iter().map(|(n, c)| (n.to_string(), c.to_string())).collect::<Vec<_>>();
-        assert_eq!(map.lookup("abc"), Some((&"re".to_string(), pairs(&[("0", "abc"), ("1", "a"), ("2", "bc"), ("rest", "bc")]))));
-        assert_eq!(map.lookup("x"), Some((&"exact".to_string(), Vec::new())));
-        assert_eq!(map.lookup("z"), Some((&"d".to_string(), Vec::new())));
+        assert_eq!(map.lookup("abc", &mut |_| {}), Some((&"re".to_string(), pairs(&[("0", "abc"), ("1", "a"), ("2", "bc"), ("rest", "bc")]))));
+        assert_eq!(map.lookup("x", &mut |_| {}), Some((&"exact".to_string(), Vec::new())));
+        assert_eq!(map.lookup("z", &mut |_| {}), Some((&"d".to_string(), Vec::new())));
     }
 
     #[test]

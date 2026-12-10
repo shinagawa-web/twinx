@@ -18,8 +18,8 @@ impl Names {
     }
 }
 
-pub fn add_captures(names: &mut Names, re: &regex::Regex) {
-    for name in re.capture_names().flatten() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
+pub fn add_captures(names: &mut Names, re: &crate::pattern::Regex) {
+    for (_, name) in re.named() { if !names.captures.iter().any(|c| c == name) { names.captures.push(name.to_string()) } }
 }
 
 pub fn add_user(user: &mut Vec<String>, name: &str) {
@@ -262,6 +262,16 @@ pub fn bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for c in s.chars() {
         match c as u32 { n @ 0x10FF00.. => out.push(n as u8), _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()) }
+    }
+    out
+}
+
+pub fn text(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b) { return s.to_string() }
+    let mut out = String::with_capacity(b.len());
+    for chunk in b.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().filter_map(|&c| char::from_u32(0x10FF00 + c as u32)));
     }
     out
 }

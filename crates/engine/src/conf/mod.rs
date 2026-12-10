@@ -24,7 +24,7 @@ use crate::log::Format;
 use crate::nginx_directives::Context;
 use crate::pass::{PassGroup, PassModule, PlainPass, proxy_bind};
 pub use crate::pass::PassFacts;
-use crate::pattern::{capture_names, pcre};
+use crate::pattern::{BytesRegex, Regex, capture_names};
 pub use crate::refused::Refused;
 use crate::rewrite::{condition, ret, rewrite};
 pub use crate::rewrite::{Condition, Flag, Rewrite};
@@ -1039,7 +1039,7 @@ pub struct Pending<'d> {
     mirrors: Option<Vec<String>>,
     browser: Option<crate::browser::Browser>,
     subs: Option<Vec<(Template, Template)>>,
-    disables: Option<Vec<regex::Regex>>,
+    disables: Option<Vec<Regex>>,
 }
 
 impl Builder<'_> {

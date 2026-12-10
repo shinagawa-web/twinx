@@ -18,6 +18,7 @@ use crate::conf::{Condition, Config, CookieFlags, CookiePattern, CookieRewrite, 
 use crate::conf::kind::{Kind, Plain, Runtime};
 use twinx_engine::conf::{ConfigOf, LevelOf, OpOf, ServerOf};
 use twinx_engine::pass::PlainPass;
+use twinx_engine::pattern::Failed;
 use twinx_engine::route;
 use crate::vars::{Evaluate, Part, Render, Template};
 use crate::expires;
@@ -622,8 +623,9 @@ pub(crate) async fn connection(config: &Arc<Config>, mut stream: Stream, (listen
             let action = if line_read { "request headers" } else if pipelined { "pipelined request line" } else { "request line" };
             log_at(&default.level, &r, "info", &format!("client timed out (110: Connection timed out) while reading client {action}"), "");
         }
-        let (server, captures) = server(config, listen, r.host.as_deref());
+        let (server, captures, failed) = server(config, listen, r.host.as_deref());
         name_captures(&mut r, captures);
+        let parsed = if let Some(failed) = failed.filter(|_| parsed.is_ok()) { log_at(&server.level, &r, "alert", &failed.0, ""); Err(CLOSED) } else { parsed };
         let parsed = parsed.and_then(|()| if r.headers.len().saturating_sub(origin.as_ref().map_or(0, |o| o.made)) > server.level.max_headers { Err(400) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if to_https { Err(497) } else { Ok(()) });
         let parsed = parsed.and_then(|()| if misdirected(r.ssl.as_deref(), r.host.as_deref(), server.level.ssl_verify_client) { Err(421) } else { Ok(()) });
@@ -1393,6 +1395,7 @@ fn special(status: u16) -> Response {
 
 const REDIRECTS: &[u16] = &[301, 302, 303, 307, 308];
 const MAX_ERROR_PAGES: usize = 10;
+const CLOSED: u16 = 444;
 const TO_HTTPS: &str = "The plain HTTP request was sent to HTTPS port";
 
 fn redirect(status: u16, location: String) -> Response {
@@ -1463,7 +1466,11 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
                 if let Some(said) = &mut s.said {
                     if crate::explain::unknown(cond, to) { said.push(format!("if {} unevaluated {}", written.at, written.value)); continue }
                 }
-                if !holds(to, cond, s.level) { continue }
+                match holds(to, cond, s.level) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(failed) => { K::log_at(s.level, to, "alert", &failed.0); return Stop::Answer(Box::new(special(500))) }
+                }
                 if let Some(said) = &mut s.said { said.push(format!("if {} {}", written.at, written.value)) }
                 s.level = level;
                 s.proxied |= K::passes(level);
@@ -1480,13 +1487,17 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
             OpOf::Rewrite(rw) => rw,
         };
         let notice = |to: &Request, msg: String| if s.level.rewrite_log { K::log_at(s.level, to, "notice", &msg) };
-        let Some(caps) = rw.regex.captures(&to.uri) else {
+        let caps = match rw.regex.captures(&to.uri) {
+            Ok(caps) => caps,
+            Err(failed) => { K::log_at(s.level, to, "alert", &failed.0); return Stop::Answer(Box::new(special(500))) }
+        };
+        let Some(caps) = caps else {
             notice(to, format!("\"{}\" does not match \"{}\"", rw.regex.as_str(), to.uri));
             to.clear_captures();
             continue
         };
         notice(to, format!("\"{}\" matches \"{}\"", rw.regex.as_str(), to.uri));
-        to.set_captures(&rw.regex, &caps);
+        to.set_captures(&rw.regex, caps);
         let (uri, new_args) = replacement(rw, to);
         let uri = if rw.redirect { unescape_redirect(&uri) } else { uri };
         let old = &args(to).get(1..).unwrap_or_default().to_string();
@@ -1521,8 +1532,11 @@ pub(crate) fn script<'a, K: Run>(to: &mut Cow<'_, Request>, ops: &'a [OpOf<K>], 
 }
 
 async fn respond<'a>(server: &'a Server, r: &Request, parsed: Result<(), u16>, (prefix, level, auto): Found<'a>, mut client: Option<&mut Stream>) -> (Box<Response>, &'a Level, Option<Request>) {
+    let unlocated = r.shared.unlocated.swap(false, std::sync::atomic::Ordering::Relaxed);
     match parsed {
+        Err(CLOSED) => return (Box::new(Response { logged: Some(500), ..special(CLOSED) }), level, None),
         Err(status) => return (Box::new(special(status)), level, None),
+        Ok(()) if unlocated => return (Box::new(special(500)), level, None),
         Ok(()) if level.internal && !r.internal() => return (Box::new(special(404)), level, None),
         Ok(()) if auto => return (Box::new(redirect(301, format!("{}/{}", escape_uri(&r.uri), args(r)))), level, None),
         Ok(()) => {}
@@ -3732,7 +3746,7 @@ async fn server_rewrite<'a>(server: &'a Server, to: &mut Cow<'_, Request>, found
     let mut s = Script { proxied: false, ..Script::new(&server.level, false) };
     let stop = script(to, &server.level.script, &mut s);
     match ended(to, s.level, "", stop, client).await {
-        Some(resp) => Err((resp, s.level)),
+        Some(resp) => { to.shared.unlocated.store(false, std::sync::atomic::Ordering::Relaxed); Err((resp, s.level)) }
         None if s.moved => Ok(located(server, to, &to.uri)),
         None => Ok(found),
     }
@@ -3746,14 +3760,14 @@ async fn ended(to: &Request, level: &Level, prefix: &str, stop: Stop<'_>, client
     }
 }
 
-pub fn holds<K: Kind>(r: &Request, cond: &Condition, level: &LevelOf<K>) -> bool {
+pub fn holds<K: Kind>(r: &Request, cond: &Condition, level: &LevelOf<K>) -> Result<bool, Failed> {
     use std::os::unix::fs::PermissionsExt;
     let value = |t: &Template| t.render(r, &Sent::default());
-    match cond {
+    Ok(match cond {
         Condition::Var(var) => !matches!(value(var).as_str(), "" | "0"),
         Condition::Equal(var, to, not) => (value(var) == value(to)) != *not,
-        Condition::Match(var, re, not) => match re.captures(&value(var)) {
-            Some(c) => { r.set_captures(re, &c); !*not }
+        Condition::Match(var, re, not) => match re.captures(&value(var))? {
+            Some(c) => { r.set_captures(re, c); !*not }
             None => { r.clear_captures(); *not }
         },
         Condition::File(path, test, not) => {
@@ -3762,7 +3776,7 @@ pub fn holds<K: Kind>(r: &Request, cond: &Condition, level: &LevelOf<K>) -> bool
             let is = meta.is_ok_and(|m| match test { 'f' => m.is_file(), 'd' => m.is_dir(), 'x' => m.permissions().mode() & 0o111 != 0, _ => true });
             is != *not
         }
-    }
+    })
 }
 
 fn os_path(name: &str) -> PathBuf {
@@ -4294,7 +4308,7 @@ fn gzip_ok(r: &Request, level: &Level, resp: Option<&Response>) -> bool {
     let ua = header(r, "user-agent");
     if !accepts || level.gzip_disable_msie6 && ua.is_some_and(|ua| browser(ua).0) { return false; }
     if !(http11(&r.line) || multiplexed(&r.line) || !level.gzip_http_11) { return false; }
-    let disabled = || ua.is_some_and(|ua| level.gzip_disable.iter().any(|re| re.is_match(ua)));
+    let disabled = || ua.is_some_and(|ua| level.gzip_disable.iter().any(|re| re.is_match(ua).unwrap_or_else(|failed| { log_at(level, r, "alert", &failed.0, ""); true })));
     if header(r, "via").is_none() { return !disabled(); }
     let p = |name: &str| crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == name).is_some_and(|m| level.gzip_proxied & m.1 != 0);
     if p("off") { return false; }
@@ -4711,7 +4725,14 @@ fn location_headers(r: &Request, level: &Level, resp: &mut Response) {
     resp.headers.retain(|h| !hidden(&h.0));
     if hidden("content-type") && !resp.generated { resp.ctype = None; }
     for h in resp.headers.iter_mut().filter(|h| h.0.eq_ignore_ascii_case("set-cookie")) {
-        if let Some(cookie) = rewrite_cookie(r, &h.1, level) { h.1 = cookie; }
+        match rewrite_cookie(r, &h.1, level) {
+            Ok(cookie) => if let Some(cookie) = cookie { h.1 = cookie; },
+            Err(failed) => {
+                log_at(level, r, "alert", &failed.0, "");
+                *resp = Response { upstream: std::mem::take(&mut resp.upstream), ..special(500) };
+                return
+            }
+        }
     }
     resp.relative = !rewrite_redirect(r, level, &mut resp.headers);
 }
@@ -4743,7 +4764,7 @@ fn rewrite_redirect(r: &Request, level: &Level, headers: &mut [(String, String)]
         let location = name.eq_ignore_ascii_case("location");
         let start = if location { Some(0) } else if name.eq_ignore_ascii_case("refresh") { value.to_ascii_lowercase().find("url=").map(|i| i + 4) } else { None };
         let Some(start) = start else { continue };
-        if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, rw, &value[start..], false)) {
+        if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, level, rw, &value[start..], false)) {
             *value = format!("{}{new}", &value[..start]);
             changed |= location;
         }
@@ -4751,26 +4772,28 @@ fn rewrite_redirect(r: &Request, level: &Level, headers: &mut [(String, String)]
     changed
 }
 
-fn rewrite_cookie(r: &Request, cookie: &str, level: &Level) -> Option<String> {
+fn rewrite_cookie(r: &Request, cookie: &str, level: &Level) -> Result<Option<String>, Failed> {
     let mut attrs: Vec<(String, Option<String>)> = cookie.split(';').map(|a| {
         let a = a.trim_start_matches(' ');
         a.split_once('=').map_or((a.trim_end_matches(' ').to_string(), None), |(n, v)| (n.trim_end_matches(' ').to_string(), Some(v.trim_matches(' ').to_string())))
     }).collect();
-    attrs[0].1.as_ref()?;
+    if attrs[0].1.is_none() { return Ok(None) }
     let mut changed = false;
     for (name, value) in attrs.iter_mut().skip(1) {
         let (domain, rules) = match name.to_ascii_lowercase().as_str() { "domain" => (true, &level.proxy_cookie_domain), "path" => (false, &level.proxy_cookie_path), _ => continue };
         let (Some(rules), Some(v)) = (rules, value.as_mut()) else { continue };
-        if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, rw, v, domain)) { (*v, changed) = (new, true); }
+        if let Some(new) = rules.iter().find_map(|rw| cookie_value(r, level, rw, v, domain)) { (*v, changed) = (new, true); }
     }
-    if let Some(rules) = &level.proxy_cookie_flags { changed |= cookie_flags(r, rules, level, &mut attrs); }
-    changed.then(|| attrs.iter().map(|(n, v)| v.as_ref().map_or(n.to_string(), |v| format!("{n}={v}"))).collect::<Vec<_>>().join("; "))
+    if let Some(rules) = &level.proxy_cookie_flags { changed |= cookie_flags(r, rules, level, &mut attrs)?; }
+    Ok(changed.then(|| attrs.iter().map(|(n, v)| v.as_ref().map_or(n.to_string(), |v| format!("{n}={v}"))).collect::<Vec<_>>().join("; ")))
 }
 
-fn cookie_flags(r: &Request, rules: &[CookieFlags], level: &Level, attrs: &mut Vec<(String, Option<String>)>) -> bool {
+fn cookie_flags(r: &Request, rules: &[CookieFlags], level: &Level, attrs: &mut Vec<(String, Option<String>)>) -> Result<bool, Failed> {
     let (sent, name) = (Sent::default(), attrs[0].0.clone());
-    let matches = |rule: &&CookieFlags| match &rule.cookie { CookiePattern::Regex(re) => re.captures(&name).map(|c| r.set_captures(re, &c)).is_some(), CookiePattern::Text(t) => t.render(r, &sent).eq_ignore_ascii_case(&name) };
-    let Some(rule) = rules.iter().find(matches) else { return false };
+    let matches = |rule: &CookieFlags| Ok(match &rule.cookie { CookiePattern::Regex(re) => re.captures(&name)?.map(|c| r.set_captures(re, c)).is_some(), CookiePattern::Text(t) => t.render(r, &sent).eq_ignore_ascii_case(&name) });
+    let mut found = None;
+    for rule in rules { if matches(rule)? { found = Some(rule); break } }
+    let Some(rule) = found else { return Ok(false) };
     let mut bits = 0;
     for f in rule.flags.iter().map(|f| f.render(r, &sent)).filter(|f| !f.is_empty()) {
         match crate::conf::COOKIE_FLAGS.iter().position(|k| k.eq_ignore_ascii_case(&f)) { Some(i) => bits |= 1 << i, None => error_log(level, r, &format!("invalid proxy_cookie_flags flag \"{f}\"")) }
@@ -4783,14 +4806,15 @@ fn cookie_flags(r: &Request, rules: &[CookieFlags], level: &Level, attrs: &mut V
         std::mem::take(&mut set[k]) || !removed[k]
     });
     attrs.extend((0..3).filter(|&k| set[k]).map(|k| (["Secure", "HttpOnly", "SameSite"][k].to_string(), samesite.filter(|_| k == 2).map(String::from))));
-    bits != 0
+    Ok(bits != 0)
 }
 
-fn cookie_value(r: &Request, rw: &CookieRewrite, value: &str, domain: bool) -> Option<String> {
+fn cookie_value(r: &Request, level: &Level, rw: &CookieRewrite, value: &str, domain: bool) -> Option<String> {
     let replacement = || rw.replacement.render(r, &Sent::default());
     match &rw.pattern {
         CookiePattern::Regex(re) => {
-            r.set_captures(re, &re.captures(value)?);
+            let caps = re.captures(value).unwrap_or_else(|failed| { log_at(level, r, "alert", &failed.0, ""); None });
+            r.set_captures(re, caps?);
             Some(replacement())
         }
         CookiePattern::Text(p) if domain => {
@@ -5391,7 +5415,7 @@ fn name_captures(r: &mut Request, captures: Vec<(String, String)>) {
     r.captures = named;
 }
 
-pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> (&'a Server, Vec<(String, String)>) {
+pub fn server<'a>(config: &'a Config, listen: SocketAddr, host: Option<&str>) -> (&'a Server, Vec<(String, String)>, Option<Failed>) {
     route::server(config, &listen, host)
 }
 
@@ -5404,22 +5428,24 @@ pub fn route<'a, K: Kind>(config: &'a ConfigOf<K>, listen: &K::Addr, local: Sock
         upstream_past: None, upstream: Vec::new(), captures: Vec::new(), shared: Default::default(), ssl: None,
     };
     parse(&mut r, head.as_bytes(), &default.level, false)?;
-    let (server, captures) = route::server(config, listen, r.host.as_deref());
+    let (server, captures, failed) = route::server(config, listen, r.host.as_deref());
+    if failed.is_some() { return Err(500) }
     name_captures(&mut r, captures);
     r.server_name = server.name.clone();
+    if route::search(server, &r.uri).3.is_some() { return Err(500) }
     let found = relocated(server, &r);
     Ok((server, found, r))
 }
 
 pub fn relocated<K: Kind>(server: &ServerOf<K>, r: &Request) -> Option<usize> {
-    let (_, found, regex) = route::search(server, &r.uri);
+    let (_, found, regex, _) = route::search(server, &r.uri);
     location_captures(server, regex, r, &r.uri);
     found
 }
 
 fn location_captures<K: Kind>(server: &ServerOf<K>, regex: Option<usize>, r: &Request, uri: &str) {
     if let Some(Match::Regex(re)) = regex.map(|i| &server.locations[i].kind) {
-        if let Some(caps) = re.captures(&crate::vars::bytes(uri)) { r.set_byte_captures(re, &caps); }
+        if let Ok(Some(caps)) = re.captures(&crate::vars::bytes(uri)) { r.set_byte_captures(re, &caps); }
     }
 }
 
@@ -5463,8 +5489,10 @@ fn keepalive(r: &Request) -> bool {
 type Found<'a> = route::Found<'a, Runtime>;
 
 fn located<'a>(server: &'a Server, r: &Request, uri: &str) -> Found<'a> {
-    let (found, _, regex) = route::search(server, uri);
+    let (found, _, regex, failed) = route::search(server, uri);
     location_captures(server, regex, r, uri);
+    r.shared.unlocated.store(failed.is_some(), std::sync::atomic::Ordering::Relaxed);
+    if let Some(failed) = failed { log_at(found.1, r, "alert", &failed.0, ""); }
     (found.0, route::limited(found.1, &r.method).unwrap_or(found.1), found.2)
 }
 
@@ -5622,8 +5650,8 @@ pub(crate) mod tests {
     #[test]
     fn a_background_update_keeps_the_captures_and_variables() {
         let r = crate::vars::tests::request();
-        let re = regex::Regex::new("/(reg)(?P<name>exp)").unwrap();
-        r.set_captures(&re, &re.captures("/regexp.html").unwrap());
+        let re = twinx_engine::pattern::Regex::new("/(reg)(?P<name>exp)", false).unwrap();
+        r.set_captures(&re, re.captures("/regexp.html").unwrap().unwrap());
         r.set_var("v", "1".to_string());
         let u = updater(&r);
         assert!(u.shared.updater && !Arc::ptr_eq(&u.shared, &r.shared));
@@ -10507,7 +10535,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         assert_eq!(refused("http { server { set $proxy_host x; } }"), "\"set\" of the \"$proxy_host\" variable is not implemented by twinx in t:1");
         assert_eq!(refused("http { server { if $a { } } }"), "invalid condition \"$a\" in t:1");
         assert_eq!(refused("http { server { if ($arg_a <> b) { } } }"), "invalid condition \"($arg_a\" in t:1");
-        assert_eq!(refused("http { server { if ($arg_a ~ a( ) { } } }").split(':').next().unwrap(), "invalid regular expression \"a(\"");
+        assert_eq!(refused("http { server { if ($arg_a ~ a( ) { } } }").split(" in t").next().unwrap(), "pcre2_compile() failed: missing closing parenthesis in \"a(\"");
         assert_eq!(refused("http { server { location / { if ($arg_a) { listen 80; } } } }"), "\"listen\" directive is not allowed here in t:1");
     }
 
@@ -10543,7 +10571,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (on, off) = (&config.servers[0].level, &config.servers[0].locations[0].level);
         let (_, r) = request("GET / HTTP/1.0\n\n");
-        let rw = |cookie: &str, level: &Level| rewrite_cookie(&r, cookie, level);
+        let rw = |cookie: &str, level: &Level| rewrite_cookie(&r, cookie, level).unwrap();
         assert_eq!(rw("v=1;domain=.A.org", on).as_deref(), Some("v=1; domain=.b.org"));
         assert_eq!(rw("v=1; Domain = x.COM ;Secure", on).as_deref(), Some("v=1; Domain=x.net; Secure"));
         assert_eq!(rw("v=1; Path=/p/x; Domain=c.org", on).as_deref(), Some("v=1; Path=/localhost/x; Domain=c.org"));
@@ -10725,7 +10753,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let config = crate::conf::build(&crate::config::parse(&format!("events {{ }} {}", text), std::path::Path::new("t"), &crate::disk::Disk).unwrap(), &std::env::temp_dir()).unwrap();
         let (on, off) = (&config.servers[0].level, &config.servers[0].locations[0].level);
         let (_, r) = request("GET /?f=httponly HTTP/1.0\n\n");
-        let rw = |cookie: &str, level: &Level| rewrite_cookie(&r, cookie, level);
+        let rw = |cookie: &str, level: &Level| rewrite_cookie(&r, cookie, level).unwrap();
         assert_eq!(rw("A=1;HttpOnly;samesite", on).as_deref(), Some("A=1; HttpOnly; samesite=Strict; Secure"));
         assert_eq!(rw("bb=1; Secure; HttpOnly; SameSite=None", on).as_deref(), Some("bb=1; HttpOnly"));
         assert_eq!(rw("bb=1", on).as_deref(), Some("bb=1; HttpOnly"));
@@ -10745,7 +10773,7 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
         let proxied = |p: &str| Level { gzip_proxied: crate::conf::GZIP_PROXIED.iter().find(|m| m.0 == p).unwrap().1, ..level.clone() };
         assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &proxied("any")));
         assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nVia: x\n\n", &proxied("expired")));
-        let disabled = Level { gzip_disable: vec![regex::Regex::new("(?i)^curl/").unwrap()], gzip_disable_msie6: true, ..level.clone() };
+        let disabled = Level { gzip_disable: vec![twinx_engine::pattern::Regex::new("^curl/", true).unwrap()], gzip_disable_msie6: true, ..level.clone() };
         assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: CURL/8\n\n", &disabled));
         assert!(!ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)\n\n", &disabled));
         assert!(ok("GET / HTTP/1.1\nHost: a\nAccept-Encoding: gzip\nUser-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)\n\n", &disabled));

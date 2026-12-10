@@ -203,7 +203,7 @@ pub struct StreamLevel {
     pub conn_log_level: usize,
     pub server_name: String,
     pub names: Vec<String>,
-    pub name_regexes: Vec<regex::Regex>,
+    pub name_regexes: Vec<Regex>,
     pub preread: bool,
     pub preread_buffer: u64,
     pub half_close: bool,
@@ -334,7 +334,7 @@ pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, m
                 if p.server_name.is_empty() && p.names.is_empty() && p.name_regexes.is_empty() { p.server_name = n.strip_prefix('.').unwrap_or(n).to_string() }
                 if let Some(re) = n.strip_prefix('~') {
                     if re.is_empty() { return Err(at(format!("empty regex in server name \"{n}\""))) }
-                    p.name_regexes.push(regex::Regex::new(&format!("(?i){}", pcre(re))).map_err(|e| at(format!("invalid regular expression \"{re}\": {e}")))?);
+                    p.name_regexes.push(Regex::new(re, true).map_err(at)?);
                     continue
                 }
                 p.names.push(n.to_ascii_lowercase());
