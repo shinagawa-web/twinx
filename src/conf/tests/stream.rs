@@ -435,9 +435,9 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     assert_eq!(plain.zone, Some(("z".to_string(), 1 << 20)));
     assert_eq!(plain.resolver_timeout, Some(Duration::from_secs(2)));
     assert_eq!(zones.get("z"), Some(&(1 << 20)));
-    let mut before = crate::stream_proxy::Group::new("u".into(), plain.peers.iter().cloned().map(crate::stream_proxy::Peer::built).collect());
+    let mut before = crate::stream_proxy::Group::new("u".into(), plain.peers.iter().cloned().map(crate::stream_proxy::built).collect());
     before.balance = crate::stream_proxy::Balance::Consistent(key.clone(), crate::stream_proxy::points(&plain.peers));
-    before.resolving = plain.resolving.iter().map(|(r, _)| r.clone().built()).collect();
+    before.resolving = plain.resolving.iter().map(|(r, _)| crate::stream_proxy::built_resolving(r.clone())).collect();
     assert_eq!(format!("{:?}", plain.build(&Default::default())), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z 1m;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:3");

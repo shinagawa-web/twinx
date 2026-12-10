@@ -4625,7 +4625,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
     if let Some(to) = accel("x-accel-redirect") { return accel_redirect(resp, to) }
     let kept = cache.map(|_| (resp.ctype.as_deref().map(str::to_string), resp.headers.clone()));
     location_headers(r, level, &mut resp);
-    if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), c.header(&up.peers[i].sticky_id(), |t| t.render(r, &sent), crate::clock::seconds()))) }
+    if let (Some(c), Some(i)) = (&up.sticky_cookie, last) { resp.headers.insert(0, ("Set-Cookie".into(), crate::upstream::cookie_header(c, &crate::upstream::sticky_id(&up.peers[i]), |t| t.render(r, &sent), crate::clock::seconds()))) }
     resp.unconditional = cache.is_none() || scarce;
     let no_cache = any_set(&level.proxy_no_cache);
     let vary = if ignored("vary") { Some(Vec::new()) } else { crate::cache::vary(&resp.upstream) };

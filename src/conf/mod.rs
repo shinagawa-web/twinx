@@ -952,7 +952,7 @@ struct Builder<'a> {
     obsolete: Vec<String>,
     stream_logs: stream::StreamLogs,
     stream_maps: Vec<String>,
-    stream_tables: crate::stream_proxy::Maps,
+    stream_tables: crate::stream_proxy::Maps<crate::geoip::Conf>,
     stream_groups: Vec<stream::StreamUpstream>,
     thread_pools: Vec<String>,
     stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::stream_proxy::Piece>>>,
@@ -1132,7 +1132,7 @@ struct Read {
     mail: Vec<mail::MailRead>,
     stream_conn_zones: Vec<crate::limit::ConnZonePlain<Vec<crate::stream_proxy::Piece>>>,
     stream_logs: stream::StreamLogs,
-    stream_maps: crate::stream_proxy::Maps,
+    stream_maps: crate::stream_proxy::Maps<crate::geoip::Conf>,
     stream_groups: Vec<stream::StreamUpstream>,
 }
 
@@ -1696,29 +1696,6 @@ fn text(t: &Template) -> Option<String> {
     t.0.iter().map(|p| match p { Part::Text(t) => Some(t.as_str()), Part::Var(_) => None }).collect()
 }
 
-pub(crate) fn millis(s: &str) -> Result<Duration, String> {
-    let (b, mut i, mut total, mut value, mut valid, mut step, mut unit) = (s.as_bytes(), 0, 0i64, 0i64, false, 0, false);
-    while i < b.len() {
-        let c = b[i];
-        if c.is_ascii_digit() {
-            value = value.checked_mul(10).and_then(|v| v.checked_add(i64::from(c - b'0'))).ok_or("invalid value")?;
-            (valid, unit, i) = (true, false, i + 1);
-            continue;
-        }
-        if c == b' ' && unit { i += 1; continue; }
-        let (len, order, scale) = match c {
-            b'w' => (1, 1, 604_800_000), b'd' => (1, 2, 86_400_000), b'h' => (1, 3, 3_600_000),
-            b'm' if b.get(i + 1) == Some(&b's') => (2, 6, 1), b'm' => (1, 4, 60_000), b's' => (1, 5, 1000),
-            _ => return Err("invalid value".into()),
-        };
-        if order <= step { return Err("invalid value".into()) }
-        total = value.checked_mul(scale).and_then(|v| total.checked_add(v)).ok_or("invalid value")?;
-        (step, value, unit, i) = (order, 0, true, i + len);
-    }
-    let total = value.checked_mul(1000).and_then(|v| total.checked_add(v)).filter(|_| valid).ok_or("invalid value")?;
-    Ok(Duration::from_millis(total as u64))
-}
-
 fn seconds(s: &str) -> Result<Duration, String> {
     crate::expires::parse_time(s).filter(|t| *t >= 0).map(|t| Duration::from_secs(t as u64)).ok_or_else(|| "invalid value".to_string())
 }
@@ -1816,7 +1793,7 @@ fn atoi(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
 }
 
-pub use twinx_engine::units::size;
+pub use twinx_engine::units::{millis, size};
 use twinx_engine::units::{flag, offset, scaled};
 
 fn pool_size(name: &str, n: u64) -> Result<u64, String> {
