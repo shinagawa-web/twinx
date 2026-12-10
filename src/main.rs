@@ -159,7 +159,7 @@ fn load_read(a: &Args) -> Result<(conf::Config, Vec<(PathBuf, Vec<u8>)>), String
     let text = std::fs::read(&file).map_err(|e| format!("open() \"{}\" failed ({e})", file.display()))?;
     let dir = file.parent().unwrap_or(Path::new(""));
     let refused = |main: &[config::Directive], error: String| twinx_engine::check::first_refusal(main, nginx_directives::Context::Main).unwrap_or(error);
-    let (globals, error) = config::read_up_to_error(&a.globals, Path::new("command line"), dir, &disk::Disk);
+    let (globals, error) = config::read_parameter(&a.globals, dir, &disk::Disk);
     let mut main = globals.directives;
     if let Some(e) = error { return Err(refused(&main, e)) }
     let (parsed, error) = config::read_up_to_error(&text, &file, dir, &disk::Disk);
