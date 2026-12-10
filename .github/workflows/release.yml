@@ -17,7 +17,8 @@ jobs:
   release-tag:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
       - name: Refuse a manual release without a tag
         env:
@@ -27,6 +28,20 @@ jobs:
         run: |
           if [ "$EVENT" = workflow_dispatch ] && [ "$DRY_RUN" != true ] && [ -z "$TAG_INPUT" ]; then
             echo "release: a manual run needs a version tag, or dry_run for the wasm package alone" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ !inputs.dry_run && (inputs.tag || github.ref) || github.ref }}
+          persist-credentials: false
+
+      - name: Refuse a tree whose wasm package has no browser check
+        env:
+          REF: ${{ !inputs.dry_run && inputs.tag || github.ref_name }}
+        run: |
+          if [ -f crates/engine-wasm/Cargo.toml ] && [ -f .github/actions/engine-wasm-package/action.yml ] && [ ! -f crates/engine-wasm/tests/check-package.sh ]; then
+            echo "release: $REF has the twinx-engine wasm package but not its browser check (crates/engine-wasm/tests/check-package.sh), so this workflow cannot publish it; nothing was built or published" >&2
             exit 1
           fi
 
@@ -116,33 +131,25 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo build -p twinx-engine-wasm --target wasm32-unknown-unknown --release --locked
 
-      - name: Run wasm-bindgen and test the package in node and Chrome
+      - name: Package twinx-engine-wasm and test the .tgz in node and Chrome
         id: package
         if: steps.present.outputs.build == 'true'
         uses: ./.github/actions/engine-wasm-package
 
-      - name: Pack the archive and test it unpacked in node and Chrome
+      - name: Take the tested archive
         if: steps.present.outputs.build == 'true'
         env:
           VERSION: ${{ steps.package.outputs.version }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           if [ "$DRY_RUN" != true ] && [ "$TAG" != "v$VERSION" ]; then
             echo "release: the tag $TAG does not match the workspace version $VERSION" >&2
             exit 1
           fi
-          archive="twinx-engine-wasm-$VERSION.tgz"
+          archive=$(basename "$ARCHIVE")
           mkdir -p dist
-          rm -f crates/engine-wasm/pkg/.gitignore
-          packed=$(cd crates/engine-wasm/pkg && npm pack --json --pack-destination "$GITHUB_WORKSPACE/dist" | jq -r ".[0].filename")
-          mv "dist/$packed" "dist/$archive"
-          tar -tzf "dist/$archive"
-          check="$RUNNER_TEMP/unpacked"
-          mkdir -p "$check/pkg" "$check/tests"
-          tar -xzf "dist/$archive" -C "$check/pkg" --strip-components=1
-          cp crates/engine-wasm/tests/smoke.mjs crates/engine-wasm/tests/browser.mjs "$check/tests/"
-          node "$check/tests/smoke.mjs"
-          node "$check/tests/browser.mjs"
+          cp "$ARCHIVE" dist/
           (cd dist && sha256sum "$archive" > "$archive.sha256")
           cat "dist/$archive.sha256"
 
@@ -202,8 +209,17 @@ jobs:
               print(f"npm install ./{wasm}")
               print("```")
               print()
-              print("Loading changed after v0.10.0, whose package worked only in node: the package is now an ES module, and it must be "
-                    "initialised once before any call. In a browser with Vite:")
+              print("The package is an ES module and must be initialised once before any call (v0.10.0 was for node only and is "
+                    "loaded with require, without this step). In a page that serves the package's files next to it:")
+              print()
+              print("```html")
+              print('<script type="module">')
+              print('import init, { parse } from "./twinx_engine_wasm.js";')
+              print("await init();")
+              print("</script>")
+              print("```")
+              print()
+              print("With Vite:")
               print()
               print("```js")
               print('import init, { parse } from "@shinagawa-web/twinx-engine";')

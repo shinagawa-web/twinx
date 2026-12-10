@@ -6,7 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-const pkg = new URL("../pkg/", import.meta.url);
+const name = "@shinagawa-web/twinx-engine";
+const manifest = new URL(import.meta.resolve(`${name}/package.json`));
+const { exports } = JSON.parse(readFileSync(manifest, "utf8"));
+const script = exports?.["."]?.default;
+const wasm = exports?.["./twinx_engine_wasm_bg.wasm"];
+assert.ok(script, "package.json does not export the package's script");
+assert.ok(wasm, "package.json does not export twinx_engine_wasm_bg.wasm");
+const served = (path) => new URL(path, "http://127.0.0.1/pkg/").pathname;
 const chrome =
   process.env.CHROME ??
   (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "google-chrome");
@@ -36,8 +43,9 @@ const report = (body) => fetch("/report", { method: "POST", body: JSON.stringify
 addEventListener("error", (e) => report({ error: e.message ? e.message + " at " + e.filename + ":" + e.lineno : "cannot load " + (e.target.src || "the module script") }), true);
 addEventListener("unhandledrejection", (e) => report({ error: String(e.reason) }));
 </script>
+<script type="importmap">${JSON.stringify({ imports: { [name]: served(script) } })}</script>
 <script type="module">
-import init, * as engine from "/pkg/twinx_engine_wasm.js";
+import init, * as engine from "${name}";
 await init();
 report({ result: (${calls})(engine) });
 </script>
@@ -45,8 +53,8 @@ report({ result: (${calls})(engine) });
 
 const files = {
   "/": ["text/html; charset=utf-8", () => page],
-  "/pkg/twinx_engine_wasm.js": ["text/javascript", () => readFileSync(new URL("twinx_engine_wasm.js", pkg))],
-  "/pkg/twinx_engine_wasm_bg.wasm": ["application/wasm", () => readFileSync(new URL("twinx_engine_wasm_bg.wasm", pkg))],
+  [served(script)]: ["text/javascript", () => readFileSync(new URL(script, manifest))],
+  [served(wasm)]: ["application/wasm", () => readFileSync(new URL(wasm, manifest))],
 };
 
 const reported = Promise.withResolvers();
@@ -86,8 +94,20 @@ const browser = spawn(
     "--use-mock-keychain",
     `http://127.0.0.1:${server.address().port}/`,
   ],
-  { stdio: ["ignore", "ignore", "pipe"] },
+  { stdio: ["ignore", "ignore", "pipe"], detached: true },
 );
+let groupKilled = false;
+const killGroup = () => {
+  if (groupKilled || browser.pid === undefined) return;
+  groupKilled = true;
+  try {
+    process.kill(-browser.pid, "SIGKILL");
+  } catch (error) {
+    if (error.code !== "ESRCH" && error.code !== "EPERM") throw error;
+  }
+};
+process.once("exit", killGroup);
+for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => process.exit(1));
 let stderr = "";
 browser.stderr.on("data", (data) => (stderr += data));
 const exited = new Promise((resolve) => {
@@ -96,6 +116,7 @@ const exited = new Promise((resolve) => {
     resolve();
   });
   browser.once("exit", (code, signal) => {
+    killGroup();
     reported.reject(new Error(`Chrome ended (${code ?? signal}) before the page reported\n${stderr}`));
     resolve();
   });
@@ -125,18 +146,17 @@ try {
   report = await reported.promise;
 } finally {
   clearTimeout(timer);
-  browser.kill();
-  const force = setTimeout(() => browser.kill("SIGKILL"), 5_000);
+  killGroup();
   await exited;
-  clearTimeout(force);
+  browser.stderr.destroy();
   server.closeAllConnections();
   server.close();
   await removeProfile();
 }
 assert.equal(report.error, undefined, `the page failed to load the package: ${report.error}`);
 
-const engine = await import(new URL("twinx_engine_wasm.js", pkg));
-engine.initSync({ module: readFileSync(new URL("twinx_engine_wasm_bg.wasm", pkg)) });
+const engine = await import(name);
+engine.initSync({ module: readFileSync(new URL(import.meta.resolve(`${name}/twinx_engine_wasm_bg.wasm`))) });
 const expected = JSON.parse(JSON.stringify(calls(engine)));
 assert.deepEqual(report.result, expected);
 assert.deepEqual(report.result.afterIncludeLoop, report.result.include);

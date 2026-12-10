@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import * as engine from "@shinagawa-web/twinx-engine";
 
-const pkg = new URL("../pkg/", import.meta.url);
-const engine = await import(new URL("twinx_engine_wasm.js", pkg));
-engine.initSync({ module: readFileSync(new URL("twinx_engine_wasm_bg.wasm", pkg)) });
-const meta = JSON.parse(readFileSync(new URL("package.json", pkg), "utf8"));
-
+const manifest = new URL(import.meta.resolve("@shinagawa-web/twinx-engine/package.json"));
+const meta = JSON.parse(readFileSync(manifest, "utf8"));
 assert.equal(meta.name, "@shinagawa-web/twinx-engine");
+assert.equal(meta.type, "module", "package.json must say \"type\": \"module\"");
+const installed = readdirSync(new URL(".", manifest)).sort();
+assert.deepEqual(installed, [
+  "package.json",
+  "twinx_engine_wasm.d.ts",
+  "twinx_engine_wasm.js",
+  "twinx_engine_wasm_bg.wasm",
+  "twinx_engine_wasm_bg.wasm.d.ts",
+]);
+for (const path of [meta.main, meta.types, meta.exports["."].types]) assert.ok(installed.includes(path.replace("./", "")), `${path} is not in the package`);
+
+const wasm = import.meta.resolve("@shinagawa-web/twinx-engine/twinx_engine_wasm_bg.wasm");
+engine.initSync({ module: readFileSync(new URL(wasm)) });
 assert.deepEqual(engine.version(), { engine: meta.version, nginx: "1.30.6" });
 
 const tree = engine.parse(
