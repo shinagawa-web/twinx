@@ -305,7 +305,7 @@ fn expanded(conf: &str, dir: &Path) -> String {
 fn every_configuration_of_the_test_files_is_checked_as_it_replays() {
     let dir = analysis_dir("test-files");
     std::fs::create_dir_all(&dir).unwrap();
-    let (mut accepted, mut refused) = (0, 0);
+    let (mut accepted, mut refused, mut failed) = (0, 0, Vec::new());
     for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "t") { continue }
@@ -313,10 +313,15 @@ fn every_configuration_of_the_test_files_is_checked_as_it_replays() {
         for conf in confs(&text).iter().filter(|c| c.contains("events")) {
             let mut notes = crate::config::Notes::taking();
             let Ok(parsed) = crate::config::read_noting(&expanded(conf, &dir), &path, &dir, &crate::disk::Disk, &mut notes) else { continue };
-            let count = if checks_as_it_replays(&parsed.directives, &dir, &crate::host::Os, notes.into_vec()) { &mut accepted } else { &mut refused };
-            *count += 1;
+            let same = std::panic::AssertUnwindSafe(|| checks_as_it_replays(&parsed.directives, &dir, &crate::host::Os, notes.into_vec()));
+            match std::panic::catch_unwind(same) {
+                Ok(true) => accepted += 1,
+                Ok(false) => refused += 1,
+                Err(_) => failed.push(format!("{}: {conf}", path.display())),
+            }
         }
     }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(accepted > 2000 && refused > 50, "{accepted} accepted, {refused} refused");
 }
 
