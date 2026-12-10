@@ -6,3 +6,6 @@ publish = false
 
 [dependencies]
 regex = { version = "1.13.2", default-features = false, features = ["perf", "std", "unicode-case", "unicode-gencat", "unicode-perl"] }
+tokio = "1"
+libc = "0.2"
+tls = { package = "rustls", version = "0.23" }
