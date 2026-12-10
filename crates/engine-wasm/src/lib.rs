@@ -180,7 +180,7 @@ impl Host for Page<'_> {
     fn group(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
     fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<SocketAddr>> { Err(std::io::ErrorKind::Unsupported.into()) }
     fn addrinfo(&self, _: &str) -> Vec<IpAddr> { Vec::new() }
-    fn trial_map(&self, _: u64) -> Result<Box<dyn core::any::Any>, String> { Ok(Box::new(())) }
+    fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String> { twinx_engine::host::sized_only(size) }
     fn files(&self) -> &dyn Files { self.0 }
 }
 

@@ -66,14 +66,12 @@ pub fn missing_points(points: &[(u32, usize)], weights: impl Iterator<Item = u64
     Some(total(weights)).filter(|w| w.wrapping_mul(POINTS) != 0).map(unallocated)
 }
 
-const ADDRESS_SPACE: u64 = 1 << 47;
-
 pub fn points_fit(weights: impl Iterator<Item = u64>) -> Result<(), String> {
     let weights: Vec<u64> = weights.collect();
     let weight = total(weights.iter().copied());
     if weight.wrapping_mul(POINTS) == 0 { return Ok(()) }
     let bytes = weights.iter().try_fold(0u64, |sum, w| sum.checked_add(*w)).and_then(|w| w.checked_mul(POINTS * 16));
-    bytes.filter(|b| *b < ADDRESS_SPACE).map(drop).ok_or_else(|| unallocated(weight))
+    bytes.filter(|b| *b < crate::host::ADDRESS_SPACE).map(drop).ok_or_else(|| unallocated(weight))
 }
 
 pub fn chash_points<'a>(peers: impl Iterator<Item = (usize, &'a str, u64)>) -> Result<Vec<(u32, usize)>, String> {

@@ -1,5 +1,12 @@
 use core::net::{IpAddr, SocketAddr};
 
+pub const ADDRESS_SPACE: u64 = 1 << 47;
+
+pub fn sized_only(size: u64) -> Result<Box<dyn core::any::Any>, String> {
+    if size < ADDRESS_SPACE { return Ok(Box::new(())) }
+    Err(format!("mmap(MAP_ANON|MAP_SHARED, {size}) failed (Cannot allocate memory (os error 12))"))
+}
+
 pub trait Host {
     fn asks_system(&self) -> bool { true }
     fn only_checks(&self) -> bool { false }
