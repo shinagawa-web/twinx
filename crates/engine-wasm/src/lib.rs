@@ -404,6 +404,13 @@ mod tests {
         MapFiles::new(list.iter().map(|p| (p.to_string(), String::new())).collect())
     }
 
+    #[test]
+    fn a_directive_over_several_lines_is_given_the_line_of_its_first_word() {
+        let conf = "{\"m\":\"http\\n{\\n listen\\n 80\\n ;\\n}\\n\"}";
+        assert_eq!(parse_json(conf, "m"), "{\"directives\":[{\"name\":\"http\",\"args\":[],\"block\":[{\"name\":\"listen\",\"args\":[\"80\"],\"block\":null,\"at\":{\"file\":\"m\",\"line\":3}}],\"at\":{\"file\":\"m\",\"line\":1}}]}");
+        assert_eq!(check_json(conf, "m"), "{\"error\":{\"message\":\"\\\"listen\\\" directive is not allowed here\",\"file\":\"m\",\"line\":3},\"notes\":[]}");
+    }
+
     fn glob(f: &MapFiles, pattern: &str) -> Vec<String> {
         f.glob(Path::new(pattern)).unwrap().into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
     }

@@ -11,5 +11,5 @@ pub fn read(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, files: &impl Files)
 }
 
 pub fn read_in(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files) -> Result<Parsed, String> {
-    read_noting(text, file, dir, files, &mut Notes::default())
+    read_as_nginx(text, file, dir, files)
 }

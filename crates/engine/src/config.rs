@@ -56,16 +56,17 @@ pub fn tokenize(b: &[u8]) -> Result<Vec<(Tok, usize)>, (String, usize)> {
                 out.push((Tok::Word(unescape(utf8(&raw, start)?)), start));
             }
             _ => {
-                let (start, mut raw, mut var) = (i, Vec::new(), false);
+                let (start, first, mut raw, mut var) = (i, line, Vec::new(), false);
                 while i < b.len() && !b" \t\r\n;".contains(&b[i]) {
                     let opens = b[i] == b'{' && i > start && b[i - 1] == b'$';
-                    if !var && !opens && b"{}".contains(&b[i]) { break; }
+                    if !var && !opens && b[i] == b'{' { break; }
                     if b[i] == b'\\' && i + 1 < b.len() { raw.push(b[i]); i += 1; }
+                    line += (b[i] == b'\n') as usize;
                     var = (var && b[i] != b'}') || opens;
                     raw.push(b[i]);
                     i += 1;
                 }
-                out.push((Tok::Word(unescape(utf8(&raw, line)?)), line));
+                out.push((Tok::Word(unescape(utf8(&raw, first)?)), first));
                 continue;
             }
         }
@@ -161,12 +162,26 @@ pub fn read_in(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, file
 }
 
 pub fn read_noting(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files, notes: &mut Notes) -> Result<Parsed, String> {
+    read_lines(text.as_ref(), file, dir, files, LineOf::FirstWord, notes)
+}
+
+pub fn read_as_nginx(text: &(impl AsRef<[u8]> + ?Sized), file: &Path, dir: &Path, files: &impl Files) -> Result<Parsed, String> {
+    read_lines(text.as_ref(), file, dir, files, LineOf::LastToken, &mut Notes::default())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LineOf {
+    FirstWord,
+    LastToken,
+}
+
+fn read_lines(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, notes: &mut Notes) -> Result<Parsed, String> {
     let mut read = Vec::new();
-    let directives = walk(text.as_ref(), file, dir, files, &mut read, notes)?;
+    let directives = walk(text, file, dir, files, line_of, &mut read, notes)?;
     Ok(Parsed { directives, read })
 }
 
-fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
+fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, line_of: LineOf, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
     let at = |line: usize| format!("{}:{}", file.display(), line);
     let toks = tokenize(text).map_err(|(msg, line)| format!("{msg} in {}", at(line)))?;
     let mut stack: Vec<Vec<Directive>> = vec![Vec::new()];
@@ -178,10 +193,11 @@ fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, read: &mut Vec
                 let c = if tok == Tok::Semi { ';' } else { '{' };
                 if words.is_empty() { return Err(format!("unexpected \"{c}\" in {}", at(line))); }
                 let first = words.remove(0);
+                let here = at(if line_of == LineOf::FirstWord { first.1 } else { line });
                 if first.0 == "include" {
-                    if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {}", at(first.1))); }
-                    if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {}", at(first.1))); }
-                    let included = include(&words.pop().unwrap().0, dir, &at(first.1), files, read, notes)?;
+                    if tok == Tok::Open { return Err(format!("directive \"include\" is not terminated by \";\" in {here}")); }
+                    if words.len() != 1 { return Err(format!("invalid number of arguments in \"include\" directive in {here}")); }
+                    let included = include(&words.pop().unwrap().0, dir, &here, files, line_of, read, notes)?;
                     stack.last_mut().unwrap().extend(included);
                     continue;
                 }
@@ -189,7 +205,7 @@ fn walk(text: &[u8], file: &Path, dir: &Path, files: &impl Files, read: &mut Vec
                     name: first.0,
                     args: words.drain(..).map(|w| w.0).collect(),
                     block: (tok == Tok::Open).then(Vec::new),
-                    at: at(first.1),
+                    at: here,
                 };
                 stack.last_mut().unwrap().push(d);
                 if tok == Tok::Open { stack.push(Vec::new()); }
@@ -240,7 +256,7 @@ impl Notes {
     }
 }
 
-fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
+fn include(name: &str, dir: &Path, at: &str, source: &impl Files, line_of: LineOf, read: &mut Vec<(PathBuf, Vec<u8>)>, notes: &mut Notes) -> Result<Vec<Directive>, String> {
     let path = dir.join(name);
     let files = if path.to_string_lossy().contains(['*', '?', '[']) {
         match source.glob(&path) {
@@ -257,7 +273,7 @@ fn include(name: &str, dir: &Path, at: &str, source: &impl Files, read: &mut Vec
             Err(e) => return Err(format!("{e} in {at}")),
         };
         read.push((file.clone(), text.clone()));
-        out.extend(walk(&text, &file, dir, source, read, notes)?);
+        out.extend(walk(&text, &file, dir, source, line_of, read, notes)?);
     }
     Ok(out)
 }
@@ -370,6 +386,27 @@ mod tests {
     }
 
     #[test]
+    fn the_line_is_that_of_the_first_word_or_as_nginx_of_the_last_token() {
+        let files = Mem(vec![("/c/a.conf", "\na\n1\n;\n")]);
+        let text = "http\n{\n b\n  'x\ny'\n ;\n include\n a.conf\n ;\n}\n";
+        let (main, dir) = (Path::new("/c/main.conf"), Path::new("/c"));
+        let lines = |p: Parsed| {
+            let http = &p.directives[0];
+            std::iter::once(http).chain(http.block.as_ref().unwrap()).map(|d| d.at.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(lines(read(text, main, &files).unwrap()), ["/c/main.conf:1", "/c/main.conf:3", "/c/a.conf:2"]);
+        assert_eq!(lines(read_as_nginx(text, main, dir, &files).unwrap()), ["/c/main.conf:2", "/c/main.conf:6", "/c/a.conf:4"]);
+        for (text, message) in [
+            ("include\nmissing.conf\n;\n", "open() \"/c/missing.conf\" failed (2: No such file or directory)"),
+            ("include\na\nb;\n", "invalid number of arguments in \"include\" directive"),
+            ("include\na.conf\n{ }\n", "directive \"include\" is not terminated by \";\""),
+        ] {
+            assert_eq!(read(text, main, &files), Err(format!("{message} in /c/main.conf:1")));
+            assert_eq!(read_as_nginx(text, main, dir, &files), Err(format!("{message} in /c/main.conf:3")));
+        }
+    }
+
+    #[test]
     fn read_lists_included_files_in_read_order() {
         let files = Mem(vec![("/c/b.conf", "b;\n"), ("/c/a.conf", "a;\ninclude b.conf;\n"), ("/c/z.conf", "z;\n")]);
         let parsed = read("http {\n include a.conf;\n}\ninclude z.conf;\n", Path::new("/c/main.conf"), &files).unwrap();
@@ -468,6 +505,25 @@ mod tests {
         let d = p("a \"b\nc\" 'd\r\ne';\nf;").unwrap();
         assert_eq!(d[0].args, ["b\nc", "d\r\ne"]);
         assert_eq!((d[1].name.as_str(), d[1].at.as_str()), ("f", "t.conf:4"));
+    }
+
+    #[test]
+    fn a_closing_brace_ends_a_block_only_where_a_word_can_start() {
+        assert_eq!(args("a b}c d} e}};"), ["b}c", "d}", "e}}"]);
+        assert_eq!(args("a ${v}} $v} b\\}c;"), ["${v}}", "$v}", "b\\}c"]);
+        assert_eq!(args("a x} { }"), ["x}"]);
+        assert_eq!(args("a x}{}"), ["x}"]);
+        let d = p("a {b c};}\nd;").unwrap();
+        assert_eq!(d[0].block.as_ref().unwrap()[0].args, ["c}"]);
+        assert_eq!((d[1].name.as_str(), d[1].at.as_str()), ("d", "t.conf:2"));
+    }
+
+    #[test]
+    fn an_escaped_newline_stays_in_an_unquoted_word_and_counts_as_a_line() {
+        let d = p("a b\\\nc \\\nd;\ne\\\nf;\ng;").unwrap();
+        assert_eq!(d[0].args, ["b\\\nc", "\\\nd"]);
+        let got: Vec<(&str, &str)> = d.iter().map(|d| (d.name.as_str(), d.at.as_str())).collect();
+        assert_eq!(got, [("a", "t.conf:1"), ("e\\\nf", "t.conf:4"), ("g", "t.conf:6")]);
     }
 
     #[test]

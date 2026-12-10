@@ -583,7 +583,9 @@ impl Level {
     pub fn skipped_inherited<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Skipped> {
         self.skipped.iter().filter(move |s| s.name == name)
     }
+}
 
+impl<K: kind::Kind> LevelOf<K> {
     fn take_skipped(&mut self, block: &[Directive], table: &Skips) {
         let own = table.get(&(block.as_ptr() as usize)).cloned().unwrap_or_default();
         self.skipped.retain(|s| !own.iter().any(|o| o.name == s.name));
@@ -707,6 +709,14 @@ pub type Location = LocationOf<kind::Runtime>;
 pub type Server = ServerOf<kind::Runtime>;
 pub type Config = ConfigOf<kind::Runtime>;
 
+type Reading = kind::Runtime;
+type ReadLevel = LevelOf<Reading>;
+type ReadOp = OpOf<Reading>;
+type ReadSslTo = SslToOf<Reading>;
+type ReadLocation = LocationOf<Reading>;
+type ReadServer = ServerOf<Reading>;
+type ReadConfig = ConfigOf<Reading>;
+
 macro_rules! level {
     ([$next:ident $($rest:ident)*] $($fields:tt)*) => { $next! { [$($rest)*] $($fields)* } };
     ([] $( $(#[$attr:meta])* $vis:vis $name:ident : $ty:ty $(= $default:expr)? , )*) => {
@@ -716,9 +726,9 @@ macro_rules! level {
             pub of: std::marker::PhantomData<K>,
         }
 
-        impl Level {
-            pub fn nginx() -> Level {
-                Level { $($( $name: $default, )?)* ..Level::default() }
+        impl<K: kind::Kind + Default> LevelOf<K> {
+            pub fn nginx() -> LevelOf<K> {
+                LevelOf { $($( $name: $default, )?)* ..LevelOf::default() }
             }
         }
 
@@ -1059,7 +1069,7 @@ fn build_levels(main: &[Directive], prefix: &Path, host: &dyn Host, unprovided: 
 }
 
 struct Read {
-    config: Config,
+    config: ReadConfig,
     journal: Vec<journal::Event>,
     names: crate::vars::Names,
     set: Vec<String>,
@@ -1111,7 +1121,7 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     let combined = Format { line: Template::parse_in(&crate::vars::Names { analyzing: analysis, ..Default::default() }, COMBINED)?, escape: Escape::Default };
     let formats = HashMap::from([("combined".to_string(), combined)]);
     let mut b = Builder { prefix, host, analysis, unread, notes: std::cell::RefCell::new(notes), formats, logs: Default::default(), upstreams: HashMap::new(), zones: HashMap::new(), implicit: Default::default(), errors: Vec::new(), temp_paths: Vec::new(), location: String::new(), location_no_uri: false, listens: HashMap::new(), ssl_zones: HashMap::new(), limit_zones: Vec::new(), conn_zones: Vec::new(), ignored: Vec::new(), obsolete: Vec::new(), stream_logs: Default::default(), stream_maps: Vec::new(), stream_tables: Default::default(), stream_groups: Vec::new(), stream_conn_zones: Vec::new(), streams: Vec::new(), mails: Vec::new(), resolvers: HashMap::new(), quic_keys: HashMap::new(), passes: HashMap::new(), limits: Default::default(), access_logs: HashMap::new(), error_logs: HashMap::new(), cert_caches: HashMap::new(), clients: Vec::new(), stream_clients: 0, names: crate::vars::Names { user, analyzing: analysis, ..Default::default() }, set: Vec::new(), skips, geoip: None, journal: Vec::new(), thread_pools, later: Vec::new() };
-    let mut config = Config { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Vec::new(), alert_logs: Vec::new(), crit_logs: Vec::new(), notice_logs: Vec::new(), warn_logs: Vec::new(), logs: Vec::new(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Vec::new(), stream: Vec::new(), upstreams: Vec::new(), caches: Vec::new(), user_variables: Vec::new(), capture_variables: Vec::new() };
+    let mut config = ReadConfig { daemon: true, pid: prefix.join("logs/nginx.pid"), lock_file: prefix.join("logs/nginx.lock"), rlimit_nofile: None, rlimit_core: None, priority: 0, cpu_affinity: None, master_process: true, shutdown_timeout: None, timer_resolution: Duration::ZERO, working_directory: None, env: Vec::new(), user: None, warnings: Vec::new(), ignored: Vec::new(), conflicts: Vec::new(), emerg_logs: Default::default(), alert_logs: Default::default(), crit_logs: Default::default(), notice_logs: Default::default(), warn_logs: Default::default(), logs: Default::default(), connections: 512, workers: 1, quic_bpf: false, transparent: transparent(main), temp_paths: Vec::new(), servers: Vec::new(), mail: Default::default(), stream: Default::default(), upstreams: Default::default(), caches: Default::default(), user_variables: Vec::new(), capture_variables: Vec::new() };
     let error = fill(main, prefix, &mut b, &mut config);
     config.user_variables = b.names.user.clone();
     config.capture_variables = b.names.captures.clone();
@@ -1169,7 +1179,7 @@ fn inheritable(main: &[Directive]) -> Result<bool, String> {
     main.iter().find(|d| d.name == "ssl_object_cache_inheritable").map_or(Ok(true), |d| flag(d).map_err(|e| format!("{e} in {}", d.at)))
 }
 
-fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Config) -> Result<(), String> {
+fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut ReadConfig) -> Result<(), String> {
     inheritable(main)?;
     for d in main.iter().filter(|d| d.name == "error_log") {
         b.check(d, MAIN)?;
@@ -1384,7 +1394,7 @@ struct Pending<'d> {
     pages: Option<Vec<ErrorPage>>,
     types: Option<HashMap<String, String>>,
     ifs: Vec<(usize, &'d Directive)>,
-    auth_sets: Option<Vec<Op>>,
+    auth_sets: Option<Vec<ReadOp>>,
     limit_args: Vec<Vec<String>>,
     conn_args: Vec<Vec<String>>,
     real_from: Option<Vec<crate::geo::Net>>,
@@ -1411,7 +1421,7 @@ impl Builder<'_> {
         check_directive(d, ctx)
     }
 
-    fn ssl_to(&self, d: &Directive, rest: &str, s: &mut SslTo) -> Result<(), String> {
+    fn ssl_to(&self, d: &Directive, rest: &str, s: &mut ReadSslTo) -> Result<(), String> {
         let a = &d.args[0];
         match rest {
             "session_reuse" => s.session_reuse = flag(d)?,
@@ -1455,7 +1465,7 @@ impl Builder<'_> {
         if self.analysis { self.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
     }
 
-    fn ssl_to_tls(&mut self, s: &mut SslTo, used: bool, module: &str, own: bool) {
+    fn ssl_to_tls(&mut self, s: &mut ReadSslTo, used: bool, module: &str, own: bool) {
         let after = s.tls_id.filter(|_| !own);
         if after.is_some_and(|id| self.clients[id]) { return }
         let names = s.certificate.clone().zip(s.certificate_key.clone()).filter(|(c, _)| !c.0.is_empty());
