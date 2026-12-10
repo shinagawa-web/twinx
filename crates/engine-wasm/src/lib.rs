@@ -1,13 +1,16 @@
-use core::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use twinx_engine::config::{self, Directive, Files};
+use twinx_engine::addr::Socket;
+use twinx_engine::conf;
+use twinx_engine::config::{self, Directive, Files, Note};
+use twinx_engine::explain::{self, Ask, Chosen, Setting};
 use twinx_engine::host::Host;
 use twinx_engine::nginx_directives::{Args, Context, NGINX_DIRECTIVES};
 use twinx_engine::nginx_variables::NGINX_VARIABLES;
-use twinx_engine::report::{self, Said};
+use twinx_engine::report::{self, Analysis, Said};
 use wasm_bindgen::prelude::*;
 
 pub const NGINX_VERSION: &str = "1.30.6";
@@ -44,6 +47,44 @@ export interface CheckAnswer {
   wrapped: boolean;
 }
 
+export interface ExplainRequest {
+  scheme: "http" | "https";
+  host: string;
+  port?: number | null;
+  method: string;
+  path: string;
+  headers?: Record<string, string> | null;
+}
+
+export interface Setting extends Place {
+  name: string;
+  value: string;
+}
+
+export interface ExplainServer extends Place {
+  reason: "exact" | "wildcard" | "regex" | "default_server" | "first";
+  name: string | null;
+  address: string | null;
+  default_at: Place | null;
+}
+
+export interface ExplainLocation extends Place {
+  reason: "exact" | "prefix" | "prefix_no_regex" | "regex";
+  args: string[];
+  adds_slash: boolean;
+}
+
+export interface ExplainAnswer {
+  error: Message | null;
+  notes: Message[];
+  status: number | null;
+  server: ExplainServer | null;
+  location: ExplainLocation | null;
+  settings: Setting[];
+  not_evaluated: Setting[];
+  may_differ: boolean;
+}
+
 export interface NginxDirective {
   name: string;
   module: string;
@@ -69,6 +110,8 @@ export interface Version {
 extern "C" {
     #[wasm_bindgen(js_namespace = JSON, js_name = stringify)]
     fn json_stringify(value: &JsValue) -> JsValue;
+    #[wasm_bindgen(catch, js_namespace = JSON, js_name = stringify)]
+    fn json_stringify_any(value: &JsValue) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_namespace = JSON, js_name = parse)]
     fn json_parse(text: &str) -> JsValue;
 }
@@ -83,6 +126,13 @@ pub fn parse(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, mai
 pub fn check(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str) -> JsValue {
     let text = json_stringify(&files).as_string().unwrap_or_default();
     json_parse(&check_json(&text, main))
+}
+
+#[wasm_bindgen(unchecked_return_type = "ExplainAnswer")]
+pub fn explain(#[wasm_bindgen(unchecked_param_type = "Files")] files: JsValue, main: &str, #[wasm_bindgen(unchecked_param_type = "ExplainRequest")] request: JsValue) -> JsValue {
+    let text = json_stringify(&files).as_string().unwrap_or_default();
+    let request = json_stringify_any(&request).ok().and_then(|v| v.as_string()).unwrap_or_default();
+    json_parse(&explain_json(&text, main, &request))
 }
 
 #[wasm_bindgen(unchecked_return_type = "NginxDirective[]")]
@@ -107,6 +157,8 @@ pub const MAX_NESTED: usize = 32;
 pub const MAX_TEXT: usize = 4 << 20;
 
 const READ_COST: usize = 64;
+
+const NOT_FILES: &str = "files must be an object that maps paths to text";
 
 pub struct MapFiles {
     files: BTreeMap<String, String>,
@@ -253,26 +305,38 @@ fn class(p: &[char]) -> Option<Class<'_>> {
 pub fn read_files(json: &str) -> Option<BTreeMap<String, String>> {
     let mut r = Reader { s: json.chars().collect(), i: 0 };
     let mut out = BTreeMap::new();
-    r.skip_ws();
-    r.eat('{')?;
-    r.skip_ws();
-    if r.eat('}').is_none() {
-        loop {
-            r.skip_ws();
-            let k = r.string()?;
-            r.skip_ws();
-            r.eat(':')?;
-            r.skip_ws();
-            let v = r.string()?;
-            out.insert(k, v);
-            r.skip_ws();
-            if r.eat(',').is_some() { continue; }
-            r.eat('}')?;
-            break;
-        }
-    }
-    r.skip_ws();
+    r.object(|r, k| { out.insert(k, r.string()?); Some(()) })?;
     (r.i == r.s.len()).then_some(out)
+}
+
+pub fn read_request(json: &str) -> Result<Ask, String> {
+    let mut r = Reader { s: json.chars().collect(), i: 0 };
+    let (mut scheme, mut host, mut method, mut path, mut port, mut headers) = (None, None, None, None, None, Vec::new());
+    let read = r.object(|r, k| {
+        match k.as_str() {
+            "scheme" => scheme = Some(r.string()?),
+            "host" => host = Some(r.string()?),
+            "method" => method = Some(r.string()?),
+            "path" => path = Some(r.string()?),
+            "port" if r.null().is_none() => port = Some(r.number()?),
+            "headers" if r.null().is_none() => r.object(|r, k| { headers.push((k, r.string()?)); Some(()) })?,
+            "port" | "headers" => {}
+            _ => return None,
+        }
+        Some(())
+    });
+    let read = read.filter(|()| r.i == r.s.len());
+    let (Some(()), Some(scheme), Some(host), Some(method), Some(target)) = (read, scheme, host, method, path) else {
+        return Err("request must be an object with scheme, host, method and path, and perhaps port and headers".into())
+    };
+    let default = match scheme.as_str() { "http" => 80, "https" => 443, _ => return Err(format!("invalid scheme \"{scheme}\" in the request")) };
+    let broken = |s: &str| s.contains(['\r', '\n']);
+    if [&host, &method, &target].into_iter().any(|s| broken(s)) || headers.iter().any(|(n, v)| broken(n) || broken(v)) { return Err("line break in the request".into()) }
+    if method.is_empty() || method.contains(' ') { return Err(format!("invalid method \"{method}\" in the request")) }
+    if let Some((n, _)) = headers.iter().find(|(n, _)| n.contains(':')) { return Err(format!("invalid header name \"{n}\" in the request")) }
+    let host = if host.parse::<Ipv6Addr>().is_ok() { format!("[{host}]") } else { host };
+    let authority = port.map_or_else(|| host.clone(), |p: u16| format!("{host}:{p}"));
+    Ok(Ask { method, host, authority, port: port.unwrap_or(default), target, headers })
 }
 
 struct Reader {
@@ -287,6 +351,38 @@ impl Reader {
 
     fn eat(&mut self, c: char) -> Option<()> {
         (self.s.get(self.i) == Some(&c)).then(|| self.i += 1)
+    }
+
+    fn object(&mut self, mut field: impl FnMut(&mut Reader, String) -> Option<()>) -> Option<()> {
+        self.skip_ws();
+        self.eat('{')?;
+        self.skip_ws();
+        if self.eat('}').is_none() {
+            loop {
+                self.skip_ws();
+                let k = self.string()?;
+                self.skip_ws();
+                self.eat(':')?;
+                self.skip_ws();
+                field(self, k)?;
+                self.skip_ws();
+                if self.eat(',').is_some() { continue; }
+                self.eat('}')?;
+                break;
+            }
+        }
+        self.skip_ws();
+        Some(())
+    }
+
+    fn null(&mut self) -> Option<()> {
+        (self.s.get(self.i..self.i + 4)? == ['n', 'u', 'l', 'l']).then(|| self.i += 4)
+    }
+
+    fn number(&mut self) -> Option<u16> {
+        let digits: String = self.s[self.i..].iter().take_while(|c| c.is_ascii_digit()).collect();
+        self.i += digits.len();
+        digits.parse().ok()
     }
 
     fn hex4(&mut self) -> Option<u32> {
@@ -402,7 +498,7 @@ fn error_json(message: &str) -> String {
 }
 
 fn parse_files(files_json: &str, main: &str) -> Result<Vec<Directive>, String> {
-    let map = read_files(files_json).ok_or("files must be an object that maps paths to text")?;
+    let map = read_files(files_json).ok_or(NOT_FILES)?;
     let files = MapFiles::new(map);
     let (text, _open) = files.read(Path::new(main))?;
     config::parse(&text, Path::new(main), &files)
@@ -414,7 +510,7 @@ fn said_json(said: &Said) -> String {
 }
 
 fn check_files(files_json: &str, main: &str) -> Result<report::Report, String> {
-    let map = read_files(files_json).ok_or("files must be an object that maps paths to text")?;
+    let map = read_files(files_json).ok_or(NOT_FILES)?;
     let files = MapFiles::new(map);
     let (text, _open) = files.read(Path::new(main))?;
     Ok(report::check(&text, Path::new(main), &files, &Page(&files)))
@@ -422,14 +518,7 @@ fn check_files(files_json: &str, main: &str) -> Result<report::Report, String> {
 
 pub fn check_json(files_json: &str, main: &str) -> String {
     let report = check_files(files_json, main).unwrap_or_else(|e| report::Report { included: 0, wrapped: None, error: Some(Said { message: e, at: None }), notes: Vec::new(), ignored: Vec::new(), warnings: Vec::new(), conflicts: Vec::new(), refused: true });
-    let notes: Vec<String> = report
-        .notes
-        .iter()
-        .map(|n| {
-            let (file, line) = split_at(&n.at);
-            format!("{{\"message\":{},{}}}", quote(&n.what), at_json(file, line))
-        })
-        .collect();
+    let notes: Vec<String> = report.notes.iter().map(note_json).collect();
     let list = |said: &[Said]| said.iter().map(said_json).collect::<Vec<_>>().join(",");
     format!(
         "{{\"error\":{},\"notes\":[{}],\"warnings\":[{}],\"ignored\":[{}],\"conflicts\":[{}],\"refused\":{},\"wrapped\":{}}}",
@@ -441,6 +530,66 @@ pub fn check_json(files_json: &str, main: &str) -> String {
         report.refused,
         report.wrapped.is_some()
     )
+}
+
+fn note_json(n: &Note) -> String {
+    let (file, line) = split_at(&n.at);
+    format!("{{\"message\":{},{}}}", quote(&n.what), at_json(file, line))
+}
+
+fn place_json(at: Option<&str>) -> String {
+    let (file, line) = at.map_or((None, None), split_at);
+    at_json(file, line)
+}
+
+fn settings_json(list: &[Setting]) -> String {
+    list.iter().map(|s| format!("{{\"name\":{},\"value\":{},{}}}", quote(s.name), quote(&s.value), place_json(s.at.as_deref()))).collect::<Vec<_>>().join(",")
+}
+
+fn chosen_json(c: &Chosen<'_>) -> String {
+    let text = |s: Option<String>| s.map_or("null".into(), |s| quote(&s));
+    let server = format!(
+        "{{{},\"reason\":{},\"name\":{},\"address\":{},\"default_at\":{}}}",
+        place_json(Some(&c.server.at)),
+        quote(c.server_reason()),
+        text(c.named.map(explain::name)),
+        text(Some(c.on).filter(|a| !a.is_stand_in()).map(|a| a.to_string())),
+        c.default_at().map_or("null".into(), |at| format!("{{{}}}", place_json(Some(at))))
+    );
+    let location = c.location.map_or("null".into(), |l| {
+        let args: Vec<String> = l.args.iter().map(|a| quote(a)).collect();
+        format!("{{{},\"reason\":{},\"args\":[{}],\"adds_slash\":{}}}", place_json(Some(&l.at)), quote(explain::location_reason(l)), args.join(","), c.adds_slash)
+    });
+    format!("\"server\":{server},\"location\":{location},\"settings\":[{}]", settings_json(&c.settings()))
+}
+
+const NOTHING: &str = "\"server\":null,\"location\":null,\"settings\":[]";
+
+pub fn explain_json(files_json: &str, main: &str, request_json: &str) -> String {
+    let answer = |error: Option<&Said>, notes: &[Note], status: Option<u16>, chosen: &str, open: &[Setting], differs: bool| format!(
+        "{{\"error\":{},\"notes\":[{}],\"status\":{},{chosen},\"not_evaluated\":[{}],\"may_differ\":{differs}}}",
+        error.map_or("null".into(), said_json),
+        notes.iter().map(note_json).collect::<Vec<_>>().join(","),
+        status.map_or("null".into(), |s| s.to_string()),
+        settings_json(open)
+    );
+    let failed = |message: String, notes: &[Note]| answer(Some(&Said { message, at: None }), notes, None, NOTHING, &[], false);
+    let ask = match read_request(request_json) { Ok(ask) => ask, Err(e) => return failed(e, &[]) };
+    let Some(map) = read_files(files_json) else { return failed(NOT_FILES.into(), &[]) };
+    let files = MapFiles::new(map);
+    let (text, _open) = match files.read(Path::new(main)) { Ok(read) => read, Err(e) => return failed(e, &[]) };
+    let Analysis { answer: accepted, notes, .. } = report::analyze(&text, Path::new(main), &files, &Page(&files), conf::accept);
+    let accepted = match accepted { Ok(a) => a, Err(refused) => return answer(Some(&Said::from(refused.error)), &notes, None, NOTHING, &[], false) };
+    let unread = conf::unread_includes(&notes);
+    match explain::choose(&accepted.config, &ask) {
+        Err(e) => answer(Some(&Said { message: e, at: None }), &notes, None, NOTHING, &[], unread),
+        Ok(Err(status)) => answer(None, &notes, Some(status), NOTHING, &[], unread),
+        Ok(Ok(c)) => {
+            let open = c.not_evaluated();
+            let addresses = accepted.config.servers.iter().flat_map(|s| &s.listen).any(|a| a.is_stand_in() && a != c.on && matches!(a, Socket::Inet(a) if a.port() == ask.port));
+            answer(None, &notes, None, &chosen_json(&c), &open, unread || addresses || !open.is_empty())
+        }
+    }
 }
 
 pub fn parse_json(files_json: &str, main: &str) -> String {
@@ -544,6 +693,36 @@ mod tests {
         let conf = "{\"m\":\"http\\n{\\n listen\\n 80\\n ;\\n}\\n\"}";
         assert_eq!(parse_json(conf, "m"), "{\"directives\":[{\"name\":\"http\",\"args\":[],\"block\":[{\"name\":\"listen\",\"args\":[\"80\"],\"block\":null,\"at\":{\"file\":\"m\",\"line\":3}}],\"at\":{\"file\":\"m\",\"line\":1}}]}");
         assert_eq!(check_json(conf, "m"), answer(r#"{"message":"\"listen\" directive is not allowed here","file":"m","line":3}"#, "", true));
+    }
+
+    #[test]
+    fn a_request_is_explained_with_places_and_reasons() {
+        let conf = format!("{{\"m\":{}}}", quote("events { }\nhttp {\nserver {\nlisten 80;\nserver_name *.a.example;\nroot /srv;\nlocation ^~ /b/ {\ntry_files $uri /c;\n}\n}\n}\n"));
+        assert_eq!(
+            explain_json(&conf, "m", r#"{"scheme":"http","host":"www.a.example","method":"GET","path":"/b/x?q=1"}"#),
+            concat!(
+                r#"{"error":null,"notes":[],"status":null,"server":{"file":"m","line":3,"reason":"wildcard","name":"*.a.example","address":"0.0.0.0:80","default_at":null},"#,
+                r#""location":{"file":"m","line":7,"reason":"prefix_no_regex","args":["^~","/b/"],"adds_slash":false},"#,
+                r#""settings":[{"name":"root","value":"/srv","file":"m","line":6},{"name":"index","value":"index.html","file":null,"line":null},{"name":"try_files","value":"$uri /c","file":"m","line":8}],"#,
+                r#""not_evaluated":[{"name":"try_files","value":"$uri /c","file":"m","line":8}],"may_differ":true}"#
+            )
+        );
+        let none = |error: &str, status: &str| format!(r#"{{"error":{error},"notes":[],"status":{status},"server":null,"location":null,"settings":[],"not_evaluated":[],"may_differ":false}}"#);
+        assert_eq!(explain_json(&conf, "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/../x"}"#), none("null", "400"));
+        assert_eq!(explain_json(&conf, "m", r#"{"scheme":"https","host":"a","method":"GET","path":"/"}"#), none(r#"{"message":"no server listens on port 443","file":null,"line":null}"#, "null"));
+        assert_eq!(explain_json("{\"m\":\"events { }\\nhttp {\\nproxy_timeout 1s;\\n}\"}", "m", r#"{"scheme":"http","host":"a","method":"GET","path":"/"}"#), none(r#"{"message":"\"proxy_timeout\" directive is not allowed here","file":"m","line":3}"#, "null"));
+    }
+
+    #[test]
+    fn a_request_is_read_strictly() {
+        let read = |json: &str| read_request(json).map(|a| (a.host, a.authority, a.port, a.headers.len()));
+        assert_eq!(read(r#"{"scheme":"https","host":"::1","port":null,"method":"GET","path":"/","headers":null}"#), Ok(("[::1]".into(), "[::1]".into(), 443, 0)));
+        assert_eq!(read(r#"{"scheme":"http","host":"a","port":8080,"method":"GET","path":"/","headers":{"X":"y"}}"#), Ok(("a".into(), "a:8080".into(), 8080, 1)));
+        for json in ["", "null", "[]", "{}", r#"{"scheme":"http","host":"a","method":"GET"}"#, r#"{"scheme":"ftp","host":"a","method":"GET","path":"/"}"#] { assert!(read(json).is_err(), "{json}") }
+        for more in [r#""port":65536"#, r#""port":-1"#, r#""port":80.5"#, r#""port":"80""#, r#""extra":1"#, r#""headers":[]"#, r#""headers":{"a":{}}"#, r#""headers":{"a":"b\nc: d"}"#, r#""headers":{"a:b":"c"}"#, r#""method":"GET /x""#, r#""path":"/ HTTP/1.1\r\nX: y""#] {
+            let json = format!(r#"{{"scheme":"http","host":"a","method":"GET","path":"/",{more}}}"#);
+            assert!(read(&json).is_err(), "{json}");
+        }
     }
 
     fn glob(f: &MapFiles, pattern: &str) -> Vec<String> {

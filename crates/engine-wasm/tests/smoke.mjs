@@ -84,6 +84,22 @@ assert.deepEqual(
   },
 );
 
+const site = { "nginx.conf": "events { }\nhttp {\n    include conf.d/*.conf;\n}\n", "conf.d/site.conf": "server {\n    listen 80 default_server;\n    root /srv;\n    location ~ \\.php$ {\n        return 403;\n    }\n}\n" };
+const denied = { name: "return", value: "403", file: "conf.d/site.conf", line: 5 };
+assert.deepEqual(engine.explain(site, "nginx.conf", { scheme: "http", host: "example.com", method: "GET", path: "/a.php?b" }), {
+  error: null,
+  notes: [],
+  status: null,
+  server: { file: "conf.d/site.conf", line: 1, reason: "default_server", name: null, address: "0.0.0.0:80", default_at: { file: "conf.d/site.conf", line: 2 } },
+  location: { file: "conf.d/site.conf", line: 4, reason: "regex", args: ["~", "\\.php$"], adds_slash: false },
+  settings: [
+    { name: "root", value: "/srv", file: "conf.d/site.conf", line: 3 },
+    { name: "index", value: "index.html", file: null, line: null },
+  ],
+  not_evaluated: [denied],
+  may_differ: true,
+});
+
 const numbers = readFileSync("numbers.tsv", "utf8").trimEnd().split("\n").map((row) => row.split("\t"));
 assert.ok(numbers.length > 400, `${numbers.length} rows of numbers.tsv`);
 for (const [text, error] of numbers) assert.equal(engine.check({ "t.conf": text }, "t.conf").error?.message ?? "", error, text);

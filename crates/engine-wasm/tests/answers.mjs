@@ -11,29 +11,41 @@ const [commands, ...natives] = readFileSync(process.argv[2], "utf8").trimEnd().s
 
 const failed = [];
 const standIn = /(^|[^0-9.])0\.(?!0\.0\.0)\d+\.\d+\.\d+/;
-const check = (text, from) => {
+const call = (text, from, ask) => {
   let answer;
   try {
-    answer = engine.check({ [main]: text }, main);
+    answer = ask(text);
   } catch (error) {
     failed.push(`${from}: ${error}\n${text.slice(0, 500)}`);
   }
   if (answer && standIn.test(JSON.stringify(answer)) && !standIn.test(text)) failed.push(`${from}: shows a stand-in address\n${JSON.stringify(answer)}`);
   return answer;
 };
+const check = (text, from) => call(text, from, () => engine.check({ [main]: text }, main));
+const explain = (text, from, request) => call(text, from, () => engine.explain({ [main]: text }, main, request));
+const root = { scheme: "http", host: "localhost", method: "GET", path: "/" };
 const report = (what) => assert.equal(failed.length, 0, `${failed.length} ${what}\n${failed.slice(0, 20).join("\n\n")}`);
 const seconds = (from) => ((performance.now() - from) / 1000).toFixed(1);
 
 let start = performance.now();
 let refused = 0;
-for (const [path, text, native] of natives) {
+const explained = { requests: 0, chosen: 0, located: 0 };
+for (const [path, text, native, requests] of natives) {
   const answer = check(text, path);
   refused += answer?.refused ? 1 : 0;
   if (answer && !isDeepStrictEqual(answer, native)) failed.push(`${path}\nwasm:   ${JSON.stringify(answer)}\nnative: ${JSON.stringify(native)}\n${text.slice(0, 500)}`);
+  for (const [request, expected] of requests) {
+    const got = explain(text, path, request);
+    explained.requests++;
+    explained.chosen += got?.server ? 1 : 0;
+    explained.located += got?.location ? 1 : 0;
+    if (got && !isDeepStrictEqual(got, expected)) failed.push(`${path} ${JSON.stringify(request)}\nwasm:   ${JSON.stringify(got)}\nnative: ${JSON.stringify(expected)}\n${text.slice(0, 500)}`);
+  }
 }
 report("configurations of the test files are answered differently");
+assert.ok(explained.chosen > 5000 && explained.located > 2500, JSON.stringify(explained));
 assert.ok(natives.length > 2000 && refused > 50, `${natives.length} configurations, ${refused} refused`);
-console.log(`answers: ${natives.length} configurations of the test files, ${refused} refused, the same as native, in ${seconds(start)} s`);
+console.log(`answers: ${natives.length} configurations of the test files, ${refused} refused, ${explained.requests} requests explained, ${explained.chosen} with a server, ${explained.located} with a location, the same as native, in ${seconds(start)} s`);
 
 const around = {
   Main: [],
@@ -65,7 +77,9 @@ for (const [name, context, most, block] of commands) {
     for (const [i, value] of (n === 0 ? [""] : n > most ? odd.slice(0, 2) : odd).entries()) {
       const args = Array.from({ length: n }, (_, k) => quote(k + 1 < n && i > 2 ? ["$a", "1"][i % 2] : value)).join(" ");
       const end = block ? (i % 2 ? `{ ${quote(value)} ${quote(value)}; }` : "{ }") : ";";
-      check(placed(context, `${name} ${args}${end}`), `${name} in ${context}`);
+      const text = placed(context, `${name} ${args}${end}`);
+      check(text, `${name} in ${context}`);
+      explain(text, `explain ${name} in ${context}`, root);
       count++;
     }
   }
@@ -89,7 +103,10 @@ const deep = {
   "a large weight in stream": placed("StreamUpstream", "hash $remote_addr consistent;\nserver 127.0.0.1:1 weight=100000000;"),
   "a large weight in http": placed("HttpUpstream", "hash $remote_addr consistent;\nserver 127.0.0.1:1 weight=100000000;"),
 };
-for (const [what, text] of Object.entries(deep)) check(text, what);
+for (const [what, text] of Object.entries(deep)) {
+  check(text, what);
+  explain(text, `explain ${what}`, root);
+}
 let files = { [main]: "events { }\ninclude nginx.conf;\n" };
 assert.match(engine.check(files, main).error.message, /Too many open files/);
 files = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [i ? `/t/f${i}` : main, i < 59 ? `include f${i + 1};\n`.repeat(2) : "a;"]));
@@ -131,3 +148,31 @@ assert.equal(engine.check({ [main]: typical }, main).error, null);
 start = performance.now();
 for (let i = 0; i < 200; i++) engine.check({ [main]: typical }, main);
 console.log(`answers: ${((performance.now() - start) / 200).toFixed(2)} ms for a typical configuration, ${wasm.length} bytes of wasm, ${gzipSync(wasm, { level: 9 }).length} gzipped`);
+
+const site = `events { }
+http {
+    server { listen 80; listen [::]:80; listen a.example:80; listen unix:/t/s; server_name ~^(?<n>.+)\\.example$ *.b "";
+        location / { } location = / { } location /p/ { proxy_pass http://127.0.0.1:1; } location ~ ^/(.*)\\.php$ { } location ~* \u00e9 { } }
+}
+`;
+const long = "x".repeat(1_000_000);
+const texts = ["", " ", "/", "a", "a b", "/\0", "\0", "\r\n", "/\r\nHost: b", "/..", "/../..", "/a/../../b", "/a/./../b/", "//", "/%", "/%0", "/%zz", "/%00", "/%ff%fe", "/%c3%a9", "/\u00e9", "/\u3042", "\u3042", "\ud800", "/\ud800", "/?", "/#", "/?#", "?", "#", "*", "http://", "http://a", "http://[/", "http://a?b", "[", "]", "[]", "[::1]", "::1", "[::1", "a:b", "a:", ":", "a:99999", ".", "..", "a..b", "*.b", "/p", "/x.php", long, `/${long}`, "/a".repeat(500_000), "/..".repeat(300_000), "/%41".repeat(250_000)];
+const requests = [undefined, null, 0, 1n, "", "x", true, [], {}, () => 1, Symbol("a"), new Map(), [[[[]]]], JSON.parse("[".repeat(5000) + "]".repeat(5000)), { ...root, more: JSON.parse("[".repeat(5000) + "]".repeat(5000)) }];
+const loop = { ...root };
+loop.headers = loop;
+requests.push(loop);
+for (const key of ["scheme", "host", "method", "path"]) for (const value of [...texts, undefined, null, 1, 1n, {}, []]) requests.push({ ...root, [key]: value });
+for (const port of [undefined, null, 0, 80, 81, 65535, 65536, -1, 0.5, 1e21, NaN, Infinity, "80", "", {}, []]) requests.push({ ...root, port });
+for (const value of texts) requests.push({ ...root, headers: { [value]: "a" } }, { ...root, headers: { Host: value } }, { ...root, headers: { "X-A": value } });
+for (const headers of [null, 1, "", [], ["a"], { a: 1 }, { a: null }, { a: {} }, { Host: "a", host: "b" }, Object.fromEntries(Array.from({ length: 20000 }, (_, i) => [`x-${i}`, "a"]))]) requests.push({ ...root, headers });
+start = performance.now();
+const outcomes = { error: 0, status: 0, server: 0 };
+for (const [i, request] of requests.entries()) {
+  const answer = explain(site, `odd request ${i}`, request);
+  const given = ["error", "status", "server"].filter((key) => answer?.[key]);
+  if (given.length === 1) outcomes[given[0]]++;
+  else failed.push(`odd request ${i}: ${JSON.stringify(answer)?.slice(0, 500)}`);
+}
+report("odd requests fail");
+assert.ok(Object.values(outcomes).every((n) => n > 10), JSON.stringify(outcomes));
+console.log(`answers: ${requests.length} odd requests without a trap in ${seconds(start)} s, ${JSON.stringify(outcomes)}`);
