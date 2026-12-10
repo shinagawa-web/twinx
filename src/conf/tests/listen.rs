@@ -125,7 +125,7 @@ fn listen_star_is_any_address() {
     assert_eq!(addrs("*").unwrap(), ["0.0.0.0:80"]);
     assert_eq!(addrs("*:81-82").unwrap(), ["0.0.0.0:81", "0.0.0.0:82"]);
     assert_eq!(addrs("*:0").unwrap_err(), "invalid port in \"*:0\" of the \"listen\" directive");
-    assert_eq!(addrs("*:x").unwrap_err(), "host not found in \"*:x\" of the \"listen\" directive");
+    assert_eq!(addrs("*:x").unwrap_err(), "invalid port in \"*:x\" of the \"listen\" directive");
     assert_eq!(addrs("*x:80").unwrap_err(), "host not found in \"*x:80\" of the \"listen\" directive");
     let c = build_text("http { server { listen *:8080; } server { listen 8080; server_name b; } }").unwrap();
     assert_eq!(c.servers[0].listen, c.servers[1].listen);

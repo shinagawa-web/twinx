@@ -26,6 +26,7 @@ impl Params {
                 valid = Some(Duration::from_secs(secs as u64));
                 continue;
             }
+            if let Some(e) = crate::addr::url_error(a, false, false) { return Err(format!("{e} in resolver \"{a}\"")) }
             let addr = match a.parse().or_else(|_| format!("{a}:53").parse()) {
                 Ok(addr) => addr,
                 Err(_) if notes.analyzing() && crate::addr::host_port(a, 53).is_some() => {
@@ -55,6 +56,7 @@ mod tests {
         assert_eq!((r.servers[1].port(), r.valid), (53, Some(Duration::from_secs(5))));
         assert_eq!(checked(&["valid=x".into()]).unwrap_err(), "invalid parameter: valid=x");
         assert_eq!(checked(&["a b".into()]).unwrap_err(), "host not found in resolver \"a b\"");
+        for bad in ["127.0.0.1:x", "127.0.0.1:70000", "[::1]:x", "::1"] { assert_eq!(checked(&[bad.into()]).unwrap_err(), format!("invalid port in resolver \"{bad}\"")); }
         assert_eq!(r.types, vec![A, AAAA]);
         let parse = |a: &[&str]| checked(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|r| r.types);
         assert_eq!(parse(&["ipv4=off"]), Ok(vec![AAAA]));

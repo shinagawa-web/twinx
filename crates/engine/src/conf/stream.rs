@@ -138,11 +138,13 @@ pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::st
     if let Some(service) = service {
         let host = &args[0];
         if !resolve { return Err(format!("service upstream \"{host}\" requires \"resolve\" parameter")) }
+        if let Some(e) = url_error(host, false, false) { return Err(format!("{e} in upstream \"{host}\"")) }
         if host.parse::<SocketAddr>().is_ok() || !host.starts_with('[') && host.matches(':').count() == 1 { return Err(format!("service upstream \"{host}\" may not have port")) }
         if host.trim_start_matches('[').trim_end_matches(']').parse::<core::net::IpAddr>().is_ok() { return Err(format!("service upstream \"{host}\" requires domain name")) }
         let name = if service.starts_with('_') { format!("{service}.{host}") } else { format!("_{service}._tcp.{host}") };
         return Ok(Ok((peer, Some((host.clone(), 0, Some(name))))))
     }
+    if let Some(e) = url_error(&args[0], false, false) { return Err(format!("{e} in upstream \"{}\"", args[0])) }
     if resolve && args[0].parse::<SocketAddr>().is_err() && !args[0].starts_with("unix:") {
         let (host, port) = args[0].rsplit_once(':').filter(|(h, _)| !h.is_empty()).ok_or_else(|| format!("no port in upstream \"{}\"", args[0]))?;
         let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("invalid port in upstream \"{}\"", args[0]))?;
@@ -318,6 +320,10 @@ fn pass_to(host: &dyn Host, arg: &str) -> Option<Socket> {
 pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
     let at = |m: String| format!("{m} in {}", d.at);
     match d.name.as_str() {
+        "pass" if !d.args[0].contains('$') && url_error(&d.args[0], false, false).is_some() => {
+            let e = url_error(&d.args[0], false, false).unwrap_or_default();
+            return Err(at(format!("{e} in \"{}\" of the \"pass\" directive", d.args[0])));
+        }
         "pass" => match crate::piece::template_with(&d.args[0], maps) {
             Ok(pieces) if pieces.iter().any(|p| matches!(p, crate::piece::Piece::Var(_))) => p.pass_to = Some(pieces),
             Ok(_) => match pass_to(host, &d.args[0]) {
@@ -464,9 +470,10 @@ pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], z
     let inner = d.block.as_deref().unwrap_or_default();
     let mut upstream = StreamUpstream { name: d.args[0].clone(), ..StreamUpstream::default() };
     let mut hashed = false;
-    for e in inner {
+    for (i, e) in inner.iter().enumerate() {
         if e.name == "resolver" || e.name == "resolver_timeout" {
             check_directive(e, SUPS)?;
+            once(&inner[..i], e)?;
             let at = |m: String| format!("{m} in {}", e.at);
             if e.name == "resolver_timeout" { upstream.resolver_timeout = Some(millis(&e.args[0]).map_err(at)?) } else { resolver(e).map_err(at)? }
             continue
@@ -489,7 +496,7 @@ pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], z
         if e.name == "random" {
             if !nginx_takes(&e.name, Some(Context::StreamUpstream), e.args.len()) { return Err(format!("{} in {}", Refusal::Arguments.text("random"), e.at)) }
             if let Some(a) = e.args.first().filter(|a| *a != "two").or_else(|| e.args.get(1).filter(|a| *a != "least_conn")) { return Err(format!("invalid parameter \"{a}\" in {}", e.at)) }
-            upstream.balance = crate::stream_upstream::Balance::Random(!e.args.is_empty());
+            upstream.balance = crate::stream_upstream::Balance::Random(inner.iter().any(|r| r.name == "random" && !r.args.is_empty()));
             hashed = true;
             continue
         }
@@ -725,7 +732,7 @@ impl Builder<'_> {
                 continue;
             }
             self.check(d, ctx)?;
-            once(&block[..i], d)?;
+            once_in(&block[..i], d, &["proxy_next_upstream", "return"])?;
             let mut notes = self.notes();
             let read = stream_level_plain(self.host, &mut p, d, &self.stream_maps, &mut self.obsolete, &mut notes);
             self.keep(notes);
@@ -737,6 +744,7 @@ impl Builder<'_> {
                     Err(name) => self.unimplemented_stream(&d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
                 },
                 "proxy_pass" => {
+                    if let Some(e) = url_error(&d.args[0], false, false) { return Err(at(format!("{e} in upstream \"{}\"", d.args[0]))) }
                     p.pass_name = Some(d.args[0].clone());
                     match self.stream_groups.iter().find(|g| g.name.eq_ignore_ascii_case(&d.args[0])) {
                         Some(group) => p.pass_group = Some(group.name.clone()),

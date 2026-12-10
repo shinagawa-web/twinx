@@ -122,7 +122,7 @@ impl Builder<'_> {
         let (mut caps_set, mut certs_set, mut logs_set, mut headers_set, mut real_set, mut keys_set) = ([false; 3], [false; 2], false, false, false, false);
         for (i, d) in block.iter().enumerate() {
             self.check(d, ctx)?;
-            once(&block[..i], d)?;
+            once_in(&block[..i], d, &["server_name"])?;
             let at = |m: String| format!("{m} in {}", d.at);
             let protocol = |n: &str| Protocol::named(n.split('_').next().unwrap_or_default());
             match d.name.as_str() {
@@ -137,9 +137,10 @@ impl Builder<'_> {
                 }
                 "auth_http" => {
                     let url = d.args[0].strip_prefix("http://").unwrap_or(&d.args[0]);
+                    if let Some(e) = url_error(url, true, false) { return Err(at(format!("{e} in auth_http \"{url}\""))) }
                     let host = url.split('/').next().unwrap_or_default();
                     if !self.analysis && listen(self.host, host).is_err() {
-                        return Err(at(format!("host not found in auth_http \"{}\"", d.args[0])));
+                        return Err(at(format!("host not found in auth_http \"{url}\"")));
                     }
                     self.note_host(d, host);
                     l.auth_http = Some(d.args[0].clone());
