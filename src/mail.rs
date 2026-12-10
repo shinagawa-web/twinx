@@ -497,8 +497,8 @@ const TEMPUNAVAIL: &str = "[TEMPUNAVAIL]";
 const CONNECTING: &str = "connecting to upstream";
 const READING: &str = "reading response from upstream";
 const PROXY_HEADER: &str = "sending PROXY protocol header to upstream";
-const USER_NAME: &str = "sending user name to upstream";
-const PASSWORD: &str = "sending password to upstream";
+const SENDING_USER: &str = "sending user name to upstream";
+const SENDING_PASSWORD: &str = "sending password to upstream";
 const HTTP_AUTH: &str = "in http auth state";
 
 #[derive(Clone, Copy)]
@@ -709,9 +709,9 @@ async fn imap_login(of: Context<'_>, tag: &[u8], addr: SocketAddr, passwd: &[u8]
     if !up.line().await?.starts_with(b"* OK") { return None }
     up.send("sending LOGIN command to upstream", &[tag, format!("LOGIN {{{}}}\r\n", of.login.len()).as_bytes()].concat()).await?;
     if !up.line().await?.starts_with(b"+") { return None }
-    up.send(USER_NAME, &[of.login, format!(" {{{}}}\r\n", passwd.len()).as_bytes()].concat()).await?;
+    up.send(SENDING_USER, &[of.login, format!(" {{{}}}\r\n", passwd.len()).as_bytes()].concat()).await?;
     if !up.line().await?.starts_with(b"+") { return None }
-    up.send(PASSWORD, &[passwd, b"\r\n"].concat()).await?;
+    up.send(SENDING_PASSWORD, &[passwd, b"\r\n"].concat()).await?;
     let mut reply = Vec::new();
     loop {
         let line = up.line().await?;
@@ -810,9 +810,9 @@ async fn imap(server: &Server, mut io: Io, salt: &str, client: &Client, log: &dy
 async fn pop3_login(of: Context<'_>, addr: SocketAddr, passwd: &[u8]) -> Option<(Option<Io>, Vec<u8>)> {
     let mut up = upstream(of, addr).await?;
     if !up.line().await?.starts_with(b"+OK") { return None }
-    up.send(USER_NAME, &[b"USER ", of.login, b"\r\n"].concat()).await?;
+    up.send(SENDING_USER, &[b"USER ", of.login, b"\r\n"].concat()).await?;
     if !up.line().await?.starts_with(b"+OK") { return None }
-    up.send(PASSWORD, &[b"PASS ", passwd, b"\r\n"].concat()).await?;
+    up.send(SENDING_PASSWORD, &[b"PASS ", passwd, b"\r\n"].concat()).await?;
     let line = up.line().await?;
     let reply = [line.as_slice(), b"\r\n"].concat();
     Some((line.starts_with(b"+OK").then_some(up.io), reply))
