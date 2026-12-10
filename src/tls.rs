@@ -441,9 +441,9 @@ pub struct ServerTls {
 
 pub const BUILTIN: usize = 20480;
 
-pub type SessionZone = &'static std::sync::OnceLock<&'static crate::shm::Zone>;
+pub type SessionZone = Arc<std::sync::OnceLock<&'static crate::shm::Zone>>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Sessions {
     pub tickets: bool,
     pub cache: bool,
@@ -499,7 +499,7 @@ impl Rotated {
     }
 
     fn keys(&self) -> Option<Vec<TicketKey>> {
-        let Some((zone, timeout)) = self.zone else { return None };
+        let Some((zone, timeout)) = &self.zone else { return None };
         let now = now();
         zone.get()?.ticket_keys(now, now + timeout, || random_key().ok())?.iter().map(TicketKey::raw).collect()
     }
@@ -919,8 +919,8 @@ pub fn server((files, passwords): (&[(&Path, &Path)], Option<&Path>), named: Opt
     config.cert_compressors = if options.compress { vec![rustls::compress::ZLIB_COMPRESSOR] } else { Vec::new() };
     let sessions = options.sessions;
     let stored = sessions.cache || sessions.early_data;
-    config.session_storage = match sessions.zone {
-        Some(zone) => Arc::new(Shared(zone, sessions.timeout, context)),
+    config.session_storage = match &sessions.zone {
+        Some(zone) => Arc::new(Shared(zone.clone(), sessions.timeout, context)),
         None if stored => Arc::new(Kept(Arc::new(Builtin::new(if sessions.cache { sessions.builtin } else { BUILTIN }, Duration::from_secs(sessions.timeout))))),
         None => Arc::new(rustls::server::NoServerSessionStorage {}),
     };
@@ -2439,8 +2439,8 @@ cANBAI+4pL55PDAZuSVQBnX+wbeY2bLsGvIt8cw+b8Ugbunb6nN+nFiEuOXlpGgT
     #[test]
     fn shared_ticket_keys_rotate_after_the_timeout() {
         let zone = crate::shm::zone("rotate", 32768).unwrap();
-        let slot: SessionZone = Box::leak(Box::new(std::sync::OnceLock::from(zone)));
-        let keys = Rotated::new(Some((slot, 10)), Vec::new()).unwrap();
+        let slot: SessionZone = Arc::new(std::sync::OnceLock::from(zone));
+        let keys = Rotated::new(Some((slot.clone(), 10)), Vec::new()).unwrap();
         let first = keys.encrypt(b"a").unwrap();
         assert_eq!(&keys.encrypt(b"b").unwrap()[..16], &first[..16]);
         let other = Rotated::new(Some((slot, 10)), Vec::new()).unwrap();

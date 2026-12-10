@@ -1,6 +1,6 @@
 use super::*;
 use super::super::journal::{replay, Block, Event, Load, Phase};
-use super::super::{log, main, quic, shm, ssl, upstream};
+use super::super::{log, main, quic, shm, ssl, upstream, zone};
 
 #[test]
 fn replay_stops_at_the_first_failing_load() {
@@ -323,10 +323,10 @@ fn plain_loads<T>(text: &str, notes: Option<&mut Vec<crate::config::Note>>, pick
 #[test]
 fn limit_zone_loads_name_their_zone() {
     use crate::limit::{Kind, ZoneLoad};
-    let text = "events { } http {\nlimit_conn_zone $uri zone=c:1m;\nlimit_req_zone $uri zone=r:2m rate=1r/s;\nlimit_req_zone $uri zone=c:1m;\nserver { listen 127.0.0.1:8080; }\n}\nstream {\nlimit_conn_zone $remote_addr zone=c:3m;\nserver { listen 127.0.0.1:9000; return a; }\n}";
+    let text = "events { } http {\nlimit_conn_zone $uri zone=c:1m;\nlimit_req_zone $uri zone=r:2m rate=1r/s;\nlimit_req_zone $uri zone=c:1m rate=1r/s;\nserver { listen 127.0.0.1:8080; }\n}\nstream {\nlimit_conn_zone $remote_addr zone=c:3m;\nserver { listen 127.0.0.1:9000; return a; }\n}";
     let load = |kind, zone: &str, size: u64, line: usize| ZoneLoad { kind, zone: zone.into(), size: size << 20, at: format!("t.conf:{line}") };
     let expected = [load(Kind::Req, "r", 2, 3), load(Kind::Req, "c", 1, 4), load(Kind::Conn, "c", 1, 2), load(Kind::StreamConn, "c", 3, 8)];
-    let pick = |l| if let Load::Limit(l) = l { Some(l) } else { None };
+    let pick = |l: Load| if let Load::Limit(l) = l { Some(l) } else { None };
     assert_eq!(plain_loads(text, None, pick), expected);
     assert_eq!(plain_loads(text, Some(&mut Vec::new()), pick), expected);
 }
@@ -334,7 +334,7 @@ fn limit_zone_loads_name_their_zone() {
 #[test]
 fn failing_limit_zones_keep_their_errors_and_order() {
     for (text, line) in [
-        ("http {\nlimit_conn_zone $uri zone=huge:1000000000m;\nlimit_req_zone $uri zone=huge:1000000000m;\n}", 3),
+        ("http {\nlimit_conn_zone $uri zone=huge:1000000000m;\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}", 3),
         ("http {\nlimit_conn_zone $uri zone=huge:1000000000m;\n}\nstream {\nlimit_conn_zone $remote_addr zone=huge:1000000000m;\n}", 2),
         ("stream {\nlimit_conn_zone $remote_addr zone=huge:1000000000m;\n}\nhttp {\nlimit_conn_zone $uri zone=huge:1000000000m;\n}", 2),
     ] {
@@ -365,4 +365,51 @@ fn limit_zones_share_their_memory_between_levels_and_keep_it_on_a_reload_of_the_
     drop((conn, stream));
     assert!(hold(&second.servers[0].level.limit_conn, &r).unwrap().is_ok());
     assert!(hold_with(&second.stream[0].conn_limits, key).unwrap().is_ok());
+}
+
+#[test]
+fn session_cache_loads_name_their_zone() {
+    let text = "events { } http {\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:8080;\nssl_session_cache builtin shared:T:2m shared:S:1m; }\n}\nstream {\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:9000; return a; }\n}\nmail {\nauth_http 127.0.0.1:1;\nssl_session_cache shared:S:1m;\nserver { listen 127.0.0.1:8143; protocol imap; }\n}";
+    let load = |name: &str, size: u64, line: usize| zone::SessionLoad { name: name.into(), size: size << 20, at: format!("t.conf:{line}") };
+    let expected = [load("S", 1, 2), load("T", 2, 4), load("S", 1, 4), load("S", 1, 7), load("S", 1, 12)];
+    let pick = |l: Load| if let Load::Session(l) = l { Some(l) } else { None };
+    assert_eq!(plain_loads(text, None, pick), expected);
+    assert_eq!(plain_loads(text, Some(&mut Vec::new()), pick), expected);
+}
+
+#[test]
+fn failing_session_cache_zones_keep_their_errors_and_order() {
+    for (text, line) in [
+        ("http {\nssl_session_cache shared:huge:1000000000m;\nserver { listen 127.0.0.1:8080;\nssl_session_cache shared:huge:1000000000m; }\n}", 2),
+        ("http {\nssl_session_cache shared:huge:1000000000m;\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}", 3),
+        ("mail {\nauth_http 127.0.0.1:1;\nssl_session_cache shared:huge:1000000000m;\n}\nhttp {\nlimit_req_zone $uri zone=huge:1000000000m rate=1r/s;\n}", 3),
+    ] {
+        let e = build_text(text).unwrap_err();
+        assert!(e.starts_with("mmap(MAP_ANON|MAP_SHARED, ") && e.ends_with(&format!(" in t.conf:{line}")), "{e}");
+    }
+}
+
+#[test]
+fn http_stream_and_mail_share_one_session_cache_and_keep_it_on_a_reload_of_the_same_size() {
+    let dir = std::env::temp_dir().join(format!("twinx-session-zones-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("c.pem"), crate::tls::tests::CERT).unwrap();
+    std::fs::write(dir.join("k.pem"), crate::tls::tests::KEY).unwrap();
+    let files = format!("ssl_certificate {0}/c.pem; ssl_certificate_key {0}/k.pem;", dir.display());
+    let text = |size: &str| {
+        let tls = format!("{files} ssl_session_cache shared:d7b_sessions:{size};");
+        format!("http {{ {tls} server {{ listen 127.0.0.1:8443 ssl; location / {{ }} }} server {{ listen 127.0.0.1:8444 ssl; ssl_session_cache shared:d7b_sessions:{size}; }} }} \
+            stream {{ {tls} server {{ listen 127.0.0.1:9443 ssl; return a; }} }} mail {{ auth_http 127.0.0.1:1; {tls} server {{ listen 127.0.0.1:8993 ssl; protocol imap; }} }}")
+    };
+    let [first, second, resized] = ["1m", "1m", "2m"].map(|size| build_text(&text(size)).unwrap());
+    for c in [&first, &second, &resized] {
+        let slot = c.stream[0].sessions.zone.as_ref().unwrap();
+        assert!(slot.get().is_some());
+        for level in [&c.servers[0].level, &c.servers[0].locations[0].level, &c.servers[1].level] { assert!(Arc::ptr_eq(level.ssl_sessions.zone.as_ref().unwrap(), slot)) }
+    }
+    let stores = |c: &Config| [c.servers[0].tls.as_ref().unwrap(), c.servers[1].tls.as_ref().unwrap(), c.stream[0].tls.as_deref().unwrap(), c.mail[0].tls.as_deref().unwrap()].map(|t| t.config.session_storage.clone());
+    assert!(stores(&first)[0].put(b"id".to_vec(), b"session".to_vec()));
+    for store in stores(&first).iter().chain(&stores(&second)) { assert_eq!(store.get(b"id"), Some(b"session".to_vec())) }
+    for store in &stores(&resized) { assert_eq!(store.get(b"id"), None) }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -487,7 +487,7 @@ fn stream_tls_and_proxy_tls_level_values_are_inherited_by_servers_and_applied_as
 fn stream_session_timeout_and_shared_session_cache_are_inherited_by_servers_and_applied_as_before() {
     use crate::conf::stream::{StreamLevel, StreamSessionCache};
     let c = build_text("stream { ssl_session_timeout 2m; ssl_session_cache builtin:100 shared:ST:1m; ssl_stapling_verify on; server { listen 9000; return a; } }").unwrap();
-    let sessions = c.stream[0].sessions;
+    let sessions = &c.stream[0].sessions;
     assert_eq!((sessions.cache, sessions.builtin, sessions.timeout, sessions.zone.is_some()), (true, 100, 120, true));
     assert!(!c.stream[0].stapling.0 && c.stream[0].stapling.1.verify);
     let mut level = StreamLevel { ret: Some(vec![crate::stream_proxy::Piece::Text("a".into())]), ..StreamLevel::default() };

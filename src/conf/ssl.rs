@@ -111,6 +111,7 @@ macro_rules! ssl_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($re
     pub ssl_session_ticket_key: Vec<PathBuf>,
     pub ssl_conf_command: Vec<(String, String)>,
     pub ssl_sessions: K::SslSessions,
+    pub ssl_session_zone: Option<String>,
     pub ssl_certificate_cache: K::CertCache,
     pub ssl_certificate_cache_id: Option<usize>,
     pub ssl_password_file: Option<PathBuf>,
@@ -309,20 +310,21 @@ pub(super) fn small_ssl_buffer(b: &Builder<'_>, l: &Level) -> Result<(), String>
 }
 
 impl Builder<'_> {
-    pub(super) fn runtime_ssl_sessions(&mut self, plain: &<kind::Plain as kind::Kind>::SslSessions, at: &str, mut sessions: <kind::Runtime as kind::Kind>::SslSessions) -> Result<<kind::Runtime as kind::Kind>::SslSessions, String> {
+    pub(super) fn runtime_ssl_sessions(&mut self, plain: &<kind::Plain as kind::Kind>::SslSessions, at: &str, level: &mut Level) -> Result<(), String> {
+        let sessions = &mut level.ssl_sessions;
         for entry in plain {
             let Some((name, args)) = entry.split_first() else { continue };
             let d = Directive { name: name.clone(), args: args.to_vec(), block: None, at: at.to_string() };
             let located = |e: String| format!("{e} in {at}");
             match name.as_str() {
-                "ssl_session_cache" => (sessions.cache, sessions.builtin, sessions.zone) = self.session_cache(&d)?,
+                "ssl_session_cache" => (sessions.cache, sessions.builtin, level.ssl_session_zone) = self.session_cache(&d)?,
                 "ssl_session_tickets" => sessions.tickets = flag(&d).map_err(located)?,
                 "ssl_session_timeout" => sessions.timeout = seconds(&d.args[0]).map_err(|_| located(format!("\"{name}\" directive invalid value")))?.as_secs(),
                 "ssl_early_data" => sessions.early_data = flag(&d).map_err(located)?,
                 _ => {}
             }
         }
-        Ok(sessions)
+        Ok(())
     }
 
     pub(super) fn runtime_cert_cache(&self, directive: &str, plain: &Option<Vec<String>>) -> Result<<kind::Runtime as kind::Kind>::CertCache, String> {
@@ -356,7 +358,7 @@ impl Builder<'_> {
             "ssl_reject_handshake" => level.ssl_reject_handshake = flag(d).map_err(at)?,
             "ssl_conf_command" => commands.get_or_insert_default().push((d.args[0].clone(), if conf_command_file(&d.args[0]) { self.path(&d.args[1]).to_string_lossy().into_owned() } else { d.args[1].clone() })),
             "ssl_session_ticket_key" => ticket_keys.get_or_insert_default().push(self.path(&d.args[0])),
-            "ssl_session_cache" | "ssl_session_tickets" | "ssl_session_timeout" | "ssl_early_data" => level.ssl_sessions = self.runtime_ssl_sessions(&vec![std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, level.ssl_sessions)?,
+            "ssl_session_cache" | "ssl_session_tickets" | "ssl_session_timeout" | "ssl_early_data" => self.runtime_ssl_sessions(&vec![std::iter::once(d.name.clone()).chain(d.args.iter().cloned()).collect()], &d.at, level)?,
             "ssl_password_file" => level.ssl_password_file = Some(self.path(&d.args[0])),
             "ssl_verify_client" => level.ssl_verify_client = verify_client(&d.args[0]).map_err(at)?,
             "ssl_ocsp" => level.ssl_ocsp = [("off", None), ("on", Some(false)), ("leaf", Some(true))].into_iter().find(|v| v.0 == d.args[0]).ok_or_else(|| at(format!("invalid value \"{}\" in \"ssl_ocsp\" directive, it must be \"on\", \"off\" or \"leaf\"", d.args[0])))?.1,
@@ -514,6 +516,7 @@ pub(super) struct ServerLoad {
     pub(super) passwords: Option<PathBuf>,
     pub(super) named: Option<(Option<Arc<crate::tls::CertCache>>, PathBuf)>,
     pub(super) trust: Vec<PathBuf>,
+    pub(super) session_zone: Option<String>,
     pub(super) options: crate::tls::Options,
 }
 
@@ -522,6 +525,7 @@ pub(super) struct Built {
     cert_caches: super::plain::BuiltCertCaches,
     quic_keys: super::quic::BuiltKeys,
     limit_zones: crate::limit::Zones,
+    session_zones: super::plain::BuiltSessionZones,
     servers: Vec<Option<crate::tls::ServerTls>>,
     mail: Vec<(usize, Arc<crate::tls::ServerTls>)>,
     stream: Vec<(usize, Arc<crate::tls::ServerTls>)>,
@@ -542,6 +546,14 @@ impl Built {
 
     pub(super) fn limit_zones(&self) -> &crate::limit::Zones {
         &self.limit_zones
+    }
+
+    pub(super) fn with_session_zones(self, session_zones: super::plain::BuiltSessionZones) -> Built {
+        Built { session_zones, ..self }
+    }
+
+    pub(super) fn session_zones(&self) -> &super::plain::BuiltSessionZones {
+        &self.session_zones
     }
 
     pub(super) fn quic_keys(&self) -> &super::quic::BuiltKeys {
@@ -572,7 +584,8 @@ impl Load {
                 _ => Ok(()),
             },
             Load::Server { load, commands, strict, dhparam, cache } => {
-                let ServerLoad { mut files, passwords, named, trust, mut options } = *load;
+                let ServerLoad { mut files, passwords, named, trust, session_zone, mut options } = *load;
+                options.sessions.zone = session_zone.and_then(|name| built_tls.session_zones.get(&name).cloned());
                 let named = named.map(|(_, prefix)| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
                 let plain = options.clone();
                 let extra = match server_conf_commands("ssl_conf_command", &commands, &mut options) {
@@ -608,7 +621,8 @@ impl Load {
             Load::OcspZone { name, size, at } => crate::ocsp::zone(&name, size).map_err(|e| format!("{e} in {at}")),
             Load::Mail(l) => {
                 let MailLoad { index, ciphers, commands, alpn, server } = *l;
-                let ServerLoad { mut files, passwords, trust, mut options, .. } = server;
+                let ServerLoad { mut files, passwords, trust, session_zone, mut options, .. } = server;
+                options.sessions.zone = session_zone.and_then(|name| built_tls.session_zones.get(&name).cloned());
                 if let Some((list, at)) = ciphers {
                     crate::tls::server_ciphers(&list, options.protocols).map_err(|e| format!("{e} in {at}"))?;
                     options.ciphers = Some(list);
@@ -623,7 +637,8 @@ impl Load {
             }
             Load::Stream(l) => {
                 let StreamLoad { index, alpn, cache, server } = *l;
-                let ServerLoad { files, passwords, named, trust, options } = server;
+                let ServerLoad { files, passwords, named, trust, session_zone, mut options } = server;
+                options.sessions.zone = session_zone.and_then(|name| built_tls.session_zones.get(&name).cloned());
                 let named = named.map(|(_, prefix)| (cache.and_then(|id| built_tls.cert_caches.get(&id).cloned().flatten()), prefix));
                 let files: Vec<(&Path, &Path)> = files.iter().map(|(cert, key)| (cert.as_path(), key.as_path())).collect();
                 let trust: Vec<&Path> = trust.iter().map(PathBuf::as_path).collect();
