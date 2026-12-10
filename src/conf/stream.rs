@@ -1,4 +1,5 @@
 use super::*;
+use super::build::{addrs, keyed};
 
 pub(super) fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     let mut defined = Vec::new();
@@ -114,8 +115,8 @@ pub(super) fn stream_reads(d: &Directive, ctx: u16) -> bool {
     directives().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
 
-pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::stream_proxy::Peer, Resolving), String>, String> {
-    let mut peer = crate::stream_proxy::Peer { name: args[0].clone(), addr: "0.0.0.0:0".parse().unwrap(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
+pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(crate::stream_proxy::Peer<Socket>, Resolving), String>, String> {
+    let mut peer = crate::stream_proxy::Peer { name: args[0].clone(), addr: SocketAddr::from(([0, 0, 0, 0], 0)).into(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
     let (mut resolve, mut service) = (false, None);
     for a in &args[1..] {
         let (name, value) = a.split_once('=').unwrap_or((a, ""));
@@ -156,12 +157,12 @@ pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(cr
     Ok(Ok((peer, None)))
 }
 
-pub(super) fn stream_upstream(host: &dyn Host, arg: &str) -> Result<SocketAddr, String> {
-    if let Some(path) = arg.strip_prefix("unix:").filter(|p| !p.contains('$')) { return Ok(crate::unix::addr(Path::new(path))) }
+pub(super) fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, String> {
+    if let Some(socket) = Socket::unix(arg).filter(|_| !arg.contains('$')) { return Ok(socket) }
     if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
     match port {
-        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
+        Some(p) if p.parse::<u16>().is_ok_and(|p| p > 0) => socket_addrs(host, arg).ok().and_then(|a| a.into_iter().next()).map(Socket::from).ok_or_else(|| format!("host not found in upstream \"{arg}\"")),
         Some(_) => Err(format!("invalid port in upstream \"{arg}\"")),
         None => Err(format!("\"proxy_pass\" to the upstream \"{arg}\" is not implemented by twinx")),
     }
@@ -169,21 +170,21 @@ pub(super) fn stream_upstream(host: &dyn Host, arg: &str) -> Result<SocketAddr, 
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct StreamServer {
-    pub listen: Vec<SocketAddr>,
-    pub sockets: Vec<(SocketAddr, Listening)>,
-    pub udp_listen: Vec<SocketAddr>,
-    pub udp_sockets: Vec<(SocketAddr, Listening)>,
-    pub binds: Vec<(SocketAddr, bool)>,
-    pub proxy_protocol_listen: Vec<SocketAddr>,
-    pub ssl_listen: Vec<SocketAddr>,
-    pub defaults: Vec<SocketAddr>,
+    pub listen: Vec<Socket>,
+    pub sockets: Vec<(Socket, Listening)>,
+    pub udp_listen: Vec<Socket>,
+    pub udp_sockets: Vec<(Socket, Listening)>,
+    pub binds: Vec<(Socket, bool)>,
+    pub proxy_protocol_listen: Vec<Socket>,
+    pub ssl_listen: Vec<Socket>,
+    pub defaults: Vec<Socket>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct StreamLevel {
     pub requests: usize,
     pub responses: Option<usize>,
-    pub pass: Option<SocketAddr>,
+    pub pass: Option<Socket>,
     pub pass_name: Option<String>,
     pub pass_group: Option<String>,
     pub pass_var: Option<Vec<crate::stream_proxy::Piece>>,
@@ -307,7 +308,7 @@ impl StreamLevel {
     pub(super) fn apply(self, s: &mut crate::stream_proxy::Server, zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>]) {
         (s.sets, s.real_ip_from, s.access, s.cert_vars) = (self.sets, self.real_ip_from, self.access, self.cert_vars);
         s.conn_limits = crate::limit::built_conn(&self.conn_limits, zones);
-        (s.requests, s.responses, s.pass, s.pass_name, s.pass_var, s.pass_to, s.ret, s.bind) = (self.requests, self.responses, self.pass, self.pass_name, self.pass_var, self.pass_to, self.ret, self.bind);
+        (s.requests, s.responses, s.pass, s.pass_name, s.pass_var, s.pass_to, s.ret, s.bind) = (self.requests, self.responses, self.pass.as_ref().map(crate::unix::of), self.pass_name, self.pass_var, self.pass_to, self.ret, self.bind);
         (s.connect_timeout, s.timeout, s.preread_timeout, s.proxy_protocol_timeout, s.ssl_handshake_timeout, s.resolver_timeout) = (self.connect_timeout, self.timeout, self.preread_timeout, self.proxy_protocol_timeout, self.ssl_handshake_timeout, self.resolver_timeout);
         (s.proxy_protocol, s.download_rate, s.upload_rate, s.conn_dry_run, s.conn_log_level) = (self.proxy_protocol, self.download_rate, self.upload_rate, self.conn_dry_run, self.conn_log_level);
         (s.server_name, s.names, s.name_regexes) = (self.server_name, self.names, self.name_regexes);
@@ -332,9 +333,8 @@ pub(super) fn stream_conn_plain<Z: AsRef<str>>(args: &[Vec<String>], zones: &[Z]
     })
 }
 
-fn pass_to(host: &dyn Host, arg: &str) -> Option<SocketAddr> {
-    if let Some(path) = arg.strip_prefix("unix:") { return Some(crate::unix::addr(Path::new(path))) }
-    socket_addrs(host, arg).ok()?.into_iter().next()
+fn pass_to(host: &dyn Host, arg: &str) -> Option<Socket> {
+    Socket::unix(arg).or_else(|| socket_addrs(host, arg).ok()?.into_iter().next().map(Socket::from))
 }
 
 pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
@@ -343,7 +343,7 @@ pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Direc
         "pass" => match crate::stream_proxy::template_with(&d.args[0], maps) {
             Ok(pieces) if pieces.iter().any(|p| matches!(p, crate::stream_proxy::Piece::Var(_))) => p.pass_to = Some(pieces),
             Ok(_) => match pass_to(host, &d.args[0]) {
-                Some(addr) => p.pass_to = Some(vec![crate::stream_proxy::Piece::Text(crate::unix::show(&addr))]),
+                Some(addr) => p.pass_to = Some(vec![crate::stream_proxy::Piece::Text(addr.to_string())]),
                 None => return Err(at(format!("invalid address \"{}\"", d.args[0]))),
             },
             Err(name) => stream_unimplemented(notes, &d.at, format!("the value of ${name} is not known: twinx does not provide it"))?,
@@ -446,8 +446,8 @@ pub(super) struct StreamRead {
 pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limit::ConnZone<Vec<crate::stream_proxy::Piece>>>], (logs, files): (StreamLogs, &super::log::BuiltLogs), maps: crate::stream_proxy::Maps, groups: &BuiltGroups, (cert_caches, session_zones, clients, resolvers): (&super::plain::BuiltCertCaches, &super::plain::BuiltSessionZones, &[ssl::ClientSlot], &super::plain::BuiltResolvers)) -> Vec<Arc<crate::stream_proxy::Server>> {
     let logs = logs.build(files);
     let maps = Arc::new(maps);
-    let ssl: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
-    let proxied: Vec<SocketAddr> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
+    let ssl: Vec<Socket> = read.iter().flat_map(|r| r.server.ssl_listen.clone()).collect();
+    let proxied: Vec<Socket> = read.iter().flat_map(|r| r.server.proxy_protocol_listen.clone()).collect();
     let mut log_caches: HashMap<usize, Arc<Cache>> = HashMap::new();
     read.into_iter().map(|StreamRead { mut server, level }| {
         let mut built = crate::stream_proxy::Server {
@@ -460,8 +460,8 @@ pub(super) fn build_servers(read: Vec<StreamRead>, conn_zones: &[Arc<crate::limi
             ..crate::stream_proxy::Server::default()
         };
         if level.pass_var.is_some() { built.groups = Arc::clone(groups) }
-        server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).copied().collect();
-        server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).copied().collect();
+        server.ssl_listen = server.listen.iter().filter(|a| ssl.contains(a)).cloned().collect();
+        server.proxy_protocol_listen = server.listen.iter().filter(|a| proxied.contains(a)).cloned().collect();
         server.build(level, &mut built, (conn_zones, cert_caches, session_zones, clients));
         Arc::new(built)
     }).collect()
@@ -474,35 +474,36 @@ impl StreamServer {
         server.proxy_ssl = plain.proxy_tls.slot.and_then(|id| clients.get(id).cloned());
         server.sessions.zone = plain.tls.session_cache.shared.as_ref().and_then(|(name, _)| session_zones.get(name).cloned());
         plain.apply(server, conn_zones);
-        (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (self.listen, self.sockets, self.udp_listen, self.udp_sockets);
-        (server.binds, server.proxy_protocol_listen, server.ssl_listen, server.defaults) = (self.binds, self.proxy_protocol_listen, self.ssl_listen, self.defaults);
+        (server.listen, server.sockets, server.udp_listen, server.udp_sockets) = (addrs(self.listen), keyed(self.sockets), addrs(self.udp_listen), keyed(self.udp_sockets));
+        (server.binds, server.proxy_protocol_listen, server.ssl_listen, server.defaults) = (keyed(self.binds), addrs(self.proxy_protocol_listen), addrs(self.ssl_listen), addrs(self.defaults));
     }
 }
 
-pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[SocketAddr], ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
+pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[Socket], ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut server = StreamServer::default();
-    let mut seen: Vec<(SocketAddr, bool)> = Vec::new();
+    let mut seen: Vec<(Socket, bool)> = Vec::new();
     for e in inner.iter().filter(|e| e.name == "listen") {
         let udp = e.args[1..].iter().any(|p| p == "udp");
-        let addr = match e.args[0].strip_prefix("unix:") {
-            Some(path) => crate::unix::addr(Path::new(path)),
-            None => listen_addr(host, &e.args[0], analysis).map_err(|m| format!("{m} in {}", e.at))?,
+        let addr = match Socket::unix(&e.args[0]) {
+            Some(socket) => socket,
+            None => listen_addr(host, &e.args[0], analysis).map_err(|m| format!("{m} in {}", e.at))?.into(),
         };
         let params = listening(&e.args[1..], &e.at, &["default_server", "udp", "bind", "fastopen=", "backlog=", "rcvbuf=", "sndbuf=", "accept_filter=", "deferred", "ipv6only=", "reuseport", "multipath", "ssl", "so_keepalive=", "proxy_protocol"])?;
         let has = |w: &str| e.args[1..].iter().any(|a| a == w);
         let clashes = [("fastopen", params.opts.fastopen.is_some()), ("backlog", params.backlog.is_some()), ("deferred", params.opts.deferred), ("multipath", params.opts.multipath), ("ssl", has("ssl")), ("so_keepalive", params.opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
         if let Some((p, _)) = clashes.iter().find(|c| udp && c.1) { return Err(format!("\"listen\" directive \"{p}\" parameter is incompatible with \"udp\" in {}", e.at)) }
         for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
-        if params != Listening::default() { if udp { server.udp_sockets.push((addr, params)) } else { server.sockets.push((addr, params)) } }
-        if seen.contains(&(addr, udp)) { return Err(format!("duplicate \"{}\" address and port pair in {}", crate::unix::show(&addr), e.at)) }
-        seen.push((addr, udp));
-        if udp { server.udp_listen.push(addr) } else { server.listen.push(addr) }
-        if e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str())) { server.binds.push((addr, udp)) }
-        if has("proxy_protocol") { server.proxy_protocol_listen.push(addr) }
-        if has("ssl") { server.ssl_listen.push(addr) }
+        if params != Listening::default() { if udp { server.udp_sockets.push((addr.clone(), params)) } else { server.sockets.push((addr.clone(), params)) } }
+        let socket = (addr.clone(), udp);
+        if seen.contains(&socket) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
+        if udp { server.udp_listen.push(addr.clone()) } else { server.listen.push(addr.clone()) }
+        if e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str())) { server.binds.push(socket.clone()) }
+        seen.push(socket);
+        if has("proxy_protocol") { server.proxy_protocol_listen.push(addr.clone()) }
+        if has("ssl") { server.ssl_listen.push(addr.clone()) }
         if has("default_server") {
-            if defaults.contains(&addr) { return Err(format!("a duplicate default server for {} in {}", crate::unix::show(&addr), e.at)) }
+            if defaults.contains(&addr) { return Err(format!("a duplicate default server for {addr} in {}", e.at)) }
             server.defaults.push(addr);
         }
     }
@@ -513,8 +514,8 @@ pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[SocketAd
 #[derive(Debug, Clone, Default)]
 pub(super) struct StreamUpstream {
     pub name: String,
-    pub peers: Vec<crate::stream_proxy::Peer>,
-    pub resolving: Vec<(crate::stream_proxy::Resolving, String)>,
+    pub peers: Vec<crate::stream_proxy::Peer<Socket>>,
+    pub resolving: Vec<(crate::stream_proxy::Resolving<Socket>, String)>,
     pub balance: crate::stream_proxy::Balance,
     pub zone: Option<(String, u64)>,
     pub resolver_timeout: Option<Duration>,
@@ -525,9 +526,9 @@ impl StreamUpstream {
     pub(super) fn build(self, resolvers: &super::plain::BuiltResolvers) -> crate::stream_proxy::Group {
         let mut balance = self.balance;
         if let crate::stream_proxy::Balance::Consistent(_, points) = &mut balance { *points = crate::stream_proxy::points(&self.peers) }
-        let mut group = crate::stream_proxy::Group::new(self.name, self.peers);
+        let mut group = crate::stream_proxy::Group::new(self.name, self.peers.into_iter().map(crate::stream_proxy::Peer::built).collect());
         group.balance = balance;
-        group.resolving = self.resolving.into_iter().map(|(r, _)| r).collect();
+        group.resolving = self.resolving.into_iter().map(|(r, _)| r.built()).collect();
         group.resolver = self.resolver.and_then(|(id, timeout)| resolvers.get(&id).map(|r| (Arc::clone(r), timeout)));
         group
     }
@@ -745,7 +746,7 @@ impl Builder<'_> {
             let inner = d.block.as_deref().unwrap_or_default();
             self.later = later_upstreams(block, d);
             let mut level = self.stream_level(inner, SSRV, Context::StreamServer, top.clone())?;
-            let defaults: Vec<SocketAddr> = servers.iter().flat_map(|s| s.server.defaults.iter().copied()).collect();
+            let defaults: Vec<Socket> = servers.iter().flat_map(|s| s.server.defaults.iter().cloned()).collect();
             let plain = stream_server(self.host, d, &defaults, &mut self.ignored, self.analysis)?;
             if plain.listen.is_empty() && plain.udp_listen.is_empty() { continue }
             let certified = !level.tls.certificates.is_empty();
@@ -784,7 +785,7 @@ impl Builder<'_> {
             servers.push(StreamRead { server: plain, level });
             ats.push(&d.at);
         }
-        let ssl: Vec<SocketAddr> = servers.iter().flat_map(|s| s.server.ssl_listen.clone()).collect();
+        let ssl: Vec<Socket> = servers.iter().flat_map(|s| s.server.ssl_listen.clone()).collect();
         for addr in &ssl {
             let on: Vec<_> = servers.iter().zip(&ats).filter(|(s, _)| s.server.listen.contains(addr)).collect();
             let default = on.iter().find(|(s, _)| s.server.defaults.contains(addr)).unwrap_or(&on[0]);

@@ -39,18 +39,18 @@ pub(super) fn listening(args: &[String], at: &str, allowed: &[&str]) -> Result<L
     Ok(l)
 }
 
-pub(super) fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<SocketAddr>, String> {
-    if let Some(path) = arg.strip_prefix("unix:") { return Ok(vec![crate::unix::addr(Path::new(path))]) }
+pub(super) fn listen_ports(host: &dyn Host, arg: &str, analysis: bool) -> Result<Vec<Socket>, String> {
+    if let Some(socket) = Socket::unix(arg) { return Ok(vec![socket]) }
     let at = arg.rfind([':', ']']).map_or(0, |i| i + 1);
     let Some((from, to)) = arg[at..].split_once('-').filter(|_| arg[at..].bytes().all(|b| b.is_ascii_digit() || b == b'-')) else {
         let addr = listen_addr(host, arg, analysis)?;
-        return if addr.port() == 0 { Err(format!("invalid port in \"{arg}\" of the \"listen\" directive")) } else { Ok(vec![addr]) };
+        return if addr.port() == 0 { Err(format!("invalid port in \"{arg}\" of the \"listen\" directive")) } else { Ok(vec![addr.into()]) };
     };
     let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p > 0);
     let (from, to) = port(from).zip(port(to)).ok_or_else(|| format!("invalid port in \"{arg}\" of the \"listen\" directive"))?;
     let name = arg[..at].strip_suffix(':').unwrap_or(&arg[..at]);
     (from <= to).then_some(()).ok_or_else(|| format!("invalid port range in \"{arg}\" of the \"listen\" directive"))?;
-    (from..=to).map(|p| listen_addr(host, &if name.is_empty() { p.to_string() } else { format!("{name}:{p}") }, analysis)).collect()
+    (from..=to).map(|p| listen_addr(host, &if name.is_empty() { p.to_string() } else { format!("{name}:{p}") }, analysis).map(Socket::from)).collect()
 }
 
 pub(super) fn listen_addr(host: &dyn Host, arg: &str, analysis: bool) -> Result<SocketAddr, String> {

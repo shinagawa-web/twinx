@@ -409,10 +409,8 @@ fn a_stream_server_block_is_read_into_plain_data() {
     let block = parse("server {\nlisten 127.0.0.1:9000 ssl default_server;\nlisten 127.0.0.1:9001 udp reuseport;\nlisten 127.0.0.1:9002 proxy_protocol accept_filter=dataready;\nreturn 1;\n}", Path::new("t.conf")).unwrap();
     let mut ignored = Vec::new();
     let server = stream_server(&crate::host::Os, &block[0], &[], &mut ignored, false).unwrap();
-    let a: SocketAddr = "127.0.0.1:9000".parse().unwrap();
-    let b: SocketAddr = "127.0.0.1:9001".parse().unwrap();
-    let c: SocketAddr = "127.0.0.1:9002".parse().unwrap();
-    assert_eq!((server.listen.clone(), server.udp_listen.clone(), server.ssl_listen.clone(), server.proxy_protocol_listen.clone(), server.defaults.clone()), (vec![a, c], vec![b], vec![a], vec![c], vec![a]));
+    let [a, b, c] = [9000, 9001, 9002].map(|port| Socket::from(SocketAddr::from(([127, 0, 0, 1], port))));
+    assert_eq!((server.listen.clone(), server.udp_listen.clone(), server.ssl_listen.clone(), server.proxy_protocol_listen.clone(), server.defaults.clone()), (vec![a.clone(), c.clone()], vec![b.clone()], vec![a.clone()], vec![c.clone()], vec![a.clone()]));
     assert_eq!(server.binds, [(b, true), (c, false)]);
     assert_eq!((server.sockets.len(), server.udp_sockets.len()), (0, 1));
     assert_eq!(ignored, ["accept filters \"accept_filter=dataready\" are not supported on this platform, ignored in t.conf:4"]);
@@ -437,9 +435,9 @@ fn a_stream_upstream_block_is_read_into_plain_data() {
     assert_eq!(plain.zone, Some(("z".to_string(), 1 << 20)));
     assert_eq!(plain.resolver_timeout, Some(Duration::from_secs(2)));
     assert_eq!(zones.get("z"), Some(&(1 << 20)));
-    let mut before = crate::stream_proxy::Group::new("u".into(), plain.peers.clone());
+    let mut before = crate::stream_proxy::Group::new("u".into(), plain.peers.iter().cloned().map(crate::stream_proxy::Peer::built).collect());
     before.balance = crate::stream_proxy::Balance::Consistent(key.clone(), crate::stream_proxy::points(&plain.peers));
-    before.resolving = plain.resolving.iter().map(|(r, _)| r.clone()).collect();
+    before.resolving = plain.resolving.iter().map(|(r, _)| r.clone().built()).collect();
     assert_eq!(format!("{:?}", plain.build(&Default::default())), format!("{before:?}"));
     let empty = parse("upstream u {\nzone z 1m;\n}", Path::new("t.conf")).unwrap();
     assert_eq!(stream_upstream_block(&crate::host::Os, &empty[0], &[], &mut zones, &mut crate::config::Notes::default(), &mut |_| Ok(())).unwrap_err(), "no servers are inside upstream in t.conf:3");

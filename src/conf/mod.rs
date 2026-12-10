@@ -9,6 +9,7 @@ use crate::config::Directive;
 use crate::host::Host;
 use crate::limit::Fill;
 use crate::nginx_directives::Context;
+use twinx_engine::addr::Socket;
 use twinx_engine::directive_checks::{Refusal, nginx_has, nginx_takes};
 use twinx_engine::directive_notes::not_implemented;
 use twinx_engine::check::{DATA_BLOCKS, defined_variable, inner_context, note_inside, note_unread};
@@ -622,6 +623,7 @@ pub mod kind {
     use std::sync::Arc;
 
     pub trait Kind {
+        type Addr: Debug + Clone + PartialEq;
         type LimitReq: std::fmt::Debug + Clone + Default;
         type LimitConn: std::fmt::Debug + Clone + Default;
         type AccessLog: std::fmt::Debug + Clone + Default;
@@ -651,6 +653,7 @@ pub mod kind {
     pub struct Runtime;
 
     impl Kind for Plain {
+        type Addr = twinx_engine::addr::Socket;
         type LimitReq = ();
         type LimitConn = ();
         type AccessLog = ();
@@ -674,6 +677,7 @@ pub mod kind {
     }
 
     impl Kind for Runtime {
+        type Addr = std::net::SocketAddr;
         type LimitReq = Vec<crate::limit::Limit>;
         type LimitConn = Vec<crate::limit::ConnLimit>;
         type AccessLog = Vec<std::sync::Arc<crate::log::AccessLog>>;
@@ -817,25 +821,25 @@ pub enum ServerName {
 
 #[derive(Debug)]
 pub struct ServerOf<K: kind::Kind> {
-    pub listen: Vec<SocketAddr>,
+    pub listen: Vec<K::Addr>,
     pub names: Vec<ServerName>,
     pub name: Arc<str>,
     pub level: LevelOf<K>,
     pub locations: Vec<LocationOf<K>>,
     pub children: Vec<usize>,
-    pub ssl: Vec<SocketAddr>,
+    pub ssl: Vec<K::Addr>,
     pub tls: K::ServerTls,
-    pub defaults: Vec<SocketAddr>,
-    pub defaults_at: Vec<(SocketAddr, String)>,
-    pub backlogs: Vec<(SocketAddr, i32)>,
-    pub buffers: Vec<(SocketAddr, [Option<usize>; 2])>,
-    pub ipv6only_off: Vec<SocketAddr>,
-    pub reuseport: Vec<(SocketAddr, bool)>,
-    pub sockopts: Vec<(SocketAddr, SockOpts)>,
-    pub http2: Vec<SocketAddr>,
-    pub proxy_protocol: Vec<SocketAddr>,
-    pub sockets: Vec<(SocketAddr, bool)>,
-    pub binds: Vec<SocketAddr>,
+    pub defaults: Vec<K::Addr>,
+    pub defaults_at: Vec<(K::Addr, String)>,
+    pub backlogs: Vec<(K::Addr, i32)>,
+    pub buffers: Vec<(K::Addr, [Option<usize>; 2])>,
+    pub ipv6only_off: Vec<K::Addr>,
+    pub reuseport: Vec<(K::Addr, bool)>,
+    pub sockopts: Vec<(K::Addr, SockOpts)>,
+    pub http2: Vec<K::Addr>,
+    pub proxy_protocol: Vec<K::Addr>,
+    pub sockets: Vec<(K::Addr, bool)>,
+    pub binds: Vec<K::Addr>,
     pub named: bool,
     pub at: String,
     pub tables: K::Tables,
@@ -940,7 +944,7 @@ struct Builder<'a> {
     temp_paths: Vec<(PathBuf, Vec<usize>, Option<String>)>,
     location: String,
     location_no_uri: bool,
-    listens: HashMap<(SocketAddr, bool), (bool, bool)>,
+    listens: HashMap<(Socket, bool), (bool, bool)>,
     ssl_zones: HashMap<String, u64>,
     limit_zones: Vec<crate::limit::ReqZonePlain>,
     conn_zones: Vec<crate::limit::ConnZonePlain>,
@@ -1286,7 +1290,7 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Rea
                 config.warnings.extend(level_hashes(b.host, block)?);
                 variables_hash(b.host, block, false, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = block.iter().filter(|d| d.name == "server").map(block_server_names).collect();
-                let sockets: Vec<Vec<(SocketAddr, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
+                let sockets: Vec<Vec<(Socket, bool)>> = config.servers.iter().map(|s| s.sockets.clone()).collect();
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.conflicts.extend(dropped_arrays(block));
                 config.conflicts.extend(proxy_pass_slashes(block));
@@ -1308,8 +1312,8 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Rea
                 variables_hash(b.host, block, true, &mut config.warnings)?;
                 let names: Vec<Vec<String>> = b.streams.iter()
                     .map(|s| if s.level.names.is_empty() && s.level.name_regexes.is_empty() { vec![String::new()] } else { s.level.names.clone() }).collect();
-                let sockets: Vec<Vec<(SocketAddr, bool)>> = b.streams.iter()
-                    .map(|s| s.server.listen.iter().map(|a| (*a, false)).chain(s.server.udp_listen.iter().map(|a| (*a, true))).collect()).collect();
+                let sockets: Vec<Vec<(Socket, bool)>> = b.streams.iter()
+                    .map(|s| s.server.listen.iter().map(|a| (a.clone(), false)).chain(s.server.udp_listen.iter().map(|a| (a.clone(), true))).collect()).collect();
                 config.warnings.extend(server_names_hash(b.host, block, &names, &sockets)?);
                 config.warnings.append(&mut b.obsolete);
             }
@@ -1318,10 +1322,10 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Rea
     }
     if !main.iter().any(|d| d.name == "events") { return Err("no \"events\" section in configuration".into()); }
     if config.user.is_none() && !b.analysis && b.host.root() { config.user = Some(default_user(b.host)?) }
-    let mut listening: Vec<&SocketAddr> = config.servers.iter().flat_map(|s| &s.listen).chain(b.mails.iter().flat_map(|s| &s.server.listen)).chain(b.streams.iter().flat_map(|s| &s.server.listen)).collect();
+    let mut listening: Vec<Socket> = config.servers.iter().flat_map(|s| &s.listen).chain(b.streams.iter().flat_map(|s| &s.server.listen)).cloned().chain(b.mails.iter().flat_map(|s| &s.server.listen).map(|a| Socket::Inet(*a))).collect();
     listening.sort();
     listening.dedup();
-    let mut udp: Vec<&SocketAddr> = b.streams.iter().flat_map(|s| &s.server.udp_listen).collect();
+    let mut udp: Vec<Socket> = b.streams.iter().flat_map(|s| &s.server.udp_listen).cloned().collect();
     udp.sort();
     udp.dedup();
     listening.extend(udp);

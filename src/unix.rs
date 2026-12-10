@@ -17,6 +17,13 @@ pub fn addr(path: &Path) -> SocketAddr {
     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(a, b, c, d, 0, 0, (i >> 16) as u16, i as u16), 0, 0, 0))
 }
 
+pub fn of(socket: &twinx_engine::addr::Socket) -> SocketAddr {
+    match socket {
+        twinx_engine::addr::Socket::Inet(a) => *a,
+        twinx_engine::addr::Socket::Unix(path) => addr(path),
+    }
+}
+
 pub fn is(addr: &SocketAddr) -> bool {
     matches!(addr, SocketAddr::V6(a) if a.ip().segments()[..4] == PREFIX)
 }
@@ -64,6 +71,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("a.sock");
         let a = addr(&sock);
+        let plain = twinx_engine::addr::Socket::Unix(sock.as_path().into());
+        assert_eq!((of(&plain), plain.to_string()), (a, show(&a)));
+        assert_eq!(of(&PEER.into()), PEER);
         assert!(is(&a) && is(&PEER) && !is(&"127.0.0.1:80".parse().unwrap()));
         assert_eq!((addr(&sock), path(&a), path(&PEER)), (a, Some(sock.clone()), None));
         assert_eq!((show(&a), ip(&PEER), ip(&"10.0.0.1:80".parse().unwrap())), (format!("unix:{}", sock.display()), "unix:".into(), "10.0.0.1".into()));

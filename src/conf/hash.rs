@@ -110,15 +110,15 @@ pub(super) fn block_server_names(d: &Directive) -> Vec<String> {
     given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_ascii_lowercase()).collect()
 }
 
-pub(super) fn server_names_hash(host: &dyn Host, block: &[Directive], names: &[Vec<String>], sockets: &[Vec<(SocketAddr, bool)>]) -> Result<Vec<String>, String> {
+pub(super) fn server_names_hash(host: &dyn Host, block: &[Directive], names: &[Vec<String>], sockets: &[Vec<(Socket, bool)>]) -> Result<Vec<String>, String> {
     let last = |name: &str| block.iter().rfind(|d| d.name == name);
     let bucket = hash_bucket(host, last("server_names_hash_bucket_size"), host.cacheline())?;
     let max = last("server_names_hash_max_size").map(hash_number).transpose()?.unwrap_or(512);
-    let mut all: Vec<(SocketAddr, bool)> = Vec::new();
-    for a in sockets.iter().flatten() { if !all.contains(a) { all.push(*a) } }
+    let mut all: Vec<&(Socket, bool)> = Vec::new();
+    for a in sockets.iter().flatten() { if !all.contains(&a) { all.push(a) } }
     let mut warnings = Vec::new();
     for socket in all {
-        let on: Vec<usize> = (0..sockets.len()).filter(|&i| sockets[i].contains(&socket)).collect();
+        let on: Vec<usize> = (0..sockets.len()).filter(|&i| sockets[i].contains(socket)).collect();
         if on.len() < 2 { continue }
         let mut keys = HashKeys::default();
         for n in on.iter().flat_map(|&i| &names[i]) { keys.add(n, true) }

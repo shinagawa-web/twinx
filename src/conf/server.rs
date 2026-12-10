@@ -24,25 +24,26 @@ impl Builder<'_> {
                     let options = d.args[1..].iter().any(|a| valued(a) || ["deferred", "bind", "reuseport", "multipath"].contains(&a.as_str()));
                     let default = d.args[1..].iter().any(|a| a == "default_server" || a == "default");
                     for a in &addrs {
-                        if listens.contains(&(*a, quic)) { return Err(format!("a duplicate listen {a} in {}", d.at)); }
-                        listens.push((*a, quic));
-                        let given = self.listens.entry((*a, quic)).or_default();
+                        let socket = (a.clone(), quic);
+                        if listens.contains(&socket) { return Err(format!("a duplicate listen {a} in {}", d.at)); }
+                        listens.push(socket.clone());
+                        let given = self.listens.entry(socket).or_default();
                         if options && given.1 { return Err(format!("duplicate listen options for {a} in {}", d.at)); }
                         if default && given.0 { return Err(format!("a duplicate default server for {a} in {}", d.at)); }
                         *given = (given.0 || default, given.1 || options);
                     }
-                    if options && !quic { s.binds.extend(&addrs); }
-                    if d.args[1..].iter().any(|a| a == "ssl") { s.ssl.extend(&addrs); }
-                    if d.args[1..].iter().any(|a| a == "http2") { s.http2.extend(&addrs); }
-                    if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend(&addrs); }
-                    if d.args[1..].iter().any(|a| a == "reuseport") { s.reuseport.extend(addrs.iter().map(|a| (*a, quic))); }
-                    if default { s.defaults.extend(&addrs); s.defaults_at.extend(addrs.iter().map(|a| (*a, d.at.clone()))); }
+                    if options && !quic { s.binds.extend_from_slice(&addrs); }
+                    if d.args[1..].iter().any(|a| a == "ssl") { s.ssl.extend_from_slice(&addrs); }
+                    if d.args[1..].iter().any(|a| a == "http2") { s.http2.extend_from_slice(&addrs); }
+                    if d.args[1..].iter().any(|a| a == "proxy_protocol") { s.proxy_protocol.extend_from_slice(&addrs); }
+                    if d.args[1..].iter().any(|a| a == "reuseport") { s.reuseport.extend(addrs.iter().map(|a| (a.clone(), quic))); }
+                    if default { s.defaults.extend_from_slice(&addrs); s.defaults_at.extend(addrs.iter().map(|a| (a.clone(), d.at.clone()))); }
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("backlog=")) {
                         let n = a.parse::<i32>().ok().filter(|n| *n != 0).ok_or_else(|| format!("invalid backlog \"{a}\" in {}", d.at))?;
-                        s.backlogs.extend(addrs.iter().map(|addr| (*addr, n)));
+                        s.backlogs.extend(addrs.iter().map(|addr| (addr.clone(), n)));
                     }
                     let buffer = |name: &str| d.args[1..].iter().rev().find_map(|a| a.strip_prefix(name)).and_then(|v| size(v).ok()).map(|n| n as usize);
-                    if let b @ [Some(_), _] | b @ [_, Some(_)] = [buffer("rcvbuf="), buffer("sndbuf=")] { s.buffers.extend(addrs.iter().map(|addr| (*addr, b))); }
+                    if let b @ [Some(_), _] | b @ [_, Some(_)] = [buffer("rcvbuf="), buffer("sndbuf=")] { s.buffers.extend(addrs.iter().map(|addr| (addr.clone(), b))); }
                     let mut opts = SockOpts::default();
                     for a in &d.args[1..] {
                         let (name, value) = a.split_once('=').unwrap_or((a.as_str(), ""));
@@ -58,7 +59,7 @@ impl Builder<'_> {
                         if name == "so_keepalive" { return Err(format!("invalid so_keepalive value: \"{value}\" in {}", d.at)); }
                         return Err(format!("invalid {name} \"{a}\" in {}", d.at));
                     }
-                    if opts != SockOpts::default() { s.sockopts.extend(addrs.iter().filter(|_| !quic).map(|addr| (*addr, opts))); }
+                    if opts != SockOpts::default() { s.sockopts.extend(addrs.iter().filter(|_| !quic).map(|addr| (addr.clone(), opts))); }
                     let mut ipv6only = true;
                     for a in d.args[1..].iter().filter_map(|a| a.strip_prefix("ipv6only=")) {
                         ipv6only = match a {
@@ -73,7 +74,7 @@ impl Builder<'_> {
                         let given = [("fastopen", opts.fastopen.is_some()), ("backlog", has("backlog")), ("deferred", opts.deferred), ("multipath", has("multipath")), ("ssl", has("ssl")), ("http2", has("http2")), ("so_keepalive", opts.keepalive.is_some()), ("proxy_protocol", has("proxy_protocol"))];
                         if let Some((name, _)) = given.iter().find(|(_, on)| *on) { return Err(format!("\"listen\" directive \"{name}\" parameter is incompatible with \"quic\" in {}", d.at)); }
                     }
-                    if !ipv6only { s.ipv6only_off.extend(&addrs); }
+                    if !ipv6only { s.ipv6only_off.extend_from_slice(&addrs); }
                     s.listen.extend(addrs);
                 }
                 "server_name" => {
@@ -83,8 +84,8 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        if s.listen.is_empty() { s.listen.push(SocketAddr::from(([0, 0, 0, 0], 80))); }
-        s.sockets = if listens.is_empty() { vec![(s.listen[0], false)] } else { listens };
+        if s.listen.is_empty() { s.listen.push(SocketAddr::from(([0, 0, 0, 0], 80)).into()); }
+        s.sockets = if listens.is_empty() { vec![(s.listen[0].clone(), false)] } else { listens };
         let l = &s.level;
         if let Some(cert) = l.ssl_certificate.get(l.ssl_certificate_key.len()) {
             return Err(format!("no \"ssl_certificate_key\" is defined for certificate \"{}\"", cert.strip_prefix(self.prefix).unwrap_or(cert).display()));
