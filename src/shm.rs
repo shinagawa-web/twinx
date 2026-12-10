@@ -141,9 +141,15 @@ impl std::fmt::Debug for Zone {
 
 const HEAD: usize = 64;
 
+static ZONES: std::sync::Mutex<Vec<(String, u64, &'static Zone)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn holding() -> impl Sized {
+    ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub fn zone(name: &str, size: u64) -> Result<&'static Zone, String> {
-    static ZONES: std::sync::Mutex<Vec<(String, u64, &'static Zone)>> = std::sync::Mutex::new(Vec::new());
-    let mut zones = ZONES.lock().map_err(|e| e.to_string())?;
+    let mut zones = ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(z) = zones.iter().find(|z| z.0 == name && z.1 == size) { return Ok(z.2) }
     let len = size as usize;
     let slots = len.saturating_sub(HEAD + size_of::<State>()) / (SLOT + 4);
