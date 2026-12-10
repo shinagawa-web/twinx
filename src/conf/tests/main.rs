@@ -85,7 +85,7 @@ impl Host for Fake {
     fn addrinfo(&self, name: &str) -> Vec<IpAddr> {
         match name { "backend" => vec!["::2".parse().unwrap(), "10.0.0.1".parse().unwrap()], _ => Vec::new() }
     }
-    fn trial_map(&self, size: usize) -> Result<Box<dyn std::any::Any>, String> { crate::host::Os.trial_map(size) }
+    fn trial_map(&self, size: u64) -> Result<Box<dyn std::any::Any>, String> { crate::host::Os.trial_map(size) }
     fn files(&self) -> &dyn crate::config::Files { &FakeFiles }
 }
 

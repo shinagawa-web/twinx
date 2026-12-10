@@ -26,11 +26,11 @@ impl Builder<'_> {
                     let default = d.args[1..].iter().any(|a| a == "default_server" || a == "default");
                     for a in &addrs {
                         let socket = (a.clone(), quic);
-                        if listens.contains(&socket) { return Err(format!("a duplicate listen {a} in {}", d.at)); }
+                        if listens.contains(&socket) { return Err(format!("a duplicate listen {} in {}", shown(self.host, &d.args[0], a), d.at)); }
                         listens.push(socket.clone());
                         let given = self.listens.entry(socket).or_default();
-                        if options && given.1 { return Err(format!("duplicate listen options for {a} in {}", d.at)); }
-                        if default && given.0 { return Err(format!("a duplicate default server for {a} in {}", d.at)); }
+                        if options && given.1 { return Err(format!("duplicate listen options for {} in {}", shown(self.host, &d.args[0], a), d.at)); }
+                        if default && given.0 { return Err(format!("a duplicate default server for {} in {}", shown(self.host, &d.args[0], a), d.at)); }
                         *given = (given.0 || default, given.1 || options);
                     }
                     if options && !quic { s.binds.extend_from_slice(&addrs); }

@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-regex = { version = "1.13.2", default-features = false, features = ["perf", "std", "unicode-case", "unicode-gencat", "unicode-perl"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-case", "unicode-gencat", "unicode-perl"] }

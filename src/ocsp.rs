@@ -50,8 +50,8 @@ pub fn zone(name: &str, size: u64) -> Result<(), String> {
     let mut zones = ZONES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if zones.iter().any(|z| z.0 == name && z.1 == size) { return Ok(()) }
     let head = crate::shm::shared(Head { lock: AtomicBool::new(false), stored: AtomicU64::new(0) })?;
-    let entries = crate::shm::zeroed(memory(size))?.cast::<Entry>();
-    let n = memory(size) / size_of::<Entry>();
+    let entries = crate::shm::zeroed(memory(size) as usize)?.cast::<Entry>();
+    let n = memory(size) as usize / size_of::<Entry>();
     zones.retain(|z| z.0 != name);
     zones.push((name.to_string(), size, Zone { head, entries, n }));
     Ok(())

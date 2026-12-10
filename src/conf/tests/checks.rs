@@ -353,3 +353,55 @@ fn a_check_leaves_no_memory_file_descriptor_or_thread() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+struct Page;
+
+impl Host for Page {
+    fn asks_system(&self) -> bool { false }
+    fn only_checks(&self) -> bool { true }
+    fn root(&self) -> bool { crate::host::Os.root() }
+    fn cpus(&self) -> usize { 1 }
+    fn page_size(&self) -> u64 { crate::host::Os.page_size() }
+    fn cacheline(&self) -> u64 { crate::host::Os.cacheline() }
+    fn hostname(&self) -> Option<String> { None }
+    fn user(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
+    fn group(&self, _: &str) -> std::io::Result<u32> { Err(std::io::ErrorKind::Unsupported.into()) }
+    fn resolve(&self, _: &str, _: u16) -> std::io::Result<Vec<std::net::SocketAddr>> { Err(std::io::ErrorKind::Unsupported.into()) }
+    fn addrinfo(&self, _: &str) -> Vec<IpAddr> { Vec::new() }
+    fn trial_map(&self, size: u64) -> Result<Box<dyn std::any::Any>, String> { twinx_engine::host::sized_only(size) }
+    fn files(&self) -> &dyn crate::config::Files { &NoFiles }
+}
+
+struct NoFiles;
+
+impl crate::config::Files for NoFiles {
+    fn read(&self, _: &Path) -> Result<(Vec<u8>, impl Sized), String> { Err::<(Vec<u8>, ()), _>("not given".into()) }
+    fn bytes(&self, _: &Path, _: Option<u64>) -> Result<Vec<u8>, crate::config::Unread> { Err(crate::config::Unread::NotGiven) }
+    fn glob(&self, _: &Path) -> Option<Vec<PathBuf>> { None }
+}
+
+#[test]
+fn a_page_is_answered_as_the_command_line_except_for_what_it_cannot_look_at() {
+    let dir = analysis_dir("page");
+    std::fs::create_dir_all(&dir).unwrap();
+    let system = |e: &str| ["GeoIP_open(", "dlopen(", "open(", "host not found in "].iter().any(|s| e.starts_with(s));
+    let (mut same, mut looked, mut failed) = (0, 0, Vec::new());
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/harness/nginx-tests/extra")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "t") { continue }
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        for conf in confs(&text).iter().filter(|c| c.contains("events")) {
+            let mut notes = crate::config::Notes::taking();
+            let Ok(parsed) = crate::config::read_noting(&expanded(conf, &dir), &path, &dir, &crate::disk::Disk, &mut notes) else { continue };
+            let notes = notes.into_vec();
+            let answer = |host: &dyn Host| {
+                let (checked, notes) = check(&parsed.directives, &dir, host, notes.clone());
+                (checked, notes.into_iter().filter(|n| !n.what.starts_with("not checked: ") && !system(&n.what)).collect::<Vec<_>>())
+            };
+            let (os, page) = (answer(&crate::host::Os), answer(&Page));
+            if os == page { same += 1 } else if os.0.as_ref().is_err_and(|r| system(&r.error)) { looked += 1 } else { failed.push(format!("{}\n{os:?}\n{page:?}\n{conf}", path.display())) }
+        }
+    }
+    assert!(failed.is_empty(), "{} differ\n{}", failed.len(), failed.iter().take(10).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(same > 2000 && looked < 100, "{same} same, {looked} looked up");
+}

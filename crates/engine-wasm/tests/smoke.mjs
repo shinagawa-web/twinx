@@ -60,20 +60,23 @@ assert.deepEqual(engine.parse({ "nginx.conf": "http {\n" }, "nginx.conf").error,
   line: 2,
 });
 
+const clean = { error: null, notes: [], warnings: [], ignored: [], conflicts: [], refused: false, wrapped: false };
 assert.deepEqual(engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"), {
+  ...clean,
   error: { message: "\"proxy_timeout\" directive is not allowed here", file: "t.conf", line: 3 },
-  notes: [],
+  refused: true,
 });
 assert.deepEqual(
   engine.check(
     {
-      "nginx.conf": "http {\n    include conf.d/*.conf;\n}\n",
+      "nginx.conf": "events {} http {\n    include conf.d/*.conf;\n}\n",
       "conf.d/site.conf": "more_set_headers \"X: y\";\nserver {\n    listen 127.0.0.1:8080;\n    location / {\n        access_by_lua_file x.lua;\n    }\n}\n",
     },
     "nginx.conf",
   ),
   {
-    error: null,
+    ...clean,
+    refused: true,
     notes: [
       { message: "unknown directive \"more_set_headers\", perhaps from a third-party module", file: "conf.d/site.conf", line: 1 },
       { message: "\"access_by_lua_file\" is Lua (lua-nginx-module), which twinx does not run", file: "conf.d/site.conf", line: 5 },
@@ -81,11 +84,15 @@ assert.deepEqual(
   },
 );
 
+const numbers = readFileSync("numbers.tsv", "utf8").trimEnd().split("\n").map((row) => row.split("\t"));
+assert.ok(numbers.length > 400, `${numbers.length} rows of numbers.tsv`);
+for (const [text, error] of numbers) assert.equal(engine.check({ "t.conf": text }, "t.conf").error?.message ?? "", error, text);
+
 const looping = { "nginx.conf": "\ninclude nginx.conf;\ninclude nginx.conf;\n" };
 const tooMany = { message: "open() \"nginx.conf\" failed (24: Too many open files)", file: "nginx.conf", line: 2 };
 assert.deepEqual(engine.parse(looping, "nginx.conf"), { error: tooMany });
-assert.deepEqual(engine.check(looping, "nginx.conf"), { error: tooMany, notes: [] });
-assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), { error: null, notes: [] });
+assert.deepEqual(engine.check(looping, "nginx.conf"), { ...clean, error: tooMany, refused: true });
+assert.deepEqual(engine.check({ "nginx.conf": "events { }\n" }, "nginx.conf"), clean);
 
 const directives = engine.directives();
 const contexts = (name, module) => directives.find((d) => d.name === name && d.module === module).contexts;
@@ -95,4 +102,4 @@ assert.deepEqual(contexts("worker_connections", "ngx_event_core_module"), ["even
 assert.deepEqual(contexts("worker_processes", "ngx_core_module"), ["main"]);
 assert.deepEqual(contexts("keepalive", "ngx_http_upstream_keepalive_module"), ["upstream"]);
 assert.ok(engine.variables().some((v) => v.name === "remote_addr" && v.protocol === "http"));
-console.log(`smoke: ${directives.length} directives, ${engine.variables().length} variables, engine ${meta.version}`);
+console.log(`smoke: ${directives.length} directives, ${engine.variables().length} variables, ${numbers.length} numbers, engine ${meta.version}`);

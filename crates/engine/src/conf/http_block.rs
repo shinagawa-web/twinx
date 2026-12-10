@@ -125,7 +125,7 @@ impl Builder<'_> {
         }
         for (name, args, at, used) in hashes {
             let Some(up) = self.upstreams.get_mut(&name) else { continue };
-            super::upstream::apply_hash(up, &self.names, &args, &at, used)?;
+            super::upstream::apply_hash(self.host, up, &self.names, &args, &at, used)?;
         }
         block.iter().filter(|d| ["limit_req_zone", "limit_conn_zone"].contains(&d.name.as_str())).try_for_each(|d| self.check(d, HTTP))?;
         let min = 8 * self.host.page_size();

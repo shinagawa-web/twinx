@@ -428,14 +428,14 @@ pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &[Socket], ignore
         for a in e.args[1..].iter().filter(|a| a.starts_with("accept_filter=")) { ignored.push(format!("accept filters \"{a}\" are not supported on this platform, ignored in {}", e.at)) }
         if params != Listening::default() { if udp { server.udp_sockets.push((addr.clone(), params)) } else { server.sockets.push((addr.clone(), params)) } }
         let socket = (addr.clone(), udp);
-        if seen.contains(&socket) { return Err(format!("duplicate \"{addr}\" address and port pair in {}", e.at)) }
+        if seen.contains(&socket) { return Err(format!("duplicate \"{}\" address and port pair in {}", shown(host, &e.args[0], &addr), e.at)) }
         if udp { server.udp_listen.push(addr.clone()) } else { server.listen.push(addr.clone()) }
         if e.args[1..].iter().any(|p| !["default_server", "udp", "ssl", "proxy_protocol"].contains(&p.as_str())) { server.binds.push(socket.clone()) }
         seen.push(socket);
         if has("proxy_protocol") { server.proxy_protocol_listen.push(addr.clone()) }
         if has("ssl") { server.ssl_listen.push(addr.clone()) }
         if has("default_server") {
-            if defaults.contains(&addr) { return Err(format!("a duplicate default server for {addr} in {}", e.at)) }
+            if defaults.contains(&addr) { return Err(format!("a duplicate default server for {} in {}", shown(host, &e.args[0], &addr), e.at)) }
             server.defaults.push(addr);
         }
     }
@@ -533,7 +533,9 @@ pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], z
         }
     }
     if upstream.peers.is_empty() && upstream.resolving.is_empty() && !notes.analyzing() && !inner.iter().any(|e| e.name == "server") { return Err(format!("no servers are inside upstream in {}", d.end)) }
-    if let (None, crate::stream_upstream::Balance::Consistent(_, points)) = (&upstream.zone, &mut upstream.balance) { *points = crate::stream_upstream::points(&upstream.peers)? }
+    if let (None, crate::stream_upstream::Balance::Consistent(_, points)) = (&upstream.zone, &mut upstream.balance) {
+        if host.only_checks() { crate::stream_upstream::points_fit(upstream.peers.iter().filter(|p| !p.backup).map(|p| p.weight))? } else { *points = crate::stream_upstream::points(&upstream.peers)? }
+    }
     Ok(upstream)
 }
 

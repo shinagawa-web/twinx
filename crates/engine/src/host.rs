@@ -1,7 +1,15 @@
 use core::net::{IpAddr, SocketAddr};
 
+pub const ADDRESS_SPACE: u64 = 1 << 47;
+
+pub fn sized_only(size: u64) -> Result<Box<dyn core::any::Any>, String> {
+    if size < ADDRESS_SPACE { return Ok(Box::new(())) }
+    Err(format!("mmap(MAP_ANON|MAP_SHARED, {size}) failed (Cannot allocate memory (os error 12))"))
+}
+
 pub trait Host {
     fn asks_system(&self) -> bool { true }
+    fn only_checks(&self) -> bool { false }
     fn root(&self) -> bool;
     fn cpus(&self) -> usize;
     fn page_size(&self) -> u64;
@@ -11,6 +19,6 @@ pub trait Host {
     fn group(&self, name: &str) -> std::io::Result<u32>;
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>>;
     fn addrinfo(&self, name: &str) -> Vec<IpAddr>;
-    fn trial_map(&self, size: usize) -> Result<Box<dyn core::any::Any>, String>;
+    fn trial_map(&self, size: u64) -> Result<Box<dyn core::any::Any>, String>;
     fn files(&self) -> &dyn crate::config::Files;
 }

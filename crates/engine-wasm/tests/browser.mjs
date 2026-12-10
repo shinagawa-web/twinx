@@ -31,6 +31,8 @@ const calls = (engine) => {
     includeLoop: engine.parse({ "nginx.conf": "include nginx.conf;\ninclude nginx.conf;\n" }, "nginx.conf"),
     afterIncludeLoop: engine.parse(good, "nginx.conf"),
     check: engine.check({ "t.conf": "events { }\nhttp {\nproxy_timeout 1s;\n}" }, "t.conf"),
+    nested: engine.check({ "t.conf": `events { }\nhttp {\nserver {\n${"location / {\n".repeat(30)}${"}".repeat(32)}` }, "t.conf"),
+    tooNested: engine.check({ "t.conf": "a {\n".repeat(100000) }, "t.conf"),
     directives: engine.directives(),
     variables: engine.variables(),
   };
