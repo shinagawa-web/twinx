@@ -1256,6 +1256,10 @@ impl Builder<'_> {
         Ok(PlainPass { host: host.to_string(), ssl, uri, url: None, grpc: false, group })
     }
 
+    fn format_later(&self, name: &str) -> bool {
+        self.later.formats.get(&name.to_ascii_lowercase()).is_some_and(|&i| i > self.later.after)
+    }
+
     fn written<'a>(&'a self, name: &'a str) -> &'a str {
         self.later.upstreams.get(&name.to_ascii_lowercase()).filter(|u| u.0 > self.later.after).map_or(name, |u| u.1.as_str())
     }
@@ -1273,13 +1277,18 @@ impl Builder<'_> {
 #[derive(Default)]
 pub struct Later {
     upstreams: HashMap<String, (usize, String)>,
+    formats: HashMap<String, usize>,
     after: usize,
 }
 
 impl Later {
     fn of(block: &[Directive]) -> Later {
         let upstreams = block.iter().enumerate().filter(|(_, d)| d.name == "upstream").filter_map(|(i, d)| d.args.first().map(|name| (name.to_ascii_lowercase(), (i, name.clone())))).collect();
-        Later { upstreams, after: 0 }
+        let mut formats = HashMap::new();
+        for (i, d) in block.iter().enumerate().filter(|(_, d)| d.name == "log_format") {
+            if let Some(name) = d.args.first() { formats.entry(name.to_ascii_lowercase()).or_insert(i); }
+        }
+        Later { upstreams, formats, after: 0 }
     }
 }
 
