@@ -486,12 +486,6 @@ impl PassFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassModule { Proxy, Grpc, Uwsgi, Scgi, Fastcgi, Memcached }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pass {
-    pub module: PassModule,
-    pub target: String,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ErrorPage {
     pub codes: Vec<u16>,
@@ -653,7 +647,7 @@ pub mod kind {
         type LogCache = Option<(usize, Vec<String>)>;
         type FileCache = Option<(usize, Vec<String>)>;
         type CacheZone = Option<(usize, String)>;
-        type Proxy = Option<Box<super::Pass>>;
+        type Proxy = Option<usize>;
         type SslSessions = Vec<Vec<String>>;
         type CertCache = Option<(usize, Vec<String>)>;
         type SslTo = Vec<Vec<String>>;
@@ -1041,7 +1035,6 @@ struct Read {
     unprovided: Vec<String>,
     obsolete: Vec<String>,
     error: Result<(), String>,
-    plain: Vec<plain::PlainServer>,
     quic_keys: quic::PlainKeys,
     resolvers: plain::Resolvers,
     passes: HashMap<usize, PlainPass>,
@@ -1092,11 +1085,11 @@ fn read(main: &[Directive], prefix: &Path, host: &dyn Host, kept: Option<&mut Ve
     config.capture_variables = b.names.captures.clone();
     hand(kept, b.notes.take());
     let unprovided = std::mem::take(&mut *b.names.unprovided.lock().unwrap());
-    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, plain: plain::plain_servers(main), quic_keys: std::mem::take(&mut b.quic_keys), resolvers: std::mem::take(&mut b.resolvers), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), formats: std::mem::take(&mut b.formats), logs: std::mem::take(&mut b.logs), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), clients: b.clients.len(), stream_clients: b.stream_clients, session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
+    Ok(Read { config, journal: std::mem::take(&mut b.journal), names: std::mem::take(&mut b.names), set: std::mem::take(&mut b.set), geoip: std::mem::take(&mut b.geoip), unprovided, obsolete: std::mem::take(&mut b.obsolete), error, quic_keys: std::mem::take(&mut b.quic_keys), resolvers: std::mem::take(&mut b.resolvers), passes: std::mem::take(&mut b.passes), upstreams: std::mem::take(&mut b.upstreams), implicit: b.implicit.take(), limits: std::mem::take(&mut b.limits), limit_zones: (std::mem::take(&mut b.limit_zones), std::mem::take(&mut b.conn_zones)), formats: std::mem::take(&mut b.formats), logs: std::mem::take(&mut b.logs), access_logs: std::mem::take(&mut b.access_logs), error_logs: std::mem::take(&mut b.error_logs), cert_caches: std::mem::take(&mut b.cert_caches), clients: b.clients.len(), stream_clients: b.stream_clients, session_zones: std::mem::take(&mut b.ssl_zones), zones: std::mem::take(&mut b.zones), stream: std::mem::take(&mut b.streams), mail: std::mem::take(&mut b.mails), stream_conn_zones: std::mem::take(&mut b.stream_conn_zones), stream_logs: std::mem::take(&mut b.stream_logs), stream_maps: std::mem::take(&mut b.stream_tables), stream_groups: std::mem::take(&mut b.stream_groups) })
 }
 
 fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Result<Config, Refused> {
-    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, plain, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
+    let Read { mut config, journal, mut names, set, geoip, unprovided: read_unprovided, mut obsolete, error, quic_keys, resolvers, passes, upstreams, implicit, limits, limit_zones, formats, logs: log::Logs { list, paths, main: main_logs, access }, access_logs, error_logs, cert_caches, clients, stream_clients, session_zones, zones, stream, mail, stream_conn_zones, stream_logs, stream_maps, stream_groups } = read;
     let resolvers = plain::build_resolvers(resolvers);
     let groups = build_upstreams(upstreams, &resolvers);
     config.upstreams = groups.values().cloned().collect();
@@ -1122,8 +1115,7 @@ fn build_read(read: Read, unprovided: &std::sync::Arc<std::sync::Mutex<Vec<Strin
     let stream_groups = stream::build_groups(stream_groups, &resolvers);
     let stream_clients = ssl::client_slots(stream_clients);
     config.stream = stream::build_servers(stream, &limit_zones.stream_conn, (stream_logs, &logs), stream_maps, &stream_groups, (&cert_caches, &session_zones, &stream_clients, &resolvers));
-    plain::install_shared(&mut config.servers, plain::Shared { quic_keys: &quic_keys, cert_caches: &cert_caches, session_zones: &session_zones, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
-    plain::install(&mut config.servers, &plain, (&passes, &limits, &access_logs, &error_logs));
+    plain::install(&mut config.servers, plain::Shared { passes: &passes, limits: &limits, access_logs: &access_logs, error_logs: &error_logs, quic_keys: &quic_keys, cert_caches: &cert_caches, session_zones: &session_zones, resolvers: &resolvers, zones: &zones, names: &names, files: HashMap::new(), logs: HashMap::new(), caches: HashMap::new() });
     let clients = ssl::client_slots(clients);
     plain::install_clients(&mut config.servers, &clients, &cert_caches);
     let (filled, built) = journal::replay_names(journal, error, &names, ssl::Built::with_cert_caches(cert_caches).with_quic_keys(quic_keys).with_limit_zones(limit_zones).with_session_zones(session_zones).with_clients(clients, stream_clients).with_logs(logs.files), &zones, (&groups, &stream_groups));
@@ -1210,7 +1202,8 @@ fn fill(main: &[Directive], prefix: &Path, b: &mut Builder<'_>, config: &mut Con
             },
             "http" => {
                 let block = d.block.as_deref().unwrap_or_default();
-                config.servers = b.http(block).map_err(|e| hash_error_first(b.host, block, e))?;
+                let errors = main.iter().rfind(|d| d.name == "error_log").map(|d| std::ptr::from_ref(d) as usize);
+                config.servers = b.http(block, errors).map_err(|e| hash_error_first(b.host, block, e))?;
                 b.journal.push(journal::Event::End(journal::Block::Http));
                 config.ignored = std::mem::take(&mut b.ignored);
                 config.warnings.append(&mut b.obsolete);

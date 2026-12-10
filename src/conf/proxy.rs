@@ -48,6 +48,7 @@ macro_rules! proxy_level { ([$($rest:ident)*] $($fields:tt)*) => { level! { [$($
     pub proxy_cookie_flags: Option<Vec<CookieFlags>>,
     pub proxy_redirect: Option<Vec<CookieRewrite>> = Some(Vec::new()),
     pub proxy: K::Proxy,
+    pub proxy_id: Option<usize>,
     pub pass_facts: Option<PassFacts>,
     pub proxy_pass: Option<Written>,
     pub proxy_set_header: Vec<(String, Template, Written)>,
@@ -158,6 +159,7 @@ impl Builder<'_> {
                     return Err(at("\"proxy_pass\" cannot have URI part in location given by regular expression, or inside named location, or inside \"if\" statement, or inside \"limit_except\" block".into()));
                 }
                 level.pass_facts = Some(PassFacts::of(&proxy));
+                level.proxy_id = Some(std::ptr::from_ref(d) as usize);
                 (*own_proxy, level.grpc, level.uwsgi, level.scgi) = (true, false, false, false);
                 level.proxy_pass = Some(Written { value: d.args[0].clone(), at: d.at.clone() });
             }
