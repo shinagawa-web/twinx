@@ -87,7 +87,7 @@ my @answers = (
 );
 
 my $t = Test::Nginx->new()->has(qw/mail imap pop3 smtp http map rewrite/)
-	->plan(4 * @cases + @waits + 2 * @answers + 12)
+	->plan(4 * @cases + @waits + 2 * @answers + 13)
 	->write_file_expand('nginx.conf', <<'EOF');
 
 %%TEST_GLOBALS%%
@@ -331,7 +331,7 @@ sub logged {
 	my ($port, $has) = @_;
 	my $server = 'server: 127.0.0.1:' . port($port);
 	return join "\n", map { s/\n$//; s/^\S+ \S+ \[(\w+)\] \S+ \*\d+ /$1: /; $_ }
-		grep { /\Q$server\E\b/ && index($_, $has) >= 0 } map { $_ } @records;
+		grep { /\Q$server\E\b/ && index($_, $has) >= 0 } map { "$_" } @records;
 }
 
 sub logs_in {
