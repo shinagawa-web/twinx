@@ -67,7 +67,7 @@ fn wildcard_init(host: &dyn Host, name: &str, names: &[Vec<u8>], max: u64, bucke
 }
 
 #[derive(Default)]
-pub struct HashKeys { exact: Vec<String>, head: Vec<Vec<u8>>, tail: Vec<Vec<u8>> }
+pub struct HashKeys { pub exact: Vec<String>, pub head: Vec<Vec<u8>>, pub tail: Vec<Vec<u8>> }
 
 impl HashKeys {
     pub fn add(&mut self, key: &str, wildcard: bool) {
