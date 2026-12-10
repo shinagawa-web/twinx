@@ -2355,7 +2355,7 @@ async fn fastcgi_fetch(f: &Proxy, level: &Level, r: &Request, mut client: Option
             Ok(s) => { if level.fastcgi_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); } Conn::new(Stream::Tcp(s), Instant::now()) }
             Err(e) => {
                 let late = matches!(e, NoAnswer::TimedOut(_));
-                match e { NoAnswer::Closed(m) => log_at(level, r, "error", &m, &url), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("fastcgi://{}", up.peers[i].addr)) }
+                match e { NoAnswer::Unconnected(severity, m) => log_at(level, r, severity, &m, &url), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("fastcgi://{}", up.peers[i].addr)) }
                 disabled(true);
                 let cause = if late { "timeout" } else { "error" };
                 timed |= late;
@@ -2503,7 +2503,7 @@ async fn memcached(m: &Proxy, level: &Level, r: &Request) -> Response {
                 Ok(s) => { if level.memcached_socket_keepalive { let _ = socket2::SockRef::from(&s).set_keepalive(true); } Conn::new(Stream::Tcp(s), Instant::now()) }
                 Err(e) => {
                     let late = matches!(e, NoAnswer::TimedOut(_));
-                    match e { NoAnswer::Closed(m) => log_at(level, r, "error", &m, &url), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("memcached://{addr}")) }
+                    match e { NoAnswer::Unconnected(severity, m) => log_at(level, r, severity, &m, &url), _ => log_at(level, r, "error", &format!("{TIMED_OUT} while {CONNECTING}"), &format!("memcached://{addr}")) }
                     disabled(true);
                     timed |= late;
                     if more && next(if late { "timeout" } else { "error" }) { continue }
@@ -4386,7 +4386,7 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
         let stream_failed = slot.lock().unwrap().end == crate::h2::End::Failed;
         let failure = if stream_failed || matches!(fetched, Err(NoAnswer::Other(_))) { "invalid_header" } else { "error" };
         failed = failure;
-        let (mut kept, mut why) = (None, String::new());
+        let (mut kept, mut why, mut severity) = (None, String::new(), "error");
         answer = match fetched {
             Ok((resp, conn)) => {
                 if resp.http09 { log_at(level, r, "error", &format!("upstream sent no valid HTTP/1.0 header while {READING_HEAD}"), &url(&addr, &uri)); }
@@ -4400,11 +4400,12 @@ async fn proxy(p: &Proxy, level: &Level, r: &Request, prefix: &str, mut client: 
             Err(NoAnswer::TimedOut(action)) => { why = format!("{TIMED_OUT} while {action}"); Some(special(504)) }
             Err(NoAnswer::Late) => { r.shared.timedout.store(true, Ordering::Relaxed); Some(Response { status: 408, ..Response::default() }) }
             Err(NoAnswer::Closed(msg) | NoAnswer::Other(msg)) => { why = msg; None }
+            Err(NoAnswer::Unconnected(how, msg)) => { (severity, why) = (how, msg); None }
         };
         if stream_failed && !why.is_empty() { why = format!("{} while {READING_HEAD}", failed_over_h2(&slot)); }
         if !why.is_empty() {
             let late = answer.as_ref().is_some_and(|a| a.generated);
-            log_at(level, r, "error", &why, &if late { unmarked(&addr, &uri) } else { url(&addr, &uri) });
+            log_at(level, r, severity, &why, &if late { unmarked(&addr, &uri) } else { url(&addr, &uri) });
         }
         if counted[0] > 0 && r.method != "HEAD" && answer.as_ref().is_some_and(|a| a.rest.is_none() && (ignored("x-accel-redirect") || !a.upstream.iter().any(|h| h.0.eq_ignore_ascii_case("x-accel-redirect")))) {
             log_at(level, r, "warn", &format!("{MORE} while {}", if level.proxy_buffering { "reading upstream" } else { READING_HEAD }), &url(&addr, &uri));
@@ -4671,9 +4672,16 @@ async fn connect_within(peer: &Addr, socket: Option<socket2::Socket>, level: &Le
     };
     let connect = async { let s = connect.await?; if level.proxy_socket_keepalive { socket2::SockRef::from(&s).set_keepalive(true)?; } Ok::<_, std::io::Error>(s) };
     tokio::time::timeout(wait, connect).await.map_err(|_| NoAnswer::TimedOut(CONNECTING))?.map_err(|e: std::io::Error| {
-        let to = if matches!(peer, Addr::Unix(_)) || matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EADDRNOTAVAIL)) { format!(" to {peer}") } else { String::new() };
-        NoAnswer::Closed(format!("connect(){to} failed {} while {CONNECTING}", os_error(&e)))
+        let (severity, msg) = connect_failed(peer, matches!(peer, Addr::Unix(_)), &e);
+        NoAnswer::Unconnected(severity, msg)
     })
+}
+
+pub(crate) fn connect_failed(peer: &dyn std::fmt::Display, unix: bool, e: &std::io::Error) -> (&'static str, String) {
+    use libc::{EAGAIN, ECONNREFUSED, ECONNRESET, EHOSTDOWN, EHOSTUNREACH, ENETDOWN, ENETUNREACH, ETIMEDOUT};
+    let common = matches!(e.raw_os_error(), None | Some(EAGAIN | ECONNREFUSED | ECONNRESET | EHOSTDOWN | EHOSTUNREACH | ENETDOWN | ENETUNREACH | ETIMEDOUT));
+    let to = if unix || !common || e.raw_os_error() == Some(ENETUNREACH) { format!(" to {peer}") } else { String::new() };
+    (if common { "error" } else { "crit" }, format!("connect(){to} failed {} while {CONNECTING}", os_error(e)))
 }
 
 pub async fn unix(path: &std::path::Path) -> std::io::Result<TcpStream> {
@@ -4697,6 +4705,7 @@ async fn secure(mut conn: Conn, peer: &Addr, (tls, name): (&Arc<rustls::ClientCo
 
 enum NoAnswer {
     Closed(String),
+    Unconnected(&'static str, String),
     TimedOut(&'static str),
     Gone(String),
     Other(String),
