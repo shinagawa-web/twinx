@@ -857,12 +857,33 @@ enum Frame {
 
 enum State { New, Failed, Ends(usize) }
 
-struct Memory { failed: Vec<u64>, stride: usize, runs: Vec<(u32, u32)>, ends: Vec<u32> }
+struct Memory { failed: Vec<u64>, stride: usize, runs: Vec<(u32, u32)>, holes: Vec<(u32, u32)>, ends: Vec<u32> }
 
 impl Memory {
     fn holds(&self, row: usize, pos: usize) -> bool { self.failed[row * self.stride + pos / 64] & 1 << (pos % 64) != 0 }
 
     fn fail(&mut self, row: usize, pos: usize) { self.failed[row * self.stride + pos / 64] |= 1 << (pos % 64) }
+
+    fn below(&mut self, (mark, row): (usize, usize), pos: usize, least: usize) -> (usize, usize) {
+        let (low, high) = (self.holes[mark].0 as usize, self.holes[mark].1 as usize);
+        let inside = (low..=high).contains(&pos);
+        let from = if inside { low.saturating_sub(1) } else { pos };
+        let open = self.lower(row, from, least);
+        let (low, high) = if inside { (low.min(open + 1), high) } else { (open + 1, pos) };
+        if low <= high { self.holes[mark] = (low as u32, high as u32) }
+        (open, from.saturating_sub(open))
+    }
+
+    fn above(&mut self, (mark, row): (usize, usize), pos: usize, most: usize) -> (Option<usize>, usize) {
+        let (low, high) = (self.holes[mark].0 as usize, self.holes[mark].1 as usize);
+        let inside = (low..=high).contains(&pos);
+        let from = if inside { high + 1 } else { pos };
+        let open = self.higher(row, from, most);
+        let to = open.unwrap_or(most + 1);
+        let (low, high) = if inside { (low, high.max(to - 1)) } else { (pos, to.max(1) - 1) };
+        if low <= high { self.holes[mark] = (low as u32, high as u32) }
+        (open, to.saturating_sub(from))
+    }
 
     fn lower(&self, row: usize, mut pos: usize, least: usize) -> usize {
         while pos > least {
@@ -897,7 +918,7 @@ impl Matcher<'_> {
         self.remember_at = 0;
         let stride = self.text.len() / 64 + 1;
         let ends = self.re.inner * (self.text.len() + 1);
-        self.memory = Some(Memory { failed: vec![0; self.re.rows * stride], stride, runs: vec![(1, 0); self.re.marks.len()], ends: vec![0; if ends <= ENDS { ends } else { 0 }] });
+        self.memory = Some(Memory { failed: vec![0; self.re.rows * stride], stride, runs: vec![(1, 0); self.re.marks.len()], holes: vec![(1, 0); self.re.marks.len()], ends: vec![0; if ends <= ENDS { ends } else { 0 }] });
     }
 
     fn enter(&mut self, pc: usize, pos: usize, loose: bool) -> State {
@@ -997,10 +1018,11 @@ impl Matcher<'_> {
                 Frame::Branch { pc, pos } => return Some((pc as usize, pos as usize)),
                 Frame::Failed { row, pos } => if let Some(memory) = &mut self.memory { memory.fail(row as usize, pos as usize) },
                 Frame::Shorter { pc, least, mut pos } => {
-                    if let Some(memory) = &self.memory {
-                        let open = memory.lower(self.re.marks[self.re.marked[pc as usize] as usize].row, pos as usize, least as usize) as u32;
-                        self.steps = self.steps.saturating_sub((pos - open) as usize / 1024);
-                        pos = open;
+                    if let Some(memory) = &mut self.memory {
+                        let mark = self.re.marked[pc as usize] as usize;
+                        let (open, walked) = memory.below((mark, self.re.marks[mark].row), pos as usize, least as usize);
+                        self.steps = self.steps.saturating_sub(walked / 256);
+                        pos = open as u32;
                     }
                     if pos > least { self.stack.push(Frame::Shorter { pc, least, pos: pos - 1 }) }
                     return Some((pc as usize, pos as usize));
@@ -1009,12 +1031,13 @@ impl Matcher<'_> {
                     let Op::Run { set, .. } = &ops[pc as usize - 1] else { continue };
                     if left == 0 || !self.text.get(pos as usize).is_some_and(|c| has(set, *c)) { continue }
                     let mut to = pos + 1;
-                    if self.memory.as_ref().is_some_and(|m| m.holds(self.re.marks[self.re.marked[pc as usize] as usize].row, to as usize)) {
+                    let mark = self.re.marked[pc as usize] as usize;
+                    if self.memory.as_ref().is_some_and(|m| m.holds(self.re.marks[mark].row, to as usize)) {
                         let most = (self.text.len() - pos as usize).min(left as usize);
                         let Ok(n) = self.reach(pc as usize, set, pos as usize, most) else { self.steps = 0; return None };
-                        let row = self.re.marks[self.re.marked[pc as usize] as usize].row;
-                        let open = self.memory.as_ref().and_then(|m| m.higher(row, to as usize, pos as usize + n));
-                        self.steps = self.steps.saturating_sub((open.unwrap_or(pos as usize + n) - pos as usize) / 1024);
+                        let Some(memory) = &mut self.memory else { continue };
+                        let (open, walked) = memory.above((mark, self.re.marks[mark].row), to as usize, pos as usize + n);
+                        self.steps = self.steps.saturating_sub(walked / 256);
                         let Some(open) = open else { continue };
                         to = open as u32;
                     }
