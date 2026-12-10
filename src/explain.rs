@@ -1,7 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 
-use crate::conf::{Condition, Config, Fallback, Level, LevelMethods, Location, Match, Proxy, Server, ServerName};
-use crate::http::{Script, Stop};
+use crate::conf::{Condition, Config, Fallback, Level, LevelMethods, Location, Match, Server, ServerName};
+use crate::http::{Pass, Script, Stop};
 use crate::vars::{Part, Render, Sent, Var};
 use twinx_engine::route;
 
@@ -337,19 +337,19 @@ fn access_line(level: &Level) -> Option<String> {
 
 fn proxy_lines(l: &Location, level: &Level, r: &crate::vars::Request, moved: bool, tried: bool) -> Vec<String> {
     let (Some(p), Some(w)) = (&level.proxy, &level.proxy_pass) else { return Vec::new() };
-    if p.url.as_ref().is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
+    let p = Pass::from(&**p);
+    if p.url.is_some_and(|u| u.0.iter().any(|p| matches!(p, Part::Var(v) if later(v, r)))) {
         let mut lines = vec![format!("upstream {} unevaluated {}", w.at, w.value), format!("uri {} unevaluated", w.at)];
         lines.extend(proxy_header_lines(level, r, None));
         return lines;
     }
-    let unparted = Proxy { uri: None, ..(**p).clone() };
-    let sent = if moved && p.uri.is_some() && level.try_files.is_none() { &unparted } else { &**p };
+    let sent = if moved && p.uri.is_some() && level.try_files.is_none() { Pass { uri: None, ..p } } else { p };
     let (host, uri, ssl) = match crate::http::upstream_uri(sent, r, &l.path) {
         Ok(t) => t,
         Err(e) => return vec![format!("upstream {} status=500 {e}", w.at)],
     };
-    let upstream = match &p.url {
-        None => w.value.strip_suffix(p.uri.as_deref().unwrap_or_default()).unwrap_or(&w.value).to_string(),
+    let upstream = match p.url {
+        None => w.value.strip_suffix(p.uri.unwrap_or_default()).unwrap_or(&w.value).to_string(),
         Some(_) => format!("{}://{host}", if ssl { "https" } else { "http" }),
     };
     let uri = if level.try_files.is_some() && !tried { "unevaluated".to_string() } else { uri };
