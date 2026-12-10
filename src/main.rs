@@ -773,8 +773,8 @@ fn explain(list: &[String]) -> i32 {
     if list.len() < 3 { to_stderr(&format!("{}\n", explain::missing())); return 2 }
     let file = PathBuf::from(&list[0]);
     let ask = match explain::ask(&list[1..]) { Ok(a) => a, Err(e) => { to_stderr(&format!("twinx: {e}\n")); return 2 } };
-    let read = read_main(&file).and_then(|text| report::analyze(&text, &file, &disk::Disk, &host::Os, conf::analyze).answer.map_err(|r| r.error));
-    match read.and_then(|config| explain::explain(&config, &ask)) {
+    let read = read_main(&file).and_then(|text| report::analyze(&text, &file, &disk::Disk, &host::Os, twinx_engine::conf::accept).answer.map_err(|r| r.error));
+    match read.and_then(|accepted| explain::explain(&accepted, &ask)) {
         Ok(lines) => { lines.iter().for_each(|l| to_stdout(&format!("{l}\n"))); 0 }
         Err(e) => { to_stderr(&format!("twinx: {e}\n")); 1 }
     }

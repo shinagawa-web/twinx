@@ -701,21 +701,31 @@ pub struct Checked {
     pub conflicts: Vec<(String, String)>,
 }
 
-pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
-    let Read { config, journal, unprovided, mut obsolete, error, .. } = match read(main, prefix, host, Some(&mut notes)) {
+#[derive(Debug)]
+pub struct Accepted {
+    pub config: ReadConfig,
+    pub passes: HashMap<usize, PlainPass>,
+}
+
+pub fn check(main: &[Directive], prefix: &Path, host: &dyn Host, notes: Vec<crate::config::Note>) -> (Result<Checked, Refused>, Vec<crate::config::Note>) {
+    let (accepted, notes) = accept(main, prefix, host, notes);
+    (accepted.map(|Accepted { config: ReadConfig { ignored, warnings, conflicts, .. }, .. }| Checked { ignored, warnings, conflicts }), notes)
+}
+
+pub fn accept(main: &[Directive], prefix: &Path, host: &dyn Host, mut notes: Vec<crate::config::Note>) -> (Result<Accepted, Refused>, Vec<crate::config::Note>) {
+    let Read { mut config, journal, passes, unprovided, mut obsolete, error, .. } = match read(main, prefix, host, Some(&mut notes)) {
         Ok(read) => read,
         Err(refused) => return (Err(refused), notes),
     };
     note_unprovided(main, unprovided, &mut notes);
-    let ReadConfig { ignored, mut warnings, conflicts, .. } = config;
-    let checked = match journal::check(journal, error, host, &mut notes) {
-        Ok(()) => Ok(Checked { ignored, warnings, conflicts }),
+    let accepted = match journal::check(journal, error, host, &mut notes) {
+        Ok(()) => Ok(Accepted { config, passes }),
         Err(error) => {
-            warnings.append(&mut obsolete);
-            Err(Refused { error, warnings })
+            config.warnings.append(&mut obsolete);
+            Err(Refused { error, warnings: config.warnings })
         }
     };
-    (checked, notes)
+    (accepted, notes)
 }
 
 pub fn note_unprovided(main: &[Directive], names: Vec<String>, notes: &mut Vec<crate::config::Note>) {
