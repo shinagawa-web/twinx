@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const PROXY_DIRECTIVES: &[Spec] = &[
+pub const PROXY_DIRECTIVES: &[Spec] = &[
     ("proxy_pass", SSRV, 1, 1, false),
     ("proxy_connect_timeout", SSM, 1, 1, false),
     ("proxy_bind", SSM, 1, 2, false),
@@ -42,7 +42,7 @@ pub(super) const PROXY_DIRECTIVES: &[Spec] = &[
     ("proxy_limit_rate", HSL, 1, 1, false),
 ];
 
-pub(super) fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
+pub fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
     fn uri(pass: &str) -> Option<&str> {
         let lower = pass.to_ascii_lowercase();
         let rest = &pass[["http://", "https://"].iter().find(|s| lower.starts_with(*s))?.len()..];
@@ -76,7 +76,7 @@ pub(super) fn proxy_pass_slashes(block: &[Directive]) -> Vec<(String, String)> {
 }
 
 impl Builder<'_> {
-    pub(super) fn proxy_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn proxy_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { proxy_headers, hidden, passed, cookies, flags, redirects, own_proxy, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));

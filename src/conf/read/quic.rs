@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const QUIC_DIRECTIVES: &[Spec] = &[
+pub const QUIC_DIRECTIVES: &[Spec] = &[
     ("http3_stream_buffer_size", HTTP | SRV, 1, 1, false),
     ("quic_retry", HTTP | SRV, 1, 1, false),
     ("http3", HTTP | SRV, 1, 1, false),
@@ -12,7 +12,7 @@ pub(super) const QUIC_DIRECTIVES: &[Spec] = &[
 ];
 
 impl Builder<'_> {
-    pub(super) fn quic_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub fn quic_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {
             "quic_retry" => level.quic_retry = flag(d).map_err(at)?,
@@ -30,7 +30,7 @@ impl Builder<'_> {
 }
 
 impl Builder<'_> {
-    pub(super) fn quic_host_key(&mut self, d: &Directive) -> Result<usize, String> {
+    pub fn quic_host_key(&mut self, d: &Directive) -> Result<usize, String> {
         let id = std::ptr::from_ref(d) as usize;
         let path = self.path(&d.args[0]);
         let load = Load { path: path.clone(), at: d.at.clone(), id };
@@ -40,16 +40,16 @@ impl Builder<'_> {
     }
 }
 
-pub(super) type PlainKeys = HashMap<usize, (PathBuf, Option<Box<[u8]>>)>;
+pub type PlainKeys = HashMap<usize, (PathBuf, Option<Box<[u8]>>)>;
 
-pub(super) struct Load {
-    pub(super) path: PathBuf,
-    pub(super) at: String,
-    pub(super) id: usize,
+pub struct Load {
+    pub path: PathBuf,
+    pub at: String,
+    pub id: usize,
 }
 
 impl Load {
-    pub(super) fn read(&self, files: &dyn crate::config::Files) -> Result<Box<[u8]>, String> {
+    pub fn read(&self, files: &dyn crate::config::Files) -> Result<Box<[u8]>, String> {
         let key = files.bytes(&self.path, None).map_err(|e| {
             let (crate::config::Unread::Open(code, text) | crate::config::Unread::Read(code, text)) = e;
             format!("open() \"{}\" failed ({code}: {text}) in {}", self.path.display(), self.at)

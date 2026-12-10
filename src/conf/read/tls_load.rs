@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::tls_names::conf_commands;
 pub use twinx_engine::tls::{BUILTIN, Ocsp, SessionOptions, Stapling};
 
-pub(super) enum Load {
+pub enum Load {
     Dhparam(PathBuf),
     Ciphers { list: String, protocols: [bool; 2], at: String },
     Refused { error: String },
@@ -18,7 +18,7 @@ pub(super) enum Load {
 }
 
 impl Load {
-    pub(super) fn check(self) -> Result<(), String> {
+    pub fn check(self) -> Result<(), String> {
         match self {
             Load::Ciphers { list, protocols, at } => match crate::tls_names::server_ciphers(&list, protocols) {
                 Err(e) if e.ends_with("is not implemented by twinx") => Err(format!("{e} in {at}")),
@@ -34,25 +34,25 @@ impl Load {
     }
 }
 
-pub(super) struct StreamLoad {
-    pub(super) index: usize,
-    pub(super) alpn: Vec<Vec<u8>>,
-    pub(super) cache: Option<usize>,
-    pub(super) commands: Vec<(String, String)>,
-    pub(super) dhparam: Option<PathBuf>,
-    pub(super) conflict: Option<(Conflict, String)>,
-    pub(super) server: ServerLoad,
+pub struct StreamLoad {
+    pub index: usize,
+    pub alpn: Vec<Vec<u8>>,
+    pub cache: Option<usize>,
+    pub commands: Vec<(String, String)>,
+    pub dhparam: Option<PathBuf>,
+    pub conflict: Option<(Conflict, String)>,
+    pub server: ServerLoad,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub(super) enum Conflict {
+pub enum Conflict {
     Verify,
     Ocsp,
     Stapling,
 }
 
 impl ServerLoad {
-    pub(super) fn before(mut self, conflict: Conflict) -> ServerLoad {
+    pub fn before(mut self, conflict: Conflict) -> ServerLoad {
         (self.options.stapling, self.options.compress) = (None, false);
         if conflict < Conflict::Stapling { (self.options.curves, self.options.ticket_keys) = (None, Vec::new()) }
         if conflict < Conflict::Ocsp { (self.trust, self.options.verify, self.options.crl) = (Vec::new(), false, None) }
@@ -61,17 +61,17 @@ impl ServerLoad {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct StreamClientLoad {
-    pub(super) commands: Vec<(String, String)>,
-    pub(super) protocols: [bool; 2],
-    pub(super) fixed: Option<(PathBuf, PathBuf)>,
-    pub(super) keyless: Option<String>,
-    pub(super) password: Option<PathBuf>,
-    pub(super) verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
-    pub(super) ciphers: Option<String>,
-    pub(super) reuse: bool,
-    pub(super) server_name: bool,
-    pub(super) analyzing: bool,
+pub struct StreamClientLoad {
+    pub commands: Vec<(String, String)>,
+    pub protocols: [bool; 2],
+    pub fixed: Option<(PathBuf, PathBuf)>,
+    pub keyless: Option<String>,
+    pub password: Option<PathBuf>,
+    pub verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
+    pub ciphers: Option<String>,
+    pub reuse: bool,
+    pub server_name: bool,
+    pub analyzing: bool,
 }
 
 impl From<StreamClientLoad> for ClientLoad {
@@ -81,31 +81,31 @@ impl From<StreamClientLoad> for ClientLoad {
     }
 }
 
-pub(super) struct MailLoad {
-    pub(super) index: usize,
-    pub(super) ciphers: Option<(String, String)>,
-    pub(super) commands: Vec<(String, String)>,
-    pub(super) alpn: &'static [u8],
-    pub(super) server: ServerLoad,
+pub struct MailLoad {
+    pub index: usize,
+    pub ciphers: Option<(String, String)>,
+    pub commands: Vec<(String, String)>,
+    pub alpn: &'static [u8],
+    pub server: ServerLoad,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ClientLoad {
-    pub(super) commands: Vec<(String, String)>,
-    pub(super) protocols: [bool; 2],
-    pub(super) fixed: Option<(PathBuf, PathBuf)>,
-    pub(super) keyless: Option<String>,
-    pub(super) password: Option<PathBuf>,
-    pub(super) verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
-    pub(super) ciphers: Option<String>,
-    pub(super) reuse: bool,
-    pub(super) server_name: bool,
-    pub(super) used: bool,
-    pub(super) module: String,
-    pub(super) analyzing: bool,
+pub struct ClientLoad {
+    pub commands: Vec<(String, String)>,
+    pub protocols: [bool; 2],
+    pub fixed: Option<(PathBuf, PathBuf)>,
+    pub keyless: Option<String>,
+    pub password: Option<PathBuf>,
+    pub verify: (bool, Option<PathBuf>, Option<PathBuf>, usize),
+    pub ciphers: Option<String>,
+    pub reuse: bool,
+    pub server_name: bool,
+    pub used: bool,
+    pub module: String,
+    pub analyzing: bool,
 }
 
-pub(super) fn check_client(load: &ClientLoad) -> Result<bool, String> {
+pub fn check_client(load: &ClientLoad) -> Result<bool, String> {
     match planned(load, || Ok(()), || Ok(())) {
         Ok(_) => Ok(true),
         Err(e) if load.used => Err(e),
@@ -113,16 +113,16 @@ pub(super) fn check_client(load: &ClientLoad) -> Result<bool, String> {
     }
 }
 
-pub(super) struct ClientPlan {
-    pub(super) protocols: [bool; 2],
-    pub(super) suites: Option<Vec<u16>>,
-    pub(super) groups: Option<Vec<u16>>,
-    pub(super) files: Option<(PathBuf, PathBuf)>,
-    pub(super) no_tickets: bool,
-    pub(super) ktls: bool,
+pub struct ClientPlan {
+    pub protocols: [bool; 2],
+    pub suites: Option<Vec<u16>>,
+    pub groups: Option<Vec<u16>>,
+    pub files: Option<(PathBuf, PathBuf)>,
+    pub no_tickets: bool,
+    pub ktls: bool,
 }
 
-pub(super) fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), String>, trusted: impl FnOnce() -> Result<V, String>) -> Result<(ClientPlan, V), String> {
+pub fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result<(), String>, trusted: impl FnOnce() -> Result<V, String>) -> Result<(ClientPlan, V), String> {
     let module = &load.module;
     let replaced = load.commands.iter().any(|c| c.0.eq_ignore_ascii_case("CipherString"));
     let suites = match load.ciphers.as_deref().map(crate::tls_names::ciphers).transpose() {
@@ -147,27 +147,27 @@ pub(super) fn planned<V>(load: &ClientLoad, certificate: impl FnOnce() -> Result
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ServerOptions {
-    pub(super) verify: bool,
-    pub(super) sessions: SessionOptions,
-    pub(super) compress: bool,
-    pub(super) ciphers: Option<String>,
-    pub(super) protocols: [bool; 2],
-    pub(super) prefer: bool,
-    pub(super) curves: Option<String>,
-    pub(super) crl: Option<PathBuf>,
-    pub(super) depth: usize,
-    pub(super) ocsp: Option<Ocsp>,
-    pub(super) ticket_keys: Vec<PathBuf>,
-    pub(super) stapling: Option<Stapling>,
-    pub(super) client_ca: Option<PathBuf>,
+pub struct ServerOptions {
+    pub verify: bool,
+    pub sessions: SessionOptions,
+    pub compress: bool,
+    pub ciphers: Option<String>,
+    pub protocols: [bool; 2],
+    pub prefer: bool,
+    pub curves: Option<String>,
+    pub crl: Option<PathBuf>,
+    pub depth: usize,
+    pub ocsp: Option<Ocsp>,
+    pub ticket_keys: Vec<PathBuf>,
+    pub stapling: Option<Stapling>,
+    pub client_ca: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ServerLoad {
-    pub(super) files: Vec<(PathBuf, PathBuf)>,
-    pub(super) passwords: Option<PathBuf>,
-    pub(super) named: Option<PathBuf>,
-    pub(super) trust: Vec<PathBuf>,
-    pub(super) options: ServerOptions,
+pub struct ServerLoad {
+    pub files: Vec<(PathBuf, PathBuf)>,
+    pub passwords: Option<PathBuf>,
+    pub named: Option<PathBuf>,
+    pub trust: Vec<PathBuf>,
+    pub options: ServerOptions,
 }

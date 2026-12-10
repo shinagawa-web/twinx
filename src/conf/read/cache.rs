@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const CACHE_DIRECTIVES: &[Spec] = &[
+pub const CACHE_DIRECTIVES: &[Spec] = &[
     ("open_log_file_cache", HSL, 1, 4, false),
     ("open_log_file_cache", SSM, 1, 4, false),
     ("client_body_temp_path", HTTP | SRV | LOC, 1, 4, false),
@@ -89,7 +89,7 @@ pub(super) const CACHE_DIRECTIVES: &[Spec] = &[
 
 type CachePath = ((String, u64), Vec<usize>, i64, (u64, u64), (crate::cache::Manager, crate::cache::Manager, bool));
 
-pub(super) fn cache_path(host: &dyn Host, args: &[String]) -> Result<CachePath, String> {
+pub fn cache_path(host: &dyn Host, args: &[String]) -> Result<CachePath, String> {
     let (mut zone, mut levels, mut inactive, mut limits, mut manager, mut loader, mut use_temp) = (None, Vec::new(), 600, (u64::MAX, 0), crate::cache::Manager::default(), crate::cache::Manager::default(), true);
     for a in args {
         let Some((name, value)) = a.split_once('=') else { return Err(format!("invalid parameter \"{a}\"")) };
@@ -124,32 +124,32 @@ pub(super) fn cache_path(host: &dyn Host, args: &[String]) -> Result<CachePath, 
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct CacheZonePlain {
-    pub(super) path: PathBuf,
-    pub(super) levels: Vec<usize>,
-    pub(super) size: u64,
-    pub(super) inactive: i64,
-    pub(super) limits: (u64, u64),
-    pub(super) manager: (crate::cache::Manager, crate::cache::Manager, bool),
-    pub(super) tag: &'static str,
+pub struct CacheZonePlain {
+    pub path: PathBuf,
+    pub levels: Vec<usize>,
+    pub size: u64,
+    pub inactive: i64,
+    pub limits: (u64, u64),
+    pub manager: (crate::cache::Manager, crate::cache::Manager, bool),
+    pub tag: &'static str,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct UnknownZone {
+pub struct UnknownZone {
     id: usize,
     directive: String,
     name: String,
     at: String,
 }
 
-pub(super) type CacheZones = HashMap<String, CacheZonePlain>;
+pub type CacheZones = HashMap<String, CacheZonePlain>;
 
-pub(super) fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
+pub fn temp_levels(args: &[String]) -> Option<Vec<usize>> {
     let levels: Vec<usize> = args.iter().map(|a| a.parse().ok().filter(|n| (1..=10).contains(n) && a.bytes().all(|c| c.is_ascii_digit()))).collect::<Option<_>>()?;
     (levels.iter().sum::<usize>() <= 10).then_some(levels)
 }
 
-pub(super) fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>, String> {
+pub fn file_cache_params(args: &[String]) -> Result<Option<(usize, u64)>, String> {
     let (mut off, mut max, mut inactive) = (false, 0, 60);
     for a in args {
         let bad = || format!("invalid \"open_file_cache\" parameter \"{a}\"");
@@ -184,20 +184,20 @@ impl Builder<'_> {
         }
     }
 
-    pub(super) fn inherited_zones_check(&mut self, level: &ReadLevel) -> Result<(), String> {
+    pub fn inherited_zones_check(&mut self, level: &ReadLevel) -> Result<(), String> {
         let used = [&level.proxy_cache_name, &level.fastcgi_cache_name, &level.uwsgi_cache_name, &level.scgi_cache_name];
         let unknown = used.into_iter().flatten().find_map(|(id, _)| self.unknown_zones.iter().find(|z| z.id == *id));
         let Some(UnknownZone { directive, name, at, .. }) = unknown.cloned() else { return Ok(()) };
         Err(self.at_http_end(format!("\"{directive}\" zone \"{name}\" is unknown"), &at))
     }
 
-    pub(super) fn unused_zones_check(&self) -> Result<(), String> {
+    pub fn unused_zones_check(&self) -> Result<(), String> {
         let Some(UnknownZone { name, at, .. }) = self.unknown_zones.first() else { return Ok(()) };
         let message = format!("zero size shared memory zone \"{name}\"");
         Err(if self.analysis { format!("{message} in {at}") } else { message })
     }
 
-    pub(super) fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub fn cache_directive(&mut self, block: &[Directive], _i: usize, d: &Directive, ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {

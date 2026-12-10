@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn conflicting_names(block: &[Directive], servers: &[ReadServer]) -> Vec<(String, String)> {
+pub fn conflicting_names(block: &[Directive], servers: &[ReadServer]) -> Vec<(String, String)> {
     let blocks: Vec<&Directive> = block.iter().filter(|d| d.name == "server").collect();
     let names: Vec<Vec<String>> = blocks.iter().map(|d| {
         let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
@@ -34,7 +34,7 @@ pub(super) fn conflicting_names(block: &[Directive], servers: &[ReadServer]) -> 
 
 const ARRAYS: [&str; 7] = ["add_header", "add_trailer", "proxy_set_header", "grpc_set_header", "fastcgi_param", "scgi_param", "uwsgi_param"];
 
-pub(super) fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
+pub fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mode { On, Off, Merge }
     fn walk(kind: &str, block: &[Directive], around: &[(String, &Directive)], mode: Mode, out: &mut Vec<(String, String)>) {
@@ -69,7 +69,7 @@ pub(super) fn dropped_arrays(block: &[Directive]) -> Vec<(String, String)> {
 
 const CATCH_ALL: [&str; 13] = ["", ".", "/", "^", "^/", ".*", "^.*", ".*$", "^.*$", "(.*)", "^(.*)$", "^/.*", "^/(.*)"];
 
-pub(super) fn location_order(block: &[Directive]) -> Vec<(String, String)> {
+pub fn location_order(block: &[Directive]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for server in block.iter().filter(|d| d.name == "server") {
         let locations: Vec<(&Directive, Match, String)> = server.block.iter().flatten().filter(|d| d.name == "location")
@@ -105,7 +105,7 @@ pub(super) fn location_order(block: &[Directive]) -> Vec<(String, String)> {
     out
 }
 
-pub(super) fn regex_sample(p: &str) -> String {
+pub fn regex_sample(p: &str) -> String {
     let (mut out, mut chars, mut skip, mut depth) = (String::new(), p.chars().peekable(), 0usize, 0usize);
     while let Some(c) = chars.next() {
         if skip > 0 {
@@ -155,7 +155,7 @@ pub(super) fn regex_sample(p: &str) -> String {
     out
 }
 
-pub(super) fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
+pub fn skipped_try_files(block: &[Directive]) -> Vec<(String, String)> {
     fn leaves(d: &Directive) -> bool {
         d.name == "return" || d.name == "rewrite" && d.args.len() >= 2
             && (matches!(d.args.last().map(String::as_str), Some("last" | "redirect" | "permanent"))

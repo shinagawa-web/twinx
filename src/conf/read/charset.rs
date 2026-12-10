@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const CHARSET_DIRECTIVES: &[Spec] = &[
+pub const CHARSET_DIRECTIVES: &[Spec] = &[
     ("charset", HSL | LIF, 1, 1, false),
     ("source_charset", HSL | LIF, 1, 1, false),
     ("override_charset", HSL | LIF, 1, 1, false),
@@ -9,7 +9,7 @@ pub(super) const CHARSET_DIRECTIVES: &[Spec] = &[
 ];
 
 impl Builder<'_> {
-    pub(super) fn charset_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub fn charset_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {
             "charset" => level.charset = (d.args[0] != "off").then(|| self.template(&d.args[0])).transpose().map_err(at)?,

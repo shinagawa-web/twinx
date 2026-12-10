@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const ACCESS_DIRECTIVES: &[Spec] = &[
+pub const ACCESS_DIRECTIVES: &[Spec] = &[
     ("set_real_ip_from", SSM, 1, 1, false),
     ("allow", SSM, 1, 1, false),
     ("deny", SSM, 1, 1, false),
@@ -34,7 +34,7 @@ pub(super) const ACCESS_DIRECTIVES: &[Spec] = &[
 
 use super::rewrite::set;
 
-pub(super) fn real_ip_from(host: &dyn Host, arg: &str) -> Result<Vec<crate::geo::Net>, String> {
+pub fn real_ip_from(host: &dyn Host, arg: &str) -> Result<Vec<crate::geo::Net>, String> {
     if arg == "unix:" { return Ok(crate::geo::net(&crate::geo::UNIX.to_string()).into_iter().collect()) }
     if let Some(net) = crate::geo::net(arg) { return Ok(vec![net]) }
     let not_found = || format!("host not found in set_real_ip_from \"{arg}\"");
@@ -44,7 +44,7 @@ pub(super) fn real_ip_from(host: &dyn Host, arg: &str) -> Result<Vec<crate::geo:
     if nets.is_empty() { Err(not_found()) } else { Ok(nets) }
 }
 
-pub(super) fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
+pub fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
     match arg {
         "all" => Ok(None),
         "unix:" => Ok(Some(crate::geo::unix())),
@@ -53,7 +53,7 @@ pub(super) fn access_net(arg: &str) -> Result<Option<crate::geo::Net>, String> {
 }
 
 impl Builder<'_> {
-    pub(super) fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::ReqZonePlain]) -> Result<Vec<crate::limit::ReqPlain>, String> {
+    pub fn plain_limit_req(args: &[Vec<String>], zones: &[crate::limit::ReqZonePlain]) -> Result<Vec<crate::limit::ReqPlain>, String> {
         args.iter().try_fold(Vec::new(), |mut limits, a| {
             let limit = crate::limit::req_plain(a, &limits, |n| zones.iter().any(|z| z.name == n))?;
             limits.push(limit);
@@ -61,7 +61,7 @@ impl Builder<'_> {
         })
     }
 
-    pub(super) fn plain_limit_conn(args: &[Vec<String>], zones: &[crate::limit::ConnZonePlain]) -> Result<Vec<crate::limit::ConnPlain>, String> {
+    pub fn plain_limit_conn(args: &[Vec<String>], zones: &[crate::limit::ConnZonePlain]) -> Result<Vec<crate::limit::ConnPlain>, String> {
         args.iter().try_fold(Vec::new(), |mut limits, a| {
             let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.name == n))?;
             limits.push(limit);
@@ -69,7 +69,7 @@ impl Builder<'_> {
         })
     }
 
-    pub(super) fn access_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending<'d>) -> Result<bool, String> {
+    pub fn access_directive<'d>(&mut self, _block: &[Directive], _i: usize, d: &'d Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending<'d>) -> Result<bool, String> {
         let Pending { auth_sets, limit_args, conn_args, real_from, access, secure_link, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

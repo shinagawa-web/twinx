@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const FILTER_DIRECTIVES: &[Spec] = &[
+pub const FILTER_DIRECTIVES: &[Spec] = &[
     ("add_before_body", HSL, 1, 1, false),
     ("add_after_body", HSL, 1, 1, false),
     ("addition_types", HSL, 1, usize::MAX, false),
@@ -11,7 +11,7 @@ pub(super) const FILTER_DIRECTIVES: &[Spec] = &[
 ];
 
 impl Builder<'_> {
-    pub(super) fn filter_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn filter_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { subs, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {

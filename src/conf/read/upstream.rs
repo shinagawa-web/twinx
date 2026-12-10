@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, String> {
+pub fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<Peer, String> {
     let name = host_port(&args[0], 80).and_then(|(name, port)| Some((unresolved(name, analysis)?, port)));
     let addr = match (unix_url(&args[0]), name) {
         (Some((path, _)), _) => Addr::Unix(Path::new(path).into()),
@@ -23,7 +23,7 @@ pub(super) fn peer(host: &dyn Host, args: &[String], analysis: bool) -> Result<P
     Ok(Peer { addr, name: args[0].as_str().into(), route, weight: weight as i64, max_fails, fail_timeout, backup, down, drain, max_conns })
 }
 
-pub(super) fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result<(Resolving, Peer), String> {
+pub fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) -> Result<(Resolving, Peer), String> {
     let (resolve, service) = (args[1..].iter().any(|a| a == "resolve"), args[1..].iter().find_map(|a| a.strip_prefix("service=")));
     let rest = || args[1..].iter().filter(|a| *a != "resolve" && !a.starts_with("service="));
     let host = &args[0];
@@ -45,7 +45,7 @@ pub(super) fn http_peer(resolver: &dyn Host, args: &[String], analysis: bool) ->
     Ok((None, peer(resolver, &std::iter::once(host.clone()).chain(rest().cloned()).collect::<Vec<_>>(), analysis)?))
 }
 
-pub(super) fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
+pub fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive>, String> {
     let mut k = Keepalive::default();
     for d in block.iter().filter(|d| d.name.starts_with("keepalive")) {
         let at = |e: String| format!("{e} in {}", d.at);
@@ -66,7 +66,7 @@ pub(super) fn upstream_keepalive(block: &[Directive]) -> Result<Option<Keepalive
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct HttpUpstream {
+pub struct HttpUpstream {
     pub name: String,
     pub peers: Vec<Peer>,
     pub resolving: Vec<(crate::upstream::Resolving, String)>,
@@ -82,20 +82,20 @@ pub(super) struct HttpUpstream {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Load {
+pub enum Load {
     Zone { group: String, at: String },
     Resolve { group: String, zone: String, size: u64 },
     Learn { group: String, at: String },
 }
 
 impl Builder<'_> {
-    pub(super) fn record_upstream(&mut self, load: Load) {
+    pub fn record_upstream(&mut self, load: Load) {
         if self.analysis { return }
         self.journal.push(super::journal::Event::Load(super::journal::Phase::CycleEnd, super::journal::Load::Upstream(load)));
     }
 }
 
-pub(super) fn apply_sticky(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str) -> Result<(), String> {
+pub fn apply_sticky(host: &dyn Host, up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str) -> Result<(), String> {
     match args[0].as_str() {
         "learn" => up.sticky_learn = Some(crate::upstream::LearnPlain::parse(host, names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
         "cookie" => up.sticky_cookie = Some(crate::upstream::StickyCookie::parse(names, &args[1..]).map_err(|e| format!("{e} in {at}"))?),
@@ -104,7 +104,7 @@ pub(super) fn apply_sticky(host: &dyn Host, up: &mut HttpUpstream, names: &crate
     Ok(())
 }
 
-pub(super) fn apply_hash(up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str, used: bool) -> Result<(), String> {
+pub fn apply_hash(up: &mut HttpUpstream, names: &crate::vars::Names, args: &[String], at: &str, used: bool) -> Result<(), String> {
     let key = Template::parse_in(names, &args[0]).map_err(|e| format!("{e} in {at}"))?;
     if !used { return Ok(()) }
     up.balance = match args.get(1) {
@@ -117,7 +117,7 @@ pub(super) fn apply_hash(up: &mut HttpUpstream, names: &crate::vars::Names, args
     Ok(())
 }
 
-pub(super) fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::Notes) -> Result<HttpUpstream, String> {
+pub fn http_upstream(host: &dyn Host, d: &Directive, notes: &mut crate::config::Notes) -> Result<HttpUpstream, String> {
     let block = d.block.as_deref().unwrap_or_default();
     let mut upstream = HttpUpstream { name: d.args[0].clone(), ..HttpUpstream::default() };
     for (i, s) in block.iter().enumerate().filter(|(_, s)| s.name == "server") {

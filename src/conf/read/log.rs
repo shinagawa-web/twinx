@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const LOG_DIRECTIVES: &[Spec] = &[
+pub const LOG_DIRECTIVES: &[Spec] = &[
     ("error_log", MAIN | HSL, 1, usize::MAX, false),
     ("log_not_found", HSL, 1, 1, false),
     ("log_format", STREAM, 2, usize::MAX, false),
@@ -14,7 +14,7 @@ pub(super) const LOG_DIRECTIVES: &[Spec] = &[
 
 const FACILITIES: &[&str] = &["kern", "user", "mail", "daemon", "auth", "intern", "lpr", "news", "uucp", "clock", "authpriv", "ftp", "ntp", "audit", "alert", "cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"];
 
-pub(super) fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool) -> Result<(crate::log::Syslog, Open), String> {
+pub fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool) -> Result<(crate::log::Syslog, Open), String> {
     let mut s = crate::log::Syslog { facility: 23, severity: access.then_some(6), tag: "nginx".into(), hostname: host.hostname().map(|h| h.to_lowercase()) };
     let mut server = None;
     for p in params.split_terminator(',') {
@@ -36,7 +36,7 @@ pub(super) fn syslog(host: &dyn Host, params: &str, access: bool, analysis: bool
     Ok((s, Open::Syslog(addr, server.to_string())))
 }
 
-pub(super) fn log_level(args: &[String], at: &str) -> Result<Option<usize>, String> {
+pub fn log_level(args: &[String], at: &str) -> Result<Option<usize>, String> {
     const DEBUG: &[&str] = &["debug_core", "debug_alloc", "debug_mutex", "debug_event", "debug_http", "debug_mail", "debug_stream"];
     let (mut level, mut debug) = (None, false);
     for a in &args[1..] {
@@ -52,7 +52,7 @@ pub(super) fn log_level(args: &[String], at: &str) -> Result<Option<usize>, Stri
     Ok(level.or(debug.then_some(0)))
 }
 
-pub(super) fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
+pub fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     let (mut buffer, mut flush, mut gzip, mut condition) = (None, None, None, None);
     for a in args.iter().skip(2) {
         match a.split_once('=').unwrap_or((a, "")) {
@@ -68,59 +68,59 @@ pub(super) fn log_parameters(args: &[String]) -> Result<LogParameters, String> {
     Ok(LogParameters { buffer: buffer.map(|b| (b as usize, flush)), gzip, condition })
 }
 
-pub(super) type BufferPlain = (usize, Option<Duration>, Option<u32>);
+pub type BufferPlain = (usize, Option<Duration>, Option<u32>);
 
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct LogPlain {
-    pub(super) syslog: Option<crate::log::Syslog>,
-    pub(super) buffer: Option<BufferPlain>,
+pub struct LogPlain {
+    pub syslog: Option<crate::log::Syslog>,
+    pub buffer: Option<BufferPlain>,
 }
 
-pub(super) type ErrorPlain = (usize, usize);
+pub type ErrorPlain = (usize, usize);
 
 #[derive(Debug, PartialEq)]
-pub(super) enum TargetPlain<T> {
+pub enum TargetPlain<T> {
     Log(usize),
     Path(T),
 }
 
 impl<T> TargetPlain<T> {
-    pub(super) fn log(&self) -> Option<usize> {
+    pub fn log(&self) -> Option<usize> {
         match self { TargetPlain::Log(i) => Some(*i), TargetPlain::Path(_) => None }
     }
 }
 
 #[derive(Debug)]
-pub(super) struct AccessPlain<T> {
-    pub(super) target: TargetPlain<T>,
-    pub(super) format: String,
-    pub(super) condition: Option<T>,
-    pub(super) gzip: Option<u32>,
+pub struct AccessPlain<T> {
+    pub target: TargetPlain<T>,
+    pub format: String,
+    pub condition: Option<T>,
+    pub gzip: Option<u32>,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct AccessList {
-    pub(super) off: bool,
-    pub(super) list: Vec<usize>,
+pub struct AccessList {
+    pub off: bool,
+    pub list: Vec<usize>,
 }
 
 impl AccessList {
-    pub(super) fn written(&self) -> Vec<usize> {
+    pub fn written(&self) -> Vec<usize> {
         if self.off { Vec::new() } else { self.list.clone() }
     }
 }
 
-pub(super) fn access_off(args: &[String]) -> Result<bool, String> {
+pub fn access_off(args: &[String]) -> Result<bool, String> {
     if args[0] != "off" { return Ok(false) }
     args.get(1).map_or(Ok(true), |a| Err(format!("invalid parameter \"{a}\"")))
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Logs {
-    pub(super) list: Vec<LogPlain>,
-    pub(super) paths: HashMap<PathBuf, usize>,
-    pub(super) main: Vec<(usize, Option<usize>)>,
-    pub(super) access: Vec<AccessPlain<Template>>,
+pub struct Logs {
+    pub list: Vec<LogPlain>,
+    pub paths: HashMap<PathBuf, usize>,
+    pub main: Vec<(usize, Option<usize>)>,
+    pub access: Vec<AccessPlain<Template>>,
 }
 
 impl Logs {
@@ -134,14 +134,14 @@ impl Logs {
     }
 }
 
-pub(super) fn log_escape(e: &str) -> Result<Escape, String> {
+pub fn log_escape(e: &str) -> Result<Escape, String> {
     let modes = [("default", Escape::Default), ("json", Escape::Json), ("none", Escape::None)];
     modes.into_iter().find(|m| m.0 == e).map(|m| m.1).ok_or_else(|| format!("unknown log format escaping \"{e}\""))
 }
 
-pub(super) use twinx_engine::log::LogCachePlain;
+pub use twinx_engine::log::LogCachePlain;
 
-pub(super) fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String> {
+pub fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>, String> {
     if args[0] == "off" { return Ok(None); }
     let mut values = [("max", 0), ("inactive", 10), ("min_uses", 1), ("valid", 60)];
     for a in args {
@@ -157,7 +157,7 @@ pub(super) fn log_cache_params(args: &[String]) -> Result<Option<LogCachePlain>,
 }
 
 impl Builder<'_> {
-    pub(super) fn log_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn log_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { logs, errors, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         match d.name.as_str() {
@@ -216,12 +216,12 @@ impl Builder<'_> {
         Ok(self.log_file(p, at))
     }
 
-    pub(super) fn error_log(&mut self, args: &[String], at: &str) -> Result<ErrorPlain, String> {
+    pub fn error_log(&mut self, args: &[String], at: &str) -> Result<ErrorPlain, String> {
         let level = log_level(args, at)?;
         Ok((self.error_log_file(&args[0], at)?, level.unwrap_or(4)))
     }
 
-    pub(super) fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
+    pub fn stream_access_log(&mut self, args: &[String], at: &str) -> Result<Option<usize>, Result<String, String>> {
         let Some(name) = args.get(1) else { return Err(Err("log format is not specified".into())) };
         if !self.stream_logs.formats.contains_key(name) {
             if self.analysis { return Ok(None) }
@@ -263,16 +263,16 @@ impl Builder<'_> {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Open {
+pub enum Open {
     Path(PathBuf),
     Stderr,
     Syslog(Option<SocketAddr>, String),
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) struct Load {
-    pub(super) log: usize,
-    pub(super) open: Open,
-    pub(super) at: String,
-    pub(super) analysis: bool,
+pub struct Load {
+    pub log: usize,
+    pub open: Open,
+    pub at: String,
+    pub analysis: bool,
 }

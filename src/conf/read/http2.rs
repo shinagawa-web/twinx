@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const HTTP2_DIRECTIVES: &[Spec] = &[
+pub const HTTP2_DIRECTIVES: &[Spec] = &[
     ("http2", HTTP | SRV, 1, 1, false),
     ("http2_max_field_size", HTTP | SRV, 1, 1, false),
     ("http2_max_header_size", HTTP | SRV, 1, 1, false),
@@ -19,7 +19,7 @@ pub(super) const HTTP2_DIRECTIVES: &[Spec] = &[
 ];
 
 #[allow(dead_code)]
-pub(super) const HTTP2_NOTES: &[(&str, &str, &str)] = &[
+pub const HTTP2_NOTES: &[(&str, &str, &str)] = &[
     (
         "validated",
         "http2_max_field_size` / `http2_max_header_size` / `http2_max_requests",
@@ -43,7 +43,7 @@ pub(super) const HTTP2_NOTES: &[(&str, &str, &str)] = &[
 ];
 
 impl Builder<'_> {
-    pub(super) fn http2_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub fn http2_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {

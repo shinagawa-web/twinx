@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const MEDIA_DIRECTIVES: &[Spec] = &[
+pub const MEDIA_DIRECTIVES: &[Spec] = &[
     ("mp4", LOC, 0, 0, false),
     ("flv", LOC, 0, 0, false),
     ("mp4_buffer_size", HSL, 1, 1, false),
@@ -9,7 +9,7 @@ pub(super) const MEDIA_DIRECTIVES: &[Spec] = &[
 ];
 
 impl Builder<'_> {
-    pub(super) fn media_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
+    pub fn media_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, _p: &mut Pending) -> Result<bool, String> {
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));
         match d.name.as_str() {

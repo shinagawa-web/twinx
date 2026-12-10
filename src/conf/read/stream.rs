@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
+pub fn check_stream_variables(block: &[Directive]) -> Result<(), String> {
     let mut defined = Vec::new();
     stream_defined(block, &mut defined);
     let mut used = Vec::new();
@@ -38,7 +38,7 @@ fn stream_defined(block: &[Directive], out: &mut Vec<String>) {
     }
 }
 
-pub(super) fn named_captures(regex: &str, out: &mut Vec<String>) {
+pub fn named_captures(regex: &str, out: &mut Vec<String>) {
     let b = regex.as_bytes();
     for i in 0..b.len() {
         if b[i] != b'(' || b.get(i + 1) != Some(&b'?') { continue; }
@@ -102,7 +102,7 @@ fn script_variables<'a>(value: &'a str, at: &'a str, out: &mut Vec<(&'a str, &'a
     }
 }
 
-pub(super) fn stream_unimplemented(notes: &mut crate::config::Notes, at: &str, what: String) -> Result<(), String> {
+pub fn stream_unimplemented(notes: &mut crate::config::Notes, at: &str, what: String) -> Result<(), String> {
     if notes.analyzing() { notes.note(at, what); Ok(()) } else { Err(format!("{what} in {at}")) }
 }
 
@@ -110,11 +110,11 @@ fn unread_error(d: &Directive) -> String {
     format!("{} in {}", if nginx_has(&d.name) { not_implemented(&d.name) } else { Refusal::Unknown.text(&d.name) }, d.at)
 }
 
-pub(super) fn stream_reads(d: &Directive, ctx: u16) -> bool {
+pub fn stream_reads(d: &Directive, ctx: u16) -> bool {
     directives().any(|s| s.0 == d.name && s.1 & ctx != 0 && s.1 & (STREAM | SSRV) != 0)
 }
 
-pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(twinx_engine::stream_upstream::Peer<Socket>, Resolving), String>, String> {
+pub fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(twinx_engine::stream_upstream::Peer<Socket>, Resolving), String>, String> {
     let mut peer = twinx_engine::stream_upstream::Peer { name: args[0].clone(), addr: SocketAddr::from(([0, 0, 0, 0], 0)).into(), weight: 1, down: false, backup: false, max_fails: 1, fail_timeout: Duration::from_secs(10), max_conns: 0 };
     let (mut resolve, mut service) = (false, None);
     for a in &args[1..] {
@@ -156,7 +156,7 @@ pub(super) fn stream_peer(host: &dyn Host, args: &[String]) -> Result<Result<(tw
     Ok(Ok((peer, None)))
 }
 
-pub(super) fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, String> {
+pub fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, String> {
     if let Some(socket) = Socket::unix(arg).filter(|_| !arg.contains('$')) { return Ok(socket) }
     if arg.contains('$') || arg.starts_with("unix:") { return Err(format!("\"proxy_pass\" to \"{arg}\" is not implemented by twinx")) }
     let port = arg.rsplit_once(':').filter(|(host, _)| !host.is_empty() && (!host.starts_with('[') || host.ends_with(']'))).map(|p| p.1);
@@ -168,7 +168,7 @@ pub(super) fn stream_upstream(host: &dyn Host, arg: &str) -> Result<Socket, Stri
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct StreamServer {
+pub struct StreamServer {
     pub listen: Vec<Socket>,
     pub sockets: Vec<(Socket, Listening)>,
     pub udp_listen: Vec<Socket>,
@@ -180,7 +180,7 @@ pub(super) struct StreamServer {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct StreamLevel {
+pub struct StreamLevel {
     pub requests: usize,
     pub responses: Option<usize>,
     pub pass: Option<Socket>,
@@ -227,7 +227,7 @@ pub(super) struct StreamLevel {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct StreamTls {
+pub struct StreamTls {
     pub certificates: Vec<PathBuf>,
     pub keys: Vec<PathBuf>,
     pub password_file: Option<PathBuf>,
@@ -257,7 +257,7 @@ pub(super) struct StreamTls {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct StreamSessionCache {
+pub struct StreamSessionCache {
     pub on: bool,
     pub builtin: usize,
     pub shared: Option<(String, u64)>,
@@ -276,7 +276,7 @@ impl Default for StreamTls {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct StreamProxyTls {
+pub struct StreamProxyTls {
     pub slot: Option<usize>,
     pub reuse: bool,
     pub files: (Option<Vec<twinx_engine::piece::Piece>>, Option<Vec<twinx_engine::piece::Piece>>, Option<PathBuf>),
@@ -303,7 +303,7 @@ impl Default for StreamLevel {
     }
 }
 
-pub(super) fn stream_conn_plain<Z: AsRef<str>>(args: &[Vec<String>], zones: &[Z]) -> Result<Vec<crate::limit::ConnPlain>, String> {
+pub fn stream_conn_plain<Z: AsRef<str>>(args: &[Vec<String>], zones: &[Z]) -> Result<Vec<crate::limit::ConnPlain>, String> {
     args.iter().try_fold(Vec::new(), |mut limits, a| {
         let limit = crate::limit::conn_plain(a, &limits, |n| zones.iter().any(|z| z.as_ref() == n))?;
         limits.push(limit);
@@ -315,7 +315,7 @@ fn pass_to(host: &dyn Host, arg: &str) -> Option<Socket> {
     Socket::unix(arg).or_else(|| socket_addrs(host, arg).ok()?.into_iter().next().map(Socket::from))
 }
 
-pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
+pub fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Directive, maps: &[String], obsolete: &mut Vec<String>, notes: &mut crate::config::Notes) -> Result<bool, String> {
     let at = |m: String| format!("{m} in {}", d.at);
     match d.name.as_str() {
         "pass" => match twinx_engine::piece::template_with(&d.args[0], maps) {
@@ -391,7 +391,7 @@ pub(super) fn stream_level_plain(host: &dyn Host, p: &mut StreamLevel, d: &Direc
 }
 
 #[derive(Debug, Default)]
-pub(super) struct StreamLogs {
+pub struct StreamLogs {
     pub formats: HashMap<String, twinx_engine::piece::Format>,
     pub access: Vec<super::log::AccessPlain<Vec<twinx_engine::piece::Piece>>>,
 }
@@ -403,12 +403,12 @@ fn stream_tls_conflict(tls: &StreamTls) -> Option<(ssl::Conflict, String)> {
     (tls.stapling.0 && tls.compress).then(|| (ssl::Conflict::Stapling, "\"ssl_stapling\" is incompatible with \"ssl_certificate_compression\"".into()))
 }
 
-pub(super) struct StreamRead {
+pub struct StreamRead {
     pub server: StreamServer,
     pub level: StreamLevel,
 }
 
-pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[Socket], ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
+pub fn stream_server(host: &dyn Host, d: &Directive, defaults: &[Socket], ignored: &mut Vec<String>, analysis: bool) -> Result<StreamServer, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut server = StreamServer::default();
     let mut seen: Vec<(Socket, bool)> = Vec::new();
@@ -441,7 +441,7 @@ pub(super) fn stream_server(host: &dyn Host, d: &Directive, defaults: &[Socket],
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct StreamUpstream {
+pub struct StreamUpstream {
     pub name: String,
     pub peers: Vec<twinx_engine::stream_upstream::Peer<Socket>>,
     pub resolving: Vec<(twinx_engine::stream_upstream::Resolving<Socket>, String)>,
@@ -452,12 +452,12 @@ pub(super) struct StreamUpstream {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum GroupLoad {
+pub enum GroupLoad {
     Zone { group: String, at: String },
     Resolve { group: String, zone: String, size: u64 },
 }
 
-pub(super) fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], zones: &mut HashMap<String, u64>, notes: &mut crate::config::Notes, resolver: &mut dyn FnMut(&Directive) -> Result<(), String>) -> Result<StreamUpstream, String> {
+pub fn stream_upstream_block(host: &dyn Host, d: &Directive, names: &[String], zones: &mut HashMap<String, u64>, notes: &mut crate::config::Notes, resolver: &mut dyn FnMut(&Directive) -> Result<(), String>) -> Result<StreamUpstream, String> {
     let inner = d.block.as_deref().unwrap_or_default();
     let mut upstream = StreamUpstream { name: d.args[0].clone(), ..StreamUpstream::default() };
     let mut hashed = false;
@@ -541,7 +541,7 @@ impl Builder<'_> {
         self.journal.push(journal::Event::Load(journal::Phase::BlockEnd(journal::Block::Stream), journal::Load::Tls(load)));
     }
 
-    pub(super) fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
+    pub fn stream(&mut self, block: &[Directive]) -> Result<Vec<StreamRead>, String> {
         let splits: Vec<&Directive> = block.iter().filter(|d| d.name == "split_clients" && stream_reads(d, STREAM)).collect();
         let refused_split = || splits.iter().find_map(|d| self.check(d, STREAM).and_then(|()| crate::split::read(d).map(drop)).err());
         check_stream_variables(block).map_err(|e| refused_split().unwrap_or(e))?;
@@ -694,7 +694,7 @@ impl Builder<'_> {
         Ok(servers)
     }
 
-    pub(super) fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut p: StreamLevel) -> Result<StreamLevel, String> {
+    pub fn stream_level(&mut self, block: &[Directive], ctx: u16, context: Context, mut p: StreamLevel) -> Result<StreamLevel, String> {
         let mut access: Option<Vec<(Option<crate::geo::Net>, bool)>> = None;
         let mut logs: Option<super::log::AccessList> = None;
         let mut errors: Option<Vec<super::log::ErrorPlain>> = None;
@@ -891,7 +891,7 @@ impl Builder<'_> {
         Ok(p)
     }
 
-    pub(super) fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<String>), String> {
+    pub fn session_cache(&mut self, d: &Directive) -> Result<(bool, usize, Option<String>), String> {
         let at = |m: String| format!("{m} in {}", d.at);
         if let Some(a) = d.args.iter().find(|a| !(["off", "none", "builtin"].contains(&a.as_str()) || a.strip_prefix("builtin:").is_some_and(atoi) || a.starts_with("shared:") && a.matches(':').count() == 2)) { return Err(at(format!("invalid session cache \"{a}\""))); }
         let mut zone = None;

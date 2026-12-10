@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const GZIP_DIRECTIVES: &[Spec] = &[
+pub const GZIP_DIRECTIVES: &[Spec] = &[
     ("gzip", HSL | LIF, 1, 1, false),
     ("gzip_static", HSL, 1, 1, false),
     ("gunzip", HSL, 1, 1, false),
@@ -20,7 +20,7 @@ pub(super) const GZIP_DIRECTIVES: &[Spec] = &[
 ];
 
 #[allow(dead_code)]
-pub(super) const GZIP_NOTES: &[(&str, &str, &str)] = &[
+pub const GZIP_NOTES: &[(&str, &str, &str)] = &[
     (
         "validated",
         "gunzip_buffers",
@@ -29,7 +29,7 @@ pub(super) const GZIP_NOTES: &[(&str, &str, &str)] = &[
 ];
 
 impl Builder<'_> {
-    pub(super) fn gzip_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn gzip_directive(&mut self, _block: &[Directive], _i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { disables, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));

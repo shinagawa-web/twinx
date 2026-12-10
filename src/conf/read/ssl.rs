@@ -1,7 +1,7 @@
 use super::*;
-pub(super) use super::tls_load::*;
+pub use super::tls_load::*;
 
-pub(super) const SSL_DIRECTIVES: &[Spec] = &[
+pub const SSL_DIRECTIVES: &[Spec] = &[
     ("ssl_session_cache", SSM, 1, 2, false),
     ("ssl_reject_handshake", SSM, 1, 1, false),
     ("ssl_stapling", SSM, 1, 1, false),
@@ -82,7 +82,7 @@ pub(super) const SSL_DIRECTIVES: &[Spec] = &[
 ];
 
 #[allow(dead_code)]
-pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
+pub const SSL_NOTES: &[(&str, &str, &str)] = &[
     (
         "differs",
         "ssl_protocols SSLv2` / `SSLv3` / `TLSv1` / `TLSv1.1",
@@ -100,18 +100,18 @@ pub(super) const SSL_NOTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-pub(super) fn verify_client(value: &str) -> Result<u8, String> {
+pub fn verify_client(value: &str) -> Result<u8, String> {
     let i = ["off", "on", "optional", "optional_no_ca"].iter().position(|v| *v == value);
     i.map(|i| i as u8).ok_or_else(|| format!("invalid value \"{value}\" in \"ssl_verify_client\" directive, it must be \"on\", \"off\", \"optional\" or \"optional_no_ca\""))
 }
 
-pub(super) fn ssl_to(name: &str) -> Option<(usize, &str)> {
+pub fn ssl_to(name: &str) -> Option<(usize, &str)> {
     const NAMES: [&str; 14] = ["session_reuse", "certificate", "certificate_key", "certificate_cache", "password_file", "verify", "trusted_certificate", "crl", "verify_depth", "name", "server_name", "protocols", "ciphers", "conf_command"];
     let (module, rest) = ["proxy_ssl_", "grpc_ssl_", "uwsgi_ssl_"].iter().enumerate().find_map(|(i, p)| name.strip_prefix(p).map(|r| (i, r)))?;
     NAMES.contains(&rest).then_some((module, rest))
 }
 
-pub(super) fn cert_cache_params(name: &str, args: &[String]) -> Result<Option<[u64; 3]>, String> {
+pub fn cert_cache_params(name: &str, args: &[String]) -> Result<Option<[u64; 3]>, String> {
     let mut values = [("max", 0), ("inactive", 10), ("valid", 60)];
     for a in args {
         if a == "off" { return Ok(None); }
@@ -125,14 +125,14 @@ pub(super) fn cert_cache_params(name: &str, args: &[String]) -> Result<Option<[u
     Ok(Some([max, inactive, valid]))
 }
 
-pub(super) fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
+pub fn ocsp_zone(value: &str) -> Result<Option<(String, u64)>, String> {
     if value == "off" { return Ok(None) }
     let zone = value.strip_prefix("shared:").and_then(|z| z.rsplit_once(':')).filter(|(name, n)| !name.is_empty() && size(n).is_ok());
     let (name, n) = zone.ok_or_else(|| format!("invalid value \"{value}\""))?;
     Ok(Some((name.to_string(), size(n)?)))
 }
 
-pub(super) fn certified(b: &Builder<'_>, servers: &[ReadServer], at: &[&str]) -> Result<(), String> {
+pub fn certified(b: &Builder<'_>, servers: &[ReadServer], at: &[&str]) -> Result<(), String> {
     let mut noted = std::collections::HashSet::new();
     let has = |s: &ReadServer| !s.level.ssl_certificate.is_empty();
     for addr in servers.iter().flat_map(|s| &s.ssl) {
@@ -147,7 +147,7 @@ pub(super) fn certified(b: &Builder<'_>, servers: &[ReadServer], at: &[&str]) ->
     Ok(())
 }
 
-pub(super) fn small_ssl_buffer(b: &Builder<'_>, l: &ReadLevel) -> Result<(), String> {
+pub fn small_ssl_buffer(b: &Builder<'_>, l: &ReadLevel) -> Result<(), String> {
     let Some((_, at)) = l.ssl_buffer_size.as_ref().filter(|b| b.0 == 0) else { return Ok(()) };
     let what = "\"ssl_buffer_size\" 0 is not implemented by twinx".to_string();
     if b.analysis { b.note(at, what) } else { return Err(format!("{what} in {at}")) }
@@ -161,7 +161,7 @@ impl Builder<'_> {
         Ok(id)
     }
 
-    pub(super) fn runtime_ssl_to(&self, plain: &[Vec<String>], at: &str, mut to: ReadSslTo) -> Result<ReadSslTo, String> {
+    pub fn runtime_ssl_to(&self, plain: &[Vec<String>], at: &str, mut to: ReadSslTo) -> Result<ReadSslTo, String> {
         for entry in plain {
             let Some((name, args)) = entry.split_first() else { continue };
             let Some((_, rest)) = ssl_to(name) else { continue };
@@ -171,7 +171,7 @@ impl Builder<'_> {
         Ok(to)
     }
 
-    pub(super) fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
+    pub fn ssl_directive(&mut self, block: &[Directive], i: usize, d: &Directive, _ctx: u16, level: &mut ReadLevel, p: &mut Pending) -> Result<bool, String> {
         let Pending { certs, commands, ticket_keys, own_tls, own_commands, .. } = p;
         let at = |e: String| format!("{e} in {}", d.at);
         let invalid = || at(format!("\"{}\" directive invalid value", d.name));

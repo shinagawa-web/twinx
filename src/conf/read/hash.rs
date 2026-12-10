@@ -14,7 +14,7 @@ fn hash_numbers(block: &[Directive]) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn numbers_and_maps(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>, String> {
+pub fn numbers_and_maps(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>, String> {
     numbers_and_maps_at(host, block).map_err(|(_, e)| e)
 }
 
@@ -27,7 +27,7 @@ fn numbers_and_maps_at(host: &dyn Host, block: &[Directive]) -> Result<Vec<Strin
     Ok(out)
 }
 
-pub(super) fn hash_error_first(host: &dyn Host, block: &[Directive], e: String) -> String {
+pub fn hash_error_first(host: &dyn Host, block: &[Directive], e: String) -> String {
     fn holds(d: &Directive, at: &str) -> bool { d.at == at || d.block.iter().flatten().any(|c| holds(c, at)) }
     let Err((i, early)) = numbers_and_maps_at(host, block) else { return e };
     let later = e.rsplit_once(" in ").and_then(|(_, at)| block.iter().rposition(|d| holds(d, at)));
@@ -39,13 +39,13 @@ fn hash_bucket(host: &dyn Host, d: Option<&Directive>, default: u64) -> Result<u
     Ok(d.map(hash_number).transpose()?.unwrap_or(default).div_ceil(line) * line)
 }
 
-pub(super) fn block_server_names(d: &Directive) -> Vec<String> {
+pub fn block_server_names(d: &Directive) -> Vec<String> {
     let given: Vec<&Directive> = d.block.iter().flatten().filter(|d| d.name == "server_name").collect();
     if given.is_empty() { return vec![String::new()] }
     given.iter().flat_map(|d| &d.args).filter(|n| !n.starts_with('~')).map(|n| n.to_ascii_lowercase()).collect()
 }
 
-pub(super) fn server_names_hash(host: &dyn Host, block: &[Directive], names: &[Vec<String>], sockets: &[Vec<(Socket, bool)>]) -> Result<Vec<String>, String> {
+pub fn server_names_hash(host: &dyn Host, block: &[Directive], names: &[Vec<String>], sockets: &[Vec<(Socket, bool)>]) -> Result<Vec<String>, String> {
     let last = |name: &str| block.iter().rfind(|d| d.name == name);
     let bucket = hash_bucket(host, last("server_names_hash_bucket_size"), host.cacheline())?;
     let max = last("server_names_hash_max_size").map(hash_number).transpose()?.unwrap_or(512);
@@ -79,7 +79,7 @@ const PROXY_SET_HEADERS: [&str; 8] = ["Host", "Connection", "Content-Length", "T
 
 const PROXY_CACHE_HEADERS: [&str; 14] = ["Host", "Connection", "Content-Length", "Transfer-Encoding", "TE", "Keep-Alive", "Expect", "Upgrade", "If-Modified-Since", "If-Unmodified-Since", "If-None-Match", "If-Match", "Range", "If-Range"];
 
-pub(super) fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>, String> {
+pub fn level_hashes(host: &dyn Host, block: &[Directive]) -> Result<Vec<String>, String> {
     #[derive(Clone, Copy)]
     struct Sizes { types: (u64, u64), referer: (u64, u64), proxy: (u64, u64) }
     type Headers<'a> = (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>);
@@ -273,7 +273,7 @@ fn captures(text: &str, out: &mut Vec<String>) {
     }
 }
 
-pub(super) fn variables_hash(host: &dyn Host, block: &[Directive], stream: bool, warnings: &mut Vec<String>) -> Result<(), String> {
+pub fn variables_hash(host: &dyn Host, block: &[Directive], stream: bool, warnings: &mut Vec<String>) -> Result<(), String> {
     fn made(block: &[Directive], out: &mut Vec<String>) {
         for d in block {
             let name = match d.name.as_str() {

@@ -2,7 +2,7 @@ use super::*;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Block {
+pub enum Block {
     Http,
     Stream,
     Mail,
@@ -10,14 +10,14 @@ pub(super) enum Block {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Phase {
+pub enum Phase {
     Directive,
     BlockEnd(Block),
     CycleEnd,
 }
 
 #[allow(dead_code)]
-pub(super) enum Load {
+pub enum Load {
     Log(log::Load),
     Tls(ssl::Load),
     Cache(zone::CacheLoad),
@@ -30,7 +30,7 @@ pub(super) enum Load {
 }
 
 #[allow(dead_code)]
-pub(super) enum Event {
+pub enum Event {
     Load(Phase, Load),
     End(Block),
     Refused { at: String, message: String },
@@ -51,12 +51,12 @@ impl Load {
     }
 }
 
-pub(super) fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host) -> Result<(), String> {
+pub fn check(journal: Vec<Event>, read: Result<(), String>, host: &dyn Host) -> Result<(), String> {
     let mut trials = zone::Trials::new(host);
     walk(journal, read, |load| load.check(&mut trials))
 }
 
-pub(super) fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {
+pub fn walk(journal: Vec<Event>, read: Result<(), String>, mut run: impl FnMut(Load) -> Result<(), String>) -> Result<(), String> {
     let mut last = Vec::new();
     let mut open: Vec<(Block, Load)> = Vec::new();
     for event in journal {
