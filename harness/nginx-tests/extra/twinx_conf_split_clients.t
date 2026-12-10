@@ -16,8 +16,7 @@ select STDOUT; $| = 1;
 my $t = Test::Nginx->new()
 	->has(qw/http rewrite split_clients stream stream_return/)
 	->has(qw/stream_split_clients/);
-my $d = $t->testdir();
-my $f = "$d/test.conf";
+my $f = $t->testdir() . '/test.conf';
 
 $t->write_file('error.log', '');
 
@@ -79,14 +78,16 @@ my @cases = (
 $t->plan(2 * @cases);
 
 for my $block (qw/ http stream /) {
-	is(check($block, $_->[1]),
+	is(check($t, $block, $_->[1]),
 		$_->[3] ? "$_->[2] in $f:" . ($_->[3] + 1) : $_->[2],
 		"$block, $_->[0]") for @cases;
 }
 
 sub check {
-	my ($block, $lines) = @_;
-	my $globals = $block eq 'http' ? '%%TEST_GLOBALS_HTTP%%' : '%%TEST_GLOBALS_STREAM%%';
+	my ($t, $block, $lines) = @_;
+	my $d = $t->testdir();
+	my $globals = $block eq 'http'
+		? '%%TEST_GLOBALS_HTTP%%' : '%%TEST_GLOBALS_STREAM%%';
 	my $return = $block eq 'http' ? 'return 200 $v;' : 'return $v;';
 
 	$t->write_file_expand('test.conf', join("\n", "$block {", @$lines,
