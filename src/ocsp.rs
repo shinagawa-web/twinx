@@ -88,24 +88,22 @@ impl Zone {
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-impl Ocsp {
-    pub fn check(&self, chain: &[X509Certificate]) -> Result<(), &'static str> {
-        let n = if self.leaf { chain.len().min(2) } else { chain.len() };
-        for pair in chain[..n].windows(2) {
-            match self.status(&pair[0], &pair[1]).ok_or("certificate status request failed")? { Status::Good => {} Status::Revoked => return Err("certificate revoked"), Status::Unknown => return Err("certificate status unknown") }
-        }
-        Ok(())
+pub fn check(ocsp: &Ocsp, chain: &[X509Certificate]) -> Result<(), &'static str> {
+    let n = if ocsp.leaf { chain.len().min(2) } else { chain.len() };
+    for pair in chain[..n].windows(2) {
+        match status(ocsp, &pair[0], &pair[1]).ok_or("certificate status request failed")? { Status::Good => {} Status::Revoked => return Err("certificate revoked"), Status::Unknown => return Err("certificate status unknown") }
     }
+    Ok(())
+}
 
-    fn status(&self, cert: &X509Certificate, issuer: &X509Certificate) -> Option<Status> {
-        let (id, now) = (cert_id(cert, issuer), chrono::Utc::now().timestamp());
-        let zone = self.cache.as_deref().and_then(Zone::find);
-        if let Some(status) = zone.and_then(|z| z.lookup(&id, now)) { return Some(status) }
-        let url = self.responder.clone().or_else(|| responder(cert))?;
-        let (status, next) = verify(&fetch(&url, &request(&id))?, &id, issuer, now, true)?;
-        if let Some(z) = zone { z.store(&id, status, next.unwrap_or(now + 3600), now) }
-        Some(status)
-    }
+fn status(ocsp: &Ocsp, cert: &X509Certificate, issuer: &X509Certificate) -> Option<Status> {
+    let (id, now) = (cert_id(cert, issuer), chrono::Utc::now().timestamp());
+    let zone = ocsp.cache.as_deref().and_then(Zone::find);
+    if let Some(status) = zone.and_then(|z| z.lookup(&id, now)) { return Some(status) }
+    let url = ocsp.responder.clone().or_else(|| responder(cert))?;
+    let (status, next) = verify(&fetch(&url, &request(&id))?, &id, issuer, now, true)?;
+    if let Some(z) = zone { z.store(&id, status, next.unwrap_or(now + 3600), now) }
+    Some(status)
 }
 
 pub fn request(id: &[u8]) -> Vec<u8> {
@@ -233,9 +231,9 @@ mod tests {
         let ders: Vec<Vec<u8>> = rustls::pki_types::CertificateDer::pem_slice_iter(text.as_bytes()).map(|c| c.unwrap().to_vec()).collect();
         let certs: Vec<X509Certificate> = ders.iter().map(|d| X509Certificate::from_der(d).unwrap().1).collect();
         let ocsp = Ocsp { leaf: true, responder: None, cache: None };
-        assert_eq!(ocsp.check(&certs[1..]), Ok(()));
+        assert_eq!(check(&ocsp, &certs[1..]), Ok(()));
         assert_eq!(responder(&certs[0]).as_deref(), Some("http://127.0.0.1:1"));
-        assert_eq!(ocsp.check(&certs), Err("certificate status request failed"));
+        assert_eq!(check(&ocsp, &certs), Err("certificate status request failed"));
         let id = cert_id(&certs[0], &certs[1]);
         assert_eq!(&id[..13], &[0x30, id.len() as u8 - 2, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00]);
         assert!(verify(b"\x30\x03\x0a\x01\x01", &id, &certs[1], 0, true).is_none());

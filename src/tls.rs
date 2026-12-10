@@ -1438,7 +1438,7 @@ impl ClientCertVerifier for AnyClient {
 
 fn verified(chain: &[CertificateDer<'static>], (trusted, crls, depth): (&[CertificateDer<'static>], Option<&[Crl]>, usize), ocsp: Option<&crate::ocsp::Ocsp>) -> String {
     let Some(leaf) = chain.first() else { return "NONE".to_string() };
-    let checked = verify_chain(leaf, &chain[1..], trusted, crls, depth, true).and_then(|certs| ocsp.map_or(Ok(()), |o| o.check(&certs)));
+    let checked = verify_chain(leaf, &chain[1..], trusted, crls, depth, true).and_then(|certs| ocsp.map_or(Ok(()), |o| crate::ocsp::check(o, &certs)));
     checked.map_or_else(|e| format!("FAILED:{e}"), |()| "SUCCESS".to_string())
 }
 
