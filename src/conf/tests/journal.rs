@@ -1,5 +1,6 @@
 use super::*;
-use super::super::journal::{replay, Block, Event, Load, Phase};
+use super::super::journal::{Block, Event, Load, Phase};
+use super::super::journal_build::replay;
 use super::super::{log, main, quic, ssl, stream, upstream, zone};
 
 #[test]
